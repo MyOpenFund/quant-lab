@@ -31,12 +31,17 @@ computed) and ``±inf`` or a non-number is refused with ``[bad_null_value]``.
 The minimum number of draws for confirmatory runs is enforced by the study gate, not here.
 
 **Checkpoint.** With ``checkpoint`` (a path), the file is append-only JSON Lines: a header
-``{"checkpoint": "quant-lab/null-checkpoint/v1", "seed": s, "dim": d}`` then one line
-``{"draw": i, "value": v}`` per finished draw (NaN as ``null``), flushed as each draw ends. A later call
-with the same file reads it, refuses another seed or dimension, a non-integer, negative or repeated draw
-index (``[checkpoint_mismatch]``) or an unreadable line (``[checkpoint_corrupt]``), drops a torn last line
-left by an interrupted write, and computes only the missing draws ``0 .. n_draws - 1``. The file does not
-identify the pipeline or the data: use one file per (pipeline, data, seed).
+``{"checkpoint": "quant-lab/null-checkpoint/v1", "seed": s, "dim": d, "identity": id}`` then one line
+``{"draw": i, "value": v}`` per finished draw (NaN as ``null``), flushed as each draw ends. ``identity``
+(optional string) names what produced the values, e.g. the hash of the analysis (pipeline, data,
+embeddings); ``dim`` is the ``dim`` argument; when the dimension comes from the reference lookup, it is
+appended as a ``{"dim": d}`` line once the first draw has read it, and a resume reading a reference of
+another dimension is refused. A later call with the same file reads it and refuses
+(``[checkpoint_mismatch]``) another seed, another identity, a known dimension that differs from this
+run's, or a non-integer, negative or repeated draw index; an unreadable line is ``[checkpoint_corrupt]``.
+It drops a torn last line left by an interrupted write and computes only the missing draws
+``0 .. n_draws - 1``. Without ``identity`` nothing ties the file to the pipeline or the data: pass one
+whenever the file can outlive a change of either.
 
 **Workers.** ``workers > 1`` runs draws in a thread pool (threads, not processes: the pipeline is often
 a closure that cannot be pickled, and numpy releases the GIL in its heavy loops). The pipeline must be
@@ -46,6 +51,7 @@ so the values are bitwise identical for any ``workers``.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -113,6 +119,7 @@ def _splitmix(x: np.ndarray) -> np.ndarray:
         return z ^ (z >> np.uint64(31))
 
 
+@functools.lru_cache(maxsize=1 << 18)  # chunk ids repeat across draws; hashing them dominated a draw
 def _hash64(s: str) -> int:
     return int.from_bytes(hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest(), "little")
 
@@ -127,23 +134,51 @@ def _uniforms(key: int, names: Sequence[str], width: int) -> np.ndarray:
     return ((bits >> np.uint64(11)).astype(np.float64) + 0.5) * 2.0**-53
 
 
-def _vector_lookup(key: int, dim: int | None, reference: VectorLookup | None) -> VectorLookup:
-    state: dict[str, int] = {}
-    if dim is not None:
-        state["dim"] = dim
+class _Dim:
+    """The vector dimension shared by all draws: the ``dim`` argument, else the checkpoint's, else the
+    reference lookup's column count read on the first vector lookup (then checked against the checkpoint
+    and appended to it as a ``{"dim": d}`` line)."""
 
+    def __init__(self, dim: int | None, file_dim: int | None, reference: VectorLookup | None, record) -> None:
+        self.value = dim
+        self.file_dim = file_dim
+        self.reference = reference
+        self.record = record
+        self.checked = dim is not None
+        self.lock = threading.Lock()
+
+    def get(self, ids: list[str]) -> int:
+        if self.checked:
+            return self.value  # type: ignore[return-value]
+        with self.lock:
+            if not self.checked:
+                if self.reference is None:
+                    if self.file_dim is None:
+                        raise QuantLabError(
+                            "missing_param", "the pipeline reads vectors: pass dim or a reference lookup to the null"
+                        )
+                    self.value = self.file_dim
+                else:
+                    ref = np.asarray(self.reference(ids))
+                    if ref.ndim != 2 or ref.shape[1] < 1:
+                        raise QuantLabError("invalid_shape", f"the reference lookup returned shape {ref.shape}")
+                    d = int(ref.shape[1])
+                    if self.file_dim is not None and d != self.file_dim:
+                        raise QuantLabError(
+                            "checkpoint_mismatch",
+                            f"the checkpoint was written with dim {self.file_dim}, the reference lookup has {d}",
+                        )
+                    if self.file_dim is None:
+                        self.record({"dim": d})
+                    self.value = d
+                self.checked = True
+        return self.value  # type: ignore[return-value]
+
+
+def _vector_lookup(key: int, dims: _Dim) -> VectorLookup:
     def lookup(chunk_ids: Sequence[str]) -> np.ndarray:
         ids = [str(c) for c in chunk_ids]
-        if "dim" not in state:
-            if reference is None:
-                raise QuantLabError(
-                    "missing_param", "the pipeline reads vectors: pass dim or a reference lookup to the null"
-                )
-            ref = np.asarray(reference(ids))
-            if ref.ndim != 2 or ref.shape[1] < 1:
-                raise QuantLabError("invalid_shape", f"the reference lookup returned shape {ref.shape}")
-            state["dim"] = int(ref.shape[1])
-        g = ndtri(_uniforms(key, ids, state["dim"]))
+        g = ndtri(_uniforms(key, ids, dims.get(ids)))
         return g / np.linalg.norm(g, axis=1, keepdims=True)
 
     return lookup
@@ -168,12 +203,12 @@ def _child(seed: int, i: int) -> np.random.SeedSequence:
     return np.random.SeedSequence(seed, spawn_key=(i,))
 
 
-def _draw(pipeline: Pipeline, seed: int, i: int, dim, reference, tokenizer) -> float:
+def _draw(pipeline: Pipeline, seed: int, i: int, dims: _Dim, tokenizer) -> float:
     child = _child(seed, i)
     vec_ss, tok_ss = child.spawn(2)
     vkey = int(vec_ss.generate_state(1, np.uint64)[0])
     tkey = int(tok_ss.generate_state(1, np.uint64)[0])
-    value = pipeline(_vector_lookup(vkey, dim, reference), _token_lookup(tkey, tokenizer),
+    value = pipeline(_vector_lookup(vkey, dims), _token_lookup(tkey, tokenizer),
                      np.random.default_rng(child))
     if isinstance(value, bool | np.bool_) or not isinstance(value, int | float | np.integer | np.floating):
         raise QuantLabError("bad_null_value", f"draw {i} returned {type(value).__name__}, not a number")
@@ -183,14 +218,14 @@ def _draw(pipeline: Pipeline, seed: int, i: int, dim, reference, tokenizer) -> f
     return value
 
 
-def _read_checkpoint(path: Path, seed: int, dim) -> dict[int, float]:
+def _read_checkpoint(path: Path, seed: int, dim, identity) -> tuple[dict[int, float], int | None]:
     raw = path.read_bytes()
     if raw and not raw.endswith(b"\n"):  # torn last line from an interrupted write
         raw = raw[: raw.rfind(b"\n") + 1]
         path.write_bytes(raw)
     lines = raw.decode("utf-8").splitlines()
     if not lines:
-        return {}
+        return {}, None
     try:
         recs = [json.loads(x) for x in lines]
     except json.JSONDecodeError as exc:
@@ -198,14 +233,22 @@ def _read_checkpoint(path: Path, seed: int, dim) -> dict[int, float]:
     head = recs[0]
     if not isinstance(head, dict) or head.get("checkpoint") != CHECKPOINT_SCHEMA:
         raise QuantLabError("checkpoint_corrupt", f"{path.name}: missing {CHECKPOINT_SCHEMA} header")
-    if head.get("seed") != seed or head.get("dim") != dim:
+    file_dim = head.get("dim")
+    dims_differ = file_dim is not None and dim is not None and file_dim != dim
+    if head.get("seed") != seed or head.get("identity") != identity or dims_differ:
         raise QuantLabError(
             "checkpoint_mismatch",
-            f"{path.name} was written with seed {head.get('seed')!r}, dim {head.get('dim')!r}; "
-            f"this run has seed {seed!r}, dim {dim!r}",
+            f"{path.name} was written with seed {head.get('seed')!r}, identity {head.get('identity')!r}, "
+            f"dim {file_dim!r}; this run has seed {seed!r}, identity {identity!r}, dim {dim!r}",
         )
     done: dict[int, float] = {}
     for rec in recs[1:]:
+        if isinstance(rec, dict) and set(rec) == {"dim"}:  # dimension read from the reference lookup
+            d = rec["dim"]
+            if isinstance(d, bool) or not isinstance(d, int) or (file_dim is not None and d != file_dim):
+                raise QuantLabError("checkpoint_mismatch", f"{path.name}: dim line {d!r} conflicts")
+            file_dim = d
+            continue
         i = rec.get("draw") if isinstance(rec, dict) else None
         if isinstance(i, bool) or not isinstance(i, int) or i < 0 or i in done:
             raise QuantLabError("checkpoint_mismatch", f"{path.name}: bad or repeated draw index {i!r}")
@@ -213,7 +256,9 @@ def _read_checkpoint(path: Path, seed: int, dim) -> dict[int, float]:
         if v is not None and (isinstance(v, bool) or not isinstance(v, int | float)):
             raise QuantLabError("checkpoint_corrupt", f"{path.name}: draw {i} has value {v!r}")
         done[i] = float("nan") if v is None else float(v)
-    return done
+    if file_dim is not None and dim is not None and file_dim != dim:
+        raise QuantLabError("checkpoint_mismatch", f"{path.name} was written with dim {file_dim}, this run has {dim}")
+    return done, file_dim
 
 
 def random_text_null(
@@ -226,17 +271,21 @@ def random_text_null(
     dim: int | None = None,
     reference: VectorLookup | None = None,
     tokenizer: TokenLookup = default_tokenizer,
+    identity: str | None = None,
 ) -> NullResult:
     n_draws = check_int(n_draws, "n_draws", minimum=1)
     seed = check_int(seed, "seed", minimum=0)
     workers = check_int(workers, "workers", minimum=1)
     if dim is not None:
         dim = check_int(dim, "dim", minimum=1)
+    if identity is not None and not isinstance(identity, str):
+        raise QuantLabError("invalid_parameter", f"identity must be a string, got {type(identity).__name__}")
     values = np.full(n_draws, np.nan)
     done: dict[int, float] = {}
+    file_dim = None
     path = Path(checkpoint) if checkpoint is not None else None
     if path is not None and path.exists():
-        done = _read_checkpoint(path, seed, dim)
+        done, file_dim = _read_checkpoint(path, seed, dim, identity)
     for i, v in done.items():
         if i < n_draws:
             values[i] = v
@@ -244,20 +293,24 @@ def random_text_null(
 
     fh = None
     lock = threading.Lock()
+
+    def record(obj: dict) -> None:
+        if fh is not None:
+            with lock:
+                fh.write(json.dumps(obj) + "\n")
+                fh.flush()
+
     if path is not None:
         fresh = not path.exists() or path.stat().st_size == 0
         fh = path.open("a", encoding="utf-8")
         if fresh:
-            fh.write(json.dumps({"checkpoint": CHECKPOINT_SCHEMA, "seed": seed, "dim": dim}) + "\n")
-            fh.flush()
+            record({"checkpoint": CHECKPOINT_SCHEMA, "seed": seed, "dim": dim, "identity": identity})
+    dims = _Dim(dim, file_dim, reference, record)
 
     def run(i: int) -> None:
-        v = _draw(pipeline, seed, i, dim, reference, tokenizer)
+        v = _draw(pipeline, seed, i, dims, tokenizer)
         values[i] = v
-        if fh is not None:
-            with lock:
-                fh.write(json.dumps({"draw": i, "value": None if math.isnan(v) else v}) + "\n")
-                fh.flush()
+        record({"draw": i, "value": None if math.isnan(v) else v})
 
     try:
         with threadpool_limits(limits=1, user_api="blas"):
@@ -265,9 +318,14 @@ def random_text_null(
                 for i in todo:
                     run(i)
             else:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
+                pool = ThreadPoolExecutor(max_workers=workers)
+                try:
                     for fut in [pool.submit(run, i) for i in todo]:
                         fut.result()
+                except BaseException:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                pool.shutdown(wait=True)
     finally:
         if fh is not None:
             fh.close()

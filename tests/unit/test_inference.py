@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 
 import numpy as np
 import pytest
 
-from quant_lab.errors import QuantLabError
+from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.stats import (
     DecisionRule,
     NullResult,
@@ -148,7 +149,8 @@ def test_freedman_lane_permutes_only_within_groups():
     rng = np.random.default_rng(2)
     x, z = _design(rng, n=30)
     y = z + rng.normal(size=30)
-    res = freedman_lane(y, np.column_stack([x, z]), 0, np.arange(30), n=20, rng=3)
+    with pytest.warns(QuantLabWarning, match=r"^\[col_constant_within_groups\]"):
+        res = freedman_lane(y, np.column_stack([x, z]), 0, np.arange(30), n=20, rng=3)
     assert np.allclose(res.null, 0.0, atol=1e-12) or np.allclose(res.null, res.null[0])
     assert res.p_one_sided == pytest.approx(1.0)
 
@@ -159,7 +161,7 @@ def test_freedman_lane_drops_nan_rows_and_refuses_bad_designs():
     y = z + rng.normal(size=40)
     y[3] = np.nan
     res = freedman_lane(y, np.column_stack([x, z]), 0, None, n=10, rng=0)
-    assert res.dropped == 1 and res.n == 39
+    assert res.dropped == 1 and res.n_obs == 39 and res.n_draws == 10
     with pytest.raises(QuantLabError, match=r"^\[singular_design\]"):
         freedman_lane(y, np.column_stack([x, z, 2 * z]), 0, None, n=10, rng=0)
     with pytest.raises(QuantLabError, match=r"^\[singular_design\]"):
@@ -365,3 +367,109 @@ def test_decision_refuses_bad_rules_and_duplicates():
     with pytest.raises(QuantLabError, match=r"^\[invalid_p_value\]"):
         decide([TestOutcome("a", 1, 1.2, .01)], DecisionRule("positive"))
     assert decide([], DecisionRule("positive")) == []
+
+
+# ---------------------------------------------------------------- fix round 1
+
+
+def test_constant_within_group_column_warns_and_varying_column_does_not():
+    rng = np.random.default_rng(8)
+    groups = np.repeat(np.arange(8), 10)
+    x = rng.normal(size=8)[groups]  # a group-level regressor
+    z = rng.normal(size=80)
+    y = z + rng.normal(size=80)
+    with pytest.warns(QuantLabWarning, match=r"^\[col_constant_within_groups\]"):
+        freedman_lane(y, np.column_stack([x, z]), 0, groups, n=10, rng=0)
+    with pytest.warns(QuantLabWarning, match=r"^\[col_constant_within_groups\]"):
+        naive_permutation(y, np.column_stack([x, z]), 0, groups, n=10, rng=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        freedman_lane(y, np.column_stack([z, x]), 0, groups, n=10, rng=0)
+        freedman_lane(y, np.column_stack([x, z]), 0, None, n=10, rng=0)
+
+
+def test_random_vectors_have_isotropic_moments_and_independent_directions():
+    d, n_ids, n_draws = 8, 500, 4
+    ids = [f"id{i}" for i in range(n_ids)]
+    draws = []
+
+    def pipe(vectors, tokens, rng):
+        draws.append(vectors(ids))
+        return 0.0
+
+    random_text_null(pipe, n_draws=n_draws, seed=12, dim=d)
+    V = np.vstack(draws)  # 2000 unit vectors
+    assert np.abs(V.mean(axis=0)).max() < 4 / np.sqrt(V.shape[0] * d)  # E[v] = 0, sd 1/sqrt(n d)
+    cov = d * (V.T @ V) / V.shape[0]  # d * E[v v'] = I
+    assert np.abs(cov - np.eye(d)).max() < 0.15
+    # cosines between ids within a draw, and of the same id across draws: mean 0, variance 1/d
+    within = (draws[0] @ draws[0].T)[np.triu_indices(n_ids, 1)]
+    across = np.einsum("ij,ij->i", draws[0], draws[1])
+    # bounds of 4 standard errors (E[c^4] = 3 / (d (d + 2)) for a cosine of independent unit vectors)
+    sd_c2 = np.sqrt(3 / (d * (d + 2)) - 1 / d**2)
+    for cos in (within, across):
+        n = min(cos.size, n_ids)  # pairs within a draw share vectors: count them as n_ids samples only
+        assert abs(cos.mean()) < 4 / np.sqrt(d * n)
+        assert abs(cos.var() * d - 1) < 4 * d * sd_c2 / np.sqrt(n)
+
+
+def test_checkpoint_identity_is_recorded_and_checked(tmp_path):
+    path = tmp_path / "n.jsonl"
+    random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path, identity="hash-a")
+    assert json.loads(path.read_text().splitlines()[0])["identity"] == "hash-a"
+    assert random_text_null(PIPE, n_draws=5, seed=1, checkpoint=path, identity="hash-a").n_draws == 5
+    with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
+        random_text_null(PIPE, n_draws=5, seed=1, checkpoint=path, identity="hash-b")
+    with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
+        random_text_null(PIPE, n_draws=5, seed=1, checkpoint=path)
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        random_text_null(PIPE, n_draws=5, seed=1, identity=3)
+
+
+def test_checkpoint_records_reference_dimension_and_refuses_another(tmp_path):
+    path = tmp_path / "n.jsonl"
+
+    def ref(width):
+        return lambda ids: np.zeros((len(ids), width))
+
+    a = random_text_null(VEC_PIPE, n_draws=3, seed=1, checkpoint=path, reference=ref(4))
+    assert {"dim": 4} in [json.loads(x) for x in path.read_text().splitlines()]
+    b = random_text_null(VEC_PIPE, n_draws=6, seed=1, checkpoint=path, reference=ref(4))
+    assert b.values[:3].tolist() == a.values.tolist()
+    assert b.values.tolist() == random_text_null(VEC_PIPE, n_draws=6, seed=1, dim=4).values.tolist()
+    with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
+        random_text_null(VEC_PIPE, n_draws=8, seed=1, checkpoint=path, reference=ref(5))
+    with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
+        random_text_null(VEC_PIPE, n_draws=8, seed=1, checkpoint=path, dim=5)
+
+
+def test_failing_draw_with_workers_cancels_pending_draws(tmp_path):
+    started = []
+
+    def pipe(vectors, tokens, rng):
+        started.append(1)
+        if len(started) == 1:
+            raise QuantLabError("boom", "first draw fails")
+        return 0.0
+
+    with pytest.raises(QuantLabError, match=r"^\[boom\]"):
+        random_text_null(pipe, n_draws=500, seed=0, workers=2, checkpoint=tmp_path / "n.jsonl")
+    assert len(started) < 500
+
+
+def test_wrong_direction_tests_cannot_loosen_bh_for_the_others():
+    def family(p_wrong):
+        return [
+            TestOutcome("ok", 1.0, 0.04, 0.04),
+            TestOutcome("nan", 1.0, float("nan"), 0.01),
+            *(TestOutcome(f"w{i}", -1.0, p_wrong, p_wrong) for i in range(3)),
+            TestOutcome("weak", 1.0, 0.2, 0.2),
+        ]
+
+    rule = DecisionRule("positive")
+    small, large = decide(family(0.001), rule), decide(family(0.9), rule)
+    assert small[0] == large[0]
+    assert [v.reason for v in small[2:5]] == ["wrong_direction"] * 3
+    assert small[2].p_max == 0.001 and not small[2].bh
+    nan_est = decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", float("nan"), 0.001, 0.001)], rule)
+    assert nan_est[0] == decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", 1.0, 0.9, 0.9)], rule)[0]

@@ -58,24 +58,32 @@ def rejection_rates(panel: Panel, n_rep: int) -> dict[str, float]:
 def test_naive_permutation_fails_and_freedman_lane_holds_with_collinear_nuisance():
     # Permuting the tested regressor ignores its correlation with the nuisance (naive, oversized);
     # permuting residuals of the reduced model keeps it (Freedman-Lane, at nominal size).
-    rates = rejection_rates(collinear_null_panel(), n_rep=200)
-    assert rates["naive"] > 0.10 and 0.02 <= rates["freedman_lane"] <= 0.09
+    rates = rejection_rates(collinear_null_panel(), n_rep=2000)
+    assert rates["naive"] > 0.10 and 0.035 <= rates["freedman_lane"] <= 0.065
 
 
 # ---------------------------------------------------------------- random-text null on pure noise
+#
+# Two studies on the same layout (documents of a few chunks, a target unrelated to the text):
+# - "rank": Spearman correlation of per-document dispersion with the target. It is distribution-free, so it
+#   checks the null machinery (draw seeds, lookups, p) but not the law of the random vectors;
+# - "max_cosine": the largest within-document mean cosine. It depends on the law of the vectors, so it is
+#   calibrated only if the null's vectors have the law of the real ones: here the real text is noise made
+#   of isotropic unit vectors drawn with numpy, and a wrong generator (e.g. anisotropic or confined to a
+#   subspace) gives a rate far from 5 %.
 
 
 @dataclass(frozen=True)
 class NoiseStudy:
+    statistic: str = "rank"  # "rank" | "max_cosine"
     docs: int = 30
     chunks: int = 4
     dim: int = 16
-    anisotropy: float = 1.5  # real vectors share a common direction, unlike the null's
     seed: int = 7
 
 
-def noise_study() -> NoiseStudy:
-    return NoiseStudy()
+def noise_study(statistic: str = "rank") -> NoiseStudy:
+    return NoiseStudy(statistic=statistic)
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -90,9 +98,10 @@ def _pipeline(study: NoiseStudy, target: np.ndarray):
 
     def pipeline(vectors, tokens, rng) -> float:
         v = vectors(ids).reshape(study.docs, study.chunks, study.dim)
-        sims = np.einsum("dik,djk->dij", v, v)[:, iu[0], iu[1]]
-        dispersion = 1.0 - sims.mean(axis=1)
-        return _spearman(dispersion, target)
+        mean_cos = np.einsum("dik,djk->dij", v, v)[:, iu[0], iu[1]].mean(axis=1)
+        if study.statistic == "max_cosine":
+            return float(mean_cos.max())
+        return _spearman(1.0 - mean_cos, target)
 
     return ids, pipeline
 
@@ -104,18 +113,21 @@ def null_rejection_rate(study: NoiseStudy, n_rep: int, n_draws: int) -> float:
         target = rng.normal(size=study.docs)  # unrelated to the text
         ids, pipeline = _pipeline(study, target)
         raw = rng.normal(size=(len(ids), study.dim))
-        raw[:, 0] += study.anisotropy
-        real = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+        real = raw / np.linalg.norm(raw, axis=1, keepdims=True)  # the real text is isotropic noise
         rows = {cid: i for i, cid in enumerate(ids)}
 
         def real_lookup(chunk_ids, real=real, rows=rows):
             return real[[rows[c] for c in chunk_ids]]
 
         observed = pipeline(real_lookup, str.split, rng)
-        null = random_text_null(pipeline, n_draws=n_draws, seed=study.seed * 1000 + r, reference=real_lookup)
+        null = random_text_null(pipeline, n_draws=n_draws, seed=study.seed * 10_000 + r, reference=real_lookup)
         hits += null.p_one_sided(observed, "positive") < ALPHA
     return hits / n_rep
 
 
 def test_random_text_null_calibrated_on_pure_noise():
-    assert 0.02 <= null_rejection_rate(noise_study(), n_rep=100, n_draws=200) <= 0.09
+    assert 0.035 <= null_rejection_rate(noise_study("rank"), n_rep=1000, n_draws=200) <= 0.065
+
+
+def test_random_text_null_calibrated_on_a_statistic_that_depends_on_the_vector_law():
+    assert 0.035 <= null_rejection_rate(noise_study("max_cosine"), n_rep=1000, n_draws=200) <= 0.065

@@ -175,3 +175,17 @@ def mc_se(p: float, n_used: int) -> float:
     if n_used <= 0 or math.isnan(p):
         return float("nan")
     return math.sqrt(p * (1.0 - p) / n_used)
+
+
+def check_p_values(p) -> np.ndarray:
+    """``p`` as a 1-D float array; NaN allowed, anything outside [0, 1] refused with ``[invalid_p_value]``."""
+    try:
+        a = np.asarray(p, dtype=float)
+    except (TypeError, ValueError):
+        raise QuantLabError("invalid_p_value", "p must be numeric") from None
+    if a.ndim != 1:
+        raise QuantLabError("invalid_shape", f"p must be 1-D, got shape {a.shape}")
+    ok = ~np.isnan(a)
+    if np.isinf(a).any() or (a[ok] < 0).any() or (a[ok] > 1).any():
+        raise QuantLabError("invalid_p_value", "every p-value must lie in [0, 1] (NaN allowed)")
+    return a

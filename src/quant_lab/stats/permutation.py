@@ -12,7 +12,10 @@ The statistic is the OLS coefficient of ``col`` (the observed one is the full-mo
 one-sided p is ``(1 + #{null >= observed}) / (1 + n)`` for ``direction="positive"`` and
 ``(1 + #{null <= observed}) / (1 + n)`` for ``"negative"`` (Phipson and Smyth 2010), with
 ``mc_se = sqrt(p (1 - p) / n)``. Permuting within groups (e.g. within periods of a panel) keeps the
-between-group structure of the nuisance part; residuals of a singleton group never move.
+between-group structure of the nuisance part; residuals of a singleton group never move. When ``col`` is
+constant within every group (a group-level regressor), the within-group null is near-degenerate (the
+naive one exactly so): both functions emit a ``QuantLabWarning`` ``[col_constant_within_groups]``; permute
+across groups (``groups=None`` or coarser groups) for such a regressor.
 
 ``naive_permutation(...)`` takes the same arguments and permutes the column ``col`` itself (within
 groups), refitting the full model each draw. It ignores the correlation between ``col`` and the nuisance
@@ -34,12 +37,13 @@ Design rules (both functions):
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
-from quant_lab.errors import QuantLabError
+from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.stats._common import as_vector, check_direction, check_int, json_safe, mc_se, monte_carlo_p
 
 __all__ = ["PermResult", "freedman_lane", "naive_permutation"]
@@ -49,7 +53,8 @@ _CHUNK = 4_000_000  # elements of the (draws x rows) permutation matrix built at
 
 @dataclass(frozen=True, eq=False)
 class PermResult:
-    """Observed coefficient, the ``n`` permuted coefficients and the one-sided p.
+    """Observed coefficient, the ``n_draws`` permuted coefficients and the one-sided p; ``n_obs`` is the
+    number of rows used.
     ``to_dict()`` is JSON-safe (NaN -> None); the null draws are not included."""
 
     observed: float
@@ -57,7 +62,7 @@ class PermResult:
     p_one_sided: float
     direction: str
     method: str
-    n: int
+    n_obs: int
     dropped: int
     intercept_added: bool
 
@@ -72,7 +77,7 @@ class PermResult:
     def to_dict(self) -> dict:
         return json_safe({
             "observed": self.observed, "p_one_sided": self.p_one_sided, "mc_se": self.mc_se,
-            "direction": self.direction, "method": self.method, "n_draws": self.n_draws, "n": self.n,
+            "direction": self.direction, "method": self.method, "n_draws": self.n_draws, "n_obs": self.n_obs,
             "dropped": self.dropped, "intercept_added": self.intercept_added,
         })
 
@@ -116,10 +121,29 @@ def _prepare(y, X, col, groups, n, rng, direction):
         raise QuantLabError("too_few_observations", f"{rows} complete rows for {k} columns")
     if np.linalg.matrix_rank(Xm) < k:
         raise QuantLabError("singular_design", "the full model is rank-deficient: col is not identified")
+    if groups is not None and _constant_within_groups(Xm[:, col], codes):
+        warnings.warn(
+            QuantLabWarning(
+                "[col_constant_within_groups] the tested column is constant within every group: "
+                "the within-group permutation null is near-degenerate"
+            ),
+            stacklevel=3,
+        )
     Z = np.delete(Xm, col, axis=1)
     if np.linalg.matrix_rank(Z) < Z.shape[1]:
         raise QuantLabError("singular_design", "the reduced model (X without col) is rank-deficient")
     return yv, Xm, Z, col, codes, n, gen, direction, int((~keep).sum()), intercept_added
+
+
+def _constant_within_groups(x: np.ndarray, codes: np.ndarray) -> bool:
+    if x.size == 0:
+        return False
+    lo = np.full(codes.max() + 1, np.inf)
+    hi = np.full(codes.max() + 1, -np.inf)
+    np.minimum.at(lo, codes, x)
+    np.maximum.at(hi, codes, x)
+    present = np.isfinite(lo)
+    return bool(np.all(hi[present] - lo[present] <= 1e-12 * max(1.0, float(np.abs(x).max()))))
 
 
 def _permutations(codes: np.ndarray, n_draws: int, gen: np.random.Generator):

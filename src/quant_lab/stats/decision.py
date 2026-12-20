@@ -11,11 +11,14 @@
 
 ``p_max`` uses NaN-propagating max: a missing p in either leg makes ``p_max`` NaN, the test is not
 supported, and it still counts in the family size m (see ``quant_lab.stats.multiple``), so a missing test
-never loosens the others' thresholds.
+never loosens the others' thresholds. Likewise a test in the wrong direction, or with a NaN estimate,
+enters BH with p = 1.0 (its ``Verdict.p_max`` still reports ``max(p_analytic, p_null)``): it stays in m
+but its small p cannot loosen the thresholds of the tests in the declared direction.
 
 ``Verdict.reason`` names the first failed condition, checked in this order: ``missing_estimate`` (NaN
 estimate), ``missing_p`` (NaN in either p), ``wrong_direction``, ``analytic``, ``null``, ``bh``; it is
-``None`` when the test is supported. ``Verdict.bh`` is BH's own decision on ``p_max``.
+``None`` when the test is supported. ``Verdict.bh`` is BH's own decision on its input (``p_max``, or
+1.0 as above).
 
 Refusals: ``[invalid_parameter]`` (direction or a level outside (0, 1)), ``[duplicate_test]`` (a test id
 used twice), ``[invalid_p_value]`` (a p outside [0, 1]).
@@ -30,8 +33,8 @@ from typing import Literal
 import numpy as np
 
 from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import check_direction, check_open_unit, json_safe
-from quant_lab.stats.multiple import _p_values, benjamini_hochberg
+from quant_lab.stats._common import check_direction, check_open_unit, check_p_values, json_safe
+from quant_lab.stats.multiple import benjamini_hochberg
 
 __all__ = ["DecisionRule", "TestOutcome", "Verdict", "decide"]
 
@@ -85,18 +88,19 @@ def decide(tests: list[TestOutcome], rule: DecisionRule) -> list[Verdict]:
     ids = [t.test_id for t in tests]
     if len(set(ids)) != len(ids):
         raise QuantLabError("duplicate_test", f"test ids must be unique, got {ids}")
-    pa = _p_values([t.p_analytic for t in tests])
-    pn = _p_values([t.p_null for t in tests])
+    pa = check_p_values([t.p_analytic for t in tests])
+    pn = check_p_values([t.p_null for t in tests])
     p_max = np.maximum(pa, pn)  # NaN in either -> NaN
-    bh = benjamini_hochberg(p_max, rule.bh_q)
+    est = np.array([float(t.estimate) for t in tests])
+    right_way = est > 0 if rule.direction == "positive" else est < 0  # False for NaN
+    bh = benjamini_hochberg(np.where(right_way | np.isnan(p_max), p_max, 1.0), rule.bh_q)
     out = []
     for i, t in enumerate(tests):
-        est = float(t.estimate)
-        if math.isnan(est):
+        if math.isnan(est[i]):
             reason = "missing_estimate"
         elif math.isnan(p_max[i]):
             reason = "missing_p"
-        elif not (est > 0 if rule.direction == "positive" else est < 0):
+        elif not right_way[i]:
             reason = "wrong_direction"
         elif not pa[i] < rule.analytic_alpha:
             reason = "analytic"

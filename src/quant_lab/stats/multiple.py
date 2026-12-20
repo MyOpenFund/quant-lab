@@ -17,27 +17,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import check_open_unit
+from quant_lab.stats._common import check_open_unit, check_p_values
 
 __all__ = ["benjamini_hochberg", "holm"]
 
 
-def _p_values(p) -> np.ndarray:
-    try:
-        a = np.asarray(p, dtype=float)
-    except (TypeError, ValueError):
-        raise QuantLabError("invalid_p_value", "p must be numeric") from None
-    if a.ndim != 1:
-        raise QuantLabError("invalid_shape", f"p must be 1-D, got shape {a.shape}")
-    ok = ~np.isnan(a)
-    if np.isinf(a).any() or (a[ok] < 0).any() or (a[ok] > 1).any():
-        raise QuantLabError("invalid_p_value", "every p-value must lie in [0, 1] (NaN allowed)")
-    return a
-
-
 def benjamini_hochberg(p, q: float = 0.10) -> np.ndarray:
-    a = _p_values(p)
+    a = check_p_values(p)
     q = check_open_unit(q, "q")
     m = a.size
     out = np.zeros(m, dtype=bool)
@@ -50,7 +36,7 @@ def benjamini_hochberg(p, q: float = 0.10) -> np.ndarray:
 
 
 def holm(p, alpha: float = 0.05) -> np.ndarray:
-    a = _p_values(p)
+    a = check_p_values(p)
     alpha = check_open_unit(alpha, "alpha")
     m = a.size
     out = np.zeros(m, dtype=bool)
