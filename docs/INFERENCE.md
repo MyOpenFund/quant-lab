@@ -107,7 +107,12 @@ reported, never decided; a test in several families is supported only if every o
 
 The plain answer is "yes" only when every primary test is supported on adequate data, "no" when every
 primary test was decided on adequate data and at least one is not supported, and "not enough data"
-otherwise. Its confidence is "high" for a "yes" only with power of at least 0.8 for every primary test.
+otherwise. Its confidence is "high" for a "yes" only with power of at least 0.8 for every primary test,
+at least 200 usable null draws, and no robustness leg contradicting it. A "yes" is capped at "moderate",
+with a sentence saying why, when for a primary test the date-shift placebo p is at least 0.05 (shifted
+dates do about as well), the side after the encoder's cutoff has enough data and is either not clear
+(p at least 0.05) or of the wrong sign, or a declared encoder-free sibling is not supported. The decision
+rule itself does not change.
 
 ## The dry run
 

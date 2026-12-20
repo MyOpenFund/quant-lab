@@ -56,6 +56,7 @@ __all__ = [
     "MIN_CONFIRMATORY_NULL_DRAWS",
     "Problem",
     "check_label",
+    "encoder_free_siblings",
     "validate_study",
 ]
 
@@ -104,6 +105,15 @@ def _is_encoder_free(spec: StudySpec, column: str) -> bool:
     if entry.measure == "novelty.tfidf":
         return entry.params.get("fit_scope", "point_in_time") == "point_in_time"
     return False
+
+
+def encoder_free_siblings(spec: StudySpec, test_id: str) -> list[str]:
+    """The declared encoder-free siblings of an encoder-based test (other tests on its target whose measure
+    is encoder-free); ``[]`` for a test whose measure is not encoder-based."""
+    t = spec.test(test_id)
+    if not get_measure(_registry_name(spec, t.measure)).info.encoder_based:
+        return []
+    return [s.id for s in spec.tests if s.id != t.id and s.target == t.target and _is_encoder_free(spec, s.measure)]
 
 
 def _baseline_problems(spec: StudySpec) -> list[Problem]:

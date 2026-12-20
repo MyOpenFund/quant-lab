@@ -148,6 +148,7 @@ from quant_lab.study.validate import (
     CONFIRMATORY_LABELS,
     MIN_CONFIRMATORY_NULL_DRAWS,
     check_label,
+    encoder_free_siblings,
     unresolved_encoder,
     validate_study,
 )
@@ -185,6 +186,9 @@ FL_STATISTIC = {
 }
 """What the Freedman-Lane p tests: for quantile sorts the within-period rank coefficient, not the spread."""
 HIGH_POWER = 0.8
+ROBUSTNESS_ALPHA = 0.05
+"""A robustness leg contradicts a plain "yes" at or above this p (the register's 5 % level): a date-shift
+placebo that does not single out the event date, a null post-cutoff side."""
 _CODE = re.compile(r"^\[([A-Za-z0-9_\-]+)\]")
 _PATH = re.compile(r"(?:[A-Za-z]:\\|~/|/)[^\s'\"]*[/\\][^\s'\"]*")
 
@@ -993,8 +997,13 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
       supported (the claim as stated does not hold; none supported is the plain case).
 
     ``confidence`` is ``"<level>: <reasons>"``: ``high`` for a "yes" only when power was computed for
-    every primary test, each is >= 0.8, and the null has at least 200 usable draws (draws run minus
-    missing ones, the fewest over the primary tests: ``usable_null_draws``), else ``moderate``; for a
+    every primary test, each is >= 0.8, the null has at least 200 usable draws (draws run minus
+    missing ones, the fewest over the primary tests: ``usable_null_draws``) and no robustness leg
+    contradicts it, else ``moderate``. A leg contradicts a "yes" (``_contradicting_legs``, each with a
+    ``does_not_show`` sentence; the decision rule is unchanged) when, for a primary test, the date-shift
+    placebo p is >= ``ROBUSTNESS_ALPHA`` (0.05), the post-cutoff side of its encoder split has inference
+    and is null (p >= 0.05) or of the wrong sign, or a declared encoder-free sibling (``encoder_free_siblings``)
+    is not supported (or in no family). For a
     "no", ``moderate`` when power was computed for every primary test and each is >= 0.8, else ``low``
     (a "no" with unknown power cannot tell a missing effect from a weak test); ``low`` for "not enough
     data". When power is missing for a primary test, ``does_not_show`` says so. Every number in the
@@ -1051,10 +1060,12 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
         f"{n_supported} of {n_primary} primary test{'s' if n_primary != 1 else ''} "
         f"{'passes' if n_supported == 1 else 'pass'} the decision rule ({legs})"
     )
+    caveats = _contradicting_legs(spec, result, primary) if not lacking and n_supported == n_primary else []
     if lacking:
         answer, confidence = "not enough data", "low: " + "; ".join(lacking)
     elif n_supported == n_primary:
-        level = "high" if well_powered and draws >= MIN_CONFIRMATORY_NULL_DRAWS else "moderate"
+        high = well_powered and draws >= MIN_CONFIRMATORY_NULL_DRAWS and not caveats
+        level = "high" if high else "moderate"
         answer = "yes"
         confidence = f"{level}: {tally}"
     else:
@@ -1098,6 +1109,7 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                 f"Test {r.test_id} rests on {r.n} periods; with so few, the standard test finds effects too "
                 "often, so the decision also needs the comparison with random text."
             )
+    dns += caveats
     if unknown_power:
         dns.append(
             f"Power was not computed for test(s) {', '.join(unknown_power)}: a negative result there does "
@@ -1139,6 +1151,43 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     if result.ex_post_metadata:
         dns.append(f"Some inputs were read with later knowledge: {', '.join(result.ex_post_metadata)}.")
     return PlainBox(question=question, answer=answer, confidence=confidence, does_not_show=dns)
+
+
+def _contradicting_legs(spec: StudySpec, result: Result, primary: list[TestRecord]) -> list[str]:
+    """Sentences for the robustness legs that contradict a "yes" (each caps its confidence at moderate)."""
+    by_id = {r.test_id: r for r in result.tests}
+    out = []
+    for r in primary:
+        if r.p_placebo is not None and r.p_placebo >= ROBUSTNESS_ALPHA:
+            out.append(
+                f"For test {r.test_id}, the same measure on shifted dates does about as well as on the real "
+                f"dates (chance {r.p_placebo:.2g}, not below {ROBUSTNESS_ALPHA}): the event date is not "
+                "singled out."
+            )
+        s = r.encoder_split
+        if s is not None and s.post.inference and s.post.estimate is not None:
+            sign = 1.0 if r.direction == "positive" else -1.0
+            if sign * s.post.estimate <= 0:
+                out.append(
+                    f"After the encoder's cutoff ({s.cutoff}), test {r.test_id} goes the other way (estimate "
+                    f"{s.post.estimate:.3g} on {s.post.n} {s.unit}): the result may rest on what the encoder "
+                    "read in training."
+                )
+            elif s.post.p is not None and s.post.p >= ROBUSTNESS_ALPHA:
+                out.append(
+                    f"After the encoder's cutoff ({s.cutoff}), test {r.test_id} is not clear (chance "
+                    f"{s.post.p:.2g} on {s.post.n} {s.unit}, not below {ROBUSTNESS_ALPHA}): the result may "
+                    "rest on what the encoder read in training."
+                )
+        for sid in encoder_free_siblings(spec, r.test_id):
+            sib = by_id.get(sid)
+            if sib is not None and (sib.verdict is None or not sib.verdict.supported):
+                why = "is in no family" if sib.verdict is None else "does not pass the decision rule"
+                out.append(
+                    f"Test {sid}, the same question measured without the encoder, {why}: the result of test "
+                    f"{r.test_id} may depend on the encoder."
+                )
+    return out
 
 
 def usable_null_draws(records: list[TestRecord]) -> int | None:

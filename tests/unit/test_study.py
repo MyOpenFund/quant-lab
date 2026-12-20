@@ -969,7 +969,7 @@ def test_confidence_needs_computed_power(result):
     box = plain_box(STUDY, decided(result, True, None), "confirmatory", 500)
     assert box.answer == "yes" and box.confidence.startswith("moderate")
     assert any("Power was not computed" in s and "absence of an effect" in s for s in box.does_not_show)
-    assert plain_box(STUDY, decided(result, True, 0.9), "confirmatory", 500).confidence.startswith("high")
+    assert plain_box(STUDY, _yes(result), "confirmatory", 500).confidence.startswith("high")  # placebo quiet
     no = plain_box(STUDY, decided(result, False, None), "confirmatory", 500)
     assert no.answer == "no" and no.confidence.startswith("low") and "power was not computed" in no.confidence
     assert plain_box(STUDY, decided(result, False, 0.9), "confirmatory", 500).confidence.startswith(
@@ -1208,3 +1208,57 @@ def test_confirmatory_run_refuses_a_straddling_window(tmp_path):
     d["design"]["windows"] = {"fwd": [0, 22]}
     with pytest.raises(QuantLabError, match=r"^\[window_straddles_decision\]"):
         run_study(StudySpec.model_validate(d), panel_catalog(), tmp_path, label="confirmatory", null_draws=200)
+
+
+# --- final review: a plain "yes" against contradicting robustness legs -------------------------------
+
+
+def _yes(result):
+    """A high-confidence "yes": every test supported, power 0.9, 500 usable draws, placebo quiet."""
+    r = decided(result, True, 0.9)
+    for t in r.tests:
+        t.p_placebo = 0.001
+    return r
+
+
+def _split(estimate, p, inference=True):
+    from quant_lab.study.result import EncoderSplit, SplitSide
+
+    side = SplitSide(n=40, n_rows=40, estimate=estimate, p=p if inference else None, inference=inference)
+    return EncoderSplit(encoder="test/encoder", source="vec", cutoff="2024-01-01", cutoff_basis="release_date",
+                        unit="events", min_post=20, share_pre=0.5, pre=side, post=side, notes=[])
+
+
+def test_quiet_robustness_legs_keep_a_high_yes(result):
+    from quant_lab.study.runner import plain_box
+
+    r = _yes(result)
+    r.tests[0].encoder_split = _split(0.4, 0.001)
+    box = plain_box(STUDY, r, "confirmatory", 500)
+    assert box.answer == "yes" and box.confidence.startswith("high")
+
+
+@pytest.mark.parametrize("leg", ["placebo", "post_null", "post_sign", "sibling"])
+def test_a_contradicting_robustness_leg_caps_a_yes_at_moderate(result, leg):
+    from quant_lab.study.runner import plain_box
+
+    r = _yes(result)
+    t_emb = next(t for t in r.tests if t.test_id == "t_emb")  # the primary test
+    t_emb.encoder_split = _split(0.4, 0.001)
+    if leg == "placebo":
+        t_emb.p_placebo = 0.3
+        want = "shifted dates"
+    elif leg == "post_null":
+        t_emb.encoder_split = _split(0.4, 0.3)
+        want = "After the encoder's cutoff"
+    elif leg == "post_sign":
+        t_emb.encoder_split = _split(-0.2, 0.01)
+        want = "After the encoder's cutoff"
+    else:
+        sibling = next(t for t in r.tests if t.test_id == "t_terms")
+        sibling.verdict = sibling.verdict.model_copy(update={"supported": False, "reason": "null"})
+        want = "without the encoder"
+    box = plain_box(STUDY, r, "confirmatory", 500)
+    assert box.answer == "yes"  # the decision rule is unchanged
+    assert box.confidence.startswith("moderate")
+    assert any(want in s and "t_emb" in s for s in box.does_not_show)
