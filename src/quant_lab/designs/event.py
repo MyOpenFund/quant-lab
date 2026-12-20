@@ -12,6 +12,12 @@ target series' sessions:
   ``observed_at``, e.g. 15:30 New York for a yield) is strictly after ``t``. A session with no row gets
   the series' most common local observation time on that date, in the calendar's time zone, so a
   missing row is still placed correctly across DST changes (and then counted as a missing target).
+  The observation instants must increase strictly from session to session and each must fall on its
+  valid date in the calendar's time zone; otherwise ``[bad_series]`` (a silent misalignment is worse).
+- With ``"close_to_close"`` on a series observed intraday (``observed_at`` before the close), an event
+  after its post row's observation instant is measured by a change that precedes it: a
+  ``QuantLabWarning`` ``[observation_before_event]`` is emitted and the event ids are listed in
+  ``meta["observation_before_event"]`` (rows are kept; use ``event_time_aware`` for such series).
 - ``non_trading_day``: when the local date of ``t`` is not a session, ``"next"`` keeps the alignment
   above (the next session) and ``"drop"`` drops the event (``non_trading_day``).
 
@@ -32,7 +38,12 @@ as ``edge``. Trimming applies to these retrospective studies only; panels use av
 
 Drops, in this order of precedence: ``non_trading_day``; ``edge`` (a target's span with the trim, or a
 series control's span, leaves its series, or the calendar has no session for it); ``missing_target``
-(a NaN target); ``missing_control``; ``measure_nan``. Nothing is ever filled with zero.
+(a NaN target); ``prior_same_row`` (a prior-event control whose prior post row is at or after the
+event's own post row on that series: the control would repeat the target); ``missing_control``;
+``measure_nan``. Nothing is ever filled with zero.
+
+Target vintage: targets read the latest version known at ``as_of`` (``meta["target_vintage"]``);
+series controls read the versions known at ``t``.
 
 Columns of ``df``: ``event_id``, ``event_type``, ``entity``, ``event_time``, ``aligned_at``,
 ``pre_row_date`` and ``post_row_date`` (of the first target; with several targets, the others add
@@ -41,6 +52,7 @@ Columns of ``df``: ``event_id``, ``event_type``, ``entity``, ``event_time``, ``a
 
 from __future__ import annotations
 
+import warnings
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -53,6 +65,7 @@ import pandas as pd
 from quant_lab.data.records import Event
 from quant_lab.designs._common import (
     NAN,
+    TARGET_VINTAGE,
     AttrControl,
     Control,
     DesignFrame,
@@ -68,9 +81,8 @@ from quant_lab.designs._common import (
     check_events,
     check_measures,
     compute_measures,
-    values_known_at,
 )
-from quant_lab.errors import QuantLabError
+from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
@@ -134,7 +146,22 @@ class EventDesign:
                     out.append(pd.Timestamp(o).tz_convert("UTC"))
                 else:
                     out.append(pd.Timestamp(datetime.combine(d, fallback, tzinfo=cal.tz)).tz_convert("UTC"))
-            cache[key] = (ss, np.array([x.value for x in out], dtype=np.int64))
+            for d, o in zip(ss.sessions, ss.observed, strict=True):
+                if o is not None and not pd.isna(o) and pd.Timestamp(o).tz_convert(cal.tz).date() != d:
+                    raise QuantLabError(
+                        "bad_series",
+                        f"observed_at {pd.Timestamp(o).isoformat()} is not on its valid date {d} "
+                        f"in {cal.tz.key}: event-time-aware alignment needs same-day observations",
+                    )
+            values = np.array([x.value for x in out], dtype=np.int64)
+            if len(values) > 1 and not (np.diff(values) > 0).all():
+                bad = int(np.argmin(np.diff(values) > 0))
+                raise QuantLabError(
+                    "bad_series",
+                    f"observation instants do not increase strictly between sessions {ss.sessions[bad]} "
+                    f"and {ss.sessions[bad + 1]}",
+                )
+            cache[key] = (ss, values)
         return cache[key][1]
 
     def _post_index(self, ss: SessionSeries, t: datetime, cal: TradingCalendar, cache: dict) -> int | None:
@@ -190,6 +217,7 @@ class EventDesign:
         out_rows: list[dict[str, Any]] = []
         diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
         names = list(targets)
+        early: list[str] = []
 
         for e in evs:
             t = e.event_time + self.post_after
@@ -224,8 +252,16 @@ class EventDesign:
             if edge:
                 drops.add("edge", e.event_id)
                 continue
+            if self.align == "close_to_close":
+                for col in targets:
+                    ss, idx = placed[col]
+                    obs = ss.observed[idx]
+                    if obs is not None and not pd.isna(obs) and pd.Timestamp(obs) <= pd.Timestamp(t):
+                        early.append(e.event_id)
+                        break
 
             row: dict[str, Any] = {}
+            same_row = False
             for col, spec in targets.items():
                 ss, idx = placed[col]
                 row[col] = spec.fn(ss.values, idx)
@@ -238,12 +274,14 @@ class EventDesign:
                     row[col] = c.value(e)
                 elif isinstance(c, TargetSpec):
                     ss, idx = placed[col]
-                    known = values_known_at(
-                        reader.raw(c.source, c.series_id), ss, c.series_id, c.entity_for(e), t
-                    )
+                    known = reader.known_values(c.source, c.series_id, c.entity_for(e), ss, t)
                     row[col] = c.fn(known, idx)
                 else:
-                    row[col] = self._prior_value(view, reader, cal, cache, priors, c, e, t)
+                    row[col], why = self._prior_value(view, reader, cal, cache, priors, c, e, t)
+                    same_row = same_row or why == "prior_same_row"
+            if same_row:
+                drops.add("prior_same_row", e.event_id)
+                continue
             if any(np.isnan(row[c]) for c in cs):
                 drops.add("missing_control", e.event_id)
                 continue
@@ -296,7 +334,18 @@ class EventDesign:
             "calendar": self.calendar,
             "n_events": len(evs),
             "off_calendar_rows": reader.off_calendar(),
+            "target_vintage": TARGET_VINTAGE,
+            "observation_before_event": early,
         }
+        if early:
+            warnings.warn(
+                QuantLabWarning(
+                    f"[observation_before_event] {len(early)} event(s) fall after their post row's "
+                    f"observation instant (close_to_close on an intraday-observed series): the measured "
+                    f"change precedes the event; consider event_time_aware ({early[:5]})"
+                ),
+                stacklevel=2,
+            )
         return DesignFrame(df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta)
 
     def _prior_value(
@@ -309,19 +358,24 @@ class EventDesign:
         c: PriorEventControl,
         e: Event,
         t: datetime,
-    ) -> float:
+    ) -> tuple[float, str | None]:
+        """(value, None), or (NaN, "prior_same_row") when the prior event's post row is not strictly
+        before the event's own post row on the control's series."""
         key = (c.source, c.prior_type)
         if key not in priors:
             priors[key] = view.events(c.source, c.prior_type)
         earlier = [p for p in priors[key] if p.event_time < e.event_time and event_known_at(p) <= t]
         if not earlier:
-            return NAN
+            return NAN, None
         p = max(earlier, key=lambda x: (x.event_time, x.event_id))
         spec = c.target
         entity = spec.entity_for(e)
         ss = reader.sessions(spec.source, spec.series_id, entity)
         idx = self._post_index(ss, p.event_time + self.post_after, cal, cache)
-        if idx is None:
-            return NAN
-        known = values_known_at(reader.raw(spec.source, spec.series_id), ss, spec.series_id, entity, t)
-        return spec.fn(known, idx)
+        own = self._post_index(ss, t, cal, cache)
+        if idx is None or own is None:
+            return NAN, None
+        if idx >= own:
+            return NAN, "prior_same_row"
+        known = reader.known_values(spec.source, spec.series_id, entity, ss, t)
+        return spec.fn(known, idx), None

@@ -31,6 +31,10 @@ __all__ = [
 ]
 
 BASE_DROP_KEYS = ("edge", "missing_target", "non_trading_day")
+
+TARGET_VINTAGE = "latest_known_at_as_of"
+"""Which version of a target series the designs read: the latest version known at the view's
+``as_of`` (revisions published before ``as_of`` are used). A first-print option is future work."""
 """Always present in ``DesignFrame.dropped``; other keys appear only when their count is positive."""
 
 NAN = float("nan")
@@ -122,8 +126,9 @@ class PriorEventControl:
     The prior event is read through the view (``view.events(source, prior_type)``): the latest one with
     ``event_time`` strictly before the row's event and known (``event_known_at``) by the row's aligned
     instant. No such event, or a missing value, is a missing control. Series values are those known at
-    the row's aligned instant. A prior event placed on the same post row as the event itself gives the
-    same session change as the target: declare a ``post_after`` or a target that separates them.
+    the row's aligned instant. When the prior event's post row is at or after the event's own post row
+    on the control's series (a same-day statement and event under ``close_to_close``), the control would
+    repeat the target: the row is dropped under ``prior_same_row``, whatever the series' timestamps.
     """
 
     source: str
@@ -151,8 +156,9 @@ class DesignFrame:
 
     - ``df``: one row per kept event (columns documented by each design);
     - ``dropped``: counts by reason. ``"edge"``, ``"missing_target"`` and ``"non_trading_day"`` are always
-      present; ``"missing_control"``, ``"measure_nan"``, ``"not_in_universe"`` and
-      ``"universe_missing"`` appear only when positive. A dropped row is never filled (with zero or
+      present; ``"missing_control"``, ``"measure_nan"``, ``"prior_same_row"``, ``"not_in_universe"``,
+      ``"universe_missing"``, ``"no_series"``, ``"series_ended"`` and ``"low_benchmark_coverage"``
+      appear only when positive. A dropped row is never filled (with zero or
       anything else);
     - ``dropped_ids``: the event ids behind each positive count, in input order;
     - ``diagnostics``: ``{event_id: {measure column: what the measure recorded}}`` for kept rows whose
@@ -289,12 +295,13 @@ class SessionSeries:
     values: np.ndarray
     observed: list[pd.Timestamp | None]
     off_calendar: int
+    _pos: dict[date, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_pos", {d: i for i, d in enumerate(self.sessions)})
 
     def index(self, d: date) -> int | None:
-        pos = int(np.searchsorted(np.array(self.sessions, dtype="datetime64[D]"), np.datetime64(d, "D")))
-        if pos < len(self.sessions) and self.sessions[pos] == d:
-            return pos
-        return None
+        return self._pos.get(d)
 
     def __len__(self) -> int:
         return len(self.sessions)
@@ -327,16 +334,6 @@ def session_series(
     return SessionSeries(sessions, values, observed, off)
 
 
-def values_known_at(
-    frame: SeriesFrame, ss: SessionSeries, series_id: str, entity: str, t: datetime
-) -> np.ndarray:
-    """``ss``'s sessions with the values known at ``t`` (latest version known then; NaN if none)."""
-    known = frame.asof(t).df
-    known = known[(known["series_id"] == series_id) & (known["entity"] == entity)]
-    lookup = dict(zip(known["valid_date"], known["value"], strict=True))
-    return np.array([lookup.get(d, NAN) for d in ss.sessions], dtype=float)
-
-
 class SeriesReader:
     """Reads tables through the view once and caches them (latest version known at ``as_of``)."""
 
@@ -346,6 +343,21 @@ class SeriesReader:
         self._raw: dict[tuple[str, str], SeriesFrame] = {}
         self._latest: dict[tuple[str, str], SeriesFrame] = {}
         self._sessions: dict[tuple[str, str, str], SessionSeries] = {}
+        self._known: dict[tuple[str, str, Any], dict[tuple[str, date], float]] = {}
+
+    def known_values(
+        self, source: str, series_id: str, entity: str, ss: SessionSeries, t: datetime
+    ) -> np.ndarray:
+        """``ss``'s sessions with the values known at ``t`` (inclusive), cached per (table, instant)."""
+        key = (source, series_id, pd.Timestamp(t))
+        if key not in self._known:
+            known = self.raw(source, series_id).asof(t).df
+            known = known[known["series_id"] == series_id]
+            self._known[key] = dict(
+                zip(zip(known["entity"], known["valid_date"], strict=True), known["value"], strict=True)
+            )
+        lookup = self._known[key]
+        return np.array([lookup.get((entity, d), NAN) for d in ss.sessions], dtype=float)
 
     def raw(self, source: str, series_id: str) -> SeriesFrame:
         key = (source, series_id)

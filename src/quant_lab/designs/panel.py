@@ -2,28 +2,42 @@
 
 ``PanelDesign(windows, period="month", min_entities=10, universe=...)``:
 
-- each document event (a filing, a report) gets its row date from availability, never from trimming:
-  ``availability.first_tradable_session(event_known_at(e))`` (default ``AvailabilityRule()``: XNYS,
-  16:00 New York cutoff, so an after-hours or weekend document moves to the next session, DST handled
-  by the calendar's time zone);
+- **Row date and decision instant.** Each document event (a filing, a report) gets its row date ``d``
+  from availability, never from trimming: ``availability.first_tradable_session(event_known_at(e))``
+  (default ``AvailabilityRule()``: XNYS, 16:00 New York cutoff, so an after-hours or weekend document
+  moves to the next session, DST handled by the calendar's time zone). The row's **decision instant**
+  is the rule's effective cutoff on ``d``: ``min(cutoff_local on d, close of d)``. Universe membership
+  and series controls are read as known **strictly before** that instant (a membership change stamped
+  exactly at the cutoff, or after an early cutoff, is not used on ``d``; a bar published in the evening
+  after an after-hours document is available for the next session's decision).
 - ``windows = {name: (a, b)}``: sessions ``a..b`` after the row date, inclusive (``(2, 127)`` skips the
   first session and covers about six months; a pre-event placebo window such as ``(-5, -1)`` is
-  declared the same way);
-- the target series (``targets``: one ``TargetSpec`` without ``fn``) is a total return index per entity,
-  read through the view (latest version known at ``as_of``). Its log is taken; a non-positive level is a
-  missing value;
-- **abnormal return** of window ``(a, b)`` = the entity's log total return over the window minus the
-  equal-weighted mean of the same log return over the point-in-time universe at the row date. Members
-  without a full window of values are left out of the mean (``n_universe_<window>`` counts the members
-  used); a row whose universe has no usable member is dropped as ``universe_missing``;
+  declared the same way). The window's log return is ``log TR[d+b] - log TR[d+a-1]``.
+- The target series (``targets``: one ``TargetSpec`` without ``fn``) is a total return index per entity,
+  read through the view: the latest version known at ``as_of`` (``meta["target_vintage"]``; a
+  first-print option is future work). Its log is taken; a non-positive level is a missing value.
+- **Abnormal return** of a window = the entity's log total return minus the equal-weighted mean of the
+  same log return over the point-in-time universe at ``d``. Benchmark members:
+
+  - a member whose series ends inside the window (delisted, merged) while the data goes on is, with
+    ``delisted_member="to_cash"`` (default), compounded up to its last observation in the window and
+    held as cash afterwards (zero log return); with ``"exclude"`` it is left out. Open data usually
+    lacks delisting returns, so the last observed price stands in for the exit price. Either way the
+    member is counted in ``meta["benchmark_truncated"]`` per (row date, window);
+  - a member with no observation at the window's start, or a missing value at its end while its series
+    continues, is left out (missing data is not a delisting);
+  - ``n_members`` is the point-in-time member count at ``d`` and ``n_universe_<w>`` the members used for
+    window ``w``. Coverage ``n_universe_<w> / n_members`` below ``min_benchmark_coverage`` (default 0.0)
+    drops the row as ``low_benchmark_coverage``; no usable member drops it as ``universe_missing``.
+
 - ``universe`` names a table (in ``universe_source``, default the target's source) with one row per
   (entity, valid_date): ``value > 0`` means a member from that date on, ``value <= 0`` means not a
-  member. Membership at row date ``d`` is each entity's latest row with ``valid_date <= d``, as known at
-  the close of ``d`` (no survivorship: an entity added later, or a membership change published later,
-  is not used). A system-knowledge universe table is read latest (the view discloses it in
-  ``ex_post_metadata``), still by ``valid_date``;
-- ``require_member`` (default ``True``): a document whose entity is not a member at its row date is
-  dropped as ``not_in_universe``;
+  member. Membership at ``d`` is each entity's latest row with ``valid_date <= d`` among the versions
+  known before the decision instant (no survivorship: an entity added later, or a membership change
+  published later, is not used). A system-knowledge universe table is read latest (the view discloses
+  it in ``ex_post_metadata``), still by ``valid_date``.
+- ``require_member`` (default ``True``): a document whose entity is not a member at ``d`` is dropped as
+  ``not_in_universe``.
 - ``period`` (``"week"``, ``"month"``, ``"quarter"`` or ``"year"``) labels each row's cross-section;
   ``min_entities`` is recorded, and the periods with fewer rows are listed in
   ``meta["periods_below_min_entities"]``: rows are kept, the cross-sectional estimators skip and count
@@ -31,16 +45,20 @@
 
 ``rows(view, events, measures, targets, controls)``: ``events`` is a list of ``Event`` (each known at
 ``as_of``) or an event source name, read through the view with ``event_type``. Controls are
-``AttrControl`` or series ``TargetSpec`` (ending before the row date, computed from the versions known at
-the document's known_at). Measures go through ``bind_measure`` with a diagnostics sink.
+``AttrControl`` or series ``TargetSpec`` (ending before the row date, read as known before the decision
+instant). Measures go through ``bind_measure`` with a diagnostics sink.
 
-Drops: ``edge`` (a window or a series control leaves the entity's series, or the calendar has no session
-for the row), ``missing_target`` (a missing value inside a window), ``not_in_universe``,
-``universe_missing``, ``missing_control``, ``measure_nan``; ``non_trading_day`` is always 0 (availability
-maps every instant to a session). Nothing is ever filled with zero.
+Drops, in this order: ``not_in_universe``; ``no_series`` (the entity has no total-return row at all);
+``edge`` (a window or a series control leaves the data: before the entity's first observation, past
+the last session any entity has, or the calendar has no session for the row); ``series_ended`` (the
+entity's own series ends before a window does while the data goes on); ``missing_target`` (a missing
+value at a window endpoint); ``universe_missing``; ``low_benchmark_coverage``; ``missing_control``;
+``measure_nan``. ``non_trading_day`` is always 0 (availability maps every instant to a session).
+Nothing is ever filled with zero.
 
-Columns of ``df``: ``event_id``, ``event_type``, ``entity``, ``known_at``, ``row_date``, ``period``; per
-window ``<w>`` (abnormal), ``raw_<w>``, ``bench_<w>``, ``n_universe_<w>``; then controls and measures.
+Columns of ``df``: ``event_id``, ``event_type``, ``entity``, ``known_at``, ``row_date``, ``decision_at``,
+``period``, ``n_members``; per window ``<w>`` (abnormal), ``raw_<w>``, ``bench_<w>``, ``n_universe_<w>``;
+then controls and measures.
 """
 
 from __future__ import annotations
@@ -48,8 +66,8 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from datetime import date
-from typing import Any
+from datetime import UTC, date, datetime
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -57,6 +75,7 @@ import pandas as pd
 from quant_lab.data.records import Event
 from quant_lab.data.series import SeriesFrame
 from quant_lab.designs._common import (
+    TARGET_VINTAGE,
     AttrControl,
     Control,
     DesignFrame,
@@ -71,18 +90,63 @@ from quant_lab.designs._common import (
     check_events,
     check_measures,
     compute_measures,
-    values_known_at,
 )
-from quant_lab.designs.targets import Target, window_change
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
 
-__all__ = ["PERIODS", "PanelDesign"]
+__all__ = ["DELISTED_MEMBER", "PERIODS", "PanelDesign", "decision_instant"]
 
 PERIODS = {"week": "W", "month": "M", "quarter": "Q", "year": "Y"}
+DELISTED_MEMBER = ("to_cash", "exclude")
+_JUST_BEFORE = pd.Timedelta(1, "ns")
+
+
+def decision_instant(rule: AvailabilityRule, d: date) -> datetime:
+    """The rule's effective cutoff on session ``d``: ``min(cutoff_local on d, close of d)``, in UTC."""
+    cal = TradingCalendar(rule.calendar)
+    cutoff = datetime.combine(d, rule.cutoff_local, tzinfo=cal.tz).astimezone(UTC)
+    return min(cutoff, cal.close_utc(d))
+
+
+@dataclass(frozen=True)
+class _Panel:
+    """Log total returns of every entity on one session grid (NaN where an entity has no value)."""
+
+    sessions: list[date]
+    pos: dict[date, int]
+    logs: dict[str, np.ndarray]
+    first: dict[str, int]
+    last: dict[str, int]
+    off_calendar: int
+
+
+def _panel(frame: SeriesFrame, series_id: str, cal: TradingCalendar) -> _Panel:
+    df = frame.df
+    df = df[df["series_id"] == series_id]
+    if df.empty:
+        return _Panel([], {}, {}, {}, {}, 0)
+    sessions = cal.sessions_in_range(min(df["valid_date"]), max(df["valid_date"]))
+    pos = {d: i for i, d in enumerate(sessions)}
+    logs: dict[str, np.ndarray] = {}
+    first: dict[str, int] = {}
+    last: dict[str, int] = {}
+    off = 0
+    for entity, sub in df.groupby("entity", sort=True):
+        arr = np.full(len(sessions), np.nan)
+        idx = [pos.get(d) for d in sub["valid_date"]]
+        keep = np.array([i is not None for i in idx], dtype=bool)
+        on = [i for i in idx if i is not None]
+        off += len(idx) - len(on)
+        vals = sub["value"].to_numpy(dtype=float)[keep]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            arr[on] = np.where(vals > 0, np.log(np.where(vals > 0, vals, 1.0)), np.nan)
+        logs[str(entity)] = arr
+        if on:
+            first[str(entity)], last[str(entity)] = min(on), max(on)
+    return _Panel(sessions, pos, logs, first, last, off)
 
 
 @dataclass(frozen=True)
@@ -98,6 +162,8 @@ class PanelDesign:
     availability: AvailabilityRule = field(default_factory=AvailabilityRule)
     require_member: bool = True
     event_type: str | None = None
+    delisted_member: Literal["to_cash", "exclude"] = "to_cash"
+    min_benchmark_coverage: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.windows, Mapping) or not self.windows:
@@ -134,20 +200,42 @@ class PanelDesign:
             raise bad_design("availability must be an AvailabilityRule")
         if not isinstance(self.require_member, bool):
             raise bad_design("require_member must be a bool")
+        if self.delisted_member not in DELISTED_MEMBER:
+            raise bad_design(
+                f"delisted_member must be one of {DELISTED_MEMBER}, got {self.delisted_member!r}"
+            )
+        cov = self.min_benchmark_coverage
+        if isinstance(cov, bool) or not isinstance(cov, int | float) or not 0.0 <= cov <= 1.0:
+            raise bad_design(f"min_benchmark_coverage must be in [0, 1], got {cov!r}")
 
     # --- membership ------------------------------------------------------------------------------
 
-    def _members(self, frame: SeriesFrame, system_knowledge: bool, d: date, cal: TradingCalendar) -> set[str]:
+    def _members(self, frame: SeriesFrame, system_knowledge: bool, d: date, decision: datetime) -> set[str]:
         if system_knowledge:
             top = frame.max_known_at()
             known = frame.asof(top).df if top is not None else frame.df
         else:
-            known = frame.asof(cal.close_utc(d)).df
+            known = frame.asof(pd.Timestamp(decision) - _JUST_BEFORE).df
         known = known[(known["series_id"] == self.universe) & (known["valid_date"] <= d)]
         if known.empty:
             return set()
         latest = known.sort_values("valid_date", kind="stable").groupby("entity", sort=False).tail(1)
         return {str(e) for e, v in zip(latest["entity"], latest["value"], strict=True) if v > 0}
+
+    # --- benchmark -------------------------------------------------------------------------------
+
+    def _member_return(self, p: _Panel, m: str, s0: int, end: int) -> tuple[float, bool]:
+        """(log return or NaN, truncated by the end of the member's series)."""
+        lv = p.logs.get(m)
+        if lv is None or m not in p.first or s0 < p.first[m] or s0 > p.last[m] or not np.isfinite(lv[s0]):
+            return np.nan, False
+        if end <= p.last[m]:
+            return lv[end] - lv[s0], False
+        if self.delisted_member == "exclude":
+            return np.nan, True
+        tail = lv[s0 : p.last[m] + 1]
+        k = int(np.flatnonzero(np.isfinite(tail))[-1])
+        return tail[k] - lv[s0], True
 
     # --- rows ------------------------------------------------------------------------------------
 
@@ -172,24 +260,34 @@ class PanelDesign:
         ms = check_measures(measures)
         cs = check_controls(controls, prior_allowed=False)
         win_cols = [c for w in self.windows for c in (w, f"raw_{w}", f"bench_{w}", f"n_universe_{w}")]
-        check_columns(win_cols, cs, ms)
+        check_columns(["n_members", *win_cols], cs, ms)
 
         cal = TradingCalendar(self.availability.calendar)
         reader = SeriesReader(view, cal)
         usrc = self.universe_source or tr.source
         u_raw = reader.raw(usrc, self.universe)
         system_knowledge = f"{usrc}:{self.universe}" in view.ex_post_metadata
-        wins: dict[str, Target] = {w: window_change(a, b) for w, (a, b) in self.windows.items()}
-        members_cache: dict[date, set[str]] = {}
-        logs: dict[str, tuple[SessionSeries, np.ndarray]] = {}
+        p = _panel(reader.latest(tr.source, tr.series_id), tr.series_id, cal)
+        n_grid = len(p.sessions)
 
-        def log_series(entity: str) -> tuple[SessionSeries, np.ndarray]:
-            if entity not in logs:
-                ss = reader.sessions(tr.source, tr.series_id, entity)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    lv = np.where(ss.values > 0, np.log(np.where(ss.values > 0, ss.values, 1.0)), np.nan)
-                logs[entity] = (ss, lv)
-            return logs[entity]
+        members_cache: dict[date, frozenset[str]] = {}
+        bench_cache: dict[tuple[date, str], tuple[float, int]] = {}
+        truncated: list[dict[str, Any]] = []
+
+        def benchmark(d: date, w: str, i: int, members: frozenset[str]) -> tuple[float, int]:
+            key = (d, w)
+            if key not in bench_cache:
+                a, b = self.windows[w]
+                vals, cut = [], 0
+                for m in sorted(members):
+                    v, was_cut = self._member_return(p, m, i + a - 1, i + b)
+                    cut += was_cut
+                    if np.isfinite(v):
+                        vals.append(v)
+                if cut:
+                    truncated.append({"row_date": d.isoformat(), "window": w, "members": cut})
+                bench_cache[key] = (float(np.mean(vals)) if vals else np.nan, len(vals))
+            return bench_cache[key]
 
         drops = Drops()
         out_rows: list[dict[str, Any]] = []
@@ -198,71 +296,77 @@ class PanelDesign:
             known_at = event_known_at(e)
             try:
                 d = self.availability.first_tradable_session(known_at)
+                decision = decision_instant(self.availability, d)
             except QuantLabError as err:
                 if err.code != "calendar_out_of_range":
                     raise
                 drops.add("edge", e.event_id)
                 continue
             if d not in members_cache:
-                members_cache[d] = self._members(u_raw, system_knowledge, d, cal)
+                members_cache[d] = frozenset(self._members(u_raw, system_knowledge, d, decision))
             members = members_cache[d]
             entity = e.entity.value
             if self.require_member and entity not in members:
                 drops.add("not_in_universe", e.event_id)
                 continue
+            if entity not in p.first:
+                drops.add("no_series", e.event_id)
+                continue
 
-            ss, lv = log_series(entity)
-            idx = ss.index(d)
-            edge = idx is None or not all(t.in_range(len(ss), idx) for t in wins.values())
+            i = p.pos.get(d)
+            reason = None if i is not None else "edge"
+            if reason is None:
+                for a, b in self.windows.values():
+                    s0, end = i + a - 1, i + b
+                    if s0 < p.first[entity] or s0 < 0 or end >= n_grid:
+                        reason = "edge"
+                        break
+                    if end > p.last[entity]:
+                        reason = "series_ended"
             placed: dict[str, tuple[SessionSeries, int]] = {}
-            if not edge:
+            if reason is None:
                 for col, c in cs.items():
                     if isinstance(c, TargetSpec):
                         css = reader.sessions(c.source, c.series_id, c.entity_for(e))
                         cidx = css.index(d)
                         if cidx is None or not c.fn.in_range(len(css), cidx):
-                            edge = True
+                            reason = "edge"
                             break
                         placed[col] = (css, cidx)
-            if edge:
-                drops.add("edge", e.event_id)
+            if reason is not None:
+                drops.add(reason, e.event_id)
                 continue
 
-            raw = {w: t(lv, idx) for w, t in wins.items()}
-            if any(np.isnan(v) for v in raw.values()):
+            lv = p.logs[entity]
+            raw = {w: lv[i + b] - lv[i + a - 1] for w, (a, b) in self.windows.items()}
+            if any(not np.isfinite(v) for v in raw.values()):
                 drops.add("missing_target", e.event_id)
                 continue
 
-            row: dict[str, Any] = {}
-            empty = False
-            for w, t in wins.items():
-                vals = []
-                for m in sorted(members):
-                    mss, mlv = log_series(m)
-                    midx = mss.index(d)
-                    v = t(mlv, midx) if midx is not None else np.nan
-                    if np.isfinite(v):
-                        vals.append(v)
-                if not vals:
-                    empty = True
+            row: dict[str, Any] = {"n_members": len(members)}
+            for w in self.windows:
+                bench, used = benchmark(d, w, i, members)
+                if used == 0:
+                    reason = "universe_missing"
                     break
-                bench = float(np.mean(vals))
+                if used / max(len(members), 1) < self.min_benchmark_coverage:
+                    reason = "low_benchmark_coverage"
+                    break
                 row[w] = raw[w] - bench
                 row[f"raw_{w}"] = raw[w]
                 row[f"bench_{w}"] = bench
-                row[f"n_universe_{w}"] = len(vals)
-            if empty:
-                drops.add("universe_missing", e.event_id)
+                row[f"n_universe_{w}"] = used
+            if reason is not None:
+                drops.add(reason, e.event_id)
                 continue
 
+            just_before = pd.Timestamp(decision) - _JUST_BEFORE
             for col, c in cs.items():
                 if isinstance(c, AttrControl):
                     row[col] = c.value(e)
                 else:
                     css, cidx = placed[col]
-                    known = values_known_at(
-                        reader.raw(c.source, c.series_id), css, c.series_id, c.entity_for(e), known_at
-                    )
+                    known = reader.known_values(c.source, c.series_id, c.entity_for(e), css, just_before)
                     row[col] = c.fn(known, cidx)
             if any(np.isnan(row[c]) for c in cs):
                 drops.add("missing_control", e.event_id)
@@ -282,12 +386,16 @@ class PanelDesign:
                     "entity": entity,
                     "known_at": pd.Timestamp(known_at),
                     "row_date": d,
+                    "decision_at": pd.Timestamp(decision),
                     "period": str(pd.Period(d, freq=PERIODS[self.period])),
                     **row,
                 }
             )
 
-        columns = ["event_id", "event_type", "entity", "known_at", "row_date", "period", *win_cols, *cs, *ms]
+        columns = [
+            "event_id", "event_type", "entity", "known_at", "row_date", "decision_at", "period", "n_members",
+            *win_cols, *cs, *ms,
+        ]  # fmt: skip
         df = pd.DataFrame(out_rows, columns=columns)
         counts = Counter(df["period"])
         meta = {
@@ -295,16 +403,20 @@ class PanelDesign:
             "windows": {w: list(v) for w, v in self.windows.items()},
             "period": self.period,
             "min_entities": self.min_entities,
-            "periods_below_min_entities": sorted(p for p, n in counts.items() if n < self.min_entities),
+            "periods_below_min_entities": sorted(q for q, n in counts.items() if n < self.min_entities),
             "universe": f"{usrc}:{self.universe}",
             "universe_role": "system_knowledge" if system_knowledge else "observations",
             "require_member": self.require_member,
+            "delisted_member": self.delisted_member,
+            "min_benchmark_coverage": self.min_benchmark_coverage,
+            "benchmark_truncated": truncated,
             "availability": {
                 "calendar": self.availability.calendar,
                 "cutoff_local": self.availability.cutoff_local.isoformat(),
                 "lag_sessions": self.availability.lag_sessions,
             },
+            "target_vintage": TARGET_VINTAGE,
             "n_events": len(evs),
-            "off_calendar_rows": reader.off_calendar(),
+            "off_calendar_rows": {f"{tr.source}:{tr.series_id}": p.off_calendar, **reader.off_calendar()},
         }
         return DesignFrame(df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta)
