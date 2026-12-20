@@ -157,7 +157,8 @@ pipeline.
    case), is `clean`
    (`[dryrun_suspect]`), was made on this analysis and this pre-registration (`[dryrun_hash_mismatch]`),
    with criteria no weaker than the defaults, the registered expected n and the study's seed
-   (`[dryrun_weakened]`);
+   (`[dryrun_weakened]`). The snapshot the dry run read is recorded next to the run's; when they differ
+   (the data changed after the dry run) the gate and the result warn (`[dryrun_other_snapshot]`);
 5. the null has at least 200 draws (`[null_too_small]`);
 6. a prospective arm, when declared, holds only events known after the registration commit
    (`[prospective_violation]`);

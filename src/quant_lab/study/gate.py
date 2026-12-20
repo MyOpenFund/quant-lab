@@ -56,8 +56,10 @@ The label is ``prospective`` when the arm is enabled, passed and everything is p
 ordering checkable by others). Git runs with every ``GIT_*`` variable removed from its environment, so
 the gate cannot be pointed at another repository or index. ``GateResult`` records the
 registration commit's sha and committer time, the dry run's commit sha and committer time, the remote
-branch, the snapshot id, the dry run's file hash and the limits sentence (``LIMITS``) that every
-confirmatory report prints: the gate proves ordering, not ignorance. Paths in it are relative to the
+branch, the snapshot id, the snapshot id the dry run read (``dryrun_snapshot_id``; a different one is
+warned, ``[dryrun_other_snapshot]``: the data changed after the dry run), the dry run's file hash and
+the limits sentence (``LIMITS``) that every confirmatory report prints: the gate proves ordering, not
+ignorance. Paths in it are relative to the
 work tree (POSIX).
 
 **Intended workflow.** Write the study and the pre-registration, run ``dry_run_prereg``, commit
@@ -73,13 +75,14 @@ import json
 import math
 import os
 import subprocess
+import warnings
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from quant_lab.data.snapshot import DataSnapshot, verify_snapshot
-from quant_lab.errors import QuantLabError
+from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.measures import get_measure
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
@@ -114,6 +117,7 @@ class GateResult:
     dryrun_commit_sha: str
     dryrun_commit_time: datetime
     null_draws: int
+    dryrun_snapshot_id: str | None = None
     prospective: dict[str, Any] = field(default_factory=dict)
     anchors: list[dict[str, Any]] = field(default_factory=list)
     limits: str = LIMITS
@@ -202,7 +206,7 @@ def _remote_branch(top: Path, sha: str) -> str | None:
 
 def _check_dryrun(
     top: Path, path: Path, spec: StudySpec, prereg: Prereg, allow_unpushed: bool, registered_at: datetime
-) -> tuple[str, str, str | None, str, datetime]:
+) -> tuple[str, str, str | None, str, datetime, str | None]:
     if not path.is_file():
         raise QuantLabError("dryrun_missing", f"no dry-run file {path.name!r}: run the dry run and commit it")
     rel = _relative(top, path)
@@ -257,7 +261,8 @@ def _check_dryrun(
     weak = _weakened(body, spec, prereg)
     if weak:
         raise QuantLabError("dryrun_weakened", "the dry run is weaker than the defaults: " + "; ".join(weak))
-    return rel, hashlib.sha256(raw).hexdigest(), branch, last[0], last[1]
+    snap = body.get("snapshot_id")
+    return rel, hashlib.sha256(raw).hexdigest(), branch, last[0], last[1], snap if isinstance(snap, str) else None
 
 
 _AT_LEAST = ("null_draws", "lookahead_instants", "placebo_alpha")
@@ -393,9 +398,17 @@ def check_gate(
             f"the registration commit ({at.isoformat()}) is not before the data snapshot ({created.isoformat()})",
         )
     verify_snapshot(snapshot, catalog)
-    dry_rel, dry_hash, dry_branch, dry_sha, dry_at = _check_dryrun(
+    dry_rel, dry_hash, dry_branch, dry_sha, dry_at, dry_snapshot = _check_dryrun(
         top, Path(dryrun_path), spec, prereg, allow_unpushed, at
     )
+    if dry_snapshot != snapshot.snapshot_id:
+        warnings.warn(
+            QuantLabWarning(
+                f"[dryrun_other_snapshot] the dry run read snapshot {str(dry_snapshot)[:12]}, the run reads "
+                f"{snapshot.snapshot_id[:12]}: the data changed between the dry run and the snapshot"
+            ),
+            stacklevel=2,
+        )
     if null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
         raise QuantLabError(
             "null_too_small",
@@ -427,6 +440,7 @@ def check_gate(
         dryrun_commit_sha=dry_sha,
         dryrun_commit_time=dry_at,
         null_draws=null_draws,
+        dryrun_snapshot_id=dry_snapshot,
         prospective=prospective,
         anchors=anchors,
     )

@@ -970,3 +970,32 @@ def test_dry_run_checks_item_visibility_for_every_kept_event(tmp_path):
     (vis,) = [x for x in r.lookahead if x["check"] == "item_visibility"]
     assert vis["event_ids"] == ["e1"] and vis["n_not_known"] == 1
     assert r.verdict == "suspect"
+
+
+# --- final review: the dry run's snapshot next to the run's ----------------------------------------
+
+
+def test_gate_records_the_dry_runs_snapshot(tmp_git_repo):
+    import warnings as _warnings
+
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("error")  # the same data: no warning
+        g = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    assert g.dryrun_snapshot_id == g.snapshot_id
+    assert g.to_dict()["dryrun_snapshot_id"] == g.snapshot_id
+    tmp_git_repo.write_dryrun(snapshot_id="f" * 64)
+    with pytest.warns(UserWarning, match=r"^\[dryrun_other_snapshot\]"):
+        g = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    assert g.dryrun_snapshot_id == "f" * 64 != g.snapshot_id
+
+
+def test_run_warns_when_the_dry_run_read_other_data(tmp_path):
+    from quant_lab.study.runner import run_study
+
+    snap = create_snapshot(CAT, tmp_path / "snap").snapshot_id
+    for dry_snap, warned in ((snap, False), ("f" * 64, True)):
+        gate = {"prereg": {"label": "confirmatory", "snapshot_id": snap},
+                "dryrun_ref": {"snapshot_id": dry_snap}}
+        r = run_study(clean_study(), CAT, tmp_path / dry_snap[:4], label="confirmatory", null_draws=200, gate=gate)
+        codes = [w.code for w in r.warnings]
+        assert ("dryrun_other_snapshot" in codes) is warned

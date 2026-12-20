@@ -67,7 +67,7 @@
     label (``[ungated_confirmatory]`` without it, so only ``run_confirmatory`` makes a confirmatory
     result); the run's snapshot must be the one the gate checked (``[snapshot_mismatch]``, nothing
     written); the record fills ``Result.prereg`` and ``Result.dryrun_ref`` before ``result.json`` is
-    written.
+    written. A dry run that read another snapshot than the run is warned (``[dryrun_other_snapshot]``).
 
 **Usable null draws.** After the run, the decided tests (those of the declared families; every test
 without families) need at least 200 usable random-text null draws (run minus missing): below that a
@@ -1302,5 +1302,17 @@ def run_study(
             )
         result.prereg = dict(gate["prereg"])
         result.dryrun_ref = dict(gate["dryrun_ref"])
+        dry_snap = result.dryrun_ref.get("snapshot_id")
+        if dry_snap != gated:
+            result.warnings.append(
+                WarningRecord(
+                    code="dryrun_other_snapshot",
+                    message=f"[dryrun_other_snapshot] the dry run read snapshot {str(dry_snap)[:12]}, the run "
+                    f"read {gated[:12]}: the data changed between the dry run and the run",
+                    count=1,
+                    origin="run",
+                )
+            )
+            result.warnings.sort(key=lambda w: (w.origin != "validator", w.code, w.message))
     (out / RESULT_FILE).write_text(result.model_dump_json(by_alias=True, indent=2) + "\n", encoding="utf-8")
     return result
