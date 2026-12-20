@@ -14,13 +14,16 @@ tokenizer=default_tokenizer, identity=None, vocabulary=None) -> NullResult``
   real lookup, read once on the first call); with neither, a vector lookup is refused with
   ``[missing_param]``;
 - ``tokens(text)``: as many tokens as ``tokenizer(text)`` gives, each drawn i.i.d. with replacement from
-  ``vocabulary``, a fixed unigram pool (a sequence of tokens with their multiplicity, e.g. every token of
-  the documents a study can read at its ``as_of``). Token ``j`` of a text is
-  ``vocabulary[floor(u * len(vocabulary))]`` with ``u`` a uniform that is a pure function of (draw, text,
-  ``j``): text lengths are preserved, the content is noise, and identical texts get identical tokens within
-  a draw (so two exact duplicates stay at novelty 0). A within-text shuffle would leave every
-  bag-of-words measure unchanged, which is why the pool is used. Without ``vocabulary`` a token lookup is
-  refused with ``[missing_param]`` (as a vector lookup without a dimension).
+  ``vocabulary``, a fixed unigram pool: a sequence of tokens with their multiplicity, or a mapping from
+  token to a positive integer count (e.g. every token of the documents a study can read at its
+  ``as_of``). The pool is held as its unique tokens in sorted order with cumulative counts; token ``j`` of
+  a text is the unique token whose cumulative interval holds ``floor(u * total)``, with ``u`` a uniform that
+  is a pure function of (draw, text, ``j``). Text lengths are preserved, the content is noise, and
+  identical texts get identical tokens within a draw (so two exact duplicates stay at novelty 0). The
+  pool is the same for every item and draw, so the null's word frequencies are stationary (no vocabulary
+  drift over the sample). A within-text shuffle would leave every bag-of-words measure unchanged, which
+  is why the pool is used. Without ``vocabulary`` a token lookup is refused with ``[missing_param]`` (as
+  a vector lookup without a dimension).
 
 The vectors and shuffles are counter-based: a value is a SplitMix64 hash (Steele, Lea and Flood 2014,
 "Fast splittable pseudorandom number generators", OOPSLA) of a key from the draw's ``SeedSequence``
@@ -40,7 +43,7 @@ The minimum number of draws for confirmatory runs is enforced by the study gate,
 
 **Checkpoint.** With ``checkpoint`` (a path), the file is append-only JSON Lines: a header
 ``{"checkpoint": "quant-lab/null-checkpoint/v1", "seed": s, "dim": d, "identity": id, "vocabulary": h}``
-(``h`` the sha256 of the pool joined by newlines, or null) then one line
+(``h`` the sha256 of the canonical JSON of the sorted ``[token, count]`` pairs, or null) then one line
 ``{"draw": i, "value": v}`` per finished draw (NaN as ``null``), flushed as each draw ends. ``identity``
 (optional string) names what produced the values, e.g. the hash of the analysis (pipeline, data,
 embeddings); ``dim`` is the ``dim`` argument; when the dimension comes from the reference lookup, it is
@@ -65,7 +68,7 @@ import hashlib
 import json
 import math
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -193,22 +196,55 @@ def _vector_lookup(key: int, dims: _Dim) -> VectorLookup:
     return lookup
 
 
-def _check_vocabulary(vocabulary: Sequence[str] | None) -> tuple[str, ...] | None:
+@dataclass(frozen=True, eq=False)
+class _Pool:
+    """A unigram pool: unique tokens (sorted) and their cumulative counts."""
+
+    tokens: tuple[str, ...]
+    cumulative: np.ndarray
+
+    @property
+    def total(self) -> int:
+        return int(self.cumulative[-1])
+
+    def digest(self) -> str:
+        counts = np.diff(np.concatenate([[0], self.cumulative]))
+        pairs = [[t, int(c)] for t, c in zip(self.tokens, counts, strict=True)]
+        return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _check_vocabulary(vocabulary: Sequence[str] | Mapping[str, int] | None) -> _Pool | None:
     if vocabulary is None:
         return None
-    if isinstance(vocabulary, str) or not all(isinstance(t, str) and t for t in vocabulary):
-        raise QuantLabError("invalid_parameter", "vocabulary must be a sequence of non-empty token strings")
-    pool = tuple(vocabulary)
-    if not pool:
+    bad = QuantLabError(
+        "invalid_parameter",
+        "vocabulary must be a sequence of non-empty token strings or a mapping token -> positive int count",
+    )
+    if isinstance(vocabulary, str):
+        raise bad
+    if isinstance(vocabulary, Mapping):
+        counts: dict[str, int] = {}
+        for t, c in vocabulary.items():
+            if not (isinstance(t, str) and t) or isinstance(c, bool) or not isinstance(c, int | np.integer) or c < 1:
+                raise bad
+            counts[t] = int(c)
+    else:
+        counts = {}
+        for t in vocabulary:
+            if not (isinstance(t, str) and t):
+                raise bad
+            counts[t] = counts.get(t, 0) + 1
+    if not counts:
         raise QuantLabError("invalid_parameter", "vocabulary must hold at least one token")
-    return pool
+    tokens = tuple(sorted(counts))
+    return _Pool(tokens, np.cumsum([counts[t] for t in tokens], dtype=np.int64))
 
 
-def _vocabulary_hash(pool: tuple[str, ...] | None) -> str | None:
-    return None if pool is None else hashlib.sha256("\n".join(pool).encode("utf-8")).hexdigest()
+def _vocabulary_hash(pool: _Pool | None) -> str | None:
+    return None if pool is None else pool.digest()
 
 
-def _token_lookup(key: int, tokenizer: TokenLookup, pool: tuple[str, ...] | None) -> TokenLookup:
+def _token_lookup(key: int, tokenizer: TokenLookup, pool: _Pool | None) -> TokenLookup:
     def lookup(text: str) -> list[str]:
         if pool is None:
             raise QuantLabError(
@@ -217,8 +253,9 @@ def _token_lookup(key: int, tokenizer: TokenLookup, pool: tuple[str, ...] | None
         n = len(list(tokenizer(text)))
         if n == 0:
             return []
-        idx = np.minimum((_uniforms(key, [text], n)[0] * len(pool)).astype(np.int64), len(pool) - 1)
-        return [pool[i] for i in idx]
+        k = np.minimum((_uniforms(key, [text], n)[0] * pool.total).astype(np.int64), pool.total - 1)
+        idx = np.searchsorted(pool.cumulative, k, side="right")
+        return [pool.tokens[i] for i in idx]
 
     return lookup
 
@@ -244,7 +281,7 @@ def random_text_lookups(
     draw: int,
     *,
     dim: int | None = None,
-    vocabulary: Sequence[str] | None = None,
+    vocabulary: Sequence[str] | Mapping[str, int] | None = None,
     tokenizer: TokenLookup = default_tokenizer,
 ) -> tuple[VectorLookup, TokenLookup, np.random.Generator]:
     """The vector lookup, token lookup and generator of draw ``draw`` of ``random_text_null(seed=seed)``
@@ -322,7 +359,7 @@ def random_text_null(
     reference: VectorLookup | None = None,
     tokenizer: TokenLookup = default_tokenizer,
     identity: str | None = None,
-    vocabulary: Sequence[str] | None = None,
+    vocabulary: Sequence[str] | Mapping[str, int] | None = None,
 ) -> NullResult:
     n_draws = check_int(n_draws, "n_draws", minimum=1)
     seed = check_int(seed, "seed", minimum=0)

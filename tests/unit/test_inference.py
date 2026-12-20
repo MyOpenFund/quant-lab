@@ -531,3 +531,23 @@ def test_wrong_direction_tests_cannot_loosen_bh_for_the_others():
     assert small[2].p_max == 0.001 and not small[2].bh
     nan_est = decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", float("nan"), 0.001, 0.001)], rule)
     assert nan_est[0] == decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", 1.0, 0.9, 0.9)], rule)[0]
+
+
+def test_vocabulary_as_counts_is_the_same_pool():
+    seq = ("b", "a", "a", "c", "a")
+    counts = {"a": 3, "c": 1, "b": 1}
+    _, s_t, _ = random_text_lookups(4, 2, vocabulary=seq)
+    _, m_t, _ = random_text_lookups(4, 2, vocabulary=counts)
+    text = "w " * 50
+    assert s_t(text) == m_t(text)
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        random_text_lookups(4, 2, vocabulary={"a": 0})
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        random_text_lookups(4, 2, vocabulary={"": 2})
+
+
+def test_checkpoint_vocabulary_hash_ignores_pool_order(tmp_path):
+    path = tmp_path / "n.jsonl"
+    a = random_text_null(PIPE, n_draws=2, seed=1, checkpoint=path, vocabulary=("x", "y", "x"))
+    b = random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path, vocabulary={"y": 1, "x": 2})
+    assert b.values[:2].tolist() == a.values.tolist()

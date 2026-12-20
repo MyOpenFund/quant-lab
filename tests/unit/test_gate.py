@@ -764,3 +764,74 @@ def test_gate_cannot_be_pointed_at_another_repository(tmp_git_repo, tmp_path, mo
     monkeypatch.setenv("GIT_WORK_TREE", str(other))
     r = check_gate(*gate_args(tmp_git_repo), null_draws=200)
     assert r.commit_sha == tmp_git_repo.git("rev-parse", "HEAD").strip()
+
+
+# --- fix round 2: look-ahead against the study's as_of view ----------------------------------------
+
+
+def _within_view_fit(ctx, source, item, ref, doc_type, scope):
+    """A planted leak: IDF over every document the view shows, not clamped to the item's clock."""
+    from collections import Counter
+
+    from quant_lab.measures.novelty import _part_chunks
+
+    docs = [d for d in ctx.view.documents(source, doc_type)]
+    chunks = ctx.view.chunks(source, [d.doc_id for d in docs]) if docs else []
+    by_doc: dict[str, set[str]] = {}
+    for c in _part_chunks(chunks, ctx.params.get("part")):
+        by_doc.setdefault(c.doc_id, set()).update(ctx.tokens(c.text))
+    sets = [x for x in by_doc.values() if x]
+    df: Counter = Counter()
+    for x in sets:
+        df.update(x)
+    return len(sets), df
+
+
+def test_dry_run_flags_a_within_view_fit(tmp_path, monkeypatch):
+    from quant_lab.measures.novelty import TfidfNovelty
+
+    monkeypatch.setattr(TfidfNovelty, "_document_frequencies", staticmethod(_within_view_fit))
+    r = dry_run(clean_study(), CAT, tmp_path, null_draws=5)
+    assert r.verdict == "suspect"
+    assert any(f.startswith("measure tf: look_ahead") for f in r.failing)
+    assert any("as_of view" in x.get("detail", "") for x in r.lookahead)
+
+
+def test_honest_tfidf_equal_at_the_item_time_and_at_as_of():
+    from quant_lab.measures import bind_measure
+    from quant_lab.pit.view import PointInTimeView
+    from quant_lab.sources.base import event_known_at
+
+    as_of = datetime(2025, 12, 31, tzinfo=UTC)
+    events = PointInTimeView(CAT, as_of).events("ev", "note")
+    for e in events:
+        fn = bind_measure("novelty.tfidf", e, TFIDF)
+        a, b = fn(PointInTimeView(CAT, event_known_at(e))), fn(PointInTimeView(CAT, as_of))
+        assert (np.isnan(a) and np.isnan(b)) or a == b
+
+
+def test_dry_run_warns_when_a_measure_is_never_testable(tmp_path, monkeypatch):
+    from quant_lab.measures.novelty import TfidfNovelty
+
+    honest = TfidfNovelty.compute
+
+    def only_at_as_of(self, ctx):
+        if ctx.view.as_of < datetime(2025, 12, 31, tzinfo=UTC):
+            raise QuantLabError("planted_refusal", "refuses every earlier view")
+        return honest(self, ctx)
+
+    monkeypatch.setattr(TfidfNovelty, "compute", only_at_as_of)
+    dry_run(clean_study(), CAT, tmp_path, null_draws=5)
+    body = json.loads((tmp_path / DRYRUN_FILE).read_text(encoding="utf-8"))
+    assert {x["outcome"] for x in body["lookahead"]} == {"not_testable"}
+    assert [w["code"] for w in body["warnings"] if w["code"] == "lookahead_untested"] == ["lookahead_untested"]
+
+
+def test_gate_refuses_non_finite_criteria(tmp_git_repo):
+    body = json.loads(tmp_git_repo.dryrun.read_text(encoding="utf-8"))
+    body["criteria"]["z_location"] = float("inf")
+    tmp_git_repo.dryrun.write_text(json.dumps(body), encoding="utf-8")  # writes Infinity
+    tmp_git_repo.commit("dryrun.json", message="hand edit")
+    tmp_git_repo.push()
+    with pytest.raises(QuantLabError, match=r"^\[bad_dryrun\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)

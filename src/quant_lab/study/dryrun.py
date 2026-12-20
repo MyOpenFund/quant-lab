@@ -34,7 +34,11 @@ random-text null with ``null_draws`` draws (the study's per-test seeds; checkpoi
   (3) instants: the ``event_known_at`` of the kept events (ordered by it) at positions
   ``floor((j + 1) · n / (instants + 1))``, ``j = 0 … instants - 1`` (evenly spread through the sample).
   A result that changes when rows known after the instant are removed or injected is a look-ahead (e.g.
-  a full-sample fit). A measure that raises the same ``QuantLabError`` in every view is recorded as not testable (any
+  a full-sample fit read around the view); so is a result at the instant that differs from the result
+  in a view at the study's ``as_of``, where the run computes it (a fit over everything the view shows,
+  not clamped to the item's clock; the ``make_context`` contract: an item's value depends only on what
+  was known at its availability time). A measure not testable at any instant gets a
+  ``[lookahead_untested]`` warning in ``warnings`` (no look-ahead evidence for it). A measure that raises the same ``QuantLabError`` in every view is recorded as not testable (any
   other exception propagates);
 - ``sample_drift``: the executed sample differs from the registered one. Registered: the study's
   ``design.sample`` (``start``, ``end``) and ``expected_n``. Executed: the events kept by the sample rule
@@ -73,7 +77,7 @@ from quant_lab.data.records import Event
 from quant_lab.designs import DesignFrame
 from quant_lab.errors import QuantLabError
 from quant_lab.measures import bind_measure
-from quant_lab.pit.invariance import assert_truncation_invariant
+from quant_lab.pit.invariance import assert_truncation_invariant, results_equal
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
 from quant_lab.stats import DecisionRule, TestOutcome, decide, random_text_lookups
@@ -181,6 +185,32 @@ def _instants(kept: list[Event], k: int) -> list[Event]:
     return [order[i] for i in idx]
 
 
+def _outcome(fn: Any, view: PointInTimeView) -> tuple[str, Any]:
+    try:
+        return "ok", fn(view)
+    except QuantLabError as err:
+        return "error", err.code
+
+
+def _same(a: tuple[str, Any], b: tuple[str, Any]) -> bool:
+    return a[0] == b[0] and (results_equal(a[1], b[1]) if a[0] == "ok" else a[1] == b[1])
+
+
+def _untested(lookahead: list[dict[str, Any]], columns: list[str]) -> list[WarningRecord]:
+    tested = {r["measure"] for r in lookahead if r["outcome"] in ("invariant", "look_ahead")}
+    return [
+        WarningRecord(
+            code="lookahead_untested",
+            message=f"measure {col!r}: not testable at any look-ahead instant: the dry run has no look-ahead "
+            "evidence for it",
+            count=1,
+            origin="run",
+        )
+        for col in columns
+        if col not in tested
+    ]
+
+
 def _lookahead(runner: _DryRun, k: int, seed: int) -> list[dict[str, Any]]:
     out = []
     for j, e in enumerate(_instants(runner.kept, k)):
@@ -190,7 +220,16 @@ def _lookahead(runner: _DryRun, k: int, seed: int) -> list[dict[str, Any]]:
             fn = bind_measure(ms.name, e, ms.params)
             try:
                 assert_truncation_invariant(fn, runner.catalog, t, rng=np.random.default_rng([seed, j]))
-                rec["outcome"] = "invariant"
+                at_t = _outcome(fn, PointInTimeView(runner.catalog, t))
+                at_as_of = _outcome(fn, PointInTimeView(runner.catalog, runner.spec.as_of))
+                if _same(at_t, at_as_of):
+                    rec["outcome"] = "invariant"
+                else:
+                    rec["outcome"] = "look_ahead"
+                    rec["detail"] = (
+                        f"value at the item's time {at_t[1]!r} differs from the value in the study's as_of "
+                        f"view {at_as_of[1]!r}"
+                    )[:400]
             except AssertionError as err:
                 rec["outcome"] = "look_ahead"
                 rec["detail"] = str(err)[:400]
@@ -277,6 +316,7 @@ def dry_run(
         lookahead = _lookahead(runner, lookahead_instants, seed)
     records = [WarningRecord(code=p.code, message=p.message, count=1, origin="validator") for p in problems]
     records += _collect_warnings(caught)
+    records += _untested(lookahead, list(runner.measures))
     records.sort(key=lambda w: (w.origin != "validator", w.code, w.message))
 
     statistics: dict[str, dict[str, Any]] = {}

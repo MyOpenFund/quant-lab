@@ -26,7 +26,7 @@ with a ``QuantLabError`` of that code:
    outside the work tree, never committed, or differs from ``HEAD`` (same blob check as 2; the spec asks
    for a committed dry run); ``not_pushed`` again when the dry run's last commit is in no
    remote-tracking branch (``allow_unpushed``: the label becomes ``confirmatory-local``); ``bad_dryrun``
-   (extra): it is not a ``quant-lab/dryrun/v1`` file;
+   (extra): it is not a ``quant-lab/dryrun/v1`` file, or a recorded criterion is not a finite number;
 7. ``dryrun_suspect``: its verdict is not ``clean``;
 8. ``dryrun_hash_mismatch``: its ``analysis_hash`` is not the analysis hash of the study the
    pre-registration names, its ``prereg_hash`` is not the pre-registration's analysis hash (a dry run made
@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 from dataclasses import asdict, dataclass, field
@@ -254,6 +255,8 @@ def _weakened(body: dict[str, Any], spec: StudySpec, prereg: Prereg) -> list[str
         v, default = crit.get(name), DEFAULT_CRITERIA[name]
         if isinstance(v, bool) or not isinstance(v, int | float):
             out.append(f"{name} not recorded")
+        elif not math.isfinite(v):
+            raise QuantLabError("bad_dryrun", f"criterion {name} is not a finite number: {v!r}")
         elif (name in _AT_LEAST and v < default) or (name in _AT_MOST and v > default):
             out.append(f"{name} {v} (default {default})")
     if body.get("expected_n") != prereg.power.expected_n:

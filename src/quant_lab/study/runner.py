@@ -73,6 +73,7 @@ import platform
 import re
 import uuid
 import warnings
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from importlib.metadata import PackageNotFoundError, distributions, version
@@ -348,7 +349,7 @@ class _Run:
         self.checkpoint_tag: str | None = None
         self.null_values: dict[str, np.ndarray] = {}
         """The random-text null's values per test id (draw order), kept for the dry run's location check."""
-        self._pools: dict[str, tuple[str, ...]] = {}
+        self._pools: dict[str, dict[str, int]] = {}
         """When set, added to the null checkpoints' identity (``"mode"``) so another kind of run (the dry
         run) never shares checkpoints with this one."""
 
@@ -390,23 +391,28 @@ class _Run:
         src = effective_params(self.spec, column).get("text_source")
         return src if isinstance(src, str) and src else None
 
-    def vocabulary(self, columns: list[str]) -> tuple[str, ...] | None:
-        """The random-text null's unigram pool for these measure columns: every token (default tokenizer,
-        with multiplicity) of every chunk of the documents visible at the study's ``as_of`` in the columns'
-        text sources (several sources: concatenated in name order); None when no column names a text
-        source. Built once per source."""
+    def vocabulary(self, columns: list[str]) -> dict[str, int] | None:
+        """The random-text null's unigram pool for these measure columns, as token counts: every token
+        (default tokenizer) of every chunk of the documents visible at the study's ``as_of`` in the columns'
+        text sources (several sources: counts summed); None when no column names a text source or the
+        sources hold no token. Counted once per source; one source's counts are returned without a copy.
+        The pool is one fixed distribution for the whole sample, so the null's word frequencies are
+        stationary (no vocabulary drift); later documents shape those frequencies, which is noise for the
+        null, not information about any item."""
         sources = sorted({s for c in columns if (s := self._text_source(c)) is not None})
         if not sources:
             return None
-        pool: list[str] = []
         for name in sources:
             if name not in self._pools:
                 view = PointInTimeView(self.catalog, self.spec.as_of)
                 ids = [d.doc_id for d in view.documents(name)]
                 chunks = view.chunks(name, ids) if ids else []
-                self._pools[name] = tuple(t for c in chunks for t in default_tokenizer(c.text))
-            pool.extend(self._pools[name])
-        return tuple(pool) if pool else None
+                self._pools[name] = dict(Counter(t for c in chunks for t in default_tokenizer(c.text)))
+        if len(sources) == 1:
+            pool = self._pools[sources[0]]
+        else:
+            pool = dict(sum((Counter(self._pools[n]) for n in sources), Counter()))
+        return pool or None
 
     def _null(
         self, test: TestSpec, df: pd.DataFrame, events: list[Event], observed: float, snapshot_id: str
