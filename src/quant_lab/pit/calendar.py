@@ -19,17 +19,24 @@ _CACHE: dict[str, xcals.ExchangeCalendar] = {}
 def _load(name: str) -> xcals.ExchangeCalendar:
     cal = _CACHE.get(name)
     if cal is None:
-        end = date.today() + timedelta(days=_END_MARGIN_DAYS)
         try:
-            cal = xcals.get_calendar(name, start=pd.Timestamp(CALENDAR_START), end=pd.Timestamp(end))
+            probe = xcals.get_calendar(name)
         except xcals.errors.InvalidCalendarName as exc:
             raise QuantLabError("unknown_calendar", f"unknown trading calendar {name!r}") from exc
+        start = pd.Timestamp(CALENDAR_START)
+        end = pd.Timestamp(date.today() + timedelta(days=_END_MARGIN_DAYS))
+        lo, hi = probe.bound_min(), probe.bound_max()
+        if lo is not None:
+            start = max(start, pd.Timestamp(lo))
+        if hi is not None:
+            end = min(end, pd.Timestamp(hi))
+        cal = xcals.get_calendar(name, start=start, end=end)
         _CACHE[name] = cal
     return cal
 
 
 class TradingCalendar:
-    """Sessions of one exchange calendar (for example ``"XNYS"``), 1990 to about two years ahead."""
+    """Sessions of one exchange calendar (for example ``"XNYS"``): 1990 to about two years ahead, clamped to the calendar's own bounds."""
 
     def __init__(self, name: str) -> None:
         self.name = name

@@ -68,3 +68,30 @@ def test_bad_lag():
 def test_cutoff_param():
     r = AvailabilityRule("XNYS", cutoff_local=time(9, 0))
     assert r.first_tradable_session(ny(2024, 5, 1, 10, 0)) == date(2024, 5, 2)
+
+
+def test_early_close_uses_close_time():
+    r = AvailabilityRule("XNYS")  # 2024-11-29 closes 13:00 ET
+    assert r.first_tradable_session(ny(2024, 11, 29, 12, 59)) == date(2024, 11, 29)
+    assert r.first_tradable_session(ny(2024, 11, 29, 13, 0, 0)) == date(2024, 12, 2)
+    assert r.first_tradable_session(ny(2024, 11, 29, 13, 30)) == date(2024, 12, 2)
+    assert r.first_tradable_session(ny(2024, 11, 29, 14, 0)) == date(2024, 12, 2)
+
+
+def test_calendar_with_late_history_start():
+    c = TradingCalendar("XTKS")
+    assert c.is_session(date(2024, 5, 7))
+    with pytest.raises(QuantLabError, match=r"\[calendar_out_of_range\]"):
+        c.is_session(date(1990, 1, 4))
+
+
+def test_holiday_and_lag_across_holiday():
+    r = AvailabilityRule("XNYS")
+    assert r.first_tradable_session(ny(2024, 7, 4, 10, 0)) == date(2024, 7, 5)
+    assert AvailabilityRule("XNYS", lag_sessions=1).first_tradable_session(ny(2024, 7, 3, 10, 0)) == date(2024, 7, 5)
+
+
+def test_utc_near_local_midnight():
+    from datetime import UTC
+
+    assert AvailabilityRule("XNYS").first_tradable_session(datetime(2024, 5, 2, 3, 0, tzinfo=UTC)) == date(2024, 5, 2)
