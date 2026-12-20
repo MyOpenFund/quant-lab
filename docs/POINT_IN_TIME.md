@@ -20,7 +20,8 @@ can see (the encoder's and the researcher's).
 - **Vectors** carry no clock: they are a lookup keyed by chunk id, and point-in-time filtering happens
   through the chunks the view serves.
 
-Every datetime is timezone-aware and converted to UTC; a naive one is refused (`[naive_datetime]`). File
+Every datetime is timezone-aware and converted to UTC; a naive one is refused (`[naive_datetime]`), a
+missing one in a series table too (`[missing_time]`). File
 sources refuse malformed rows instead of dropping them silently (`problems()` lists each with its code;
 a read that would include one fails with that code), and count the rows dropped on purpose (an
 exclusion list, imprecise dates without opt-in).
