@@ -125,6 +125,8 @@ def _render_narrative(result: Result, text: str) -> dict[str, str]:
             raise QuantLabError("bad_placeholder", f"section {name!r}: {e}") from None
         except jinja2.exceptions.TemplateError as e:
             raise QuantLabError("bad_placeholder", f"section {name!r}: {e}") from None
+        except Exception as e:  # noqa: BLE001 - a filter or attribute failing on a value: never a raw error
+            raise QuantLabError("bad_placeholder", f"section {name!r}: {type(e).__name__}: {e}") from None
     return out
 
 

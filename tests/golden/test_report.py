@@ -159,7 +159,7 @@ def test_placeholders_hold_no_literal_or_expression(bad):
 
 
 def test_placeholders_that_name_fields_pass():
-    text = "{{ tests.t_emb.estimate | num }} {{ tests['t_emb'].n }} {{ plain.answer }} {# a note #}"
+    text = "{{ tests.t_emb.estimate | num }} {{ tests['t_emb'].n }} {{ plain.answer }}"
     assert lint_narrative(text) == []
 
 
@@ -199,6 +199,41 @@ def test_plain_box_tally_agrees_in_number_and_names_primary_tests_only():
     assert "2 of 2 primary tests pass" in golden("event_synthetic").plain.confidence
     box = " ".join([panel.confidence, *panel.does_not_show])
     assert "t_pre" not in box and "analytic p" not in box and "nominal size" not in box
+
+
+# --- fix round 2: no typed digit can reach a rendered number -------------------------------------------
+
+FIELD = "{{ tests.t_emb.null_draws }}"
+
+
+@pytest.mark.parametrize("bad", ["0{# #}.{# #}5", f"0.{FIELD}", f"{FIELD}.{FIELD}", f"{FIELD}5",
+                                 "{{ tests.t_emb.estimate | reverse }}", "{{ tests.t_emb.estimate | float }}",
+                                 "{{ tests.t_emb.n | filesizeformat }}", "{{ tests.t_emb.method | replace }}",
+                                 "{# a comment #}"])
+def test_typed_digits_cannot_reach_the_report(bad):
+    assert lint_narrative(f"Value {bad} here.")
+    with pytest.raises(QuantLabError, match=r"^\[narrative_lint\]"):
+        render_report(golden("event_synthetic"), f"## Results\n\nValue {bad} here.\n")
+
+
+def test_only_the_report_filters_are_allowed():
+    from quant_lab.report.lint import ALLOWED_FILTERS
+
+    assert ALLOWED_FILTERS == ("num", "pct")
+    md = render_report(golden("event_synthetic"),
+                       "## Results\n\nIt is {{ tests.t_emb.estimate | num }}, {{ tests.t_emb.p_null | pct }}.\n")
+    assert "It is 0.583" in section(md, "Results")
+
+
+def test_a_failing_placeholder_is_a_coded_error(monkeypatch):
+    from quant_lab.report import paper
+
+    def boom(x):
+        raise TypeError("bad value")
+
+    monkeypatch.setattr(paper, "num", boom)
+    with pytest.raises(QuantLabError, match=r"^\[bad_placeholder\]"):
+        render_report(golden("event_synthetic"), "## Results\n\n{{ tests.t_emb.estimate | num }}\n")
 
 
 # --- narrative -------------------------------------------------------------------------------------

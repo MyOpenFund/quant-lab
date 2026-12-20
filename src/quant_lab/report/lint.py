@@ -17,10 +17,16 @@
   string-keyed items, filters without arguments: ``{{ tests.t1.estimate | num }}``); a literal number or
   string (``{{ 0.99 }}``, ``{{ '0.42' }}``), arithmetic, a call or a ``{% ... %}`` statement would let a
   typed value through, so it is a finding (the Jinja syntax tree of each placeholder is checked);
+- **filters and comments**: only the report's ``num`` and ``pct`` filters (``ALLOWED_FILTERS``) are
+  allowed (a built-in such as ``reverse`` or ``filesizeformat`` would rewrite a number); ``{# ... #}``
+  comments are refused (they render as nothing and could glue typed digits together);
+- **the rendered shape**: the decimal checks also run on the text as it will render, with every
+  placeholder's output replaced by a non-digit marker and comments and statements removed, and a digit
+  or a point glued to a placeholder (``0.{{ x }}``, ``{{ x }}.{{ y }}``, ``{{ x }}5``) is a finding;
 - decimal commas (``0,21``; thousands such as ``1,000`` are allowed) and scientific notation (``1e-3``)
   count as hand-typed decimals.
 
-Skipped before matching: ``{{ ... }}``, ``{% ... %}`` and ``{# ... #}`` placeholders, inline code
+Skipped before the source-level matching: ``{{ ... }}``, ``{% ... %}`` and ``{# ... #}``, inline code
 (```` `...` ````), fenced code blocks and HTML comments.
 
 ``lint_markdown(text) -> list[str]`` lints a whole Markdown document: the plain-language parts (under a
@@ -36,7 +42,7 @@ import re
 import jinja2
 from jinja2 import nodes
 
-__all__ = ["JARGON", "PLAIN_HEADING", "lint_markdown", "lint_narrative"]
+__all__ = ["ALLOWED_FILTERS", "JARGON", "PLAIN_HEADING", "lint_markdown", "lint_narrative"]
 
 JARGON: tuple[str, ...] = (
     # required: method names and terms a non-specialist cannot read
@@ -135,6 +141,43 @@ def _lint_lines(lines: list[tuple[int, str]], plain: bool) -> list[str]:
 
 
 _PARSER = jinja2.Environment()
+ALLOWED_FILTERS = ("num", "pct")
+"""The only filters a narrative placeholder may use (the report's number formatters)."""
+MARK = "\ue000"
+"""Stands for a placeholder's output in the rendered-shape check (a non-digit, non-point character)."""
+_GLUED = re.compile(rf"[\d.,]{MARK}|{MARK}[\d]|{MARK}[.,][\d{MARK}]")
+
+
+def _shape(text: str) -> str:
+    """The narrative as it will render, with each ``{{ }}`` output replaced by ``MARK``, comments and
+    statements by nothing (their newlines kept)."""
+
+    def sub(m: re.Match) -> str:
+        newlines = "\n" * m.group(0).count("\n")
+        return (MARK if m.group(0).startswith("{{") else "") + newlines
+
+    return _PLACEHOLDER.sub(sub, text)
+
+
+def _shape_issues(text: str, flags: list[bool] | None = None) -> list[str]:
+    """Decimal checks on the rendered shape: digits or points glued to a placeholder, or typed across a
+    comment, are hand-typed numbers too."""
+    shape = _shape(text)
+    lines = _masked_lines(shape)
+    flags = flags if flags is not None else [False] * len(lines)
+    issues = [i for n, line in enumerate(lines, 1) for i in _lint_lines([(n, line.replace(MARK, " "))], False)]
+    for n, line in enumerate(lines, 1):
+        for m in _GLUED.finditer(line):
+            issues.append(
+                f"line {n}: digits or a point glued to a placeholder ({m.group(0).replace(MARK, '{{ }}')!r}): "
+                "the rendered number would be partly hand-typed"
+            )
+    return issues
+
+
+def _merge(*groups: list[str]) -> list[str]:
+    out = list(dict.fromkeys(i for g in groups for i in g))
+    return sorted(out, key=lambda s: int(s.split(":", 1)[0].split()[1]))
 
 
 def _expression_ok(node: nodes.Node) -> bool:
@@ -147,7 +190,7 @@ def _expression_ok(node: nodes.Node) -> bool:
         return isinstance(key, nodes.Const) and isinstance(key.value, str) and _expression_ok(node.node)
     if isinstance(node, nodes.Filter):
         plain = not (node.args or node.kwargs or node.dyn_args or node.dyn_kwargs)
-        return plain and node.node is not None and _expression_ok(node.node)
+        return plain and node.name in ALLOWED_FILTERS and node.node is not None and _expression_ok(node.node)
     return False
 
 
@@ -157,11 +200,11 @@ def _placeholder_issues(text: str) -> list[str]:
     issues = []
     for m in _PLACEHOLDER.finditer(text):
         source = m.group(0)
-        if source.startswith("{#"):
-            continue
         n = text.count("\n", 0, m.start()) + 1
         why = None
-        if source.startswith("{%"):
+        if source.startswith("{#"):
+            why = "a template comment (it renders as nothing and can glue typed digits together)"
+        elif source.startswith("{%"):
             why = "a statement"
         else:
             try:
@@ -172,7 +215,7 @@ def _placeholder_issues(text: str) -> list[str]:
                 exprs = [x for out in body if isinstance(out, nodes.Output) for x in out.nodes
                          if not isinstance(x, nodes.TemplateData)]
                 if len(body) != 1 or len(exprs) != 1 or not _expression_ok(exprs[0]):
-                    why = "a literal or an expression"
+                    why = f"a literal, an expression or a filter other than {' or '.join(ALLOWED_FILTERS)}"
         if why:
             issues.append(
                 f"line {n}: {source!r} is {why}: placeholders only name result fields, such as "
@@ -184,7 +227,7 @@ def _placeholder_issues(text: str) -> list[str]:
 def lint_narrative(text: str, *, plain_section: bool = False) -> list[str]:
     """Lint prose; see the module documentation."""
     issues = _placeholder_issues(text) + _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section)
-    return sorted(issues, key=lambda s: int(s.split(":", 1)[0].split()[1]))
+    return _merge(issues, _shape_issues(text))
 
 
 def _plain_flags(text: str) -> list[bool]:
@@ -208,4 +251,4 @@ def lint_markdown(text: str) -> list[str]:
     plain = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if f]
     rest = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if not f]
     issues = _placeholder_issues(text) + _lint_lines(plain, True) + _lint_lines(rest, False)
-    return sorted(issues, key=lambda s: int(s.split(":", 1)[0].split()[1]))
+    return _merge(issues, _shape_issues(text))
