@@ -12,7 +12,7 @@ import pytest
 from contract.source_contract import check_source, estimated_share
 from fixtures import DATA, T0, fixture
 from fixtures.make_fixtures import generate
-from quant_lab.data.records import EntityRef, Event
+from quant_lab.data.records import Document, EntityRef, Event, KnownAt
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.sources.base import (
     EventSource,
@@ -689,3 +689,69 @@ def replace_card(card):
     from dataclasses import replace
 
     return replace(card, revision=card.revision + "-other")
+
+
+# --- follow-up after Task 6: duplicate doc ids --------------------------------------------------
+
+
+class _TwoVersions:
+    """Text source holding two versions of document X: one known before T0, one after."""
+
+    name = "two_versions"
+    licence = "MIT"
+
+    def __init__(self, ignore_ids: bool = False, extra: bool = False):
+        def doc(doc_id, when, text):
+            return Document(
+                doc_id, EntityRef("code", "E1"), "note", when, KnownAt(when, "published", "b"), {"text": text}
+            )
+
+        self._docs = [
+            doc("X", T0 - timedelta(days=1), "old words"),
+            doc("X", T0 + timedelta(days=1), "future words"),
+        ]
+        if extra:  # unique ids, one visible and one not
+            self._docs = [
+                doc("A", T0 - timedelta(days=1), "old words"),
+                doc("B", T0 + timedelta(days=1), "future words"),
+            ]
+        self._ignore = ignore_ids
+
+    def documents(self):
+        return list(self._docs)
+
+    def chunks(self, doc_ids=None):
+        from quant_lab.sources.files import chunk_document
+
+        wanted = None if (doc_ids is None or self._ignore) else set(doc_ids)
+        return [c for d in self._docs if wanted is None or d.doc_id in wanted for c in chunk_document(d)]
+
+    def fingerprint(self):
+        return [SnapshotInput("two_versions", "0" * 64, len(self._docs), None)]
+
+
+def test_truncated_text_refuses_duplicate_doc_ids():
+    t = Catalog({"d": _TwoVersions()}).truncated(T0).get("d")
+    for read in (t.documents, t.chunks, lambda: t.chunks(["X"])):
+        with pytest.raises(QuantLabError, match=r"^\[duplicate_doc_id\]"):
+            read()
+    assert any(p.startswith("duplicate_doc_id") for p in check_source(_TwoVersions()))
+
+
+def test_truncated_chunks_never_serve_hidden_documents():
+    t = Catalog({"d": _TwoVersions(ignore_ids=True, extra=True)}).truncated(T0).get("d")
+    assert [c.text for c in t.chunks(["A"])] == ["old words"]
+    assert [c.text for c in t.chunks()] == ["old words"]
+
+
+def test_future_text_refuses_duplicates_and_never_reuses_visible_ids():
+    with pytest.raises(QuantLabError, match=r"^\[duplicate_doc_id\]"):
+        Catalog({"d": _TwoVersions()}).with_future_rows(T0, np.random.default_rng(1))
+    c = Catalog({"d": FileDocuments(fixture("docs.jsonl"))})
+    f = c.with_future_rows(T0, np.random.default_rng(1))
+    ids = [d.doc_id for d in f.get("d").documents()]
+    assert len(ids) == len(set(ids))
+    tf = f.truncated(T0).get("d")
+    visible = {d.doc_id for d in tf.documents()}
+    assert {ch.doc_id for ch in tf.chunks()} == visible
+    assert tf.chunks() == c.truncated(T0).get("d").chunks()

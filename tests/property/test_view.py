@@ -602,3 +602,33 @@ def test_invariance_needs_an_aware_t():
 def test_lookahead_error_with_its_own_code_pickles():
     e = pickle.loads(pickle.dumps(LookAheadError("m", code="unserved_chunk")))
     assert type(e) is LookAheadError and e.code == "unserved_chunk" and str(e) == "[unserved_chunk] m"
+
+
+class TwoVersionDocuments(LeakyDocuments):
+    """Two versions of document X: one known before T0, one after."""
+
+    name = "two_versions"
+
+    def __init__(self) -> None:
+        def doc(when: datetime, text: str) -> Document:
+            return Document(
+                "X",
+                EntityRef("code", "E1"),
+                "note",
+                when,
+                KnownAt(when, "published", "stamped"),
+                {"text": text},
+            )
+
+        self._docs = [doc(T0 - timedelta(days=1), "old words"), doc(T0 + timedelta(days=1), "future words")]
+
+    def chunks(self, doc_ids=None):
+        from quant_lab.sources.files import chunk_document
+
+        return [c for d in self._docs if doc_ids is None or d.doc_id in doc_ids for c in chunk_document(d)]
+
+
+def test_view_over_truncated_catalog_refuses_two_versions_of_a_document():
+    cat = Catalog({"d": TwoVersionDocuments()})
+    with pytest.raises(QuantLabError, match=r"^\[duplicate_doc_id\]"):
+        PointInTimeView(cat.truncated(T0), T0).chunks("d", ["X"])

@@ -14,6 +14,7 @@ source serves, so a point-in-time reader must look vectors up only by chunk ids 
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from importlib.metadata import entry_points
@@ -90,22 +91,37 @@ class _View:
         self.licence = inner.licence
 
 
+def _unique_documents(src: TextSource, name: str) -> list[Document]:
+    """The source's documents, refusing ids that appear more than once (a hidden later version would
+    otherwise share its id, and its chunks, with a visible one)."""
+    docs = src.documents()
+    counts = Counter(d.doc_id for d in docs)
+    dup = sorted(k for k, v in counts.items() if v > 1)
+    if dup:
+        raise QuantLabError("duplicate_doc_id", f"{name}: document ids appear more than once: {dup[:5]}")
+    return docs
+
+
 class _TruncatedText(_View):
     def __init__(self, inner: TextSource, t: datetime) -> None:
         super().__init__(inner)
         self._t = t
 
     def documents(self) -> list[Document]:
-        return [d for d in self._inner.documents() if d.known_at.at <= self._t]
+        return [d for d in _unique_documents(self._inner, self.name) if d.known_at.at <= self._t]
 
     def chunks(self, doc_ids: Sequence[str] | None = None) -> list[Chunk]:
+        """Chunks of visible documents only; chunks the inner source returns for any other id are dropped."""
         kept = [d.doc_id for d in self.documents()]
         if doc_ids is None:
-            return self._inner.chunks(kept)
-        late = sorted(set(doc_ids) - set(kept))
-        if late:
-            raise LookAheadError(f"{self.name}: documents {late} are not known at {self._t.isoformat()}")
-        return self._inner.chunks(list(doc_ids))
+            wanted = kept
+        else:
+            late = sorted(set(doc_ids) - set(kept))
+            if late:
+                raise LookAheadError(f"{self.name}: documents {late} are not known at {self._t.isoformat()}")
+            wanted = list(doc_ids)
+        allowed = set(wanted)
+        return [c for c in self._inner.chunks(wanted) if c.doc_id in allowed]
 
     def fingerprint(self) -> list[SnapshotInput]:
         docs = self.documents()
@@ -199,7 +215,7 @@ class _FutureText(_View):
     def __init__(self, inner: TextSource, t: datetime, rng: np.random.Generator, n: int) -> None:
         super().__init__(inner)
         self._t = t
-        base = inner.documents()
+        base = _unique_documents(inner, inner.name)
         taken = {d.doc_id for d in base}
         entities = sorted({d.entity for d in base}, key=lambda e: (e.scheme, e.value)) or [
             EntityRef("future", "x")

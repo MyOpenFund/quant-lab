@@ -13,6 +13,7 @@ card's width and unit norm; unique chunk ids aligned with the vector rows and te
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import datetime
 from typing import Any
 
@@ -64,6 +65,10 @@ def _check_text(src: Any, problems: list[str]) -> None:
     docs = _guard(problems, src.documents)
     if docs is None:
         return
+    counts = Counter(d.doc_id for d in docs)
+    dup = sorted(k for k, v in counts.items() if v > 1)
+    if dup:
+        problems.append(f"duplicate_doc_id: document ids appear more than once: {dup[:5]}")
     for d in docs:
         if not _aware(d.released_at) or not _aware(d.known_at.at):
             problems.append(f"naive_datetime: document {d.doc_id!r}")
@@ -179,7 +184,12 @@ def check_source(src: Any) -> list[str]:
         return problems
     if hasattr(src, "problems"):
         problems.extend(src.problems())
-    checks = {"text": _check_text, "market": _check_market, "events": _check_events, "vectors": _check_vectors}
+    checks = {
+        "text": _check_text,
+        "market": _check_market,
+        "events": _check_events,
+        "vectors": _check_vectors,
+    }
     checks[kind](src, problems)
     _check_fingerprint(src, problems)
     return problems
