@@ -111,7 +111,8 @@ def build_design(study: StudySpec) -> EventDesign | PanelDesign:
             d.event_type,
             d.align,
             d.non_trading_day,
-            trim=tuple(d.trim),
+            trim=tuple(d.trim) if d.trim is not None else None,
+            max_shift=study.robustness.placebo.max_shift,
             post_after=timedelta(seconds=d.post_after_seconds),
             calendar=d.calendar,
         )

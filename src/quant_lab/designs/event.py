@@ -1,6 +1,6 @@
 """Event design: one row per event, the target a change of a series around the event (spec §5.8).
 
-``EventDesign(event_type, align, non_trading_day, trim=(60, 61), post_after=timedelta(0))`` is a
+``EventDesign(event_type, align, non_trading_day, trim=None, post_after=timedelta(0), max_shift=60)`` is a
 retrospective event study. Each event is placed at its aligned instant ``t = event_time + post_after``
 (``post_after`` delays the reaction window, e.g. to let a press conference end) and then on the
 target series' sessions:
@@ -23,7 +23,11 @@ target series' sessions:
 
 ``trim = (pre, post)``: a kept row needs ``pre`` sessions before and ``post`` sessions after its post row
 inside the target series (room for date-shift placebos); events closer to the series edges are dropped
-as ``edge``. Trimming applies to these retrospective studies only; panels use availability instead.
+as ``edge``. ``trim=None`` (default) derives it from the placebo's largest shift ``max_shift`` (default
+60, the register's ±6…60) and the targets: ``pre = max_shift + largest backward span``, ``post =
+max_shift + largest forward span`` (``trim_for``), so every shifted target stays inside the series: a
+one-session forward target gives (60, 61), ``abs_change`` (span (-1, 0)) gives (61, 60).
+``meta["trim"]`` records the trim used and ``meta["trim_derived"]`` whether it was derived. Trimming applies to these retrospective studies only; panels use availability instead.
 
 ``rows(view, events, measures, targets, controls)``:
 
@@ -120,9 +124,21 @@ class EventDesign:
     event_type: str
     align: Alignment
     non_trading_day: Literal["next", "drop"]
-    trim: tuple[int, int] = (60, 61)
+    trim: tuple[int, int] | None = None
     post_after: timedelta = timedelta(0)
     calendar: str = "XNYS"
+    max_shift: int = 60
+
+    def trim_for(self, targets: Mapping[str, TargetSpec]) -> tuple[int, int]:
+        """The trim used with ``targets``: the explicit ``trim``, or the derived one when ``trim`` is None:
+        ``(max_shift + largest backward span, max_shift + largest forward span)`` over the targets'
+        ``fn.span`` (backward ``max(0, -lo)``, forward ``max(0, hi)``)."""
+        if self.trim is not None:
+            return self.trim
+        spans = [spec.fn.span for spec in targets.values() if isinstance(spec, TargetSpec) and spec.fn]
+        back = max((max(0, -lo) for lo, _ in spans), default=0)
+        fwd = max((max(0, hi) for _, hi in spans), default=0)
+        return (self.max_shift + back, self.max_shift + fwd)
 
     def __post_init__(self) -> None:
         if not isinstance(self.event_type, str) or not self.event_type:
@@ -133,12 +149,20 @@ class EventDesign:
             raise bad_design(
                 f"non_trading_day must be one of {NON_TRADING_DAY}, got {self.non_trading_day!r}"
             )
-        trim = tuple(self.trim)
-        if len(trim) != 2 or not all(
-            isinstance(x, int | np.integer) and not isinstance(x, bool) and x >= 0 for x in trim
+        if (
+            isinstance(self.max_shift, bool)
+            or not isinstance(self.max_shift, int | np.integer)
+            or self.max_shift < 0
         ):
-            raise bad_design(f"trim must be two integers >= 0 (pre, post), got {self.trim!r}")
-        object.__setattr__(self, "trim", (int(trim[0]), int(trim[1])))
+            raise bad_design(f"max_shift must be an integer >= 0, got {self.max_shift!r}")
+        object.__setattr__(self, "max_shift", int(self.max_shift))
+        if self.trim is not None:
+            trim = tuple(self.trim)
+            if len(trim) != 2 or not all(
+                isinstance(x, int | np.integer) and not isinstance(x, bool) and x >= 0 for x in trim
+            ):
+                raise bad_design(f"trim must be two integers >= 0 (pre, post), got {self.trim!r}")
+            object.__setattr__(self, "trim", (int(trim[0]), int(trim[1])))
         if not isinstance(self.post_after, timedelta) or self.post_after < timedelta(0):
             raise bad_design(f"post_after must be a timedelta >= 0, got {self.post_after!r}")
         TradingCalendar(self.calendar)
@@ -224,6 +248,7 @@ class EventDesign:
                 raise bad_design(f"target {k!r} must be a TargetSpec with a target fn")
         ms = check_measures(measures)
         cs = check_controls(controls, prior_allowed=True)
+        trim = self.trim_for(targets)
         check_columns(targets, cs, ms)
         cal = TradingCalendar(self.calendar)
         reader = SeriesReader(view, cal)
@@ -250,8 +275,8 @@ class EventDesign:
             for col, spec in targets.items():
                 ss = reader.sessions(spec.source, spec.series_id, spec.entity_for(e))
                 idx = self.post_index(ss, t, cal, cache)
-                lo = min(-self.trim[0], spec.fn.span[0])
-                hi = max(self.trim[1], spec.fn.span[1])
+                lo = min(-trim[0], spec.fn.span[0])
+                hi = max(trim[1], spec.fn.span[1])
                 if idx is None or idx + lo < 0 or idx + hi >= len(ss):
                     edge = True
                     break
@@ -347,7 +372,9 @@ class EventDesign:
             "event_type": self.event_type,
             "align": self.align,
             "non_trading_day": self.non_trading_day,
-            "trim": list(self.trim),
+            "trim": list(trim),
+            "trim_derived": self.trim is None,
+            "max_shift": self.max_shift,
             "post_after_seconds": self.post_after.total_seconds(),
             "calendar": self.calendar,
             "n_events": len(evs),

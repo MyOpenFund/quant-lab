@@ -237,7 +237,6 @@ def event_study(**over):
             "event_type": "note",
             "align": "close_to_close",
             "non_trading_day": "next",
-            "trim": [61, 61],
         },
         "embedding_set": {"source": "vec"},
         "measures": {
@@ -1082,3 +1081,8 @@ def test_placebo_needs_trim_to_cover_the_shifts(tmp_path):
     off = study_with(design=design, robustness={"placebo": {"enabled": False}})
     r = run_study(off, CAT, tmp_path / "off", label="exploratory", null_draws=10)
     assert r.tests[0].placebo is None
+
+
+def test_default_trim_is_derived_from_the_placebo_and_recorded(result):
+    meta = result.design["meta"]
+    assert meta["trim_derived"] is True and meta["trim"] == [61, 60] and meta["max_shift"] == 60

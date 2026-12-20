@@ -37,9 +37,11 @@
 7. **Date-shift placebo** (event designs): every row's target recomputed ``s`` sessions away for
    ``s`` in ±``min_abs``…±``max_shift`` (6…60), rows whose shifted day lies within ``exclusion_within``
    (1) sessions of an event of the same type on the same series left out at that shift, the estimator
-   rerun with the controls held; two-sided p (``shift_placebo``). The design's ``trim`` must cover the
-   largest shift plus the target's span (``max_shift - lo`` sessions before, ``max_shift + hi`` after),
-   else ``[placebo_out_of_trim]`` before anything runs.
+   rerun with the controls held; two-sided p (``shift_placebo``). By default the design's ``trim`` is
+   derived from ``max_shift`` and the targets' spans (``EventDesign.trim_for``; recorded in
+   ``design.meta["trim"]`` with ``trim_derived``); an explicit ``trim`` must cover the largest shift
+   plus the target's span (``max_shift - lo`` before, ``max_shift + hi`` after), else
+   ``[placebo_out_of_trim]`` before anything runs.
 8. **Encoder split** (spec §5.6): every test whose measure is encoder-based is re-estimated on the rows
    on or before the encoder's effective cutoff and after it, by the local date in the design calendar's
    time zone (event: ``event_time``; panel: ``known_at``, availability calendar); a row on the cutoff's
@@ -515,6 +517,8 @@ class _Run:
         if self.panel or not cfg.enabled:
             return
         trim = self.design.trim
+        if trim is None:  # derived from max_shift and the targets: covers the shifts by construction
+            return
         for t in self.spec.tests:
             lo, hi = self.targets[t.target].fn.span
             need = (cfg.max_shift - lo, cfg.max_shift + hi)

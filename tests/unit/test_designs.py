@@ -917,3 +917,15 @@ def test_benchmark_truncated_lists_only_pairs_with_kept_rows():
     )
     f = design.rows(view, [filing("A_may", "A", ny(2024, 5, 1, 10))], {}, TR)
     assert f.df.empty and f.meta["benchmark_truncated"] == []
+
+
+def test_derived_trim_follows_max_shift_and_target_spans():
+    d = EventDesign("e", "close_to_close", "drop")
+    assert d.trim is None
+    assert d.trim_for({"t": TargetSpec("mkt", "y", fwd_mean_abs(1))}) == (60, 61)
+    assert d.trim_for({"t": TargetSpec("mkt", "y", abs_change)}) == (61, 60)
+    both = {"a": TargetSpec("mkt", "y", abs_change), "b": TargetSpec("mkt", "y", fwd_mean_abs(5))}
+    assert EventDesign("e", "close_to_close", "drop", max_shift=10).trim_for(both) == (11, 15)
+    assert EventDesign("e", "close_to_close", "drop", trim=(3, 4)).trim_for(both) == (3, 4)
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+        EventDesign("e", "close_to_close", "drop", max_shift=-1)

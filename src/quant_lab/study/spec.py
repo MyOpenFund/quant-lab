@@ -233,7 +233,8 @@ class EventDesignSpec(_Strict):
     event_type: Name
     align: Literal["close_to_close", "event_time_aware"]
     non_trading_day: Literal["next", "drop"]
-    trim: tuple[int, int] = (60, 61)
+    trim: tuple[int, int] | None = None
+    """None: derived from the placebo's max_shift and the targets' spans (``EventDesign.trim_for``)."""
     post_after_seconds: float = Field(default=0.0, ge=0.0)
     calendar: Name = "XNYS"
     sample: SampleSpec = Field(default_factory=SampleSpec)
