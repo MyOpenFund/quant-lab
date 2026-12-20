@@ -1,4 +1,4 @@
-"""Registered node-free graph measures: a current window graph against the previous one (spec §5.7).
+"""Registered node-free graph measures: a current window graph against the previous one.
 
 Six measures, registered on import, each with ``requires_baseline="novelty.embedding"`` (a graph measure is
 read next to the plain embedding novelty of the same documents):

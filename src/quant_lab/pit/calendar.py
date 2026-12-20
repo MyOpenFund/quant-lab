@@ -65,8 +65,17 @@ class TradingCalendar:
         sessions = self._cal.sessions
         pos = sessions.searchsorted(ts, side="right")
         if pos >= len(sessions):
-            raise QuantLabError("calendar_out_of_range", f"no {self.name} session after {d} in the calendar range")
+            raise QuantLabError(
+                "calendar_out_of_range", f"no {self.name} session after {d} in the calendar range"
+            )
         return sessions[pos].date()
+
+    def sessions_in_range(self, start: date, end: date) -> list[date]:
+        """The sessions from ``start`` to ``end`` inclusive, in order (both inside the calendar range)."""
+        lo, hi = self._check(start), self._check(end)
+        if hi < lo:
+            return []
+        return [ts.date() for ts in self._cal.sessions_in_range(lo, hi)]
 
     def close_utc(self, d: date) -> datetime:
         """The (possibly early) close of session ``d``, as an aware UTC datetime."""

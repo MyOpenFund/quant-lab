@@ -248,3 +248,13 @@ def test_malformed_values_coded():
     mixed = pd.concat([base, base.assign(known_at_kind=float("nan"), valid_date=D(2020, 2, 29))])
     with pytest.raises(QuantLabError, match=r"^\[bad_known_at_kind\]"):
         SeriesFrame.from_frame(mixed)
+
+
+@pytest.mark.parametrize("col", ["known_at", "observed_at"])
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NaT])
+def test_missing_time_is_its_own_code(col, missing):
+    base = frame([("x", D(2020, 1, 31), K(2020, 2, 5), 1.0), ("x", D(2020, 2, 28), K(2020, 3, 5), 2.0)]).df
+    base[col] = base[col].astype(object)
+    base.loc[1, col] = missing
+    with pytest.raises(QuantLabError, match=rf"^\[missing_time\] column '{col}' has 1 missing value"):
+        SeriesFrame.from_frame(base)

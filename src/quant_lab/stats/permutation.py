@@ -75,11 +75,19 @@ class PermResult:
         return mc_se(self.p_one_sided, self.n_draws)
 
     def to_dict(self) -> dict:
-        return json_safe({
-            "observed": self.observed, "p_one_sided": self.p_one_sided, "mc_se": self.mc_se,
-            "direction": self.direction, "method": self.method, "n_draws": self.n_draws, "n_obs": self.n_obs,
-            "dropped": self.dropped, "intercept_added": self.intercept_added,
-        })
+        return json_safe(
+            {
+                "observed": self.observed,
+                "p_one_sided": self.p_one_sided,
+                "mc_se": self.mc_se,
+                "direction": self.direction,
+                "method": self.method,
+                "n_draws": self.n_draws,
+                "n_obs": self.n_obs,
+                "dropped": self.dropped,
+                "intercept_added": self.intercept_added,
+            }
+        )
 
 
 def _prepare(y, X, col, groups, n, rng, direction):
@@ -95,7 +103,9 @@ def _prepare(y, X, col, groups, n, rng, direction):
     if Xm.shape[0] != yv.size:
         raise QuantLabError("length_mismatch", f"X has {Xm.shape[0]} rows, y has {yv.size}")
     if isinstance(col, bool) or not isinstance(col, int | np.integer) or not 0 <= col < Xm.shape[1]:
-        raise QuantLabError("invalid_parameter", f"col must index a column of X (0..{Xm.shape[1] - 1}), got {col!r}")
+        raise QuantLabError(
+            "invalid_parameter", f"col must index a column of X (0..{Xm.shape[1] - 1}), got {col!r}"
+        )
     n = check_int(n, "n", minimum=1)
     direction = check_direction(direction)
     if rng is None:
@@ -163,7 +173,9 @@ def _permutations(codes: np.ndarray, n_draws: int, gen: np.random.Generator):
         done += b
 
 
-def freedman_lane(y, X, col: int, groups, n: int = 500, rng=None, *, direction: str = "positive") -> PermResult:
+def freedman_lane(
+    y, X, col: int, groups, n: int = 500, rng=None, *, direction: str = "positive"
+) -> PermResult:
     yv, Xm, Z, col, codes, n, gen, direction, dropped, added = _prepare(y, X, col, groups, n, rng, direction)
     # coefficient of col = c @ y, with c the col-th row of (X'X)^-1 X'
     c = np.linalg.pinv(Xm)[col]
@@ -176,7 +188,9 @@ def freedman_lane(y, X, col: int, groups, n: int = 500, rng=None, *, direction: 
     return PermResult(observed, null, p, direction, "freedman_lane", int(yv.size), dropped, added)
 
 
-def naive_permutation(y, X, col: int, groups, n: int = 500, rng=None, *, direction: str = "positive") -> PermResult:
+def naive_permutation(
+    y, X, col: int, groups, n: int = 500, rng=None, *, direction: str = "positive"
+) -> PermResult:
     yv, Xm, Z, col, codes, n, gen, direction, dropped, added = _prepare(y, X, col, groups, n, rng, direction)
     x = Xm[:, col]
     proj = np.linalg.pinv(Z)  # (Z'Z)^-1 Z'

@@ -1,5 +1,121 @@
 # quant-lab
 
-quant-lab is a set of tools to test, without hindsight, whether dated text tells markets something new: every
-piece of text is used only from the moment it was actually known, and results are compared against honest
-baselines. The library holds no data and no strategies; those live elsewhere.
+<!-- plain:start -->
+## What it is, in plain words
+
+Companies, governments and central banks publish a lot of text: statements, speeches, annual reports.
+quant-lab is a set of tools to answer one question about such text:
+
+> **Does this text tell the market something it did not already know?**
+
+It turns text into maps of meaning, where each passage is a point and similar passages are linked, and
+uses the shape of these maps to measure how new a piece of text is. It then checks whether that novelty
+lines up with what markets did afterwards.
+
+It is easy to find patterns in financial data by chance. So every test run with quant-lab follows five
+rules:
+
+1. **Write the hypothesis down before looking.** The question, the data and the decision rule are
+   committed to a dated record (git) before any result exists, so they cannot be adjusted to fit the data.
+2. **No peeking into the future.** Every piece of text and every price is used only from the moment it
+   was actually public.
+3. **A rehearsal on gibberish first.** Before the real run, the whole test runs on random text. If random
+   text "works", the test is broken.
+4. **Comparison with luck.** Each result is compared with hundreds of runs on random text. A test around
+   dated events is also run again on shifted dates; a test across many companies at once has no such
+   shift, and is compared instead with the same test after reshuffling the companies within each period.
+5. **Simple first.** A sophisticated measure only counts if it does better than a simple one, such as
+   "how different is this text from the last one?".
+
+Every report starts with a short box in plain words: the question, the answer (yes, no, or not enough
+data), how confident it is, and what the result does not show. That box is written by the tool from the
+result itself, never typed by hand. A well-established "no" is a result too.
+
+The library holds no data and no strategies: it is the method, tested on made-up data. Nothing here is
+investment advice.
+<!-- plain:end -->
+
+```text
+  dated text ──► graph of meaning ──► measure ──► test against luck ──► verdict
+  (as known       (passages linked     (how new     (random text,         (yes / no /
+   at the time)    by similarity)       is it?)      shifted dates)        not enough data)
+```
+
+## Status
+
+Version `0.1.0`, phase 1 (the generic core), not yet on PyPI. What works today, tested on synthetic data
+with the network disabled (about 1,100 tests on Python `3.11` to `3.13`):
+
+- point-in-time data: documents and series with two clocks (when a value was released, when it was
+  known), a view that only shows what was known at a given instant, and tests that inject future rows to
+  prove it;
+- measures of novelty, from plain word counts to graph and sub-graph measures, each with its algebra and
+  its stability written down;
+- inference: random-text nulls, permutations that respect control variables, shifted-date placebos, a
+  declared decision rule and calibration tests;
+- studies, a rehearsal on random text, a pre-registration gate based on git, and generated reports.
+
+Not yet there:
+
+- phase 2: backtests and strategy tools, pluggable models, and adapters to real data stores;
+- phase 3: hooks for agents that read text and act on it without seeing the future.
+
+Strategies built with quant-lab, and anything that uses real data, live in a separate repository.
+
+Known limits, also stated in every report where they apply: the gate proves the order of events (the
+hypothesis was registered before the data was pinned), not that nobody looked at the data first; git
+commit dates are set by the author's machine. Only prospective tests, on events that happen after the
+registration, cannot be faked.
+
+## Install
+
+Until the first release, install from source:
+
+```bash
+git clone https://github.com/MyOpenFund/quant-lab && cd quant-lab
+pip install -c constraints.txt -e ".[dev]"   # the library, the quant-lab command and the test tools
+pip install -e ".[embed]"                    # optional: sentence-transformers, to embed text
+pytest -q -m "slow or not slow"              # the whole suite, about 4 minutes
+```
+
+Once released: `pip install myopenfund-quant-lab` (and `myopenfund-quant-lab[embed]`).
+
+Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) under a fixed,
+hashed rule.
+
+## Try it on synthetic data
+
+Each example generates its own made-up data with a planted effect, then runs the whole honest path.
+Copy one into a git repository of your own that has a remote (the gate checks that the registration was
+pushed; `--allow-unpushed` labels a run `confirmatory-local` instead):
+
+```bash
+cp examples/event_synthetic/* my-study/ && cd my-study
+python generate.py                         # data/ (seed 7)
+quant-lab sources check study.yaml         # the sources and their point-in-time reads
+quant-lab dryrun prereg.yaml               # the rehearsal on random text: dryrun/dryrun.json
+git add study.yaml prereg.yaml dryrun/dryrun.json && git commit -m "Register" && git push
+quant-lab snapshot create prereg.yaml      # the data, pinned after the registration
+quant-lab run prereg.yaml --confirmatory   # the gate, then the run: runs/confirmatory/result.json
+quant-lab report runs/confirmatory/result.json --narrative narrative.md
+```
+
+`examples/panel_synthetic` does the same for a cross-section of entities (forward abnormal returns,
+monthly rank regressions). Exit codes: 0 ok, 1 error or refusal, 3 degraded data (see
+[docs/PUBLIC_API.md](docs/PUBLIC_API.md)).
+
+## Documentation
+
+- [docs/PUBLIC_API.md](docs/PUBLIC_API.md): the Python API, the study, pre-registration and result files,
+  and the command line.
+- [docs/POINT_IN_TIME.md](docs/POINT_IN_TIME.md): how every read is limited to what was known, and how
+  look-ahead is tested.
+- [docs/METHODS.md](docs/METHODS.md): each measure's algebra and stability, graph rules, stability and
+  reference selectors.
+- [docs/INFERENCE.md](docs/INFERENCE.md): the decision rule, the random-text null, permutations, placebos,
+  the dry run and the pre-registration gate, with their limits.
+- [CHANGELOG.md](CHANGELOG.md).
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

@@ -1,4 +1,8 @@
-"""Bitemporal series: every value carries what it describes and when it became known."""
+"""Bitemporal series: every value carries what it describes and when it became known.
+
+``SeriesFrame.from_frame`` refuses a table with a missing column (``[missing_column]``), a missing key
+(``[missing_key]``), a missing ``observed_at`` or ``known_at`` (``[missing_time]``), a naive one
+(``[naive_datetime]``), a non-numeric value (``[bad_value]``) or an unknown ``known_at_kind``."""
 
 from __future__ import annotations
 
@@ -27,6 +31,9 @@ _VERSION_KEY = ["series_id", "entity", "valid_date"]
 
 
 def _utc_column(s: pd.Series, field: str) -> pd.Series:
+    missing = int(s.isna().sum())
+    if missing:  # a missing clock is not a naive one: say which
+        raise QuantLabError("missing_time", f"column {field!r} has {missing} missing value(s)")
     vals = [ensure_utc(v, field) for v in s]
     return pd.Series(pd.to_datetime(vals, utc=True), index=s.index, dtype="datetime64[ns, UTC]")
 

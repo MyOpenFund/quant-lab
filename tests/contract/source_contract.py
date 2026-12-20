@@ -1,4 +1,4 @@
-"""Shared point-in-time contract suite for every source (spec §5.5).
+"""Shared point-in-time contract suite for every source.
 
 ``check_source(src)`` returns a list of problems, each starting with a code (``"<code>: <detail>"``);
 an empty list means the source passes. It checks: the reader's own refused rows (``problems()``),

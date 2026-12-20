@@ -55,7 +55,9 @@ def power_at(n: int, rho: float, alpha: float = 0.05, k: int = 0, one_sided: boo
     return _power(n, math.atanh(abs(r)), alpha, k, bool(one_sided))
 
 
-def n_required(rho: float, alpha: float = 0.05, power: float = 0.8, k: int = 0, one_sided: bool = True) -> int:
+def n_required(
+    rho: float, alpha: float = 0.05, power: float = 0.8, k: int = 0, one_sided: bool = True
+) -> int:
     r = _rho(rho)
     if r == 0.0:
         raise QuantLabError("invalid_parameter", "rho = 0 cannot be detected at any n")

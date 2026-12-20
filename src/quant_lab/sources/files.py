@@ -104,14 +104,14 @@ def _max_time(times: Sequence[datetime]) -> datetime | None:
 
 
 class FileDocuments:
-    """Documents from a JSONL file (spec §5.5), one object per line.
+    """Documents from a JSONL file, one object per line.
 
     Fields: ``doc_id``, ``entity`` (``{scheme, value}``), ``doc_type``, ``released_at``, ``known_at``,
     ``known_at_kind``, ``known_at_basis``, ``text`` or ``parts`` (``{name: text}``), and optionally
     ``date_precision`` in ``DATE_PRECISIONS`` (``day`` when absent). Other fields go to ``meta``.
 
     Documents listed in ``exclusions`` (YAML list of ``{doc_id, reason, reference}``) are always dropped;
-    documents whose ``date_precision`` is not ``day`` are dropped unless ``allow_imprecise`` (spec §5.4).
+    documents whose ``date_precision`` is not ``day`` are dropped unless ``allow_imprecise``.
     """
 
     def __init__(
@@ -259,7 +259,7 @@ class FileSeries:
     """Series from a Parquet or CSV file holding the ``SeriesFrame`` columns; one table per ``series_id``.
 
     Every table is an ``observations`` table unless it is a key of ``system_knowledge`` (table -> reason
-    it may be read latest without the clock, spec §5.4).
+    it may be read latest without the clock; see docs/POINT_IN_TIME.md).
     """
 
     def __init__(

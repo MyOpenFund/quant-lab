@@ -1,10 +1,10 @@
-"""Measure registry and the context a measure reads from (spec §5.7).
+"""Measure registry and the context a measure reads from.
 
 A measure is a **pure function of point-in-time inputs and two substitutable lookups**:
 
 - documents and chunks come only through ``ctx.view`` (a ``PointInTimeView``);
 - vectors come only through ``ctx.vectors(chunk_ids)`` (a ``VectorLookup``);
-- tokens come only through ``ctx.tokens(text)`` (a ``TokenLookup``).
+- tokens come only through ``ctx.tokens(text, chunk_id)`` (a ``TokenLookup``), called per chunk.
 
 A measure never reads a source directly. Because vectors and tokens go through lookups, the random-text
 null can rerun any measure with substituted vectors or tokens and nothing else changed.
@@ -24,7 +24,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -57,18 +57,25 @@ FAMILIES: tuple[str, ...] = ("baseline", "graph", "subspace", "custom")
 VectorLookup = Callable[[Sequence[str]], np.ndarray]
 """Rows (one per chunk id, in order) for the given chunk ids."""
 
-TokenLookup = Callable[[str], list[str]]
-"""Tokens of one text, in order."""
+
+class TokenLookup(Protocol):
+    """Tokens of one chunk's text, in order: ``tokens(text, chunk_id)`` (both positional). Measures always
+    pass the chunk id; the default tokenizer ignores it, and the random-text null keys its random tokens
+    by it (each chunk gets independent tokens, as each chunk gets an independent random vector)."""
+
+    def __call__(self, text: str, chunk_id: str | None = None, /) -> list[str]: ...
+
 
 # Runs of Unicode letters or digits; underscores and every other character separate tokens.
 _TOKEN = re.compile(r"[^\W_]+")
 
 
-def default_tokenizer(text: str) -> list[str]:
+def default_tokenizer(text: str, chunk_id: str | None = None) -> list[str]:
     """Lower-cased runs of Unicode letters and digits (``[^\\W_]+`` after ``str.lower``), in order.
 
     Punctuation, whitespace, hyphens and underscores separate tokens; no stemming and no stop words.
-    ``"Re-rating, été 2025"`` gives ``["re", "rating", "été", "2025"]``.
+    ``"Re-rating, été 2025"`` gives ``["re", "rating", "été", "2025"]``. ``chunk_id`` is accepted for the
+    ``TokenLookup`` signature and ignored.
     """
     return _TOKEN.findall(text.lower())
 
@@ -83,7 +90,7 @@ class MeasureInfo:
 
     ``algebra`` names the algebraic object the measure computes; ``stability`` says how it moves when its
     inputs move (or why it is unsafe). ``encoder_based`` is true when the value depends on an encoder's
-    vectors (such measures get the encoder-cutoff split and need an encoder-free sibling, spec §5.6).
+    vectors (such measures get the encoder-cutoff split and need an encoder-free sibling; see docs/POINT_IN_TIME.md).
 
     Refused with ``[bad_measure_info]``: an empty ``name``, ``algebra`` or ``stability``, a ``family``
     outside ``FAMILIES``, ``references`` that are not strings, a non-string ``requires_baseline`` other

@@ -1,4 +1,4 @@
-"""The point-in-time view: the only door through which measures, studies and backtests read data (spec §5.4).
+"""The point-in-time view: the only door through which measures, studies and backtests read data.
 
 A ``PointInTimeView`` serves what was known at ``as_of`` and nothing else:
 
@@ -18,6 +18,9 @@ the clock (``"<source>:<series_id>"``), and an encoder whose effective cutoff is
 date of ``as_of`` (``"<source>:encoder:<model_id>@<cutoff>"``; refused instead with ``strict_encoder=True``).
 
 ``access_log`` holds one ``AccessRecord`` per successful public call.
+
+``view.at(t)`` gives a view of the same catalog at an earlier instant (never a later one): the designs
+compute each row's measures in a view at the row's own instant.
 """
 
 from __future__ import annotations
@@ -119,6 +122,33 @@ class PointInTimeView:
     def ex_post_metadata(self) -> list[str]:
         """A copy of the disclosures of information read from after ``as_of`` on purpose."""
         return list(self._ex_post)
+
+    def at(self, t: datetime, basis: Basis | None = None) -> PointInTimeView:
+        """A view of the same catalog at an earlier instant ``t`` (aware; ``t <= as_of``).
+
+        It keeps ``strict_encoder`` and, unless ``basis`` is given, the basis. Its disclosures
+        (``ex_post_metadata``) are shared with this view, so a read at ``t`` that uses later knowledge is
+        disclosed here too; its access log and the chunks it serves are its own. A ``t`` after ``as_of``
+        is refused with ``LookAheadError`` ``[after_as_of]``: a view cannot see further than the view it
+        comes from.
+        """
+        t = ensure_utc(t, "t")
+        if t > self._as_of:
+            raise LookAheadError(
+                f"a view at {t.isoformat()} is after this view's as_of {self._as_of.isoformat()}",
+                code="after_as_of",
+            )
+        child = PointInTimeView(
+            self._catalog, t, self._basis if basis is None else basis, self._strict_encoder
+        )
+        child._ex_post = self._ex_post
+        child._vector_index = self._vector_index  # a cache keyed by source and embedding set
+        return child
+
+    def table_role(self, source: str, series_id: str) -> str:
+        """The role a market source declares for a table (``"observations"`` or ``"system_knowledge"``;
+        ``"observations"`` for a table it does not list). Metadata only: no row is read or logged."""
+        return self._source(source, MarketSource, "table_role").table_roles().get(series_id, "observations")
 
     # --- internals -------------------------------------------------------------------------------
 

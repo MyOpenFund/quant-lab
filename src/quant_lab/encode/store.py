@@ -1,4 +1,4 @@
-"""Embedding sets and their on-disk format (spec §5.6).
+"""Embedding sets and their on-disk format.
 
 A set is a directory of three files:
 

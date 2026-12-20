@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "myopenfund-quant-lab"
-version = "0.0.1"
+version = "0.1.0"
 description = "Point-in-time tests of whether dated text tells markets something new."
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
   "numpy",
   "scipy",
-  "pandas",
+  "pandas<4",
   "pyarrow",
   "statsmodels>=0.14,<0.15",
   "scikit-learn",
@@ -39,7 +39,7 @@ addopts = "--disable-socket -p no:cacheprovider"
 testpaths = ["tests"]
 pythonpath = ["tests"]
 markers = [
-  "slow: calibration tests (seconds, fixed seeds); run by default and in CI",
+  "slow: calibration and end-to-end example tests (seconds to a minute, fixed seeds); run by default and in CI",
 ]
 
 [tool.ruff]

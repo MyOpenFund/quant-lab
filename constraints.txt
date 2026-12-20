@@ -1,3 +1,5 @@
+# Pinned versions the test suite passes with (CI installs with pip install -c constraints.txt -e ".[dev]").
+# numpy, scipy and scikit-learn have no release for Python 3.11 at the newer pins: 3.11 gets the older ones.
 annotated-types==0.8.0
 build==1.6.1
 certifi==2026.11.20
@@ -26,7 +28,8 @@ mdurl==0.1.2
 more-itertools==11.2.1
 narwhals==2.31.0
 nh3==0.3.8
-numpy==2.5.5
+numpy==2.4.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
 packaging==26.4
 pandas==3.1.2
 patsy==1.0.3
@@ -48,8 +51,10 @@ requests-toolbelt==1.0.0
 rfc3986==2.0.0
 rich==15.0.0
 ruff==0.17.8
-scikit-learn==1.10.0
-scipy==1.18.1
+scikit-learn==1.9.1; python_version < "3.12"
+scikit-learn==1.10.0; python_version >= "3.12"
+scipy==1.17.1; python_version < "3.12"
+scipy==1.18.1; python_version >= "3.12"
 SecretStorage==3.5.0
 sortedcontainers==2.4.0
 statsmodels==0.14.6

@@ -281,7 +281,9 @@ def generate(out: Path = OUT) -> list[Path]:
     vectors = rng.normal(size=(len(chunks), VECTOR_CARD.dim))
     vec_dir = out / "vectors"
     save_embedding_set(
-        EmbeddingSet(vectors, [c.chunk_id for c in chunks], [text_sha256(c.text) for c in chunks], VECTOR_CARD),
+        EmbeddingSet(
+            vectors, [c.chunk_id for c in chunks], [text_sha256(c.text) for c in chunks], VECTOR_CARD
+        ),
         vec_dir,
     )
     written.extend(vec_dir / n for n in (INDEX_FILE, META_FILE, VECTORS_FILE))

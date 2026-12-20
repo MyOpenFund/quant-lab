@@ -1,4 +1,4 @@
-"""Data snapshots (spec §5.4): a manifest of every input a catalog reads, to pin and re-check a run.
+"""Data snapshots: a manifest of every input a catalog reads, to pin and re-check a run.
 
 Each input is named ``"<catalog source name>/<input name>"``; input names are file names or view labels,
 never paths, so a manifest carries no host path. ``snapshot_id`` is the sha256 of the canonical JSON of

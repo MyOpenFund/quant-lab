@@ -1,9 +1,20 @@
 """Graphs over vectors: a hashed rule, building through eigenmind, rule comparison, node-free measures,
-measured stability, reference selectors, audit-only picks, thematic sub-graphs and the movement score."""
+measured stability, reference selectors, audit-only picks, thematic sub-graphs and the movement score.
+
+``mutual_knn`` and ``quantile_graph`` are shorthands for ``build_graph`` with a ``GraphRule`` of that
+kind; every graph, theirs included, is built under a hashed rule.
+"""
 
 from quant_lab.graph.audit import VERTEX_MIN_DEGREE_QUANTILE, audit_picks
 from quant_lab.graph.bridges import bridge_count, bridge_similarity
-from quant_lab.graph.build import Graph, build_graph, compare_rules, mutual_knn_rowwise
+from quant_lab.graph.build import (
+    Graph,
+    build_graph,
+    compare_rules,
+    mutual_knn,
+    mutual_knn_rowwise,
+    quantile_graph,
+)
 from quant_lab.graph.filtration import betti0_curve, betti0_distance, h0_heights
 from quant_lab.graph.reference_selectors import (
     REFERENCE_SELECTORS,
@@ -53,8 +64,10 @@ __all__ = [
     "laplacian_spectrum",
     "movement_details",
     "movement_score",
+    "mutual_knn",
     "mutual_knn_rowwise",
     "normalized_laplacian",
+    "quantile_graph",
     "seed_members",
     "select_reference",
     "select_reference_details",

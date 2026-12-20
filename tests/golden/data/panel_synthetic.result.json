@@ -1,0 +1,554 @@
+{
+  "schema": "quant-lab/result/v1",
+  "run_id": "c62b4c857ecf4a6eb80843c6bb3e10e5",
+  "created_at": "2026-12-20T13:22:06.524150+00:00",
+  "label": "confirmatory",
+  "study": {
+    "id": "panel-synthetic",
+    "label": "Synthetic panel study",
+    "question": "Do entities whose filing is more novel earn more than the others over the next month?",
+    "schema": "quant-lab/study/v1",
+    "analysis_hash": "3ef04c28198af83a14fad0219119b1cf09c5d7cc8e528d4257cc0a76e39cf149",
+    "as_of": "2025-12-31T00:00:00+00:00",
+    "design": "panel",
+    "decision_rule": {
+      "analytic_alpha": 0.05,
+      "null_alpha": 0.05,
+      "bh_q": 0.1
+    }
+  },
+  "prereg": {
+    "label": "confirmatory",
+    "prereg_hash": "5a97259fd3e9dc9193842e18925ba93ca0dd444d1a696c0e19a519ecb4c30c83",
+    "study_hash": "3ef04c28198af83a14fad0219119b1cf09c5d7cc8e528d4257cc0a76e39cf149",
+    "prereg_path": "prereg.yaml",
+    "study_paths": [
+      "study.yaml"
+    ],
+    "commit_sha": "6c56b0af9f805b207b825e362ca56ea6d3a65fe1",
+    "commit_time": "2026-01-05T09:00:00+00:00",
+    "remote_branch": "origin/main",
+    "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
+    "snapshot_created_at": "2026-12-20T13:21:41.320399+00:00",
+    "dryrun_path": "dryrun/dryrun.json",
+    "dryrun_hash": "6227d1c00d13c3876189d3d256fbb700583631c3f831b2bf979084354eb484f4",
+    "dryrun_commit_sha": "6c56b0af9f805b207b825e362ca56ea6d3a65fe1",
+    "dryrun_commit_time": "2026-01-05T09:00:00+00:00",
+    "null_draws": 200,
+    "dryrun_snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
+    "prospective": {
+      "enabled": false
+    },
+    "anchors": [],
+    "limits": "the gate proves ordering, not ignorance; only prospective arms are unforgeable"
+  },
+  "snapshot": {
+    "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
+    "inputs": [
+      {
+        "name": "ev/events.jsonl",
+        "sha256": "4a6d0d7af3d03740132d55400bbb63dedfac659285a545f89d97d5239a6df959",
+        "rows": 160,
+        "max_known_at": "2024-06-23T16:00:00+00:00"
+      },
+      {
+        "name": "mkt/series.csv",
+        "sha256": "0c65d8b618d53ca462b9e30555c38b008db296cd0cbf1d9b8a751470c9e4fe3d",
+        "rows": 5240,
+        "max_known_at": "2024-12-31T22:00:00+00:00"
+      },
+      {
+        "name": "text/documents.jsonl",
+        "sha256": "7f9736069e0c45ffea0556205ef954153d8e3f4baba8408d13230a266b5eea6f",
+        "rows": 160,
+        "max_known_at": "2024-06-23T16:00:00+00:00"
+      }
+    ]
+  },
+  "environment": {
+    "python": "3.13.18",
+    "implementation": "CPython",
+    "packages": {
+      "myopenfund-quant-lab": "0.1.0",
+      "eigenmind": "0.2.0",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "pandas": "3.1.2",
+      "pyarrow": "26.0.1",
+      "statsmodels": "0.14.6",
+      "scikit-learn": "1.10.0",
+      "pydantic": "2.14.4",
+      "threadpoolctl": "3.8.0",
+      "exchange_calendars": "4.13.4"
+    }
+  },
+  "seeds": {
+    "root": 7,
+    "tests": {
+      "t_fwd": {
+        "null": 8624442120089024149,
+        "freedman_lane": 2758214532506811177
+      },
+      "t_pre": {
+        "null": 7304297338802266296,
+        "freedman_lane": 417775295186257091
+      }
+    }
+  },
+  "encoders": [],
+  "measures": {
+    "terms": {
+      "measure": "novelty.terms",
+      "family": "baseline",
+      "algebra": "1 - cos of term-count vectors of the item and its reference, vocabulary fitted on the pair only",
+      "stability": "no look-ahead by construction: it reads only the item and its reference",
+      "references": [],
+      "requires_baseline": null,
+      "encoder_based": false,
+      "measured_stability": null,
+      "params": {
+        "text_source": "text",
+        "part": "text"
+      }
+    }
+  },
+  "graph": null,
+  "graph_summaries": {},
+  "anchors_authored_at": {},
+  "selector_completions": [],
+  "design": {
+    "n_rows": 150,
+    "dropped": {
+      "edge": 0,
+      "missing_target": 0,
+      "non_trading_day": 0,
+      "measure_nan": 10
+    },
+    "dropped_ids": {
+      "measure_nan": [
+        "E03_00",
+        "E05_00",
+        "E01_00",
+        "E02_00",
+        "E09_00",
+        "E08_00",
+        "E04_00",
+        "E07_00",
+        "E10_00",
+        "E06_00"
+      ]
+    },
+    "dropped_by_column": {
+      "terms": [
+        "E03_00",
+        "E05_00",
+        "E01_00",
+        "E02_00",
+        "E09_00",
+        "E08_00",
+        "E04_00",
+        "E07_00",
+        "E10_00",
+        "E06_00"
+      ]
+    },
+    "ex_post_metadata": [],
+    "meta": {
+      "design": "panel",
+      "windows": {
+        "fwd": [
+          2,
+          22
+        ],
+        "pre": [
+          -5,
+          -1
+        ]
+      },
+      "period": "month",
+      "min_entities": 10,
+      "periods_below_min_entities": [],
+      "universe": "mkt:members",
+      "universe_role": "observations",
+      "require_member": true,
+      "delisted_member": "to_cash",
+      "own_series_ended": "drop",
+      "own_series_to_cash": [],
+      "min_benchmark_coverage": 0.0,
+      "benchmark_truncated": [],
+      "availability": {
+        "calendar": "XNYS",
+        "cutoff_local": "16:00:00",
+        "lag_sessions": 0
+      },
+      "target_vintage": "latest_known_at_as_of",
+      "measure_instant": "decision_at",
+      "n_events": 160,
+      "off_calendar_rows": {
+        "mkt:tr": 0
+      }
+    },
+    "sample": {
+      "rule": {
+        "start": "2023-01-01",
+        "end": "2024-12-31",
+        "entities": null
+      },
+      "n_events_read": 160,
+      "n_events_in_sample": 160,
+      "first_event": "2023-03-03",
+      "last_event": "2024-06-23",
+      "years": [
+        2023,
+        2024
+      ]
+    },
+    "n_members": {
+      "min": 10,
+      "median": 10.0,
+      "max": 10
+    }
+  },
+  "tests": [
+    {
+      "test_id": "t_fwd",
+      "method": "fama_macbeth",
+      "measure": "terms",
+      "target": "fwd",
+      "controls": [],
+      "direction": "positive",
+      "primary": true,
+      "n": 15,
+      "estimate_statistic": "mean_period_slope",
+      "estimate": 0.4025720620842573,
+      "p_analytic": 2.437007537596908e-9,
+      "analytic": {
+        "slopes": {
+          "terms": 0.4025720620842573
+        },
+        "ts": {
+          "terms": 13.314332960528278
+        },
+        "ps": {
+          "terms": 2.437007537596908e-9
+        },
+        "p_dist": "t",
+        "periods": 15,
+        "obs": 150,
+        "skipped_periods": {},
+        "dropped": 0,
+        "reason": null,
+        "lags_used": 6,
+        "analytic_p_oversized": true,
+        "period_slopes": [
+          {
+            "period": "2023-04",
+            "terms": 0.16363636363636366
+          },
+          {
+            "period": "2023-05",
+            "terms": 0.41818181818181854
+          },
+          {
+            "period": "2023-06",
+            "terms": 0.47878787878787876
+          },
+          {
+            "period": "2023-07",
+            "terms": 0.09090909090909088
+          },
+          {
+            "period": "2023-08",
+            "terms": 0.3658536585365855
+          },
+          {
+            "period": "2023-09",
+            "terms": 0.5393939393939395
+          },
+          {
+            "period": "2023-10",
+            "terms": 0.5757575757575759
+          },
+          {
+            "period": "2023-11",
+            "terms": 0.24848484848484836
+          },
+          {
+            "period": "2023-12",
+            "terms": 0.6121212121212121
+          },
+          {
+            "period": "2024-01",
+            "terms": 0.2606060606060604
+          },
+          {
+            "period": "2024-02",
+            "terms": 0.20000000000000018
+          },
+          {
+            "period": "2024-03",
+            "terms": 0.6484848484848484
+          },
+          {
+            "period": "2024-04",
+            "terms": 0.503030303030303
+          },
+          {
+            "period": "2024-05",
+            "terms": 0.527272727272727
+          },
+          {
+            "period": "2024-06",
+            "terms": 0.40606060606060607
+          }
+        ]
+      },
+      "analytic_p_oversized": true,
+      "lags_used": 6,
+      "p_dist": "t",
+      "p_null": 0.004975124378109453,
+      "null_draws": 200,
+      "null_mc_se": 0.004975124378109453,
+      "null": {
+        "method": "random_text",
+        "n_draws": 200,
+        "n_nan": 0,
+        "seed": 8624442120089024149,
+        "mc_se": 0.004975124378109453,
+        "p_one_sided": 0.004975124378109453
+      },
+      "p_fl": 0.001996007984031936,
+      "p_fl_statistic": "rank_coefficient",
+      "freedman_lane": {
+        "observed": 0.40258690379951484,
+        "p_one_sided": 0.001996007984031936,
+        "mc_se": 0.001996007984031936,
+        "direction": "positive",
+        "method": "freedman_lane",
+        "n_draws": 500,
+        "n_obs": 150,
+        "dropped": 0,
+        "intercept_added": true,
+        "scale": "ranks",
+        "seed": 2758214532506811177
+      },
+      "p_placebo": null,
+      "placebo": null,
+      "power": null,
+      "verdict": {
+        "family": "main",
+        "test_id": "t_fwd",
+        "supported": true,
+        "p_max": 0.004975124378109453,
+        "bh": true,
+        "reason": null
+      },
+      "verdicts": [
+        {
+          "family": "main",
+          "test_id": "t_fwd",
+          "supported": true,
+          "p_max": 0.004975124378109453,
+          "bh": true,
+          "reason": null
+        }
+      ],
+      "encoder_split": null,
+      "column_cost": {}
+    },
+    {
+      "test_id": "t_pre",
+      "method": "fama_macbeth",
+      "measure": "terms",
+      "target": "pre",
+      "controls": [],
+      "direction": "positive",
+      "primary": false,
+      "n": 15,
+      "estimate_statistic": "mean_period_slope",
+      "estimate": -0.007292436560729221,
+      "p_analytic": 0.91199043720149,
+      "analytic": {
+        "slopes": {
+          "terms": -0.007292436560729221
+        },
+        "ts": {
+          "terms": -0.11254329660526997
+        },
+        "ps": {
+          "terms": 0.91199043720149
+        },
+        "p_dist": "t",
+        "periods": 15,
+        "obs": 150,
+        "skipped_periods": {},
+        "dropped": 0,
+        "reason": null,
+        "lags_used": 6,
+        "analytic_p_oversized": true,
+        "period_slopes": [
+          {
+            "period": "2023-04",
+            "terms": 0.5515151515151517
+          },
+          {
+            "period": "2023-05",
+            "terms": -0.05454545454545464
+          },
+          {
+            "period": "2023-06",
+            "terms": 0.042424242424242455
+          },
+          {
+            "period": "2023-07",
+            "terms": -0.1030303030303031
+          },
+          {
+            "period": "2023-08",
+            "terms": -0.048780487804878064
+          },
+          {
+            "period": "2023-09",
+            "terms": -0.2727272727272727
+          },
+          {
+            "period": "2023-10",
+            "terms": 0.17575757575757583
+          },
+          {
+            "period": "2023-11",
+            "terms": -0.6727272727272725
+          },
+          {
+            "period": "2023-12",
+            "terms": 0.13939393939393935
+          },
+          {
+            "period": "2024-01",
+            "terms": -0.11515151515151514
+          },
+          {
+            "period": "2024-02",
+            "terms": -0.15151515151515166
+          },
+          {
+            "period": "2024-03",
+            "terms": -0.01818181818181822
+          },
+          {
+            "period": "2024-04",
+            "terms": -0.07878787878787873
+          },
+          {
+            "period": "2024-05",
+            "terms": 0.2848484848484848
+          },
+          {
+            "period": "2024-06",
+            "terms": 0.21212121212121215
+          }
+        ]
+      },
+      "analytic_p_oversized": true,
+      "lags_used": 6,
+      "p_dist": "t",
+      "p_null": 0.46766169154228854,
+      "null_draws": 200,
+      "null_mc_se": 0.03528131472933611,
+      "null": {
+        "method": "random_text",
+        "n_draws": 200,
+        "n_nan": 0,
+        "seed": 7304297338802266296,
+        "mc_se": 0.03528131472933611,
+        "p_one_sided": 0.46766169154228854
+      },
+      "p_fl": 0.49700598802395207,
+      "p_fl_statistic": "rank_coefficient",
+      "freedman_lane": {
+        "observed": -0.0072756669361358,
+        "p_one_sided": 0.49700598802395207,
+        "mc_se": 0.02236027888432017,
+        "direction": "positive",
+        "method": "freedman_lane",
+        "n_draws": 500,
+        "n_obs": 150,
+        "dropped": 0,
+        "intercept_added": true,
+        "scale": "ranks",
+        "seed": 417775295186257091
+      },
+      "p_placebo": null,
+      "placebo": null,
+      "power": null,
+      "verdict": null,
+      "verdicts": [],
+      "encoder_split": null,
+      "column_cost": {}
+    }
+  ],
+  "families": {
+    "main": [
+      {
+        "family": "main",
+        "test_id": "t_fwd",
+        "supported": true,
+        "p_max": 0.004975124378109453,
+        "bh": true,
+        "reason": null
+      }
+    ]
+  },
+  "dryrun_ref": {
+    "path": "dryrun/dryrun.json",
+    "sha256": "6227d1c00d13c3876189d3d256fbb700583631c3f831b2bf979084354eb484f4",
+    "commit_sha": "6c56b0af9f805b207b825e362ca56ea6d3a65fe1",
+    "commit_time": "2026-01-05T09:00:00+00:00",
+    "verdict": "clean",
+    "analysis_hash": "3ef04c28198af83a14fad0219119b1cf09c5d7cc8e528d4257cc0a76e39cf149",
+    "prereg_hash": "5a97259fd3e9dc9193842e18925ba93ca0dd444d1a696c0e19a519ecb4c30c83",
+    "decision_rule": {
+      "analytic_alpha": 0.05,
+      "bh_q": 0.1,
+      "null_alpha": 0.05
+    },
+    "criteria": {
+      "lookahead_instants": 3,
+      "n_tolerance": 0.1,
+      "null_draws": 200,
+      "placebo_alpha": 0.05,
+      "z_location": 3.29
+    },
+    "seed": 7,
+    "expected_n": 150,
+    "failing": [],
+    "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
+    "created_at": "2026-12-20T13:21:41.237452+00:00"
+  },
+  "warnings": [
+    {
+      "code": "power_not_computed",
+      "message": "[power_not_computed] test 't_fwd': no power at a declared effect (no effect declared)",
+      "count": 1,
+      "origin": "run"
+    }
+  ],
+  "licences": {
+    "ev": "CC0-1.0 (synthetic)",
+    "mkt": "CC0-1.0 (synthetic)",
+    "text": "CC0-1.0 (synthetic)"
+  },
+  "disclosure": "No test uses an encoder's vectors: no encoder look-ahead to disclose.",
+  "ex_post_metadata": [],
+  "plain": {
+    "question": "Do entities whose filing is more novel earn more than the others over the next month?",
+    "answer": "yes",
+    "confidence": "moderate: 1 of 1 primary test passes the decision rule (the chance of so strong a result if there were no effect is below 0.05, fewer than 5 % of 200 runs on random text do as well, and the result survives a correction for testing several hypotheses (false discovery rate 0.1))",
+    "does_not_show": [
+      "It shows an association between the text measure and the market target, not that the text caused the move.",
+      "The pre-registration gate proves the order of registration and data, not that the data were unseen; only a prospective arm cannot be forged.",
+      "Test t_fwd rests on 15 periods; with so few, the standard test finds effects too often, so the decision also needs the comparison with random text.",
+      "Power was not computed for test(s) t_fwd: a negative result there does not show the absence of an effect."
+    ]
+  }
+}

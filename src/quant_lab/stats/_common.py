@@ -41,7 +41,9 @@ def check_open_unit(value, name: str) -> float:
     try:
         v = float(value)
     except (TypeError, ValueError):
-        raise QuantLabError("invalid_parameter", f"{name} must be a number in (0, 1), got {value!r}") from None
+        raise QuantLabError(
+            "invalid_parameter", f"{name} must be a number in (0, 1), got {value!r}"
+        ) from None
     if not (0.0 < v < 1.0) or math.isnan(v):
         raise QuantLabError("invalid_parameter", f"{name} must be in (0, 1), got {value!r}")
     return v
@@ -123,7 +125,8 @@ def json_safe(obj):
 def series_records(index, columns: dict) -> list[dict]:
     """``[{"period": str(key), col: value, ...}, ...]`` for per-period results (period keys as strings)."""
     return [
-        {"period": str(key), **{c: json_safe(v[i]) for c, v in columns.items()}} for i, key in enumerate(index)
+        {"period": str(key), **{c: json_safe(v[i]) for c, v in columns.items()}}
+        for i, key in enumerate(index)
     ]
 
 

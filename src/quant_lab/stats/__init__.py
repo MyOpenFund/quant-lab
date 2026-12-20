@@ -18,7 +18,7 @@ from quant_lab.stats.partial import PartialResult, partial_spearman
 from quant_lab.stats.permutation import PermResult, freedman_lane, naive_permutation
 from quant_lab.stats.placebo import PlaceboResult, exclusion_mask, shift_placebo
 from quant_lab.stats.power import n_required, power_at
-from quant_lab.stats.random_null import NullResult, random_text_null
+from quant_lab.stats.random_null import NullResult, random_text_lookups, random_text_null
 from quant_lab.stats.ranks import rank_scaled
 from quant_lab.stats.sorts import SortResult, quantile_sorts
 from quant_lab.stats.speccurve import spec_curve
@@ -51,6 +51,7 @@ __all__ = [
     "pesaran_timmermann",
     "power_at",
     "quantile_sorts",
+    "random_text_lookups",
     "random_text_null",
     "rank_scaled",
     "shift_placebo",

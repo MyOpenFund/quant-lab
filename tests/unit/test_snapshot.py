@@ -1,4 +1,4 @@
-"""Data snapshots: a manifest of every catalog input, and its verification (spec §5.4)."""
+"""Data snapshots: a manifest of every catalog input, and its verification."""
 
 import json
 import shutil

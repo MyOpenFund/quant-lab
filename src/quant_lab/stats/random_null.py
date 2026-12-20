@@ -1,7 +1,7 @@
 """Random-text null: rerun a whole measure pipeline with the text replaced by noise.
 
 ``random_text_null(pipeline, *, n_draws, seed, checkpoint=None, workers=1, dim=None, reference=None,
-tokenizer=default_tokenizer) -> NullResult``
+tokenizer=default_tokenizer, identity=None, vocabulary=None) -> NullResult``
 
 ``pipeline(vectors, tokens, rng) -> float`` computes the study statistic from a ``VectorLookup``, a
 ``TokenLookup`` and a ``numpy.random.Generator``, exactly as for the real data. Draw ``i`` gets:
@@ -13,13 +13,27 @@ tokenizer=default_tokenizer) -> NullResult``
   and new in every draw. The dimension is ``dim``, or the column count of ``reference(chunk_ids)`` (the
   real lookup, read once on the first call); with neither, a vector lookup is refused with
   ``[missing_param]``;
-- ``tokens(text)``: the tokens of ``tokenizer(text)`` shuffled within the text, by a permutation fixed
-  for the draw and the text (the same text gives the same shuffle within a draw).
+- ``tokens(text, chunk_id)``: as many tokens as ``tokenizer(text)`` gives, each drawn i.i.d. with
+  replacement from ``vocabulary``, a fixed unigram pool: a sequence of tokens with their multiplicity, or a
+  mapping from token to a positive integer count (e.g. every token of the documents a study can read at its
+  ``as_of``). The pool is held as its unique tokens in sorted order with cumulative counts; token ``j`` of
+  a chunk is the unique token whose cumulative interval holds ``floor(u * total)``, with ``u`` a uniform
+  that is a pure function of (draw, ``chunk_id``, ``j``), exactly like the vectors, which are keyed by
+  chunk id. Text lengths are preserved and the content is noise. Each chunk gets independent random
+  tokens: a paragraph repeated verbatim in two documents (two chunk ids, since chunk ids include the
+  document id) gets different tokens, so verbatim duplicates are broken under the null and the null p
+  tests whether the real text, its duplication included, carries signal. A call without a chunk id is
+  refused with ``[missing_param]``. The pool is the same for every item and draw, so the null's word
+  frequencies are stationary (no vocabulary drift over the sample). A within-text shuffle would leave
+  every bag-of-words measure unchanged, which is why the pool is used. Without ``vocabulary`` a token
+  lookup is refused with ``[missing_param]`` (as a vector lookup without a dimension).
 
 The vectors and shuffles are counter-based: a value is a SplitMix64 hash (Steele, Lea and Flood 2014,
 "Fast splittable pseudorandom number generators", OOPSLA) of a key from the draw's ``SeedSequence``
-(``child.spawn(2)``: vectors, tokens), a BLAKE2b hash of the chunk id or text, and the component index,
-turned into a normal deviate by the inverse normal CDF. Nothing depends on the order of lookups or on
+(``child.spawn(2)``: vectors, tokens), a BLAKE2b hash of the chunk id, and the component or token index,
+turned into a normal deviate by the inverse normal CDF (vectors) or a pool index (tokens).
+``random_text_lookups(seed, i, dim=..., vocabulary=...)`` returns draw ``i``'s lookups and generator,
+exactly those a pipeline receives, for a caller that needs one draw outside the null (the dry run). Nothing depends on the order of lookups or on
 threads.
 
 **Values.** A value must be a real number; NaN is allowed (dropped and counted in ``n_nan`` when a p is
@@ -31,13 +45,15 @@ computed) and ``±inf`` or a non-number is refused with ``[bad_null_value]``.
 The minimum number of draws for confirmatory runs is enforced by the study gate, not here.
 
 **Checkpoint.** With ``checkpoint`` (a path), the file is append-only JSON Lines: a header
-``{"checkpoint": "quant-lab/null-checkpoint/v1", "seed": s, "dim": d, "identity": id}`` then one line
+``{"checkpoint": "quant-lab/null-checkpoint/v1", "seed": s, "dim": d, "identity": id, "vocabulary": h}``
+(``h`` the sha256 of the canonical JSON of ``{"key": TOKEN_KEY, "pool": <sorted [token, count] pairs>}``,
+or null; a checkpoint from a text-keyed version has another ``h`` and is refused) then one line
 ``{"draw": i, "value": v}`` per finished draw (NaN as ``null``), flushed as each draw ends. ``identity``
 (optional string) names what produced the values, e.g. the hash of the analysis (pipeline, data,
 embeddings); ``dim`` is the ``dim`` argument; when the dimension comes from the reference lookup, it is
 appended as a ``{"dim": d}`` line once the first draw has read it, and a resume reading a reference of
 another dimension is refused. A later call with the same file reads it and refuses
-(``[checkpoint_mismatch]``) another seed, another identity, a known dimension that differs from this
+(``[checkpoint_mismatch]``) another seed, another identity, another vocabulary, a known dimension that differs from this
 run's, or a non-integer, negative or repeated draw index; an unreadable line is ``[checkpoint_corrupt]``.
 It drops a torn last line left by an interrupted write and computes only the missing draws
 ``0 .. n_draws - 1``. Without ``identity`` nothing ties the file to the pipeline or the data: pass one
@@ -56,7 +72,7 @@ import hashlib
 import json
 import math
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,9 +85,11 @@ from quant_lab.errors import QuantLabError
 from quant_lab.measures.base import TokenLookup, VectorLookup, default_tokenizer
 from quant_lab.stats._common import check_direction, check_int, json_safe, mc_se, monte_carlo_p
 
-__all__ = ["NullResult", "random_text_null"]
+__all__ = ["NullResult", "random_text_lookups", "random_text_null"]
 
 CHECKPOINT_SCHEMA = "quant-lab/null-checkpoint/v1"
+TOKEN_KEY = "draw,chunk_id,position"
+"""What a random token is keyed by (hashed into the vocabulary digest of checkpoints)."""
 
 Pipeline = Callable[[VectorLookup, TokenLookup, np.random.Generator], float]
 
@@ -98,8 +116,9 @@ class NullResult:
         return mc_se(p, self.n_draws - self.n_nan)
 
     def to_dict(self) -> dict:
-        return json_safe({"values": self.values, "seed": self.seed, "n_draws": self.n_draws,
-                          "n_nan": self.n_nan})
+        return json_safe(
+            {"values": self.values, "seed": self.seed, "n_draws": self.n_draws, "n_nan": self.n_nan}
+        )
 
 
 # ---------------------------------------------------------------- counter-based noise
@@ -155,13 +174,16 @@ class _Dim:
                 if self.reference is None:
                     if self.file_dim is None:
                         raise QuantLabError(
-                            "missing_param", "the pipeline reads vectors: pass dim or a reference lookup to the null"
+                            "missing_param",
+                            "the pipeline reads vectors: pass dim or a reference lookup to the null",
                         )
                     self.value = self.file_dim
                 else:
                     ref = np.asarray(self.reference(ids))
                     if ref.ndim != 2 or ref.shape[1] < 1:
-                        raise QuantLabError("invalid_shape", f"the reference lookup returned shape {ref.shape}")
+                        raise QuantLabError(
+                            "invalid_shape", f"the reference lookup returned shape {ref.shape}"
+                        )
                     d = int(ref.shape[1])
                     if self.file_dim is not None and d != self.file_dim:
                         raise QuantLabError(
@@ -184,13 +206,80 @@ def _vector_lookup(key: int, dims: _Dim) -> VectorLookup:
     return lookup
 
 
-def _token_lookup(key: int, tokenizer: TokenLookup) -> TokenLookup:
-    def lookup(text: str) -> list[str]:
-        toks = list(tokenizer(text))
-        if len(toks) < 2:
-            return toks
-        order = np.argsort(_uniforms(key, [text], len(toks))[0], kind="stable")
-        return [toks[i] for i in order]
+@dataclass(frozen=True, eq=False)
+class _Pool:
+    """A unigram pool: unique tokens (sorted) and their cumulative counts."""
+
+    tokens: tuple[str, ...]
+    cumulative: np.ndarray
+
+    @property
+    def total(self) -> int:
+        return int(self.cumulative[-1])
+
+    def digest(self) -> str:
+        """sha256 of ``{"key": TOKEN_KEY, "pool": [[token, count], ...]}``: the key scheme is hashed with the
+        pool, so a checkpoint written under another keying of the random tokens is refused."""
+        counts = np.diff(np.concatenate([[0], self.cumulative]))
+        pairs = [[t, int(c)] for t, c in zip(self.tokens, counts, strict=True)]
+        body = {"key": TOKEN_KEY, "pool": pairs}
+        return hashlib.sha256(
+            json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+
+def _check_vocabulary(vocabulary: Sequence[str] | Mapping[str, int] | None) -> _Pool | None:
+    if vocabulary is None:
+        return None
+    bad = QuantLabError(
+        "invalid_parameter",
+        "vocabulary must be a sequence of non-empty token strings or a mapping token -> positive int count",
+    )
+    if isinstance(vocabulary, str):
+        raise bad
+    if isinstance(vocabulary, Mapping):
+        counts: dict[str, int] = {}
+        for t, c in vocabulary.items():
+            if (
+                not (isinstance(t, str) and t)
+                or isinstance(c, bool)
+                or not isinstance(c, int | np.integer)
+                or c < 1
+            ):
+                raise bad
+            counts[t] = int(c)
+    else:
+        counts = {}
+        for t in vocabulary:
+            if not (isinstance(t, str) and t):
+                raise bad
+            counts[t] = counts.get(t, 0) + 1
+    if not counts:
+        raise QuantLabError("invalid_parameter", "vocabulary must hold at least one token")
+    tokens = tuple(sorted(counts))
+    return _Pool(tokens, np.cumsum([counts[t] for t in tokens], dtype=np.int64))
+
+
+def _vocabulary_hash(pool: _Pool | None) -> str | None:
+    return None if pool is None else pool.digest()
+
+
+def _token_lookup(key: int, tokenizer: TokenLookup, pool: _Pool | None) -> TokenLookup:
+    def lookup(text: str, chunk_id: str | None = None) -> list[str]:
+        if pool is None:
+            raise QuantLabError(
+                "missing_param", "the pipeline reads tokens: pass a vocabulary (the unigram pool) to the null"
+            )
+        if not (isinstance(chunk_id, str) and chunk_id):
+            raise QuantLabError(
+                "missing_param", "random tokens are keyed by chunk id: call tokens(text, chunk_id)"
+            )
+        n = len(list(tokenizer(text)))
+        if n == 0:
+            return []
+        k = np.minimum((_uniforms(key, [chunk_id], n)[0] * pool.total).astype(np.int64), pool.total - 1)
+        idx = np.searchsorted(pool.cumulative, k, side="right")
+        return [pool.tokens[i] for i in idx]
 
     return lookup
 
@@ -203,13 +292,37 @@ def _child(seed: int, i: int) -> np.random.SeedSequence:
     return np.random.SeedSequence(seed, spawn_key=(i,))
 
 
-def _draw(pipeline: Pipeline, seed: int, i: int, dims: _Dim, tokenizer) -> float:
+def _lookups(
+    seed: int, i: int, dims: _Dim, tokenizer, pool
+) -> tuple[VectorLookup, TokenLookup, np.random.Generator]:
     child = _child(seed, i)
     vec_ss, tok_ss = child.spawn(2)
     vkey = int(vec_ss.generate_state(1, np.uint64)[0])
     tkey = int(tok_ss.generate_state(1, np.uint64)[0])
-    value = pipeline(_vector_lookup(vkey, dims), _token_lookup(tkey, tokenizer),
-                     np.random.default_rng(child))
+    return _vector_lookup(vkey, dims), _token_lookup(tkey, tokenizer, pool), np.random.default_rng(child)
+
+
+def random_text_lookups(
+    seed: int,
+    draw: int,
+    *,
+    dim: int | None = None,
+    vocabulary: Sequence[str] | Mapping[str, int] | None = None,
+    tokenizer: TokenLookup = default_tokenizer,
+) -> tuple[VectorLookup, TokenLookup, np.random.Generator]:
+    """The vector lookup, token lookup and generator of draw ``draw`` of ``random_text_null(seed=seed)``
+    (same ``dim``, ``vocabulary`` and ``tokenizer``)."""
+    seed = check_int(seed, "seed", minimum=0)
+    draw = check_int(draw, "draw", minimum=0)
+    if dim is not None:
+        dim = check_int(dim, "dim", minimum=1)
+    return _lookups(
+        seed, draw, _Dim(dim, None, None, lambda _: None), tokenizer, _check_vocabulary(vocabulary)
+    )
+
+
+def _draw(pipeline: Pipeline, seed: int, i: int, dims: _Dim, tokenizer, pool) -> float:
+    value = pipeline(*_lookups(seed, i, dims, tokenizer, pool))
     if isinstance(value, bool | np.bool_) or not isinstance(value, int | float | np.integer | np.floating):
         raise QuantLabError("bad_null_value", f"draw {i} returned {type(value).__name__}, not a number")
     value = float(value)
@@ -218,7 +331,9 @@ def _draw(pipeline: Pipeline, seed: int, i: int, dims: _Dim, tokenizer) -> float
     return value
 
 
-def _read_checkpoint(path: Path, seed: int, dim, identity) -> tuple[dict[int, float], int | None]:
+def _read_checkpoint(
+    path: Path, seed: int, dim, identity, vocab: str | None
+) -> tuple[dict[int, float], int | None]:
     raw = path.read_bytes()
     if raw and not raw.endswith(b"\n"):  # torn last line from an interrupted write
         raw = raw[: raw.rfind(b"\n") + 1]
@@ -235,11 +350,13 @@ def _read_checkpoint(path: Path, seed: int, dim, identity) -> tuple[dict[int, fl
         raise QuantLabError("checkpoint_corrupt", f"{path.name}: missing {CHECKPOINT_SCHEMA} header")
     file_dim = head.get("dim")
     dims_differ = file_dim is not None and dim is not None and file_dim != dim
-    if head.get("seed") != seed or head.get("identity") != identity or dims_differ:
+    vocab_differs = head.get("vocabulary") != vocab
+    if head.get("seed") != seed or head.get("identity") != identity or dims_differ or vocab_differs:
         raise QuantLabError(
             "checkpoint_mismatch",
             f"{path.name} was written with seed {head.get('seed')!r}, identity {head.get('identity')!r}, "
-            f"dim {file_dim!r}; this run has seed {seed!r}, identity {identity!r}, dim {dim!r}",
+            f"dim {file_dim!r}, vocabulary {head.get('vocabulary')!r}; this run has seed {seed!r}, identity "
+            f"{identity!r}, dim {dim!r}, vocabulary {vocab!r}",
         )
     done: dict[int, float] = {}
     for rec in recs[1:]:
@@ -257,7 +374,9 @@ def _read_checkpoint(path: Path, seed: int, dim, identity) -> tuple[dict[int, fl
             raise QuantLabError("checkpoint_corrupt", f"{path.name}: draw {i} has value {v!r}")
         done[i] = float("nan") if v is None else float(v)
     if file_dim is not None and dim is not None and file_dim != dim:
-        raise QuantLabError("checkpoint_mismatch", f"{path.name} was written with dim {file_dim}, this run has {dim}")
+        raise QuantLabError(
+            "checkpoint_mismatch", f"{path.name} was written with dim {file_dim}, this run has {dim}"
+        )
     return done, file_dim
 
 
@@ -272,6 +391,7 @@ def random_text_null(
     reference: VectorLookup | None = None,
     tokenizer: TokenLookup = default_tokenizer,
     identity: str | None = None,
+    vocabulary: Sequence[str] | Mapping[str, int] | None = None,
 ) -> NullResult:
     n_draws = check_int(n_draws, "n_draws", minimum=1)
     seed = check_int(seed, "seed", minimum=0)
@@ -280,12 +400,14 @@ def random_text_null(
         dim = check_int(dim, "dim", minimum=1)
     if identity is not None and not isinstance(identity, str):
         raise QuantLabError("invalid_parameter", f"identity must be a string, got {type(identity).__name__}")
+    tokens_pool = _check_vocabulary(vocabulary)
+    vocab = _vocabulary_hash(tokens_pool)
     values = np.full(n_draws, np.nan)
     done: dict[int, float] = {}
     file_dim = None
     path = Path(checkpoint) if checkpoint is not None else None
     if path is not None and path.exists():
-        done, file_dim = _read_checkpoint(path, seed, dim, identity)
+        done, file_dim = _read_checkpoint(path, seed, dim, identity, vocab)
     for i, v in done.items():
         if i < n_draws:
             values[i] = v
@@ -304,11 +426,19 @@ def random_text_null(
         fresh = not path.exists() or path.stat().st_size == 0
         fh = path.open("a", encoding="utf-8")
         if fresh:
-            record({"checkpoint": CHECKPOINT_SCHEMA, "seed": seed, "dim": dim, "identity": identity})
+            record(
+                {
+                    "checkpoint": CHECKPOINT_SCHEMA,
+                    "seed": seed,
+                    "dim": dim,
+                    "identity": identity,
+                    "vocabulary": vocab,
+                }
+            )
     dims = _Dim(dim, file_dim, reference, record)
 
     def run(i: int) -> None:
-        v = _draw(pipeline, seed, i, dims, tokenizer)
+        v = _draw(pipeline, seed, i, dims, tokenizer, tokens_pool)
         values[i] = v
         record({"draw": i, "value": None if math.isnan(v) else v})
 

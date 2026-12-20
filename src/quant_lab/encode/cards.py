@@ -1,4 +1,4 @@
-"""Encoder cards (spec §5.6): which model, which revision, and from when it may know things.
+"""Encoder cards: which model, which revision, and from when it may know things.
 
 A text encoder learned from a corpus that ends somewhere; vectors it produces may carry knowledge up to
 that point. ``effective_cutoff`` is the date a study must treat as the encoder's knowledge horizon: the

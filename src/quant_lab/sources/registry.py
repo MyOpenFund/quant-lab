@@ -1,4 +1,4 @@
-"""Source registry and the catalog with its point-in-time views (spec §5.4, §5.5).
+"""Source registry and the catalog with its point-in-time views.
 
 ``Catalog.truncated(t)`` and ``Catalog.with_future_rows(t, rng)`` return wrapping views; the wrapped
 sources are never changed. Both act on observations only: documents (by ``known_at``), observation

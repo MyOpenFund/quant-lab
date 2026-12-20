@@ -108,13 +108,22 @@ class FMResult:
 
     def to_dict(self) -> dict:
         ps = self.period_slopes
-        return json_safe({
-            "slopes": self.slopes, "ts": self.ts, "ps": self.ps, "p_dist": self.p_dist,
-            "periods": self.periods, "obs": self.obs, "skipped_periods": self.skipped_periods,
-            "dropped": self.dropped, "reason": self.reason, "lags_used": self.lags_used,
-            "analytic_p_oversized": self.analytic_p_oversized,
-            "period_slopes": series_records(ps.index, {c: ps[c].to_numpy() for c in ps.columns}),
-        })
+        return json_safe(
+            {
+                "slopes": self.slopes,
+                "ts": self.ts,
+                "ps": self.ps,
+                "p_dist": self.p_dist,
+                "periods": self.periods,
+                "obs": self.obs,
+                "skipped_periods": self.skipped_periods,
+                "dropped": self.dropped,
+                "reason": self.reason,
+                "lags_used": self.lags_used,
+                "analytic_p_oversized": self.analytic_p_oversized,
+                "period_slopes": series_records(ps.index, {c: ps[c].to_numpy() for c in ps.columns}),
+            }
+        )
 
 
 def fama_macbeth(
@@ -168,13 +177,25 @@ def fama_macbeth(
         kept_slopes.append(coef[1 : 1 + len(x)])
         obs += m
 
-    per = pd.DataFrame(np.array(kept_slopes).reshape(-1, len(x)), index=pd.Index(kept_index, name=period),
-                       columns=x)
+    per = pd.DataFrame(
+        np.array(kept_slopes).reshape(-1, len(x)), index=pd.Index(kept_index, name=period), columns=x
+    )
     lags_used = min(nw_lags, max(len(per) - 1, 0))
     if len(per) < min_periods:
         nan = dict.fromkeys(x, math.nan)
-        return FMResult(nan, dict(nan), len(per), obs, dict(skipped), per, dropped, "too_few_periods",
-                        dict(nan), p_dist, lags_used)
+        return FMResult(
+            nan,
+            dict(nan),
+            len(per),
+            obs,
+            dict(skipped),
+            per,
+            dropped,
+            "too_few_periods",
+            dict(nan),
+            p_dist,
+            lags_used,
+        )
     slopes, ts, ps, reason = {}, {}, {}, None
     for c in x:
         r = newey_west_mean(per[c].to_numpy(), lags=nw_lags, p_dist=p_dist)

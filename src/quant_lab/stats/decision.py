@@ -52,8 +52,14 @@ class DecisionRule:
             object.__setattr__(self, name, check_open_unit(getattr(self, name), name))
 
     def to_dict(self) -> dict:
-        return json_safe({"direction": self.direction, "analytic_alpha": self.analytic_alpha,
-                          "null_alpha": self.null_alpha, "bh_q": self.bh_q})
+        return json_safe(
+            {
+                "direction": self.direction,
+                "analytic_alpha": self.analytic_alpha,
+                "null_alpha": self.null_alpha,
+                "bh_q": self.bh_q,
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -75,8 +81,15 @@ class Verdict:
     reason: str | None = None
 
     def to_dict(self) -> dict:
-        return json_safe({"test_id": self.test_id, "supported": self.supported, "p_max": self.p_max,
-                          "bh": self.bh, "reason": self.reason})
+        return json_safe(
+            {
+                "test_id": self.test_id,
+                "supported": self.supported,
+                "p_max": self.p_max,
+                "bh": self.bh,
+                "reason": self.reason,
+            }
+        )
 
 
 def decide(tests: list[TestOutcome], rule: DecisionRule) -> list[Verdict]:

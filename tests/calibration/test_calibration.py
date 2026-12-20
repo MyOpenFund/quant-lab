@@ -120,7 +120,9 @@ def null_rejection_rate(study: NoiseStudy, n_rep: int, n_draws: int) -> float:
             return real[[rows[c] for c in chunk_ids]]
 
         observed = pipeline(real_lookup, str.split, rng)
-        null = random_text_null(pipeline, n_draws=n_draws, seed=study.seed * 10_000 + r, reference=real_lookup)
+        null = random_text_null(
+            pipeline, n_draws=n_draws, seed=study.seed * 10_000 + r, reference=real_lookup
+        )
         hits += null.p_one_sided(observed, "positive") < ALPHA
     return hits / n_rep
 

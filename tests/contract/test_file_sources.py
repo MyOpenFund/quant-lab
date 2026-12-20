@@ -1,4 +1,4 @@
-"""File sources, registry, catalog views and the shared source contract suite (spec §5.4, §5.5)."""
+"""File sources, registry, catalog views and the shared source contract suite."""
 
 import filecmp
 import json
@@ -70,7 +70,7 @@ def test_system_knowledge_needs_reason():
     assert any("system_knowledge_without_reason" in p for p in check_source(s))
 
 
-def test_exclusions_and_imprecise_dates_dropped_unless_opted_in():  # spec §5.4
+def test_exclusions_and_imprecise_dates_dropped_unless_opted_in():
     d = FileDocuments(fixture("docs_mixed.jsonl"), exclusions=fixture("exclusions.yaml"))
     ids = {x.doc_id for x in d.documents()}
     assert "excluded_1" not in ids and "month_precision" not in ids and "placeholder_jan1" not in ids
