@@ -1089,3 +1089,35 @@ def test_placebo_needs_trim_to_cover_the_shifts(tmp_path):
 def test_default_trim_is_derived_from_the_placebo_and_recorded(result):
     meta = result.design["meta"]
     assert meta["trim_derived"] is True and meta["trim"] == [61, 60] and meta["max_shift"] == 60
+
+
+# --- final review: a test decided in several families ----------------------------------------------
+
+
+def test_a_test_in_two_families_is_supported_only_if_supported_in_both(tmp_path, monkeypatch):
+    import quant_lab.study.runner as runner_module
+    from quant_lab.report import render_report
+    from quant_lab.stats.decision import Verdict
+
+    def by_family_size(outcomes, rule):  # supported in a family of one, not in a family of two
+        return [Verdict(o.test_id, len(outcomes) == 1, 0.01, len(outcomes) == 1,
+                        None if len(outcomes) == 1 else "bh") for o in outcomes]
+
+    monkeypatch.setattr(runner_module, "decide", by_family_size)
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[0]["primary"], tests[1]["primary"] = False, True
+    spec = study_with(tests=tests, families={"solo": {"tests": ["t_terms"]}, "main": {"tests": ["t_emb", "t_terms"]}})
+    r = run_study(spec, CAT, tmp_path, label="exploratory", null_draws=10)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert [(v.family, v.supported) for v in t.verdicts] == [("solo", True), ("main", False)]
+    assert t.verdict.supported is False and t.verdict.family == "main"  # the family that refuses it decides
+    assert "1 of 1" not in r.plain.confidence and r.plain.answer != "yes"
+    md = render_report(r)
+    assert "False (solo: True; main: False)" in md.split("## Results", 1)[1].split("## Robustness", 1)[0]
+
+    # Supported in both: supported.
+    monkeypatch.setattr(runner_module, "decide", lambda outcomes, rule: [
+        Verdict(o.test_id, True, 0.01, True, None) for o in outcomes])
+    r = run_study(spec, CAT, tmp_path / "both", label="exploratory", null_draws=10)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.verdict.supported is True and t.verdict.family == "solo"

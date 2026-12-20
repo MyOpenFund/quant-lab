@@ -98,7 +98,8 @@ Declared in the pre-registration. A test of a declared family is **supported** w
 4. Benjamini–Hochberg at q = 0.10, applied within the family to the larger of the two p-values, rejects.
 
 A missing p in either leg fails the test and still counts in the family size. A test in no family is
-reported, never decided. Power is computed with the Fisher z approximation at the declared effect; below
+reported, never decided; a test in several families is supported only if every one of them supports it
+(the report lists each family's verdict). Power is computed with the Fisher z approximation at the declared effect; below
 0.5 a warning is recorded and the plain answer is "not enough data" for that primary test.
 
 The plain answer is "yes" only when every primary test is supported on adequate data, "no" when every

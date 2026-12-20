@@ -404,6 +404,15 @@ def _split_rows(t: TestRecord) -> tuple[list[list[Any]], str | None]:
     return rows, note
 
 
+def _supported(t: TestRecord) -> Any:
+    """The Supported cell: the decision, and each family's verdict when the test is in several."""
+    if t.verdict is None:
+        return "n/a"
+    if len(t.verdicts) < 2:
+        return t.verdict.supported
+    return f"{t.verdict.supported} (" + "; ".join(f"{v.family}: {v.supported}" for v in t.verdicts) + ")"
+
+
 def _results(result: Result) -> str:
     parts = [
         table(
@@ -411,14 +420,16 @@ def _results(result: Result) -> str:
              "FL p", "FL statistic", "Placebo p", "Power", "Supported"],
             [
                 [t.test_id, t.estimate_statistic, t.n, t.estimate, t.p_analytic, t.p_null, t.null_draws,
-                 t.null_mc_se, t.p_fl, t.p_fl_statistic or "n/a", t.p_placebo, t.power,
-                 "n/a" if t.verdict is None else t.verdict.supported]
+                 t.null_mc_se, t.p_fl, t.p_fl_statistic or "n/a", t.p_placebo, t.power, _supported(t)]
                 for t in result.tests
             ],
         ),
         ("`n` counts events (event designs) or kept periods (panels). FL: Freedman–Lane; its statistic can "
         "differ from the estimate's (for quantile sorts it is the rank coefficient, not the spread)."),
     ]
+    if any(len(t.verdicts) > 1 for t in result.tests):
+        parts[-1] += (" A test in several families is supported only if every family supports it; its cell "
+                      "lists each family's verdict.")
     if result.families:
         parts.append(
             "**Family decisions.**\n\n"

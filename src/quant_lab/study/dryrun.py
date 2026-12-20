@@ -169,7 +169,7 @@ class _DryRun(_Run):
 
 def _passes(r: TestRecord, rule: DecisionRuleSpec) -> bool:
     if r.verdicts:
-        return any(v.supported for v in r.verdicts)
+        return all(v.supported for v in r.verdicts)
     dr = DecisionRule(r.direction, rule.analytic_alpha, rule.null_alpha, rule.bh_q)
     return decide([TestOutcome(r.test_id, _nan(r.estimate), _nan(r.p_analytic), _nan(r.p_null))], dr)[0].supported
 

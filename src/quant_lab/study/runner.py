@@ -57,7 +57,9 @@
    ``[low_power]`` warning is emitted. A generated paragraph discloses the encoder, the basis of its
    cutoff, the share of rows before it and the split results.
 9. **Decision**: ``decide`` over each declared family with ``DecisionRule(direction of the family,
-   decision_rule alphas)``.
+   decision_rule alphas)``. ``TestRecord.verdicts`` holds a test's verdict in each family it belongs to;
+   ``TestRecord.verdict`` is the deciding one: the first family that does not support the test, else the
+   first family. A test in several families is supported only if every one supports it.
 10. **Plain-language box** (rule documented in ``plain_box``).
 11. **Gate record.** A confirmatory label (``confirmatory``, ``confirmatory-local``, ``prospective``) needs
     ``gate``, the gate's record ``{"prereg": GateResult.to_dict(), "dryrun_ref": {...}}`` with the same
@@ -790,8 +792,9 @@ class _Run:
             ]
             for v in families[name]:
                 by_id[v.test_id].verdicts.append(v)
-        for r in records:
-            r.verdict = r.verdicts[0] if r.verdicts else None
+        for r in records:  # a test in several families is supported only if supported in every one
+            refused = [v for v in r.verdicts if not v.supported]
+            r.verdict = (refused or r.verdicts or [None])[0]
         design = frame.to_dict()
         diagnostics = design.pop("diagnostics")
         design["sample"] = sample

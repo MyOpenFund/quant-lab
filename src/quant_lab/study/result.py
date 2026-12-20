@@ -24,7 +24,9 @@ snapshot's file names, checkpoints not at all). Fields:
   ``reference_selection``) and the ``[selector_completed]`` warnings;
 - ``design``: the design's drops (with event ids), meta (``target_vintage``, ``benchmark_truncated``,
   ``n_members`` summarised as min / median / max), executed sample and row count;
-- ``tests``: one ``TestRecord`` per test; ``families``: the verdicts per declared family;
+- ``tests``: one ``TestRecord`` per test (``verdicts``: its verdict in each family; ``verdict``: the
+  deciding one, the first family that does not support it, else the first: a test in several families is
+  supported only if all support it); ``families``: the verdicts per declared family;
 - ``ex_post_metadata``: the view's disclosures (system-knowledge tables, encoders with a late cutoff);
 - ``warnings``: ``QuantLabWarning``s caught during the run (code, message, count) and the validator's
   problems in exploratory runs; ``licences`` of the sources read; ``disclosure``: the generated encoder
