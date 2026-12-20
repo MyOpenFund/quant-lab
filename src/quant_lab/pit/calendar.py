@@ -1,0 +1,69 @@
+"""Trading calendars: a thin, cached wrapper over exchange_calendars."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import exchange_calendars as xcals
+import pandas as pd
+
+from quant_lab.errors import QuantLabError
+
+CALENDAR_START = date(1990, 1, 1)
+_END_MARGIN_DAYS = 2 * 366
+
+_CACHE: dict[str, xcals.ExchangeCalendar] = {}
+
+
+def _load(name: str) -> xcals.ExchangeCalendar:
+    cal = _CACHE.get(name)
+    if cal is None:
+        end = date.today() + timedelta(days=_END_MARGIN_DAYS)
+        try:
+            cal = xcals.get_calendar(name, start=pd.Timestamp(CALENDAR_START), end=pd.Timestamp(end))
+        except xcals.errors.InvalidCalendarName as exc:
+            raise QuantLabError("unknown_calendar", f"unknown trading calendar {name!r}") from exc
+        _CACHE[name] = cal
+    return cal
+
+
+class TradingCalendar:
+    """Sessions of one exchange calendar (for example ``"XNYS"``), 1990 to about two years ahead."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._cal = _load(name)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(str(self._cal.tz))
+
+    def _check(self, d: date) -> pd.Timestamp:
+        ts = pd.Timestamp(d)
+        if ts < self._cal.first_session or ts > self._cal.last_session:
+            raise QuantLabError(
+                "calendar_out_of_range",
+                f"{d} is outside the {self.name} calendar range "
+                f"{self._cal.first_session.date()}..{self._cal.last_session.date()}",
+            )
+        return ts
+
+    def is_session(self, d: date) -> bool:
+        return bool(self._cal.is_session(self._check(d)))
+
+    def next_session(self, d: date) -> date:
+        """The first session strictly after ``d`` (``d`` need not be a session)."""
+        ts = self._check(d)
+        sessions = self._cal.sessions
+        pos = sessions.searchsorted(ts, side="right")
+        if pos >= len(sessions):
+            raise QuantLabError("calendar_out_of_range", f"no {self.name} session after {d} in the calendar range")
+        return sessions[pos].date()
+
+    def close_utc(self, d: date) -> datetime:
+        """The (possibly early) close of session ``d``, as an aware UTC datetime."""
+        ts = self._check(d)
+        if not self._cal.is_session(ts):
+            raise QuantLabError("not_a_session", f"{d} is not a {self.name} session")
+        return self._cal.session_close(ts).to_pydatetime().astimezone(UTC)
