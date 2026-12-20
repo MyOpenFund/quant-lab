@@ -7,7 +7,9 @@ Phase 1: the generic, point-in-time core, tested on synthetic data only.
 - **Data and point in time.** Records with two clocks (`Document`, `Chunk`, `Event`, `KnownAt`),
   bitemporal series (`SeriesFrame`), the `PointInTimeView` as the only door to data, availability rules
   (16:00 local cutoff, next session, daylight saving and early closes), truncation-invariance testing
-  with truncated and adversarial future catalogs, and data snapshots.
+  with truncated and adversarial future catalogs, and data snapshots. `PointInTimeView.at(t)` gives a
+  view at an earlier instant and `table_role` the role a source declares for a table; a series row with
+  no clock is refused with `[missing_time]`.
 - **Sources.** File sources for documents, series, events and embedding sets, a registry with entry
   points, and a shared point-in-time contract suite.
 - **Encoders.** Encoder cards with their effective cutoff, embedding sets with hash-checked storage, and
@@ -18,21 +20,31 @@ Phase 1: the generic, point-in-time core, tested on synthetic data only.
   bootstrap stability and the audit-only floor, reference selectors, audit picks, thematic sub-graphs and
   the movement score.
 - **Designs.** Event studies (close-to-close and event-time-aware alignment, derived trim, prior-event
-  controls) and point-in-time panels (forward abnormal returns against the point-in-time universe).
+  controls) and point-in-time panels (forward abnormal returns against the point-in-time universe). Each
+  row's measures are computed in a view at the row's own instant (a panel row's decision instant, an
+  event row's aligned instant); a row whose document was published later is dropped as
+  `item_not_known` and disclosed. A panel row whose own series ends inside a window is dropped
+  (`own_series_ended: drop`, a disclosed survivorship choice) or held as cash (`to_cash`).
 - **Inference.** Partial Spearman, OLS with Newey–West, Fama–MacBeth, quantile sorts,
   Pesaran–Timmermann, the date-shift placebo, Freedman–Lane permutations, the random-text null (random
   vectors and a unigram token pool), Benjamini–Hochberg and Holm, Fisher-z power, the decision rule, and
-  the `analytic_p_oversized` flag for short Newey–West series.
+  the `analytic_p_oversized` flag for short Newey–West series (Fama–MacBeth and sorts below 60 periods,
+  OLS with Newey–West below 60 events, all with a Student's t p by default).
 - **Studies.** Declarative study and pre-registration files with an analysis hash, a validator, the
   runner and its result file, the dry run on random text (null location, placebo, look-ahead and sample
-  drift legs), the confirmatory gate (committed, pushed, ordered before the data snapshot, clean bound dry
-  run, null size, prospective arm, anchor dates) and the gated confirmatory run.
+  drift legs; look-ahead checks every kept event's document at its row's instant, and a measure without
+  look-ahead evidence makes the dry run suspect), the confirmatory gate (committed, pushed, ordered before
+  the data snapshot, clean bound dry run, null size, prospective arm, anchor dates; the dry run's snapshot
+  recorded next to the run's) and the gated confirmatory run. A test in several families is supported
+  only if every family supports it; the null's size counts usable draws; a tested panel window that
+  straddles the decision is a validator problem.
 - **Reports.** Academic reports that open with a generated plain-language box, with limitations and
-  disclosures generated from the result; narratives whose numbers come from placeholders; the
-  numbers-in-prose and jargon lint.
+  disclosures generated from the result; a "yes" capped at moderate confidence when a robustness leg
+  contradicts it (placebo, post-cutoff side, encoder-free sibling); narratives whose numbers come from
+  placeholders; the numbers-in-prose and jargon lint.
 - **Command line.** `quant-lab` with `sources check`, `snapshot create|verify`, `embed`, `dryrun`, `run`
   (`--confirmatory`), `null`, `prereg check|hash`, `report`, `report lint`, `power`, `schema` and
-  `graph-rule compare`; exit codes 0, 1 and 3.
+  `graph-rule compare`; exit codes 0, 1 and 3. The printed JSON schemas carry their `$id`.
 - **Examples and documentation.** Two synthetic examples with a planted effect (event and panel), run
   end to end in the tests; README with the plain-language opening and the five rules;
   `docs/PUBLIC_API.md`, `docs/METHODS.md` (generated from the measure registry), `docs/POINT_IN_TIME.md`
