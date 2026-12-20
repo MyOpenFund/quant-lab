@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "myopenfund-quant-lab"
+version = "0.0.1"
+description = "Point-in-time tests of whether dated text tells markets something new."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+  "numpy",
+  "scipy",
+  "pandas",
+  "pyarrow",
+  "statsmodels>=0.14,<0.15",
+  "scikit-learn",
+  "pydantic>=2.7,<3",
+  "pyyaml",
+  "jinja2",
+  "threadpoolctl",
+  "exchange_calendars>=4.13,<4.14",
+  "eigenmind==0.2.0",
+]
+
+[project.optional-dependencies]
+embed = ["sentence-transformers"]
+dev = ["pytest", "pytest-socket", "hypothesis", "ruff", "build", "twine"]
+
+[project.scripts]
+quant-lab = "quant_lab.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quant_lab"]
+
+[tool.pytest.ini_options]
+addopts = "--disable-socket -p no:cacheprovider"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+src = ["src", "tests"]
