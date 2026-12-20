@@ -133,7 +133,7 @@ from quant_lab.study.validate import (
     validate_study,
 )
 
-__all__ = ["RESULT_FILE", "plain_box", "run_study"]
+__all__ = ["RESULT_FILE", "plain_box", "run_study", "select_events"]
 
 RESULT_FILE = "result.json"
 PACKAGES = (
@@ -303,6 +303,35 @@ def _rule_hashes(obj: Any, out: set[str]) -> None:
             _rule_hashes(v, out)
 
 
+def select_events(spec: StudySpec, view: PointInTimeView) -> tuple[list[Event], list[Event], dict[str, Any]]:
+    """The design's events visible in ``view`` (``every``), those kept by the sample rule (``kept``: UTC
+    date of ``event_time`` within ``start``/``end`` inclusive, entity in ``entities``) and the executed
+    sample's summary (rule, counts, first and last event dates, years)."""
+    d = spec.design
+    every = view.events(d.event_source, d.event_type)
+    s = d.sample
+    kept = []
+    for e in every:
+        day = e.event_time.astimezone(UTC).date()
+        if s.start is not None and day < s.start:
+            continue
+        if s.end is not None and day > s.end:
+            continue
+        if s.entities is not None and e.entity.value not in s.entities:
+            continue
+        kept.append(e)
+    days = [e.event_time.astimezone(UTC).date() for e in kept]
+    sample = {
+        "rule": json_safe(s.model_dump(mode="json")),
+        "n_events_read": len(every),
+        "n_events_in_sample": len(kept),
+        "first_event": min(days).isoformat() if days else None,
+        "last_event": max(days).isoformat() if days else None,
+        "years": sorted({d.year for d in days}),
+    }
+    return every, kept, sample
+
+
 class _Run:
     def __init__(self, spec: StudySpec, catalog: Any, out: Path, label: str, null_draws: int, workers: int):
         self.spec, self.catalog, self.out = spec, catalog, out
@@ -314,6 +343,9 @@ class _Run:
         self.controls = build_controls(spec)
         self.design = build_design(spec)
         self.seeds: dict[str, dict[str, int]] = {}
+        self.checkpoint_tag: str | None = None
+        """When set, added to the null checkpoints' identity (``"mode"``) so another kind of run (the dry
+        run) never shares checkpoints with this one."""
 
     # --- data --------------------------------------------------------------------------------
 
@@ -339,29 +371,7 @@ class _Run:
         )
 
     def _events(self, view: PointInTimeView) -> tuple[list[Event], list[Event], dict[str, Any]]:
-        d = self.spec.design
-        every = view.events(d.event_source, d.event_type)
-        s = d.sample
-        kept = []
-        for e in every:
-            day = e.event_time.astimezone(UTC).date()
-            if s.start is not None and day < s.start:
-                continue
-            if s.end is not None and day > s.end:
-                continue
-            if s.entities is not None and e.entity.value not in s.entities:
-                continue
-            kept.append(e)
-        days = [e.event_time.astimezone(UTC).date() for e in kept]
-        sample = {
-            "rule": json_safe(s.model_dump(mode="json")),
-            "n_events_read": len(every),
-            "n_events_in_sample": len(kept),
-            "first_event": min(days).isoformat() if days else None,
-            "last_event": max(days).isoformat() if days else None,
-            "years": sorted({d.year for d in days}),
-        }
-        return every, kept, sample
+        return select_events(self.spec, view)
 
     # --- per test ----------------------------------------------------------------------------
 
@@ -399,9 +409,10 @@ class _Run:
 
         ckpt_dir = self.out / "null"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        identity = json.dumps(
-            {"analysis_hash": self.ahash, "snapshot_id": snapshot_id, "test_id": test.id}, sort_keys=True
-        )
+        ident: dict[str, Any] = {"analysis_hash": self.ahash, "snapshot_id": snapshot_id, "test_id": test.id}
+        if self.checkpoint_tag is not None:
+            ident["mode"] = self.checkpoint_tag
+        identity = json.dumps(ident, sort_keys=True)
         res = random_text_null(
             pipeline,
             n_draws=self.null_draws,
@@ -699,6 +710,7 @@ class _Run:
             self.controls,
         )
         events = {e.event_id: e for e in kept}
+        frame = self._observed_frame(frame, events, view)
         records = [self._test(t, frame, events, every, view, snap.snapshot_id) for t in spec.tests]
         by_id = {r.test_id: r for r in records}
         families: dict[str, list[VerdictRecord]] = {}
@@ -736,6 +748,10 @@ class _Run:
             n = frame.df["n_members"].to_numpy(float)
             design["n_members"] = {"min": int(n.min()), "median": float(np.median(n)), "max": int(n.max())}
         return self._assemble(snap, view, frame, diagnostics, design, records, families)
+
+    def _observed_frame(self, frame: DesignFrame, events: dict[str, Event], view: PointInTimeView) -> DesignFrame:
+        """The rows the tests are estimated on: the design's frame (the dry run substitutes random text)."""
+        return frame
 
     def _encoders(self) -> list[dict[str, Any]]:
         names = set()
