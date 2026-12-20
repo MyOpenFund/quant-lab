@@ -257,6 +257,9 @@ class PanelDesignSpec(_Strict):
     universe_source: Name | None = None
     require_member: bool = True
     delisted_member: Literal["to_cash", "exclude"] = "to_cash"
+    own_series_ended: Literal["drop", "to_cash"] = "drop"
+    """A row whose own entity's series ends inside a window: dropped (survivorship, disclosed) or held as
+    cash after its last observation."""
     min_benchmark_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
     availability: AvailabilitySpec = Field(default_factory=AvailabilitySpec)
     sample: SampleSpec = Field(default_factory=SampleSpec)

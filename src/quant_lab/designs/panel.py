@@ -39,6 +39,13 @@
   it in ``ex_post_metadata``), still by ``valid_date``.
 - ``require_member`` (default ``True``): a document whose entity is not a member at ``d`` is dropped as
   ``not_in_universe``.
+- ``own_series_ended``: the row's **own** entity's series ends inside a window while the data goes on
+  (delisted, merged). ``"drop"`` (default) drops the row as ``series_ended``: keeping only entities that
+  survive their windows is a survivorship choice, so a ``QuantLabWarning`` ``[series_ended]`` names the
+  rows and the study's plain box and limitations disclose it. ``"to_cash"`` keeps the row: its return is
+  compounded up to its last observation in the window and held as cash afterwards (the last observed
+  price stands in for the exit price, as for benchmark members); such rows are listed in
+  ``meta["own_series_to_cash"]`` and warned under the same code.
 - ``period`` (``"week"``, ``"month"``, ``"quarter"`` or ``"year"``) labels each row's cross-section;
   ``min_entities`` is recorded, and the periods with fewer rows are listed in
   ``meta["periods_below_min_entities"]``: rows are kept, the cross-sectional estimators skip and count
@@ -54,7 +61,8 @@ when it was decided.
 Drops, in this order: ``not_in_universe``; ``no_series`` (the entity has no total-return row at all);
 ``edge`` (a window or a series control leaves the data: before the entity's first observation, past
 the last session any entity has, or the calendar has no session for the row); ``series_ended`` (the
-entity's own series ends before a window does while the data goes on); ``missing_target`` (a missing
+entity's own series ends before a window does while the data goes on, with ``own_series_ended="drop"``,
+the default); ``missing_target`` (a missing
 value at a window endpoint); ``universe_missing``; ``low_benchmark_coverage``; ``missing_control``;
 ``item_not_known`` (the event's document, in a measure's ``text_source``, was not known at the decision
 instant: an event file records no known-at, so the document may come later than its event); ``measure_nan``.
@@ -69,6 +77,7 @@ then controls and measures.
 
 from __future__ import annotations
 
+import warnings
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
@@ -100,16 +109,17 @@ from quant_lab.designs._common import (
     row_view,
     warn_item_not_known,
 )
-from quant_lab.errors import QuantLabError
+from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
 
-__all__ = ["DELISTED_MEMBER", "PERIODS", "PanelDesign", "decision_instant"]
+__all__ = ["DELISTED_MEMBER", "OWN_SERIES_ENDED", "PERIODS", "PanelDesign", "decision_instant"]
 
 PERIODS = {"week": "W", "month": "M", "quarter": "Q", "year": "Y"}
 DELISTED_MEMBER = ("to_cash", "exclude")
+OWN_SERIES_ENDED = ("drop", "to_cash")
 _JUST_BEFORE = pd.Timedelta(1, "ns")
 
 
@@ -173,6 +183,7 @@ class PanelDesign:
     event_type: str | None = None
     delisted_member: Literal["to_cash", "exclude"] = "to_cash"
     min_benchmark_coverage: float = 0.0
+    own_series_ended: Literal["drop", "to_cash"] = "drop"
 
     def __post_init__(self) -> None:
         if not isinstance(self.windows, Mapping) or not self.windows:
@@ -213,6 +224,10 @@ class PanelDesign:
             raise bad_design(
                 f"delisted_member must be one of {DELISTED_MEMBER}, got {self.delisted_member!r}"
             )
+        if self.own_series_ended not in OWN_SERIES_ENDED:
+            raise bad_design(
+                f"own_series_ended must be one of {OWN_SERIES_ENDED}, got {self.own_series_ended!r}"
+            )
         cov = self.min_benchmark_coverage
         if isinstance(cov, bool) or not isinstance(cov, int | float) or not 0.0 <= cov <= 1.0:
             raise bad_design(f"min_benchmark_coverage must be in [0, 1], got {cov!r}")
@@ -245,6 +260,16 @@ class PanelDesign:
         tail = lv[s0 : p.last[m] + 1]
         k = int(np.flatnonzero(np.isfinite(tail))[-1])
         return tail[k] - lv[s0], True
+
+    def _own_return(self, p: _Panel, entity: str, s0: int, end: int) -> float:
+        """The row's own log return over a window; past the end of its series (``own_series_ended``
+        ``"to_cash"`` only, ``"drop"`` drops such rows first) up to its last observation, then cash."""
+        lv = p.logs[entity]
+        if end <= p.last[entity]:
+            return lv[end] - lv[s0]
+        tail = lv[s0 : p.last[entity] + 1]
+        finite = np.flatnonzero(np.isfinite(tail))
+        return tail[finite[-1]] - lv[s0] if finite.size else np.nan
 
     # --- rows ------------------------------------------------------------------------------------
 
@@ -301,6 +326,7 @@ class PanelDesign:
         drops = Drops()
         out_rows: list[dict[str, Any]] = []
         diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
+        own_to_cash: list[str] = []
         for e in evs:
             known_at = event_known_at(e)
             try:
@@ -324,6 +350,7 @@ class PanelDesign:
 
             i = p.pos.get(d)
             reason = None if i is not None else "edge"
+            ended = False
             if reason is None:
                 for a, b in self.windows.values():
                     s0, end = i + a - 1, i + b
@@ -331,7 +358,9 @@ class PanelDesign:
                         reason = "edge"
                         break
                     if end > p.last[entity]:
-                        reason = "series_ended"
+                        ended = True
+                        if self.own_series_ended == "drop":
+                            reason = "series_ended"
             placed: dict[str, tuple[SessionSeries, int]] = {}
             if reason is None:
                 for col, c in cs.items():
@@ -346,8 +375,7 @@ class PanelDesign:
                 drops.add(reason, e.event_id)
                 continue
 
-            lv = p.logs[entity]
-            raw = {w: lv[i + b] - lv[i + a - 1] for w, (a, b) in self.windows.items()}
+            raw = {w: self._own_return(p, entity, i + a - 1, i + b) for w, (a, b) in self.windows.items()}
             if any(not np.isfinite(v) for v in raw.values()):
                 drops.add("missing_target", e.event_id)
                 continue
@@ -395,6 +423,8 @@ class PanelDesign:
                 cut = bench_cache[(d, w)][2]
                 if cut:
                     truncated[(d, w)] = cut
+            if ended:
+                own_to_cash.append(e.event_id)
             out_rows.append(
                 {
                     "event_id": e.event_id,
@@ -426,6 +456,8 @@ class PanelDesign:
             "universe_role": "system_knowledge" if system_knowledge else "observations",
             "require_member": self.require_member,
             "delisted_member": self.delisted_member,
+            "own_series_ended": self.own_series_ended,
+            "own_series_to_cash": own_to_cash,
             "min_benchmark_coverage": self.min_benchmark_coverage,
             "benchmark_truncated": [
                 {"row_date": d.isoformat(), "window": w, "members": n} for (d, w), n in truncated.items()
@@ -441,6 +473,26 @@ class PanelDesign:
             "off_calendar_rows": {f"{tr.source}:{tr.series_id}": p.off_calendar, **reader.off_calendar()},
         }
         warn_item_not_known(drops, "its decision instant")
+        ended_ids = drops.ids().get("series_ended", [])
+        if ended_ids:
+            warnings.warn(
+                QuantLabWarning(
+                    f"[series_ended] {len(ended_ids)} row(s) dropped: the entity's own series ends inside a "
+                    f"window while the data goes on (delisted, merged); keeping only rows whose entity "
+                    f"survives the window is survivorship (own_series_ended='to_cash' keeps them) "
+                    f"({ended_ids[:5]})"
+                ),
+                stacklevel=2,
+            )
+        if own_to_cash:
+            warnings.warn(
+                QuantLabWarning(
+                    f"[series_ended] {len(own_to_cash)} row(s) kept with the entity's own return held as cash "
+                    f"after its series ends inside a window (its last observed price stands in for the exit "
+                    f"price) ({own_to_cash[:5]})"
+                ),
+                stacklevel=2,
+            )
         return DesignFrame(
             df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta, drops.columns()
         )

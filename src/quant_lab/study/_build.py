@@ -128,5 +128,6 @@ def build_design(study: StudySpec) -> EventDesign | PanelDesign:
         require_member=d.require_member,
         event_type=d.event_type,
         delisted_member=d.delisted_member,
+        own_series_ended=d.own_series_ended,
         min_benchmark_coverage=d.min_benchmark_coverage,
     )

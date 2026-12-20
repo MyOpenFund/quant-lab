@@ -68,6 +68,8 @@ WARNING_LEADS = {
     "selector_completed": "A reference selector returned fewer picks than asked and was completed.",
     "observation_before_event": "Some series observations precede their event on the same session.",
     "encoder_unresolved": "An encoder-based measure names no vector source: its encoder cannot be dated.",
+    "series_ended": "Rows whose entity's own series ends inside a window: dropped rows mean survivorship (only "
+    "entities that survived the window are kept); rows held as cash use the last observed price as the exit.",
     "item_not_known": "Rows whose document was published after the row's instant were left out: their text "
     "could not have been read when the row was decided.",
 }

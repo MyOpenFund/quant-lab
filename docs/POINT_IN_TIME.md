@@ -63,7 +63,12 @@ Designs use it as follows:
   placebo windows would leave the series are dropped as `edge` and counted.
 - **Panel design.** A document's row date is its first tradable session; the row's decision instant is
   that session's effective cutoff. Universe membership and series controls are read as known strictly
-  before the decision instant, so a membership change published later is never used (no survivorship).
+  before the decision instant, so a membership change published later is never used (the universe has no
+  survivorship). The sample can still have some: a row whose own entity's series ends inside a window (a
+  delisting, a merger) is dropped by default (`own_series_ended: drop`), which keeps only entities that
+  survived the window. Such drops are warned (`series_ended`) and disclosed in the report's limitations
+  and plain box; `own_series_ended: to_cash` keeps those rows instead, at their last observed price and
+  then in cash.
 
 **A row's text is read at the row's instant.** Each row's measures are computed in a view at the row's
 own instant, not at the study's `as_of`: the decision instant for a panel row (`known_at` basis), the

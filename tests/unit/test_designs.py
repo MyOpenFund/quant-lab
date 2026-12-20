@@ -831,7 +831,8 @@ def test_panel_delisted_member_is_held_as_cash_and_own_row_is_series_ended():
     after = tuple(d for d in SESSIONS if d > D(2024, 5, 3))  # B's last price is 5/3 (two sessions after 5/1)
     view = panel_view(members=_ab_members(), skip={"B": after})
     events = [filing("A_may", "A", ny(2024, 5, 1, 10)), filing("B_may", "B", ny(2024, 5, 1, 10))]
-    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(view, events, {}, TR)
+    with pytest.warns(UserWarning, match=r"^\[series_ended\]"):
+        f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(view, events, {}, TR)
     assert list(f.df["event_id"]) == ["A_may"]
     assert f.dropped == {"edge": 0, "missing_target": 0, "non_trading_day": 0, "series_ended": 1}
     row = f.df.iloc[0]
@@ -1058,3 +1059,36 @@ def test_panel_rows_with_every_document_late_keep_nothing(tmp_path):
     with pytest.warns(UserWarning, match=r"item_not_known"):
         f = design.rows(PointInTimeView(cat, AS_OF), "ev", TERMS, TR)
     assert f.df.empty and f.dropped["item_not_known"] == len(FILINGS)
+
+
+# --- the row's own series ending inside a window (survivorship) ------------------------------------
+
+
+def test_panel_own_series_ended_is_dropped_by_default_and_warned():
+    from quant_lab.errors import QuantLabWarning
+
+    after = tuple(d for d in SESSIONS if d > D(2024, 5, 3))
+    view = panel_view(members=_ab_members(), skip={"B": after})
+    events = [filing("A_may", "A", ny(2024, 5, 1, 10)), filing("B_may", "B", ny(2024, 5, 1, 10))]
+    with pytest.warns(QuantLabWarning, match=r"^\[series_ended\] 1 row.*survivorship"):
+        f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(view, events, {}, TR)
+    assert f.dropped_ids["series_ended"] == ["B_may"] and f.meta["own_series_ended"] == "drop"
+
+
+def test_panel_own_series_ended_to_cash_keeps_the_row_at_its_last_price():
+    after = tuple(d for d in SESSIONS if d > D(2024, 5, 3))
+    view = panel_view(members=_ab_members(), skip={"B": after})
+    events = [filing("A_may", "A", ny(2024, 5, 1, 10)), filing("B_may", "B", ny(2024, 5, 1, 10))]
+    with pytest.warns(UserWarning, match=r"^\[series_ended\] 1 row.*held as cash"):
+        f = PanelDesign({"fwd": (1, 5)}, universe="members", own_series_ended="to_cash").rows(view, events, {}, TR)
+    got = f.df.set_index("event_id")
+    assert sorted(got.index) == ["A_may", "B_may"] and "series_ended" not in f.dropped
+    # B earns 2 * 0.002 up to its last price (5/3), then cash; the benchmark is (0.005 + 0.004) / 2.
+    assert got.loc["B_may", "raw_fwd"] == pytest.approx(0.004)
+    assert got.loc["B_may", "fwd"] == pytest.approx(0.004 - 0.0045)
+    assert f.meta["own_series_ended"] == "to_cash" and f.meta["own_series_to_cash"] == ["B_may"]
+
+
+def test_bad_own_series_ended_is_refused():
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\].*own_series_ended"):
+        PanelDesign({"fwd": (1, 5)}, universe="members", own_series_ended="exclude")

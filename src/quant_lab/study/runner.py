@@ -1115,6 +1115,20 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                 "confirmatory decision needs."
             )
     dropped = result.design.get("dropped", {}) if isinstance(result.design, dict) else {}
+    ended = dropped.get("series_ended", 0)
+    if ended:
+        dns.append(
+            f"{ended} row{'s were' if ended != 1 else ' was'} left out because the entity's own price series "
+            "ended inside the return window (for example a delisting or a merger): the result covers the "
+            "entities that survived each window, which can make it look better than it is."
+        )
+    to_cash = (result.design.get("meta") or {}).get("own_series_to_cash") or []
+    if to_cash:
+        n = len(to_cash)
+        dns.append(
+            f"For {n} row{'s' if n != 1 else ''} the entity's own price series ended inside the return window: "
+            "its last observed price stands in for the exit price and the money is held as cash afterwards."
+        )
     late = dropped.get("item_not_known", 0)
     if late:
         dns.append(

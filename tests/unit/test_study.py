@@ -1163,3 +1163,26 @@ def test_exploratory_box_and_confidence_use_usable_null_draws(tmp_path, half_nan
     assert "of 50 runs on random text" in r.plain.confidence
     assert [w.code for w in r.warnings if w.code == "null_too_small"] == ["null_too_small"]
     assert not r.plain.confidence.startswith("high")
+
+
+# --- final review: the row's own series ending is disclosed ----------------------------------------
+
+
+def test_panel_study_declares_own_series_ended_and_the_box_discloses_it(tmp_path):
+    from quant_lab.study._build import build_design
+    from quant_lab.study.runner import plain_box
+
+    spec = panel_study()
+    assert build_design(spec).own_series_ended == "drop"
+    d = json.loads(spec.model_dump_json(by_alias=True))
+    d["design"]["own_series_ended"] = "to_cash"
+    assert build_design(StudySpec.model_validate(d)).own_series_ended == "to_cash"
+    r = run_study(spec, panel_catalog(), tmp_path, label="exploratory", null_draws=10)
+    r.design["dropped"]["series_ended"] = 3
+    box = plain_box(spec, r, "exploratory", 10)
+    assert any(s.startswith("3 rows were left out because the entity's own price series ended") and
+               "survived" in s for s in box.does_not_show)
+    r.design["dropped"].pop("series_ended")
+    r.design["meta"]["own_series_to_cash"] = ["x", "y"]
+    box = plain_box(spec, r, "exploratory", 10)
+    assert any(s.startswith("For 2 rows the entity's own price series ended") for s in box.does_not_show)
