@@ -12,7 +12,7 @@ from quant_lab.designs._common import (
     PriorEventControl,
     TargetSpec,
 )
-from quant_lab.designs.event import EventDesign
+from quant_lab.designs.event import EventDesign, post_row_column
 from quant_lab.designs.panel import PanelDesign
 from quant_lab.designs.targets import Target
 from quant_lab.designs.timeline import Timeline
@@ -28,4 +28,5 @@ __all__ = [
     "Target",
     "TargetSpec",
     "Timeline",
+    "post_row_column",
 ]

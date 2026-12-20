@@ -14,14 +14,18 @@ codes, in the order they are checked:
   (``Timeline.problems``, one problem per message);
 - ``reference_selector_missing``: a test declared ``selection: true`` without, for each of the five
   ``REFERENCE_SELECTORS``, a test that is ``sibling_of`` it with that ``reference_selector``, the same
-  registered measure and the same target;
+  registered measure and the same target, on **another measure column** whose effective ``selector``
+  parameter equals its ``reference_selector`` (a label alone does not change what is computed);
 - ``measure_audit_only``: a test in a declared family (a confirmatory decision test) whose measure's
   declared measured stability is below ``AUDIT_ONLY_FLOOR`` (0.5), or whose measure is of family
   ``graph`` or ``subspace`` and declares no measured stability (unmeasured counts as audit-only, as in
   ``is_audit_only``). The stability is declared in the study with its source, not recomputed here;
 - ``null_too_small``: a label in ``CONFIRMATORY_LABELS`` with ``null_draws`` below
-  ``MIN_CONFIRMATORY_NULL_DRAWS`` (200) when a test's measure is a graph, subspace or window measure
-  (family ``graph`` or ``subspace``, or a ``window_days`` parameter). Skipped when ``null_draws`` is None.
+  ``MIN_CONFIRMATORY_NULL_DRAWS`` (200), whatever the measures: the decision rule uses the null p of
+  every test. Skipped when ``null_draws`` is None;
+- ``encoder_unresolved`` (extra): a test whose measure is encoder-based but has no resolvable
+  ``vector_source`` (neither its own nor the embedding set's): its encoder cannot be dated, so the
+  encoder split cannot be made.
 
 An unknown label is refused with ``[bad_label]``. The runner raises on any problem for confirmatory
 labels and records them as warnings otherwise.
@@ -54,6 +58,9 @@ LABELS = ("exploratory", "confirmatory", "confirmatory-local", "prospective", "d
 CONFIRMATORY_LABELS = ("confirmatory", "confirmatory-local", "prospective")
 MIN_CONFIRMATORY_NULL_DRAWS = 200  # parameters register
 ENCODER_FREE_SIBLINGS = ("novelty.terms", "novelty.tfidf")
+SELECTOR_PARAM = "selector"
+"""The measure parameter naming the selection a measure column uses (a reference sibling's must equal its
+``reference_selector``)."""
 _BASELINE = re.compile(r"^([^\[\]]+)(?:\[([^\[\]]*)\])?$")
 
 
@@ -157,7 +164,9 @@ def _selector_problems(spec: StudySpec) -> list[Problem]:
             for s in spec.tests
             if s.sibling_of == t.id
             and s.target == t.target
+            and s.measure != t.measure
             and _registry_name(spec, s.measure) == _registry_name(spec, t.measure)
+            and effective_params(spec, s.measure).get(SELECTOR_PARAM) == s.reference_selector
         }
         missing = [name for name in REFERENCE_SELECTORS if name not in have]
         if missing:
@@ -199,10 +208,24 @@ def _audit_problems(spec: StudySpec) -> list[Problem]:
     return out
 
 
-def needs_null(spec: StudySpec, column: str) -> bool:
-    """Whether a measure column is a graph, subspace or window measure (the null is required)."""
-    family = get_measure(spec.measures[column].measure).info.family
-    return family in ("graph", "subspace") or "window_days" in effective_params(spec, column)
+def unresolved_encoder(spec: StudySpec, column: str) -> bool:
+    """An encoder-based measure column with no ``vector_source`` (its own or the embedding set's)."""
+    if not get_measure(spec.measures[column].measure).info.encoder_based:
+        return False
+    src = effective_params(spec, column).get("vector_source")
+    return not (isinstance(src, str) and src)
+
+
+def _encoder_problems(spec: StudySpec) -> list[Problem]:
+    return [
+        Problem(
+            "encoder_unresolved",
+            f"test {t.id!r}: measure {t.measure!r} is encoder-based but names no vector_source and the study "
+            "declares no embedding_set: its encoder cannot be dated, so no encoder split can be made",
+        )
+        for t in spec.tests
+        if unresolved_encoder(spec, t.measure)
+    ]
 
 
 def validate_study(spec: StudySpec, *, label: str, null_draws: int | None = None) -> list[Problem]:
@@ -213,18 +236,14 @@ def validate_study(spec: StudySpec, *, label: str, null_draws: int | None = None
         *_prior_problems(spec),
         *_selector_problems(spec),
         *_audit_problems(spec),
+        *_encoder_problems(spec),
     ]
-    if (
-        label in CONFIRMATORY_LABELS
-        and null_draws is not None
-        and null_draws < MIN_CONFIRMATORY_NULL_DRAWS
-        and any(needs_null(spec, t.measure) for t in spec.tests)
-    ):
+    if label in CONFIRMATORY_LABELS and null_draws is not None and null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
         problems.append(
             Problem(
                 "null_too_small",
-                f"a {label} run of graph, subspace or window measures needs at least "
-                f"{MIN_CONFIRMATORY_NULL_DRAWS} random-text null draws, got {null_draws}",
+                f"a {label} run needs at least {MIN_CONFIRMATORY_NULL_DRAWS} random-text null draws (the "
+                f"decision rule uses the null p of every test), got {null_draws}",
             )
         )
     return problems

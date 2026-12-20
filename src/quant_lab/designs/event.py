@@ -87,11 +87,20 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
 
-__all__ = ["ALIGNMENTS", "NON_TRADING_DAY", "EventDesign"]
+__all__ = ["ALIGNMENTS", "NON_TRADING_DAY", "EventDesign", "post_row_column"]
 
 Alignment = Literal["close_to_close", "event_time_aware"]
 ALIGNMENTS = ("close_to_close", "event_time_aware")
 NON_TRADING_DAY = ("next", "drop")
+
+
+def post_row_column(targets: Sequence[str], column: str) -> str:
+    """The ``df`` column holding the post row date of target ``column``: ``"post_row_date"`` for the first
+    of ``targets`` (in declaration order), ``"<column>_post_row_date"`` for the others."""
+    names = list(targets)
+    if column not in names:
+        raise bad_design(f"{column!r} is not one of the targets {names}")
+    return "post_row_date" if column == names[0] else f"{column}_post_row_date"
 
 
 def _modal_local_time(ss: SessionSeries, tz: Any) -> time | None:
@@ -164,8 +173,15 @@ class EventDesign:
             cache[key] = (ss, values)
         return cache[key][1]
 
-    def _post_index(self, ss: SessionSeries, t: datetime, cal: TradingCalendar, cache: dict) -> int | None:
-        """Position of the post row in ``ss``, or None when it is outside the series or the calendar."""
+    def post_index(
+        self, ss: SessionSeries, t: datetime, cal: TradingCalendar | None = None, cache: dict | None = None
+    ) -> int | None:
+        """Position of the post row in ``ss`` for an event aligned at ``t`` (``event_time + post_after``),
+        or None when it is outside the series or the calendar. ``cal`` defaults to the design's
+        calendar; ``cache`` (a dict) keeps the observation instants of event-time-aware alignment
+        between calls on the same series."""
+        cal = cal if cal is not None else TradingCalendar(self.calendar)
+        cache = cache if cache is not None else {}
         if not len(ss):
             return None
         if self.align == "close_to_close":
@@ -233,7 +249,7 @@ class EventDesign:
             edge = False
             for col, spec in targets.items():
                 ss = reader.sessions(spec.source, spec.series_id, spec.entity_for(e))
-                idx = self._post_index(ss, t, cal, cache)
+                idx = self.post_index(ss, t, cal, cache)
                 lo = min(-self.trim[0], spec.fn.span[0])
                 hi = max(self.trim[1], spec.fn.span[1])
                 if idx is None or idx + lo < 0 or idx + hi >= len(ss):
@@ -244,7 +260,7 @@ class EventDesign:
                 for col, c in cs.items():
                     if isinstance(c, TargetSpec):
                         ss = reader.sessions(c.source, c.series_id, c.entity_for(e))
-                        idx = self._post_index(ss, t, cal, cache)
+                        idx = self.post_index(ss, t, cal, cache)
                         if idx is None or not c.fn.in_range(len(ss), idx):
                             edge = True
                             break
@@ -267,7 +283,7 @@ class EventDesign:
                 ss, idx = placed[col]
                 row[col] = spec.fn(ss.values, idx)
             if any(np.isnan(row[c]) for c in targets):
-                drops.add("missing_target", e.event_id)
+                drops.add("missing_target", e.event_id, [c for c in targets if np.isnan(row[c])])
                 continue
 
             for col, c in cs.items():
@@ -284,12 +300,12 @@ class EventDesign:
                 drops.add("prior_same_row", e.event_id)
                 continue
             if any(np.isnan(row[c]) for c in cs):
-                drops.add("missing_control", e.event_id)
+                drops.add("missing_control", e.event_id, [c for c in cs if np.isnan(row[c])])
                 continue
 
             values, diags = compute_measures(view, e, ms)
             if any(np.isnan(v) for v in values.values()):
-                drops.add("measure_nan", e.event_id)
+                drops.add("measure_nan", e.event_id, [c for c, v in values.items() if np.isnan(v)])
                 continue
             row.update(values)
             if diags:
@@ -303,12 +319,12 @@ class EventDesign:
                 "event_time": pd.Timestamp(e.event_time),
                 "aligned_at": pd.Timestamp(t),
                 "pre_row_date": ss0.sessions[idx0 - 1] if idx0 >= 1 else None,
-                "post_row_date": ss0.sessions[idx0],
+                post_row_column(names, names[0]): ss0.sessions[idx0],
             }
             if len(names) > 1:
                 for col in names[1:]:
                     ss, idx = placed[col]
-                    head[f"{col}_post_row_date"] = ss.sessions[idx]
+                    head[post_row_column(names, col)] = ss.sessions[idx]
             out_rows.append({**head, **row})
             if flagged:
                 early.append(e.event_id)
@@ -320,8 +336,7 @@ class EventDesign:
             "event_time",
             "aligned_at",
             "pre_row_date",
-            "post_row_date",
-            *(f"{c}_post_row_date" for c in names[1:]),
+            *(post_row_column(names, c) for c in names),
             *targets,
             *cs,
             *ms,
@@ -349,7 +364,9 @@ class EventDesign:
                 ),
                 stacklevel=2,
             )
-        return DesignFrame(df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta)
+        return DesignFrame(
+            df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta, drops.columns()
+        )
 
     def _prior_value(
         self,
@@ -374,8 +391,8 @@ class EventDesign:
         spec = c.target
         entity = spec.entity_for(e)
         ss = reader.sessions(spec.source, spec.series_id, entity)
-        idx = self._post_index(ss, p.event_time + self.post_after, cal, cache)
-        own = self._post_index(ss, t, cal, cache)
+        idx = self.post_index(ss, p.event_time + self.post_after, cal, cache)
+        own = self.post_index(ss, t, cal, cache)
         if idx is None or own is None:
             return NAN, None
         if idx >= own:

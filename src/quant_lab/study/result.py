@@ -99,6 +99,7 @@ class TestRecord(_Model):
     direction: str
     primary: bool
     n: int
+    estimate_statistic: str
     estimate: float | None
     p_analytic: float | None
     analytic: dict[str, Any]
@@ -110,6 +111,7 @@ class TestRecord(_Model):
     null_mc_se: float | None
     null: dict[str, Any]
     p_fl: float | None
+    p_fl_statistic: str | None
     freedman_lane: dict[str, Any] | None
     p_placebo: float | None
     placebo: dict[str, Any] | None
@@ -117,6 +119,7 @@ class TestRecord(_Model):
     verdict: VerdictRecord | None
     verdicts: list[VerdictRecord]
     encoder_split: EncoderSplit | None
+    column_cost: dict[str, int] = Field(default_factory=dict)
 
 
 class WarningRecord(_Model):

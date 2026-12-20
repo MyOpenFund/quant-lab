@@ -366,6 +366,7 @@ def test_measures_controls_and_diagnostics():
         "missing_control": 1,
     }
     assert f.diagnostics == {"a": {"m": {"seen": "a"}}}
+    assert f.dropped_by_column == {"surprise": ["no_control"], "m": ["no_measure"]}
     d = f.to_dict()
     assert d["n_rows"] == 1 and d["dropped"] == f.dropped and d["ex_post_metadata"] == []
 

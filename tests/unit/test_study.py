@@ -178,14 +178,17 @@ def daily_frame(series_id, entity, values, sessions):
     return pd.DataFrame(rows)
 
 
-def event_catalog(n_events=50, n_post=19, step=4):
-    """Events every ``step`` sessions from 2024-01-02; the encoder's cutoff leaves ``n_post`` after it."""
+def event_catalog(n_events=50, n_post=19, step=4, late_on_cutoff=False):
+    """Events every ``step`` sessions from 2024-01-02; the encoder's cutoff leaves ``n_post`` after it.
+
+    ``late_on_cutoff``: the event on the cutoff's date is at 20:30 New York, already the next day in UTC."""
     rng = np.random.default_rng(11)
     start = SERIES_SESSIONS.index(date(2024, 1, 2))
     days = [SERIES_SESSIONS[start + step * i] for i in range(n_events)]
     docs, events = [], []
     for i, d in enumerate(days):
-        t = datetime.combine(d, time(14, 0), tzinfo=NY)
+        late = late_on_cutoff and i == n_events - n_post - 1
+        t = datetime.combine(d, time(20, 30) if late else time(14, 0), tzinfo=NY)
         doc = Document(
             f"d{i}",
             EntityRef("code", "A"),
@@ -234,6 +237,7 @@ def event_study(**over):
             "event_type": "note",
             "align": "close_to_close",
             "non_trading_day": "next",
+            "trim": [61, 61],
         },
         "embedding_set": {"source": "vec"},
         "measures": {
@@ -361,7 +365,7 @@ def test_result_has_no_absolute_paths(tmp_path):
 
 
 def test_double_run_identical_except_run_id(tmp_path):
-    a, b = (run_study(STUDY, CAT, tmp_path, label="exploratory", null_draws=20) for _ in range(2))
+    a, b = (run_study(STUDY, CAT, tmp_path / d, label="exploratory", null_draws=20) for d in ("a", "b"))
     assert strip(a, "run_id", "created_at") == strip(b, "run_id", "created_at")
     assert a.run_id != b.run_id
 
@@ -525,14 +529,18 @@ def test_prior_control_missing_unless_controlled_or_reasoned():
     assert "prior_control_missing" not in codes(validate_study(spec, label="exploratory"))
 
 
-def selection_study(siblings: tuple[str, ...]):
+def selection_study(siblings: tuple[str, ...], same_column: bool = False):
     tests = copy.deepcopy(event_study()["tests"])
     tests[0]["selection"] = True
+    measures = copy.deepcopy(event_study()["measures"])
     for name in siblings:
+        col = "emb" if same_column else f"emb_{name}"
+        if not same_column:
+            measures[col] = {"measure": "novelty.embedding", "params": {**NOVELTY, "selector": name}}
         tests.append(
             {
                 "id": f"t_{name}",
-                "measure": "emb",
+                "measure": col,
                 "target": "move",
                 "method": "partial_spearman",
                 "direction": "positive",
@@ -540,7 +548,7 @@ def selection_study(siblings: tuple[str, ...]):
                 "sibling_of": "t_emb",
             }
         )
-    return study_with(tests=tests)
+    return study_with(tests=tests, measures=measures)
 
 
 def test_selection_measure_needs_every_reference_selector_sibling():
@@ -554,6 +562,14 @@ def test_selection_measure_needs_every_reference_selector_sibling():
     assert "reference_selector_missing" not in codes(
         validate_study(selection_study(REFERENCE_SELECTORS), label="exploratory")
     )
+    # five labels on one column compute the same thing five times: refused
+    same = validate_study(selection_study(REFERENCE_SELECTORS, same_column=True), label="exploratory")
+    msgs = [p.message for p in same if p.code == "reference_selector_missing"]
+    assert len(msgs) == 1 and all(f"'{n}'" in msgs[0] for n in REFERENCE_SELECTORS)
+    bad = selection_study(REFERENCE_SELECTORS).model_dump(by_alias=True, mode="json")
+    bad["measures"]["emb_mmr"]["params"]["selector"] = "farthest_first"  # label and computation disagree
+    got = validate_study(StudySpec.model_validate(bad), label="exploratory")
+    assert any(p.code == "reference_selector_missing" and "'mmr'" in p.message for p in got)
 
 
 def audit_study(stability):
@@ -574,13 +590,14 @@ def test_measure_audit_only_below_the_floor_or_unmeasured():
         audit_study({"value": 0.8})  # a measured stability states its source
 
 
-def test_null_too_small_for_confirmatory_graph_measures_only():
+def test_null_too_small_for_every_confirmatory_label():
     ok = {"value": 0.78, "source": "bootstrap"}
     spec = audit_study(ok)
-    assert "null_too_small" in codes(validate_study(spec, label="confirmatory", null_draws=199))
-    assert "null_too_small" not in codes(validate_study(spec, label="confirmatory", null_draws=200))
+    for label in ("confirmatory", "confirmatory-local", "prospective"):
+        assert "null_too_small" in codes(validate_study(spec, label=label, null_draws=199))
+        assert "null_too_small" in codes(validate_study(STUDY, label=label, null_draws=10))  # baselines too
+        assert "null_too_small" not in codes(validate_study(STUDY, label=label, null_draws=200))
     assert "null_too_small" not in codes(validate_study(spec, label="exploratory", null_draws=10))
-    assert "null_too_small" not in codes(validate_study(STUDY, label="confirmatory", null_draws=10))
 
 
 def test_validator_refuses_an_unknown_label():
@@ -696,7 +713,7 @@ def test_sample_rule_filters_events(tmp_path):
 # --- panel ---------------------------------------------------------------------------------------
 
 
-def panel_catalog():
+def panel_catalog(cutoff=date(2023, 8, 10)):
     rng = np.random.default_rng(5)
     sessions = CAL.sessions_in_range(date(2023, 1, 3), date(2025, 6, 30))
     entities = [f"F{i}" for i in range(6)]
@@ -733,7 +750,7 @@ def panel_catalog():
     cat = Catalog(
         {
             "text": MemText(docs),
-            "vec": MemVectors(docs, card(date(2023, 8, 10))),
+            "vec": MemVectors(docs, card(cutoff)),
             "mkt": MemSeries({"tr": pd.concat(frames), "members": pd.DataFrame(members)}),
             "ev": MemEvents(events),
         }
@@ -890,3 +907,178 @@ def test_system_knowledge_tables_are_disclosed(tmp_path):
     r = run_study(panel_study(), cat, tmp_path, label="exploratory", null_draws=10)
     assert r.ex_post_metadata == ["mkt:members"] and r.design["ex_post_metadata"] == ["mkt:members"]
     assert any("mkt:members" in s for s in r.plain.does_not_show)
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+
+def test_methods_without_controls_refuse_them_so_the_baseline_rule_applies():
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[0].update(method="pesaran_timmermann", controls=["terms"])
+    with pytest.raises(ValidationError, match="takes no controls"):
+        study_with(tests=tests)
+    over = copy.deepcopy(graph_test_without_novelty_control)
+    over["tests"][0].update(method="pesaran_timmermann")
+    assert "baseline_missing" in codes(validate_study(study_with(**over), label="exploratory"))
+    ok = study_with(**over, allow_no_baseline={"t_graph": "directional read only"})
+    assert "baseline_missing" not in codes(validate_study(ok, label="exploratory"))
+    bad = panel_study().model_dump(by_alias=True, mode="json")
+    bad["tests"][2]["controls"] = ["emb"]
+    with pytest.raises(ValidationError, match="takes no controls"):
+        StudySpec.model_validate(bad)
+
+
+def test_a_primary_test_must_be_in_a_family():
+    tests = copy.deepcopy(event_study()["tests"])
+    with pytest.raises(ValidationError, match="primary but in no family"):
+        study_with(tests=tests, families={"main": {"tests": ["t_terms"]}})
+
+
+def test_no_decision_is_not_enough_data_never_no(tmp_path):
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[0]["primary"] = False
+    r = run_study(study_with(tests=tests, families={}), CAT, tmp_path, label="exploratory", null_draws=10)
+    assert all(t.verdict is None for t in r.tests)
+    assert r.plain.answer == "not enough data" and "no decision" in r.plain.confidence
+
+
+def decided(result, supported, power):
+    from quant_lab.study.result import VerdictRecord
+
+    r = result.model_copy(deep=True)
+    for t in r.tests:
+        t.encoder_split = None
+        t.power = power
+        t.verdict = VerdictRecord(
+            family="main",
+            test_id=t.test_id,
+            supported=supported,
+            p_max=0.01,
+            bh=supported,
+            reason=None if supported else "analytic",
+        )
+    return r
+
+
+def test_confidence_needs_computed_power(result):
+    from quant_lab.study.runner import plain_box
+
+    box = plain_box(STUDY, decided(result, True, None), "confirmatory", 500)
+    assert box.answer == "yes" and box.confidence.startswith("moderate")
+    assert any("Power was not computed" in s and "absence of an effect" in s for s in box.does_not_show)
+    assert plain_box(STUDY, decided(result, True, 0.9), "confirmatory", 500).confidence.startswith("high")
+    no = plain_box(STUDY, decided(result, False, None), "confirmatory", 500)
+    assert no.answer == "no" and no.confidence.startswith("low") and "power was not computed" in no.confidence
+    assert plain_box(STUDY, decided(result, False, 0.9), "confirmatory", 500).confidence.startswith(
+        "moderate"
+    )
+
+
+def test_power_not_computed_is_warned_for_primary_tests(tmp_path):
+    tests = copy.deepcopy(event_study()["tests"])
+    del tests[0]["effect"]
+    r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=10)
+    found = [w for w in r.warnings if w.code == "power_not_computed"]
+    assert len(found) == 1 and "t_emb" in found[0].message
+
+
+def test_statistic_labels(result):
+    t = {x.test_id: x for x in result.tests}
+    assert t["t_emb"].estimate_statistic == "partial_spearman_rho"
+    assert t["t_emb"].p_fl_statistic == "rank_coefficient"
+
+
+@pytest.fixture
+def nan_measure(monkeypatch):
+    import warnings as _warnings
+
+    from quant_lab.measures import base
+    from quant_lab.measures.base import MeasureInfo, measure
+
+    monkeypatch.setattr(base, "_REGISTRY", dict(base._REGISTRY))
+
+    @measure(MeasureInfo("test.study_nan", "custom", "NaN on every fifth event", "exact"))
+    class NanMeasure:
+        def compute(self, ctx):
+            _warnings.warn("reading /home/someone/data/file.bin was slow", RuntimeWarning, stacklevel=2)
+            x = float(ctx.item.attrs["x"])
+            return float("nan") if x % 5 == 0 else x
+
+
+def test_drops_are_attributed_to_columns_and_their_cost_is_warned(tmp_path, nan_measure):
+    measures = {**copy.deepcopy(event_study()["measures"]), "n": {"measure": "test.study_nan"}}
+    tests = [
+        *copy.deepcopy(event_study()["tests"]),
+        {
+            "id": "t_n",
+            "measure": "n",
+            "target": "move",
+            "method": "partial_spearman",
+            "direction": "positive",
+        },
+    ]
+    r = run_study(
+        study_with(measures=measures, tests=tests), CAT, tmp_path, label="exploratory", null_draws=10
+    )
+    by_col = r.design["dropped_by_column"]
+    assert by_col["emb"] == ["e0"] and by_col["terms"] == ["e0"]
+    assert by_col["n"] == [f"e{i}" for i in range(0, 50, 5)]  # e0 counted under all three
+    t = {x.test_id: x for x in r.tests}
+    assert t["t_terms"].column_cost == {"n": 9} and t["t_n"].column_cost == {}
+    assert any(w.code == "column_cost" and "t_terms" in w.message for w in r.warnings)
+    py = [w for w in r.warnings if w.code == "python_warning"]
+    assert py and py[0].message.startswith("RuntimeWarning: ") and "/home" not in py[0].message
+    assert "<path>" in py[0].message
+
+
+def test_unresolved_encoder_is_refused_or_disclosed(tmp_path, monkeypatch):
+    from quant_lab.measures import base
+    from quant_lab.measures.base import MeasureInfo, measure
+
+    monkeypatch.setattr(base, "_REGISTRY", dict(base._REGISTRY))
+
+    @measure(MeasureInfo("test.study_enc", "custom", "attrs['x']", "exact", encoder_based=True))
+    class EncMeasure:  # encoder-based, but its vectors come from nowhere the study can date
+        def compute(self, ctx):
+            return float(ctx.item.attrs["x"])
+
+    measures = copy.deepcopy(event_study()["measures"])
+    measures["emb"] = {"measure": "test.study_enc"}
+    spec = study_with(measures=measures, embedding_set=None)
+    assert "encoder_unresolved" in codes(validate_study(spec, label="exploratory"))
+    with pytest.raises(QuantLabError, match="encoder_unresolved"):
+        run_study(spec, CAT, tmp_path / "c", label="confirmatory", null_draws=200)
+    r = run_study(spec, CAT, tmp_path / "e", label="exploratory", null_draws=10)
+    assert r.tests[0].encoder_split is None
+    assert "no encoder split" in r.disclosure and not r.disclosure.startswith("No test uses")
+
+
+def test_cutoff_compares_the_calendar_local_date(tmp_path):
+    cat, _ = event_catalog(late_on_cutoff=True)  # the cutoff-day event is the next day in UTC
+    s = run_study(STUDY, cat, tmp_path, label="exploratory", null_draws=10).tests[0].encoder_split
+    assert s.pre.n == 30 and s.post.n == 19
+
+
+def test_post_cutoff_boundary_20_events(tmp_path):
+    cat, _ = event_catalog(n_post=20)
+    s = run_study(STUDY, cat, tmp_path, label="exploratory", null_draws=10).tests[0].encoder_split
+    assert s.post.n == 20 and s.post.inference and s.post.p is not None
+
+
+def test_post_cutoff_boundary_11_and_12_periods(tmp_path):
+    seen = {}
+    for month in range(7, 13):
+        cat = panel_catalog(cutoff=date(2023, month, 28))
+        s = run_study(panel_study(), cat, tmp_path / str(month), label="exploratory", null_draws=1)
+        seen[s.tests[0].encoder_split.post.n] = s.tests[0].encoder_split.post
+    assert seen[11].p is None and not seen[11].inference
+    assert seen[12].p is not None and seen[12].inference
+
+
+def test_placebo_needs_trim_to_cover_the_shifts(tmp_path):
+    design = {**event_study()["design"], "trim": [60, 61]}
+    with pytest.raises(QuantLabError, match=r"^\[placebo_out_of_trim\]"):
+        run_study(study_with(design=design), CAT, tmp_path, label="exploratory", null_draws=10)
+    off = study_with(design=design, robustness={"placebo": {"enabled": False}})
+    r = run_study(off, CAT, tmp_path / "off", label="exploratory", null_draws=10)
+    assert r.tests[0].placebo is None

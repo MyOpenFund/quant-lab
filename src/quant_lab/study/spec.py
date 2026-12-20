@@ -35,7 +35,9 @@ Top-level fields:
   reference_selector, sibling_of, nw_lags, quantiles, overlapping, p_dist, description}``. ``controls``
   names control columns or measure columns (a baseline measure used as a control). Methods: event
   designs ``partial_spearman``, ``ols_hac``, ``pesaran_timmermann``; panels ``fama_macbeth``,
-  ``quantile_sorts`` (``overlapping`` required). ``effect`` is the assumed effect (a correlation) for the
+  ``quantile_sorts`` (``overlapping`` required). ``pesaran_timmermann`` and ``quantile_sorts`` cannot partial
+  out controls, so a test using them declares none (a measure needing a baseline then needs
+  ``allow_no_baseline``). A ``primary`` test must belong to a family (the decision is made there). ``effect`` is the assumed effect (a correlation) for the
   Fisher-z power. ``selection: true`` marks a test whose measure is built from a graph selection; its
   ``reference_selector`` siblings (``sibling_of`` the test) compute the same measure on each eigenmind
   reference selector's picks;
@@ -97,6 +99,8 @@ __all__ = [
 SCHEMA = "quant-lab/study/v1"
 EVENT_METHODS = ("partial_spearman", "ols_hac", "pesaran_timmermann")
 PANEL_METHODS = ("fama_macbeth", "quantile_sorts")
+NO_CONTROL_METHODS = ("pesaran_timmermann", "quantile_sorts")
+"""Methods with no way to partial out controls: a test using one must declare no control."""
 TARGET_FNS = ("abs_change", "signed_change", "fwd_mean_abs", "trailing_mean_abs", "window_change")
 _TARGET_ARITY = {
     "abs_change": 0,
@@ -294,6 +298,11 @@ class TestSpec(_Strict):
                 raise ValueError(
                     f"test {self.id!r}: a reference-selector test names the test it is sibling_of"
                 )
+        if self.method in NO_CONTROL_METHODS and self.controls:
+            raise ValueError(
+                f"test {self.id!r}: {self.method} takes no controls (they would be ignored); "
+                "use a method that partials them out"
+            )
         if self.method == "quantile_sorts" and self.overlapping is None:
             raise ValueError(f"test {self.id!r}: quantile_sorts needs overlapping: true or false")
         if len(set(self.controls)) != len(self.controls):
@@ -427,6 +436,10 @@ class StudySpec(_Strict):
             if t.sibling_of is not None and t.sibling_of not in ids:
                 problems.append(f"test {t.id!r}: sibling_of {t.sibling_of!r} is not a test")
         directions = {t.id: t.direction for t in self.tests}
+        in_family = {i for fam in self.families.values() for i in fam.tests}
+        for t in self.tests:
+            if t.primary and t.id not in in_family:
+                problems.append(f"test {t.id!r} is primary but in no family: no decision would be made on it")
         for f, fam in self.families.items():
             unknown = [i for i in fam.tests if i not in directions]
             if unknown:

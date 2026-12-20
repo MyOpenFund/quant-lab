@@ -10,13 +10,17 @@
    snapshot is written under ``out_dir/snapshot`` and its id and inputs go into the result. All reads go
    through one ``PointInTimeView`` at the study's ``as_of``.
 3. **Design rows.** Events of the design's type are read through the view and filtered by the sample
-   rule; one ``EventDesign`` or ``PanelDesign`` frame holds every measure, target and control (a row a
-   measure cannot compute is dropped for every test: the tests share their rows).
+   rule; one ``EventDesign`` or ``PanelDesign`` frame holds every measure, target and control. **Shared
+   rows**: a row with a missing value in any column is dropped for every test, so a test and its
+   encoder-free sibling are compared on the same rows. The cost is disclosed: the design's
+   ``dropped_by_column`` says which column removed which rows, and each test's ``column_cost`` (with a
+   ``[column_cost]`` warning) counts the rows removed from it by columns it does not use.
 4. **Tests.** Per test, the analytic estimate and p: event designs ``partial_spearman`` (rho),
    ``ols_hac`` (slope of the measure in ``y ~ 1 + measure + controls``, Newey–West, ``nw_lags`` or the
    rule-of-thumb default, normal p unless ``p_dist``), ``pesaran_timmermann`` (statistic; ``actual`` is
    the target, ``predicted`` the measure; one-sided p); panels ``fama_macbeth`` (rank slope, NW lags 6,
-   ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread).
+   ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
+   names the statistic (``estimate_statistic``, ``ESTIMATE_STATISTIC``).
 5. **Random-text null** (``null_draws``): the test's measure and its measure controls are recomputed on
    every kept row with random vectors and shuffled tokens (a fresh view per draw), then the same
    estimator; ``p_null`` is one-sided in the test's direction with its Monte Carlo SE. Seeds: per test,
@@ -28,14 +32,20 @@
 6. **Freedman–Lane** (``robustness.freedman_lane_draws``, 500): the coefficient of the measure in
    ``target ~ measure + controls``, residuals of the reduced model permuted across events (event designs)
    or within periods (panels); on ranks for rank-based methods (within-period ranks for panels), on raw
-   values for ``ols_hac``; not applicable to ``pesaran_timmermann``.
+   values for ``ols_hac``; not applicable to ``pesaran_timmermann``. Its statistic is named in
+   ``p_fl_statistic`` (``FL_STATISTIC``): for quantile sorts it is the rank coefficient, not the spread.
 7. **Date-shift placebo** (event designs): every row's target recomputed ``s`` sessions away for
    ``s`` in ±``min_abs``…±``max_shift`` (6…60), rows whose shifted day lies within ``exclusion_within``
    (1) sessions of an event of the same type on the same series left out at that shift, the estimator
-   rerun with the controls held; two-sided p (``shift_placebo``).
+   rerun with the controls held; two-sided p (``shift_placebo``). The design's ``trim`` must cover the
+   largest shift plus the target's span (``max_shift - lo`` sessions before, ``max_shift + hi`` after),
+   else ``[placebo_out_of_trim]`` before anything runs.
 8. **Encoder split** (spec §5.6): every test whose measure is encoder-based is re-estimated on the rows
-   on or before the encoder's effective cutoff (event: UTC date of ``event_time``; panel: UTC date of
-   ``known_at``) and after it. After the cutoff, inference needs ``min_post_events`` (20) events or
+   on or before the encoder's effective cutoff and after it, by the local date in the design calendar's
+   time zone (event: ``event_time``; panel: ``known_at``, availability calendar); a row on the cutoff's
+   local date counts as before it (the conservative side: the encoder may have read it). An
+   encoder-based measure with no vector source cannot be split: ``encoder_unresolved`` (a validator
+   problem: an error for confirmatory labels, a warning otherwise) and the disclosure says so. After the cutoff, inference needs ``min_post_events`` (20) events or
    ``min_post_periods`` (12) kept periods; below that ``p`` is ``None`` (``n`` and the estimate are
    reported). Power (Fisher z, one-sided, at the test's declared ``effect`` with its controls) is
    reported for the full sample and the post side of event designs; below ``power_floor`` (0.5) a
@@ -47,7 +57,8 @@
 
 BLAS is limited to one thread for the whole run (``threadpoolctl``); ``workers`` threads run the null's
 draws, whose values do not depend on ``workers``. ``QuantLabWarning``s emitted during the run are
-recorded (code, message, count), sorted, so two runs give the same list.
+recorded (code, message, count), sorted, so two runs give the same list; any other warning is recorded
+too, under ``python_warning`` (``"<Category>: <message>"``, paths replaced by ``<path>``).
 """
 
 from __future__ import annotations
@@ -71,7 +82,7 @@ from threadpoolctl import threadpool_limits
 
 from quant_lab.data.records import Event
 from quant_lab.data.snapshot import create_snapshot
-from quant_lab.designs import DesignFrame, EventDesign
+from quant_lab.designs import DesignFrame, EventDesign, post_row_column
 from quant_lab.designs._common import SeriesReader
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.graph.rule import GraphRule
@@ -116,6 +127,7 @@ from quant_lab.study.validate import (
     CONFIRMATORY_LABELS,
     MIN_CONFIRMATORY_NULL_DRAWS,
     check_label,
+    unresolved_encoder,
     validate_study,
 )
 
@@ -135,8 +147,25 @@ PACKAGES = (
     "exchange_calendars",
 )
 RANK_METHODS = ("partial_spearman", "fama_macbeth", "quantile_sorts")
+ESTIMATE_STATISTIC = {
+    "partial_spearman": "partial_spearman_rho",
+    "ols_hac": "ols_coefficient",
+    "pesaran_timmermann": "pt_statistic",
+    "fama_macbeth": "mean_period_slope",
+    "quantile_sorts": "spread",
+}
+"""What ``TestRecord.estimate`` (and the null and placebo statistics) measure, per method."""
+FL_STATISTIC = {
+    "partial_spearman": "rank_coefficient",
+    "ols_hac": "ols_coefficient",
+    "pesaran_timmermann": None,
+    "fama_macbeth": "rank_coefficient",
+    "quantile_sorts": "rank_coefficient",
+}
+"""What the Freedman-Lane p tests: for quantile sorts the within-period rank coefficient, not the spread."""
 HIGH_POWER = 0.8
 _CODE = re.compile(r"^\[([A-Za-z0-9_\-]+)\]")
+_PATH = re.compile(r"(?:[A-Za-z]:\\|~/|/)[^\s'\"]*[/\\][^\s'\"]*")
 
 
 def _num(x: Any) -> float | None:
@@ -440,8 +469,7 @@ class _Run:
         cal = TradingCalendar(design.calendar)
         reader = SeriesReader(view, cal)
         tspec = self.targets[test.target]
-        first = next(iter(self.targets))
-        post_col = "post_row_date" if test.target == first else f"{test.target}_post_row_date"
+        post_col = post_row_column(list(self.targets), test.target)
         cache: dict = {}
         rows: list[tuple[tuple[str, str, str], Any, int]] = []
         for eid, post in zip(df["event_id"], df[post_col], strict=True):
@@ -453,7 +481,7 @@ class _Run:
         for e in every:
             key = (tspec.source, tspec.series_id, tspec.entity_for(e))
             ss = reader.sessions(*key)
-            idx = design._post_index(ss, e.event_time + design.post_after, cal, cache)
+            idx = design.post_index(ss, e.event_time + design.post_after, cal, cache)
             if idx is not None:
                 same_type.setdefault(key, []).append(idx)
         keys = sorted({k for k, _, _ in rows})
@@ -479,6 +507,24 @@ class _Run:
         r = shift_placebo(stat, shifts=shifts, min_abs=cfg.min_abs)
         return {**r.to_dict(), "max_shift": cfg.max_shift, "exclusion_within": cfg.exclusion_within}
 
+    def _check_placebo_trim(self) -> None:
+        """Refuse a placebo whose shifted targets would leave the trimmed series (``[placebo_out_of_trim]``):
+        a target with span ``(lo, hi)`` shifted by ``±max_shift`` reads ``max_shift - lo`` sessions before
+        the post row and ``max_shift + hi`` after it, which the design's ``trim`` must guarantee."""
+        cfg = self.spec.robustness.placebo
+        if self.panel or not cfg.enabled:
+            return
+        trim = self.design.trim
+        for t in self.spec.tests:
+            lo, hi = self.targets[t.target].fn.span
+            need = (cfg.max_shift - lo, cfg.max_shift + hi)
+            if trim[0] < need[0] or trim[1] < need[1]:
+                raise QuantLabError(
+                    "placebo_out_of_trim",
+                    f"test {t.id!r}: shifts up to ±{cfg.max_shift} sessions of target {t.target!r} (span "
+                    f"{(lo, hi)}) need trim of at least {list(need)}, the design has {list(trim)}",
+                )
+
     def _power(self, test: TestSpec, n: int) -> float | None:
         if self.panel or test.effect is None or test.method not in ("partial_spearman", "ols_hac"):
             return None
@@ -496,7 +542,10 @@ class _Run:
         basis = "training_cutoff" if card.training_cutoff is not None else "release_date"
         cfg = self.spec.robustness.encoder_split
         col = "known_at" if self.panel else "event_time"
-        days = [pd.Timestamp(t).tz_convert("UTC").date() for t in df[col]]
+        tz = TradingCalendar(
+            self.spec.design.availability.calendar if self.panel else self.spec.design.calendar
+        ).tz
+        days = [pd.Timestamp(t).tz_convert(tz).date() for t in df[col]]
         pre_mask = np.array([d <= cutoff for d in days], dtype=bool)
         notes: list[str] = []
 
@@ -565,6 +614,23 @@ class _Run:
                 ),
                 stacklevel=2,
             )
+        if power is None and test.primary:
+            warnings.warn(
+                QuantLabWarning(
+                    f"[power_not_computed] test {test.id!r}: no power at a declared effect "
+                    f"({'no effect declared' if test.effect is None else 'not available for ' + test.method})"
+                ),
+                stacklevel=2,
+            )
+        cost = self._column_cost(test, frame)
+        if cost:
+            warnings.warn(
+                QuantLabWarning(
+                    f"[column_cost] test {test.id!r}: columns it does not use removed rows from it "
+                    f"({', '.join(f'{c}: {n}' for c, n in cost.items())})"
+                ),
+                stacklevel=2,
+            )
         p_null = null_info.get("p_one_sided")
         return TestRecord(
             test_id=test.id,
@@ -575,6 +641,7 @@ class _Run:
             direction=test.direction,
             primary=test.primary,
             n=int(a.n),
+            estimate_statistic=ESTIMATE_STATISTIC[test.method],
             estimate=_num(a.estimate),
             p_analytic=_num(a.p),
             analytic=json_safe(a.details),
@@ -586,6 +653,7 @@ class _Run:
             null_mc_se=null_info.get("mc_se"),
             null=null_info,
             p_fl=_num(fl.get("p_one_sided")) if fl else None,
+            p_fl_statistic=FL_STATISTIC[test.method],
             freedman_lane=json_safe(fl) if fl else None,
             p_placebo=_num(placebo.get("p_two_sided")) if placebo else None,
             placebo=json_safe(placebo) if placebo else None,
@@ -593,13 +661,26 @@ class _Run:
             verdict=None,
             verdicts=[],
             encoder_split=self._split(test, df),
+            column_cost=cost,
         )
+
+    def _column_cost(self, test: TestSpec, frame: DesignFrame) -> dict[str, int]:
+        """Rows removed from ``test`` by columns it does not use: per unused column, the dropped rows
+        attributed to it and to none of the test's own columns (target, measure, controls). Attribution is
+        by the stage that dropped the row (targets, controls, measures), so this is an upper bound when a
+        test column was never computed on that row."""
+        used = {test.target, test.measure, *test.controls}
+        by_col = frame.dropped_by_column
+        own = {eid for c in used for eid in by_col.get(c, [])}
+        cost = {c: len([e for e in ids if e not in own]) for c, ids in by_col.items() if c not in used}
+        return {c: n for c, n in sorted(cost.items()) if n}
 
     # --- whole run ---------------------------------------------------------------------------
 
     def execute(self) -> Result:
         spec = self.spec
         self._check_sources()
+        self._check_placebo_trim()
         for t in spec.tests:
             null_seed, fl_seed = _seed_pair(spec.seed, t.id)
             self.seeds[t.id] = {"null": null_seed, "freedman_lane": fl_seed}
@@ -754,7 +835,11 @@ class _Run:
             families=families,
             warnings=[],
             licences={name: str(self.catalog.get(name).licence) for name in sorted(spec.sources)},
-            disclosure=disclosure(records, self._encoders()),
+            disclosure=disclosure(
+                records,
+                self._encoders(),
+                [t.id for t in spec.tests if unresolved_encoder(spec, t.measure)],
+            ),
             ex_post_metadata=view.ex_post_metadata,
             plain=PlainBox(question="", answer="not enough data", confidence="", does_not_show=[]),
         )
@@ -763,12 +848,23 @@ class _Run:
 # --- generated texts -------------------------------------------------------------------------------
 
 
-def disclosure(records: list[TestRecord], encoders: list[dict[str, Any]]) -> str:
-    """The generated encoder paragraph (spec §5.6): encoder, cutoff basis, share before it, split results."""
+def disclosure(
+    records: list[TestRecord], encoders: list[dict[str, Any]], unresolved: list[str] | None = None
+) -> str:
+    """The generated encoder paragraph (spec §5.6): encoder, cutoff basis, share before it, split results.
+
+    ``unresolved`` lists tests whose measure is encoder-based but names no vector source: they are
+    disclosed as unsplit, never as encoder-free."""
     split = [r for r in records if r.encoder_split is not None]
+    parts = [
+        f"Test {t} uses an encoder-based measure with no vector source to date its encoder: no encoder split "
+        "was made and its look-ahead is unknown."
+        for t in unresolved or []
+    ]
     if not split:
+        if parts:
+            return " ".join(parts)
         return "No test uses an encoder's vectors: no encoder look-ahead to disclose."
-    parts = []
     cards = {e["source"]: e for e in encoders}
     for src in sorted({r.encoder_split.source for r in split}):
         e = cards[src]
@@ -802,22 +898,26 @@ def disclosure(records: list[TestRecord], encoders: list[dict[str, Any]]) -> str
 def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> PlainBox:
     """The plain-language box, generated from the result.
 
-    Primary tests are the tests marked ``primary``; with none, the tests of the declared families; with
-    no family, every test. A primary test **lacks data** when its estimate or analytic p is missing, its
-    encoder split has no inference after the cutoff (below 20 events / 12 periods), its power at the
-    declared effect is below the power floor (0.5), or (panels) the share of skipped periods exceeds
-    ``max_skipped_share``. Answer:
+    Primary tests are the tests marked ``primary`` (the spec requires each to be in a family); with none,
+    the tests of the declared families; with no family, every test. A primary test **lacks data** when
+    no decision is available for it (no family verdict, or a verdict that is ``missing_estimate`` or
+    ``missing_p``), its estimate or analytic p is missing, its encoder split has no inference after the
+    cutoff (below 20 events / 12 periods), its power at the declared effect is below the power floor
+    (0.5), or (panels) the share of skipped periods exceeds ``max_skipped_share``. Answer:
 
     - ``"not enough data"`` when any primary test lacks data (a supported test on too little post-cutoff
-      data could be the encoder's memory, so it does not give "yes");
+      data could be the encoder's memory, so it does not give "yes"; with no decision, "no" is never
+      said);
     - ``"yes"`` when every primary test is supported by the decision rule;
-    - ``"no"`` otherwise: the tests ran with adequate data and at least one primary test is not
+    - ``"no"`` otherwise: every primary test was decided on adequate data and at least one is not
       supported (the claim as stated does not hold; none supported is the plain case).
 
-    ``confidence`` is ``"<level>: <reasons>"``: ``high`` for a "yes" whose primary tests all have power
-    >= 0.8 (when computed) and a null of at least 200 draws, else ``moderate``; for a "no", ``moderate``
-    when every primary test has power >= 0.8, else ``low``; ``low`` for "not enough data". Every number
-    in the texts comes from the result.
+    ``confidence`` is ``"<level>: <reasons>"``: ``high`` for a "yes" only when power was computed for
+    every primary test, each is >= 0.8, and the null has at least 200 draws, else ``moderate``; for a
+    "no", ``moderate`` when power was computed for every primary test and each is >= 0.8, else ``low``
+    (a "no" with unknown power cannot tell a missing effect from a weak test); ``low`` for "not enough
+    data". When power is missing for a primary test, ``does_not_show`` says so. Every number in the
+    texts comes from the result.
     """
     by_id = {r.test_id: r for r in result.tests}
     in_family = [i for fam in spec.families.values() for i in fam.tests]
@@ -830,6 +930,9 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     floor = spec.robustness.encoder_split.power_floor
     lacking: list[str] = []
     for r in primary:
+        if r.verdict is None or r.verdict.reason in ("missing_estimate", "missing_p"):
+            why = "it is in no family" if r.verdict is None else f"its verdict is {r.verdict.reason}"
+            lacking.append(f"no decision is available for test {r.test_id} ({why})")
         if r.estimate is None or r.p_analytic is None:
             lacking.append(f"test {r.test_id} has no estimate (n = {r.n})")
         s = r.encoder_split
@@ -850,7 +953,8 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                 )
     supported = [r for r in primary if r.verdict is not None and r.verdict.supported]
     powers = [r.power for r in primary if r.power is not None]
-    well_powered = all(p >= HIGH_POWER for p in powers)
+    unknown_power = [r.test_id for r in primary if r.power is None]
+    well_powered = not unknown_power and all(p >= HIGH_POWER for p in powers)
     rule = spec.decision_rule
     legs = (
         f"analytic p < {rule.analytic_alpha} and random-text null p < {rule.null_alpha} over {null_draws} draws, "
@@ -865,11 +969,11 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
             f"{level}: {len(supported)} of {len(primary)} primary tests pass the decision rule ({legs})"
         )
     else:
-        level = "moderate" if powers and well_powered else "low"
+        level = "moderate" if well_powered else "low"
         answer = "no"
         confidence = (
             f"{level}: {len(supported)} of {len(primary)} primary tests pass the decision rule ({legs})"
-            + ("" if powers else "; power was not computed")
+            + (f"; power was not computed for {', '.join(unknown_power)}" if unknown_power else "")
         )
     question = spec.question or f"Does {primary[0].measure} predict {primary[0].target}?"
     dns = [
@@ -900,6 +1004,11 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                 f"The analytic p of test {r.test_id} rests on {r.n} periods, too few for its nominal size; the "
                 "decision also needs the random-text null."
             )
+    if unknown_power:
+        dns.append(
+            f"Power was not computed for test(s) {', '.join(unknown_power)}: a negative result there does "
+            "not show the absence of an effect."
+        )
     if null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
         dns.append(
             f"The random-text null used {null_draws} draws, below the {MIN_CONFIRMATORY_NULL_DRAWS} a "
@@ -910,16 +1019,27 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     return PlainBox(question=question, answer=answer, confidence=confidence, does_not_show=dns)
 
 
+def _scrub(text: str) -> str:
+    """Replace anything that looks like an absolute path by ``<path>`` (warnings from other libraries
+    may quote file names)."""
+    return _PATH.sub("<path>", text)
+
+
 def _collect_warnings(caught: list[warnings.WarningMessage]) -> list[WarningRecord]:
-    counts: dict[str, int] = {}
+    """Every warning of the run, counted per message: ``QuantLabWarning`` under its bracketed code,
+    any other warning under ``python_warning`` as ``"<Category>: <message>"`` with paths scrubbed."""
+    counts: dict[tuple[str, str], int] = {}
     for w in caught:
         if isinstance(w.message, QuantLabWarning):
             msg = str(w.message)
-            counts[msg] = counts.get(msg, 0) + 1
+            m = _CODE.match(msg)
+            key = (m.group(1) if m else "warning", msg)
+        else:
+            key = ("python_warning", _scrub(f"{w.category.__name__}: {w.message}"))
+        counts[key] = counts.get(key, 0) + 1
     out = []
-    for msg, n in counts.items():
-        m = _CODE.match(msg)
-        out.append(WarningRecord(code=m.group(1) if m else "warning", message=msg, count=n, origin="run"))
+    for (code, msg), n in counts.items():
+        out.append(WarningRecord(code=code, message=msg, count=n, origin="run"))
     return out
 
 

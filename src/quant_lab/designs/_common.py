@@ -165,7 +165,11 @@ class DesignFrame:
       measures recorded something;
     - ``ex_post_metadata``: the view's disclosures after the design read its data (system-knowledge
       tables such as a universe definition, encoders with a late cutoff);
-    - ``meta``: the design's parameters and summary facts, JSON-safe.
+    - ``meta``: the design's parameters and summary facts, JSON-safe;
+    - ``dropped_by_column``: ``{column: event ids}`` for rows dropped as ``missing_target``,
+      ``missing_control`` or ``measure_nan``, under every column whose value was missing at the stage
+      that dropped the row (targets, then controls, then measures: a row dropped for a control never
+      had its measures computed).
     """
 
     df: pd.DataFrame
@@ -174,6 +178,7 @@ class DesignFrame:
     diagnostics: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     ex_post_metadata: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+    dropped_by_column: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """A JSON-safe summary (no rows): row count, drops, disclosures, meta and diagnostics."""
@@ -182,6 +187,7 @@ class DesignFrame:
                 "n_rows": len(self.df),
                 "dropped": self.dropped,
                 "dropped_ids": self.dropped_ids,
+                "dropped_by_column": self.dropped_by_column,
                 "ex_post_metadata": self.ex_post_metadata,
                 "meta": self.meta,
                 "diagnostics": self.diagnostics,
@@ -194,9 +200,16 @@ class Drops:
 
     def __init__(self) -> None:
         self._ids: dict[str, list[str]] = {}
+        self._columns: dict[str, list[str]] = {}
 
-    def add(self, reason: str, event_id: str) -> None:
+    def add(self, reason: str, event_id: str, columns: Iterable[str] = ()) -> None:
+        """Drop ``event_id`` for ``reason``; ``columns`` are the columns whose missing value caused it."""
         self._ids.setdefault(reason, []).append(event_id)
+        for c in columns:
+            self._columns.setdefault(c, []).append(event_id)
+
+    def columns(self) -> dict[str, list[str]]:
+        return {k: list(v) for k, v in self._columns.items()}
 
     def counts(self) -> dict[str, int]:
         out = {k: len(self._ids.get(k, [])) for k in BASE_DROP_KEYS}

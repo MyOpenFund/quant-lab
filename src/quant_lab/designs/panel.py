@@ -369,12 +369,12 @@ class PanelDesign:
                     known = reader.known_values(c.source, c.series_id, c.entity_for(e), css, just_before)
                     row[col] = c.fn(known, cidx)
             if any(np.isnan(row[c]) for c in cs):
-                drops.add("missing_control", e.event_id)
+                drops.add("missing_control", e.event_id, [c for c in cs if np.isnan(row[c])])
                 continue
 
             values, diags = compute_measures(view, e, ms)
             if any(np.isnan(v) for v in values.values()):
-                drops.add("measure_nan", e.event_id)
+                drops.add("measure_nan", e.event_id, [c for c, v in values.items() if np.isnan(v)])
                 continue
             row.update(values)
             if diags:
@@ -425,4 +425,6 @@ class PanelDesign:
             "n_events": len(evs),
             "off_calendar_rows": {f"{tr.source}:{tr.series_id}": p.off_calendar, **reader.off_calendar()},
         }
-        return DesignFrame(df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta)
+        return DesignFrame(
+            df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta, drops.columns()
+        )
