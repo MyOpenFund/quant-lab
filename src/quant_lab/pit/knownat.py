@@ -9,6 +9,7 @@ from typing import Literal
 from quant_lab.errors import QuantLabError
 
 KnownAtKind = Literal["published", "collected", "estimated"]
+KNOWN_AT_KINDS = ("published", "collected", "estimated")
 
 
 def ensure_utc(dt: datetime, field: str) -> datetime:
@@ -25,4 +26,8 @@ class KnownAt:
     basis: str
 
     def __post_init__(self) -> None:
+        if self.kind not in KNOWN_AT_KINDS:
+            raise QuantLabError(
+                "bad_known_at_kind", f"known_at.kind must be one of {KNOWN_AT_KINDS}, got {self.kind!r}"
+            )
         object.__setattr__(self, "at", ensure_utc(self.at, "known_at.at"))

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -74,3 +74,18 @@ def test_frozen_slotted_and_no_shared_defaults():
     assert c.text == "txt"
     with pytest.raises(AttributeError):
         e1.event_id = "x"
+
+
+def test_bad_known_at_kind_refused():
+    with pytest.raises(QuantLabError, match=r"^\[bad_known_at_kind\]"):
+        KnownAt(T(14), "bogus", "x")
+
+
+def test_document_and_event_times_converted_to_utc():
+    ny = ZoneInfo("America/New_York")
+    local = datetime(2020, 3, 6, 8, 0, tzinfo=ny)
+    expected = datetime(2020, 3, 6, 13, 0, tzinfo=UTC)
+    d = _doc(released_at=local, known_at=KnownAt(datetime(2020, 3, 7, 14, tzinfo=UTC), "published", "x"))
+    assert d.released_at == expected and d.released_at.utcoffset() == timedelta(0)
+    e = Event("t", "e", EntityRef("issuer", "A"), local, ("d",))
+    assert e.event_time == expected and e.event_time.utcoffset() == timedelta(0)
