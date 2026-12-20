@@ -1,5 +1,5 @@
 """Graphs over vectors: a hashed rule, building through eigenmind, rule comparison, node-free measures,
-measured stability, reference selectors and audit-only picks."""
+measured stability, reference selectors, audit-only picks, thematic sub-graphs and the movement score."""
 
 from quant_lab.graph.audit import VERTEX_MIN_DEGREE_QUANTILE, audit_picks
 from quant_lab.graph.bridges import bridge_count, bridge_similarity
@@ -19,10 +19,19 @@ from quant_lab.graph.stability import (
     bootstrap_stability_details,
     is_audit_only,
 )
+from quant_lab.graph.subgraph import (
+    MOVEMENT_THRESHOLD,
+    diffusion_members,
+    hidden_members,
+    movement_details,
+    movement_score,
+    seed_members,
+)
 from quant_lab.graph.subspace import subspace_novelty
 
 __all__ = [
     "AUDIT_ONLY_FLOOR",
+    "MOVEMENT_THRESHOLD",
     "REFERENCE_SELECTORS",
     "VERTEX_MIN_DEGREE_QUANTILE",
     "Graph",
@@ -36,12 +45,17 @@ __all__ = [
     "bridge_similarity",
     "build_graph",
     "compare_rules",
+    "diffusion_members",
     "graph_residual",
     "h0_heights",
+    "hidden_members",
     "is_audit_only",
     "laplacian_spectrum",
+    "movement_details",
+    "movement_score",
     "mutual_knn_rowwise",
     "normalized_laplacian",
+    "seed_members",
     "select_reference",
     "select_reference_details",
     "spectral_distance",

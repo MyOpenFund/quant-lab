@@ -537,7 +537,17 @@ def test_entity_scope_uses_only_the_item_entity():
 NOVELTY_PARAMS = {"text_source": "text", "vector_source": "vec", "part": "text"}
 
 
+SUBGRAPH_PARAMS = {
+    **BASE,
+    "window_days": 101,  # 75 old documents: a held-out pool of 15, as many as the 15 new ones
+    "anchors": {"theme": [_vec("anchor").tolist()]},
+    "anchors_id": "theme",
+}
+
+
 def _params_for(name):
+    if name == "graph.subgraph_movement":
+        return SUBGRAPH_PARAMS
     return PARAMS.get(name, NOVELTY_PARAMS)
 
 
