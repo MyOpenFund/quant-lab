@@ -1,7 +1,7 @@
 {
   "schema": "quant-lab/result/v1",
-  "run_id": "f13c3da9baec417abb51f48cef2063eb",
-  "created_at": "2026-12-20T12:18:10.743528+00:00",
+  "run_id": "b164eafc539245e0aa90435c063ea0ee",
+  "created_at": "2026-12-20T13:21:15.909218+00:00",
   "label": "confirmatory",
   "study": {
     "id": "event-synthetic",
@@ -25,16 +25,17 @@
     "study_paths": [
       "study.yaml"
     ],
-    "commit_sha": "d268657208080414c94dfa736fc27b1ac5171a73",
+    "commit_sha": "4a499c2b122b3709e63ba0d8d0acfbb92dd5119d",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "remote_branch": "origin/main",
     "snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
-    "snapshot_created_at": "2026-12-20T12:18:03.617274+00:00",
+    "snapshot_created_at": "2026-12-20T13:21:09.180920+00:00",
     "dryrun_path": "dryrun/dryrun.json",
-    "dryrun_hash": "6bf32de1c5d6c160778d67d3dd2686a429648555a3555cfbf7c4555853dc9bd8",
-    "dryrun_commit_sha": "d268657208080414c94dfa736fc27b1ac5171a73",
+    "dryrun_hash": "ddbc9ae3c0e56ed321010e44f299466734344df3e5dc39e61a54d3843fb1a249",
+    "dryrun_commit_sha": "4a499c2b122b3709e63ba0d8d0acfbb92dd5119d",
     "dryrun_commit_time": "2026-01-05T09:00:00+00:00",
     "null_draws": 200,
+    "dryrun_snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
     "prospective": {
       "enabled": false
     },
@@ -204,6 +205,7 @@
       "n_events": 60,
       "off_calendar_rows": {},
       "target_vintage": "latest_known_at_as_of",
+      "measure_instant": "aligned_at",
       "observation_before_event": []
     },
     "sample": {
@@ -886,8 +888,8 @@
   },
   "dryrun_ref": {
     "path": "dryrun/dryrun.json",
-    "sha256": "6bf32de1c5d6c160778d67d3dd2686a429648555a3555cfbf7c4555853dc9bd8",
-    "commit_sha": "d268657208080414c94dfa736fc27b1ac5171a73",
+    "sha256": "ddbc9ae3c0e56ed321010e44f299466734344df3e5dc39e61a54d3843fb1a249",
+    "commit_sha": "4a499c2b122b3709e63ba0d8d0acfbb92dd5119d",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "verdict": "clean",
     "analysis_hash": "b9c968217a1e594f768ef2813c65d65115c8e70cd79e06f3713c6ae27f925ebc",
@@ -908,7 +910,7 @@
     "expected_n": 59,
     "failing": [],
     "snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
-    "created_at": "2026-12-20T12:18:03.569396+00:00"
+    "created_at": "2026-12-20T13:21:09.133420+00:00"
   },
   "warnings": [],
   "licences": {
