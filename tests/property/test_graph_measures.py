@@ -539,7 +539,7 @@ NOVELTY_PARAMS = {"text_source": "text", "vector_source": "vec", "part": "text"}
 
 SUBGRAPH_PARAMS = {
     **BASE,
-    "window_days": 101,  # 75 old documents: a held-out pool of 15, as many as the 15 new ones
+    "window_days": 101,  # 75 old documents (225 chunks): a held-out pool of 45 chunks, as many as the new
     "anchors": {"theme": [_vec("anchor").tolist()]},
     "anchors_id": "theme",
 }

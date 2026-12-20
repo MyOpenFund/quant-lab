@@ -163,6 +163,39 @@ def test_diffusion_matches_the_truncated_personalised_pagerank():
     assert diffusion_members(W, a, q_seed=0.25, q_mem=0.5).tolist() == expected.tolist()
 
 
+def test_diffusion_matches_an_exact_reference_on_many_tie_heavy_graphs():
+    # Unweighted small graphs with symmetric seeds give many exact ties in h; computed in another float
+    # order (matrix powers), equal masses differ by ~1e-17. Both sides round h to 12 decimals.
+    rng = np.random.default_rng(11)
+    for _ in range(400):
+        n = int(rng.integers(4, 11))
+        U = np.triu(rng.uniform(size=(n, n)) < 0.4, 1)
+        W = (U | U.T).astype(float)
+        a = rng.integers(0, 3, size=n).astype(float)
+        if not a.any():
+            continue
+        seed = seed_members(a, 0.3)
+        s = np.zeros(n)
+        s[seed] = 1 / len(seed)
+        d = W.sum(1)
+        inv = np.where(d > 0, 1 / np.sqrt(np.where(d > 0, d, 1)), 0)
+        P = inv[:, None] * W * inv[None, :]
+        h = sum(np.linalg.matrix_power(0.85 * P, t) @ s for t in range(11))
+        h = np.round(np.where(d > 0, h, s), 12)
+        m = math.ceil(0.5 * n - 1e-9)
+        expected = np.sort(np.lexsort((np.arange(n), -a, -h))[:m])
+        assert diffusion_members(W, a, q_seed=0.3, q_mem=0.5).tolist() == expected.tolist()
+
+
+def test_a_non_seed_hub_can_outrank_a_leaf_seed():
+    # star: hub 0, leaves 1-4 are the seeds; with as many members as seeds, the hub takes a seed's place
+    W = np.zeros((5, 5))
+    W[0, 1:] = W[1:, 0] = 1.0
+    a = np.array([0.0, 1, 1, 1, 1])
+    mem = diffusion_members(W, a, q_seed=0.8, q_mem=0.8)
+    assert 0 in mem and len(mem) == 4 and set(seed_members(a, 0.8)) - set(mem)
+
+
 def test_isolated_nodes_keep_their_seed_mass():
     W = np.zeros((5, 5))
     W[1:4, 1:4] = path_graph(3)  # node 0 and node 4 are isolates
@@ -269,6 +302,50 @@ def test_movement_is_skipped_when_the_held_out_pool_is_smaller_than_the_new_set(
     with pytest.warns(QuantLabWarning, match=r"\[movement_skipped\]"):
         assert math.isnan(
             movement_score(old, np.array([], int), _mean_summary, _abs_distance, rng=np.random.default_rng(0))
+        )
+
+
+def test_movement_min_base_skips_small_old_sets():
+    with pytest.warns(QuantLabWarning, match=r"\[movement_skipped\].*min_base"):
+        z = movement_score(
+            np.arange(29),
+            np.array([99]),
+            _mean_summary,
+            _abs_distance,
+            rng=np.random.default_rng(0),
+            min_base=30,
+        )
+    assert math.isnan(z)
+    assert math.isfinite(
+        movement_score(
+            np.arange(30),
+            np.array([99]),
+            _mean_summary,
+            _abs_distance,
+            rng=np.random.default_rng(0),
+            min_base=30,
+        )
+    )
+    with pytest.raises(QuantLabError, match="bad_params"):
+        movement_score(
+            np.arange(30),
+            np.array([99]),
+            _mean_summary,
+            _abs_distance,
+            rng=np.random.default_rng(0),
+            min_base=-1,
+        )
+
+
+def test_movement_null_sd_at_float_noise_is_degenerate():
+    noise = iter(np.random.default_rng(0).normal(scale=1e-17, size=1000))
+
+    def summ(ids):  # constant up to float noise: sd ~ 1e-17 must not give z ~ 1e16
+        return np.array([next(noise)])
+
+    with pytest.warns(QuantLabWarning, match=r"\[movement_degenerate\]"):
+        assert math.isnan(
+            movement_score(np.arange(30), np.array([99]), summ, _abs_distance, rng=np.random.default_rng(0))
         )
 
 
@@ -383,8 +460,9 @@ def _doc(entity, day, doc_type="report"):
     )
 
 
-def _catalog(n_entities=40, old_days=(40, 60, 80), new_extra=0, later=True):
+def _catalog(n_entities=40, old_days=(40, 60, 80), new_extra=0, later=True, recent=()):
     docs = [_doc(f"E{e:02d}", d) for e in range(n_entities) for d in old_days]
+    docs += [_doc(entity, day) for entity, day in recent]
     docs += [_doc("E00", 100)] + [_doc(f"E{e:02d}", 100) for e in range(1, 1 + new_extra)]
     docs += [_doc("E00", 90, "memo")]  # another doc_type: never a node
     if later:
@@ -443,6 +521,19 @@ def test_seed_and_diffusion_selectors_differ_and_seed_has_no_hidden_channel():
     assert sd["member_size"] > sd["seed_size"]
     assert 0 <= sd["hidden_share"] <= 1
     assert sd["hidden_members"] == round(sd["hidden_share"] * sd["member_size"])
+    assert ss["beyond_seed_members"] == 0 and ss["beyond_seed_share"] == 0
+    assert sd["beyond_seed_members"] == sd["member_size"] - sd["seed_size"]  # every seed is a member here
+
+
+def test_measure_reports_a_non_empty_hidden_channel():
+    for q_mem, at_least in ((0.25, 1), (0.4, 10)):
+        sink = {}
+        z = _value({**PARAMS, "q_mem": q_mem}, diagnostics=sink)
+        assert math.isfinite(z)
+        assert sink["hidden_members"] >= at_least
+        assert sink["hidden_members"] <= sink["beyond_seed_members"] < sink["member_size"]
+        assert sink["hidden_share"] == pytest.approx(sink["hidden_members"] / sink["member_size"])
+        assert sink["beyond_seed_share"] == pytest.approx(sink["beyond_seed_members"] / sink["member_size"])
 
 
 def test_measure_records_its_diagnostics_and_does_not_depend_on_them():
@@ -452,16 +543,23 @@ def test_measure_records_its_diagnostics_and_does_not_depend_on_them():
     assert {
         "event_graph",
         "nodes",
+        "node_unit",
         "seed_size",
         "member_size",
+        "beyond_seed_members",
+        "beyond_seed_share",
         "hidden_members",
         "hidden_share",
+        "anchors_authored_at",
         "movement",
     } <= set(sink)
     json.dumps(sink, allow_nan=False)
-    assert sink["nodes"] == {"old": 80, "new": 1}
+    # chunk nodes (default): 40 entities x 2 old days x 3 chunks, and the item's 3 chunks
+    assert sink["node_unit"] == "chunk" and sink["nodes"] == {"old": 240, "new": 3}
     mv = sink["movement"]
-    assert mv["z"] == pytest.approx(z) and len(mv["delta_real"]) == 10 and mv["base_size"] == 64
+    assert mv["z"] == pytest.approx(z) and len(mv["delta_real"]) == 10 and mv["base_size"] == 192
+    assert mv["new_size"] == 3 and mv["held_out_pool"] == 48
+    assert sink["anchors_authored_at"] is None
     assert len(sink["event_graph"]["rule_hash"]) == 16
 
 
@@ -484,6 +582,64 @@ def test_measure_skips_when_new_documents_outnumber_the_held_out_pool():
     cat = _catalog(n_entities=40, old_days=(80,), new_extra=10)  # 40 old, pool 8, 11 new
     with pytest.warns(QuantLabWarning, match=r"\[movement_skipped\]"):
         assert math.isnan(_value(cat=cat))
+
+
+def test_document_nodes_are_one_per_document():
+    sink = {}
+    z = _value({**PARAMS, "node_unit": "document"}, diagnostics=sink)
+    assert math.isfinite(z) and z != _value()
+    assert sink["node_unit"] == "document" and sink["nodes"] == {"old": 80, "new": 1}
+    assert sink["movement"]["base_size"] == 64
+
+
+def test_multi_document_new_set_at_the_item_clock():
+    cat = _catalog(new_extra=2)  # three documents released at the item's clock
+    sink = {}
+    z = _value(cat=cat, diagnostics=sink)
+    assert math.isfinite(z)
+    assert sink["nodes"] == {"old": 240, "new": 9} and sink["movement"]["new_size"] == 9
+    real, null = sink["movement"]["delta_real"], sink["movement"]["delta_null"]
+    assert sum(r != n for r, n in zip(real, null)) == len(real)  # the new set moves every draw differently
+
+
+def test_new_days_widens_the_new_set_and_stays_pinned():
+    cat = _catalog(recent=[("E01", 95), ("E02", 97)])
+    s0, s1 = {}, {}
+    z0 = _value(cat=cat, diagnostics=s0)
+    z1 = _value({**PARAMS, "new_days": 10}, cat=cat, diagnostics=s1)
+    assert s0["nodes"] == {"old": 246, "new": 3}  # new_days 0: the two recent documents are old
+    assert s1["nodes"] == {"old": 240, "new": 9}  # new_days 10: they are new, and no longer old
+    assert math.isfinite(z0) and math.isfinite(z1) and z0 != z1
+    fn = bind_measure(NAME, ITEM, {**PARAMS, "new_days": 10})
+    later = _catalog(recent=[("E01", 95), ("E02", 97), ("E03", 103)])
+    assert (
+        fn(PointInTimeView(later, ITEM_AT + timedelta(days=300))) == fn(PointInTimeView(cat, ITEM_AT)) == z1
+    )
+
+
+def test_anchors_authored_after_the_item_draw_a_warning():
+    sink = {}
+    before = {**PARAMS, "anchors_authored_at": ITEM_AT - timedelta(days=1)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", QuantLabWarning)
+        z = _value(before, diagnostics=sink)
+    assert sink["anchors_authored_at"] == (ITEM_AT - timedelta(days=1)).isoformat()
+    after = {**PARAMS, "anchors_authored_at": ITEM_AT + timedelta(seconds=1)}
+    with pytest.warns(QuantLabWarning, match=r"\[anchor_after_item\]"):
+        assert _value(after) == z  # disclosed, not altered
+
+
+def test_anchors_authored_at_must_be_an_aware_datetime():
+    with pytest.raises(QuantLabError, match="naive_datetime"):
+        _value({**PARAMS, "anchors_authored_at": datetime(2025, 1, 1)})
+    with pytest.raises(QuantLabError, match="bad_params"):
+        _value({**PARAMS, "anchors_authored_at": "2025-01-01"})
+
+
+def test_min_base_skips_small_old_sets():
+    with pytest.warns(QuantLabWarning, match=r"\[movement_skipped\].*min_base"):
+        assert math.isnan(_value({**PARAMS, "min_base": 241}))
+    assert _value({**PARAMS, "min_base": 240}) == _value()
 
 
 def test_measure_degenerate_window_is_nan_with_warning():
@@ -511,6 +667,10 @@ def test_measure_degenerate_window_is_nan_with_warning():
         {"T": -1},
         {"B": 1},
         {"frac": 1.0},
+        {"node_unit": "sentence"},
+        {"new_days": -1},
+        {"new_days": 45},
+        {"min_base": -1},
         {"seed": "x"},
         {"k": 0},
         {"window_days": 0},

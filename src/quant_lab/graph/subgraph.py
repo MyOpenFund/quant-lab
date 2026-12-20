@@ -6,8 +6,11 @@ Selectors (``a`` is each node's direct relevance to a theme, e.g. its cosine to 
 - ``diffusion_members(W, a, q_seed, q_mem, alpha, T)``: the seed indicator ``s`` (``1 / |seed|`` on each
   seed) diffused on the graph, ``h = sum_{t=0..T} (alpha P)^t s`` with ``P = D^{-1/2} W D^{-1/2}`` (a
   truncated personalised PageRank); isolated nodes keep ``h = s``. Members are the top ``q_mem`` share by
-  ``h``, ties broken by ``a`` (higher first) and then by index (lower first), so the result is
-  deterministic;
+  ``h`` rounded to ``H_DECIMALS`` (12) decimals, ties broken by ``a`` (higher first) and then by index
+  (lower first). The rounding makes equal masses computed in different float orders (noise near 1e-17)
+  tie, so the result is deterministic and matches any exact evaluation of the same sum. ``q_seed <= q_mem``
+  is required, but it does not guarantee that every seed is a member: under the symmetric ``P`` a
+  non-seed hub can collect more mass than a leaf seed (a star whose leaves are the seeds);
 - ``hidden_members(W, members, seed, min_hops)``: the hidden channel, the members at graph distance
   ``>= min_hops`` (default 2) from every seed. A seed's one-hop neighbours are already nearly a community
   of the seed in a clustered k-NN graph, so they are what a looser text filter would also find; a node no
@@ -36,18 +39,33 @@ selection is redone in every graph.
 
 NaN with a coded ``QuantLabWarning``, never an error:
 
-- ``[movement_skipped]``: no new id, an empty base (``nb = 0``), or a held-out pool smaller than the new
-  set (``len(old) - nb < len(new)``): old text of the new set's size cannot be held out;
+- ``[movement_skipped]``: no new id, fewer old ids than ``min_base`` (default 0: no floor), an empty base
+  (``nb = 0``), or a held-out pool smaller than the new set (``len(old) - nb < len(new)``): old text of the
+  new set's size cannot be held out;
 - ``[movement_degenerate]``: no finite ``delta_real``, fewer than two finite ``delta_null``, or a null sd
-  of zero (old text never moves the summary, so no movement can be scaled).
+  that is zero up to float noise (``sd <= 1e-12 * max(1, |mean delta_null|)``): old text never moves the
+  summary, so no movement can be scaled.
 
-``MOVEMENT_THRESHOLD`` (1.645, one-sided 5 %) is the register's decision threshold for a significant
-movement (``z if z > threshold else 0``); the score itself returns ``z``.
+**Calibration (read before using z).**
 
-Compared with the research pilot this was ported from: the same draws (``perm[:nb]`` and
-``perm[nb:nb + len(new)]``) and the same ``z``; the pilot floored the null sd at ``1e-9`` (here: NaN and
-a warning) and skipped events whose base held fewer than 30 nodes (here no floor: a small base gives
-degenerate summaries, which the summary function reports as NaN).
+- ``z`` is not N(0, 1). Its null sd comes from only ``B`` draws, and the mean and sd of non-negative,
+  skewed distances co-vary, so even an exchangeable null does not give a standard normal. Measured on a
+  synthetic five-topic fixture (diffusion sub-graph spectra, 200 old and 30 new nodes): with a fixed old
+  window and fresh new draws from the same distribution, grand mean z +0.34 and P(z > 1.645) 7.1 %; with
+  new and old drawn as a random split of one pool, mean z -0.03 and P(z > 1.645) 2.9 %.
+- ``MOVEMENT_THRESHOLD`` (1.645) is the register's **reporting** threshold (``z if z > threshold else 0``
+  marks a large movement); it is not a 5 % test.
+- Events whose old windows overlap share part of their base, so a series of z over events is serially
+  correlated: inference on it needs HAC standard errors or clustering.
+- The random-text null calibrates only the exchangeable case. A decision must rest on the null p-value,
+  never on ``z > 1.645`` alone.
+
+Compared with the reference script this was ported from: the same draws (``perm[:nb]`` and
+``perm[nb:nb + len(new)]``) and the same ``z``; the script floored the null sd at ``1e-9`` (here: NaN and
+a warning) and skipped events whose base held fewer than 30 nodes (here ``min_base``, default 0, a floor on
+the number of old ids, makes such a floor a parameter: ``min_base = 38`` gives a base of at least 30 at
+``frac = 0.8``; with no floor a small base gives degenerate summaries, which the summary function reports
+as NaN).
 """
 
 from __future__ import annotations
@@ -67,6 +85,7 @@ from quant_lab.graph._checks import square
 __all__ = [
     "ALPHA",
     "DIFFUSION_STEPS",
+    "H_DECIMALS",
     "MOVEMENT_DRAWS",
     "MOVEMENT_FRAC",
     "MOVEMENT_THRESHOLD",
@@ -89,6 +108,8 @@ MOVEMENT_FRAC = 0.8
 MOVEMENT_THRESHOLD = 1.645  # decision threshold for later use; the score returns z
 
 _COUNT_TOL = 1e-9
+H_DECIMALS = 12  # diffusion masses are compared after rounding to this many decimals
+_SD_RTOL = 1e-12  # a null sd at or below this share of max(1, |mean|) counts as zero
 
 
 def _bad(msg: str) -> QuantLabError:
@@ -156,7 +177,8 @@ def diffusion_members(
     q_seed, q_mem = _share(q_seed, "q_seed"), _share(q_mem, "q_mem")
     if q_seed > q_mem:
         raise _bad(
-            f"q_seed ({q_seed}) must not exceed q_mem ({q_mem}): every seed must fit among the members"
+            f"q_seed ({q_seed}) must not exceed q_mem ({q_mem}): there must be room for the seeds among the "
+            "members (a non-seed hub can still outrank a leaf seed)"
         )
     if not _real(alpha) or not 0 <= alpha <= 1:
         raise _bad(f"alpha must be a number in [0, 1], got {alpha!r}")
@@ -181,6 +203,7 @@ def diffusion_members(
         x = alpha * (P @ x)
         h = h + x
     h = np.where(deg > 0, h, s)
+    h = np.round(h, H_DECIMALS)  # float noise must not defeat the tie-break
     order = np.lexsort((np.arange(n), -a, -h))  # h descending, then a descending, then index
     return np.sort(order[: _count(q_mem, n)])
 
@@ -236,6 +259,7 @@ def movement_details(
     rng: np.random.Generator,
     B: int = MOVEMENT_DRAWS,
     frac: float = MOVEMENT_FRAC,
+    min_base: int = 0,
 ) -> dict[str, Any]:
     """The movement score with its components (see the module docstring).
 
@@ -243,8 +267,11 @@ def movement_details(
     ``sd_null``, the per-draw ``delta_real`` and ``delta_null`` lists (NaN kept), ``nonfinite_real``,
     ``nonfinite_null``, ``base_size`` (``nb``), ``held_out_pool`` (``len(old) - nb``), ``new_size`` and
     ``B``. ``[bad_ids]`` when an id is duplicated or both old and new; ``[bad_params]`` for ``B`` not an
-    int >= 2, ``frac`` outside (0, 1) or ``rng`` not a ``numpy.random.Generator``.
+    int >= 2, ``frac`` outside (0, 1), ``min_base`` not an int >= 0 or ``rng`` not a
+    ``numpy.random.Generator``. ``z`` is not N(0, 1): see the module docstring's calibration notes.
     """
+    if isinstance(min_base, (bool, np.bool_)) or not isinstance(min_base, (int, np.integer)) or min_base < 0:
+        raise _bad(f"min_base must be an int >= 0, got {min_base!r}")
     if isinstance(B, (bool, np.bool_)) or not isinstance(B, (int, np.integer)) or B < 2:
         raise _bad(f"B must be an int >= 2, got {B!r}")
     if not _real(frac) or not 0 < frac < 1:
@@ -269,6 +296,9 @@ def movement_details(
         "new_size": len(new),
         "B": int(B),
     }
+    if len(old) < min_base:
+        _warn("movement_skipped", f"{len(old)} old id(s), below min_base {min_base}")
+        return out
     if len(new) == 0 or nb == 0 or len(old) - nb < len(new):
         _warn(
             "movement_skipped",
@@ -295,8 +325,10 @@ def movement_details(
         return out
     sd = float(np.std(nf, ddof=1))
     out.update(mean_real=float(rf.mean()), mean_null=float(nf.mean()), sd_null=sd)
-    if not sd > 0:
-        _warn("movement_degenerate", "old text never moves the summary (null sd is 0)")
+    if not sd > _SD_RTOL * max(1.0, abs(out["mean_null"])):
+        _warn(
+            "movement_degenerate", f"old text never moves the summary (null sd {sd:.3g} is zero up to noise)"
+        )
         return out
     out["z"] = (out["mean_real"] - out["mean_null"]) / sd
     return out
@@ -311,6 +343,16 @@ def movement_score(
     rng: np.random.Generator,
     B: int = MOVEMENT_DRAWS,
     frac: float = MOVEMENT_FRAC,
+    min_base: int = 0,
 ) -> float:
-    """``z = (mean delta_real - mean delta_null) / sd(delta_null)``; NaN (with a warning) when skipped."""
-    return float(movement_details(old_ids, new_ids, summarise, distance, rng=rng, B=B, frac=frac)["z"])
+    """``z = (mean delta_real - mean delta_null) / sd(delta_null)``; NaN (with a warning) when skipped.
+
+    ``z`` is not N(0, 1) and 1.645 is a reporting threshold, not a 5 % test; z over events with
+    overlapping old windows is serially correlated; decide on the random-text null p-value, never on
+    ``z > 1.645`` alone (module docstring, calibration notes).
+    """
+    return float(
+        movement_details(old_ids, new_ids, summarise, distance, rng=rng, B=B, frac=frac, min_base=min_base)[
+            "z"
+        ]
+    )

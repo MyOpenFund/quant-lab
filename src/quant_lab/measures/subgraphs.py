@@ -3,61 +3,80 @@
 ``graph.subgraph_movement`` (``requires_baseline="graph.subgraph_movement[selector=seed]"``: a diffusion
 score is read next to the same score on the seed selector, its simple-text control).
 
-**Nodes.** Let ``t`` be the item document's view clock and ``w = window_days``. Documents of the item's
-``doc_type`` (and, with ``scope="entity"``, the item's entity; ``scope="all"`` is the default here, since a
-theme spans entities) that the view shows:
+**Documents.** Let ``t`` be the item document's view clock, ``w = window_days`` and ``nd = new_days``.
+Documents of the item's ``doc_type`` (and, with ``scope="entity"``, the item's entity; ``scope="all"`` is
+the default here, since a theme spans entities) that the view shows:
 
-- **new**: those with a view clock equal to ``t`` (the item and any document released with it);
-- **old**: those with a view clock in ``(t - w, t)``.
+- **new**: with ``nd = 0`` (default) those with a view clock equal to ``t`` (the item and any document
+  released with it); with ``nd > 0`` those with a view clock in ``(t - nd, t]``;
+- **old**: those with a view clock in ``(t - w, t)`` that are not new (``nd < w`` is required).
 
-One node per document, as for the other graph measures: the mean of the unit vectors of its chunks of
-``part`` (``None``: every chunk), read only through ``ctx.vectors``. Every window ends at ``t``, so the value
-is pinned to the item's clock: a later ``as_of`` gives the same value.
+**Nodes** (``node_unit``). ``"chunk"`` (default, as the method is defined): one node per chunk of
+``part`` (``None``: every chunk), its unit vector; the new set is then as many nodes as the new documents
+have chunks, and the null adds as many held-out old chunks. ``"document"``: one node per document, the
+mean of the unit vectors of its chunks (as the other graph measures), so a single new document is a single
+node. Vectors are read only through ``ctx.vectors``. Every window ends at ``t``, so the value is pinned to
+the item's clock: a later ``as_of`` gives the same value.
 
 **Theme.** ``anchors`` is a mapping from an anchor-set id to that set's anchor vectors (a non-empty list of
 rows, in the vector space of ``vector_source``); ``anchors_id`` names the set the measure uses. Several
 themes can share one ``anchors`` mapping. The relevance of a node is its cosine to the anchors' centroid
-(the normalised mean of the unit anchors). Anchor vectors are parameters, not chunk vectors: a random-text
-null that substitutes vectors substitutes the anchors through ``params``.
+(the normalised mean of the unit anchors). The anchors are the question and stay fixed: the random-text
+null substitutes document vectors (through the vector lookup), never the anchors. ``anchors_authored_at``
+(optional, a timezone-aware datetime) is when the anchor set was written; it is recorded, and an anchor set
+written after the item's clock draws a ``[anchor_after_item]`` warning (the theme was chosen with
+hindsight).
 
 **Value.** ``summarise(ids)`` builds the graph of the nodes ``ids`` under ``rule`` (default: mutual k-NN
 ``k = 10`` with mean centring), selects the theme's members on it (``selector="seed"``: the top ``q_seed``
 by relevance; ``"diffusion"``, the default: the top ``q_mem`` of the diffused seed indicator) and returns
 the ``k`` smallest eigenvalues of the members' sub-graph Laplacian. The value is
 ``quant_lab.graph.subgraph.movement_score(old, new, summarise, spectral_distance)`` with ``B`` draws of a
-``frac`` base, drawn from ``numpy.random.default_rng(seed)``. The register's threshold
-(``MOVEMENT_THRESHOLD``, 1.645) is applied by later decision steps; this measure returns ``z``.
+``frac`` base, drawn from ``numpy.random.default_rng(seed)``, and ``min_base`` old nodes at least.
+
+**Calibration.** ``z`` is not N(0, 1) (``B`` null draws; mean and sd of skewed distances co-vary). On a
+synthetic fixture: fixed old window with fresh new draws, grand mean z +0.34 and P(z > 1.645) 7.1 %;
+random split of one pool, -0.03 and 2.9 %. ``MOVEMENT_THRESHOLD`` (1.645) is a reporting threshold, not a
+5 % test. Events with overlapping old windows share part of their base, so z over events is serially
+correlated (HAC or clustering needed). The random-text null calibrates the exchangeable case only: a
+decision rests on the null p-value, never on ``z > 1.645`` alone.
 
 **Parameters**: ``text_source``, ``vector_source``, ``part``, ``window_days`` (required), ``scope``,
-``rule`` as for the other graph measures; ``anchors`` and ``anchors_id`` (required); ``selector``;
-``q_seed`` (0.10), ``q_mem`` (0.25), ``alpha`` (0.85), ``T`` (10), ``B`` (10), ``frac`` (0.8), ``k``
-(spectrum length, 20), ``seed`` (draws, int >= 0, default 0). Unknown or malformed parameters are refused
-with ``[bad_params]`` (including an ``anchors_id`` missing from ``anchors``, anchor rows of the wrong
-dimension, zero or non-finite, a zero centroid, and ``q_seed > q_mem``); a missing ``window_days``,
-``anchors`` or ``anchors_id`` with ``[missing_param]``.
+``rule`` as for the other graph measures; ``anchors`` and ``anchors_id`` (required),
+``anchors_authored_at``; ``selector``; ``node_unit`` (``"chunk"``); ``new_days`` (0); ``q_seed`` (0.10),
+``q_mem`` (0.25), ``alpha`` (0.85), ``T`` (10), ``B`` (10), ``frac`` (0.8), ``k`` (spectrum length, 20),
+``seed`` (draws, int >= 0, default 0), ``min_base`` (int >= 0, default 0). Unknown or malformed parameters
+are refused with ``[bad_params]`` (including an ``anchors_id`` missing from ``anchors``, anchor rows of
+the wrong dimension, zero or non-finite, a zero centroid, ``q_seed > q_mem``, ``new_days >= window_days``
+and an ``anchors_authored_at`` that is not a datetime); a naive ``anchors_authored_at`` with
+``[naive_datetime]``; a missing ``window_days``, ``anchors`` or ``anchors_id`` with ``[missing_param]``.
 
 **Diagnostics** (the value never depends on them), on the graph of every node (old and new):
-``event_graph`` (its summary and rule hash), ``nodes`` (``{"old", "new"}`` counts), ``seed_size``,
-``member_size``, ``hidden_members`` (members at >= 2 hops from every seed) and ``hidden_share``
-(``hidden_members / member_size``); and ``movement``, the score's components (``z``, means, null sd,
-per-draw distances, non-finite counts, base and pool sizes).
+``event_graph`` (its summary and rule hash), ``nodes`` (``{"old", "new"}`` counts), ``node_unit``,
+``seed_size``, ``member_size``, ``beyond_seed_members`` and ``beyond_seed_share`` (members that are not
+seeds, ``members \\ seed``, and their share of the members: the hidden-channel share), ``hidden_members``
+and ``hidden_share`` (members at >= 2 hops from every seed, and their share of the members),
+``anchors_authored_at`` (ISO string or None); and ``movement``, the score's components (``z``, means, null
+sd, per-draw distances, non-finite counts, base and pool sizes).
 
 **NaN, never an error:** with a ``[graph_degenerate]`` warning when fewer than three nodes are in play or
 the event graph has fewer than three non-isolated nodes, and once (aggregated) when some draws' member
-sub-graphs were degenerate; with ``[movement_skipped]`` when the held-out pool is smaller than the new set;
-with ``[movement_degenerate]`` when the null does not vary. NaN without a warning when the item has no
-chunk of ``part``.
+sub-graphs were degenerate; with ``[movement_skipped]`` when the held-out pool is smaller than the new set
+or the old nodes are fewer than ``min_base``; with ``[movement_degenerate]`` when the null does not vary.
+NaN without a warning when the item has no chunk of ``part``.
 """
 
 from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 import numpy as np
 
+from quant_lab.data.records import Document
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.graph._checks import MIN_NODES, warn_degenerate
 from quant_lab.graph.build import build_graph
@@ -79,9 +98,11 @@ from quant_lab.measures.graphs import (
     _WINDOW,
     DEFAULT_KNN_RULE,
     _bad,
+    _doc_chunks,
     _doc_vectors,
     _int,
     _item,
+    _lookup,
     _part,
     _plain,
     _rule,
@@ -89,10 +110,11 @@ from quant_lab.measures.graphs import (
 )
 from quant_lab.measures.novelty import _clock
 
-__all__ = ["SELECTORS", "SubgraphMovement"]
+__all__ = ["NODE_UNITS", "SELECTORS", "SubgraphMovement"]
 
 NAN = float("nan")
 SELECTORS = ("seed", "diffusion")
+NODE_UNITS = ("chunk", "document")
 NAME = "graph.subgraph_movement"
 
 _REF_PPR = (
@@ -139,6 +161,17 @@ def _nonneg_int(params: Mapping[str, Any], name: str, default: int) -> int:
     return v
 
 
+def _authored_at(params: Mapping[str, Any]) -> datetime | None:
+    v = params.get("anchors_authored_at")
+    if v is None:
+        return None
+    if not isinstance(v, datetime):
+        raise _bad(f"anchors_authored_at must be a timezone-aware datetime, got {v!r}")
+    if v.tzinfo is None or v.utcoffset() is None:
+        raise QuantLabError("naive_datetime", f"anchors_authored_at must be timezone-aware, got {v!r}")
+    return v
+
+
 def _centroid(params: Mapping[str, Any]) -> np.ndarray:
     for name in ("anchors", "anchors_id"):
         if name not in params:
@@ -169,14 +202,14 @@ def _centroid(params: Mapping[str, Any]) -> np.ndarray:
         family="graph",
         algebra=(
             "movement z of a theme's sub-graph: spectral distance between the members' normalised-Laplacian "
-            "spectra on a base of old documents and on the base plus the new documents, against the base "
-            "plus as many held-out old documents; members are the top-q seeds by cosine to the anchor "
+            "spectra on a base of old nodes (chunks by default) and on the base plus the new nodes, against "
+            "the base plus as many held-out old nodes; members are the top-q seeds by cosine to the anchor "
             "centroid, or the top-q of their truncated personalised PageRank diffusion"
         ),
         stability=(
-            "a z-score against an old-text null of B subsamples (membership recomputed in every graph); the "
-            "spectra follow Weyl for a fixed member set; hidden channel (>= 2 hops) and z components are "
-            "recorded in the diagnostics"
+            "a z-score (not N(0, 1); decide on the random-text null p-value) against an old-text null of B "
+            "subsamples, membership recomputed in every graph; spectra follow Weyl for a fixed member set; "
+            "hidden channel shares and z components are recorded in the diagnostics"
         ),
         references=(_REF_PPR, _REF_SEEDS, _REF_NCP, _REF_SPECTRAL),
         requires_baseline="graph.subgraph_movement[selector=seed]",
@@ -188,7 +221,10 @@ class SubgraphMovement:
         "rule",
         "anchors",
         "anchors_id",
+        "anchors_authored_at",
         "selector",
+        "node_unit",
+        "new_days",
         "q_seed",
         "q_mem",
         "alpha",
@@ -197,6 +233,7 @@ class SubgraphMovement:
         "frac",
         "k",
         "seed",
+        "min_base",
     }
 
     def compute(self, ctx: MeasureContext) -> float:
@@ -207,10 +244,16 @@ class SubgraphMovement:
         if scope not in ("entity", "all"):
             raise _bad(f"scope must be one of ('entity', 'all'), got {scope!r}")
         w = _window_days(p)
+        new_w = _number(p, "new_days", 0, 0, math.inf, lo_open=False, hi_open=True)
+        if timedelta(days=new_w) >= w:
+            raise _bad(f"new_days ({new_w}) must be below window_days ({w.total_seconds() / 86400})")
         rule = _rule(p, DEFAULT_KNN_RULE)
         selector = p.get("selector", "diffusion")
         if selector not in SELECTORS:
             raise _bad(f"selector must be one of {SELECTORS}, got {selector!r}")
+        unit = p.get("node_unit", "chunk")
+        if unit not in NODE_UNITS:
+            raise _bad(f"node_unit must be one of {NODE_UNITS}, got {unit!r}")
         q_seed = _number(p, "q_seed", Q_SEED, 0, 1, lo_open=True, hi_open=False)
         q_mem = _number(p, "q_mem", Q_MEMBERS, 0, 1, lo_open=True, hi_open=False)
         if q_seed > q_mem:
@@ -223,23 +266,39 @@ class SubgraphMovement:
         frac = _number(p, "frac", MOVEMENT_FRAC, 0, 1, lo_open=True, hi_open=True)
         k = _int(p, "k", SPECTRUM_LENGTH)
         seed = _nonneg_int(p, "seed", 0)
+        min_base = _nonneg_int(p, "min_base", 0)
         centroid = _centroid(p)
+        authored = _authored_at(p)
 
         source, item, visible = _item(ctx)
         clock = _clock(ctx)
         t = clock(item)
+        record(ctx, "anchors_authored_at", authored.isoformat() if authored is not None else None)
+        if authored is not None and authored > t:
+            warnings.warn(
+                f"[anchor_after_item] anchor set {p['anchors_id']!r} was written at {authored.isoformat()}, "
+                f"after the item's clock {t.isoformat()}: the theme was chosen with hindsight",
+                QuantLabWarning,
+                stacklevel=2,
+            )
         same = [
             d for d in visible if d.doc_type == item.doc_type and (scope == "all" or d.entity == item.entity)
         ]
         key = lambda d: (clock(d), d.released_at, d.doc_id)
-        old_docs = sorted((d for d in same if t - w < clock(d) < t), key=key)
-        new_docs = sorted((d for d in same if clock(d) == t), key=key)
-        kept_new, Vn = _doc_vectors(ctx, source, new_docs)
-        if item not in kept_new:
+
+        def is_new(d) -> bool:
+            c = clock(d)
+            return c == t or (new_w > 0 and t - timedelta(days=new_w) < c <= t)
+
+        new_docs = sorted((d for d in same if is_new(d)), key=key)
+        old_docs = sorted((d for d in same if t - w < clock(d) < t and not is_new(d)), key=key)
+        owners_new, Vn = self._nodes(ctx, source, new_docs, unit)
+        if item.doc_id not in owners_new:
             return NAN
-        _, Vo = _doc_vectors(ctx, source, old_docs)
-        record(ctx, "nodes", {"old": len(Vo), "new": len(Vn)})
+        _, Vo = self._nodes(ctx, source, old_docs, unit)
         n_old, n_new = len(Vo), len(Vn)
+        record(ctx, "node_unit", unit)
+        record(ctx, "nodes", {"old": n_old, "new": n_new})
         if n_old + n_new < MIN_NODES:
             warn_degenerate(f"{NAME}: {n_old + n_new} node(s), need {MIN_NODES}")
             return NAN
@@ -261,11 +320,15 @@ class SubgraphMovement:
             warn_degenerate(f"{NAME}: the event graph has fewer than {MIN_NODES} non-isolated nodes")
             return NAN
         s_all, m_all = select(g.W, a)
+        beyond = np.setdiff1d(m_all, s_all)
         hid = hidden_members(g.W, m_all, s_all, min_hops=2)
+        n_mem = len(m_all)
         record(ctx, "seed_size", len(s_all))
-        record(ctx, "member_size", len(m_all))
+        record(ctx, "member_size", n_mem)
+        record(ctx, "beyond_seed_members", len(beyond))
+        record(ctx, "beyond_seed_share", len(beyond) / n_mem if n_mem else None)
         record(ctx, "hidden_members", len(hid))
-        record(ctx, "hidden_share", len(hid) / len(m_all) if len(m_all) else None)
+        record(ctx, "hidden_share", len(hid) / n_mem if n_mem else None)
 
         def summarise(ids: np.ndarray) -> np.ndarray:
             if len(ids) < MIN_NODES:
@@ -284,6 +347,7 @@ class SubgraphMovement:
                 rng=np.random.default_rng(seed),
                 B=B,
                 frac=frac,
+                min_base=min_base,
             )
         degenerate = 0
         for wm in caught:
@@ -295,3 +359,23 @@ class SubgraphMovement:
             warn_degenerate(f"{NAME}: {degenerate} member sub-graph(s) of {3 * B} summaries were degenerate")
         record(ctx, "movement", _plain(details))
         return float(details["z"])
+
+    @staticmethod
+    def _nodes(
+        ctx: MeasureContext, source: str, docs: Sequence[Document], unit: str
+    ) -> tuple[list[str], np.ndarray]:
+        """(owning doc_id of each node, node rows): one row per chunk (unit vector) or per document."""
+        if unit == "document":
+            kept, V = _doc_vectors(ctx, source, docs)
+            return [d.doc_id for d in kept], V
+        by_doc = _doc_chunks(ctx, source, docs)
+        chunks = [c for d in docs for c in by_doc.get(d.doc_id, [])]
+        if not chunks:
+            return [], np.zeros((0, 0))
+        rows = _lookup(ctx, chunks)
+        if not np.isfinite(rows).all():
+            raise QuantLabError("bad_vector", "the vector lookup returned non-finite values")
+        norms = np.linalg.norm(rows, axis=1)
+        if np.any(norms == 0):
+            raise QuantLabError("bad_vector", "the vector lookup returned a zero vector")
+        return [c.doc_id for c in chunks], rows / norms[:, None]
