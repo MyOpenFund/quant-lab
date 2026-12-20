@@ -36,7 +36,10 @@ def _to_date(v: Any) -> date:
         return v.date()
     if isinstance(v, date):
         return v
-    return pd.Timestamp(v).date()
+    try:
+        return pd.Timestamp(v).date()
+    except (ValueError, TypeError) as e:
+        raise QuantLabError("bad_valid_date", f"cannot read valid_date {v!r}") from e
 
 
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:
@@ -44,14 +47,20 @@ def _normalize(df: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise QuantLabError("missing_column", f"series frame is missing columns {missing}")
     out = df[list(REQUIRED) + [c for c in df.columns if c not in REQUIRED]].copy()
+    for col in ("series_id", "entity", "valid_date"):
+        if out[col].isna().any():
+            raise QuantLabError("missing_key", f"column {col!r} has missing values")
     out["series_id"] = out["series_id"].astype(str)
     out["entity"] = out["entity"].astype(str)
     out["known_at_basis"] = out["known_at_basis"].astype(str)
     out["valid_date"] = pd.Series([_to_date(v) for v in out["valid_date"]], index=out.index, dtype=object)
     out["observed_at"] = _utc_column(out["observed_at"], "observed_at")
     out["known_at"] = _utc_column(out["known_at"], "known_at")
-    out["value"] = out["value"].astype(float)
-    bad = sorted(set(out["known_at_kind"]) - set(KNOWN_AT_KINDS))
+    try:
+        out["value"] = pd.to_numeric(out["value"], errors="raise").astype(float)
+    except (ValueError, TypeError) as e:
+        raise QuantLabError("bad_value", f"value must be numeric: {e}") from e
+    bad = sorted({str(k) for k in out["known_at_kind"] if k not in KNOWN_AT_KINDS})
     if bad:
         raise QuantLabError("bad_known_at_kind", f"known_at_kind must be one of {KNOWN_AT_KINDS}, got {bad}")
     out = out.drop_duplicates().reset_index(drop=True)
@@ -99,14 +108,17 @@ class SeriesFrame:
         return SeriesFrame(latest.reset_index(drop=True), self._meta)
 
     def _one_version(self, df: pd.DataFrame, what: str) -> None:
-        if df.duplicated(subset=["valid_date"]).any():
+        if df["entity"].nunique() > 1:
+            raise QuantLabError("multiple_entities", f"{what} holds several entities; select one")
+        if df.duplicated(subset=["entity", "valid_date"]).any():
             raise QuantLabError(
-                "multiple_versions",
-                f"{what} holds several versions or entities for one valid_date; call asof() first",
+                "multiple_versions", f"{what} holds several versions of one valid_date; call asof() first"
             )
 
-    def values(self, series_id: str) -> pd.Series:
+    def values(self, series_id: str, entity: str | None = None) -> pd.Series:
         sub = self._df[self._df["series_id"] == series_id]
+        if entity is not None:
+            sub = sub[sub["entity"] == entity]
         self._one_version(sub, f"series {series_id!r}")
         s = pd.Series(sub["value"].to_numpy(dtype=float), index=pd.Index(sub["valid_date"], dtype=object))
         s.index.name = "valid_date"

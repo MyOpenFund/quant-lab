@@ -159,3 +159,92 @@ def test_derive_refuses_multiple_versions():
     b = frame([("y", D(2020, 1, 31), K(2020, 2, 5), 1.0)])
     with pytest.raises(QuantLabError, match=r"^\[multiple_versions\]"):
         derive(a, b, lambda p, q: p - q, "z")
+
+
+def _panel():
+    rows = []
+    for sid in ("x", "y"):
+        for ent in ("a", "b"):
+            for vd in (D(2020, 1, 31), D(2020, 2, 29)):
+                for rev, (m, val) in enumerate([(3, 1.0), (5, 2.0)]):
+                    base = {"x": 0, "y": 100}[sid] + {"a": 0, "b": 10}[ent] + vd.month
+                    rows.append((sid, ent, vd, K(2020, m + vd.month - 1, 10 + rev), base + val))
+    recs = [
+        {
+            "series_id": s,
+            "entity": e,
+            "valid_date": vd,
+            "observed_at": K(vd.year, vd.month, vd.day, 0),
+            "known_at": ka,
+            "known_at_kind": "published",
+            "known_at_basis": "r",
+            "value": v,
+        }
+        for s, e, vd, ka, v in rows
+    ]
+    return SeriesFrame.from_frame(pd.DataFrame(recs))
+
+
+def test_asof_groups_per_key():
+    p = _panel()
+    # Jan values: v1 known 2020-03-10, v2 known 2020-05-11; Feb values: v1 2020-04-10, v2 2020-06-11
+    mid = p.asof(K(2020, 4, 30)).df
+    assert len(mid) == 8
+    got = {(r.series_id, r.entity, r.valid_date): r.value for r in mid.itertuples()}
+    assert got[("x", "a", D(2020, 1, 31))] == 2.0 and got[("y", "b", D(2020, 2, 29))] == 113.0
+    late = p.asof(K(2020, 7, 1)).df
+    assert len(late) == 8
+    assert {(r.series_id, r.entity, r.valid_date): r.value for r in late.itertuples()}[
+        ("y", "a", D(2020, 2, 29))
+    ] == 104.0
+    early = p.asof(K(2020, 3, 15)).df
+    assert len(early) == 4 and set(early.valid_date) == {D(2020, 1, 31)}
+
+
+def test_same_known_at_different_entities_not_duplicate():
+    s = SeriesFrame.from_frame(
+        pd.DataFrame(
+            [
+                {
+                    "series_id": "x",
+                    "entity": e,
+                    "valid_date": D(2020, 1, 31),
+                    "observed_at": K(2020, 1, 31, 0),
+                    "known_at": K(2020, 2, 5),
+                    "known_at_kind": "published",
+                    "known_at_basis": "r",
+                    "value": v,
+                }
+                for e, v in (("a", 1.0), ("b", 2.0))
+            ]
+        )
+    )
+    assert len(s.df) == 2
+    with pytest.raises(QuantLabError, match=r"^\[multiple_entities\]"):
+        s.values("x")
+    assert s.values("x", "b").iloc[0] == 2.0
+    assert len(s.values("x", "zzz")) == 0
+
+
+def test_values_entity_with_versions():
+    p = _panel()
+    with pytest.raises(QuantLabError, match=r"^\[multiple_versions\]"):
+        p.values("x", "a")
+
+
+def test_missing_keys_refused():
+    base = frame([("x", D(2020, 1, 31), K(2020, 2, 5), 1.0)]).df
+    for col, bad in (("entity", None), ("series_id", float("nan")), ("valid_date", pd.NaT)):
+        with pytest.raises(QuantLabError, match=r"^\[missing_key\]"):
+            SeriesFrame.from_frame(base.assign(**{col: bad}))
+
+
+def test_malformed_values_coded():
+    base = frame([("x", D(2020, 1, 31), K(2020, 2, 5), 1.0)]).df
+    with pytest.raises(QuantLabError, match=r"^\[bad_value\]"):
+        SeriesFrame.from_frame(base.assign(value="abc"))
+    with pytest.raises(QuantLabError, match=r"^\[bad_valid_date\]"):
+        SeriesFrame.from_frame(base.assign(valid_date="not a date"))
+    mixed = pd.concat([base, base.assign(known_at_kind=float("nan"), valid_date=D(2020, 2, 29))])
+    with pytest.raises(QuantLabError, match=r"^\[bad_known_at_kind\]"):
+        SeriesFrame.from_frame(mixed)
