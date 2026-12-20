@@ -1,4 +1,4 @@
-"""The embed step (spec §5.6): chunks in, a unit-norm ``EmbeddingSet`` out.
+"""The embed step: chunks in, a unit-norm ``EmbeddingSet`` out.
 
 ``Encoder`` is any object with ``encode(texts) -> array``; tests use deterministic fakes. The
 ``sentence-transformers`` adapter imports its library only when built, so this module imports without

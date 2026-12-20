@@ -1,4 +1,4 @@
-"""Source protocols (spec §5.5). Every source has a name, a licence and a snapshot fingerprint."""
+"""Source protocols. Every source has a name, a licence and a snapshot fingerprint."""
 
 from __future__ import annotations
 

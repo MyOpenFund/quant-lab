@@ -1,4 +1,4 @@
-"""Targets: pure functions of a sessions-indexed series and a row index (spec §5.8).
+"""Targets: pure functions of a sessions-indexed series and a row index.
 
 A target is called as ``target(s, i)``: ``s`` holds one value per trading session, in session order
 (a ``pandas.Series`` or a 1-D array; a missing session is NaN), and ``i`` is the position of the

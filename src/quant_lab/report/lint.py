@@ -1,0 +1,135 @@
+"""The numbers-in-prose lint: a report's prose takes its numbers from the result, never from a keyboard.
+
+``lint_narrative(text, *, plain_section=False) -> list[str]`` returns one message per offence,
+``"line <n>: <what> '<text>': <why>"`` (empty: the text passes):
+
+- **hand-typed decimals**: a number with a decimal point (``0.21``, ``.5``, ``-1.25``) outside a
+  placeholder. Numbers in a narrative come from ``{{ ... }}`` placeholders filled from the result, so a
+  typed decimal is either a copy that can drift from the result or a number the result does not hold.
+  Integers (counts, years) are allowed, and so are dotted version numbers with three or more parts
+  (``0.2.0``);
+- **jargon**, in plain-language sections only (``plain_section=True``): the words of ``JARGON``, matched
+  case-insensitively, with any dash, a hyphen or a space between the two names of an eponym
+  (``Freedman–Lane``, ``Freedman-Lane``, ``freedman lane``). A plain-language section is read by people
+  who are not statisticians; the technical sections may use these words.
+
+Skipped before matching: ``{{ ... }}``, ``{% ... %}`` and ``{# ... #}`` placeholders, inline code
+(```` `...` ````), fenced code blocks and HTML comments.
+
+``lint_markdown(text) -> list[str]`` lints a whole Markdown document: the plain-language parts (under a
+``## Plain summary`` heading, up to the next level-two heading, and between ``<!-- plain:start -->`` and
+``<!-- plain:end -->``) with ``plain_section=True``, the rest with ``plain_section=False``. Line numbers
+are the document's.
+"""
+
+from __future__ import annotations
+
+import re
+
+__all__ = ["JARGON", "PLAIN_HEADING", "lint_markdown", "lint_narrative"]
+
+JARGON: tuple[str, ...] = (
+    # required: method names and terms a non-specialist cannot read
+    "Freedman–Lane",
+    "bitemporal",
+    "Newey–West",
+    "Benjamini–Hochberg",
+    "eigengap",
+    # the other eponyms and technical words of the methods
+    "Fama–MacBeth",
+    "Pesaran–Timmermann",
+    "Davis–Kahan",
+    "Bonferroni",
+    "Spearman",
+    "heteroskedasticity",
+    "autocorrelation",
+    "HAC",
+    "Laplacian",
+    "eigenvalue",
+    "eigenvalues",
+    "Betti",
+    "TF-IDF",
+    "Fisher z",
+    "Monte Carlo",
+)
+"""Words a plain-language section must not use (eponyms match with any dash, a hyphen or a space)."""
+
+PLAIN_HEADING = "Plain summary"
+_DASHES = "-\u2010\u2011\u2012\u2013\u2014\u2212"
+_SEP = rf"[{_DASHES}\s]+"
+_JARGON_RX = [
+    (word, re.compile(r"(?<![\w])" + _SEP.join(re.escape(p) for p in re.split(rf"[{_DASHES} ]", word)) + r"(?![\w])",
+                      re.IGNORECASE))
+    for word in JARGON
+]
+_PLACEHOLDER = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}", re.DOTALL)
+_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_CODE = re.compile(r"`[^`\n]*`")
+_VERSION = re.compile(r"(?<![\w.])\d+(?:\.\d+){2,}(?![\w.]*\d)")
+_DECIMAL = re.compile(r"(?<![\w.])[-+]?(?:\d+\.\d+|\.\d+)(?![\w.]*\d)")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+
+
+def _blank(match: re.Match) -> str:
+    """Replace a match by spaces, keeping its newlines, so offsets and line numbers stay."""
+    return re.sub(r"[^\n]", " ", match.group(0))
+
+
+def _masked_lines(text: str) -> list[str]:
+    text = _PLACEHOLDER.sub(_blank, text)
+    text = _COMMENT.sub(_blank, text)
+    out, fenced = [], False
+    for line in text.split("\n"):
+        if _FENCE.match(line):
+            fenced = not fenced
+            out.append("")
+            continue
+        out.append("" if fenced else _VERSION.sub(_blank, _CODE.sub(_blank, line)))
+    return out
+
+
+def _lint_lines(lines: list[tuple[int, str]], plain: bool) -> list[str]:
+    issues = []
+    for n, line in lines:
+        for m in _DECIMAL.finditer(line):
+            issues.append(
+                f"line {n}: hand-typed decimal {m.group(0).strip()!r}: take numbers from the result with a "
+                "placeholder"
+            )
+        if plain:
+            for word, rx in _JARGON_RX:
+                for m in rx.finditer(line):
+                    issues.append(
+                        f"line {n}: jargon {m.group(0)!r} ({word}) in a plain-language section: say what it "
+                        "does in plain words"
+                    )
+    return issues
+
+
+def lint_narrative(text: str, *, plain_section: bool = False) -> list[str]:
+    """Lint prose; see the module documentation."""
+    return _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section)
+
+
+def _plain_flags(text: str) -> list[bool]:
+    flags, under_heading, marked = [], False, False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            under_heading = stripped[3:].strip().lower() == PLAIN_HEADING.lower()
+        if "<!-- plain:start -->" in stripped:
+            marked = True
+        flags.append(under_heading or marked)
+        if "<!-- plain:end -->" in stripped:
+            marked = False
+    return flags
+
+
+def lint_markdown(text: str) -> list[str]:
+    """Lint a Markdown document, its plain-language parts as plain sections; see the module documentation."""
+    lines = _masked_lines(text)
+    flags = _plain_flags(text)
+    plain = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if f]
+    rest = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if not f]
+    issues = _lint_lines(plain, True) + _lint_lines(rest, False)
+    return sorted(issues, key=lambda s: int(s.split(":", 1)[0].split()[1]))

@@ -1,4 +1,4 @@
-"""The information timeline: which earlier events carry information a later event repeats (spec §5.8).
+"""The information timeline: which earlier events carry information a later event repeats.
 
 ``Timeline(priors)`` maps an event type to the event types released before it whose content it may
 repeat (minutes after the statement of the same meeting, a final release after a flash estimate). A

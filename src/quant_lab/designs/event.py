@@ -1,4 +1,4 @@
-"""Event design: one row per event, the target a change of a series around the event (spec §5.8).
+"""Event design: one row per event, the target a change of a series around the event.
 
 ``EventDesign(event_type, align, non_trading_day, trim=None, post_after=timedelta(0), max_shift=60)`` is a
 retrospective event study. Each event is placed at its aligned instant ``t = event_time + post_after``

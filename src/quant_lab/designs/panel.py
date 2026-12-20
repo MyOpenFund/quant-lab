@@ -1,4 +1,4 @@
-"""Panel design: one row per (entity, document), targets forward abnormal returns (spec §5.8).
+"""Panel design: one row per (entity, document), targets forward abnormal returns.
 
 ``PanelDesign(windows, period="month", min_entities=10, universe=...)``:
 

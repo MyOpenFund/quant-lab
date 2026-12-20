@@ -1,4 +1,4 @@
-"""Dry run, pre-registration and the confirmatory gate (spec §5.6 item 5, §5.10; Review Focus 5).
+"""Dry run, pre-registration and the confirmatory gate.
 
 Git is exercised on a scratch repository under ``tmp_path`` with a local bare remote; author, committer
 and dates come only from the environment of each git subprocess (never ``git config`` on any repository).

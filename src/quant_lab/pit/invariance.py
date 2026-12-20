@@ -1,4 +1,4 @@
-"""Truncation invariance: a point-in-time computation must not notice what happens after ``t`` (spec §5.4).
+"""Truncation invariance: a point-in-time computation must not notice what happens after ``t``.
 
 ``assert_truncation_invariant(fn, catalog, t, rng=...)`` runs ``fn`` on three views at ``t``:
 

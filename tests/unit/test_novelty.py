@@ -1,4 +1,4 @@
-"""Measure registry and novelty baselines (spec §5.7)."""
+"""Measure registry and novelty baselines."""
 
 import hashlib
 import math
@@ -31,7 +31,7 @@ from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.files import FileDocuments, FileVectors, chunk_document
 from quant_lab.sources.registry import Catalog
 
-# internal document ids ("spec §5.7", "lesson L10") never belong in a public citation
+# internal document ids (a private section or lesson number) never belong in a public citation
 INTERNAL_ID = re.compile(r"\bspec\b|§|\blesson\b", re.IGNORECASE)
 DIM = 4
 CARD = EncoderCard(
@@ -157,7 +157,7 @@ def test_terms_novelty_disjoint_vocab_is_one():
     assert compute("novelty.terms", ctx_texts("alpha beta", "gamma delta")) == pytest.approx(1.0)
 
 
-def test_full_sample_tfidf_fails_truncation_invariance():  # spec §5.7 / lesson L10
+def test_full_sample_tfidf_fails_truncation_invariance():
     with pytest.raises(AssertionError):
         assert_truncation_invariant(
             measure_fn("novelty.tfidf", fit_scope="full_sample"), CAT_TEXT, T0, rng=rng()

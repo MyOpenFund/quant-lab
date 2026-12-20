@@ -1,4 +1,4 @@
-"""The study runner: executes a ``StudySpec`` on a catalog and writes ``result.json`` (spec §5.6–§5.12).
+"""The study runner: executes a ``StudySpec`` on a catalog and writes ``result.json``.
 
 ``run_study(spec, catalog, out_dir, *, label, null_draws, workers=1) -> Result``
 
@@ -43,7 +43,7 @@
    ``design.meta["trim"]`` with ``trim_derived``); an explicit ``trim`` must cover the largest shift
    plus the target's span (``max_shift - lo`` before, ``max_shift + hi`` after), else
    ``[placebo_out_of_trim]`` before anything runs.
-8. **Encoder split** (spec §5.6): every test whose measure is encoder-based is re-estimated on the rows
+8. **Encoder split**: every test whose measure is encoder-based is re-estimated on the rows
    on or before the encoder's effective cutoff and after it, by the local date in the design calendar's
    time zone (event: ``event_time``; panel: ``known_at``, availability calendar); a row on the cutoff's
    local date counts as before it (the conservative side: the encoder may have read it). An
@@ -864,6 +864,7 @@ class _Run:
                 "analysis_hash": self.ahash,
                 "as_of": spec.as_of.astimezone(UTC).isoformat(),
                 "design": spec.design.type,
+                "decision_rule": spec.decision_rule.model_dump(mode="json"),
             },
             snapshot={
                 "snapshot_id": snap.snapshot_id,
@@ -906,7 +907,7 @@ class _Run:
 def disclosure(
     records: list[TestRecord], encoders: list[dict[str, Any]], unresolved: list[str] | None = None
 ) -> str:
-    """The generated encoder paragraph (spec §5.6): encoder, cutoff basis, share before it, split results.
+    """The generated encoder paragraph: encoder, cutoff basis, share before it, split results.
 
     ``unresolved`` lists tests whose measure is encoder-based but names no vector source: they are
     disclosed as unsplit, never as encoder-free."""
@@ -953,7 +954,7 @@ def disclosure(
 def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> PlainBox:
     """The plain-language box, generated from the result.
 
-    Primary tests are the tests marked ``primary`` (the spec requires each to be in a family); with none,
+    Primary tests are the tests marked ``primary`` (the study schema requires each to be in a family); with none,
     the tests of the declared families; with no family, every test. A primary test **lacks data** when
     no decision is available for it (no family verdict, or a verdict that is ``missing_estimate`` or
     ``missing_p``), its estimate or analytic p is missing, its encoder split has no inference after the
@@ -1012,8 +1013,9 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     well_powered = not unknown_power and all(p >= HIGH_POWER for p in powers)
     rule = spec.decision_rule
     legs = (
-        f"analytic p < {rule.analytic_alpha} and random-text null p < {rule.null_alpha} over {null_draws} draws, "
-        f"Benjamini-Hochberg q {rule.bh_q}"
+        f"the standard test below {rule.analytic_alpha}, the comparison with {null_draws} runs on random text "
+        f"below {rule.null_alpha}, and a correction for testing several hypotheses at a false discovery rate of "
+        f"{rule.bh_q}"
     )
     if lacking:
         answer, confidence = "not enough data", "low: " + "; ".join(lacking)
@@ -1048,12 +1050,18 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     for r in result.tests:
         s = r.encoder_split
         if s is not None:
-            share = "n/a" if s.share_pre is None else f"{100 * s.share_pre:.0f} %"
-            dns.append(
-                f"{share} of the rows of test {r.test_id} are on or before the encoder's cutoff ({s.cutoff}), "
-                f"so its encoder may have read about them; after it there are {s.post.n} {s.unit} "
-                f"(inference needs {s.min_post})."
-            )
+            if s.share_pre == 0:
+                dns.append(
+                    f"None of the rows of test {r.test_id} are on or before the encoder's cutoff ({s.cutoff}); "
+                    f"after it there are {s.post.n} {s.unit} (inference needs {s.min_post})."
+                )
+            else:
+                share = "n/a" if s.share_pre is None else f"{100 * s.share_pre:.0f} %"
+                dns.append(
+                    f"{share} of the rows of test {r.test_id} are on or before the encoder's cutoff "
+                    f"({s.cutoff}), so its encoder may have read about them; after it there are {s.post.n} "
+                    f"{s.unit} (inference needs {s.min_post})."
+                )
         if r.analytic_p_oversized:
             dns.append(
                 f"The analytic p of test {r.test_id} rests on {r.n} periods, too few for its nominal size; the "

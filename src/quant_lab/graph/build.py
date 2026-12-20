@@ -56,7 +56,15 @@ from quant_lab.graph.rule import (
     GraphRule,
 )
 
-__all__ = ["COMPARE_COLUMNS", "Graph", "build_graph", "compare_rules", "mutual_knn_rowwise"]
+__all__ = [
+    "COMPARE_COLUMNS",
+    "Graph",
+    "build_graph",
+    "compare_rules",
+    "mutual_knn",
+    "mutual_knn_rowwise",
+    "quantile_graph",
+]
 
 COMPARE_COLUMNS = [
     "set_index",
@@ -209,6 +217,19 @@ def build_graph(vectors: np.ndarray, rule: GraphRule) -> Graph:
         graph_degenerate=n - summary["isolates"] < 3,
     )
     return Graph(W=W, C=C, threshold_used=tau, summary=summary)
+
+
+def mutual_knn(vectors: np.ndarray, k: int = 10, *, centring: str = "mean", top_d: int = 0) -> Graph:
+    """The mutual k-nearest-neighbour graph of ``vectors``: ``build_graph(vectors, GraphRule(rule="mutual_knn",
+    k=k, centring=centring, top_d=top_d))``. The default ``k`` is the parameters register's (10)."""
+    return build_graph(vectors, GraphRule(rule="mutual_knn", k=k, centring=centring, top_d=top_d))  # type: ignore[arg-type]
+
+
+def quantile_graph(vectors: np.ndarray, q: float = 0.97, *, centring: str = "mean", top_d: int = 0) -> Graph:
+    """The graph keeping cosines strictly above their ``q``-quantile: ``build_graph(vectors,
+    GraphRule(rule="quantile", q=q, centring=centring, top_d=top_d))``. The default ``q`` is the parameters
+    register's (0.97)."""
+    return build_graph(vectors, GraphRule(rule="quantile", q=q, centring=centring, top_d=top_d))  # type: ignore[arg-type]
 
 
 def mutual_knn_rowwise(C: np.ndarray, k: int, rows: Sequence[int]) -> dict[int, list[int]]:

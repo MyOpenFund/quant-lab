@@ -1,4 +1,4 @@
-"""Encoder cards, embedding sets and embedding (spec §5.6)."""
+"""Encoder cards, embedding sets and embedding."""
 
 import hashlib
 import json

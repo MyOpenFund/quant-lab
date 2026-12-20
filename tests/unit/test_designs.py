@@ -1,4 +1,4 @@
-"""Event and panel designs, targets and the information timeline (spec §5.8)."""
+"""Event and panel designs, targets and the information timeline."""
 
 import math
 from datetime import UTC, date, datetime, time, timedelta

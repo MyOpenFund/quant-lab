@@ -1,0 +1,110 @@
+# Point in time
+
+A backtest that reads one row from the future is worthless, and the error is silent: the numbers look
+fine. quant-lab therefore makes "what was known when" a property of every record and gives every reader a
+single door, the `PointInTimeView`, that serves what was known at an instant and nothing else. This page
+describes the clocks, the view, how look-ahead is tested, and the two kinds of look-ahead no data clock
+can see (the encoder's and the researcher's).
+
+## Clocks
+
+- **Documents** have two clocks: `released_at` (when the text says it was issued) and `known_at` (a
+  `KnownAt`: the instant the text was available to a reader, its kind, for example `published`, and its
+  basis, how the instant was established). `known_at` is never before `released_at`
+  (`[released_after_known]`).
+- **Series** are bitemporal (`SeriesFrame`): each value has a `valid_date` (the day it describes), an
+  `observed_at` instant and a `known_at` instant. A revised value is a new row with the same key and a
+  later `known_at`; every version is kept.
+- **Events** are dated by `event_time`; an event derived from a document becomes known only when the
+  document does (`event_known_at`: the later of the two).
+- **Vectors** carry no clock: they are a lookup keyed by chunk id, and point-in-time filtering happens
+  through the chunks the view serves.
+
+Every datetime is timezone-aware and converted to UTC; a naive one is refused (`[naive_datetime]`). File
+sources refuse malformed rows instead of dropping them silently (`problems()` lists each with its code;
+a read that would include one fails with that code), and count the rows dropped on purpose (an
+exclusion list, imprecise dates without opt-in).
+
+## The view
+
+`PointInTimeView(catalog, as_of)`:
+
+- documents are kept when `known_at <= as_of` (or `released_at`, with `basis="released_at"`, which exists
+  only to read the text describing an event at the event's own time, never to build a signal); chunks
+  follow their document;
+- series keep every version with `known_at <= as_of` (`.asof` gives the latest of each value);
+- events are kept when `event_known_at <= as_of`;
+- vectors are served only for chunk ids the same view has already served through `chunks()`
+  (`[unserved_chunk]` otherwise), so a vector cannot leak a document the view does not show.
+
+Sources are not trusted: the view filters what a source returns and re-checks every row before it
+returns it; a row past `as_of` at that point raises `LookAheadError`. Two reads use later information on
+purpose and are disclosed in `ex_post_metadata` (and in every report): a system-knowledge table (for
+example a static reference list, declared as such with the reason it may be read without the clock), and
+an encoder whose effective cutoff is on or after the date of `as_of` (refused instead with
+`strict_encoder=True`). Every call is recorded in `access_log`.
+
+## Availability
+
+`AvailabilityRule` maps a `known_at` instant to the first trading session whose close may use it. The
+local time is taken in the calendar's own time zone (daylight-saving changes come from the calendar);
+on a session day the cutoff is the earlier of 16:00 local and that day's close (early closes included);
+at or after it, or on a non-session day, the next session is used; `lag_sessions` adds more. So a text
+known at 16:00:01 New York on a Friday is first tradable on Monday, one known at 15:59 the same Friday.
+
+Designs use it as follows:
+
+- **Event design.** With `close_to_close` alignment, the reaction is measured on the first session whose
+  close is strictly after the event (after-hours events move to the next session); with
+  `event_time_aware`, on the first session whose observation instant is after it. Events whose shifted
+  placebo windows would leave the series are dropped as `edge` and counted.
+- **Panel design.** A document's row date is its first tradable session; the row's decision instant is
+  that session's effective cutoff. Universe membership and series controls are read as known strictly
+  before the decision instant, so a membership change published later is never used (no survivorship).
+
+Rows are never filled with zero: every drop is counted by reason in the result and in the report.
+
+## Testing for look-ahead
+
+`Catalog.truncated(t)` removes everything known after `t`; `Catalog.with_future_rows(t, rng)` adds
+adversarial rows known after `t` (new documents, revised and back-filled values with extreme numbers,
+events known later than their time). `assert_truncation_invariant(fn, catalog, t)` runs a computation on
+the plain view, the truncated catalog and the catalog with future rows, all at `t`, and requires the same
+result. A computation that reads around the view, or fits something on the whole sample, changes between
+them.
+
+Every measure follows one rule: an item's value depends only on what was known at the item's
+availability time, so a study may compute it in a view at a later `as_of` and get the same value. The dry
+run checks this rule for every measure of a study, on the real catalog, at instants spread through the
+sample (see [INFERENCE.md](INFERENCE.md)): truncation invariance at each instant, and equality between the
+value at the instant and the value in the study's `as_of` view. A measure deliberately fitted on the full
+sample (`novelty.tfidf` with `fit_scope="full_sample"`) exists to show that this check catches it.
+
+## Encoder look-ahead
+
+An encoder trained on text that describes the events of a study can "know" the outcome. Each vector
+source carries an `EncoderCard`; its effective cutoff is the stated training cutoff, else the release
+date (an upper bound). Every test on an encoder-based measure is split:
+
+- rows whose local date is on or before the cutoff (the encoder may have read about them) and rows after
+  it are estimated separately;
+- after the cutoff, inference needs at least 20 events (event designs) or 12 periods (panels); below that
+  the estimate is reported for information and not tested, and the plain answer cannot be "yes" on it;
+- every encoder-based test needs an encoder-free sibling on the same target (word counts or a
+  point-in-time TF-IDF), so the result can be compared without the encoder;
+- the report discloses the encoder, the basis of its cutoff, the share of rows before it and the split.
+
+## Researcher look-ahead
+
+A measure that takes hand-written anchors (for example the words or passages that define a theme for a
+sub-graph) can encode what the researcher already knew. Such a measure must declare when its anchors were
+written (`anchors_authored_at`, timezone-aware); a confirmatory run refuses anchors written after the
+registration commit. The dates are recorded in the result and printed in the report's disclosure.
+
+## Snapshots
+
+`create_snapshot(catalog, dir)` writes a manifest of every input the catalog reads: its name (source name
+and file name, never a path), sha256, row count and latest known-at. Its id is the hash of those inputs,
+so the same data gives the same id. `verify_snapshot` refuses a catalog whose inputs differ
+(`[snapshot_mismatch]`, naming the changed, missing and added inputs). The gate requires the registration
+commit to predate the snapshot, and a confirmatory run checks that it read the snapshot the gate checked.

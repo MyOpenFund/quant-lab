@@ -1,4 +1,4 @@
-"""The dry run: the whole study on random text and the real market data (spec §5.10).
+"""The dry run: the whole study on random text and the real market data.
 
 ``dry_run(spec, catalog, out_dir, *, seed=None, null_draws=200, expected_n=None, n_tolerance=0.10,
 placebo_alpha=0.05, z_location=3.29, lookahead_instants=3, decision_rule=None, prereg_hash=None,

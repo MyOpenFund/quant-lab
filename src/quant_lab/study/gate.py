@@ -1,4 +1,4 @@
-"""The confirmatory gate (spec §5.10, §5.6 item 5): what must be true before a run may be labelled
+"""The confirmatory gate: what must be true before a run may be labelled
 ``confirmatory``, ``confirmatory-local`` or ``prospective``.
 
 ``check_gate(prereg_path, snapshot, repo_dir, dryrun_path, catalog, *, allow_unpushed=False, null_draws)
@@ -23,8 +23,8 @@ with a ``QuantLabError`` of that code:
    ``snapshot.created_at``;
 5. ``snapshot_mismatch``: ``verify_snapshot(snapshot, catalog)`` fails;
 6. ``dryrun_missing``: no file at ``dryrun_path``; ``dryrun_uncommitted`` (extra): the dry-run file is
-   outside the work tree, never committed, or differs from ``HEAD`` (same blob check as 2; the spec asks
-   for a committed dry run); ``not_pushed`` again when the dry run's last commit is in no
+   outside the work tree, never committed, or differs from ``HEAD`` (same blob check as 2: the dry run must
+   be committed as it was made); ``not_pushed`` again when the dry run's last commit is in no
    remote-tracking branch (``allow_unpushed``: the label becomes ``confirmatory-local``); ``bad_dryrun``
    (extra): it is not a ``quant-lab/dryrun/v1`` file, or a recorded criterion is not a finite number;
 7. ``dryrun_suspect``: its verdict is not ``clean``;
@@ -40,7 +40,7 @@ with a ``QuantLabError`` of that code:
 10. ``prospective_violation``: the prospective arm is enabled and an event of the sample (the design's
     events visible at the study's ``as_of``, filtered by the sample rule, as the run reads them) has an
     ``event_known_at`` not strictly after the registration commit time, or the sample holds no event;
-11. researcher look-ahead (spec §5.6 item 5): every measure column whose registered measure takes
+11. researcher look-ahead: every measure column whose registered measure takes
     hand-written anchors (a ``PARAMS`` set naming ``anchors`` or ``anchors_authored_at``, such as the
     sub-graph movement measure) must set ``anchors_authored_at`` (``anchor_date_missing``), timezone-aware
     (``naive_datetime``), not after the registration commit time (``anchor_after_prereg``). The dates are

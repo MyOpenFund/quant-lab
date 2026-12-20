@@ -1,4 +1,4 @@
-"""PointInTimeView and the truncation-invariance helper (spec §5.4)."""
+"""PointInTimeView and the truncation-invariance helper."""
 
 from __future__ import annotations
 

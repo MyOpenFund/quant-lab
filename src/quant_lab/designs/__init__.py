@@ -1,4 +1,4 @@
-"""Designs: event studies, point-in-time panels, their targets and the information timeline (spec §5.8).
+"""Designs: event studies, point-in-time panels, their targets and the information timeline.
 
 Every design reads through a ``PointInTimeView`` and returns a ``DesignFrame``: the rows, the dropped
 rows counted by reason (never filled), the measures' diagnostics and the view's ex-post disclosures.

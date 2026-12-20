@@ -1,4 +1,4 @@
-"""Measure registry and the context a measure reads from (spec §5.7).
+"""Measure registry and the context a measure reads from.
 
 A measure is a **pure function of point-in-time inputs and two substitutable lookups**:
 
@@ -83,7 +83,7 @@ class MeasureInfo:
 
     ``algebra`` names the algebraic object the measure computes; ``stability`` says how it moves when its
     inputs move (or why it is unsafe). ``encoder_based`` is true when the value depends on an encoder's
-    vectors (such measures get the encoder-cutoff split and need an encoder-free sibling, spec §5.6).
+    vectors (such measures get the encoder-cutoff split and need an encoder-free sibling; see docs/POINT_IN_TIME.md).
 
     Refused with ``[bad_measure_info]``: an empty ``name``, ``algebra`` or ``stability``, a ``family``
     outside ``FAMILIES``, ``references`` that are not strings, a non-string ``requires_baseline`` other

@@ -1,4 +1,4 @@
-"""The study validator: what a study must declare before its results can be read (spec §5.6–§5.10).
+"""The study validator: what a study must declare before its results can be read.
 
 ``validate_study(spec, *, label, null_draws=None) -> list[Problem]``; ``Problem(code, message)``. The
 codes, in the order they are checked:

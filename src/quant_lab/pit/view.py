@@ -1,4 +1,4 @@
-"""The point-in-time view: the only door through which measures, studies and backtests read data (spec §5.4).
+"""The point-in-time view: the only door through which measures, studies and backtests read data.
 
 A ``PointInTimeView`` serves what was known at ``as_of`` and nothing else:
 

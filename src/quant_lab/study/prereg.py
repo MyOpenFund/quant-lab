@@ -1,4 +1,4 @@
-"""The pre-registration: a YAML file, schema ``quant-lab/prereg/v1`` (spec §5.10).
+"""The pre-registration: a YAML file, schema ``quant-lab/prereg/v1``.
 
 A pre-registration names a study and adds what the study alone does not fix: the decision rule, the power
 assumptions and an optional prospective arm. Fields (unknown keys refused at every level):

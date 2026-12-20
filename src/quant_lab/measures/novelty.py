@@ -1,4 +1,4 @@
-"""Novelty baselines: how far a document moved from its reference document (spec §5.7).
+"""Novelty baselines: how far a document moved from its reference document.
 
 Three measures, registered on import:
 

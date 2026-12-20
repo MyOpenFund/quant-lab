@@ -1,0 +1,177 @@
+# Inference
+
+How quant-lab decides whether a text measure is related to a market outcome, and what each safeguard
+does and does not prove. The defaults below are the parameters register (end of this page); every one is
+a declared, recorded study parameter, never a hidden constant.
+
+## Estimators
+
+| Design | Method | Statistic (`estimate_statistic`) | Analytic p |
+|---|---|---|---|
+| event | `partial_spearman` | `partial_spearman_rho` | two-sided t with n − 2 − k degrees of freedom |
+| event | `ols_hac` | `ols_coefficient` (slope of the measure) | two-sided, Newey–West, normal by default |
+| event | `pesaran_timmermann` | `pt_statistic` | one-sided normal |
+| panel | `fama_macbeth` | `mean_period_slope` (rank regressions per period) | two-sided Newey–West t over periods, 6 lags, t(T − 1) |
+| panel | `quantile_sorts` | `spread` (top minus bottom quantile) | two-sided Newey–West t over periods; overlapping windows flagged |
+
+A two-sided analytic p is used with the decision rule's sign check (below), so a supported test has
+the declared sign. Panel periods with fewer than the declared minimum of entities (10 by default), or with a constant
+measure, are skipped and counted (`skipped_periods`); too large a skipped share makes the plain answer
+"not enough data".
+
+### The Newey–West size problem
+
+With 6 lags, the Newey–West t of a mean over few periods rejects far more often than its nominal level.
+Simulated true size of a nominal 5 % two-sided test (independent series, 6 lags, 100,000 draws):
+
+| periods | normal p | t(n − 1) p |
+|---|---|---|
+| 12 | 23.9 % | 19.6 % |
+| 24 | 14.4 % | |
+| 36 | 11.2 % | |
+| 60 | 8.9 % | |
+| 120 | 6.9 % | |
+
+It is worse under positive autocorrelation. The analytic p therefore defaults to t(T − 1), and every
+result below 60 periods carries `analytic_p_oversized: true`, which the plain box and the report's
+limitations state. The analytic p is one leg of the decision rule, never a verdict on its own: the other
+leg is a null built by simulation.
+
+## The random-text null
+
+The question "does this text tell the market something?" has a natural null: the same pipeline on text
+that says nothing. `random_text_null` reruns the **whole** measure pipeline (graph building, selection,
+spectra, everything) with:
+
+- every vector replaced by an independent random unit vector (isotropic), stable within a draw for a
+  given chunk and new in every draw;
+- every text's tokens replaced by draws with replacement from one fixed unigram pool: the tokens of the
+  documents the study can read at its `as_of`, keyed by (draw, text, position), text lengths kept. A
+  within-document shuffle would be a no-op: word counts and TF-IDF ignore order, so the null would equal
+  the observed value. The pool is fixed, so word frequencies do not drift over the sample.
+
+The real statistic is compared with the null's distribution: one-sided p = (1 + count of null values at
+least as extreme) / (1 + draws), with its Monte Carlo standard error. Draws are counter-based (a value is
+a hash of the seed, the draw, the chunk or text and the position), so a draw does not depend on the
+number of workers or the order of lookups, and an interrupted run resumes from its checkpoint, which is
+bound to the analysis hash and the data snapshot. A confirmatory run needs at least 200 draws.
+
+Identical texts get identical random tokens within a draw, so two exact duplicates stay at novelty zero
+under the null. Duplication (boilerplate, a repeated paragraph) therefore survives the null; when it
+tracks the outcome, the null is centred away from zero and the dry run's location leg flags the study.
+
+**Calibration evidence** (the slow tests in `tests/calibration`, fixed seeds): on pure noise, with 1,000
+replications and 200 draws each, the null rejects at a rate inside [3.5 %, 6.5 %] at a 5 % level, both
+for a distribution-free statistic and for one that depends on the law of the vectors (which a wrong
+random-vector generator would miss).
+
+## Permutations: Freedman–Lane
+
+To test one coefficient in the presence of controls, permuting the tested variable ignores its
+correlation with the controls and is oversized. Freedman–Lane permutes the residuals of the reduced model
+(the model without the tested variable) and refits: across events in event designs, within periods in
+panels, on ranks for rank-based methods (500 permutations by default). The calibration tests show the
+naive permutation above 10 % and Freedman–Lane inside [3.5 %, 6.5 %] at a 5 % level with a collinear
+nuisance. Its statistic is named (`p_fl_statistic`): for quantile sorts it is the rank coefficient, not
+the spread. The naive permutation exists only as an explicit comparison.
+
+## The date-shift placebo
+
+In event designs, every event's target is recomputed s sessions away for s in ±6 … ±60, the estimator is
+rerun with the controls held, and the real statistic is compared with the shifted ones (two-sided p).
+A shifted day within one session of another event of the same type is excluded at that shift: it would
+measure a real event. Shifts of one series are not independent draws, so the placebo is a check, not an
+exact test. The event design's trim is derived from the largest shift, so shifted targets never leave the
+series.
+
+## The decision rule
+
+Declared in the pre-registration. A test of a declared family is **supported** when
+
+1. its estimate has the declared sign;
+2. its analytic p is below 0.05;
+3. its random-text null p is below 0.05;
+4. Benjamini–Hochberg at q = 0.10, applied within the family to the larger of the two p-values, rejects.
+
+A missing p in either leg fails the test and still counts in the family size. A test in no family is
+reported, never decided. Power is computed with the Fisher z approximation at the declared effect; below
+0.5 a warning is recorded and the plain answer is "not enough data" for that primary test.
+
+The plain answer is "yes" only when every primary test is supported on adequate data, "no" when every
+primary test was decided on adequate data and at least one is not supported, and "not enough data"
+otherwise. Its confidence is "high" for a "yes" only with power of at least 0.8 for every primary test.
+
+## The dry run
+
+Before the real run, `dry_run` runs the whole study on **one random-text draw** in place of the text, with
+the real market data. On random text there is nothing to find, so the legs that should stay quiet are
+checked; the dry run is `suspect` when any of them fails:
+
+- **null location**: the random-text null's draws are centred away from zero (|mean| above 3.29
+  standard errors). Every implemented statistic has zero as its no-effect value, so a centred-away null
+  means the pipeline produces an effect without the text (it reads the target, or the market around the
+  event);
+- **placebo**: the date-shift p on random text is below 0.05 divided by the size of the test's family
+  (event designs);
+- **look-ahead**: every measure is checked for truncation invariance at three instants spread through
+  the sample, and its value at each instant must equal its value in the study's `as_of` view (see
+  [POINT_IN_TIME.md](POINT_IN_TIME.md)); a measure that cannot be tested gets a `lookahead_untested`
+  warning;
+- **sample drift**: the executed sample differs from the registered one (calendar years from the sample's
+  start to its end not all present, or an analysed row count more than 10 % away from the registered
+  expected count).
+
+Whether a test passes the decision rule on random text is recorded for information only: the observed
+statistic on random text is itself one null draw, so it passes about 5 % of the time whatever the
+pipeline.
+
+## The pre-registration gate
+
+`check_gate` (and `quant-lab run PREREG --confirmatory`) refuses a confirmatory run unless, read from git:
+
+1. the pre-registration and its study are committed (`[not_committed]`) and unchanged from `HEAD`, byte
+   for byte (`[uncommitted_changes]`);
+2. the registration commit is pushed to a remote-tracking branch (`[not_pushed]`; `--allow-unpushed`
+   labels the run `confirmatory-local` instead);
+3. the registration commit is strictly before the data snapshot (`[prereg_after_snapshot]`), and the
+   snapshot matches the data (`[snapshot_mismatch]`);
+4. a dry run exists, is committed and pushed (`[dryrun_missing]`, `[dryrun_uncommitted]`), is `clean`
+   (`[dryrun_suspect]`), was made on this analysis and this pre-registration (`[dryrun_hash_mismatch]`),
+   with criteria no weaker than the defaults, the registered expected n and the study's seed
+   (`[dryrun_weakened]`);
+5. the null has at least 200 draws (`[null_too_small]`);
+6. a prospective arm, when declared, holds only events known after the registration commit
+   (`[prospective_violation]`);
+7. hand-written anchors were written before the registration commit (`[anchor_date_missing]`,
+   `[anchor_after_prereg]`).
+
+Labels: `exploratory`, `confirmatory`, `confirmatory-local` (not pushed), `prospective`, `dryrun`.
+
+**Limits.** The gate proves ordering, not ignorance; only prospective arms are unforgeable. A researcher
+may have seen the data before writing the hypothesis, and the committer date is set by the client: a
+deliberate forger who rewrites history and force-pushes passes the gate. What the gate does guarantee is
+that the registered analysis, the data and the dry run are the ones that ran, in that order. Every
+confirmatory report prints this sentence.
+
+## Parameters register
+
+| Parameter | Default |
+|---|---|
+| random-text null draws | at least 200 for confirmatory runs |
+| decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
+| Freedman–Lane | 500 permutations |
+| Fama–MacBeth | rank regressions, Newey–West 6 lags, at least 10 entities per period |
+| analytic p flagged as oversized | below 60 periods |
+| date-shift placebo | ±6 … ±60 sessions, excluding days within 1 session of a same-type event |
+| encoder split: minimum after the cutoff | 20 events or 12 periods |
+| power floor | 0.5 (warning, and "not enough data" for a primary test); 0.8 for "high" confidence |
+| dry run | null location 3.29 standard errors; placebo alpha 0.05 over the family; 3 look-ahead instants; expected n within 10 % |
+| mutual k-NN | k = 10 |
+| graph quantile, filtration quantiles, spectrum length | 0.97; 0.90, 0.93, 0.95, 0.97, 0.98, 0.99, 0.995; 20 |
+| adaptive graph rule | quantiles 0.88 … 0.96, at least 3 components of at least 2 nodes, none above 85 %, floor 0.65, fallback 0.88 |
+| audit-only stability floor | measured bootstrap stability below 0.5 |
+| vertex filter of the audit picks | `vertex_min_degree_quantile` 0.25 |
+| sub-graphs | seeds top 10 %, members top 25 %, damping 0.85, 10 steps |
+| movement score | 10 subsamples of 80 %, reporting threshold z 1.645 |
+| dense graph limit | 6,000 nodes |
+| availability | 16:00 local cutoff, then the next session |

@@ -1,4 +1,4 @@
-"""The study specification: a declarative YAML file, schema ``quant-lab/study/v1`` (spec §5.10).
+"""The study specification: a declarative YAML file, schema ``quant-lab/study/v1``.
 
 ``StudySpec`` is a pydantic model that refuses unknown keys at every nesting level. ``load_study(path)``
 reads YAML with ``yaml.safe_load``, resolves ``${NAME}`` environment placeholders inside source

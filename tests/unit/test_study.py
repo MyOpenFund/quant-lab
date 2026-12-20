@@ -1,4 +1,4 @@
-"""Study spec, validator, runner and result schema (spec §5.6, §5.9–§5.12)."""
+"""Study spec, validator, runner and result schema."""
 
 from __future__ import annotations
 

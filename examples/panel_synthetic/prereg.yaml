@@ -1,0 +1,7 @@
+schema: quant-lab/prereg/v1
+id: panel-synthetic-registration
+description: Registration of the synthetic panel example (commit it before taking the data snapshot).
+study: study.yaml
+decision_rule: {analytic_alpha: 0.05, null_alpha: 0.05, bh_q: 0.10}
+power: {assumed_effect: 0.3, expected_n: 150}
+prospective: {enabled: false}

@@ -1,7 +1,10 @@
 """Genericity contract: the core names no institution, form, pilot or data store."""
 
+import importlib
 import re
 from pathlib import Path
+
+import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "quant_lab"
 EXCLUDED = {
@@ -37,3 +40,47 @@ def test_detector_catches_a_violation(tmp_path, monkeypatch):
     (tmp_path / "x.py").write_text("# uses EDGAR here\n", encoding="utf-8")
     monkeypatch.setattr(mod, "SRC", tmp_path)
     assert len(offending_lines(FORBIDDEN)) == 1
+
+
+# --- the public surface -------------------------------------------------------------------------------
+
+TOP_LEVEL = ["KnownAt", "PointInTimeView", "LookAheadError", "AvailabilityRule", "Document", "Chunk", "Event", "SeriesFrame", "DataSnapshot", "Catalog", "register_source", "EncoderCard", "EmbeddingSet", "measure", "MeasureInfo", "StudySpec", "Prereg", "run_study", "dry_run", "check_gate", "Result", "write_report"]
+STATS = ["partial_spearman", "ols_hac", "fama_macbeth", "quantile_sorts", "shift_placebo", "freedman_lane", "random_text_null", "benjamini_hochberg", "power_at", "n_required"]
+GRAPH = ["mutual_knn", "quantile_graph", "laplacian_spectrum", "betti0_curve", "h0_heights", "subspace_novelty", "graph_residual"]
+
+
+def test_public_surface_importable():
+    from quant_lab import PointInTimeView, check_gate, dry_run, run_study, write_report  # noqa: F401
+
+
+@pytest.mark.parametrize("module, names", [("quant_lab", TOP_LEVEL), ("quant_lab.stats", STATS),
+                                           ("quant_lab.graph", GRAPH)])
+def test_every_documented_name_is_exported(module, names):
+    mod = importlib.import_module(module)
+    missing = [n for n in names if n not in mod.__all__ or not hasattr(mod, n)]
+    assert missing == []
+
+
+def test_public_api_doc_lists_every_exported_name():
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "PUBLIC_API.md").read_text(encoding="utf-8")
+    for module in ("quant_lab", "quant_lab.stats", "quant_lab.graph"):
+        for name in importlib.import_module(module).__all__:
+            if not name.startswith("_"):
+                assert f"`{name}`" in doc, f"{module}.{name}"
+
+
+def test_graph_aliases_build_the_documented_rules():
+    import numpy as np
+
+    from quant_lab.graph import GraphRule, build_graph, mutual_knn, quantile_graph
+
+    v = np.random.default_rng(0).standard_normal((40, 6))
+    a, b = mutual_knn(v), build_graph(v, GraphRule(rule="mutual_knn", k=10))
+    assert a.summary["rule_hash"] == b.summary["rule_hash"] and np.array_equal(a.W, b.W)
+    a, b = quantile_graph(v, q=0.9, centring="none"), build_graph(v, GraphRule(rule="quantile", q=0.9, centring="none"))
+    assert a.summary["rule_hash"] == b.summary["rule_hash"] and np.array_equal(a.W, b.W)
+    assert quantile_graph(v).summary["rule_hash"] == GraphRule(rule="quantile", q=0.97).rule_hash
+
+
+def test_src_names_no_private_document():
+    assert offending_lines(r"spec §|\blesson L\d") == []

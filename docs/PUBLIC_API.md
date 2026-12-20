@@ -1,0 +1,177 @@
+# Public API
+
+Everything listed here is a stable name of the 0.1 series. Anything else (modules and names starting
+with an underscore, internal helpers) may change without notice. Each object's docstring is its full
+reference; this page says what exists and how the parts fit.
+
+Every error is a `QuantLabError` whose message starts with a bracketed code, for example
+`[naive_datetime] ...`; `str(e) == f"[{e.code}] {e.message}"`. Recoverable conditions are
+`QuantLabWarning`s with the same bracketed code. Datetimes are timezone-aware UTC everywhere: a naive
+datetime is refused with `[naive_datetime]`.
+
+## `quant_lab`
+
+### Records and clocks
+
+| Name | What it is |
+|---|---|
+| `KnownAt` | When a value became known: the instant, its kind and its basis (how the instant was established). |
+| `Document` | A dated text with two clocks: `released_at` and `known_at` (a `KnownAt`). |
+| `Chunk` | One paragraph of a document part, with a stable `chunk_id`. |
+| `Event` | A dated event (a decision, a filing), optionally derived from a document. |
+| `EntityRef` | The entity a record is about (`scheme`, `value`). |
+| `SeriesFrame` | A bitemporal series table: every value carries its valid date and when it became known. |
+| `AvailabilityRule` | Maps a `known_at` instant to the first trading session that may use it (16:00 local cutoff by default, then the next session). |
+
+### Reading without hindsight
+
+| Name | What it is |
+|---|---|
+| `PointInTimeView` | The only door to data: documents, chunks, series, events and vectors as known at `as_of`. See [POINT_IN_TIME.md](POINT_IN_TIME.md). |
+| `LookAheadError` | Raised when a read would use information not yet known. |
+| `Catalog` | Named sources; `truncated(t)` and `with_future_rows(t, rng)` give the views used by the look-ahead tests. |
+| `register_source` | Registers a source factory under `"<kind>.<name>"` (plugins can also use the `quant_lab.sources` entry point group). Built in: `files.documents`, `files.series`, `files.events`, `files.vectors`. |
+| `build_catalog` | Builds the catalog a study's `sources` block describes; relative paths in source configs are resolved from a base folder (the study file's). |
+| `DataSnapshot`, `create_snapshot`, `read_snapshot`, `verify_snapshot` | A manifest of every input a catalog reads (names, sha256, rows, latest known-at), to pin a run and re-check the data. No host path is ever written. |
+
+### Encoders
+
+| Name | What it is |
+|---|---|
+| `EncoderCard` | Which model, which revision, and from when it may know things (training cutoff, else release date). |
+| `EmbeddingSet` | Vectors aligned with chunk ids and text hashes, with the card that made them. |
+| `save_embedding_set`, `load_embedding_set` | The on-disk format (`vectors.npy`, `index.parquet`, `meta.json`), hash-checked on load. |
+
+### Measures
+
+| Name | What it is |
+|---|---|
+| `measure` | Class decorator registering a measure under a `MeasureInfo`. |
+| `MeasureInfo` | A measure's name, family, algebraic object, stated stability, references, required baseline and whether it is encoder-based. Reports print it; [METHODS.md](METHODS.md) lists every registered measure. |
+
+A measure is a pure function of a point-in-time view and two substitutable lookups (vectors and tokens),
+which is what lets the random-text null rerun it on noise. `quant_lab.measures` holds the registry
+(`get_measure`, `list_measures`, `bind_measure`, `make_context`).
+
+### Studies
+
+| Name | What it is |
+|---|---|
+| `StudySpec`, `load_study` | The study file (`quant-lab/study/v1`): sources, design, measures, targets, controls, tests, families, decision rule, robustness. Unknown keys are refused at every level. |
+| `Prereg`, `load_prereg` | The pre-registration file (`quant-lab/prereg/v1`): the study, the decision rule, power assumptions and an optional prospective arm; `analysis_hash`. |
+| `run_study` | Runs a study on a catalog with a label (`exploratory`, `confirmatory`, `confirmatory-local`, `prospective`, `dryrun`) and writes `result.json`. Confirmatory labels refuse any validation problem. |
+| `dry_run`, `dry_run_prereg` | The rehearsal on random text with the real market data; writes `dryrun.json` with a `clean` or `suspect` verdict. |
+| `check_gate` | The pre-registration gate: ordering of registration, data snapshot and dry run, checked in git. |
+| `run_confirmatory` | `check_gate`, then `run_study` with the gate's label, then the gate's and dry run's records attached to the result. |
+| `Result`, `load_result` | The result file (`quant-lab/result/v1`), JSON-safe, with the plain-language box. |
+
+### Reports
+
+| Name | What it is |
+|---|---|
+| `write_report`, `render_report` | The academic report, a pure function of a result and an optional narrative; it opens with the plain-language box. |
+| `lint_narrative` | Flags hand-typed decimals, and jargon in plain-language sections. |
+
+`quant_lab.report` also exports `lint_markdown` (a whole document, plain parts as plain sections),
+`methods_markdown` (the measures section of METHODS.md), `JARGON`, `NARRATIVE_SECTIONS` and `REPORT_FILE`.
+
+### Errors and version
+
+`QuantLabError`, `QuantLabWarning`, `LookAheadError` (above) and `__version__`.
+
+## `quant_lab.stats`
+
+Every function validates its inputs and refuses bad ones with a coded error; missing values are dropped
+and counted; degenerate data gives NaN with a `reason`. Result objects have `to_dict()`.
+
+| Name | What it is |
+|---|---|
+| `rank_scaled` | Ranks scaled to [0, 1]. |
+| `partial_spearman`, `PartialResult` | Spearman correlation after partialling out controls (on ranks). |
+| `ols_hac`, `OLSResult`, `default_lags` | OLS with Newey–West standard errors; the rule-of-thumb lag count. |
+| `newey_west_mean`, `MeanT` | The Newey–West t of a mean, with `analytic_p_oversized`. |
+| `fama_macbeth`, `FMResult` | Per-period rank regressions, mean slope with a Newey–West t over the periods (6 lags, at least 10 entities per period by default). |
+| `quantile_sorts`, `SortResult` | Top-minus-bottom quantile spread per period, overlapping windows flagged. |
+| `pesaran_timmermann`, `PTResult` | Direction-of-change test. |
+| `shift_placebo`, `PlaceboResult`, `exclusion_mask` | The date-shift placebo for event designs. |
+| `freedman_lane`, `naive_permutation`, `PermResult` | Permutation tests of one coefficient with nuisance regressors; the naive version only as a comparison. |
+| `random_text_null`, `random_text_lookups`, `NullResult` | The random-text null: the whole measure pipeline rerun on random vectors and random tokens. |
+| `benjamini_hochberg`, `holm` | Multiple-testing corrections. |
+| `decide`, `DecisionRule`, `TestOutcome`, `Verdict` | The decision rule over a family of tests. |
+| `power_at`, `n_required` | Fisher-z power of a (partial) correlation test, and the sample size for a target power. |
+| `spec_curve` | Specification-curve summary for exploratory grids. |
+
+See [INFERENCE.md](INFERENCE.md).
+
+## `quant_lab.graph`
+
+| Name | What it is |
+|---|---|
+| `GraphRule` | A frozen, hashed description of how a graph is built (`quantile`, `mutual_knn`, `fixed`, `adaptive_cogmaps`; centring). |
+| `Graph`, `build_graph` | Builds a graph from vectors through eigenmind under a rule; the summary carries the `rule_hash`. |
+| `mutual_knn`, `quantile_graph` | Shorthands: `build_graph` with `GraphRule(rule="mutual_knn", k=10)` or `GraphRule(rule="quantile", q=0.97)` (defaults from the parameters register). |
+| `mutual_knn_rowwise` | Mutual k-NN neighbours of selected rows of a cosine matrix. |
+| `compare_rules` | Scores candidate rules on stability and structure only (no outcome). |
+| `normalized_laplacian`, `laplacian_spectrum`, `spectral_distance` | Spectra of graphs and their distance. |
+| `betti0_curve`, `betti0_distance`, `h0_heights` | Connected components along a filtration, and single-linkage merge heights. |
+| `subspace_novelty` | Energy of new vectors outside the previous window's principal subspace. |
+| `graph_residual` | A signal minus its graph average (high-pass). |
+| `bridge_count`, `bridge_similarity` | Bridges between two sets of nodes on a spanning tree. |
+| `bootstrap_stability`, `bootstrap_stability_details`, `is_audit_only`, `AUDIT_ONLY_FLOOR` | Measured stability under resampling; below 0.5 a measure is audit-only. |
+| `REFERENCE_SELECTORS`, `select_reference`, `select_reference_details` | eigenmind's reference selectors, the comparators any graph-based selection must beat at the same budget. |
+| `audit_picks`, `VERTEX_MIN_DEGREE_QUANTILE` | Rows to read, never to measure. |
+| `seed_members`, `diffusion_members`, `hidden_members` | Thematic sub-graphs: seeds, diffusion members and the hidden channel. |
+| `movement_score`, `movement_details`, `MOVEMENT_THRESHOLD` | Did new text move a theme's sub-graph more than old text would have? |
+
+See [METHODS.md](METHODS.md).
+
+## Files
+
+| File | Schema | Written by |
+|---|---|---|
+| `study.yaml` | `quant-lab/study/v1` | you |
+| `prereg.yaml` | `quant-lab/prereg/v1` | you |
+| `dryrun.json` | `quant-lab/dryrun/v1` | `dry_run`, `quant-lab dryrun` |
+| `snapshot/manifest.json` | `quant-lab/snapshot/v1` | `create_snapshot`, `quant-lab snapshot create` |
+| `result.json` | `quant-lab/result/v1` | `run_study`, `quant-lab run` |
+| `report.md` | | `write_report`, `quant-lab report` |
+
+`quant-lab schema` prints the JSON schemas of the study, pre-registration and result files. The schema id
+`quant-lab/strategy/v1` is reserved for a later version.
+
+Source configs in a study take host paths through `${ENV}` placeholders or paths relative to the study
+file; neither reaches the analysis hash or the result. Results name sources by their catalog names and
+data inputs by file names only.
+
+## Command line
+
+`quant-lab <command> --help` gives every option. A study or pre-registration argument may be a file or a
+folder (its `prereg.yaml`, else its `study.yaml`).
+
+| Command | Does |
+|---|---|
+| `sources check STUDY` | Builds every source, lists refused rows, reads each through the point-in-time view; JSON summary. |
+| `snapshot create STUDY` / `snapshot verify STUDY` | Writes `snapshot/manifest.json`, or checks the sources against it. |
+| `embed STUDY --source NAME --card CARD --out DIR` | Embeds a text source with the model of an encoder card (needs the `[embed]` extra). |
+| `dryrun STUDY` or `dryrun PREREG` | The rehearsal on random text; writes `dryrun/dryrun.json`. With a pre-registration it is bound to it, as the gate requires. |
+| `run STUDY` | Exploratory run into `runs/exploratory/`. |
+| `run PREREG --confirmatory` | The gate (`snapshot/`, `dryrun/dryrun.json` by default), then the run into `runs/confirmatory/`; `--allow-unpushed` labels it `confirmatory-local`. |
+| `null STUDY --draws N` | The random-text null of every test (resumable from its checkpoints, `--workers` threads); JSON summary. |
+| `prereg check PREREG` / `prereg hash PREREG` | The gate without the run / the analysis hash. |
+| `report RESULT [--narrative FILE]` / `report lint FILE [--plain]` | The academic report / the numbers-in-prose lint. |
+| `power` | `--effect R --n N` (power), `--effect R --target P` (sample size), or `--prereg PREREG`. |
+| `schema [study\|prereg\|result]` | JSON schemas. |
+| `graph-rule compare VECTORS... --rule JSON ...` | `compare_rules` on each vector set (an embedding-set folder or a `.npy` array) and, per rule, the aggregation over the sets: median, minimum and maximum `edge_jaccard` (sets where it is undefined are counted in `jaccard_nan_sets`, not averaged), mean `giant_share`, `isolates_share` and `components_per_100`, and the number of sets whose rule fell back. |
+
+**Exit codes.**
+
+- `0`: done.
+- `1`: an error or a refusal, with `quant-lab: [code] message` on stderr: a gate refusal (for example
+  `[uncommitted_changes]`, `[not_pushed]`, `[dryrun_suspect]`, `[null_too_small]`), a validation problem
+  in a confirmatory run, a suspect dry run, a source with refused rows (`[sources_invalid]`), a lint
+  finding (`[lint_failed]`), a usage error (`[usage]`).
+- `3`: degraded data. The run finished and wrote its result, but the plain answer is "not enough data":
+  a primary test has no decision or no estimate, too few events (20) or periods (12) after its encoder's
+  cutoff for inference, power below the floor (0.5) at its declared effect, or more than the allowed
+  share of skipped periods. Power that was not computed (panel methods have no closed-form power) is not
+  degraded data on its own: the report lists it under limitations.

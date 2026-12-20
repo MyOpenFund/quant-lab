@@ -1,4 +1,4 @@
-"""The result of a study run, schema ``quant-lab/result/v1`` (spec §5.11).
+"""The result of a study run, schema ``quant-lab/result/v1``.
 
 A ``Result`` is JSON-safe: missing numbers are ``None`` (never NaN), dates are ISO strings, and nothing in
 it names a host, a user or an absolute path (sources appear by their catalog names, data inputs by the
@@ -6,8 +6,9 @@ snapshot's file names, checkpoints not at all). Fields:
 
 - ``run_id`` (random) and ``created_at`` (UTC ISO): the only fields that differ between two runs of the
   same study on the same data;
-- ``label``; ``study`` (id, label, question, schema, analysis hash); ``prereg`` and ``dryrun_ref`` (filled by
-  the gate; ``None`` here);
+- ``label``; ``study`` (id, label, question, schema, analysis hash, as_of, design type, the decision rule
+  that ran); ``prereg`` and ``dryrun_ref`` (``None`` from ``run_study``; filled by ``run_confirmatory``
+  with the gate's record and the dry run's);
 - ``snapshot``: the data snapshot's id and inputs (names, hashes, rows, latest known-at);
 - ``environment``: Python version and implementation, package versions (no host name);
 - ``seeds``: the root seed and, per test, the random-text null seed and the Freedman–Lane seed;
@@ -18,7 +19,7 @@ snapshot's file names, checkpoints not at all). Fields:
 - ``graph_summaries``: per measure column, the per-item diagnostics the measures recorded (graph
   summaries with their rule hash, eigengaps, bridge counts, sub-graph shares) and the rule hashes seen;
 - ``anchors_authored_at``: per measure column, the anchor sets' authorship dates recorded by sub-graph
-  measures (researcher look-ahead, spec §5.6);
+  measures (researcher look-ahead; see docs/POINT_IN_TIME.md);
 - ``selector_completions``: reference-selector completion records found in the diagnostics (key
   ``reference_selection``) and the ``[selector_completed]`` warnings;
 - ``design``: the design's drops (with event ids), meta (``target_vintage``, ``benchmark_truncated``,
@@ -32,9 +33,12 @@ snapshot's file names, checkpoints not at all). Fields:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from quant_lab.errors import QuantLabError
 
 __all__ = [
     "RESULT_SCHEMA",
@@ -45,6 +49,7 @@ __all__ = [
     "TestRecord",
     "VerdictRecord",
     "WarningRecord",
+    "load_result",
 ]
 
 RESULT_SCHEMA = "quant-lab/result/v1"
@@ -161,3 +166,18 @@ class Result(_Model):
     disclosure: str
     ex_post_metadata: list[str]
     plain: PlainBox
+
+
+def load_result(path: str | Path) -> Result:
+    """Read a ``result.json`` written by ``run_study``: ``[bad_result]`` when it cannot be read or is not a
+    ``quant-lab/result/v1`` result."""
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise QuantLabError("bad_result", f"cannot read result {p.name!r}: {type(e).__name__}") from None
+    try:
+        return Result.model_validate_json(text)
+    except ValidationError as e:
+        lines = [f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()[:5]]
+        raise QuantLabError("bad_result", f"result {p.name!r}: " + "; ".join(lines)) from None

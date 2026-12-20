@@ -1,4 +1,4 @@
-"""Node-free graph measures and their stability properties (spec §5.7, §5.7a)."""
+"""Node-free graph measures and their stability properties."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.files import chunk_document
 from quant_lab.sources.registry import Catalog
 
-# internal document ids ("spec §5.7", "lesson L10") never belong in a public citation
+# internal document ids (a private section or lesson number) never belong in a public citation
 INTERNAL_ID = re.compile(r"\bspec\b|§|\blesson\b", re.IGNORECASE)
 FAST = settings(max_examples=40, deadline=2000)
 
