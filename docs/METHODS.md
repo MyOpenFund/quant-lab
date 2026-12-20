@@ -149,8 +149,8 @@ of isolated nodes. A study therefore fixes its `GraphRule` in advance:
 - `quantile` (`q`): keep cosines strictly above their `q`-quantile (default 0.97);
 - `mutual_knn` (`k`): keep an edge when each node is among the other's `k` nearest neighbours (default 10);
 - `fixed` (`tau`): keep cosines strictly above `tau`;
-- `adaptive_cogmaps` (no parameter; the name is kept for compatibility with earlier studies): an
-  adaptive quantile threshold for "maps" of themes. It tries the quantiles 0.88, 0.90, 0.92, 0.94, 0.95
+- `adaptive_cogmaps` (no parameter; the name stands for adaptive cognitive maps): an adaptive quantile
+  threshold for "maps" of themes. It tries the quantiles 0.88, 0.90, 0.92, 0.94, 0.95
   and 0.96 of the off-diagonal cosines in that order and keeps the first whose threshold is at least 0.65
   and whose graph has at least three components of two or more nodes, none holding more than 85 % of the
   nodes, so the graph shows several themes rather than one giant component or isolated dust. When no

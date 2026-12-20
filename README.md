@@ -21,8 +21,9 @@ rules:
    was actually public.
 3. **A rehearsal on gibberish first.** Before the real run, the whole test runs on random text. If random
    text "works", the test is broken.
-4. **Comparison with luck.** Each result is compared with hundreds of runs on random text and with the
-   same test on shifted dates.
+4. **Comparison with luck.** Each result is compared with hundreds of runs on random text. A test around
+   dated events is also run again on shifted dates; a test across many companies at once has no such
+   shift, and is compared instead with the same test after reshuffling the companies within each period.
 5. **Simple first.** A sophisticated measure only counts if it does better than a simple one, such as
    "how different is this text from the last one?".
 
