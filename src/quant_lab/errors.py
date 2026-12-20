@@ -9,9 +9,15 @@ class QuantLabError(Exception):
         self.message = message
         super().__init__(f"[{code}] {message}")
 
+    def __reduce__(self):
+        return (type(self), (self.code, self.message))
+
 
 class LookAheadError(QuantLabError):
     """A read would have used information not yet known at the requested date."""
 
     def __init__(self, message: str) -> None:
         super().__init__("lookahead", message)
+
+    def __reduce__(self):
+        return (type(self), (self.message,))
