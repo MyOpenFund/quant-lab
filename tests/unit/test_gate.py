@@ -713,9 +713,12 @@ def test_leaky_dry_run_with_weakened_criteria_cannot_pass_the_gate(tmp_path):
     clean, but the gate refuses it."""
     r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path / "dry", null_draws=5, placebo_alpha=1e-6,
                 lookahead_instants=0)
-    assert r.verdict == "clean"
+    # With look-ahead off the dry run has no look-ahead evidence: suspect, whatever the other legs say.
+    assert r.verdict == "suspect" and r.failing == [
+        "measure tf: lookahead_untested (no truncation check could be made at any instant)"
+    ]
     repo = make_repo(tmp_path / "repo", (None, tmp_path / "dry"), study=study_dict("full_sample"))
-    with pytest.raises(QuantLabError, match=r"^\[dryrun_weakened\]"):
+    with pytest.raises(QuantLabError, match=r"^\[dryrun_suspect\]"):
         check_gate(*gate_args(repo), null_draws=200)
 
 
@@ -820,10 +823,13 @@ def test_dry_run_warns_when_a_measure_is_never_testable(tmp_path, monkeypatch):
         raise QuantLabError("planted_refusal", "the measure refuses every truncated catalog")
 
     monkeypatch.setattr(dryrun_module, "assert_truncation_invariant", refuses)
-    dry_run(clean_study(), CAT, tmp_path, null_draws=5)
+    r = dry_run(clean_study(), CAT, tmp_path, null_draws=5)
     body = json.loads((tmp_path / DRYRUN_FILE).read_text(encoding="utf-8"))
     assert {x["outcome"] for x in body["lookahead"] if x["check"] == "truncation"} == {"not_testable"}
     assert [w["code"] for w in body["warnings"] if w["code"] == "lookahead_untested"] == ["lookahead_untested"]
+    # No look-ahead evidence is not a clean bill of health.
+    assert r.verdict == "suspect" and body["verdict"] == "suspect"
+    assert any(f.startswith("measure tf: lookahead_untested (") for f in r.failing)
 
 
 def test_gate_refuses_non_finite_criteria(tmp_git_repo):
@@ -927,6 +933,25 @@ def test_dry_run_counts_an_item_unknown_at_its_instant_as_look_ahead(tmp_path):
     (vis,) = [x for x in r.lookahead if x["check"] == "item_visibility"]
     assert vis["outcome"] == "look_ahead" and vis["n_checked"] == 30 and vis["n_not_known"] == 30
     assert any(f.startswith("measure tf: look_ahead (") and "not known at" in f for f in r.failing)
+
+
+def test_one_invariant_instant_is_look_ahead_evidence(tmp_path, monkeypatch):
+    import quant_lab.study.dryrun as dryrun_module
+
+    honest = dryrun_module.assert_truncation_invariant
+    calls = []
+
+    def first_only(fn, catalog, t, *, rng, n_inject=20):
+        calls.append(t)
+        if len(calls) > 1:
+            raise QuantLabError("planted_refusal", "not testable after the first instant")
+        return honest(fn, catalog, t, rng=rng, n_inject=n_inject)
+
+    monkeypatch.setattr(dryrun_module, "assert_truncation_invariant", first_only)
+    r = dry_run(clean_study(), CAT, tmp_path, null_draws=5)
+    outcomes = [x["outcome"] for x in r.lookahead if x["check"] == "truncation"]
+    assert outcomes == ["invariant", "not_testable", "not_testable"]
+    assert r.verdict == "clean"
 
 
 def test_dry_run_checks_item_visibility_for_every_kept_event(tmp_path):

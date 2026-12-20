@@ -41,8 +41,10 @@ random-text null with ``null_draws`` draws (the study's per-test seeds; checkpoi
   clock; the ``make_context`` contract: an item's value depends only on what was known at its
   availability time); so is a ``LookAheadError`` at the instant (the item reads what was not known when
   its row was decided). A measure that raises the same other ``QuantLabError`` in every view is recorded
-  as not testable (any other exception propagates); one with no truncation outcome ``invariant`` or
-  ``look_ahead`` gets a ``[lookahead_untested]`` warning in ``warnings``. Records carry ``"check":
+  as not testable (any other exception propagates). A measure with no truncation outcome ``invariant`` or
+  ``look_ahead`` at any instant (or with no instant at all) has no look-ahead evidence: the dry run is
+  suspect (``"measure <column>: lookahead_untested (...)"``) and a ``[lookahead_untested]`` warning is
+  recorded in ``warnings``; the gate refuses a suspect dry run. Records carry ``"check":
   "truncation"``. (b) For **every** kept event and every measure naming a ``text_source``, the item
   document must be known at the row's instant (``ItemClocks``): one record per measure, ``"check":
   "item_visibility"``, with ``n_checked``, ``n_not_known``, the first 20 ``event_ids`` and the outcome
@@ -433,6 +435,8 @@ def dry_run(
     for rec in lookahead:
         if rec["outcome"] == "look_ahead":
             failing.append(_lookahead_failing(rec))
+    for col in untested:  # no evidence is not a clean bill of health
+        failing.append(f"measure {col}: lookahead_untested (no truncation check could be made at any instant)")
     sample = _sample(spec, result.design["sample"], runner.real_rows, expected_n, n_tolerance)
     if sample["drift"]:
         failing.append(f"sample: sample_drift ({'; '.join(sample['reasons'])})")

@@ -61,7 +61,8 @@ WARNING_LEADS = {
     "from a test too weak to see the effect.",
     "low_power": "Power at the declared effect is below the floor.",
     "column_cost": "Rows dropped for columns a test does not use cost that test data (shared rows).",
-    "lookahead_untested": "The dry run could not test a measure for look-ahead at any instant.",
+    "lookahead_untested": "The dry run could not test a measure for look-ahead at any instant, so it was "
+    "suspect.",
     "python_warning": "A library warned during the run.",
     "graph_degenerate": "Some graphs had fewer than three connected nodes; their measures are missing.",
     "selector_completed": "A reference selector returned fewer picks than asked and was completed.",
