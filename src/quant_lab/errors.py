@@ -19,8 +19,13 @@ class LookAheadError(QuantLabError):
     The code is ``lookahead`` unless a more precise one is given (e.g. ``unserved_chunk``).
     """
 
-    def __init__(self, message: str, code: str = "lookahead") -> None:
+    def __init__(self, message: str, *, code: str = "lookahead") -> None:
         super().__init__(code, message)
 
     def __reduce__(self):
-        return (type(self), (self.message, self.code))
+        return (_lookahead_error, (type(self), self.message, self.code))
+
+
+def _lookahead_error(cls: type[LookAheadError], message: str, code: str) -> LookAheadError:
+    """Unpickling helper: the code is keyword-only."""
+    return cls(message, code=code)

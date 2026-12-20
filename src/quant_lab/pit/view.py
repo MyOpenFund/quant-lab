@@ -14,8 +14,8 @@ to return. A row past ``as_of`` at that point is a bug and raises ``LookAheadErr
 
 Two kinds of reads use information from after ``as_of`` on purpose and are disclosed in
 ``ex_post_metadata`` (once each, in order of first access): system-knowledge tables, read latest without
-the clock (``"<source>:<series_id>"``), and an encoder whose effective cutoff is after ``as_of``
-(``"<source>:encoder:<model_id>@<cutoff>"``; refused instead with ``strict_encoder=True``).
+the clock (``"<source>:<series_id>"``), and an encoder whose effective cutoff is on or after the UTC
+date of ``as_of`` (``"<source>:encoder:<model_id>@<cutoff>"``; refused instead with ``strict_encoder=True``).
 
 ``access_log`` holds one ``AccessRecord`` per successful public call.
 """
@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 from quant_lab.data.records import Chunk, Document, Event
+from quant_lab.data.series import REQUIRED as SERIES_COLUMNS
 from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.pit.knownat import ensure_utc
@@ -52,6 +53,11 @@ class AccessRecord:
     args: tuple
     n_items: int
     max_known_at: datetime | None
+
+
+def _empty_series() -> SeriesFrame:
+    """The one empty table every unknown or not-yet-visible series reads as."""
+    return SeriesFrame.from_frame(pd.DataFrame({c: [] for c in SERIES_COLUMNS}))
 
 
 def _ids(value: Any, what: str) -> tuple[str, ...]:
@@ -156,6 +162,13 @@ class PointInTimeView:
         src = self._source(source, TextSource, method)
         clock = self._doc_clock()
         docs = src.documents()
+        # Two versions under one doc_id would let chunks() serve a hidden version's text: refuse outright.
+        seen: set[str] = set()
+        dup = sorted({d.doc_id for d in docs if d.doc_id in seen or seen.add(d.doc_id)})
+        if dup:
+            raise QuantLabError(
+                "duplicate_doc_id", f"{source}: document ids appear more than once: {dup[:5]}"
+            )
         return [d for d, ok in zip(docs, self._visible([clock(d) for d in docs]), strict=True) if ok]
 
     # --- public reads ----------------------------------------------------------------------------
@@ -175,8 +188,10 @@ class PointInTimeView:
         """Chunks of the given documents, each of which must be visible under ``basis``.
 
         An id that is not visible raises ``LookAheadError`` whether the document is known later or not at
-        all: telling the two apart would itself reveal the future. Chunks a source returns for documents
-        not asked for are dropped. Served chunk ids unlock ``vectors()``.
+        all: telling the two apart would itself reveal the future. A source holding two documents under
+        one id is refused (``[duplicate_doc_id]``), so a hidden later version is never served under a
+        visible id. Chunks a source returns for documents not asked for are dropped. Served chunk ids
+        unlock ``vectors()``.
         """
         wanted = _ids(doc_ids, "doc_ids")
         clock = self._doc_clock()
@@ -207,20 +222,31 @@ class PointInTimeView:
 
         Observation tables: every version with ``known_at <= as_of`` (use ``.asof`` for the latest).
         System-knowledge tables: returned whole, without the clock, and disclosed in ``ex_post_metadata``.
+
+        A table with no visible row reads as the same empty ``SeriesFrame`` (required columns, no meta),
+        and so does a series id the source does not know: a reader may not tell an unknown table from
+        one whose rows all come after ``as_of``.
         """
         src = self._source(source, MarketSource, "series")
         role = src.table_roles().get(series_id)
-        frame = src.series(series_id)
+        try:
+            frame = src.series(series_id)
+        except QuantLabError as e:
+            if e.code != "unknown_series":
+                raise
+            self._record("series", (source, series_id), 0, [])
+            return _empty_series()
         if role == "system_knowledge":
             self._disclose(f"{source}:{series_id}")
             df = frame.df
             self._record("series", (source, series_id), len(df), list(df["known_at"]))
             return frame
         df = frame.df
-        kept = df[self._visible(list(df["known_at"]))].reset_index(drop=True)
+        mask = np.asarray(self._visible(list(df["known_at"])), dtype=bool)
+        kept = df.loc[mask].reset_index(drop=True)
         clocks = list(kept["known_at"])
         self._recheck(clocks, f"{source}: series {series_id!r}")
-        out = SeriesFrame.from_frame(kept, meta=frame.meta)
+        out = SeriesFrame.from_frame(kept, meta=frame.meta) if len(kept) else _empty_series()
         self._record("series", (source, series_id), len(kept), clocks)
         return out
 
@@ -228,7 +254,8 @@ class PointInTimeView:
         """Events of one type with ``event_known_at(e) <= as_of``, in source order.
 
         A type with no visible event reads as ``[]``, including a type the source does not know (a view
-        of a truncated catalog cannot tell the two apart, and neither may a reader).
+        of a truncated catalog cannot tell the two apart, and neither may a reader). A visible event may
+        carry ``doc_ids`` of documents not yet visible; ``chunks()`` refuses those ids.
         """
         src = self._source(source, EventSource, "events")
         try:
@@ -247,17 +274,18 @@ class PointInTimeView:
         """float32 rows for ``chunk_ids``, in that order, each a chunk id this view served via ``chunks()``.
 
         Refused: an id not served (``LookAheadError`` ``[unserved_chunk]``), a served id missing from the
-        set (``[unknown_chunk_id]``), and, with ``strict_encoder``, an encoder whose effective cutoff is after
-        ``as_of`` (``LookAheadError`` ``[encoder_after_as_of]``); without it, that encoder is disclosed.
+        set (``[unknown_chunk_id]``), and, with ``strict_encoder``, an encoder whose effective cutoff is on
+        or after the UTC date of ``as_of`` (``LookAheadError`` ``[encoder_after_as_of]``: a cutoff day may
+        include that whole day); without it, that encoder is disclosed.
         """
         wanted = _ids(chunk_ids, "chunk_ids")
         src = self._source(source, VectorSource, "vectors")
         card = src.encoder
-        ex_post = card.effective_cutoff > self._as_of.date()
+        ex_post = card.effective_cutoff >= self._as_of.date()
         if ex_post and self._strict_encoder:
             raise LookAheadError(
                 f"{source}: encoder {card.model_id!r} has effective cutoff {card.effective_cutoff.isoformat()}, "
-                f"after as_of {self._as_of.isoformat()}",
+                f"not before the date of as_of {self._as_of.isoformat()}",
                 code="encoder_after_as_of",
             )
         unserved = [c for c in wanted if c not in self._served]

@@ -22,3 +22,14 @@ def test_lookahead_error_pickles():
 
     e = pickle.loads(pickle.dumps(LookAheadError("m")))
     assert type(e) is LookAheadError and e.code == "lookahead" and str(e) == "[lookahead] m"
+
+
+def test_lookahead_error_code_is_keyword_only():
+    import pickle
+
+    import pytest
+
+    with pytest.raises(TypeError):
+        LookAheadError("m", "unserved_chunk")
+    e = pickle.loads(pickle.dumps(LookAheadError("m", code="unserved_chunk")))
+    assert type(e) is LookAheadError and e.code == "unserved_chunk" and str(e) == "[unserved_chunk] m"

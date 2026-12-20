@@ -22,7 +22,6 @@ import numpy as np
 import pandas as pd
 
 from quant_lab.data.series import SeriesFrame
-from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.registry import Catalog
@@ -96,7 +95,7 @@ def results_equal(a: Any, b: Any) -> bool:
 def _outcome(fn: Callable[[PointInTimeView], Any], view: PointInTimeView) -> tuple[str, Any]:
     try:
         return ("ok", fn(view))
-    except QuantLabError as e:
+    except Exception as e:  # noqa: BLE001 - any failure is part of the outcome compared across variants
         return ("error", e)
 
 
@@ -104,7 +103,7 @@ def _same(a: tuple[str, Any], b: tuple[str, Any]) -> bool:
     if a[0] != b[0]:
         return False
     if a[0] == "error":
-        return type(a[1]) is type(b[1]) and a[1].code == b[1].code
+        return type(a[1]) is type(b[1]) and getattr(a[1], "code", None) == getattr(b[1], "code", None)
     return results_equal(a[1], b[1])
 
 
@@ -122,7 +121,8 @@ def assert_truncation_invariant(
     n_inject: int = 20,
 ) -> None:
     """Raise ``AssertionError`` naming each variant (``truncated``, ``future``) whose result differs from
-    ``base``. If all three raise the same coded error, that error is re-raised."""
+    ``base``. An exception is part of the outcome (its type, and its code when it has one); if all three
+    raise the same, the base exception is re-raised."""
     t = ensure_utc(t, "t")
     variants = {
         "base": catalog,

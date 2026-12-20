@@ -119,6 +119,7 @@ def full_sample_mean_of_all_rows(view: PointInTimeView) -> float:
 def test_view_refilters_a_leaking_source():
     view = PointInTimeView(Catalog({"d": LeakyDocuments()}), as_of=T0)  # source ignores as_of
     assert all(d.known_at.at <= T0 for d in view.documents("d"))
+    assert len(view.documents("d")) == 1
 
 
 def test_strict_encoder_refuses_vectors_after_cutoff():
@@ -243,7 +244,78 @@ def test_chunks_drop_rows_a_source_adds_for_other_documents():
     assert {c.doc_id for c in v.chunks("d", [first])} == {first}
 
 
+class TwoVersions:
+    """A text source holding two documents under one id: one known before T0, a revision after."""
+
+    name, licence = "two", "MIT"
+
+    def __init__(self) -> None:
+        def doc(when: datetime, text: str) -> Document:
+            return Document(
+                "X",
+                EntityRef("code", "E1"),
+                "note",
+                when,
+                KnownAt(when, "published", "stamped"),
+                {"text": text},
+            )
+
+        self._docs = [doc(T0 - timedelta(days=1), "old words"), doc(T0 + timedelta(days=1), "future words")]
+
+    def documents(self):
+        return list(self._docs)
+
+    def chunks(self, doc_ids=None):
+        from quant_lab.sources.files import chunk_document
+
+        return [c for d in self._docs if doc_ids is None or d.doc_id in doc_ids for c in chunk_document(d)]
+
+    def fingerprint(self):
+        return [SnapshotInput("two", "0" * 64, 2, None)]
+
+
+def test_a_hidden_revision_under_a_visible_id_is_never_served():
+    future = [c.chunk_id for c in TwoVersions().chunks() if "future" in c.text]
+    es_card = _card(date(2020, 1, 1))
+    cat = Catalog(
+        {"d": TwoVersions(), "v": MemoryVectors(es_card, [c.chunk_id for c in TwoVersions().chunks()])}
+    )
+    v = PointInTimeView(cat, as_of=T0)
+    with pytest.raises(QuantLabError, match=r"^\[duplicate_doc_id\]"):
+        v.chunks("d", ["X"])
+    with pytest.raises(QuantLabError, match=r"^\[duplicate_doc_id\]"):
+        v.documents("d")
+    with pytest.raises(LookAheadError, match=r"^\[unserved_chunk\]"):
+        v.vectors("v", future)
+
+
 # --- series ----------------------------------------------------------------------------------------
+
+
+EARLY = CAT.get("m").series("level").df["known_at"].min().to_pydatetime() - timedelta(days=1)
+
+
+def test_empty_observation_table_on_every_variant():
+    v = PointInTimeView(CAT.truncated(EARLY), EARLY)
+    f = v.series("m", "level")
+    assert isinstance(f, SeriesFrame) and f.df.empty and v.access_log[-1].n_items == 0
+    assert PointInTimeView(CAT, EARLY).series("m", "level").df.empty
+    for seed in (0, 1):
+        assert_truncation_invariant(
+            lambda w: w.series("m", "level"), CAT, EARLY, rng=np.random.default_rng(seed)
+        )
+
+
+def test_unknown_series_reads_like_a_future_only_one():
+    v = PointInTimeView(CAT, EARLY)
+    assert results_equal(v.series("m", "no_such_series"), v.series("m", "level"))
+    assert v.access_log[0] == AccessRecord("series", ("m", "no_such_series"), 0, None)
+    assert_truncation_invariant(
+        lambda w: (w.series("m", "no_such_series"), w.series("m", "level")),
+        CAT,
+        EARLY,
+        rng=np.random.default_rng(0),
+    )
 
 
 def test_observation_series_keep_versions_known_at_as_of():
@@ -364,8 +436,17 @@ def test_strict_encoder_code_and_lenient_disclosure_once():
     v.vectors("v", [])
     v.vectors("v", [])
     assert v.ex_post_metadata == ["v:encoder:test/encoder@2023-07-01"]
-    late = PointInTimeView(cat, as_of=utc(2023, 7, 1, 23, 59), strict_encoder=True)
-    assert late.vectors("v", []).shape == (0, 4) and late.ex_post_metadata == []
+    after = PointInTimeView(cat, as_of=utc(2023, 7, 2), strict_encoder=True)
+    assert after.vectors("v", []).shape == (0, 4) and after.ex_post_metadata == []
+
+
+def test_encoder_cutoff_on_the_as_of_date_is_look_ahead():
+    cat = Catalog({"v": MemoryVectors(_card(date(2023, 7, 1)), ids)})
+    with pytest.raises(LookAheadError, match=r"^\[encoder_after_as_of\]"):
+        PointInTimeView(cat, as_of=utc(2023, 7, 1), strict_encoder=True).vectors("v", [])
+    v = PointInTimeView(cat, as_of=utc(2023, 7, 1))
+    assert v.vectors("v", []).shape == (0, 4)
+    assert v.ex_post_metadata == ["v:encoder:test/encoder@2023-07-01"]
 
 
 # --- access log ------------------------------------------------------------------------------------
@@ -452,6 +533,29 @@ def test_invariance_compares_raised_errors():
 
     with pytest.raises(AssertionError, match="truncated"):
         assert_truncation_invariant(raises_only_on_full_catalog, CAT, T0, rng=np.random.default_rng(0))
+
+
+def test_invariance_compares_any_exception():
+    def plain_error_on_full_catalog(v):
+        if len(v._catalog.get("d").documents()) == len(CAT.get("d").documents()):
+            raise ValueError("boom")
+        return 1
+
+    with pytest.raises(AssertionError, match="truncated"):
+        assert_truncation_invariant(plain_error_on_full_catalog, CAT, T0, rng=np.random.default_rng(0))
+
+    def different_types(v):
+        n = len(v._catalog.get("d").documents())
+        raise (ValueError if n == len(CAT.get("d").documents()) else KeyError)("x")
+
+    with pytest.raises(AssertionError, match="truncated"):
+        assert_truncation_invariant(different_types, CAT, T0, rng=np.random.default_rng(0))
+
+    def always_key_error(v):
+        raise KeyError("same")
+
+    with pytest.raises(KeyError):
+        assert_truncation_invariant(always_key_error, CAT, T0, rng=np.random.default_rng(0))
 
 
 @pytest.mark.parametrize(
