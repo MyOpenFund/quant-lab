@@ -68,7 +68,9 @@ Designs use it as follows:
   delisting, a merger) is dropped by default (`own_series_ended: drop`), which keeps only entities that
   survived the window. Such drops are warned (`series_ended`) and disclosed in the report's limitations
   and plain box; `own_series_ended: to_cash` keeps those rows instead, at their last observed price and
-  then in cash.
+  then in cash. A window `(a, b)` covers the sessions `a..b` after the row date; a tested window with
+  `a <= 0 <= b` straddles the decision (its return mixes moves before and after it) and is a validator
+  problem (`window_straddles_decision`: refused in a confirmatory run, a warning otherwise).
 
 **A row's text is read at the row's instant.** Each row's measures are computed in a view at the row's
 own instant, not at the study's `as_of`: the decision instant for a panel row (`known_at` basis), the

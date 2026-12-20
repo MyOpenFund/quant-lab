@@ -12,7 +12,9 @@
   after an after-hours document is available for the next session's decision).
 - ``windows = {name: (a, b)}``: sessions ``a..b`` after the row date, inclusive (``(2, 127)`` skips the
   first session and covers about six months; a pre-event placebo window such as ``(-5, -1)`` is
-  declared the same way). The window's log return is ``log TR[d+b] - log TR[d+a-1]``.
+  declared the same way). The window's log return is ``log TR[d+b] - log TR[d+a-1]``. A window with
+  ``a <= 0 <= b`` straddles the decision; the design accepts it, the study validator flags a test on it
+  (``window_straddles_decision``).
 - The target series (``targets``: one ``TargetSpec`` without ``fn``) is a total return index per entity,
   read through the view: the latest version known at ``as_of`` (``meta["target_vintage"]``; a
   first-print option is future work). Its log is taken; a non-positive level is a missing value.

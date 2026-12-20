@@ -26,7 +26,11 @@ codes, in the order they are checked:
   run, ``run_study`` checks the usable draws (missing draws excluded) against the same floor;
 - ``encoder_unresolved`` (extra): a test whose measure is encoder-based but has no resolvable
   ``vector_source`` (neither its own nor the embedding set's): its encoder cannot be dated, so the
-  encoder split cannot be made.
+  encoder split cannot be made;
+- ``window_straddles_decision`` (extra): a test on a panel window ``(a, b)`` with ``a <= 0 <= b``: its
+  return runs from the close before the row's session (``d + a - 1``) to after it, so it mixes moves
+  before and after the decision instant (a forward window starts at ``a >= 1``, a pre-event placebo
+  window ends at ``b <= -1``). An untested window is not checked.
 
 An unknown label is refused with ``[bad_label]``. The runner raises on any problem for confirmatory
 labels and records them as warnings otherwise.
@@ -43,7 +47,7 @@ from quant_lab.graph.reference_selectors import REFERENCE_SELECTORS
 from quant_lab.graph.stability import AUDIT_ONLY_FLOOR, is_audit_only
 from quant_lab.measures import get_measure
 from quant_lab.study._build import build_controls, effective_params
-from quant_lab.study.spec import StudySpec
+from quant_lab.study.spec import PanelDesignSpec, StudySpec
 
 __all__ = [
     "CONFIRMATORY_LABELS",
@@ -229,6 +233,24 @@ def _encoder_problems(spec: StudySpec) -> list[Problem]:
     ]
 
 
+def _window_problems(spec: StudySpec) -> list[Problem]:
+    if not isinstance(spec.design, PanelDesignSpec):
+        return []
+    out = []
+    for t in spec.tests:
+        window = spec.design.windows.get(t.target)
+        if window is not None and window[0] <= 0 <= window[1]:
+            out.append(
+                Problem(
+                    "window_straddles_decision",
+                    f"test {t.id!r}: window {t.target!r} {list(window)} starts at or before the row's session and "
+                    "ends at or after it, so its return mixes moves before and after the decision; use a "
+                    "window after the decision (a >= 1) or before it (b <= -1)",
+                )
+            )
+    return out
+
+
 def validate_study(spec: StudySpec, *, label: str, null_draws: int | None = None) -> list[Problem]:
     check_label(label)
     problems = [
@@ -238,6 +260,7 @@ def validate_study(spec: StudySpec, *, label: str, null_draws: int | None = None
         *_selector_problems(spec),
         *_audit_problems(spec),
         *_encoder_problems(spec),
+        *_window_problems(spec),
     ]
     if label in CONFIRMATORY_LABELS and null_draws is not None and null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
         problems.append(

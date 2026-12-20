@@ -1186,3 +1186,25 @@ def test_panel_study_declares_own_series_ended_and_the_box_discloses_it(tmp_path
     r.design["meta"]["own_series_to_cash"] = ["x", "y"]
     box = plain_box(spec, r, "exploratory", 10)
     assert any(s.startswith("For 2 rows the entity's own price series ended") for s in box.does_not_show)
+
+
+# --- final review: a panel window that straddles the decision ---------------------------------------
+
+
+@pytest.mark.parametrize("window, straddles", [([0, 5], True), ([-3, 2], True), ([-5, 0], True),
+                                                ([1, 5], False), ([-5, -1], False), ([2, 22], False)])
+def test_panel_window_straddling_the_decision_is_a_problem(window, straddles):
+    d = json.loads(panel_study().model_dump_json(by_alias=True))
+    d["design"]["windows"] = {"fwd": window, "unused": [0, 3]}  # an untested window is not a problem
+    spec = StudySpec.model_validate(d)
+    problems = [p for p in validate_study(spec, label="exploratory") if p.code == "window_straddles_decision"]
+    assert len(problems) == (3 if straddles else 0)  # one per test on the window
+    if straddles:
+        assert "fwd" in problems[0].message and "unused" not in problems[0].message
+
+
+def test_confirmatory_run_refuses_a_straddling_window(tmp_path):
+    d = json.loads(panel_study().model_dump_json(by_alias=True))
+    d["design"]["windows"] = {"fwd": [0, 22]}
+    with pytest.raises(QuantLabError, match=r"^\[window_straddles_decision\]"):
+        run_study(StudySpec.model_validate(d), panel_catalog(), tmp_path, label="confirmatory", null_draws=200)
