@@ -225,7 +225,7 @@ DRAWS = 30  # dry-run null draws in the dry-run tests (default 200); the gate's 
 def test_dry_run_flags_planted_full_sample_tfidf(tmp_path):
     r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path, null_draws=DRAWS)
     assert r.verdict == "suspect"
-    assert any(f.startswith("measure tf: look_ahead") for f in r.failing)
+    assert any(f.startswith("measure tf: look_ahead (changes when rows known after ") for f in r.failing)
     instants = [x for x in r.lookahead if x["check"] == "truncation"]
     assert {x["outcome"] for x in instants} == {"look_ahead"} and len(instants) == 3
     assert [x["outcome"] for x in r.lookahead if x["check"] == "item_visibility"] == ["visible"]
@@ -801,6 +801,10 @@ def test_dry_run_flags_a_within_view_fit(tmp_path, monkeypatch):
     assert r.verdict == "suspect"
     assert any(f.startswith("measure tf: look_ahead") for f in r.failing)
     assert any("as_of view" in x.get("detail", "") for x in r.lookahead)
+    # The failing line names what happened: the value differs from the as_of view's, nothing was injected.
+    assert any(f.startswith("measure tf: look_ahead (its value at ") and f.endswith("in the as_of view)")
+               for f in r.failing)
+    assert not any("removed or injected" in f for f in r.failing)
 
 
 def test_honest_tfidf_equal_at_the_item_time_and_at_as_of():
