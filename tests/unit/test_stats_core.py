@@ -3,6 +3,7 @@ BH and Holm, power, Pesaran-Timmermann, specification curve."""
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -334,7 +335,7 @@ def test_multiple_refuses_out_of_range():
 
 
 def test_power_rho_02_n150_one_sided():
-    assert power_at(150, 0.2) == pytest.approx(0.82, abs=0.03)
+    assert power_at(150, 0.2) == pytest.approx(0.792, abs=0.005)
     exact = sps.norm.cdf(math.atanh(0.2) * math.sqrt(147) - sps.norm.ppf(0.95))
     assert power_at(150, 0.2) == pytest.approx(exact)
 
@@ -411,3 +412,118 @@ def test_spec_curve_refuses_bad_frames():
         spec_curve(pd.DataFrame({"spec_id": ["a"], "estimate": [1.0]}))
     with pytest.raises(QuantLabError, match=r"^\[duplicate_spec\]"):
         spec_curve(pd.DataFrame({"spec_id": ["a", "a"], "estimate": [1.0, 2.0], "p": [0.1, 0.2]}))
+
+
+# ---------------------------------------------------------------- fix round 1: p, size disclosure, comparability
+
+
+def test_newey_west_mean_p_uses_t_by_default_and_flags_size():
+    s = np.random.default_rng(6).normal(0.3, 1.0, size=24)
+    r = newey_west_mean(s, lags=6)
+    assert r.p_dist == "t" and r.df == 23 and r.lags_used == 6 and r.analytic_p_oversized is True
+    assert r.p == pytest.approx(2 * sps.t.sf(abs(r.t), 23))
+    rn = newey_west_mean(s, lags=6, p_dist="normal")
+    assert rn.p == pytest.approx(2 * sps.norm.sf(abs(rn.t))) and rn.p < r.p
+    assert newey_west_mean(np.random.default_rng(7).normal(size=60), lags=6).analytic_p_oversized is False
+    assert newey_west_mean(np.arange(4.0), lags=6).lags_used == 3
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        newey_west_mean(s, p_dist="z")
+
+
+def test_ols_hac_t_distribution_matches_statsmodels_use_t(ar_reg):
+    y, X = ar_reg
+    r = ols_hac(y, X, lags=5, p_dist="t")
+    ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 5}, use_t=True)
+    np.testing.assert_allclose(r.p, ref.pvalues, rtol=1e-8)
+    assert r.lags_used == 5 and ols_hac(y, X, lags=5).p_dist == "normal"
+
+
+def test_ols_hac_refuses_non_numeric_x():
+    with pytest.raises(QuantLabError, match=r"^\[invalid_input\]"):
+        ols_hac(np.arange(3.0), np.array(["a", "b", "c"], dtype=object))
+
+
+def test_fama_macbeth_p_min_periods_and_disclosure():
+    df = _panel(months=12)
+    r = fama_macbeth(df, "y", ["x"], [], "month")
+    ref = newey_west_mean(r.period_slopes["x"].to_numpy(), lags=6)
+    assert r.p == pytest.approx(ref.p) and r.p_dist == "t" and r.lags_used == 6
+    assert r.periods == 12 and r.analytic_p_oversized is True
+    short = fama_macbeth(df, "y", ["x"], [], "month", min_periods=13)
+    assert np.isnan(short.slope) and np.isnan(short.p) and short.reason == "too_few_periods"
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        fama_macbeth(df, "y", ["x"], [], "month", min_periods=1)
+
+
+def test_quantile_sorts_p_min_periods_and_disclosure():
+    df = _sort_panel(months=10)
+    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False)
+    assert r.p == pytest.approx(newey_west_mean(r.period_spreads.to_numpy(), lags=6).p)
+    assert r.lags_used == 6 and r.analytic_p_oversized is True and r.p_dist == "t"
+    short = quantile_sorts(df, "s", "fwd6", "month", overlapping=False, min_periods=11)
+    assert np.isnan(short.spread) and np.isnan(short.p) and short.reason == "too_few_periods"
+
+
+def test_results_compare_equal_and_serialise_to_json():
+    df = _panel(months=6)
+    a, b = fama_macbeth(df, "y", ["x"], [], "month"), fama_macbeth(df, "y", ["x"], [], "month")
+    assert a == b
+    sp = _sort_panel(months=6)
+    sa = quantile_sorts(sp, "s", "fwd6", "month", overlapping=True)
+    assert sa == quantile_sorts(sp, "s", "fwd6", "month", overlapping=True)
+    y, X = np.arange(10.0) + np.sin(np.arange(10.0)), sm.add_constant(np.arange(10.0))
+    assert ols_hac(y, X, lags=1) == ols_hac(y, X, lags=1)
+    nan_fm = fama_macbeth(df.assign(x=0.0), "y", ["x"], [], "month")
+    for res in (a, sa, ols_hac(y, X, lags=1), newey_west_mean(np.arange(5.0)), nan_fm,
+                partial_spearman(np.ones(5), np.arange(5.0), []), pesaran_timmermann(np.ones(4), np.ones(4))):
+        d = json.loads(json.dumps(res.to_dict(), allow_nan=False))
+        assert isinstance(d, dict)
+    assert nan_fm.to_dict()["slopes"] == {"x": None}
+    assert a.to_dict()["period_slopes"][0]["period"] == "0"
+
+
+def test_fama_macbeth_constant_target_is_skipped():
+    df = _panel(months=6)
+    df.loc[df.month == 2, "y"] = 5.0
+    r = fama_macbeth(df, "y", ["x"], [], "month")
+    assert r.skipped_periods == {"constant_target": 1} and r.periods == 5
+
+
+def test_quantile_sorts_empty_extreme_quantile():
+    df = _sort_panel(months=4, n=10)
+    idx = df.index[df.month == 0]
+    df.loc[idx, "s"] = [0.0] * 9 + [1.0]  # nine ties share the middle bucket: the bottom bucket is empty
+    r = quantile_sorts(df, "s", "fwd6", "month", q=5, overlapping=False)
+    assert r.skipped_periods == {"empty_extreme_quantile": 1} and r.periods == 3
+
+
+def test_pesaran_timmermann_too_few_observations_and_variance_identity():
+    r = pesaran_timmermann(np.array([1.0, np.nan]), np.array([1.0, -1.0]))
+    assert r.reason == "too_few_observations" and r.n == 1 and r.dropped == 1 and np.isnan(r.stat)
+    # V(P) - V(P*) = 4 Py Px (1 - Py)(1 - Px)(n - 1) / n^2 > 0 once both classes are present: no other degenerate case
+    for py, px, n in [(0.1, 0.9, 2), (0.5, 0.5, 3), (0.3, 0.7, 50)]:
+        ps = py * px + (1 - py) * (1 - px)
+        d = ps * (1 - ps) / n - ((2 * py - 1) ** 2 * px * (1 - px) / n + (2 * px - 1) ** 2 * py * (1 - py) / n
+                                 + 4 * py * px * (1 - py) * (1 - px) / n**2)
+        assert d == pytest.approx(4 * py * px * (1 - py) * (1 - px) * (n - 1) / n**2)
+
+
+def test_partial_spearman_ties_two_controls_against_inverse_covariance():
+    rng = np.random.default_rng(8)
+    n = 60
+    c1 = rng.integers(0, 5, size=n).astype(float)  # heavy ties
+    c2 = rng.normal(size=n)
+    x = np.round(c1 + rng.normal(size=n))  # ties
+    y = np.round(0.5 * x + c2 + rng.normal(size=n), 1)
+    r = partial_spearman(x, y, [c1, c2])
+    R = np.column_stack([sps.rankdata(v) for v in (x, y, c1, c2)])
+    P = np.linalg.inv(np.cov(R, rowvar=False))
+    assert r.rho == pytest.approx(-P[0, 1] / math.sqrt(P[0, 0] * P[1, 1]))
+    assert r.df == n - 4
+
+
+def test_partial_spearman_collinear_controls_use_effective_df(xyc):
+    x, y, c = xyc
+    one = partial_spearman(x, y, [c])
+    two = partial_spearman(x, y, [c, 2 * c])
+    assert two.df == one.df == 77 and two.rho == pytest.approx(one.rho) and two.p == pytest.approx(one.p)

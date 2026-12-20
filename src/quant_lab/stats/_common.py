@@ -73,3 +73,55 @@ def numeric_frame(df: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
 def is_constant(a: np.ndarray, scale: float = 1.0) -> bool:
     """True when ``a`` has (numerically) no spread relative to ``scale``."""
     return a.size == 0 or float(np.ptp(a)) <= 1e-12 * max(1.0, scale)
+
+
+P_DISTS = ("t", "normal")
+
+OVERSIZED_BELOW_PERIODS = 60
+"""Below this many periods a Newey-West t with lags 6 has an analytic p that is materially oversized
+(see ``quant_lab.stats.hac.newey_west_mean``); results flag it with ``analytic_p_oversized``."""
+
+
+def check_p_dist(value) -> str:
+    if value not in P_DISTS:
+        raise QuantLabError("invalid_parameter", f"p_dist must be one of {P_DISTS}, got {value!r}")
+    return value
+
+
+def two_sided_p(t, p_dist: str, df: int):
+    """Two-sided p of ``t`` from Student's t with ``df`` degrees of freedom, or from the standard normal."""
+    from scipy import stats as sps
+
+    if p_dist == "normal":
+        return 2.0 * sps.norm.sf(np.abs(t))
+    if df < 1:
+        return np.full(np.shape(t), np.nan) if np.ndim(t) else float("nan")
+    return 2.0 * sps.t.sf(np.abs(t), df)
+
+
+def json_safe(obj):
+    """A JSON-serialisable copy: NaN and ±inf become ``None``, numpy scalars and arrays become Python
+    numbers and lists, mapping keys become strings, tuples become lists."""
+    if isinstance(obj, dict):
+        return {str(k): json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return [json_safe(v) for v in obj.tolist()]
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        f = float(obj)
+        return f if math.isfinite(f) else None
+    if obj is None or isinstance(obj, str):
+        return obj
+    return str(obj)
+
+
+def series_records(index, columns: dict) -> list[dict]:
+    """``[{"period": str(key), col: value, ...}, ...]`` for per-period results (period keys as strings)."""
+    return [
+        {"period": str(key), **{c: json_safe(v[i]) for c, v in columns.items()}} for i, key in enumerate(index)
+    ]

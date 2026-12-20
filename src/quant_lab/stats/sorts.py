@@ -1,6 +1,7 @@
 """Quantile portfolio sorts.
 
-``quantile_sorts(df, signal, target, period, q=5, *, overlapping, nw_lags=6, min_per_quantile=1)``
+``quantile_sorts(df, signal, target, period, q=5, *, overlapping, nw_lags=6, min_per_quantile=1,
+min_periods=2, p_dist="t")``
 
 Per period (sorted order of the ``period`` column), rows with NaN in ``signal``, ``target`` or the period are
 dropped (``dropped`` counts them). Each row gets a quantile from its average rank of ``signal`` within the
@@ -14,8 +15,12 @@ Skipped and counted in ``skipped_periods`` (only non-zero counts appear), checke
 - ``constant_signal``: the signal has no spread;
 - ``empty_extreme_quantile``: ties left the top or bottom bucket empty.
 
-``spread`` is the mean of the period spreads over kept periods and ``t`` is ``newey_west_mean(spreads,
-nw_lags)``. Fewer than 2 kept periods: ``spread``/``t`` NaN with ``reason`` ``too_few_periods`` (never a raise).
+``spread`` is the mean of the period spreads over kept periods; ``t`` and the two-sided ``p`` are
+``newey_west_mean(spreads, nw_lags, p_dist=p_dist)`` (default Student's t with ``periods - 1`` degrees of
+freedom; the analytic p is oversized with few periods, see the size table in
+``quant_lab.stats.hac.newey_west_mean``; ``analytic_p_oversized`` is True below 60 kept periods;
+``lags_used`` is the lag actually used). Fewer than ``min_periods`` (default 2, at least 2) kept periods:
+``spread``/``t``/``p`` NaN with ``reason`` ``too_few_periods`` (never a raise).
 
 ``overlapping`` is required and declares whether the target windows of consecutive periods overlap (e.g. a
 6-month forward return sampled monthly). Overlapping windows make period spreads serially correlated by
@@ -34,7 +39,17 @@ import pandas as pd
 from scipy.stats import rankdata
 
 from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import check_columns, check_int, check_lags, is_constant, numeric_frame
+from quant_lab.stats._common import (
+    OVERSIZED_BELOW_PERIODS,
+    check_columns,
+    check_int,
+    check_lags,
+    check_p_dist,
+    is_constant,
+    json_safe,
+    numeric_frame,
+    series_records,
+)
 from quant_lab.stats.hac import newey_west_mean
 
 __all__ = ["SortResult", "quantile_sorts"]
@@ -42,15 +57,35 @@ __all__ = ["SortResult", "quantile_sorts"]
 
 @dataclass(frozen=True)
 class SortResult:
+    """Quantile-sort result. ``period_spreads`` is excluded from ``==`` and ``repr``; ``to_dict()`` is
+    JSON-safe (NaN -> None, period keys as strings)."""
+
     spread: float
     t: float
     periods: int
     t_overstated: bool
     skipped_periods: dict[str, int] = field(default_factory=dict)
-    period_spreads: pd.Series = field(default=None, repr=False)
+    period_spreads: pd.Series = field(compare=False, repr=False, default_factory=lambda: pd.Series(dtype=float))
     obs: int = 0
     dropped: int = 0
     reason: str | None = None
+    p: float = math.nan
+    p_dist: str = "t"
+    lags_used: int = 0
+
+    @property
+    def analytic_p_oversized(self) -> bool:
+        return self.periods < OVERSIZED_BELOW_PERIODS
+
+    def to_dict(self) -> dict:
+        s = self.period_spreads
+        return json_safe({
+            "spread": self.spread, "t": self.t, "p": self.p, "p_dist": self.p_dist, "periods": self.periods,
+            "t_overstated": self.t_overstated, "skipped_periods": self.skipped_periods, "obs": self.obs,
+            "dropped": self.dropped, "reason": self.reason, "lags_used": self.lags_used,
+            "analytic_p_oversized": self.analytic_p_oversized,
+            "period_spreads": series_records(s.index, {"spread": s.to_numpy()}),
+        })
 
 
 def quantile_sorts(
@@ -63,6 +98,8 @@ def quantile_sorts(
     overlapping: bool,
     nw_lags: int = 6,
     min_per_quantile: int = 1,
+    min_periods: int = 2,
+    p_dist: str = "t",
 ) -> SortResult:
     if not isinstance(overlapping, bool):
         raise QuantLabError("invalid_parameter", f"overlapping must be True or False, got {overlapping!r}")
@@ -70,6 +107,8 @@ def quantile_sorts(
     q = check_int(q, "q", minimum=2)
     min_per_quantile = check_int(min_per_quantile, "min_per_quantile", minimum=1)
     nw_lags = check_lags(nw_lags)
+    min_periods = check_int(min_periods, "min_periods", minimum=2)
+    p_dist = check_p_dist(p_dist)
     values = numeric_frame(df, [signal, target])
     values[period] = df[period]
     complete = values.notna().all(axis=1)
@@ -98,8 +137,10 @@ def quantile_sorts(
         obs += n
 
     per = pd.Series(spreads, index=pd.Index(keys, name=period), name="spread", dtype=float)
-    if len(per) < 2:
+    lags_used = min(nw_lags, max(len(per) - 1, 0))
+    if len(per) < min_periods:
         return SortResult(math.nan, math.nan, len(per), overlapping, dict(skipped), per, obs, dropped,
-                          "too_few_periods")
-    r = newey_west_mean(per.to_numpy(), lags=nw_lags)
-    return SortResult(r.mean, r.t, len(per), overlapping, dict(skipped), per, obs, dropped, r.reason)
+                          "too_few_periods", math.nan, p_dist, lags_used)
+    r = newey_west_mean(per.to_numpy(), lags=nw_lags, p_dist=p_dist)
+    return SortResult(r.mean, r.t, len(per), overlapping, dict(skipped), per, obs, dropped, r.reason, r.p,
+                      p_dist, lags_used)

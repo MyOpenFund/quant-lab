@@ -18,18 +18,22 @@ A period is skipped and counted in ``skipped_periods`` (only non-zero counts app
 - ``constant_regressor``: an ``x`` or a control has no spread;
 - ``singular_design``: the rank design is rank-deficient (e.g. two collinear regressors).
 
-The slope of each ``x`` is the mean of its period slopes over the kept periods; its t is
-``newey_west_mean(period slopes, nw_lags)``. With fewer than 2 kept periods every slope and t is NaN and
-``reason`` is ``too_few_periods``; when an ``x`` has the same slope in every kept period its t is NaN and
+The slope of each ``x`` is the mean of its period slopes over the kept periods; its t and two-sided p are
+``newey_west_mean(period slopes, nw_lags, p_dist=p_dist)``: by default Student's t with ``periods - 1``
+degrees of freedom. The analytic p is oversized with few periods (size table in
+``quant_lab.stats.hac.newey_west_mean``); ``analytic_p_oversized`` is True below 60 kept periods and
+``lags_used`` is the lag actually used. With fewer than ``min_periods`` (default 2, at least 2) kept periods
+every slope, t and p is NaN and ``reason`` is ``too_few_periods``; when an ``x`` has the same slope in every kept period its t is NaN and
 ``reason`` is ``zero_variance``. The function never raises on degenerate data.
 
 Shape with several ``x``: ``slopes`` and ``ts`` are dicts keyed by the ``x`` names; ``period_slopes`` is a
 DataFrame indexed by the kept periods with one column per ``x``. ``slope`` and ``t`` return the single value
-when there is exactly one ``x`` and raise ``[ambiguous_slope]`` otherwise. ``periods`` is the number of kept
+(``p`` likewise from ``ps``) when there is exactly one ``x`` and raise ``[ambiguous_slope]`` otherwise. ``periods`` is the number of kept
 periods and ``obs`` the number of rows in them.
 
 Refusals: ``[missing_column]``, ``[invalid_parameter]`` (empty ``x``, a column used twice,
-``min_entities`` below ``len(x) + len(controls) + 2``), ``[invalid_input]`` (non-numeric column),
+``min_entities`` below ``len(x) + len(controls) + 2``, ``min_periods`` below 2, an unknown ``p_dist``),
+``[invalid_input]`` (non-numeric column),
 ``[invalid_lags]``.
 """
 
@@ -44,7 +48,17 @@ import numpy as np
 import pandas as pd
 
 from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import check_columns, check_int, check_lags, is_constant, numeric_frame
+from quant_lab.stats._common import (
+    OVERSIZED_BELOW_PERIODS,
+    check_columns,
+    check_int,
+    check_lags,
+    check_p_dist,
+    is_constant,
+    json_safe,
+    numeric_frame,
+    series_records,
+)
 from quant_lab.stats.hac import newey_west_mean
 from quant_lab.stats.ranks import rank_scaled
 
@@ -53,14 +67,27 @@ __all__ = ["FMResult", "fama_macbeth"]
 
 @dataclass(frozen=True)
 class FMResult:
+    """Fama-MacBeth result; per-``x`` values are dicts keyed by the ``x`` names.
+
+    ``period_slopes`` is excluded from ``==`` and ``repr``; ``to_dict()`` is JSON-safe (NaN -> None,
+    period keys as strings).
+    """
+
     slopes: dict[str, float]
     ts: dict[str, float]
     periods: int
     obs: int
     skipped_periods: dict[str, int]
-    period_slopes: pd.DataFrame = field(repr=False)
+    period_slopes: pd.DataFrame = field(compare=False, repr=False, default_factory=pd.DataFrame)
     dropped: int = 0
     reason: str | None = None
+    ps: dict[str, float] = field(default_factory=dict)
+    p_dist: str = "t"
+    lags_used: int = 0
+
+    @property
+    def analytic_p_oversized(self) -> bool:
+        return self.periods < OVERSIZED_BELOW_PERIODS
 
     def _single(self, values: dict[str, float]) -> float:
         if len(values) != 1:
@@ -75,6 +102,20 @@ class FMResult:
     def t(self) -> float:
         return self._single(self.ts)
 
+    @property
+    def p(self) -> float:
+        return self._single(self.ps)
+
+    def to_dict(self) -> dict:
+        ps = self.period_slopes
+        return json_safe({
+            "slopes": self.slopes, "ts": self.ts, "ps": self.ps, "p_dist": self.p_dist,
+            "periods": self.periods, "obs": self.obs, "skipped_periods": self.skipped_periods,
+            "dropped": self.dropped, "reason": self.reason, "lags_used": self.lags_used,
+            "analytic_p_oversized": self.analytic_p_oversized,
+            "period_slopes": series_records(ps.index, {c: ps[c].to_numpy() for c in ps.columns}),
+        })
+
 
 def fama_macbeth(
     df: pd.DataFrame,
@@ -84,6 +125,9 @@ def fama_macbeth(
     period: str,
     min_entities: int = 10,
     nw_lags: int = 6,
+    *,
+    min_periods: int = 2,
+    p_dist: str = "t",
 ) -> FMResult:
     x, controls = list(x), list(controls)
     if not x:
@@ -92,6 +136,8 @@ def fama_macbeth(
     regs = [*x, *controls]
     min_entities = check_int(min_entities, "min_entities", minimum=len(regs) + 2)
     nw_lags = check_lags(nw_lags)
+    min_periods = check_int(min_periods, "min_periods", minimum=2)
+    p_dist = check_p_dist(p_dist)
     values = numeric_frame(df, [y, *regs])
     values[period] = df[period]
     complete = values.notna().all(axis=1)
@@ -124,12 +170,14 @@ def fama_macbeth(
 
     per = pd.DataFrame(np.array(kept_slopes).reshape(-1, len(x)), index=pd.Index(kept_index, name=period),
                        columns=x)
-    if len(per) < 2:
+    lags_used = min(nw_lags, max(len(per) - 1, 0))
+    if len(per) < min_periods:
         nan = dict.fromkeys(x, math.nan)
-        return FMResult(nan, dict(nan), len(per), obs, dict(skipped), per, dropped, "too_few_periods")
-    slopes, ts, reason = {}, {}, None
+        return FMResult(nan, dict(nan), len(per), obs, dict(skipped), per, dropped, "too_few_periods",
+                        dict(nan), p_dist, lags_used)
+    slopes, ts, ps, reason = {}, {}, {}, None
     for c in x:
-        r = newey_west_mean(per[c].to_numpy(), lags=nw_lags)
-        slopes[c], ts[c] = r.mean, r.t
+        r = newey_west_mean(per[c].to_numpy(), lags=nw_lags, p_dist=p_dist)
+        slopes[c], ts[c], ps[c] = r.mean, r.t, r.p
         reason = reason or r.reason  # zero_variance: identical slopes in every period, t is NaN
-    return FMResult(slopes, ts, len(per), obs, dict(skipped), per, dropped, reason)
+    return FMResult(slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used)

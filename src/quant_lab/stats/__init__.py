@@ -1,9 +1,11 @@
-"""Inference statistics (spec §5.9): ranks, partial Spearman, HAC OLS and the Newey-West mean,
+"""Inference statistics: ranks, partial Spearman, HAC OLS and the Newey-West mean,
 Fama-MacBeth, quantile sorts, BH and Holm, Fisher-z power, Pesaran-Timmermann, specification curve.
 
 Every function validates its inputs and refuses bad ones with a coded ``QuantLabError``. Missing values
 (NaN) are dropped and the count is reported on the result; degenerate data (a constant variable, too few
-rows or periods) gives NaN with a ``reason`` instead of an exception.
+rows or periods) gives NaN with a ``reason`` instead of an exception. Result objects have ``to_dict()``
+(JSON-safe, NaN -> None). Analytic p-values from a Newey-West t over few periods are oversized: see
+``newey_west_mean``.
 """
 
 from quant_lab.stats.direction import PTResult, pesaran_timmermann

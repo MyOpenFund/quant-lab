@@ -12,8 +12,10 @@ the statistic is ``S = (P - P*) / sqrt(V(P) - V(P*))``, asymptotically N(0, 1); 
 (``1 - Phi(S)``: better than chance).
 
 Pairs with a NaN are dropped. The result unpacks as ``(stat, p)`` and carries ``n``, ``dropped`` and
-``reason``: ``single_class`` when actual or predicted is all up or all down, ``degenerate_variance`` when
-``V(P) - V(P*) <= 0``, ``too_few_observations`` when ``n < 2`` (stat and p NaN in all three).
+``reason``: ``single_class`` when actual or predicted is all up or all down, ``too_few_observations`` when
+``n < 2`` (stat and p NaN in both). No other degenerate case exists: algebraically
+``V(P) - V(P*) = 4 Py Px (1 - Py)(1 - Px)(n - 1) / n^2``, which is positive whenever both series have both
+classes and ``n >= 2``. ``to_dict()`` is JSON-safe (NaN -> None).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import numpy as np
 from scipy.stats import norm
 
 from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import as_vector
+from quant_lab.stats._common import as_vector, json_safe
 
 __all__ = ["PTResult", "pesaran_timmermann"]
 
@@ -48,6 +50,10 @@ class PTResult(tuple):
     @property
     def p(self) -> float:
         return self[1]
+
+    def to_dict(self) -> dict:
+        return json_safe({"stat": self[0], "p": self[1], "n": self.n, "dropped": self.dropped,
+                          "reason": self.reason})
 
     def __reduce__(self):
         return (_pt, (self[0], self[1], self.n, self.dropped, self.reason))
@@ -78,7 +84,5 @@ def pesaran_timmermann(actual, predicted) -> PTResult:
     v_p = p_star * (1 - p_star) / n
     v_star = ((2 * py - 1) ** 2 * px * (1 - px) / n + (2 * px - 1) ** 2 * py * (1 - py) / n
               + 4 * py * px * (1 - py) * (1 - px) / n**2)
-    if v_p - v_star <= 0:
-        return nan("degenerate_variance")
-    s = float((hit - p_star) / math.sqrt(v_p - v_star))
+    s = float((hit - p_star) / math.sqrt(v_p - v_star))  # v_p - v_star > 0 here (see the module docstring)
     return PTResult(s, float(norm.sf(s)), n=n, dropped=dropped, reason=None)
