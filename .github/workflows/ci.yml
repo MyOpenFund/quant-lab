@@ -16,7 +16,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: ruff check .
-      - run: pytest tests -q
+      - run: pytest tests -q -m "slow or not slow"
   build:
     runs-on: ubuntu-latest
     steps:

@@ -125,3 +125,53 @@ def series_records(index, columns: dict) -> list[dict]:
     return [
         {"period": str(key), **{c: json_safe(v[i]) for c, v in columns.items()}} for i, key in enumerate(index)
     ]
+
+
+DIRECTIONS = ("positive", "negative")
+
+TIE_RTOL = 1e-10
+"""Relative tolerance under which a null value counts as tied with (hence as extreme as) the observed one."""
+
+
+def check_direction(value) -> str:
+    if value not in DIRECTIONS:
+        raise QuantLabError("invalid_parameter", f"direction must be one of {DIRECTIONS}, got {value!r}")
+    return value
+
+
+def monte_carlo_p(null, observed: float, tail: str) -> tuple[float, int, int]:
+    """``(p, n_used, n_nan)`` of ``observed`` against Monte Carlo ``null`` draws.
+
+    ``p = (1 + #{null at least as extreme as observed}) / (1 + n_used)`` (Phipson and Smyth 2010,
+    "Permutation p-values should never be zero", Stat. Appl. Genet. Mol. Biol. 9(1)), with ``tail``
+    ``"positive"`` (``null >= observed``), ``"negative"`` (``null <= observed``) or ``"abs"``
+    (``|null| >= |observed|``). Null values within ``TIE_RTOL * |observed|`` of the bound count as ties,
+    hence as extreme (the conservative side of floating-point noise). NaN draws are dropped and counted
+    in ``n_nan``, never treated as extreme or not. A NaN ``observed``, or no usable draw, gives p NaN.
+    """
+    a = np.asarray(null, dtype=float).ravel()
+    nan = np.isnan(a)
+    a = a[~nan]
+    n_used, n_nan = int(a.size), int(nan.sum())
+    obs = float(observed)
+    if math.isnan(obs) or n_used == 0:
+        return float("nan"), n_used, n_nan
+    if tail == "abs":
+        a, obs = np.abs(a), abs(obs)
+        tail = "positive"
+    tol = TIE_RTOL * abs(obs)
+    if tail == "positive":
+        k = int((a >= obs - tol).sum())
+    elif tail == "negative":
+        k = int((a <= obs + tol).sum())
+    else:
+        raise QuantLabError("invalid_parameter", f"tail must be positive, negative or abs, got {tail!r}")
+    return (1.0 + k) / (1.0 + n_used), n_used, n_nan
+
+
+def mc_se(p: float, n_used: int) -> float:
+    """Monte Carlo standard error ``sqrt(p (1 - p) / n_used)`` of an empirical p (NaN without draws)."""
+    p = float(p)
+    if n_used <= 0 or math.isnan(p):
+        return float("nan")
+    return math.sqrt(p * (1.0 - p) / n_used)
