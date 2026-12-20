@@ -23,7 +23,7 @@ stops early when the determinant gains vanish (a rank-deficient ``C``) and ``div
 early when no marginal gain is positive. In those two cases the selection is completed here, so the
 result always has ``budget`` indices: the remaining rows are added by increasing maximum cosine to the
 rows already chosen (ties by lower index), which keeps the spirit of both diversity objectives, and a
-``QuantLabWarning("[selector_completed] ...")`` says how many rows were added.
+``QuantLabWarning("[selector_completed] ...")`` says how many indices were completed.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ def _complete(name: str, C: np.ndarray, picked: list[int], budget: int) -> list[
         return picked
     warnings.warn(
         f"[selector_completed] {name} stopped after {len(picked)} of {budget} picks (no positive gain left); "
-        f"{missing} rows added by lowest maximum cosine to the chosen rows",
+        f"{missing} indices completed by lowest maximum cosine to the chosen rows",
         QuantLabWarning,
         stacklevel=3,
     )

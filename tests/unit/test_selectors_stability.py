@@ -26,8 +26,6 @@ from quant_lab.graph.stability import (
 )
 from quant_lab.measures import list_measures
 
-RNG = np.random.default_rng(7)
-
 
 def rand_unit(n, dim=16, seed=0):
     V = np.random.default_rng(seed).normal(size=(n, dim))
@@ -62,18 +60,6 @@ def test_each_reference_selector_returns_budget_distinct_indices():
         assert len(set(idx)) == 10
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="as written in the brief: top-5 by the first coordinate is a stable selection "
-    "(measured ~0.82 here; pairwise between subsamples ~0.60), so it does not score below the floor",
-)
-def test_unstable_selection_scores_below_floor():
-    assert (
-        bootstrap_stability(lambda V: set(np.argsort(V[:, 0])[:5]), rand_unit(300), rng=RNG)
-        < AUDIT_ONLY_FLOOR
-    )
-
-
 def test_audit_picks_are_not_registered_measures():
     assert not any(m.info.name.startswith("audit.") for m in list_measures())
 
@@ -82,6 +68,8 @@ def test_audit_picks_are_not_registered_measures():
 
 
 def test_selection_driven_by_the_sample_itself_scores_below_floor():
+    """Replaces the plan's example (top-5 by the first coordinate): a top-k of a fixed score is stable by
+    construction under this definition (expected score = frac), so it cannot fall below the floor."""
     s = bootstrap_stability(top_pc_extremes, rand_unit(300), rng=np.random.default_rng(7))
     assert s < AUDIT_ONLY_FLOOR
     assert is_audit_only(s)
@@ -272,7 +260,7 @@ def test_budget_equal_to_n_is_allowed_and_complete():
 def test_rank_deficient_kdpp_is_completed_with_a_warning():
     """30 vectors in 3 dimensions: the DPP gains vanish after 3 picks; the selection is completed."""
     C = cos(rand_unit(30, dim=3, seed=1))
-    with pytest.warns(QuantLabWarning, match=r"\[selector_completed\]"):
+    with pytest.warns(QuantLabWarning, match=r"^\[selector_completed\] .* 7 indices completed"):
         idx = select_reference("kdpp_greedy", C, 10)
     assert len(set(idx.tolist())) == 10
     np.testing.assert_array_equal(idx[:3], kdpp_greedy(C, 10)[:3])
