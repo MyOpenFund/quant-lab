@@ -9,9 +9,23 @@ class QuantLabError(Exception):
         self.message = message
         super().__init__(f"[{code}] {message}")
 
+    def __reduce__(self):
+        return (type(self), (self.code, self.message))
+
 
 class LookAheadError(QuantLabError):
-    """A read would have used information not yet known at the requested date."""
+    """A read would have used information not yet known at the requested date.
 
-    def __init__(self, message: str) -> None:
-        super().__init__("lookahead", message)
+    The code is ``lookahead`` unless a more precise one is given (e.g. ``unserved_chunk``).
+    """
+
+    def __init__(self, message: str, *, code: str = "lookahead") -> None:
+        super().__init__(code, message)
+
+    def __reduce__(self):
+        return (_lookahead_error, (type(self), self.message, self.code))
+
+
+def _lookahead_error(cls: type[LookAheadError], message: str, code: str) -> LookAheadError:
+    """Unpickling helper: the code is keyword-only."""
+    return cls(message, code=code)

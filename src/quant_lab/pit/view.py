@@ -1,0 +1,310 @@
+"""The point-in-time view: the only door through which measures, studies and backtests read data (spec §5.4).
+
+A ``PointInTimeView`` serves what was known at ``as_of`` and nothing else:
+
+- documents are filtered on the chosen ``basis`` (``known_at.at`` by default); chunks follow their
+  document's visibility under the same basis;
+- observation tables keep every version with ``known_at <= as_of`` (call ``.asof`` on the result for the
+  latest version of each value);
+- events are kept when ``event_known_at(e) <= as_of``;
+- vectors are served only for chunk ids this view has already served through ``chunks()``.
+
+Sources are not trusted: the view filters whatever a source returns, then re-checks every row it is about
+to return. A row past ``as_of`` at that point is a bug and raises ``LookAheadError``.
+
+Two kinds of reads use information from after ``as_of`` on purpose and are disclosed in
+``ex_post_metadata`` (once each, in order of first access): system-knowledge tables, read latest without
+the clock (``"<source>:<series_id>"``), and an encoder whose effective cutoff is on or after the UTC
+date of ``as_of`` (``"<source>:encoder:<model_id>@<cutoff>"``; refused instead with ``strict_encoder=True``).
+
+``access_log`` holds one ``AccessRecord`` per successful public call.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+
+from quant_lab.data.records import Chunk, Document, Event
+from quant_lab.data.series import REQUIRED as SERIES_COLUMNS
+from quant_lab.data.series import SeriesFrame
+from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.pit.knownat import ensure_utc
+from quant_lab.sources.base import EventSource, MarketSource, TextSource, VectorSource, event_known_at
+from quant_lab.sources.registry import Catalog
+
+__all__ = ["BASES", "AccessRecord", "Basis", "PointInTimeView"]
+
+Basis = Literal["known_at", "released_at"]
+BASES = ("known_at", "released_at")
+
+
+@dataclass(frozen=True, slots=True)
+class AccessRecord:
+    """One successful read: method name, its arguments, how many items it returned and the largest clock
+    among them (the clock the view filtered on; ``None`` for an empty result or for vectors)."""
+
+    method: str
+    args: tuple
+    n_items: int
+    max_known_at: datetime | None
+
+
+def _empty_series() -> SeriesFrame:
+    """The one empty table every unknown or not-yet-visible series reads as."""
+    return SeriesFrame.from_frame(pd.DataFrame({c: [] for c in SERIES_COLUMNS}))
+
+
+def _ids(value: Any, what: str) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise QuantLabError("bad_args", f"{what} must be a sequence of ids, got {value!r}")
+    return tuple(str(x) for x in value)
+
+
+class PointInTimeView:
+    """What a reader may know at ``as_of`` (aware; converted to UTC).
+
+    ``basis`` chooses the clock for documents and their chunks: ``"known_at"`` (default) or
+    ``"released_at"``. ``"released_at"`` is meant only for reading the text that describes an event at the
+    event's own time (a document released before it was known); never use it to build signals. Series and
+    events ignore ``basis``: they always use their known-at clocks.
+
+    ``_catalog`` is the raw, unfiltered catalog. It is unsafe: anything read through it bypasses the
+    point-in-time filter, and ``assert_truncation_invariant`` exists to catch such reads.
+    """
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        as_of: datetime,
+        basis: Basis = "known_at",
+        strict_encoder: bool = False,
+    ) -> None:
+        if basis not in BASES:
+            raise QuantLabError("bad_basis", f"basis must be one of {BASES}, got {basis!r}")
+        self._catalog = catalog
+        self._as_of = ensure_utc(as_of, "as_of")
+        self._basis: Basis = basis
+        self._strict_encoder = bool(strict_encoder)
+        self._log: list[AccessRecord] = []
+        self._ex_post: list[str] = []
+        self._served: set[str] = set()
+        self._vector_index: dict[str, tuple[Any, dict[str, int]]] = {}
+
+    # --- read-only state -------------------------------------------------------------------------
+
+    @property
+    def as_of(self) -> datetime:
+        return self._as_of
+
+    @property
+    def basis(self) -> Basis:
+        return self._basis
+
+    @property
+    def strict_encoder(self) -> bool:
+        return self._strict_encoder
+
+    @property
+    def access_log(self) -> list[AccessRecord]:
+        """A copy of the log: one record per successful public call, in call order."""
+        return list(self._log)
+
+    @property
+    def ex_post_metadata(self) -> list[str]:
+        """A copy of the disclosures of information read from after ``as_of`` on purpose."""
+        return list(self._ex_post)
+
+    # --- internals -------------------------------------------------------------------------------
+
+    def _source(self, name: str, kind: type, method: str) -> Any:
+        src = self._catalog.get(name)
+        if not isinstance(src, kind):
+            raise QuantLabError(
+                "wrong_source_kind", f"{method}() needs a {kind.__name__}; {name!r} is a {type(src).__name__}"
+            )
+        return src
+
+    def _visible(self, clocks: Sequence[datetime]) -> list[bool]:
+        """The filter: which clocks are at or before ``as_of``."""
+        return [c <= self._as_of for c in clocks]
+
+    def _recheck(self, clocks: Sequence[datetime], what: str) -> None:
+        """Defensive check on what is about to be returned; a late row here is a bug, never data."""
+        late = [c for c in clocks if not c <= self._as_of]
+        if late:
+            raise LookAheadError(
+                f"{what}: {len(late)} row(s) known after as_of {self._as_of.isoformat()} "
+                f"(latest {max(late).isoformat()}) survived filtering"
+            )
+
+    def _disclose(self, item: str) -> None:
+        if item not in self._ex_post:
+            self._ex_post.append(item)
+
+    def _record(self, method: str, args: tuple, n: int, clocks: Sequence[datetime]) -> None:
+        top = max(clocks) if len(clocks) else None
+        if isinstance(top, pd.Timestamp):
+            top = top.to_pydatetime()
+        self._log.append(AccessRecord(method, args, n, top))
+
+    def _doc_clock(self) -> Callable[[Document], datetime]:
+        if self._basis == "released_at":
+            return lambda d: d.released_at
+        return lambda d: d.known_at.at
+
+    def _visible_documents(self, source: str, method: str) -> list[Document]:
+        src = self._source(source, TextSource, method)
+        clock = self._doc_clock()
+        docs = src.documents()
+        # Two versions under one doc_id would let chunks() serve a hidden version's text: refuse outright.
+        seen: set[str] = set()
+        dup = sorted({d.doc_id for d in docs if d.doc_id in seen or seen.add(d.doc_id)})
+        if dup:
+            raise QuantLabError(
+                "duplicate_doc_id", f"{source}: document ids appear more than once: {dup[:5]}"
+            )
+        return [d for d, ok in zip(docs, self._visible([clock(d) for d in docs]), strict=True) if ok]
+
+    # --- public reads ----------------------------------------------------------------------------
+
+    def documents(self, source: str, doc_type: str | None = None) -> list[Document]:
+        """Documents visible at ``as_of`` under ``basis``, in source order, optionally of one ``doc_type``."""
+        clock = self._doc_clock()
+        out = self._visible_documents(source, "documents")
+        if doc_type is not None:
+            out = [d for d in out if d.doc_type == doc_type]
+        clocks = [clock(d) for d in out]
+        self._recheck(clocks, f"{source}: documents")
+        self._record("documents", (source, doc_type), len(out), clocks)
+        return out
+
+    def chunks(self, source: str, doc_ids: Sequence[str]) -> list[Chunk]:
+        """Chunks of the given documents, each of which must be visible under ``basis``.
+
+        An id that is not visible raises ``LookAheadError`` whether the document is known later or not at
+        all: telling the two apart would itself reveal the future. A source holding two documents under
+        one id is refused (``[duplicate_doc_id]``), so a hidden later version is never served under a
+        visible id. Chunks a source returns for documents not asked for are dropped. Served chunk ids
+        unlock ``vectors()``.
+        """
+        wanted = _ids(doc_ids, "doc_ids")
+        clock = self._doc_clock()
+        visible = {d.doc_id: clock(d) for d in self._visible_documents(source, "chunks")}
+        hidden = sorted(set(wanted) - set(visible))
+        if hidden:
+            raise LookAheadError(f"{source}: documents {hidden} are not visible at {self._as_of.isoformat()}")
+        if not wanted:
+            out: list[Chunk] = []
+        else:
+            asked = set(wanted)
+            out = [
+                c
+                for c in self._source(source, TextSource, "chunks").chunks(list(wanted))
+                if c.doc_id in asked
+            ]
+        stray = sorted({c.doc_id for c in out} - set(visible))
+        if stray:
+            raise LookAheadError(f"{source}: chunks of documents {stray} survived filtering")
+        clocks = [visible[c.doc_id] for c in out]
+        self._recheck(clocks, f"{source}: chunks")
+        self._served.update(c.chunk_id for c in out)
+        self._record("chunks", (source, wanted), len(out), clocks)
+        return out
+
+    def series(self, source: str, series_id: str) -> SeriesFrame:
+        """One table as a ``SeriesFrame``.
+
+        Observation tables: every version with ``known_at <= as_of`` (use ``.asof`` for the latest).
+        System-knowledge tables: returned whole, without the clock, and disclosed in ``ex_post_metadata``.
+
+        A table with no visible row reads as the same empty ``SeriesFrame`` (required columns, no meta),
+        and so does a series id the source does not know: a reader may not tell an unknown table from
+        one whose rows all come after ``as_of``.
+        """
+        src = self._source(source, MarketSource, "series")
+        role = src.table_roles().get(series_id)
+        try:
+            frame = src.series(series_id)
+        except QuantLabError as e:
+            if e.code != "unknown_series":
+                raise
+            self._record("series", (source, series_id), 0, [])
+            return _empty_series()
+        if role == "system_knowledge":
+            self._disclose(f"{source}:{series_id}")
+            df = frame.df
+            self._record("series", (source, series_id), len(df), list(df["known_at"]))
+            return frame
+        df = frame.df
+        mask = np.asarray(self._visible(list(df["known_at"])), dtype=bool)
+        kept = df.loc[mask].reset_index(drop=True)
+        clocks = list(kept["known_at"])
+        self._recheck(clocks, f"{source}: series {series_id!r}")
+        out = SeriesFrame.from_frame(kept, meta=frame.meta) if len(kept) else _empty_series()
+        self._record("series", (source, series_id), len(kept), clocks)
+        return out
+
+    def events(self, source: str, event_type: str) -> list[Event]:
+        """Events of one type with ``event_known_at(e) <= as_of``, in source order.
+
+        A type with no visible event reads as ``[]``, including a type the source does not know (a view
+        of a truncated catalog cannot tell the two apart, and neither may a reader). A visible event may
+        carry ``doc_ids`` of documents not yet visible; ``chunks()`` refuses those ids.
+        """
+        src = self._source(source, EventSource, "events")
+        try:
+            evs = src.events(event_type)
+        except QuantLabError as e:
+            if e.code != "unknown_event_type":
+                raise
+            evs = []
+        out = [e for e, ok in zip(evs, self._visible([event_known_at(e) for e in evs]), strict=True) if ok]
+        clocks = [event_known_at(e) for e in out]
+        self._recheck(clocks, f"{source}: events {event_type!r}")
+        self._record("events", (source, event_type), len(out), clocks)
+        return out
+
+    def vectors(self, source: str, chunk_ids: Sequence[str]) -> np.ndarray:
+        """float32 rows for ``chunk_ids``, in that order, each a chunk id this view served via ``chunks()``.
+
+        Refused: an id not served (``LookAheadError`` ``[unserved_chunk]``), a served id missing from the
+        set (``[unknown_chunk_id]``), and, with ``strict_encoder``, an encoder whose effective cutoff is on
+        or after the UTC date of ``as_of`` (``LookAheadError`` ``[encoder_after_as_of]``: a cutoff day may
+        include that whole day); without it, that encoder is disclosed.
+        """
+        wanted = _ids(chunk_ids, "chunk_ids")
+        src = self._source(source, VectorSource, "vectors")
+        card = src.encoder
+        ex_post = card.effective_cutoff >= self._as_of.date()
+        if ex_post and self._strict_encoder:
+            raise LookAheadError(
+                f"{source}: encoder {card.model_id!r} has effective cutoff {card.effective_cutoff.isoformat()}, "
+                f"not before the date of as_of {self._as_of.isoformat()}",
+                code="encoder_after_as_of",
+            )
+        unserved = [c for c in wanted if c not in self._served]
+        if unserved:
+            raise LookAheadError(
+                f"{source}: chunk ids {sorted(set(unserved))[:5]} were not served by this view's chunks()",
+                code="unserved_chunk",
+            )
+        es = src.load()
+        cached = self._vector_index.get(source)
+        if cached is None or cached[0] is not es:
+            cached = (es, {c: i for i, c in enumerate(es.chunk_ids)})
+            self._vector_index[source] = cached
+        index = cached[1]
+        missing = [c for c in wanted if c not in index]
+        if missing:
+            raise QuantLabError("unknown_chunk_id", f"{source}: no vectors for chunk ids {missing[:5]}")
+        rows = np.asarray(es.vectors, dtype=np.float32)[np.asarray([index[c] for c in wanted], dtype=np.intp)]
+        if ex_post:
+            self._disclose(f"{source}:encoder:{card.model_id}@{card.effective_cutoff.isoformat()}")
+        self._record("vectors", (source, wanted), len(wanted), [])
+        return rows
