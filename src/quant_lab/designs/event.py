@@ -17,7 +17,7 @@ target series' sessions:
 - With ``"close_to_close"`` on a series observed intraday (``observed_at`` before the close), an event
   after its post row's observation instant is measured by a change that precedes it: a
   ``QuantLabWarning`` ``[observation_before_event]`` is emitted and the event ids are listed in
-  ``meta["observation_before_event"]`` (rows are kept; use ``event_time_aware`` for such series).
+  ``meta["observation_before_event"]`` (kept rows only: such rows are kept; use ``event_time_aware`` for such series).
 - ``non_trading_day``: when the local date of ``t`` is not a session, ``"next"`` keeps the alignment
   above (the next session) and ``"drop"`` drops the event (``non_trading_day``).
 
@@ -252,12 +252,13 @@ class EventDesign:
             if edge:
                 drops.add("edge", e.event_id)
                 continue
+            flagged = False
             if self.align == "close_to_close":
                 for col in targets:
                     ss, idx = placed[col]
                     obs = ss.observed[idx]
                     if obs is not None and not pd.isna(obs) and pd.Timestamp(obs) <= pd.Timestamp(t):
-                        early.append(e.event_id)
+                        flagged = True
                         break
 
             row: dict[str, Any] = {}
@@ -309,6 +310,8 @@ class EventDesign:
                     ss, idx = placed[col]
                     head[f"{col}_post_row_date"] = ss.sessions[idx]
             out_rows.append({**head, **row})
+            if flagged:
+                early.append(e.event_id)
 
         columns = [
             "event_id",

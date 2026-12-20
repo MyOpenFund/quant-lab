@@ -296,12 +296,18 @@ class SessionSeries:
     observed: list[pd.Timestamp | None]
     off_calendar: int
     _pos: dict[date, int] = field(init=False, repr=False, compare=False)
+    _days: np.ndarray = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_pos", {d: i for i, d in enumerate(self.sessions)})
+        object.__setattr__(self, "_days", np.array(self.sessions, dtype="datetime64[D]").astype(np.int64))
 
     def index(self, d: date) -> int | None:
         return self._pos.get(d)
+
+    def day_numbers(self) -> np.ndarray:
+        """The sessions as days since the epoch (int64), sorted."""
+        return self._days
 
     def __len__(self) -> int:
         return len(self.sessions)
@@ -312,7 +318,15 @@ def session_series(
 ) -> SessionSeries:
     """``frame`` (a single version per valid date, e.g. after ``asof``) on ``calendar``'s sessions."""
     df = frame.df
-    df = df[(df["series_id"] == series_id) & (df["entity"] == entity)]
+    return _session_series(
+        df[(df["series_id"] == series_id) & (df["entity"] == entity)], series_id, entity, calendar
+    )
+
+
+def _session_series(
+    df: pd.DataFrame, series_id: str, entity: str, calendar: TradingCalendar
+) -> SessionSeries:
+    """One entity's rows of one table (already selected) on ``calendar``'s sessions."""
     if df.empty:
         return SessionSeries([], np.array([], dtype=float), [], 0)
     if df["valid_date"].duplicated().any():
@@ -329,8 +343,9 @@ def session_series(
         ) from None
     on = set(sessions)
     off = sum(1 for d in by_date.index if d not in on)
-    values = np.array([by_date.at[d, "value"] if d in by_date.index else NAN for d in sessions], dtype=float)
-    observed = [by_date.at[d, "observed_at"] if d in by_date.index else None for d in sessions]
+    aligned = by_date.reindex(pd.Index(sessions, dtype=object))
+    values = aligned["value"].to_numpy(dtype=float)
+    observed = [None if pd.isna(o) else o for o in aligned["observed_at"]]
     return SessionSeries(sessions, values, observed, off)
 
 
@@ -343,21 +358,52 @@ class SeriesReader:
         self._raw: dict[tuple[str, str], SeriesFrame] = {}
         self._latest: dict[tuple[str, str], SeriesFrame] = {}
         self._sessions: dict[tuple[str, str, str], SessionSeries] = {}
-        self._known: dict[tuple[str, str, Any], dict[tuple[str, date], float]] = {}
+        self._groups: dict[tuple[str, str], dict[str, pd.DataFrame]] = {}
+        self._versions: dict[tuple[str, str], dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+
+    def _entity_versions(
+        self, source: str, series_id: str
+    ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Every version of the table (as served by the view), split once per entity and sorted by
+        ``known_at``: ``(known_at in ns, valid_date as day numbers, value)``. Memory is one copy of the
+        table, whatever the number of instants asked."""
+        key = (source, series_id)
+        if key not in self._versions:
+            df = self.raw(source, series_id).df
+            df = df[df["series_id"] == series_id].sort_values("known_at", kind="stable")
+            out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            for entity, sub in df.groupby("entity", sort=False):
+                out[str(entity)] = (
+                    sub["known_at"].to_numpy(dtype="datetime64[ns]").astype(np.int64),
+                    np.array(sub["valid_date"].tolist(), dtype="datetime64[D]").astype(np.int64),
+                    sub["value"].to_numpy(dtype=float),
+                )
+            self._versions[key] = out
+        return self._versions[key]
 
     def known_values(
         self, source: str, series_id: str, entity: str, ss: SessionSeries, t: datetime
     ) -> np.ndarray:
-        """``ss``'s sessions with the values known at ``t`` (inclusive), cached per (table, instant)."""
-        key = (source, series_id, pd.Timestamp(t))
-        if key not in self._known:
-            known = self.raw(source, series_id).asof(t).df
-            known = known[known["series_id"] == series_id]
-            self._known[key] = dict(
-                zip(zip(known["entity"], known["valid_date"], strict=True), known["value"], strict=True)
-            )
-        lookup = self._known[key]
-        return np.array([lookup.get((entity, d), NAN) for d in ss.sessions], dtype=float)
+        """``ss``'s sessions with the values known at ``t`` (inclusive): for each valid date, the latest
+        version with ``known_at <= t``, NaN if none (the same rule as ``SeriesFrame.asof``).
+
+        Nothing is cached per instant: the cost is one pass over the entity's own versions."""
+        out = np.full(len(ss), NAN)
+        versions = self._entity_versions(source, series_id).get(entity)
+        if versions is None or not len(ss):
+            return out
+        known, days, values = versions
+        n = int(np.searchsorted(known, pd.Timestamp(t).value, side="right"))  # sorted by known_at
+        if n == 0:
+            return out
+        grid = ss.day_numbers()
+        at = np.searchsorted(grid, days[:n])
+        ok = at < len(grid)
+        ok[ok] = grid[at[ok]] == days[:n][ok]
+        slots, vals = at[ok][::-1], values[:n][ok][::-1]  # newest version first
+        slots, first = np.unique(slots, return_index=True)
+        out[slots] = vals[first]
+        return out
 
     def raw(self, source: str, series_id: str) -> SeriesFrame:
         key = (source, series_id)
@@ -374,9 +420,15 @@ class SeriesReader:
     def sessions(self, source: str, series_id: str, entity: str) -> SessionSeries:
         key = (source, series_id, entity)
         if key not in self._sessions:
-            self._sessions[key] = session_series(
-                self.latest(source, series_id), series_id, entity, self.calendar
-            )
+            table = (source, series_id)
+            if table not in self._groups:  # split the table once, not once per entity
+                df = self.latest(source, series_id).df
+                df = df[df["series_id"] == series_id]
+                self._groups[table] = {str(k): g for k, g in df.groupby("entity", sort=False)}
+            sub = self._groups[table].get(entity)
+            if sub is None:
+                sub = self.latest(source, series_id).df.iloc[0:0]
+            self._sessions[key] = _session_series(sub, series_id, entity, self.calendar)
         return self._sessions[key]
 
     def off_calendar(self) -> dict[str, int]:

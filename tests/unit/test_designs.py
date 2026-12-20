@@ -864,3 +864,55 @@ def test_bad_panel_delisting_parameters():
         PanelDesign({"w": (1, 5)}, universe="members", delisted_member="drop")
     with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
         PanelDesign({"w": (1, 5)}, universe="members", min_benchmark_coverage=1.5)
+
+
+# --- fix round 2 -------------------------------------------------------------------------------
+
+
+def test_known_values_match_series_frame_asof_on_a_revised_table():
+    from quant_lab.data.series import SeriesFrame
+    from quant_lab.designs._common import SeriesReader
+
+    rng = np.random.default_rng(7)
+    base = pd.concat([daily("v", e, lambda i: float(i)) for e in ("A", "B", "C")], ignore_index=True)
+    rev = base.sample(n=120, random_state=1).copy()
+    rev["known_at"] = rev["known_at"] + pd.to_timedelta(rng.integers(1, 90, size=len(rev)), unit="D")
+    rev["value"] = rev["value"] + 1000.0
+    rev2 = rev.sample(n=40, random_state=2).copy()
+    rev2["known_at"] = rev2["known_at"] + pd.Timedelta(days=3)
+    rev2["value"] = rev2["value"] + 1000.0
+    table = pd.concat([base, rev, rev2], ignore_index=True)
+    view = PointInTimeView(Catalog({"mkt": MemSeries({"v": table})}), AS_OF)
+    reader = SeriesReader(view, CAL)
+    frame = SeriesFrame.from_frame(table)
+    for entity in ("A", "B", "C"):
+        ss = reader.sessions("mkt", "v", entity)
+        for t in [ny(2024, 3, 1, 12), ny(2024, 6, 14, 16, 30), ny(2024, 9, 30, 9), AS_OF, ny(2023, 1, 1)]:
+            known = frame.asof(t).df
+            known = known[known["entity"] == entity]
+            lookup = dict(zip(known["valid_date"], known["value"], strict=True))
+            want = np.array([lookup.get(d, np.nan) for d in ss.sessions])
+            np.testing.assert_array_equal(reader.known_values("mkt", "v", entity, ss, t), want)
+
+
+def test_observation_before_event_lists_kept_rows_only():
+    from quant_lab.errors import QuantLabWarning
+
+    view = event_view()  # observed 15:30
+    events = [ev("late", ny(2024, 5, 1, 15, 45), surprise=1.0), ev("late_dropped", ny(2024, 5, 2, 15, 45))]
+    with pytest.warns(QuantLabWarning, match=r"^\[observation_before_event\] 1 "):
+        f = EventDesign("e", "close_to_close", "next").rows(
+            view, events, {}, T_ABS, {"s": AttrControl("surprise")}
+        )
+    assert f.meta["observation_before_event"] == ["late"]
+    assert f.dropped_ids == {"missing_control": ["late_dropped"]}
+
+
+def test_benchmark_truncated_lists_only_pairs_with_kept_rows():
+    after = tuple(d for d in SESSIONS if d > D(2024, 5, 3))
+    view = panel_view(members=_ab_members(), skip={"B": after})
+    design = PanelDesign(
+        {"fwd": (1, 5)}, universe="members", delisted_member="exclude", min_benchmark_coverage=0.9
+    )
+    f = design.rows(view, [filing("A_may", "A", ny(2024, 5, 1, 10))], {}, TR)
+    assert f.df.empty and f.meta["benchmark_truncated"] == []

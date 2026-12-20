@@ -23,7 +23,8 @@
     ``delisted_member="to_cash"`` (default), compounded up to its last observation in the window and
     held as cash afterwards (zero log return); with ``"exclude"`` it is left out. Open data usually
     lacks delisting returns, so the last observed price stands in for the exit price. Either way the
-    member is counted in ``meta["benchmark_truncated"]`` per (row date, window);
+    member is counted in ``meta["benchmark_truncated"]`` per (row date, window), for the pairs that end
+    up with at least one kept row;
   - a member with no observation at the window's start, or a missing value at its end while its series
     continues, is left out (missing data is not a delisting);
   - ``n_members`` is the point-in-time member count at ``d`` and ``n_universe_<w>`` the members used for
@@ -210,15 +211,15 @@ class PanelDesign:
 
     # --- membership ------------------------------------------------------------------------------
 
-    def _members(self, frame: SeriesFrame, system_knowledge: bool, d: date, decision: datetime) -> set[str]:
-        if system_knowledge:
-            top = frame.max_known_at()
-            known = frame.asof(top).df if top is not None else frame.df
-        else:
-            known = frame.asof(pd.Timestamp(decision) - _JUST_BEFORE).df
+    def _members(
+        self, versions: pd.DataFrame, system_knowledge: bool, d: date, decision: datetime
+    ) -> set[str]:
+        """Members at ``d``. ``versions`` is the universe table's rows sorted by ``known_at``."""
+        known = versions if system_knowledge else versions[versions["known_at"] < pd.Timestamp(decision)]
         known = known[(known["series_id"] == self.universe) & (known["valid_date"] <= d)]
         if known.empty:
             return set()
+        known = known.drop_duplicates(["entity", "valid_date"], keep="last")  # latest version of each
         latest = known.sort_values("valid_date", kind="stable").groupby("entity", sort=False).tail(1)
         return {str(e) for e, v in zip(latest["entity"], latest["value"], strict=True) if v > 0}
 
@@ -266,13 +267,14 @@ class PanelDesign:
         reader = SeriesReader(view, cal)
         usrc = self.universe_source or tr.source
         u_raw = reader.raw(usrc, self.universe)
+        u_versions = u_raw.df.sort_values("known_at", kind="stable")
         system_knowledge = f"{usrc}:{self.universe}" in view.ex_post_metadata
         p = _panel(reader.latest(tr.source, tr.series_id), tr.series_id, cal)
         n_grid = len(p.sessions)
 
         members_cache: dict[date, frozenset[str]] = {}
-        bench_cache: dict[tuple[date, str], tuple[float, int]] = {}
-        truncated: list[dict[str, Any]] = []
+        bench_cache: dict[tuple[date, str], tuple[float, int, int]] = {}
+        truncated: dict[tuple[date, str], int] = {}  # only pairs that end up with a kept row
 
         def benchmark(d: date, w: str, i: int, members: frozenset[str]) -> tuple[float, int]:
             key = (d, w)
@@ -284,9 +286,7 @@ class PanelDesign:
                     cut += was_cut
                     if np.isfinite(v):
                         vals.append(v)
-                if cut:
-                    truncated.append({"row_date": d.isoformat(), "window": w, "members": cut})
-                bench_cache[key] = (float(np.mean(vals)) if vals else np.nan, len(vals))
+                bench_cache[key] = (float(np.mean(vals)) if vals else np.nan, len(vals), cut)
             return bench_cache[key]
 
         drops = Drops()
@@ -303,7 +303,7 @@ class PanelDesign:
                 drops.add("edge", e.event_id)
                 continue
             if d not in members_cache:
-                members_cache[d] = frozenset(self._members(u_raw, system_knowledge, d, decision))
+                members_cache[d] = frozenset(self._members(u_versions, system_knowledge, d, decision))
             members = members_cache[d]
             entity = e.entity.value
             if self.require_member and entity not in members:
@@ -345,7 +345,7 @@ class PanelDesign:
 
             row: dict[str, Any] = {"n_members": len(members)}
             for w in self.windows:
-                bench, used = benchmark(d, w, i, members)
+                bench, used, _ = benchmark(d, w, i, members)
                 if used == 0:
                     reason = "universe_missing"
                     break
@@ -379,6 +379,10 @@ class PanelDesign:
             row.update(values)
             if diags:
                 diagnostics[e.event_id] = diags
+            for w in self.windows:
+                cut = bench_cache[(d, w)][2]
+                if cut:
+                    truncated[(d, w)] = cut
             out_rows.append(
                 {
                     "event_id": e.event_id,
@@ -409,7 +413,9 @@ class PanelDesign:
             "require_member": self.require_member,
             "delisted_member": self.delisted_member,
             "min_benchmark_coverage": self.min_benchmark_coverage,
-            "benchmark_truncated": truncated,
+            "benchmark_truncated": [
+                {"row_date": d.isoformat(), "window": w, "members": n} for (d, w), n in truncated.items()
+            ],
             "availability": {
                 "calendar": self.availability.calendar,
                 "cutoff_local": self.availability.cutoff_local.isoformat(),
