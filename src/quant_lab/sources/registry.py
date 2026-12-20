@@ -5,6 +5,10 @@ sources are never changed. Both act on observations only: documents (by ``known_
 tables (by ``known_at``, every version kept) and events (by ``event_known_at``: ``event_time``, or the
 later known_at of the document an event is derived from). System-knowledge tables
 pass through untouched.
+
+Vector sources also pass through both views unchanged. Vectors are a lookup keyed by ``chunk_id``, not
+observations with a clock: point-in-time filtering happens through the chunk ids that the truncated text
+source serves, so a point-in-time reader must look vectors up only by chunk ids it was served.
 """
 
 from __future__ import annotations
@@ -29,9 +33,10 @@ from quant_lab.sources.base import (
     SnapshotInput,
     TableRole,
     TextSource,
+    VectorSource,
     event_known_at,
 )
-from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, chunk_document
+from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, FileVectors, chunk_document
 
 __all__ = ["ENTRY_POINT_GROUP", "Catalog", "get_source", "register_source"]
 
@@ -65,6 +70,7 @@ def get_source(kind: str, name: str, **config: Any) -> Any:
 register_source("files", "documents", FileDocuments)
 register_source("files", "series", FileSeries)
 register_source("files", "events", FileEvents)
+register_source("files", "vectors", FileVectors)
 
 
 # --- views ------------------------------------------------------------------------------------
@@ -378,6 +384,10 @@ def _wrap(name: str, src: Any, text: Callable, market: Callable, events: Callabl
         return market(src)
     if isinstance(src, EventSource):
         return events(src)
+    if isinstance(src, VectorSource):
+        # A lookup keyed by chunk_id: point-in-time filtering happens through the chunk ids served by
+        # the truncated text source, so the vectors themselves pass through unchanged.
+        return src
     raise QuantLabError(
         "unsupported_source", f"source {name!r} has no point-in-time view yet ({type(src).__name__})"
     )
@@ -398,7 +408,12 @@ class Catalog:
         return self._sources[name]
 
     def truncated(self, t: datetime) -> Catalog:
-        """View known at ``t``: observations with ``known_at`` after ``t`` removed (events: ``event_known_at``)."""
+        """View known at ``t``: observations with ``known_at`` after ``t`` removed (events: ``event_known_at``).
+
+        Vector sources are returned unchanged: they are a lookup keyed by ``chunk_id``, and point-in-time
+        filtering happens through the chunk ids the truncated text source serves; readers must look
+        vectors up only by those served ids.
+        """
         t = ensure_utc(t, "t")
         return Catalog(
             {
@@ -420,7 +435,8 @@ class Catalog:
         values: half new versions of existing (entity, valid_date) keys, the rest new valid dates
         (backfills and later dates) for existing entities, the last one for a new entity. Each event type
         gets ``n`` new events, the first with ``event_time = t`` but ``attrs["known_at"]`` after ``t``.
-        System-knowledge tables are untouched.
+        System-knowledge tables and vector sources (a lookup keyed by ``chunk_id``, filtered through the
+        chunk ids the text sources serve) are untouched.
         """
         t = ensure_utc(t, "t")
         if n < 1:

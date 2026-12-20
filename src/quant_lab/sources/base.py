@@ -12,8 +12,9 @@ from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
 
-if TYPE_CHECKING:  # defined with the encoder cards (Task 7)
-    from quant_lab.encoders.card import EmbeddingSet, EncoderCard
+if TYPE_CHECKING:
+    from quant_lab.encode.cards import EncoderCard
+    from quant_lab.encode.store import EmbeddingSet
 
 __all__ = [
     "EVENT_KNOWN_AT_ATTR",
@@ -78,6 +79,8 @@ class TextSource(Source, Protocol):
 
 @runtime_checkable
 class VectorSource(Source, Protocol):
+    """Vectors keyed by ``chunk_id``, made by the encoder its card describes."""
+
     encoder: EncoderCard
 
     def load(self) -> EmbeddingSet: ...

@@ -1,4 +1,5 @@
-"""File sources: documents (JSONL), series (Parquet or CSV) and events (JSONL or derived from documents).
+"""File sources: documents (JSONL), series (Parquet or CSV), events (JSONL or derived from documents)
+and vectors (an embedding-set directory).
 
 Readers never drop a malformed row silently. Each row a reader refuses (naive time, ``released_at`` after
 ``known_at``, unknown ``date_precision``, missing field, duplicate id) is listed by ``problems()`` as
@@ -23,11 +24,13 @@ import yaml
 
 from quant_lab.data.records import Chunk, Document, EntityRef, Event, KnownAt, chunk_id_for
 from quant_lab.data.series import SeriesFrame
+from quant_lab.encode.cards import EncoderCard
+from quant_lab.encode.store import INDEX_FILE, META_FILE, VECTORS_FILE, EmbeddingSet, load_embedding_set
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import EVENT_KNOWN_AT_ATTR, SnapshotInput, TableRole
 
-__all__ = ["DATE_PRECISIONS", "FileDocuments", "FileEvents", "FileSeries"]
+__all__ = ["DATE_PRECISIONS", "FileDocuments", "FileEvents", "FileSeries", "FileVectors"]
 
 DATE_PRECISIONS = ("day", "month", "year", "undated", "placeholder")
 DOC_FIELDS = ("doc_id", "entity", "doc_type", "released_at", "known_at", "known_at_kind", "known_at_basis")
@@ -445,3 +448,34 @@ class FileEvents:
                 _max_time([e.event_time for e in self._events]),
             )
         ]
+
+
+class FileVectors:
+    """Vectors from a directory written by ``save_embedding_set`` (``vectors.npy``, ``index.parquet``,
+    ``meta.json`` with the encoder card).
+
+    The set is read and its hashes checked when the source is built: a missing directory is refused with
+    ``[source_not_found]``, a missing file or a hash difference with the ``load_embedding_set`` codes. A
+    set is all-or-nothing (its hashes cover every row), so it has no per-row ``problems()``.
+    ``load()`` returns the same set each time; its vectors are read-only.
+    """
+
+    def __init__(
+        self, directory: str | Path, *, name: str | None = None, licence: str = DEFAULT_LICENCE
+    ) -> None:
+        self._dir = Path(directory)
+        if not self._dir.is_dir():
+            raise QuantLabError("source_not_found", f"no directory at {self._dir.name!r}")
+        self._set = load_embedding_set(self._dir)
+        self.name = name or self._dir.name
+        self.licence = licence
+        self.encoder: EncoderCard = self._set.card
+
+    def load(self) -> EmbeddingSet:
+        return self._set
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        """One input per backing file (sorted by name); vectors carry no known_at."""
+        n_rows = len(self._set.chunk_ids)
+        rows = {INDEX_FILE: n_rows, META_FILE: 1, VECTORS_FILE: n_rows}
+        return [SnapshotInput(n, _sha256(_existing(self._dir / n)), rows[n], None) for n in sorted(rows)]

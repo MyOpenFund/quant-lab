@@ -14,8 +14,15 @@ from fixtures import DATA, T0, fixture
 from fixtures.make_fixtures import generate
 from quant_lab.data.records import EntityRef, Event
 from quant_lab.errors import LookAheadError, QuantLabError
-from quant_lab.sources.base import EventSource, MarketSource, SnapshotInput, TextSource, event_known_at
-from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries
+from quant_lab.sources.base import (
+    EventSource,
+    MarketSource,
+    SnapshotInput,
+    TextSource,
+    VectorSource,
+    event_known_at,
+)
+from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, FileVectors
 from quant_lab.sources.registry import Catalog, get_source, register_source
 
 SK = {"catalogue": "universe definition"}
@@ -32,6 +39,7 @@ ALL_FILE_SOURCES = [
     pytest.param(
         FileEvents(None, from_documents=FileDocuments(fixture("docs.jsonl"))), id="events-from-docs"
     ),
+    pytest.param(FileVectors(fixture("vectors/meta.json").parent), id="vectors"),
 ]
 
 
@@ -391,6 +399,8 @@ def test_registry_builtins_and_unknown():
     assert isinstance(d, FileDocuments)
     assert isinstance(get_source("files", "series", path=fixture("series.csv")), FileSeries)
     assert isinstance(get_source("files", "events", path=fixture("events.jsonl")), FileEvents)
+    vec_dir = fixture("vectors/meta.json").parent
+    assert isinstance(get_source("files", "vectors", directory=vec_dir), FileVectors)
     with pytest.raises(QuantLabError, match=r"^\[unknown_source\]"):
         get_source("files", "nope")
 
@@ -423,12 +433,14 @@ def test_register_source_and_entry_point_fallback(monkeypatch):
 
 def test_fixtures_regenerate_identically(tmp_path):
     written = generate(tmp_path)
-    assert sorted(p.name for p in written) == sorted(p.name for p in DATA.iterdir())
-    for p in written:
+    rel = sorted(str(p.relative_to(tmp_path)) for p in written)
+    assert rel == sorted(str(p.relative_to(DATA)) for p in DATA.rglob("*") if p.is_file())
+    for name in rel:
+        p, committed = tmp_path / name, DATA / name
         if p.suffix == ".parquet":  # footer names the pyarrow version: compare content
-            pd.testing.assert_frame_equal(pd.read_parquet(p), pd.read_parquet(DATA / p.name))
+            pd.testing.assert_frame_equal(pd.read_parquet(p), pd.read_parquet(committed))
         else:
-            assert filecmp.cmp(p, DATA / p.name, shallow=False), p.name
+            assert filecmp.cmp(p, committed, shallow=False), name
 
 
 def test_t0_is_aware():
@@ -594,3 +606,86 @@ def test_injected_events_include_one_known_after_its_time():
     assert all(event_known_at(e) > T0 for e in injected)
     assert check_source(f.get("e")) == []
     assert f.truncated(T0).get("e").events("meeting") == c.truncated(T0).get("e").events("meeting")
+
+
+# --- vector sources (Task 7) ----------------------------------------------------------------------
+
+
+def _vec_dir():
+    return fixture("vectors/meta.json").parent
+
+
+def test_file_vectors_satisfy_protocol_and_read_the_fixture():
+    v = FileVectors(_vec_dir())
+    assert isinstance(v, VectorSource)
+    assert not isinstance(v, (TextSource, MarketSource, EventSource))
+    es = v.load()
+    assert es.card == v.encoder and v.encoder.dim == es.vectors.shape[1]
+    docs_chunks = {c.chunk_id for c in FileDocuments(fixture("docs.jsonl")).chunks()}
+    assert set(es.chunk_ids) == docs_chunks
+
+
+def test_file_vectors_fingerprint_one_input_per_file(tmp_path):
+    fp = FileVectors(_vec_dir()).fingerprint()
+    assert [x.name for x in fp] == ["index.parquet", "meta.json", "vectors.npy"]
+    assert all(x.max_known_at is None for x in fp)
+    shutil.copytree(_vec_dir(), tmp_path / "v")
+    copy = FileVectors(tmp_path / "v")
+    assert copy.fingerprint() == fp
+    meta = tmp_path / "v" / "meta.json"
+    meta.write_text(meta.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert copy.fingerprint()[1].sha256 != fp[1].sha256
+
+
+def test_file_vectors_refuses_missing_or_tampered_sets(tmp_path):
+    with pytest.raises(QuantLabError, match=r"^\[source_not_found\]"):
+        FileVectors(tmp_path / "nope")
+    shutil.copytree(_vec_dir(), tmp_path / "v")
+    vec = np.load(tmp_path / "v" / "vectors.npy")
+    np.save(tmp_path / "v" / "vectors.npy", vec[::-1].copy())
+    with pytest.raises(QuantLabError, match=r"^\[embedding_mismatch\]"):
+        FileVectors(tmp_path / "v")
+
+
+def test_catalog_passes_vector_sources_through_views():
+    v = FileVectors(_vec_dir())
+    c = Catalog({"d": FileDocuments(fixture("docs.jsonl")), "v": v})
+    for view in (c.truncated(T0), c.with_future_rows(T0, 3)):
+        got = view.get("v").load()
+        assert np.array_equal(got.vectors, v.load().vectors) and got.chunk_ids == v.load().chunk_ids
+        assert view.get("v").encoder == v.encoder and check_source(view.get("v")) == []
+
+
+class _Vectors:
+    name = "fake"
+    licence = "MIT"
+
+    def __init__(self, es, encoder=None):
+        self._es = es
+        self.encoder = es.card if encoder is None else encoder
+
+    def load(self):
+        return self._es
+
+    def fingerprint(self):
+        return [SnapshotInput("v", "a" * 64, len(self._es.chunk_ids), None)]
+
+
+def test_contract_flags_broken_vector_sources():
+    from quant_lab.encode.store import EmbeddingSet
+
+    good = FileVectors(_vec_dir()).load()
+    raw = EmbeddingSet(good.vectors * 2.0, good.chunk_ids, good.text_sha256, good.card, {})
+    codes = {p.split(":")[0] for p in check_source(_Vectors(raw))}
+    assert "not_unit_norm" in codes
+    f64 = EmbeddingSet(good.vectors.astype(np.float64), good.chunk_ids, good.text_sha256, good.card, {})
+    assert "bad_dtype" in {p.split(":")[0] for p in check_source(_Vectors(f64))}
+    assert "missing_card" in {p.split(":")[0] for p in check_source(_Vectors(good, encoder="x"))}
+    other = _Vectors(good, encoder=replace_card(good.card))
+    assert "card_mismatch" in {p.split(":")[0] for p in check_source(other)}
+
+
+def replace_card(card):
+    from dataclasses import replace
+
+    return replace(card, revision=card.revision + "-other")

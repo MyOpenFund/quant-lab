@@ -17,6 +17,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
+from quant_lab.encode.cards import EncoderCard
+from quant_lab.encode.embed import text_sha256
+from quant_lab.encode.store import INDEX_FILE, META_FILE, VECTORS_FILE, EmbeddingSet, save_embedding_set
+from quant_lab.sources.files import FileDocuments
+
 SEED = 1
 OUT = Path(__file__).resolve().parent / "data"
 ENTITIES = ["E1", "E2", "E3"]
@@ -43,6 +48,17 @@ WORDS = [
     "energy",
 ]
 CATALOGUE_KNOWN = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+VECTOR_CARD = EncoderCard(
+    model_id="synthetic/fixture-encoder",
+    revision="fixture-1",
+    dim=8,
+    release_date=date(2024, 1, 1),
+    release_source="synthetic fixture",
+    training_cutoff=None,
+    cutoff_source=None,
+    licence="MIT",
+    prefixes={},
+)
 
 
 def _iso(dt: datetime) -> str:
@@ -217,6 +233,16 @@ def generate(out: Path = OUT) -> list[Path]:
             }
         )
     _write_jsonl(target("events.jsonl"), events)
+
+    # Vectors for the chunks of docs.jsonl, in the save_embedding_set format.
+    chunks = FileDocuments(out / "docs.jsonl").chunks()
+    vectors = rng.normal(size=(len(chunks), VECTOR_CARD.dim))
+    vec_dir = out / "vectors"
+    save_embedding_set(
+        EmbeddingSet(vectors, [c.chunk_id for c in chunks], [text_sha256(c.text) for c in chunks], VECTOR_CARD),
+        vec_dir,
+    )
+    written.extend(vec_dir / n for n in (INDEX_FILE, META_FILE, VECTORS_FILE))
     return written
 
 
