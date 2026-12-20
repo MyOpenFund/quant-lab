@@ -9,7 +9,7 @@ a declared, recorded study parameter, never a hidden constant.
 | Design | Method | Statistic (`estimate_statistic`) | Analytic p |
 |---|---|---|---|
 | event | `partial_spearman` | `partial_spearman_rho` | two-sided t with n − 2 − k degrees of freedom |
-| event | `ols_hac` | `ols_coefficient` (slope of the measure) | two-sided, Newey–West, normal by default |
+| event | `ols_hac` | `ols_coefficient` (slope of the measure) | two-sided Newey–West t, t(n − k) by default (`p_dist: normal` for the normal) |
 | event | `pesaran_timmermann` | `pt_statistic` | one-sided normal |
 | panel | `fama_macbeth` | `mean_period_slope` (rank regressions per period) | two-sided Newey–West t over periods, 6 lags, t(T − 1) |
 | panel | `quantile_sorts` | `spread` (top minus bottom quantile) | two-sided Newey–West t over periods; overlapping windows flagged |
@@ -34,7 +34,9 @@ Simulated true size of a nominal 5 % two-sided test (independent series, 6 lags,
 
 It is worse under positive autocorrelation. The analytic p therefore defaults to t(T − 1), and every
 result below 60 periods carries `analytic_p_oversized: true`, which the plain box and the report's
-limitations state. The analytic p is one leg of the decision rule, never a verdict on its own: the other
+limitations state. An event study's `ols_hac` test is treated the same way: its p defaults to t(n − k)
+and it is flagged below 60 events (its lags follow the rule of thumb, so the table is a guide, not its
+exact size). The analytic p is one leg of the decision rule, never a verdict on its own: the other
 leg is a null built by simulation.
 
 ## The random-text null

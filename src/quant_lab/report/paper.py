@@ -508,9 +508,10 @@ def _limitations(result: Result) -> str:
                      "pre-registered: it cannot confirm the hypothesis.")
     for t in result.tests:
         if t.analytic_p_oversized:
+            unit = "events" if t.method == "ols_hac" else "periods"
             items.append(
-                f"`analytic_p_oversized`: the analytic p of test {_code(t.test_id)} rests on {t.n} periods, fewer "
-                f"than {OVERSIZED_BELOW_PERIODS}; a Newey–West t over so few periods rejects too often (see the "
+                f"`analytic_p_oversized`: the analytic p of test {_code(t.test_id)} rests on {t.n} {unit}, fewer "
+                f"than {OVERSIZED_BELOW_PERIODS}; a Newey–West t over so few {unit} rejects too often (see the "
                 "size table in docs/INFERENCE.md), so the decision also requires the random-text null."
             )
     for t in _primary(result):

@@ -19,7 +19,8 @@
    ``[column_cost]`` warning) counts the rows removed from it by columns it does not use.
 4. **Tests.** Per test, the analytic estimate and p: event designs ``partial_spearman`` (rho),
    ``ols_hac`` (slope of the measure in ``y ~ 1 + measure + controls``, Newey–West, ``nw_lags`` or the
-   rule-of-thumb default, normal p unless ``p_dist``), ``pesaran_timmermann`` (statistic; ``actual`` is
+   rule-of-thumb default, Student's t p with ``n - k`` degrees of freedom unless ``p_dist``, as the panel
+   estimators; ``analytic_p_oversized`` below 60 rows, like their 60 periods), ``pesaran_timmermann`` (statistic; ``actual`` is
    the target, ``predicted`` the measure; one-sided p); panels ``fama_macbeth`` (rank slope, NW lags 6,
    ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
    names the statistic (``estimate_statistic``, ``ESTIMATE_STATISTIC``).
@@ -125,7 +126,7 @@ from quant_lab.stats import (
     rank_scaled,
     shift_placebo,
 )
-from quant_lab.stats._common import json_safe
+from quant_lab.stats._common import OVERSIZED_BELOW_PERIODS, json_safe
 from quant_lab.stats.placebo import exclusion_mask
 from quant_lab.study._build import (
     build_controls,
@@ -236,12 +237,13 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
     if test.method == "ols_hac":
         X = np.column_stack([np.ones(len(df)), df[m].to_numpy(float), *(df[c].to_numpy(float) for c in cs)])
         try:
-            r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, p_dist=test.p_dist or "normal")
+            r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, p_dist=test.p_dist or "t")
         except QuantLabError as e:
             if e.code not in ("too_few_observations", "singular_design", "invalid_lags"):
                 raise
             return Analytic(nan, nan, 0, {"reason": e.code})
-        return Analytic(float(r.params[1]), float(r.p[1]), r.n, r.to_dict(), None, r.lags, r.p_dist)
+        oversized = r.n < OVERSIZED_BELOW_PERIODS
+        return Analytic(float(r.params[1]), float(r.p[1]), r.n, r.to_dict(), oversized, r.lags, r.p_dist)
     if test.method == "pesaran_timmermann":
         r = pesaran_timmermann(df[y].to_numpy(float), df[m].to_numpy(float))
         return Analytic(r.stat, r.p, r.n, r.to_dict())
@@ -1105,8 +1107,9 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                     f"{s.unit} (inference needs {s.min_post})."
                 )
         if r.analytic_p_oversized:
+            unit = "events" if r.method == "ols_hac" else "periods"
             dns.append(
-                f"Test {r.test_id} rests on {r.n} periods; with so few, the standard test finds effects too "
+                f"Test {r.test_id} rests on {r.n} {unit}; with so few, the standard test finds effects too "
                 "often, so the decision also needs the comparison with random text."
             )
     dns += caveats

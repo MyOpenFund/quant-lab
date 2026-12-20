@@ -887,7 +887,7 @@ def test_diagnostics_reach_graph_summaries_anchors_and_selector_records(tmp_path
     }
     assert any("warning" in c for c in r.selector_completions)
     t = {x.test_id: x for x in r.tests}
-    assert t["t_d"].lags_used is not None and t["t_d"].p_dist == "normal" and t["t_d"].p_fl is not None
+    assert t["t_d"].lags_used is not None and t["t_d"].p_dist == "t" and t["t_d"].p_fl is not None
     assert t["t_pt"].freedman_lane["reason"] == "not_applicable" and t["t_pt"].p_fl is None
     assert t["t_pt"].estimate is not None and t["t_pt"].p_placebo is not None
     assert t["t_d"].encoder_split is None and r.disclosure.startswith("No test uses an encoder")
@@ -1262,3 +1262,20 @@ def test_a_contradicting_robustness_leg_caps_a_yes_at_moderate(result, leg):
     assert box.answer == "yes"  # the decision rule is unchanged
     assert box.confidence.startswith("moderate")
     assert any(want in s and "t_emb" in s for s in box.does_not_show)
+
+
+# --- final review: ols_hac's analytic p on few rows -----------------------------------------------
+
+
+def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path):
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[1]["method"] = "ols_hac"
+    tests[1]["primary"] = True  # the plain box speaks of primary tests
+    r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.n < 60 and t.analytic_p_oversized is True and t.p_dist == "t"
+    tests[1]["p_dist"] = "normal"  # a declared choice is kept
+    r = run_study(study_with(tests=tests), CAT, tmp_path / "normal", label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.p_dist == "normal" and t.analytic_p_oversized is True
+    assert any("rests on" in s and "events" in s and "t_terms" in s for s in r.plain.does_not_show)
