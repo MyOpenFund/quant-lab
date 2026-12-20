@@ -5,7 +5,11 @@ from quant_lab.graph.audit import VERTEX_MIN_DEGREE_QUANTILE, audit_picks
 from quant_lab.graph.bridges import bridge_count, bridge_similarity
 from quant_lab.graph.build import Graph, build_graph, compare_rules, mutual_knn_rowwise
 from quant_lab.graph.filtration import betti0_curve, betti0_distance, h0_heights
-from quant_lab.graph.reference_selectors import REFERENCE_SELECTORS, select_reference
+from quant_lab.graph.reference_selectors import (
+    REFERENCE_SELECTORS,
+    select_reference,
+    select_reference_details,
+)
 from quant_lab.graph.residual import graph_residual
 from quant_lab.graph.rule import GraphRule
 from quant_lab.graph.spectral import laplacian_spectrum, normalized_laplacian, spectral_distance
@@ -39,6 +43,7 @@ __all__ = [
     "mutual_knn_rowwise",
     "normalized_laplacian",
     "select_reference",
+    "select_reference_details",
     "spectral_distance",
     "subspace_novelty",
 ]

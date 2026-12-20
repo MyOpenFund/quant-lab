@@ -8,7 +8,7 @@ import warnings
 
 import numpy as np
 import pytest
-from eigenmind.coverage import build_gaussian_kernel
+from eigenmind.coverage import build_gaussian_kernel, diverse_coverage
 from eigenmind.graph_construction import cosine_matrix
 from eigenmind.selection_baselines import facility_location, farthest_first, kdpp_greedy, mmr
 
@@ -16,7 +16,14 @@ import quant_lab.graph.audit as audit_mod
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.graph.audit import VERTEX_MIN_DEGREE_QUANTILE, audit_picks
 from quant_lab.graph.build import build_graph
-from quant_lab.graph.reference_selectors import REFERENCE_SELECTORS, select_reference
+from quant_lab.graph.reference_selectors import (
+    COMPLETION_RULE,
+    MMR_LAMBDA,
+    REFERENCE_SELECTORS,
+    coverage_kernel,
+    select_reference,
+    select_reference_details,
+)
 from quant_lab.graph.rule import GraphRule
 from quant_lab.graph.stability import (
     AUDIT_ONLY_FLOOR,
@@ -139,17 +146,25 @@ def test_constant_scores_are_nan_draws():
 
 
 def test_partial_nan_draws_use_nanmean():
-    calls = {"n": 0}
+    """Rows 0 and 1 are marked (0 above 1); fn picks the highest marked row. Full set: {0}. A draw with
+    row 0 scores 1, one with row 1 only scores 0 ({1} against the empty restriction), one with neither is
+    NaN (empty against empty). Counts are replayed from the same generator."""
+    V = rand_unit(10)
+    V[0, 0], V[1, 0] = 7.0, 6.0
 
     def fn(X):
-        calls["n"] += 1
-        return set() if calls["n"] == 2 else {0}
+        return {int(np.argmax(X[:, 0]))} if X[:, 0].max() > 5 else set()
 
-    d = bootstrap_stability_details(fn, rand_unit(20), rng=np.random.default_rng(0), B=3)
-    # call 1 is the full set ({0}); call 2 the first draw (empty set vs {0} if row 0 kept, else vs empty)
-    assert d["draws"] == 3
-    assert d["nan_draws"] + sum(not math.isnan(x) for x in d["scores"]) == 3
-    assert not math.isnan(d["value"])
+    d = bootstrap_stability_details(fn, V, rng=np.random.default_rng(0), B=20, frac=0.5)
+    replay = np.random.default_rng(0)
+    kept = [set(np.sort(replay.choice(10, size=5, replace=False)).tolist()) for _ in range(20)]
+    ones = sum(0 in k for k in kept)
+    zeros = sum(0 not in k and 1 in k for k in kept)
+    nans = sum(0 not in k and 1 not in k for k in kept)
+    assert (ones, zeros, nans) == (5, 5, 10)  # a real mix
+    assert d["nan_draws"] == nans
+    assert d["value"] == ones / (ones + zeros) == 0.5
+    assert [x for x in d["scores"] if not math.isnan(x)].count(0.0) == zeros
 
 
 def test_stability_is_reproducible_with_the_same_generator():
@@ -233,8 +248,6 @@ def test_selectors_match_eigenmind_directly():
     np.testing.assert_array_equal(select_reference("facility_location", C, 8), facility_location(C, 8))
     np.testing.assert_array_equal(select_reference("kdpp_greedy", C, 8), kdpp_greedy(C, 8))
     np.testing.assert_array_equal(select_reference("farthest_first", C, 8), farthest_first(C, 8))
-    from eigenmind.coverage import diverse_coverage
-
     K = build_gaussian_kernel(U)
     expected = diverse_coverage(K, 8, rel)["indices"]
     np.testing.assert_array_equal(select_reference("diverse_coverage", C, 8, relevance=rel), expected)
@@ -268,9 +281,81 @@ def test_rank_deficient_kdpp_is_completed_with_a_warning():
 
 def test_zero_relevance_duplicates_complete_diverse_coverage():
     C = np.kron(np.eye(2), np.ones((5, 5)))  # two points, five exact copies each, orthogonal
-    with pytest.warns(QuantLabWarning, match=r"\[selector_completed\]"):
-        idx = select_reference("diverse_coverage", C, 4, relevance=np.zeros(10))
-    assert len(set(idx.tolist())) == 4
+    native = diverse_coverage(coverage_kernel(C), 4, np.zeros(10))["indices"]
+    assert len(native) == 2
+    with pytest.warns(QuantLabWarning, match=r"^\[selector_completed\] .* 2 indices completed"):
+        d = select_reference_details("diverse_coverage", C, 4, relevance=np.zeros(10))
+    assert (d["native"], d["completed"]) == (2, 2)
+    assert d["indices"][:2] == native and len(set(d["indices"])) == 4
+
+
+def test_kdpp_completion_is_disclosed_in_the_details():
+    """100 vectors in dimension 8: kdpp_greedy stops at 8 picks; 2 are completed and disclosed."""
+    C = cos(rand_unit(100, dim=8))
+    native = kdpp_greedy(C, 10)
+    assert len(native) == 8
+    with pytest.warns(QuantLabWarning, match=r"^\[selector_completed\] .* 2 indices completed"):
+        d = select_reference_details("kdpp_greedy", C, 10)
+    json.dumps(d, allow_nan=False)
+    assert d["selector"] == "kdpp_greedy"
+    assert (d["native"], d["completed"]) == (8, 2)
+    assert d["indices"][:8] == native and len(set(d["indices"])) == 10
+    assert d["completion_rule"] == COMPLETION_RULE
+    with pytest.warns(QuantLabWarning):
+        np.testing.assert_array_equal(select_reference("kdpp_greedy", C, 10), d["indices"])
+
+
+def test_details_without_completion():
+    C = cos(rand_unit(40, seed=2))
+    d = select_reference_details("farthest_first", C, 5)
+    assert (d["native"], d["completed"]) == (5, 0)
+    assert d["params"] == {"start": 0}
+
+
+def test_selector_parameters_pass_through():
+    U = rand_unit(50, seed=6)
+    C = cos(U)
+    rel = np.random.default_rng(1).uniform(0.1, 1.0, 50)
+    np.testing.assert_array_equal(
+        select_reference("mmr", C, 6, relevance=rel, mmr_lambda=0.9), mmr(rel, C, 6, lam=0.9)
+    )
+    np.testing.assert_array_equal(
+        select_reference("farthest_first", C, 6, farthest_first_start=7), farthest_first(C, 6, start=7)
+    )
+    expected = diverse_coverage(build_gaussian_kernel(U, bandwidth=0.3), 6, rel, relevance_weight=1.0)[
+        "indices"
+    ]
+    got = select_reference_details(
+        "diverse_coverage", C, 6, relevance=rel, coverage_bandwidth=0.3, coverage_relevance_weight=1.0
+    )
+    assert got["indices"] == expected
+    assert got["params"] == {"bandwidth": 0.3, "relevance_weight": 1.0}
+    assert select_reference_details("mmr", C, 6, relevance=rel)["params"] == {"lambda": MMR_LAMBDA}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"mmr_lambda": 1.5},
+        {"mmr_lambda": float("nan")},
+        {"coverage_bandwidth": 0.0},
+        {"coverage_bandwidth": "x"},
+        {"coverage_relevance_weight": -0.1},
+        {"farthest_first_start": 10},
+        {"farthest_first_start": 1.0},
+        {"farthest_first_start": True},
+    ],
+)
+def test_bad_selector_parameters_are_coded(kwargs):
+    with pytest.raises(QuantLabError, match=r"^\[bad_selector_param\]"):
+        select_reference("farthest_first", cos(rand_unit(10)), 3, **kwargs)
+
+
+def test_mmr_with_uniform_relevance_equals_farthest_first():
+    C = cos(rand_unit(60, seed=8))
+    np.testing.assert_array_equal(
+        select_reference("mmr", C, 10, relevance=np.ones(60)), select_reference("farthest_first", C, 10)
+    )
 
 
 def test_unknown_selector_is_coded():
