@@ -14,9 +14,11 @@
   "device": "unspecified",
   "dim": 8,
   "dtype": "float32",
+  "format": "quant-lab/embeddings/v1",
   "hashes": {
     "card": "3b991a1702740ea6be57193af059e57757ef983935d43ec3c368cfd62405edc0",
     "index": "6aa13ae169f49a503d83a7f5e5130ab12296d97139b76e2670d0922160369971",
+    "payload": "2a34575f4afe2dc87d417f81bbafabb7c9c4e9c5dde703810bc0b65ce420e5e7",
     "vectors": "60e3217df069f25f278a414696a95f2997d1c3891ca92027bfc54a0c983c584c"
   },
   "meta": {},

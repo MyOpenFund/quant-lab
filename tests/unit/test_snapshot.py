@@ -91,7 +91,7 @@ def test_manifest_round_trip_without_absolute_paths(work, tmp_path):
     text = (out / "manifest.json").read_text(encoding="utf-8")
     assert str(tmp_path) not in text and str(DATA) not in text
     body = json.loads(text)
-    assert set(body) == {"snapshot_id", "created_at", "inputs"}
+    assert set(body) == {"format", "snapshot_id", "created_at", "inputs"}
     back = read_snapshot(out)
     assert isinstance(back, DataSnapshot) and back == snap
     verify_snapshot(back, catalog(work))
@@ -149,3 +149,21 @@ def test_committed_fixture_unchanged_by_these_tests():
     # Guard: the fixtures directory has the vector set and nothing written by the snapshot tests.
     assert not (DATA / "manifest.json").exists()
     assert fixture("vectors/meta.json").is_file()
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", [None, "quant-lab/snapshot/v0"])
+def test_manifest_format_id_required(work, tmp_path, fmt):
+    out = tmp_path / "snap"
+    create_snapshot(catalog(work), out)
+    body = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert body["format"] == "quant-lab/snapshot/v1"
+    if fmt is None:
+        del body["format"]
+    else:
+        body["format"] = fmt
+    (out / "manifest.json").write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(QuantLabError, match=r"^\[bad_format\]"):
+        read_snapshot(out)

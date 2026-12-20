@@ -18,9 +18,10 @@ from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import SnapshotInput
 
-__all__ = ["MANIFEST_FILE", "DataSnapshot", "create_snapshot", "read_snapshot", "verify_snapshot"]
+__all__ = ["FORMAT", "MANIFEST_FILE", "DataSnapshot", "create_snapshot", "read_snapshot", "verify_snapshot"]
 
 MANIFEST_FILE = "manifest.json"
+FORMAT = "quant-lab/snapshot/v1"
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ def create_snapshot(catalog: Any, out_dir: str | Path) -> DataSnapshot:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     body = {
+        "format": FORMAT,
         "snapshot_id": snap.snapshot_id,
         "created_at": snap.created_at.isoformat(),
         "inputs": [_input_dict(i) for i in snap.inputs],
@@ -97,16 +99,25 @@ def create_snapshot(catalog: Any, out_dir: str | Path) -> DataSnapshot:
 
 
 def read_snapshot(out_dir: str | Path) -> DataSnapshot:
-    """Read ``manifest.json`` back; a manifest whose id does not match its inputs → ``[snapshot_mismatch]``."""
+    """Read ``manifest.json`` back.
+
+    A format other than ``quant-lab/snapshot/v1`` → ``[bad_format]``; an id that does not match the inputs
+    → ``[snapshot_mismatch]``.
+    """
     path = Path(out_dir) / MANIFEST_FILE
     if not path.is_file():
         raise QuantLabError("snapshot_not_found", f"no {MANIFEST_FILE} in {Path(out_dir).name!r}")
     try:
         body = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(body, dict) or body.get("format") != FORMAT:
+            got = body.get("format") if isinstance(body, dict) else None
+            raise QuantLabError("bad_format", f"{MANIFEST_FILE} format {got!r}, expected {FORMAT!r}")
         inputs = [_input_from(d) for d in body["inputs"]]
         snap = DataSnapshot(body["snapshot_id"], datetime.fromisoformat(body["created_at"]), inputs)
-    except (ValueError, KeyError, TypeError) as e:
-        raise QuantLabError("bad_snapshot", f"cannot read {MANIFEST_FILE}: {e!r}") from e
+    except QuantLabError:
+        raise
+    except Exception as e:
+        raise QuantLabError("bad_snapshot", f"cannot read {MANIFEST_FILE} ({type(e).__name__})") from e
     if _snapshot_id(snap.inputs) != snap.snapshot_id:
         raise QuantLabError("snapshot_mismatch", "manifest inputs do not match its snapshot_id")
     return snap

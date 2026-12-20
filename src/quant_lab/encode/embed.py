@@ -36,12 +36,20 @@ def text_sha256(text: str) -> str:
 def embed(
     chunks: Sequence[Chunk], card: EncoderCard, encoder: Encoder, *, role: str = DEFAULT_ROLE
 ) -> EmbeddingSet:
-    """Encode each chunk's text, prefixed with ``card.prefixes[role]`` (empty when absent).
+    """Encode each chunk's text, prefixed with ``card.prefixes[role]``.
+
+    A card with prefixes must have one for ``role`` (``[unknown_role]``: a missing or misspelt role would
+    otherwise silently encode without the model's prefix); a card without prefixes uses none.
 
     ``text_sha256`` hashes the chunk text without the prefix. The encoder must return one row of width
     ``card.dim`` per text (``[encoder_mismatch]``). Vectors come back float32 unit norm; ``meta`` records
     the prefix, its role and the encoder's ``device`` attribute (``"unspecified"`` when it has none).
     """
+    if card.prefixes and role not in card.prefixes:
+        raise QuantLabError(
+            "unknown_role",
+            f"encoder card {card.model_id!r} has prefixes for {sorted(card.prefixes)}, not {role!r}",
+        )
     prefix = card.prefixes.get(role, "")
     texts = [prefix + c.text for c in chunks]
     if texts:

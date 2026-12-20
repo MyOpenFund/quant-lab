@@ -157,7 +157,7 @@ def test_meta_records_card_revision_prefix_device_dtype_hashes(tmp_path, es):
     assert meta["card"] == card().to_dict() and meta["card_hash"] == card().card_hash
     assert meta["revision"] == "rev1" and meta["prefix"] == "passage: "
     assert meta["device"] == "cpu" and meta["dtype"] == "float32"
-    assert set(meta["hashes"]) == {"vectors", "index", "card"}
+    assert set(meta["hashes"]) == {"vectors", "index", "card", "payload"}
     assert meta["rows"] == 5 and meta["dim"] == DIM
     assert str(tmp_path) not in (tmp_path / "meta.json").read_text(encoding="utf-8")
     assert load_embedding_set(tmp_path).meta == es.meta
@@ -255,3 +255,117 @@ def test_sentence_transformer_encoder_needs_the_extra(monkeypatch):
 def test_card_replace_keeps_validation():
     with pytest.raises(QuantLabError, match=r"^\[bad_card\]"):
         replace(card(), dim=-1)
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+
+def _saved(tmp_path, es):
+    save_embedding_set(es, tmp_path)
+    return tmp_path
+
+
+def _meta(d):
+    return json.loads((d / "meta.json").read_text(encoding="utf-8"))
+
+
+def _write_meta(d, meta):
+    (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def _assert_clean_mismatch(d, code="embedding_mismatch"):
+    with pytest.raises(QuantLabError, match=rf"^\[{code}\]") as e:
+        load_embedding_set(d)
+    assert str(d.parent) not in str(e.value)  # no host path
+    return str(e.value)
+
+
+def test_truncated_vectors_file_is_a_coded_error(tmp_path, es):
+    d = _saved(tmp_path, es)
+    (d / "vectors.npy").write_bytes(b"")
+    _assert_clean_mismatch(d)
+    (d / "vectors.npy").write_bytes(b"\x93NUMPY\x01\x00")
+    _assert_clean_mismatch(d)
+
+
+def test_corrupt_index_is_a_coded_error_without_library_text(tmp_path, es):
+    d = _saved(tmp_path, es)
+    (d / "index.parquet").write_bytes(b"not parquet")
+    msg = _assert_clean_mismatch(d)
+    assert "Parquet input source" not in msg and "index.parquet" in msg
+
+
+@pytest.mark.parametrize("hashes", [[], "x", None, 3])
+def test_non_object_hashes_is_a_coded_error(tmp_path, es, hashes):
+    d = _saved(tmp_path, es)
+    meta = _meta(d)
+    meta["hashes"] = hashes
+    _write_meta(d, meta)
+    _assert_clean_mismatch(d)
+
+
+def test_corrupt_meta_json_is_a_coded_error(tmp_path, es):
+    d = _saved(tmp_path, es)
+    (d / "meta.json").write_text("{not json", encoding="utf-8")
+    _assert_clean_mismatch(d)
+    (d / "meta.json").write_text("[]", encoding="utf-8")
+    _assert_clean_mismatch(d)
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("revision", "rev9"),
+        ("prefix", "other: "),
+        ("device", "gpu"),
+        ("dtype", "float64"),
+        ("meta", {"prefix": "other: "}),
+        ("extra", 1),
+    ],
+)
+def test_any_meta_edit_is_detected(tmp_path, es, key, value):
+    d = _saved(tmp_path, es)
+    meta = _meta(d)
+    meta[key] = value
+    _write_meta(d, meta)
+    _assert_clean_mismatch(d)
+
+
+def test_tampered_text_hash_detected(tmp_path, es):
+    d = _saved(tmp_path, es)
+    idx = pd.read_parquet(d / "index.parquet")
+    idx.loc[0, "text_sha256"] = "0" * 64
+    idx.to_parquet(d / "index.parquet", index=False)
+    _assert_clean_mismatch(d)
+
+
+@pytest.mark.parametrize("fmt", [None, "quant-lab/embeddings/v0", 1])
+def test_meta_format_id_required(tmp_path, es, fmt):
+    d = _saved(tmp_path, es)
+    assert _meta(d)["format"] == "quant-lab/embeddings/v1"
+    meta = _meta(d)
+    if fmt is None:
+        del meta["format"]
+    else:
+        meta["format"] = fmt
+    _write_meta(d, meta)
+    _assert_clean_mismatch(d, code="bad_format")
+
+
+def test_embedding_set_is_frozen(es):
+    from dataclasses import FrozenInstanceError
+
+    with pytest.raises(FrozenInstanceError):
+        es.card = card(revision="other")
+    with pytest.raises(FrozenInstanceError):
+        es.chunk_ids = []
+
+
+def test_embed_refuses_a_role_the_card_lacks():
+    with pytest.raises(QuantLabError, match=r"^\[unknown_role\]"):
+        embed(chunks(1), card(prefixes={"passage": "p: ", "query": "q: "}), FakeEncoder())
+    with pytest.raises(QuantLabError, match=r"^\[unknown_role\]"):
+        embed(chunks(1), card(), FakeEncoder(), role="qurey")
+    enc = FakeEncoder()
+    embed(chunks(1), card(prefixes={}), enc, role="anything")
+    assert enc.seen == ["paragraph number 0"]
