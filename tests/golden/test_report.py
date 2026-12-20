@@ -153,13 +153,13 @@ def test_generated_plain_box_is_free_of_jargon(example):
                                  "{{ tests.t_emb.estimate | round(2) }}", "{% if plain %}x{% endif %}",
                                  "{{ tests[0] }}", "{{ range(3) }}"])
 def test_placeholders_hold_no_literal_or_expression(bad):
-    assert any("placeholders only name result fields" in i for i in lint_narrative(f"Value {bad}."))
+    assert lint_narrative(f"Value {bad}.")
     with pytest.raises(QuantLabError, match=r"^\[narrative_lint\]"):
         render_report(golden("event_synthetic"), f"## Results\n\nValue {bad}.\n")
 
 
 def test_placeholders_that_name_fields_pass():
-    text = "{{ tests.t_emb.estimate | num }} {{ tests['t_emb'].n }} {{ plain.answer }}"
+    text = "{{ tests.t_emb.estimate | num }} {{ tests.t_emb.n }} {{ plain.answer }}"
     assert lint_narrative(text) == []
 
 
@@ -234,6 +234,50 @@ def test_a_failing_placeholder_is_a_coded_error(monkeypatch):
     monkeypatch.setattr(paper, "num", boom)
     with pytest.raises(QuantLabError, match=r"^\[bad_placeholder\]"):
         render_report(golden("event_synthetic"), "## Results\n\n{{ tests.t_emb.estimate | num }}\n")
+
+
+# --- fix round 3: the restricted placeholder grammar ---------------------------------------------------
+
+F = "{{ tests.t_emb.null_draws }}"
+EST = "{{ tests.t_emb.estimate | num }}"
+REVIEW_ROWS = [
+    "0. {{- tests.t_emb.null_draws }}", "0.\n{{- tests.t_emb.null_draws }}", "5 {{- tests.t_emb.null_draws }}",
+    "{{ tests.t_emb.null_draws -}} 5", "{{ tests.t_emb.null_draws -}} . {{- tests.t_emb.null_draws }}",
+    f"{F}{F}", f"1e{F}", f"{EST}e5", f"-{EST}", f"0.<!-- -->{F}", f"0.**{F}**", f"0._{F}_", f"0.\\{F}",
+    f"`0.`{F}", f"0.&#8203;{F}", f"0.\u200b{F}", "{{ 0.99 }}",
+]
+
+
+@pytest.mark.parametrize("bad", REVIEW_ROWS)
+def test_review_rows_are_refused_by_the_lint_and_the_renderer(bad):
+    assert lint_narrative(f"Value {bad} here.")
+    with pytest.raises(QuantLabError, match=r"^\[(narrative_lint|bad_placeholder)\]"):
+        render_report(golden("event_synthetic"), f"## Results\n\nValue {bad} here.\n")
+
+
+@pytest.mark.parametrize("bad, code", [
+    ("{{ tests.t_emb.n.denominator }}", "bad_placeholder"), ("{{ tests.t_emb.estimate.imag }}", "bad_placeholder"),
+    ("{{ tests | num }}", "bad_placeholder"), ("{{ tests }}", "bad_placeholder"),
+    ("{{ tests.t_emb.method | num }}", "bad_placeholder"), ("{{ tests.t_emb.primary | num }}", "bad_placeholder"),
+    ("{{ range }}", "bad_placeholder"), ("{{ lipsum }}", "bad_placeholder"),
+    ("{{ result.tests.5.n }}", "bad_placeholder"),
+])
+def test_paths_follow_keys_and_indices_to_single_values(bad, code):
+    assert lint_narrative(f"Value {bad} here.") == []  # grammatical: the renderer refuses it
+    with pytest.raises(QuantLabError, match=rf"^\[{code}\]"):
+        render_report(golden("event_synthetic"), f"## Results\n\nValue {bad} here.\n")
+
+
+def test_grammatical_placeholders_render():
+    md = render_report(golden("event_synthetic"), "## Results\n\nN {{ result.tests.0.n }}, test "
+                       "{{ tests.t_emb.method }}, p {{ tests.t_emb.p_null | num }} ({{ tests.t_emb.p_null | pct }}).\n")
+    assert "N 59, test partial_spearman, p 0.004975 (0.5 %)." in section(md, "Results")
+
+
+@pytest.mark.parametrize("ok", [f"It is {EST}.", f"It is {EST}, then {F} draws.", f"({EST})", f"**{EST}**",
+                                f"{F} and {F}", f"{EST}; next"])
+def test_sentence_punctuation_and_emphasis_next_to_a_placeholder_pass(ok):
+    assert lint_narrative(ok) == []
 
 
 # --- narrative -------------------------------------------------------------------------------------

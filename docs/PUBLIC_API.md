@@ -70,7 +70,7 @@ which is what lets the random-text null rerun it on noise. `quant_lab.measures` 
 | Name | What it is |
 |---|---|
 | `write_report`, `render_report` | The academic report, a pure function of a result and an optional narrative; it opens with the plain-language box. |
-| `lint_narrative` | Flags hand-typed decimals, and jargon in plain-language sections. |
+| `lint_narrative` | Flags hand-typed numbers, placeholders outside the narrative grammar (`{{ dotted.path }}`, with an optional `num` or `pct` filter) or glued to digits, hiding places, and jargon in plain-language sections. |
 
 `quant_lab.report` also exports `lint_markdown` (a whole document, plain parts as plain sections),
 `methods_markdown` (the measures section of METHODS.md), `JARGON`, `NARRATIVE_SECTIONS` and `REPORT_FILE`.

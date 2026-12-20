@@ -13,21 +13,27 @@
   (``Freedman–Lane``, ``Freedman-Lane``, ``freedman lane``). A plain-language section is read by people
   who are not statisticians; the technical sections may use these words.
 
-- **placeholders that are not names**: a placeholder may only name a result field (names, attributes,
-  string-keyed items, filters without arguments: ``{{ tests.t1.estimate | num }}``); a literal number or
-  string (``{{ 0.99 }}``, ``{{ '0.42' }}``), arithmetic, a call or a ``{% ... %}`` statement would let a
-  typed value through, so it is a finding (the Jinja syntax tree of each placeholder is checked);
-- **filters and comments**: only the report's ``num`` and ``pct`` filters (``ALLOWED_FILTERS``) are
-  allowed (a built-in such as ``reverse`` or ``filesizeformat`` would rewrite a number); ``{# ... #}``
-  comments are refused (they render as nothing and could glue typed digits together);
-- **the rendered shape**: the decimal checks also run on the text as it will render, with every
-  placeholder's output replaced by a non-digit marker and comments and statements removed, and a digit
-  or a point glued to a placeholder (``0.{{ x }}``, ``{{ x }}.{{ y }}``, ``{{ x }}5``) is a finding;
+- **the placeholder grammar**: a placeholder is exactly ``{{ dotted.path }}``, ``{{ dotted.path | num }}``
+  or ``{{ dotted.path | pct }}`` (``PLACEHOLDER``; spaces inside the braces only). Anything else between
+  ``{{ }}`` (a literal, an operator, a call, another filter, whitespace-control dashes) and any
+  ``{% %}`` or ``{# #}`` is a finding; the report substitutes placeholders with its own small parser,
+  not a template engine;
+- **adjacency**: after Markdown emphasis and code markers (``*``, ``_``, ``~``, backticks) are removed, a
+  placeholder may not touch a digit, a sign, a point or comma that continues a number (sentence punctuation
+  followed by a space or the end of the line is fine), a percent sign, an exponent (``e5``) or another
+  placeholder (``{{ x }}{{ y }}``; whitespace between two is fine);
+- **hiding places**, refused anywhere: HTML comments (except the README's ``<!-- plain:start -->`` and
+  ``<!-- plain:end -->`` markers), a backslash before a placeholder, zero-width characters and numeric
+  character entities (``&#8203;``);
 - decimal commas (``0,21``; thousands such as ``1,000`` are allowed) and scientific notation (``1e-3``)
   count as hand-typed decimals.
 
-Skipped before the source-level matching: ``{{ ... }}``, ``{% ... %}`` and ``{# ... #}``, inline code
-(```` `...` ````), fenced code blocks and HTML comments.
+Skipped before the decimal and jargon matching: placeholders and other ``{{ }}``, ``{% %}``, ``{# #}``
+tags (checked by the grammar above), inline code (```` `...` ````), fenced code blocks and HTML comments.
+
+This lint guards against honest mistakes (a number copied into prose that can drift from the result),
+not against a determined forger, who can always edit the rendered report. What the report computes itself
+(the plain box, every table, limitation and disclosure) comes from the result only.
 
 ``lint_markdown(text) -> list[str]`` lints a whole Markdown document: the plain-language parts (under a
 ``## Plain summary`` heading, up to the next level-two heading, and between ``<!-- plain:start -->`` and
@@ -39,10 +45,7 @@ from __future__ import annotations
 
 import re
 
-import jinja2
-from jinja2 import nodes
-
-__all__ = ["ALLOWED_FILTERS", "JARGON", "PLAIN_HEADING", "lint_markdown", "lint_narrative"]
+__all__ = ["ALLOWED_FILTERS", "JARGON", "PLACEHOLDER", "PLAIN_HEADING", "lint_markdown", "lint_narrative"]
 
 JARGON: tuple[str, ...] = (
     # required: method names and terms a non-specialist cannot read
@@ -140,38 +143,61 @@ def _lint_lines(lines: list[tuple[int, str]], plain: bool) -> list[str]:
     return issues
 
 
-_PARSER = jinja2.Environment()
 ALLOWED_FILTERS = ("num", "pct")
 """The only filters a narrative placeholder may use (the report's number formatters)."""
+_NAME = r"[A-Za-z_][A-Za-z0-9_\-]*"
+PLACEHOLDER = re.compile(
+    rf"\{{\{{ *(?P<path>{_NAME}(?:\.(?:{_NAME}|\d+))*) *(?:\| *(?P<filter>num|pct) *)?\}}\}}"
+)
+"""The narrative placeholder grammar: ``{{ dotted.path }}``, ``{{ dotted.path | num }}`` or
+``{{ dotted.path | pct }}``, spaces allowed inside the braces only. A path segment is a mapping key of the
+dumped result (a name: a letter or underscore first) or an integer list index (not first)."""
+_ANY_TAG = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}|\{\{|\}\}|\{%|%\}|\{#|#\}", re.DOTALL)
 MARK = "\ue000"
-"""Stands for a placeholder's output in the rendered-shape check (a non-digit, non-point character)."""
-_GLUED = re.compile(rf"[\d.,]{MARK}|{MARK}[\d]|{MARK}[.,][\d{MARK}]")
+_EMPHASIS = re.compile(r"[*_~`]")
+_SIGN = r"[\d.,+\-\u2212%]"
+_BEFORE = re.compile(rf"(?:{_SIGN}|\d[eE]|{MARK}){MARK}")
+_AFTER = re.compile(rf"{MARK}(?:[\d+\-\u2212%]|[.,](?=[^\s)\]\"'’])|[eE][+\-]?\d|{MARK})")
+_ZERO_WIDTH = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
+_ENTITY = re.compile(r"&#[xX]?[0-9A-Fa-f]+;")
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+PLAIN_MARKERS = ("<!-- plain:start -->", "<!-- plain:end -->")
 
 
-def _shape(text: str) -> str:
-    """The narrative as it will render, with each ``{{ }}`` output replaced by ``MARK``, comments and
-    statements by nothing (their newlines kept)."""
-
-    def sub(m: re.Match) -> str:
-        newlines = "\n" * m.group(0).count("\n")
-        return (MARK if m.group(0).startswith("{{") else "") + newlines
-
-    return _PLACEHOLDER.sub(sub, text)
+def _line(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
 
 
-def _shape_issues(text: str, flags: list[bool] | None = None) -> list[str]:
-    """Decimal checks on the rendered shape: digits or points glued to a placeholder, or typed across a
-    comment, are hand-typed numbers too."""
-    shape = _shape(text)
-    lines = _masked_lines(shape)
-    flags = flags if flags is not None else [False] * len(lines)
-    issues = [i for n, line in enumerate(lines, 1) for i in _lint_lines([(n, line.replace(MARK, " "))], False)]
-    for n, line in enumerate(lines, 1):
-        for m in _GLUED.finditer(line):
+def _placeholder_issues(text: str) -> list[str]:
+    """The narrative grammar: placeholders, refused constructs and placeholder adjacency."""
+    issues = []
+    for m in _ANY_TAG.finditer(text):
+        if not PLACEHOLDER.fullmatch(m.group(0)):
             issues.append(
-                f"line {n}: digits or a point glued to a placeholder ({m.group(0).replace(MARK, '{{ }}')!r}): "
-                "the rendered number would be partly hand-typed"
+                f"line {_line(text, m.start())}: {m.group(0)!r} is not a placeholder: write "
+                "{{ dotted.path }} or {{ dotted.path | num }} / {{ dotted.path | pct }} (no literal, operator, "
+                "whitespace control, other filter, statement or comment)"
             )
+    for rx, what in ((_ZERO_WIDTH, "a zero-width character"), (_ENTITY, "a numeric character entity")):
+        for m in rx.finditer(text):
+            issues.append(f"line {_line(text, m.start())}: {what} {m.group(0)!r} could hide a typed number")
+    for m in _HTML_COMMENT.finditer(text):
+        if m.group(0) not in PLAIN_MARKERS:
+            issues.append(f"line {_line(text, m.start())}: an HTML comment could hide or glue a typed number")
+    for m in PLACEHOLDER.finditer(text):
+        if m.start() and text[m.start() - 1] == "\\":
+            issues.append(f"line {_line(text, m.start())}: a backslash before a placeholder")
+    # adjacency, after Markdown emphasis and code markers are stripped (they render as nothing)
+    marked = PLACEHOLDER.sub(lambda m: MARK + "\n" * m.group(0).count("\n"), text)
+    lines = _EMPHASIS.sub("", marked).split("\n")
+    for n, line in enumerate(lines, 1):
+        for rx in (_BEFORE, _AFTER):
+            for m in rx.finditer(line):
+                issues.append(
+                    f"line {n}: a digit, sign, point, comma, percent, exponent or another placeholder touches a "
+                    f"placeholder ({m.group(0).replace(MARK, '{{ }}')!r}): the rendered number would be partly "
+                    "hand-typed"
+                )
     return issues
 
 
@@ -180,54 +206,9 @@ def _merge(*groups: list[str]) -> list[str]:
     return sorted(out, key=lambda s: int(s.split(":", 1)[0].split()[1]))
 
 
-def _expression_ok(node: nodes.Node) -> bool:
-    if isinstance(node, nodes.Name):
-        return True
-    if isinstance(node, nodes.Getattr):
-        return _expression_ok(node.node)
-    if isinstance(node, nodes.Getitem):
-        key = node.arg
-        return isinstance(key, nodes.Const) and isinstance(key.value, str) and _expression_ok(node.node)
-    if isinstance(node, nodes.Filter):
-        plain = not (node.args or node.kwargs or node.dyn_args or node.dyn_kwargs)
-        return plain and node.name in ALLOWED_FILTERS and node.node is not None and _expression_ok(node.node)
-    return False
-
-
-def _placeholder_issues(text: str) -> list[str]:
-    """Placeholders may only name result fields: names, attributes, string-keyed items and filters without
-    arguments. A literal (number or string), arithmetic, a call or a statement is a hand-typed value."""
-    issues = []
-    for m in _PLACEHOLDER.finditer(text):
-        source = m.group(0)
-        n = text.count("\n", 0, m.start()) + 1
-        why = None
-        if source.startswith("{#"):
-            why = "a template comment (it renders as nothing and can glue typed digits together)"
-        elif source.startswith("{%"):
-            why = "a statement"
-        else:
-            try:
-                body = _PARSER.parse(source).body
-            except jinja2.TemplateSyntaxError:
-                why = "a placeholder that does not parse"
-            else:
-                exprs = [x for out in body if isinstance(out, nodes.Output) for x in out.nodes
-                         if not isinstance(x, nodes.TemplateData)]
-                if len(body) != 1 or len(exprs) != 1 or not _expression_ok(exprs[0]):
-                    why = f"a literal, an expression or a filter other than {' or '.join(ALLOWED_FILTERS)}"
-        if why:
-            issues.append(
-                f"line {n}: {source!r} is {why}: placeholders only name result fields, such as "
-                "{{ tests.<id>.estimate | num }}"
-            )
-    return issues
-
-
 def lint_narrative(text: str, *, plain_section: bool = False) -> list[str]:
     """Lint prose; see the module documentation."""
-    issues = _placeholder_issues(text) + _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section)
-    return _merge(issues, _shape_issues(text))
+    return _merge(_placeholder_issues(text), _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section))
 
 
 def _plain_flags(text: str) -> list[bool]:
@@ -250,5 +231,4 @@ def lint_markdown(text: str) -> list[str]:
     flags = _plain_flags(text)
     plain = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if f]
     rest = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if not f]
-    issues = _placeholder_issues(text) + _lint_lines(plain, True) + _lint_lines(rest, False)
-    return _merge(issues, _shape_issues(text))
+    return _merge(_placeholder_issues(text), _lint_lines(plain, True), _lint_lines(rest, False))

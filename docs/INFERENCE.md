@@ -190,3 +190,15 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | movement score | 10 subsamples of 80 %, reporting threshold z 1.645 |
 | dense graph limit | 6,000 nodes |
 | availability | 16:00 local cutoff, then the next session |
+
+## Reports and narratives
+
+Every number a report computes itself (the plain-language box, the tables, the limitations, the
+disclosures, the reproducibility statement) comes from the result file. A researcher's narrative may add
+prose, but its numbers must be placeholders filled from the result: `{{ dotted.path }}`,
+`{{ dotted.path | num }}` or `{{ dotted.path | pct }}`, where the path follows keys and list indices of the
+result. The narrative lint refuses hand-typed decimals, any other construct inside braces, placeholders
+glued to digits, signs, points or exponents, and hiding places (HTML comments, zero-width characters,
+numeric character entities). It guards against honest mistakes, such as a number copied into the prose
+that later drifts from the result; it does not stop a determined forger, who can always edit the
+rendered report.

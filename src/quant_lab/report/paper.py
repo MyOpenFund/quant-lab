@@ -25,10 +25,12 @@ before the first heading belongs to the abstract). Each section's text is placed
 content of that section. Every number comes from a placeholder: ``{{ tests.<id>.<field> }}``,
 ``{{ plain.answer }}``, ``{{ study.question }}``, ``{{ design.n_rows }}``, ``{{ families.<name> }}``,
 ``{{ snapshot.snapshot_id }}``, ``{{ result.<any field> }}``, with the filters ``num`` (four significant
-digits) and ``pct`` (a share as a percentage). Rendering is sandboxed and strict. Refusals:
-``[narrative_lint]`` (``lint_markdown`` finds a hand-typed decimal, or jargon in the plain summary),
-``[bad_narrative]`` (an unknown or repeated section) and ``[bad_placeholder]`` (an unknown name, a
-syntax error, or an attribute the sandbox forbids).
+digits) and ``pct`` (a share as a percentage); nothing else is allowed in a placeholder (see
+``quant_lab.report.lint``). Placeholders are filled by a small parser, not a template engine: a path
+follows mapping keys and integer list indices of the dumped result only. Refusals: ``[narrative_lint]``
+(the lint finds a hand-typed number, a construct outside the placeholder grammar, or jargon in the plain
+summary), ``[bad_narrative]`` (an unknown or repeated section) and ``[bad_placeholder]`` (a missing
+field, ``num``/``pct`` on a non-number, or a bare placeholder naming a mapping or a list).
 """
 
 from __future__ import annotations
@@ -39,10 +41,9 @@ from pathlib import Path
 from typing import Any
 
 import jinja2
-from jinja2.sandbox import SandboxedEnvironment
 
 from quant_lab.errors import QuantLabError
-from quant_lab.report.lint import PLAIN_HEADING, lint_markdown
+from quant_lab.report.lint import PLACEHOLDER, PLAIN_HEADING, lint_markdown
 from quant_lab.report.tables import METHOD_REFERENCES, num, pct, summary_rows, table
 from quant_lab.stats._common import OVERSIZED_BELOW_PERIODS
 from quant_lab.study.gate import LIMITS
@@ -108,26 +109,45 @@ def _context(result: Result) -> dict[str, Any]:
     }
 
 
+def _resolve(ctx: dict[str, Any], path: str) -> Any:
+    """Follow a dotted path through mappings (keys) and lists (integer indices) only."""
+    value: Any = ctx
+    for seg in path.split("."):
+        if isinstance(value, dict) and seg in value:
+            value = value[seg]
+        elif isinstance(value, list) and seg.isdigit() and int(seg) < len(value):
+            value = value[int(seg)]
+        else:
+            raise QuantLabError("bad_placeholder", f"{{{{ {path} }}}}: no field {seg!r} in the result")
+    return value
+
+
+def _fill(ctx: dict[str, Any], match: re.Match) -> str:
+    path, flt = match.group("path"), match.group("filter")
+    value = _resolve(ctx, path)
+    if flt is not None:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise QuantLabError("bad_placeholder", f"{{{{ {path} | {flt} }}}}: {flt} needs a number, got "
+                                f"{type(value).__name__}")
+        try:
+            return (num if flt == "num" else pct)(value)
+        except Exception as e:  # noqa: BLE001 - a formatter failing on a value: never a raw error
+            raise QuantLabError("bad_placeholder", f"{{{{ {path} | {flt} }}}}: {type(e).__name__}: {e}") from None
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        raise QuantLabError("bad_placeholder", f"{{{{ {path} }}}}: a placeholder names a single value, not a "
+                            f"{type(value).__name__}")
+    return str(value)
+
+
 def _render_narrative(result: Result, text: str) -> dict[str, str]:
     issues = lint_markdown(text)
     if issues:
         raise QuantLabError("narrative_lint", "; ".join(issues))
     sections = _split_narrative(text)
-    env = SandboxedEnvironment(undefined=jinja2.StrictUndefined, autoescape=False, keep_trailing_newline=False)
-    env.filters["num"] = num
-    env.filters["pct"] = pct
     ctx = _context(result)
-    out = {}
-    for name, body in sections.items():
-        try:
-            out[name] = env.from_string(body).render(ctx)
-        except jinja2.exceptions.SecurityError as e:
-            raise QuantLabError("bad_placeholder", f"section {name!r}: {e}") from None
-        except jinja2.exceptions.TemplateError as e:
-            raise QuantLabError("bad_placeholder", f"section {name!r}: {e}") from None
-        except Exception as e:  # noqa: BLE001 - a filter or attribute failing on a value: never a raw error
-            raise QuantLabError("bad_placeholder", f"section {name!r}: {type(e).__name__}: {e}") from None
-    return out
+    return {name: PLACEHOLDER.sub(lambda m: _fill(ctx, m), body) for name, body in sections.items()}
 
 
 # --- sections --------------------------------------------------------------------------------------
