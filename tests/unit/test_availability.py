@@ -23,7 +23,9 @@ def test_close_observed_value_never_trades_at_that_close():
 
 
 def test_weekend_and_lag():
-    assert AvailabilityRule("XNYS", lag_sessions=1).first_tradable_session(ny(2024, 5, 4, 10, 0)) == date(2024, 5, 7)
+    assert AvailabilityRule("XNYS", lag_sessions=1).first_tradable_session(ny(2024, 5, 4, 10, 0)) == date(
+        2024, 5, 7
+    )
 
 
 def test_exactly_at_cutoff_counts_as_after():
@@ -88,10 +90,14 @@ def test_calendar_with_late_history_start():
 def test_holiday_and_lag_across_holiday():
     r = AvailabilityRule("XNYS")
     assert r.first_tradable_session(ny(2024, 7, 4, 10, 0)) == date(2024, 7, 5)
-    assert AvailabilityRule("XNYS", lag_sessions=1).first_tradable_session(ny(2024, 7, 3, 10, 0)) == date(2024, 7, 5)
+    assert AvailabilityRule("XNYS", lag_sessions=1).first_tradable_session(ny(2024, 7, 3, 10, 0)) == date(
+        2024, 7, 5
+    )
 
 
 def test_utc_near_local_midnight():
     from datetime import UTC
 
-    assert AvailabilityRule("XNYS").first_tradable_session(datetime(2024, 5, 2, 3, 0, tzinfo=UTC)) == date(2024, 5, 2)
+    assert AvailabilityRule("XNYS").first_tradable_session(datetime(2024, 5, 2, 3, 0, tzinfo=UTC)) == date(
+        2024, 5, 2
+    )

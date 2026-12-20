@@ -13,7 +13,9 @@ EXCLUDED = {
     SRC / "sources" / "corpora.py",
 }
 SUFFIXES = {".py", ".j2", ".jinja", ".yaml", ".yml", ".json", ".md", ".txt", ".toml"}
-FORBIDDEN = r"\b(fomc|ecb|bank of england|10-k|10-q|sec|edgar|myopenfund|open-data-store|qdrant|massive|tiingo)\b"
+FORBIDDEN = (
+    r"\b(fomc|ecb|bank of england|10-k|10-q|sec|edgar|myopenfund|open-data-store|qdrant|massive|tiingo)\b"
+)
 
 
 def offending_lines(pattern: str) -> list[str]:
@@ -44,17 +46,60 @@ def test_detector_catches_a_violation(tmp_path, monkeypatch):
 
 # --- the public surface -------------------------------------------------------------------------------
 
-TOP_LEVEL = ["KnownAt", "PointInTimeView", "LookAheadError", "AvailabilityRule", "Document", "Chunk", "Event", "SeriesFrame", "DataSnapshot", "Catalog", "register_source", "EncoderCard", "EmbeddingSet", "measure", "MeasureInfo", "StudySpec", "Prereg", "run_study", "dry_run", "check_gate", "Result", "write_report"]
-STATS = ["partial_spearman", "ols_hac", "fama_macbeth", "quantile_sorts", "shift_placebo", "freedman_lane", "random_text_null", "benjamini_hochberg", "power_at", "n_required"]
-GRAPH = ["mutual_knn", "quantile_graph", "laplacian_spectrum", "betti0_curve", "h0_heights", "subspace_novelty", "graph_residual"]
+TOP_LEVEL = [
+    "KnownAt",
+    "PointInTimeView",
+    "LookAheadError",
+    "AvailabilityRule",
+    "Document",
+    "Chunk",
+    "Event",
+    "SeriesFrame",
+    "DataSnapshot",
+    "Catalog",
+    "register_source",
+    "EncoderCard",
+    "EmbeddingSet",
+    "measure",
+    "MeasureInfo",
+    "StudySpec",
+    "Prereg",
+    "run_study",
+    "dry_run",
+    "check_gate",
+    "Result",
+    "write_report",
+]
+STATS = [
+    "partial_spearman",
+    "ols_hac",
+    "fama_macbeth",
+    "quantile_sorts",
+    "shift_placebo",
+    "freedman_lane",
+    "random_text_null",
+    "benjamini_hochberg",
+    "power_at",
+    "n_required",
+]
+GRAPH = [
+    "mutual_knn",
+    "quantile_graph",
+    "laplacian_spectrum",
+    "betti0_curve",
+    "h0_heights",
+    "subspace_novelty",
+    "graph_residual",
+]
 
 
 def test_public_surface_importable():
     from quant_lab import PointInTimeView, check_gate, dry_run, run_study, write_report  # noqa: F401
 
 
-@pytest.mark.parametrize("module, names", [("quant_lab", TOP_LEVEL), ("quant_lab.stats", STATS),
-                                           ("quant_lab.graph", GRAPH)])
+@pytest.mark.parametrize(
+    "module, names", [("quant_lab", TOP_LEVEL), ("quant_lab.stats", STATS), ("quant_lab.graph", GRAPH)]
+)
 def test_every_documented_name_is_exported(module, names):
     mod = importlib.import_module(module)
     missing = [n for n in names if n not in mod.__all__ or not hasattr(mod, n)]
@@ -77,7 +122,10 @@ def test_graph_aliases_build_the_documented_rules():
     v = np.random.default_rng(0).standard_normal((40, 6))
     a, b = mutual_knn(v), build_graph(v, GraphRule(rule="mutual_knn", k=10))
     assert a.summary["rule_hash"] == b.summary["rule_hash"] and np.array_equal(a.W, b.W)
-    a, b = quantile_graph(v, q=0.9, centring="none"), build_graph(v, GraphRule(rule="quantile", q=0.9, centring="none"))
+    a, b = (
+        quantile_graph(v, q=0.9, centring="none"),
+        build_graph(v, GraphRule(rule="quantile", q=0.9, centring="none")),
+    )
     assert a.summary["rule_hash"] == b.summary["rule_hash"] and np.array_equal(a.W, b.W)
     assert quantile_graph(v).summary["rule_hash"] == GraphRule(rule="quantile", q=0.97).rule_hash
 

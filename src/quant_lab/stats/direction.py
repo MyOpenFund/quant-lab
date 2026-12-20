@@ -52,8 +52,9 @@ class PTResult(tuple):
         return self[1]
 
     def to_dict(self) -> dict:
-        return json_safe({"stat": self[0], "p": self[1], "n": self.n, "dropped": self.dropped,
-                          "reason": self.reason})
+        return json_safe(
+            {"stat": self[0], "p": self[1], "n": self.n, "dropped": self.dropped, "reason": self.reason}
+        )
 
     def __reduce__(self):
         return (_pt, (self[0], self[1], self.n, self.dropped, self.reason))
@@ -82,7 +83,10 @@ def pesaran_timmermann(actual, predicted) -> PTResult:
     hit = float((up_a == up_f).mean())
     p_star = py * px + (1 - py) * (1 - px)
     v_p = p_star * (1 - p_star) / n
-    v_star = ((2 * py - 1) ** 2 * px * (1 - px) / n + (2 * px - 1) ** 2 * py * (1 - py) / n
-              + 4 * py * px * (1 - py) * (1 - px) / n**2)
+    v_star = (
+        (2 * py - 1) ** 2 * px * (1 - px) / n
+        + (2 * px - 1) ** 2 * py * (1 - py) / n
+        + 4 * py * px * (1 - py) * (1 - px) / n**2
+    )
     s = float((hit - p_star) / math.sqrt(v_p - v_star))  # v_p - v_star > 0 here (see the module docstring)
     return PTResult(s, float(norm.sf(s)), n=n, dropped=dropped, reason=None)

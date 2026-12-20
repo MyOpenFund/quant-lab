@@ -27,7 +27,9 @@ class AvailabilityRule:
 
     def __post_init__(self) -> None:
         if self.lag_sessions < 0:
-            raise QuantLabError("bad_availability_rule", f"lag_sessions must be >= 0, got {self.lag_sessions}")
+            raise QuantLabError(
+                "bad_availability_rule", f"lag_sessions must be >= 0, got {self.lag_sessions}"
+            )
         if self.cutoff_local.tzinfo is not None:
             raise QuantLabError("bad_availability_rule", "cutoff_local must be a naive local time")
         TradingCalendar(self.calendar)  # fail early on an unknown calendar

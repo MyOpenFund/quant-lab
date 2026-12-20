@@ -80,8 +80,13 @@ PLAIN_HEADING = "Plain summary"
 _DASHES = "-\u2010\u2011\u2012\u2013\u2014\u2212"
 _SEP = rf"[{_DASHES}\s]+"
 _JARGON_RX = [
-    (word, re.compile(r"(?<![\w])" + _SEP.join(re.escape(p) for p in re.split(rf"[{_DASHES} ]", word)) + r"(?![\w])",
-                      re.IGNORECASE))
+    (
+        word,
+        re.compile(
+            r"(?<![\w])" + _SEP.join(re.escape(p) for p in re.split(rf"[{_DASHES} ]", word)) + r"(?![\w])",
+            re.IGNORECASE,
+        ),
+    )
     for word in JARGON
 ]
 _PLACEHOLDER = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}", re.DOTALL)
@@ -208,7 +213,9 @@ def _merge(*groups: list[str]) -> list[str]:
 
 def lint_narrative(text: str, *, plain_section: bool = False) -> list[str]:
     """Lint prose; see the module documentation."""
-    return _merge(_placeholder_issues(text), _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section))
+    return _merge(
+        _placeholder_issues(text), _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section)
+    )
 
 
 def _plain_flags(text: str) -> list[bool]:

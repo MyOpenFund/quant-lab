@@ -50,8 +50,16 @@ class PartialResult:
 
     def to_dict(self) -> dict:
         """JSON-safe dict (NaN -> None)."""
-        return json_safe({"rho": self.rho, "p": self.p, "n": self.n, "df": self.df, "reason": self.reason,
-                          "dropped": self.dropped})
+        return json_safe(
+            {
+                "rho": self.rho,
+                "p": self.p,
+                "n": self.n,
+                "df": self.df,
+                "reason": self.reason,
+                "dropped": self.dropped,
+            }
+        )
 
 
 def _controls_matrix(controls, n: int) -> np.ndarray:

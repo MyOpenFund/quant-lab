@@ -814,7 +814,9 @@ class _Run:
             design["n_members"] = {"min": int(n.min()), "median": float(np.median(n)), "max": int(n.max())}
         return self._assemble(snap, view, frame, diagnostics, design, records, families)
 
-    def _observed_frame(self, frame: DesignFrame, events: dict[str, Event], view: PointInTimeView) -> DesignFrame:
+    def _observed_frame(
+        self, frame: DesignFrame, events: dict[str, Event], view: PointInTimeView
+    ) -> DesignFrame:
         """The rows the tests are estimated on: the design's frame (the dry run substitutes random text)."""
         return frame
 
@@ -1196,9 +1198,7 @@ def _contradicting_legs(spec: StudySpec, result: Result, primary: list[TestRecor
 def usable_null_draws(records: list[TestRecord]) -> int | None:
     """The fewest usable random-text null draws (run minus missing) over ``records`` whose null ran (a test
     with a missing estimate runs none); None when no null ran."""
-    usable = [
-        int(r.null["n_draws"]) - int(r.null.get("n_nan", 0)) for r in records if r.null.get("n_draws")
-    ]
+    usable = [int(r.null["n_draws"]) - int(r.null.get("n_nan", 0)) for r in records if r.null.get("n_draws")]
     return min(usable) if usable else None
 
 
@@ -1236,8 +1236,10 @@ def _check_gate_record(label: str, gate: Mapping[str, Any] | None) -> None:
                 "--confirmatory)",
             )
         return
-    if not isinstance(gate, Mapping) or not isinstance(gate.get("prereg"), Mapping) or not isinstance(
-        gate.get("dryrun_ref"), Mapping
+    if (
+        not isinstance(gate, Mapping)
+        or not isinstance(gate.get("prereg"), Mapping)
+        or not isinstance(gate.get("dryrun_ref"), Mapping)
     ):
         raise QuantLabError("invalid_parameter", "gate must map 'prereg' and 'dryrun_ref' to mappings")
     if gate["prereg"].get("label") != label:
@@ -1276,8 +1278,10 @@ def run_study(
     records += _collect_warnings(caught)
     decided_ids = {i for fam in spec.families.values() for i in fam.tests} or {t.id for t in spec.tests}
     usable = usable_null_draws([r for r in result.tests if r.test_id in decided_ids])
-    if usable is not None and usable < MIN_CONFIRMATORY_NULL_DRAWS and (
-        label in CONFIRMATORY_LABELS or usable < null_draws
+    if (
+        usable is not None
+        and usable < MIN_CONFIRMATORY_NULL_DRAWS
+        and (label in CONFIRMATORY_LABELS or usable < null_draws)
     ):
         msg = (
             f"the random-text null of a decided test has {usable} usable draws (of {null_draws} run; a draw "
@@ -1286,7 +1290,9 @@ def run_study(
         )
         if label in CONFIRMATORY_LABELS:
             raise QuantLabError("null_too_small", msg + " (no result written)")
-        records.append(WarningRecord(code="null_too_small", message=f"[null_too_small] {msg}", count=1, origin="run"))
+        records.append(
+            WarningRecord(code="null_too_small", message=f"[null_too_small] {msg}", count=1, origin="run")
+        )
     result.warnings = sorted(records, key=lambda w: (w.origin != "validator", w.code, w.message))
     result.selector_completions += [
         {"warning": w.message, "count": w.count} for w in result.warnings if w.code == "selector_completed"

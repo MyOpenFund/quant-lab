@@ -133,8 +133,16 @@ class DryRunResult:
 
 
 class _DryRun(_Run):
-    def __init__(self, spec: StudySpec, catalog: Any, out: Path, null_draws: int, workers: int,
-                 observed_seed: int, ahash: str) -> None:
+    def __init__(
+        self,
+        spec: StudySpec,
+        catalog: Any,
+        out: Path,
+        null_draws: int,
+        workers: int,
+        observed_seed: int,
+        ahash: str,
+    ) -> None:
         super().__init__(spec, catalog, out, "dryrun", null_draws, workers)
         self.ahash = ahash
         self.observed_seed = observed_seed
@@ -143,7 +151,9 @@ class _DryRun(_Run):
         self.random_dropped: list[str] = []
         self.kept: list[Event] = []
 
-    def _observed_frame(self, frame: DesignFrame, events: dict[str, Event], view: PointInTimeView) -> DesignFrame:
+    def _observed_frame(
+        self, frame: DesignFrame, events: dict[str, Event], view: PointInTimeView
+    ) -> DesignFrame:
         self.real_rows = len(frame.df)
         self.kept = list(events.values())
         df = frame.df.copy()
@@ -157,9 +167,9 @@ class _DryRun(_Run):
             )
             v = PointInTimeView(self.catalog, self.spec.as_of, "known_at")
             df[col] = [
-                bind_measure(ms.name, e, ms.params, vectors=lambda _v, vectors=vectors: vectors, tokens=tokens)(
-                    row_view(v, t, "known_at")
-                )
+                bind_measure(
+                    ms.name, e, ms.params, vectors=lambda _v, vectors=vectors: vectors, tokens=tokens
+                )(row_view(v, t, "known_at"))
                 for e, t in zip(row_events, instants, strict=True)
             ]
         nan = df[list(self.measures)].isna().any(axis=1)
@@ -171,7 +181,9 @@ def _passes(r: TestRecord, rule: DecisionRuleSpec) -> bool:
     if r.verdicts:
         return all(v.supported for v in r.verdicts)
     dr = DecisionRule(r.direction, rule.analytic_alpha, rule.null_alpha, rule.bh_q)
-    return decide([TestOutcome(r.test_id, _nan(r.estimate), _nan(r.p_analytic), _nan(r.p_null))], dr)[0].supported
+    return decide([TestOutcome(r.test_id, _nan(r.estimate), _nan(r.p_analytic), _nan(r.p_null))], dr)[
+        0
+    ].supported
 
 
 def _location(values: np.ndarray | None, z: float) -> tuple[bool, dict[str, Any]]:
@@ -313,12 +325,15 @@ def _lookahead_failing(rec: dict[str, Any]) -> str:
     if rec["reason"] == "not_known":
         return f"measure {col}: look_ahead (reads data not known at the row's instant {rec['at']})"
     if rec["reason"] == "as_of_view":
-        return f"measure {col}: look_ahead (its value at {rec['at']} differs from its value in the as_of view)"
+        return (
+            f"measure {col}: look_ahead (its value at {rec['at']} differs from its value in the as_of view)"
+        )
     return f"measure {col}: look_ahead (changes when rows known after {rec['at']} are removed or injected)"
 
 
-def _sample(spec: StudySpec, executed: dict[str, Any], n_rows: int, expected_n: int | None,
-            tolerance: float) -> dict[str, Any]:
+def _sample(
+    spec: StudySpec, executed: dict[str, Any], n_rows: int, expected_n: int | None, tolerance: float
+) -> dict[str, Any]:
     s = spec.design.sample
     years = list(range(s.start.year, s.end.year + 1)) if s.start is not None and s.end is not None else None
     reasons = []
@@ -404,25 +419,27 @@ def dry_run(
         off, loc = _location(runner.null_values.get(r.test_id), float(z_location))
         threshold = placebo_alpha / _family_size(spec, r.test_id)
         misbehaves = not panel and r.p_placebo is not None and r.p_placebo < threshold
-        statistics[r.test_id] = json_safe({
-            "method": r.method,
-            "measure": r.measure,
-            "target": r.target,
-            "direction": r.direction,
-            "n": r.n,
-            "estimate": r.estimate,
-            "p_analytic": r.p_analytic,
-            "p_null": r.p_null,
-            "null_draws": r.null_draws,
-            "null_location": loc,
-            "null_off_centre": off,
-            "p_fl": r.p_fl,
-            "p_placebo": r.p_placebo,
-            "placebo_threshold": None if panel else threshold,
-            "placebo_misbehaves": misbehaves,
-            "passes_rule": _passes(r, rule),
-            "observed_draw_seed": seed,
-        })
+        statistics[r.test_id] = json_safe(
+            {
+                "method": r.method,
+                "measure": r.measure,
+                "target": r.target,
+                "direction": r.direction,
+                "n": r.n,
+                "estimate": r.estimate,
+                "p_analytic": r.p_analytic,
+                "p_null": r.p_null,
+                "null_draws": r.null_draws,
+                "null_location": loc,
+                "null_off_centre": off,
+                "p_fl": r.p_fl,
+                "p_placebo": r.p_placebo,
+                "placebo_threshold": None if panel else threshold,
+                "placebo_misbehaves": misbehaves,
+                "passes_rule": _passes(r, rule),
+                "observed_draw_seed": seed,
+            }
+        )
         if off:
             failing.append(
                 f"{r.test_id}: null_location (null mean {loc['mean']:.4g} beyond {z_location} SE, "
@@ -436,7 +453,9 @@ def dry_run(
         if rec["outcome"] == "look_ahead":
             failing.append(_lookahead_failing(rec))
     for col in untested:  # no evidence is not a clean bill of health
-        failing.append(f"measure {col}: lookahead_untested (no truncation check could be made at any instant)")
+        failing.append(
+            f"measure {col}: lookahead_untested (no truncation check could be made at any instant)"
+        )
     sample = _sample(spec, result.design["sample"], runner.real_rows, expected_n, n_tolerance)
     if sample["drift"]:
         failing.append(f"sample: sample_drift ({'; '.join(sample['reasons'])})")
@@ -469,7 +488,9 @@ def dry_run(
         "created_at": datetime.now(UTC).isoformat(),
     }
     (out / DRYRUN_FILE).write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return DryRunResult(verdict, failing, ahash, seed, statistics, sample, lookahead, body["decision_rule"], criteria)
+    return DryRunResult(
+        verdict, failing, ahash, seed, statistics, sample, lookahead, body["decision_rule"], criteria
+    )
 
 
 def dry_run_prereg(prereg: Any, catalog: Any, out_dir: str | Path, **kwargs: Any) -> DryRunResult:

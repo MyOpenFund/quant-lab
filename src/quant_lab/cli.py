@@ -141,7 +141,10 @@ def _finite(x: Any) -> Any:
 
 def _degraded(result: Result) -> int:
     if result.plain.answer == "not enough data":
-        print(f"{PROG}: [degraded_data] the answer is 'not enough data': {result.plain.confidence}", file=sys.stderr)
+        print(
+            f"{PROG}: [degraded_data] the answer is 'not enough data': {result.plain.confidence}",
+            file=sys.stderr,
+        )
         return EXIT_DEGRADED
     return EXIT_OK
 
@@ -166,10 +169,15 @@ def _sources_check(args: argparse.Namespace) -> int:
                 entry.update(kind="vectors", rows=len(es.chunk_ids), encoder=es.card.model_id)
             elif isinstance(src, TextSource):
                 docs = view.documents(name)
-                entry.update(kind="documents", documents=len(docs),
-                             chunks=len(view.chunks(name, [d.doc_id for d in docs])) if docs else 0)
+                entry.update(
+                    kind="documents",
+                    documents=len(docs),
+                    chunks=len(view.chunks(name, [d.doc_id for d in docs])) if docs else 0,
+                )
             elif isinstance(src, MarketSource):
-                entry.update(kind="series", series={s: len(view.series(name, s).df) for s in src.series_ids()})
+                entry.update(
+                    kind="series", series={s: len(view.series(name, s).df) for s in src.series_ids()}
+                )
             elif isinstance(src, EventSource):
                 entry.update(kind="events", events=sum(len(view.events(name, t)) for t in src.event_types()))
         except QuantLabError as e:
@@ -251,14 +259,21 @@ def _run(args: argparse.Namespace) -> int:
         snapshot = read_snapshot(_snapshot_dir(args, loaded))
         dryrun = args.dryrun if args.dryrun is not None else loaded.folder / "dryrun" / DRYRUN_FILE
         result = run_confirmatory(
-            loaded.prereg_file, loaded.catalog(), out, snapshot=snapshot, dryrun_path=dryrun,
-            null_draws=args.draws, allow_unpushed=args.allow_unpushed, workers=args.workers,
+            loaded.prereg_file,
+            loaded.catalog(),
+            out,
+            snapshot=snapshot,
+            dryrun_path=dryrun,
+            null_draws=args.draws,
+            allow_unpushed=args.allow_unpushed,
+            workers=args.workers,
         )
     else:
         spec = loaded.prereg.study_for_run() if loaded.prereg is not None else loaded.spec
         out = args.out if args.out is not None else loaded.folder / "runs" / "exploratory"
-        result = run_study(spec, loaded.catalog(), out, label="exploratory", null_draws=args.draws,
-                           workers=args.workers)
+        result = run_study(
+            spec, loaded.catalog(), out, label="exploratory", null_draws=args.draws, workers=args.workers
+        )
     print(out / RESULT_FILE)
     return _degraded(result)
 
@@ -267,20 +282,23 @@ def _null(args: argparse.Namespace) -> int:
     loaded = _load(args.study)
     out = args.out if args.out is not None else loaded.folder / "runs" / "null"
     spec = loaded.prereg.study_for_run() if loaded.prereg is not None else loaded.spec
-    result = run_study(spec, loaded.catalog(), out, label="exploratory", null_draws=args.draws,
-                       workers=args.workers)
-    _print_json({
-        t.test_id: {
-            "estimate": _finite(t.estimate),
-            "statistic": t.estimate_statistic,
-            "p_null": _finite(t.p_null),
-            "null_draws": t.null_draws,
-            "null_mc_se": _finite(t.null_mc_se),
-            "n_nan": t.null.get("n_nan"),
-            "seed": t.null.get("seed"),
+    result = run_study(
+        spec, loaded.catalog(), out, label="exploratory", null_draws=args.draws, workers=args.workers
+    )
+    _print_json(
+        {
+            t.test_id: {
+                "estimate": _finite(t.estimate),
+                "statistic": t.estimate_statistic,
+                "p_null": _finite(t.p_null),
+                "null_draws": t.null_draws,
+                "null_mc_se": _finite(t.null_mc_se),
+                "n_nan": t.null.get("n_nan"),
+                "seed": t.null.get("seed"),
+            }
+            for t in result.tests
         }
-        for t in result.tests
-    })
+    )
     return EXIT_OK
 
 
@@ -330,18 +348,34 @@ def _power(args: argparse.Namespace) -> int:
     if args.prereg is not None:
         pr = load_prereg(_resolve(args.prereg))
         effect, n = pr.power.assumed_effect, pr.power.expected_n
-        _print_json({"effect": effect, "n": n, "alpha": args.alpha, "controls": args.controls,
-                     "power": power_at(n, effect, args.alpha, args.controls, not args.two_sided)})
+        _print_json(
+            {
+                "effect": effect,
+                "n": n,
+                "alpha": args.alpha,
+                "controls": args.controls,
+                "power": power_at(n, effect, args.alpha, args.controls, not args.two_sided),
+            }
+        )
         return EXIT_OK
     if args.effect is None or (args.n is None) == (args.target is None):
         raise QuantLabError("usage", "power needs --prereg, or --effect with exactly one of --n and --target")
     if args.n is not None:
         p = power_at(args.n, args.effect, args.alpha, args.controls, not args.two_sided)
-        _print_json({"effect": args.effect, "n": args.n, "alpha": args.alpha, "controls": args.controls, "power": p})
+        _print_json(
+            {"effect": args.effect, "n": args.n, "alpha": args.alpha, "controls": args.controls, "power": p}
+        )
     else:
         n = n_required(args.effect, args.alpha, args.target, args.controls, not args.two_sided)
-        _print_json({"effect": args.effect, "power": args.target, "alpha": args.alpha, "controls": args.controls,
-                     "n_required": n})
+        _print_json(
+            {
+                "effect": args.effect,
+                "power": args.target,
+                "alpha": args.alpha,
+                "controls": args.controls,
+                "n_required": n,
+            }
+        )
     return EXIT_OK
 
 
@@ -383,27 +417,34 @@ def _rule(text: str) -> GraphRule:
 
 def _compare(args: argparse.Namespace) -> int:
     rules = [_rule(r) for r in args.rule]
-    df = compare_rules([_vector_set(p) for p in args.vectors], rules, rng=np.random.default_rng(args.seed),
-                       B=args.draws, frac=args.frac)
+    df = compare_rules(
+        [_vector_set(p) for p in args.vectors],
+        rules,
+        rng=np.random.default_rng(args.seed),
+        B=args.draws,
+        frac=args.frac,
+    )
     rows = [{k: _finite(v) for k, v in r.items()} for r in df.to_dict(orient="records")]
     by_rule = []
     for rule in rules:
         mine = df[df["rule_hash"] == rule.rule_hash]
         jac = mine["edge_jaccard"].dropna().to_numpy(float)
-        by_rule.append({
-            "rule": rule.rule,
-            "rule_hash": rule.rule_hash,
-            "describe": rule.describe(),
-            "n_sets": len(mine),
-            "jaccard_nan_sets": int(mine["edge_jaccard"].isna().sum()),
-            "edge_jaccard_median": _finite(float(np.median(jac))) if len(jac) else None,
-            "edge_jaccard_min": _finite(float(jac.min())) if len(jac) else None,
-            "edge_jaccard_max": _finite(float(jac.max())) if len(jac) else None,
-            "giant_share_mean": _finite(float(mine["giant_share"].mean())),
-            "isolates_share_mean": _finite(float(mine["isolates_share"].mean())),
-            "components_per_100_mean": _finite(float(mine["components_per_100"].mean())),
-            "rule_fallback_sets": int(mine["rule_fallback"].astype(bool).sum()),
-        })
+        by_rule.append(
+            {
+                "rule": rule.rule,
+                "rule_hash": rule.rule_hash,
+                "describe": rule.describe(),
+                "n_sets": len(mine),
+                "jaccard_nan_sets": int(mine["edge_jaccard"].isna().sum()),
+                "edge_jaccard_median": _finite(float(np.median(jac))) if len(jac) else None,
+                "edge_jaccard_min": _finite(float(jac.min())) if len(jac) else None,
+                "edge_jaccard_max": _finite(float(jac.max())) if len(jac) else None,
+                "giant_share_mean": _finite(float(mine["giant_share"].mean())),
+                "isolates_share_mean": _finite(float(mine["isolates_share"].mean())),
+                "components_per_100_mean": _finite(float(mine["components_per_100"].mean())),
+                "rule_fallback_sets": int(mine["rule_fallback"].astype(bool).sum()),
+            }
+        )
     _print_json({"rows": rows, "by_rule": by_rule, "draws": args.draws, "frac": args.frac, "seed": args.seed})
     return EXIT_OK
 
@@ -412,21 +453,29 @@ def _compare(args: argparse.Namespace) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = _Parser(prog=PROG, description="Point-in-time tests of whether dated text tells markets something new.")
+    p = _Parser(
+        prog=PROG, description="Point-in-time tests of whether dated text tells markets something new."
+    )
     sub = p.add_subparsers(dest="command", required=True, parser_class=_Parser, metavar="COMMAND")
 
     def draws(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--draws", type=int, default=MIN_CONFIRMATORY_NULL_DRAWS,
-                        help=f"random-text null draws (default {MIN_CONFIRMATORY_NULL_DRAWS})")
+        sp.add_argument(
+            "--draws",
+            type=int,
+            default=MIN_CONFIRMATORY_NULL_DRAWS,
+            help=f"random-text null draws (default {MIN_CONFIRMATORY_NULL_DRAWS})",
+        )
 
     sources = sub.add_parser("sources", help="check the study's sources").add_subparsers(
-        dest="action", required=True, parser_class=_Parser)
+        dest="action", required=True, parser_class=_Parser
+    )
     sp = sources.add_parser("check", help="validate sources and their point-in-time reads")
     sp.add_argument("study", type=Path)
     sp.set_defaults(fn=_sources_check)
 
     snap = sub.add_parser("snapshot", help="data snapshot manifest").add_subparsers(
-        dest="action", required=True, parser_class=_Parser)
+        dest="action", required=True, parser_class=_Parser
+    )
     for name, fn in (("create", _snapshot_create), ("verify", _snapshot_verify)):
         sp = snap.add_parser(name, help=f"{name} the snapshot of the study's sources")
         sp.add_argument("study", type=Path)
@@ -453,7 +502,9 @@ def _parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("run", help="exploratory run, or gated confirmatory run of a pre-registration")
     sp.add_argument("study", type=Path)
     sp.add_argument("--confirmatory", action="store_true")
-    sp.add_argument("--allow-unpushed", action="store_true", help="label confirmatory-local instead of refusing")
+    sp.add_argument(
+        "--allow-unpushed", action="store_true", help="label confirmatory-local instead of refusing"
+    )
     sp.add_argument("--out", type=Path, default=None)
     sp.add_argument("--snapshot", type=Path, default=None, help="snapshot folder (default: snapshot/)")
     sp.add_argument("--dryrun", type=Path, default=None, help="dry-run file (default: dryrun/dryrun.json)")
@@ -469,7 +520,8 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=_null)
 
     pre = sub.add_parser("prereg", help="pre-registration tools").add_subparsers(
-        dest="action", required=True, parser_class=_Parser)
+        dest="action", required=True, parser_class=_Parser
+    )
     sp = pre.add_parser("check", help="the confirmatory gate, without running")
     sp.add_argument("prereg", type=Path)
     sp.add_argument("--snapshot", type=Path, default=None)
@@ -481,7 +533,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("prereg", type=Path)
     sp.set_defaults(fn=_prereg_hash)
 
-    sp = sub.add_parser("report", help="academic report of a result; 'report lint FILE [--plain]' lints prose")
+    sp = sub.add_parser(
+        "report", help="academic report of a result; 'report lint FILE [--plain]' lints prose"
+    )
     sp.add_argument("result", type=Path)
     sp.add_argument("--narrative", type=Path, default=None)
     sp.add_argument("--out", type=Path, default=None, help="output folder (default: the result's)")
@@ -502,11 +556,16 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=_schema)
 
     gr = sub.add_parser("graph-rule", help="graph rule tools").add_subparsers(
-        dest="action", required=True, parser_class=_Parser)
+        dest="action", required=True, parser_class=_Parser
+    )
     sp = gr.add_parser("compare", help="compare graph rules on stability and structure")
     sp.add_argument("vectors", type=Path, nargs="+", help="embedding set folders or .npy arrays")
-    sp.add_argument("--rule", action="append", required=True, help='a GraphRule as JSON, e.g. {"rule": "quantile", '
-                    '"q": 0.97}; repeat for each rule')
+    sp.add_argument(
+        "--rule",
+        action="append",
+        required=True,
+        help='a GraphRule as JSON, e.g. {"rule": "quantile", "q": 0.97}; repeat for each rule',
+    )
     sp.add_argument("--draws", type=int, default=20, help="subsamples per set (B)")
     sp.add_argument("--frac", type=float, default=0.8)
     sp.add_argument("--seed", type=int, default=0)
@@ -515,8 +574,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _lint_parser() -> argparse.ArgumentParser:
-    p = _Parser(prog=f"{PROG} report lint", description="Lint prose: hand-typed numbers, and jargon in "
-                "plain-language parts.")
+    p = _Parser(
+        prog=f"{PROG} report lint",
+        description="Lint prose: hand-typed numbers, and jargon in plain-language parts.",
+    )
     p.add_argument("file", type=Path)
     p.add_argument("--plain", action="store_true", help="lint the whole file as a plain-language section")
     p.set_defaults(fn=_report_lint)

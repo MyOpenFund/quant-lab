@@ -48,7 +48,9 @@ def test_null_checkpoint_resumes(tmp_path):
 
 
 def test_decision_requires_both_p_and_bh():
-    v = decide([TestOutcome("H1", .2, .01, .30), TestOutcome("H2", .2, .01, .01)], DecisionRule("positive"))
+    v = decide(
+        [TestOutcome("H1", 0.2, 0.01, 0.30), TestOutcome("H2", 0.2, 0.01, 0.01)], DecisionRule("positive")
+    )
     assert [x.supported for x in v] == [False, True]
 
 
@@ -265,8 +267,10 @@ def test_random_tokens_follow_the_pool_frequencies_and_are_order_free():
 
     random_text_null(pipe, n_draws=5, seed=2, vocabulary=pool)
     assert abs(np.mean(counts) - 0.75) < 0.05
-    a, b = random_text_null(PIPE, n_draws=8, seed=3, vocabulary=VOCAB, workers=1), random_text_null(
-        PIPE, n_draws=8, seed=3, vocabulary=VOCAB, workers=3)
+    a, b = (
+        random_text_null(PIPE, n_draws=8, seed=3, vocabulary=VOCAB, workers=1),
+        random_text_null(PIPE, n_draws=8, seed=3, vocabulary=VOCAB, workers=3),
+    )
     assert a.values.tolist() == b.values.tolist()
 
 
@@ -392,16 +396,25 @@ def test_null_refuses_bad_values_and_parameters():
 
 def test_decision_reasons_and_nan_handling():
     rule = DecisionRule("negative")
-    v = decide([
-        TestOutcome("a", -0.3, 0.001, 0.002),
-        TestOutcome("b", 0.3, 0.001, 0.002),
-        TestOutcome("c", -0.3, 0.20, 0.002),
-        TestOutcome("d", -0.3, 0.001, 0.06),
-        TestOutcome("e", -0.3, float("nan"), 0.001),
-        TestOutcome("f", float("nan"), 0.001, 0.001),
-    ], rule)
-    assert [x.reason for x in v] == [None, "wrong_direction", "analytic", "null", "missing_p",
-                                     "missing_estimate"]
+    v = decide(
+        [
+            TestOutcome("a", -0.3, 0.001, 0.002),
+            TestOutcome("b", 0.3, 0.001, 0.002),
+            TestOutcome("c", -0.3, 0.20, 0.002),
+            TestOutcome("d", -0.3, 0.001, 0.06),
+            TestOutcome("e", -0.3, float("nan"), 0.001),
+            TestOutcome("f", float("nan"), 0.001, 0.001),
+        ],
+        rule,
+    )
+    assert [x.reason for x in v] == [
+        None,
+        "wrong_direction",
+        "analytic",
+        "null",
+        "missing_p",
+        "missing_estimate",
+    ]
     assert [x.supported for x in v] == [True, False, False, False, False, False]
     assert math.isnan(v[4].p_max) and v[0].p_max == 0.002
     json.dumps([x.to_dict() for x in v], allow_nan=False)
@@ -424,9 +437,9 @@ def test_decision_refuses_bad_rules_and_duplicates():
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
         DecisionRule("positive", bh_q=1.5)
     with pytest.raises(QuantLabError, match=r"^\[duplicate_test\]"):
-        decide([TestOutcome("a", 1, .01, .01), TestOutcome("a", 1, .01, .01)], DecisionRule("positive"))
+        decide([TestOutcome("a", 1, 0.01, 0.01), TestOutcome("a", 1, 0.01, 0.01)], DecisionRule("positive"))
     with pytest.raises(QuantLabError, match=r"^\[invalid_p_value\]"):
-        decide([TestOutcome("a", 1, 1.2, .01)], DecisionRule("positive"))
+        decide([TestOutcome("a", 1, 1.2, 0.01)], DecisionRule("positive"))
     assert decide([], DecisionRule("positive")) == []
 
 
@@ -478,7 +491,12 @@ def test_checkpoint_identity_is_recorded_and_checked(tmp_path):
     path = tmp_path / "n.jsonl"
     random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=1, checkpoint=path, identity="hash-a")
     assert json.loads(path.read_text().splitlines()[0])["identity"] == "hash-a"
-    assert random_text_null(PIPE, vocabulary=VOCAB, n_draws=5, seed=1, checkpoint=path, identity="hash-a").n_draws == 5
+    assert (
+        random_text_null(
+            PIPE, vocabulary=VOCAB, n_draws=5, seed=1, checkpoint=path, identity="hash-a"
+        ).n_draws
+        == 5
+    )
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
         random_text_null(PIPE, vocabulary=VOCAB, n_draws=5, seed=1, checkpoint=path, identity="hash-b")
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
@@ -533,7 +551,9 @@ def test_wrong_direction_tests_cannot_loosen_bh_for_the_others():
     assert [v.reason for v in small[2:5]] == ["wrong_direction"] * 3
     assert small[2].p_max == 0.001 and not small[2].bh
     nan_est = decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", float("nan"), 0.001, 0.001)], rule)
-    assert nan_est[0] == decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", 1.0, 0.9, 0.9)], rule)[0]
+    assert (
+        nan_est[0] == decide([TestOutcome("ok", 1.0, 0.04, 0.04), TestOutcome("x", 1.0, 0.9, 0.9)], rule)[0]
+    )
 
 
 def test_vocabulary_as_counts_is_the_same_pool():

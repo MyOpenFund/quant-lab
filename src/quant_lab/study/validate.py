@@ -113,7 +113,11 @@ def encoder_free_siblings(spec: StudySpec, test_id: str) -> list[str]:
     t = spec.test(test_id)
     if not get_measure(_registry_name(spec, t.measure)).info.encoder_based:
         return []
-    return [s.id for s in spec.tests if s.id != t.id and s.target == t.target and _is_encoder_free(spec, s.measure)]
+    return [
+        s.id
+        for s in spec.tests
+        if s.id != t.id and s.target == t.target and _is_encoder_free(spec, s.measure)
+    ]
 
 
 def _baseline_problems(spec: StudySpec) -> list[Problem]:

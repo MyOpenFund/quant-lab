@@ -641,7 +641,9 @@ def test_view_at_an_earlier_instant_sees_only_what_was_known_then():
     late = PointInTimeView(CAT, as_of=utc(2030, 1, 1))
     early = late.at(T0)
     assert early.as_of == T0 and early.basis == late.basis
-    assert [d.doc_id for d in early.documents("d")] == [d.doc_id for d in PointInTimeView(CAT, T0).documents("d")]
+    assert [d.doc_id for d in early.documents("d")] == [
+        d.doc_id for d in PointInTimeView(CAT, T0).documents("d")
+    ]
     assert len(early.documents("d")) < len(late.documents("d"))
     assert early.at(T0, basis="released_at").basis == "released_at"
     with pytest.raises(LookAheadError, match=r"^\[after_as_of\]"):

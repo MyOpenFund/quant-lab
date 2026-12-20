@@ -33,8 +33,18 @@ from quant_lab.study.runner import run_study
 
 __all__ = ["run_confirmatory"]
 
-_DRYRUN_KEYS = ("verdict", "analysis_hash", "prereg_hash", "decision_rule", "criteria", "seed", "expected_n",
-                "failing", "snapshot_id", "created_at")
+_DRYRUN_KEYS = (
+    "verdict",
+    "analysis_hash",
+    "prereg_hash",
+    "decision_rule",
+    "criteria",
+    "seed",
+    "expected_n",
+    "failing",
+    "snapshot_id",
+    "created_at",
+)
 
 
 def run_confirmatory(
@@ -69,10 +79,21 @@ def run_confirmatory(
     body = json.loads(raw.decode("utf-8"))
     record = {
         "prereg": gate.to_dict(),
-        "dryrun_ref": {"path": gate.dryrun_path, "sha256": gate.dryrun_hash,
-                       "commit_sha": gate.dryrun_commit_sha, "commit_time": gate.dryrun_commit_time.isoformat(),
-                       **{k: body.get(k) for k in _DRYRUN_KEYS}},
+        "dryrun_ref": {
+            "path": gate.dryrun_path,
+            "sha256": gate.dryrun_hash,
+            "commit_sha": gate.dryrun_commit_sha,
+            "commit_time": gate.dryrun_commit_time.isoformat(),
+            **{k: body.get(k) for k in _DRYRUN_KEYS},
+        },
     }
-    result = run_study(prereg.study_for_run(), catalog, Path(out_dir), label=gate.label, null_draws=null_draws,
-                       workers=workers, gate=record)
+    result = run_study(
+        prereg.study_for_run(),
+        catalog,
+        Path(out_dir),
+        label=gate.label,
+        null_draws=null_draws,
+        workers=workers,
+        gate=record,
+    )
     return result

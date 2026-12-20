@@ -53,5 +53,7 @@ def build_catalog(spec: StudySpec, base_dir: str | Path) -> Catalog:
         except TypeError as e:
             raise QuantLabError("bad_config", f"source {key!r} ({src.kind}.{src.name}): {e}") from None
         except FileNotFoundError as e:
-            raise QuantLabError("source_not_found", f"source {key!r}: {Path(str(e.filename)).name!r}") from None
+            raise QuantLabError(
+                "source_not_found", f"source {key!r}: {Path(str(e.filename)).name!r}"
+            ) from None
     return Catalog(sources)

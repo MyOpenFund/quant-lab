@@ -65,7 +65,9 @@ class TradingCalendar:
         sessions = self._cal.sessions
         pos = sessions.searchsorted(ts, side="right")
         if pos >= len(sessions):
-            raise QuantLabError("calendar_out_of_range", f"no {self.name} session after {d} in the calendar range")
+            raise QuantLabError(
+                "calendar_out_of_range", f"no {self.name} session after {d} in the calendar range"
+            )
         return sessions[pos].date()
 
     def sessions_in_range(self, start: date, end: date) -> list[date]:

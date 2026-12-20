@@ -343,7 +343,9 @@ def test_power_rho_02_n150_one_sided():
 def test_power_two_sided_and_controls():
     z = math.atanh(0.2) * math.sqrt(150 - 3 - 2)
     c = sps.norm.ppf(0.975)
-    assert power_at(150, 0.2, k=2, one_sided=False) == pytest.approx(sps.norm.cdf(z - c) + sps.norm.cdf(-z - c))
+    assert power_at(150, 0.2, k=2, one_sided=False) == pytest.approx(
+        sps.norm.cdf(z - c) + sps.norm.cdf(-z - c)
+    )
 
 
 def test_n_required_is_smallest_n_reaching_target():
@@ -373,8 +375,11 @@ def test_pesaran_timmermann_hand_computed():
     p_hat = ((actual > 0) == (pred > 0)).mean()
     p_star = py * px + (1 - py) * (1 - px)
     v_p = p_star * (1 - p_star) / n
-    v_star = ((2 * py - 1) ** 2 * px * (1 - px) / n + (2 * px - 1) ** 2 * py * (1 - py) / n
-              + 4 * py * px * (1 - py) * (1 - px) / n**2)
+    v_star = (
+        (2 * py - 1) ** 2 * px * (1 - px) / n
+        + (2 * px - 1) ** 2 * py * (1 - py) / n
+        + 4 * py * px * (1 - py) * (1 - px) / n**2
+    )
     s = (p_hat - p_star) / math.sqrt(v_p - v_star)
     r = pesaran_timmermann(actual, pred)
     stat, p = r
@@ -391,19 +396,23 @@ def test_pesaran_timmermann_degenerate():
 
 
 def test_spec_curve_sorted_with_summary():
-    res = pd.DataFrame({
-        "spec_id": ["a", "b", "c", "d"],
-        "estimate": [0.3, -0.1, 0.2, np.nan],
-        "p": [0.01, 0.5, 0.04, 0.2],
-        "window": [5, 10, 5, 10],
-    })
+    res = pd.DataFrame(
+        {
+            "spec_id": ["a", "b", "c", "d"],
+            "estimate": [0.3, -0.1, 0.2, np.nan],
+            "p": [0.01, 0.5, 0.04, 0.2],
+            "window": [5, 10, 5, 10],
+        }
+    )
     out = spec_curve(res)
     assert out.spec_id.tolist() == ["b", "c", "a"] and out["rank"].tolist() == [1, 2, 3]
     assert out.significant.tolist() == [False, True, True]
     assert out.attrs["n_specs"] == 3 and out.attrs["dropped"] == 1
     assert out.attrs["share_significant"] == pytest.approx(2 / 3)
     assert out.attrs["median_estimate"] == pytest.approx(0.2)
-    assert out.attrs["min_estimate"] == pytest.approx(-0.1) and out.attrs["max_estimate"] == pytest.approx(0.3)
+    assert out.attrs["min_estimate"] == pytest.approx(-0.1) and out.attrs["max_estimate"] == pytest.approx(
+        0.3
+    )
     assert "window" in out.columns
 
 
@@ -474,8 +483,15 @@ def test_results_compare_equal_and_serialise_to_json():
     y, X = np.arange(10.0) + np.sin(np.arange(10.0)), sm.add_constant(np.arange(10.0))
     assert ols_hac(y, X, lags=1) == ols_hac(y, X, lags=1)
     nan_fm = fama_macbeth(df.assign(x=0.0), "y", ["x"], [], "month")
-    for res in (a, sa, ols_hac(y, X, lags=1), newey_west_mean(np.arange(5.0)), nan_fm,
-                partial_spearman(np.ones(5), np.arange(5.0), []), pesaran_timmermann(np.ones(4), np.ones(4))):
+    for res in (
+        a,
+        sa,
+        ols_hac(y, X, lags=1),
+        newey_west_mean(np.arange(5.0)),
+        nan_fm,
+        partial_spearman(np.ones(5), np.arange(5.0), []),
+        pesaran_timmermann(np.ones(4), np.ones(4)),
+    ):
         d = json.loads(json.dumps(res.to_dict(), allow_nan=False))
         assert isinstance(d, dict)
     assert nan_fm.to_dict()["slopes"] == {"x": None}
@@ -503,8 +519,11 @@ def test_pesaran_timmermann_too_few_observations_and_variance_identity():
     # V(P) - V(P*) = 4 Py Px (1 - Py)(1 - Px)(n - 1) / n^2 > 0 once both classes are present: no other degenerate case
     for py, px, n in [(0.1, 0.9, 2), (0.5, 0.5, 3), (0.3, 0.7, 50)]:
         ps = py * px + (1 - py) * (1 - px)
-        d = ps * (1 - ps) / n - ((2 * py - 1) ** 2 * px * (1 - px) / n + (2 * px - 1) ** 2 * py * (1 - py) / n
-                                 + 4 * py * px * (1 - py) * (1 - px) / n**2)
+        d = ps * (1 - ps) / n - (
+            (2 * py - 1) ** 2 * px * (1 - px) / n
+            + (2 * px - 1) ** 2 * py * (1 - py) / n
+            + 4 * py * px * (1 - py) * (1 - px) / n**2
+        )
         assert d == pytest.approx(4 * py * px * (1 - py) * (1 - px) * (n - 1) / n**2)
 
 

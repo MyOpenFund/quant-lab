@@ -116,8 +116,9 @@ class NullResult:
         return mc_se(p, self.n_draws - self.n_nan)
 
     def to_dict(self) -> dict:
-        return json_safe({"values": self.values, "seed": self.seed, "n_draws": self.n_draws,
-                          "n_nan": self.n_nan})
+        return json_safe(
+            {"values": self.values, "seed": self.seed, "n_draws": self.n_draws, "n_nan": self.n_nan}
+        )
 
 
 # ---------------------------------------------------------------- counter-based noise
@@ -173,13 +174,16 @@ class _Dim:
                 if self.reference is None:
                     if self.file_dim is None:
                         raise QuantLabError(
-                            "missing_param", "the pipeline reads vectors: pass dim or a reference lookup to the null"
+                            "missing_param",
+                            "the pipeline reads vectors: pass dim or a reference lookup to the null",
                         )
                     self.value = self.file_dim
                 else:
                     ref = np.asarray(self.reference(ids))
                     if ref.ndim != 2 or ref.shape[1] < 1:
-                        raise QuantLabError("invalid_shape", f"the reference lookup returned shape {ref.shape}")
+                        raise QuantLabError(
+                            "invalid_shape", f"the reference lookup returned shape {ref.shape}"
+                        )
                     d = int(ref.shape[1])
                     if self.file_dim is not None and d != self.file_dim:
                         raise QuantLabError(
@@ -219,7 +223,9 @@ class _Pool:
         counts = np.diff(np.concatenate([[0], self.cumulative]))
         pairs = [[t, int(c)] for t, c in zip(self.tokens, counts, strict=True)]
         body = {"key": TOKEN_KEY, "pool": pairs}
-        return hashlib.sha256(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()
+        return hashlib.sha256(
+            json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()
 
 
 def _check_vocabulary(vocabulary: Sequence[str] | Mapping[str, int] | None) -> _Pool | None:
@@ -234,7 +240,12 @@ def _check_vocabulary(vocabulary: Sequence[str] | Mapping[str, int] | None) -> _
     if isinstance(vocabulary, Mapping):
         counts: dict[str, int] = {}
         for t, c in vocabulary.items():
-            if not (isinstance(t, str) and t) or isinstance(c, bool) or not isinstance(c, int | np.integer) or c < 1:
+            if (
+                not (isinstance(t, str) and t)
+                or isinstance(c, bool)
+                or not isinstance(c, int | np.integer)
+                or c < 1
+            ):
                 raise bad
             counts[t] = int(c)
     else:
@@ -281,7 +292,9 @@ def _child(seed: int, i: int) -> np.random.SeedSequence:
     return np.random.SeedSequence(seed, spawn_key=(i,))
 
 
-def _lookups(seed: int, i: int, dims: _Dim, tokenizer, pool) -> tuple[VectorLookup, TokenLookup, np.random.Generator]:
+def _lookups(
+    seed: int, i: int, dims: _Dim, tokenizer, pool
+) -> tuple[VectorLookup, TokenLookup, np.random.Generator]:
     child = _child(seed, i)
     vec_ss, tok_ss = child.spawn(2)
     vkey = int(vec_ss.generate_state(1, np.uint64)[0])
@@ -303,7 +316,9 @@ def random_text_lookups(
     draw = check_int(draw, "draw", minimum=0)
     if dim is not None:
         dim = check_int(dim, "dim", minimum=1)
-    return _lookups(seed, draw, _Dim(dim, None, None, lambda _: None), tokenizer, _check_vocabulary(vocabulary))
+    return _lookups(
+        seed, draw, _Dim(dim, None, None, lambda _: None), tokenizer, _check_vocabulary(vocabulary)
+    )
 
 
 def _draw(pipeline: Pipeline, seed: int, i: int, dims: _Dim, tokenizer, pool) -> float:
@@ -316,7 +331,9 @@ def _draw(pipeline: Pipeline, seed: int, i: int, dims: _Dim, tokenizer, pool) ->
     return value
 
 
-def _read_checkpoint(path: Path, seed: int, dim, identity, vocab: str | None) -> tuple[dict[int, float], int | None]:
+def _read_checkpoint(
+    path: Path, seed: int, dim, identity, vocab: str | None
+) -> tuple[dict[int, float], int | None]:
     raw = path.read_bytes()
     if raw and not raw.endswith(b"\n"):  # torn last line from an interrupted write
         raw = raw[: raw.rfind(b"\n") + 1]
@@ -357,7 +374,9 @@ def _read_checkpoint(path: Path, seed: int, dim, identity, vocab: str | None) ->
             raise QuantLabError("checkpoint_corrupt", f"{path.name}: draw {i} has value {v!r}")
         done[i] = float("nan") if v is None else float(v)
     if file_dim is not None and dim is not None and file_dim != dim:
-        raise QuantLabError("checkpoint_mismatch", f"{path.name} was written with dim {file_dim}, this run has {dim}")
+        raise QuantLabError(
+            "checkpoint_mismatch", f"{path.name} was written with dim {file_dim}, this run has {dim}"
+        )
     return done, file_dim
 
 
@@ -407,8 +426,15 @@ def random_text_null(
         fresh = not path.exists() or path.stat().st_size == 0
         fh = path.open("a", encoding="utf-8")
         if fresh:
-            record({"checkpoint": CHECKPOINT_SCHEMA, "seed": seed, "dim": dim, "identity": identity,
-                    "vocabulary": vocab})
+            record(
+                {
+                    "checkpoint": CHECKPOINT_SCHEMA,
+                    "seed": seed,
+                    "dim": dim,
+                    "identity": identity,
+                    "vocabulary": vocab,
+                }
+            )
     dims = _Dim(dim, file_dim, reference, record)
 
     def run(i: int) -> None:

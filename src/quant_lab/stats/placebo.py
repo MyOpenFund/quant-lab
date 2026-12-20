@@ -58,17 +58,27 @@ class PlaceboResult:
         return mc_se(self.p_two_sided, self.n_used)
 
     def to_dict(self) -> dict:
-        return json_safe({
-            "observed": self.observed, "null": self.null, "shifts": self.shifts,
-            "p_two_sided": self.p_two_sided, "mc_se": self.mc_se, "n_used": self.n_used,
-            "n_nan": self.n_nan, "min_abs": self.min_abs, "reason": self.reason,
-        })
+        return json_safe(
+            {
+                "observed": self.observed,
+                "null": self.null,
+                "shifts": self.shifts,
+                "p_two_sided": self.p_two_sided,
+                "mc_se": self.mc_se,
+                "n_used": self.n_used,
+                "n_nan": self.n_nan,
+                "min_abs": self.min_abs,
+                "reason": self.reason,
+            }
+        )
 
 
 def _value(stat_at_shift: Callable[[int], float], s: int) -> float:
     v = stat_at_shift(s)
     if isinstance(v, bool | np.bool_) or not isinstance(v, int | float | np.integer | np.floating):
-        raise QuantLabError("bad_placebo_value", f"statistic at shift {s} is {type(v).__name__}, not a number")
+        raise QuantLabError(
+            "bad_placebo_value", f"statistic at shift {s} is {type(v).__name__}, not a number"
+        )
     v = float(v)
     if math.isinf(v):
         raise QuantLabError("bad_placebo_value", f"statistic at shift {s} is infinite")

@@ -213,7 +213,8 @@ def _check_dryrun(
     last = _last_commit(top, [rel]) if rel is not None else None
     if rel is None or last is None or _differs_from_head(top, rel):
         raise QuantLabError(
-            "dryrun_uncommitted", f"the dry-run file {path.name!r} must be committed, unchanged, in the work tree"
+            "dryrun_uncommitted",
+            f"the dry-run file {path.name!r} must be committed, unchanged, in the work tree",
         )
     if last[1] > registered_at:
         raise QuantLabError(
@@ -262,7 +263,14 @@ def _check_dryrun(
     if weak:
         raise QuantLabError("dryrun_weakened", "the dry run is weaker than the defaults: " + "; ".join(weak))
     snap = body.get("snapshot_id")
-    return rel, hashlib.sha256(raw).hexdigest(), branch, last[0], last[1], snap if isinstance(snap, str) else None
+    return (
+        rel,
+        hashlib.sha256(raw).hexdigest(),
+        branch,
+        last[0],
+        last[1],
+        snap if isinstance(snap, str) else None,
+    )
 
 
 _AT_LEAST = ("null_draws", "lookahead_instants", "placebo_alpha")
@@ -309,14 +317,17 @@ def _as_datetime(v: Any, column: str) -> datetime:
             v = datetime.fromisoformat(v)
         except ValueError:
             raise QuantLabError(
-                "anchor_date_missing", f"measure column {column!r}: anchors_authored_at {v!r} is not a date-time"
+                "anchor_date_missing",
+                f"measure column {column!r}: anchors_authored_at {v!r} is not a date-time",
             ) from None
     if not isinstance(v, datetime):
         raise QuantLabError(
             "anchor_date_missing", f"measure column {column!r}: anchors_authored_at {v!r} is not a date-time"
         )
     if v.tzinfo is None or v.utcoffset() is None:
-        raise QuantLabError("naive_datetime", f"measure column {column!r}: anchors_authored_at must be timezone-aware")
+        raise QuantLabError(
+            "naive_datetime", f"measure column {column!r}: anchors_authored_at must be timezone-aware"
+        )
     return v.astimezone(UTC)
 
 
@@ -356,14 +367,18 @@ def check_gate(
 ) -> GateResult:
     """Check the gate; see the module documentation."""
     if not isinstance(snapshot, DataSnapshot):
-        raise QuantLabError("invalid_parameter", f"snapshot must be a DataSnapshot, got {type(snapshot).__name__}")
+        raise QuantLabError(
+            "invalid_parameter", f"snapshot must be a DataSnapshot, got {type(snapshot).__name__}"
+        )
     if isinstance(null_draws, bool) or not isinstance(null_draws, int):
         raise QuantLabError("invalid_parameter", f"null_draws must be an int, got {null_draws!r}")
     top = _top(Path(repo_dir))
     prereg_file = Path(prereg_path)
     prereg_rel = _relative(top, prereg_file)
     if prereg_rel is None:
-        raise QuantLabError("not_committed", f"the pre-registration {prereg_file.name!r} is outside the work tree")
+        raise QuantLabError(
+            "not_committed", f"the pre-registration {prereg_file.name!r} is outside the work tree"
+        )
     if not prereg_file.is_file() or _last_commit(top, [prereg_rel]) is None:
         raise QuantLabError("not_committed", f"no commit touches the pre-registration {prereg_rel!r}")
     prereg = read_prereg(prereg_file)
@@ -376,9 +391,7 @@ def check_gate(
     rels = [prereg_rel, study_rel]
     changed = [rel for rel in rels if _differs_from_head(top, rel)]
     if changed:
-        raise QuantLabError(
-            "uncommitted_changes", f"differs from the committed version (HEAD): {changed}"
-        )
+        raise QuantLabError("uncommitted_changes", f"differs from the committed version (HEAD): {changed}")
     prereg = prereg.bind(load_study(study_file))
     spec = prereg.study_spec
     last = _last_commit(top, rels)

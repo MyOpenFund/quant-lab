@@ -65,7 +65,9 @@ class SortResult:
     periods: int
     t_overstated: bool
     skipped_periods: dict[str, int] = field(default_factory=dict)
-    period_spreads: pd.Series = field(compare=False, repr=False, default_factory=lambda: pd.Series(dtype=float))
+    period_spreads: pd.Series = field(
+        compare=False, repr=False, default_factory=lambda: pd.Series(dtype=float)
+    )
     obs: int = 0
     dropped: int = 0
     reason: str | None = None
@@ -79,13 +81,23 @@ class SortResult:
 
     def to_dict(self) -> dict:
         s = self.period_spreads
-        return json_safe({
-            "spread": self.spread, "t": self.t, "p": self.p, "p_dist": self.p_dist, "periods": self.periods,
-            "t_overstated": self.t_overstated, "skipped_periods": self.skipped_periods, "obs": self.obs,
-            "dropped": self.dropped, "reason": self.reason, "lags_used": self.lags_used,
-            "analytic_p_oversized": self.analytic_p_oversized,
-            "period_spreads": series_records(s.index, {"spread": s.to_numpy()}),
-        })
+        return json_safe(
+            {
+                "spread": self.spread,
+                "t": self.t,
+                "p": self.p,
+                "p_dist": self.p_dist,
+                "periods": self.periods,
+                "t_overstated": self.t_overstated,
+                "skipped_periods": self.skipped_periods,
+                "obs": self.obs,
+                "dropped": self.dropped,
+                "reason": self.reason,
+                "lags_used": self.lags_used,
+                "analytic_p_oversized": self.analytic_p_oversized,
+                "period_spreads": series_records(s.index, {"spread": s.to_numpy()}),
+            }
+        )
 
 
 def quantile_sorts(
@@ -139,8 +151,21 @@ def quantile_sorts(
     per = pd.Series(spreads, index=pd.Index(keys, name=period), name="spread", dtype=float)
     lags_used = min(nw_lags, max(len(per) - 1, 0))
     if len(per) < min_periods:
-        return SortResult(math.nan, math.nan, len(per), overlapping, dict(skipped), per, obs, dropped,
-                          "too_few_periods", math.nan, p_dist, lags_used)
+        return SortResult(
+            math.nan,
+            math.nan,
+            len(per),
+            overlapping,
+            dict(skipped),
+            per,
+            obs,
+            dropped,
+            "too_few_periods",
+            math.nan,
+            p_dist,
+            lags_used,
+        )
     r = newey_west_mean(per.to_numpy(), lags=nw_lags, p_dist=p_dist)
-    return SortResult(r.mean, r.t, len(per), overlapping, dict(skipped), per, obs, dropped, r.reason, r.p,
-                      p_dist, lags_used)
+    return SortResult(
+        r.mean, r.t, len(per), overlapping, dict(skipped), per, obs, dropped, r.reason, r.p, p_dist, lags_used
+    )

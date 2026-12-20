@@ -50,7 +50,9 @@ def test_late_documents_are_dropped_disclosed_and_flag_the_dry_run(tmp_path, exa
     catalog = build_catalog(spec, folder)
     result = run_study(spec, catalog, tmp_path / "run", label="exploratory", null_draws=DRAWS)
 
-    events = [json.loads(x) for x in (folder / "data" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    events = [
+        json.loads(x) for x in (folder / "data" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     late = {e["event_id"] for e in events if set(e["doc_ids"]) & late}  # from documents to their events
     dropped = result.design["dropped_ids"].get("item_not_known", [])
     assert dropped and set(dropped) <= late

@@ -91,8 +91,16 @@ class MemVectors:
 
     def __init__(self, docs, name="vec"):
         self.name = name
-        self.encoder = EncoderCard(model_id="test/encoder", revision="r1", dim=4, release_date=date(2023, 1, 1),
-                                   release_source="test", training_cutoff=None, cutoff_source=None, licence="MIT")
+        self.encoder = EncoderCard(
+            model_id="test/encoder",
+            revision="r1",
+            dim=4,
+            release_date=date(2023, 1, 1),
+            release_source="test",
+            training_cutoff=None,
+            cutoff_source=None,
+            licence="MIT",
+        )
         chunks = [c for d in docs for c in chunk_document(d)]
         rows = np.random.default_rng(3).standard_normal((len(chunks), 4))
         self._set = EmbeddingSet(rows, [c.chunk_id for c in chunks], ["0" * 64] * len(chunks), self.encoder)
@@ -144,31 +152,56 @@ def planted_catalog(n=30, follow_ups=5, fingerprint=()):
     for i, d in enumerate(days):
         t = datetime.combine(d, time(14, 0), tzinfo=NY)
         body = " ".join(COMMON) + f" {_word(i)}."  # shared text and a word of its own
-        doc = Document(f"d{i}", EntityRef("code", "A"), "note", t - timedelta(hours=2),
-                       KnownAt(t - timedelta(hours=1), "published", "test"), {"text": body})
+        doc = Document(
+            f"d{i}",
+            EntityRef("code", "A"),
+            "note",
+            t - timedelta(hours=2),
+            KnownAt(t - timedelta(hours=1), "published", "test"),
+            {"text": body},
+        )
         docs.append(doc)
         events.append(Event("note", f"e{i}", EntityRef("code", "A"), t, (doc.doc_id,), {}))
         if big[i]:
             for j in range(follow_ups):
                 k = later + timedelta(days=i * follow_ups + j)
-                docs.append(Document(f"f{i}_{j}", EntityRef("code", "A"), "note", k,
-                                     KnownAt(k, "published", "test"), {"text": f"{_word(i)} {_word(i)} update."}))
+                docs.append(
+                    Document(
+                        f"f{i}_{j}",
+                        EntityRef("code", "A"),
+                        "note",
+                        k,
+                        KnownAt(k, "published", "test"),
+                        {"text": f"{_word(i)} {_word(i)} update."},
+                    )
+                )
     values = 4.0 + np.cumsum(rng.normal(0.0, 0.01, len(SESSIONS)))
     for i, d in enumerate(days):
         if big[i]:
-            values[SESSIONS.index(d):] += 0.5 * rng.choice([-1.0, 1.0])
+            values[SESSIONS.index(d) :] += 0.5 * rng.choice([-1.0, 1.0])
     rows = []
     for d, v in zip(SESSIONS, values, strict=True):
         observed = datetime.combine(d, time(16, 0), tzinfo=NY)
-        rows.append({"series_id": "y", "entity": "Y", "valid_date": d, "observed_at": observed,
-                     "known_at": observed + timedelta(hours=1), "known_at_kind": "published",
-                     "known_at_basis": "test", "value": float(v)})
-    return Catalog({
-        "text": MemText(docs),
-        "vec": MemVectors(docs),
-        "mkt": MemSeries({"y": pd.DataFrame(rows)}, fingerprint=fingerprint),
-        "ev": MemEvents(events),
-    })
+        rows.append(
+            {
+                "series_id": "y",
+                "entity": "Y",
+                "valid_date": d,
+                "observed_at": observed,
+                "known_at": observed + timedelta(hours=1),
+                "known_at_kind": "published",
+                "known_at_basis": "test",
+                "value": float(v),
+            }
+        )
+    return Catalog(
+        {
+            "text": MemText(docs),
+            "vec": MemVectors(docs),
+            "mkt": MemSeries({"y": pd.DataFrame(rows)}, fingerprint=fingerprint),
+            "ev": MemEvents(events),
+        }
+    )
 
 
 CAT = planted_catalog()
@@ -188,13 +221,27 @@ def study_dict(fit_scope="point_in_time", **over) -> dict:
             "mkt": {"kind": "memory", "name": "series"},
             "ev": {"kind": "memory", "name": "events"},
         },
-        "design": {"type": "event", "event_source": "ev", "event_type": "note", "align": "close_to_close",
-                   "non_trading_day": "next",
-                   "sample": {"start": "2024-01-01", "end": "2025-12-31"}},
+        "design": {
+            "type": "event",
+            "event_source": "ev",
+            "event_type": "note",
+            "align": "close_to_close",
+            "non_trading_day": "next",
+            "sample": {"start": "2024-01-01", "end": "2025-12-31"},
+        },
         "measures": {"tf": {"measure": "novelty.tfidf", "params": {**TFIDF, "fit_scope": fit_scope}}},
         "targets": {"move": {"source": "mkt", "series_id": "y", "entity": "Y", "fn": {"name": "abs_change"}}},
-        "tests": [{"id": "t_tf", "measure": "tf", "target": "move", "method": "partial_spearman",
-                   "direction": "positive", "effect": 0.3, "primary": True}],
+        "tests": [
+            {
+                "id": "t_tf",
+                "measure": "tf",
+                "target": "move",
+                "method": "partial_spearman",
+                "direction": "positive",
+                "effect": 0.3,
+                "primary": True,
+            }
+        ],
         "families": {"main": {"tests": ["t_tf"]}},
     }
     out = copy.deepcopy(base)
@@ -259,12 +306,26 @@ def test_dry_run_clean_writes_dryrun_json(clean_dry):
     assert body["analysis_hash"] == r.analysis_hash and body["verdict"] == "clean" and body["seed"] == 7
     assert body["prereg_hash"] == load_prereg(out / "registration" / "prereg.yaml").analysis_hash
     assert body["expected_n"] == 30
-    assert body["criteria"] == {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 3.29,
-                                "lookahead_instants": 3}
+    assert body["criteria"] == {
+        "null_draws": 200,
+        "placebo_alpha": 0.05,
+        "n_tolerance": 0.10,
+        "z_location": 3.29,
+        "lookahead_instants": 3,
+    }
     assert body["failing"] == [] and set(body["statistics"]) == {"t_tf"}
     st = body["statistics"]["t_tf"]
-    assert {"estimate", "p_analytic", "p_null", "p_fl", "p_placebo", "passes_rule", "placebo_misbehaves",
-            "null_location", "null_off_centre"} <= set(st)
+    assert {
+        "estimate",
+        "p_analytic",
+        "p_null",
+        "p_fl",
+        "p_placebo",
+        "passes_rule",
+        "placebo_misbehaves",
+        "null_location",
+        "null_off_centre",
+    } <= set(st)
     assert {x["outcome"] for x in body["lookahead"] if x["check"] == "truncation"} == {"invariant"}
     assert [x["outcome"] for x in body["lookahead"] if x["check"] == "item_visibility"] == ["visible"]
     text = (out / DRYRUN_FILE).read_text(encoding="utf-8")
@@ -274,7 +335,9 @@ def test_dry_run_clean_writes_dryrun_json(clean_dry):
 def test_dry_run_observed_is_random_text_and_keyed_by_seed(tmp_path):
     from quant_lab.study.runner import run_study
 
-    real = run_study(clean_study(), CAT, tmp_path / "real", label="exploratory", null_draws=5).tests[0].estimate
+    real = (
+        run_study(clean_study(), CAT, tmp_path / "real", label="exploratory", null_draws=5).tests[0].estimate
+    )
     a = dry_run(clean_study(), CAT, tmp_path / "a", seed=1, null_draws=5)
     b = dry_run(clean_study(), CAT, tmp_path / "b", seed=1, null_draws=5)
     c = dry_run(clean_study(), CAT, tmp_path / "c", seed=2, null_draws=5)
@@ -292,8 +355,15 @@ def test_dry_run_replaces_vectors_by_random_ones(tmp_path):
     d = study_dict()
     d["sources"]["vec"] = {"kind": "memory", "name": "vectors"}
     d["measures"]["emb"] = {"measure": "novelty.embedding", "params": {**TFIDF, "vector_source": "vec"}}
-    d["tests"].append({"id": "t_emb", "measure": "emb", "target": "move", "method": "partial_spearman",
-                       "direction": "positive"})
+    d["tests"].append(
+        {
+            "id": "t_emb",
+            "measure": "emb",
+            "target": "move",
+            "method": "partial_spearman",
+            "direction": "positive",
+        }
+    )
     spec = StudySpec.model_validate(d)
     real = run_study(spec, CAT, tmp_path / "real", label="exploratory", null_draws=5).tests[1].estimate
     one = dry_run(spec, CAT, tmp_path / "one", seed=1, null_draws=5).statistics["t_emb"]["estimate"]
@@ -385,11 +455,17 @@ T_EARLY = datetime(2023, 12, 1, 12, 0, tzinfo=UTC)  # before every event: a pros
 
 def _env(home: Path, when: datetime | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update({
-        "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "Test Author", "GIT_AUTHOR_EMAIL": "author@example.invalid",
-        "GIT_COMMITTER_NAME": "Test Author", "GIT_COMMITTER_EMAIL": "author@example.invalid",
-    })
+    env.update(
+        {
+            "HOME": str(home),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "author@example.invalid",
+            "GIT_COMMITTER_NAME": "Test Author",
+            "GIT_COMMITTER_EMAIL": "author@example.invalid",
+        }
+    )
     if when is not None:
         stamp = when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S+0000")
         env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = stamp
@@ -408,8 +484,13 @@ class Repo:
     commit_at: datetime = T_COMMIT
 
     def git(self, *args: str, when: datetime | None = None) -> str:
-        out = subprocess.run(["git", "-C", str(self.work), *args], env=_env(self.root, when),
-                             capture_output=True, text=True, check=True)
+        out = subprocess.run(
+            ["git", "-C", str(self.work), *args],
+            env=_env(self.root, when),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         return out.stdout
 
     def commit(self, *paths: str, message: str = "change", when: datetime | None = None) -> None:
@@ -427,15 +508,31 @@ class Repo:
         self.push()
 
 
-def make_repo(tmp_path: Path, clean_dry, *, study: dict | None = None, prospective=False,
-              commit_at=T_COMMIT, catalog=CAT, ignore_study=False) -> Repo:
+def make_repo(
+    tmp_path: Path,
+    clean_dry,
+    *,
+    study: dict | None = None,
+    prospective=False,
+    commit_at=T_COMMIT,
+    catalog=CAT,
+    ignore_study=False,
+) -> Repo:
     _, dry_dir = clean_dry
     root = tmp_path
     work, remote = root / "work", root / "remote.git"
     subprocess.run(["git", "init", "-q", "--bare", str(remote)], env=_env(root), check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(work)], env=_env(root), check=True)
-    repo = Repo(root, work, remote, work / "prereg.yaml", work / "dryrun.json", catalog,
-                snapshot_at=commit_at + timedelta(days=1), commit_at=commit_at)
+    repo = Repo(
+        root,
+        work,
+        remote,
+        work / "prereg.yaml",
+        work / "dryrun.json",
+        catalog,
+        snapshot_at=commit_at + timedelta(days=1),
+        commit_at=commit_at,
+    )
     repo.git("remote", "add", "origin", str(remote))
     write_pair(work, study=study, prereg=prereg_dict(prospective=prospective))
     body = json.loads((dry_dir / DRYRUN_FILE).read_text(encoding="utf-8"))
@@ -508,10 +605,18 @@ def suspect_dryrun(repo: Repo) -> None:
     repo.write_dryrun(verdict="suspect", failing=["t_tf: planted"])
 
 
-@pytest.mark.parametrize("setup, code", [
-    (uncommitted_prereg, "not_committed"), (dirty_tree, "uncommitted_changes"), (unpushed, "not_pushed"),
-    (commit_after_snapshot, "prereg_after_snapshot"), (no_dryrun, "dryrun_missing"),
-    (dryrun_other_hash, "dryrun_hash_mismatch"), (suspect_dryrun, "dryrun_suspect")])
+@pytest.mark.parametrize(
+    "setup, code",
+    [
+        (uncommitted_prereg, "not_committed"),
+        (dirty_tree, "uncommitted_changes"),
+        (unpushed, "not_pushed"),
+        (commit_after_snapshot, "prereg_after_snapshot"),
+        (no_dryrun, "dryrun_missing"),
+        (dryrun_other_hash, "dryrun_hash_mismatch"),
+        (suspect_dryrun, "dryrun_suspect"),
+    ],
+)
 def test_gate_refusals(tmp_git_repo, setup, code):
     setup(tmp_git_repo)
     with pytest.raises(QuantLabError, match=rf"^\[{code}\]"):
@@ -539,7 +644,9 @@ def test_gate_confirmatory_result_fields(tmp_git_repo):
     assert r.remote_branch == "origin/main"
     assert r.snapshot_id == snapshot_for(tmp_git_repo).snapshot_id
     assert len(r.dryrun_hash) == 64
-    assert r.limits == LIMITS == "the gate proves ordering, not ignorance; only prospective arms are unforgeable"
+    assert (
+        r.limits == LIMITS == "the gate proves ordering, not ignorance; only prospective arms are unforgeable"
+    )
     assert LIMITS in str(r)
     d = r.to_dict()
     assert d["prereg_path"] == "prereg.yaml" and d["study_paths"] == ["study.yaml"]
@@ -607,8 +714,13 @@ def test_gate_prospective_violation(tmp_path, clean_dry):
 
 ANCHOR_MEASURE = {
     "measure": "graph.subgraph_movement",
-    "params": {"text_source": "text", "vector_source": "vec", "window_days": 90,
-               "anchors": {"theme": [[1.0, 0.0, 0.0, 0.0]]}, "anchors_id": "theme"},
+    "params": {
+        "text_source": "text",
+        "vector_source": "vec",
+        "window_days": 90,
+        "anchors": {"theme": [[1.0, 0.0, 0.0, 0.0]]},
+        "anchors_id": "theme",
+    },
 }
 
 
@@ -621,8 +733,9 @@ def anchor_study(authored_at: str | None) -> dict:
     return d
 
 
-@pytest.mark.parametrize("authored_at, code", [
-    (None, "anchor_date_missing"), ("2026-02-01T00:00:00Z", "anchor_after_prereg")])
+@pytest.mark.parametrize(
+    "authored_at, code", [(None, "anchor_date_missing"), ("2026-02-01T00:00:00Z", "anchor_after_prereg")]
+)
 def test_gate_researcher_look_ahead(tmp_path, clean_dry, authored_at, code):
     repo = make_repo(tmp_path, clean_dry, study=anchor_study(authored_at))
     with pytest.raises(QuantLabError, match=rf"^\[{code}\]"):
@@ -675,21 +788,59 @@ def test_gate_dryrun_edit_hidden_from_git_status(tmp_git_repo):
         check_gate(*gate_args(tmp_git_repo), null_draws=200)
 
 
-@pytest.mark.parametrize("change", [
-    {"criteria": {"null_draws": 200, "placebo_alpha": 1e-6, "n_tolerance": 0.10, "z_location": 3.29,
-                  "lookahead_instants": 3}},
-    {"criteria": {"null_draws": 50, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 3.29,
-                  "lookahead_instants": 3}},
-    {"criteria": {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.5, "z_location": 3.29,
-                  "lookahead_instants": 3}},
-    {"criteria": {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 10.0,
-                  "lookahead_instants": 3}},
-    {"criteria": {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 3.29,
-                  "lookahead_instants": 0}},
-    {"criteria": None},
-    {"expected_n": 31},
-    {"seed": 8},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {
+            "criteria": {
+                "null_draws": 200,
+                "placebo_alpha": 1e-6,
+                "n_tolerance": 0.10,
+                "z_location": 3.29,
+                "lookahead_instants": 3,
+            }
+        },
+        {
+            "criteria": {
+                "null_draws": 50,
+                "placebo_alpha": 0.05,
+                "n_tolerance": 0.10,
+                "z_location": 3.29,
+                "lookahead_instants": 3,
+            }
+        },
+        {
+            "criteria": {
+                "null_draws": 200,
+                "placebo_alpha": 0.05,
+                "n_tolerance": 0.5,
+                "z_location": 3.29,
+                "lookahead_instants": 3,
+            }
+        },
+        {
+            "criteria": {
+                "null_draws": 200,
+                "placebo_alpha": 0.05,
+                "n_tolerance": 0.10,
+                "z_location": 10.0,
+                "lookahead_instants": 3,
+            }
+        },
+        {
+            "criteria": {
+                "null_draws": 200,
+                "placebo_alpha": 0.05,
+                "n_tolerance": 0.10,
+                "z_location": 3.29,
+                "lookahead_instants": 0,
+            }
+        },
+        {"criteria": None},
+        {"expected_n": 31},
+        {"seed": 8},
+    ],
+)
 def test_gate_refuses_a_weakened_dry_run(tmp_git_repo, change):
     tmp_git_repo.write_dryrun(**change)
     with pytest.raises(QuantLabError, match=r"^\[dryrun_weakened\]"):
@@ -697,8 +848,15 @@ def test_gate_refuses_a_weakened_dry_run(tmp_git_repo, change):
 
 
 def test_gate_accepts_stricter_criteria(tmp_git_repo):
-    tmp_git_repo.write_dryrun(criteria={"null_draws": 500, "placebo_alpha": 0.10, "n_tolerance": 0.05,
-                                        "z_location": 2.0, "lookahead_instants": 5})
+    tmp_git_repo.write_dryrun(
+        criteria={
+            "null_draws": 500,
+            "placebo_alpha": 0.10,
+            "n_tolerance": 0.05,
+            "z_location": 2.0,
+            "lookahead_instants": 5,
+        }
+    )
     assert check_gate(*gate_args(tmp_git_repo), null_draws=200).label == "confirmatory"
 
 
@@ -711,8 +869,14 @@ def test_gate_dry_run_must_name_this_prereg(tmp_git_repo):
 def test_leaky_dry_run_with_weakened_criteria_cannot_pass_the_gate(tmp_path):
     """The reviewer's case: a leaky study dry-run with a tiny placebo alpha (and look-ahead off) comes out
     clean, but the gate refuses it."""
-    r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path / "dry", null_draws=5, placebo_alpha=1e-6,
-                lookahead_instants=0)
+    r = dry_run(
+        study_with_full_sample_tfidf(),
+        CAT,
+        tmp_path / "dry",
+        null_draws=5,
+        placebo_alpha=1e-6,
+        lookahead_instants=0,
+    )
     # With look-ahead off the dry run has no look-ahead evidence: suspect, whatever the other legs say.
     assert r.verdict == "suspect" and r.failing == [
         "measure tf: lookahead_untested (no truncation check could be made at any instant)"
@@ -743,7 +907,10 @@ def test_gate_unpushed_dry_run(tmp_git_repo):
     tmp_git_repo.commit("dryrun.json", message="dry run again")
     with pytest.raises(QuantLabError, match=r"^\[not_pushed\]"):
         check_gate(*gate_args(tmp_git_repo), null_draws=200)
-    assert check_gate(*gate_args(tmp_git_repo), null_draws=200, allow_unpushed=True).label == "confirmatory-local"
+    assert (
+        check_gate(*gate_args(tmp_git_repo), null_draws=200, allow_unpushed=True).label
+        == "confirmatory-local"
+    )
 
 
 def test_gate_ignores_a_forged_author_date(tmp_git_repo):
@@ -754,7 +921,9 @@ def test_gate_ignores_a_forged_author_date(tmp_git_repo):
     tmp_git_repo.git("add", "prereg.yaml")
     env = _env(tmp_git_repo.root, honest)
     env["GIT_AUTHOR_DATE"] = "2020-01-01T00:00:00+0000"
-    subprocess.run(["git", "-C", str(tmp_git_repo.work), "commit", "-q", "-m", "back-dated"], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_git_repo.work), "commit", "-q", "-m", "back-dated"], env=env, check=True
+    )
     tmp_git_repo.push()
     # snapshot at T_COMMIT + 1 day: after the forged author date, before the honest committer date
     with pytest.raises(QuantLabError, match=r"^\[prereg_after_snapshot\]"):
@@ -802,8 +971,10 @@ def test_dry_run_flags_a_within_view_fit(tmp_path, monkeypatch):
     assert any(f.startswith("measure tf: look_ahead") for f in r.failing)
     assert any("as_of view" in x.get("detail", "") for x in r.lookahead)
     # The failing line names what happened: the value differs from the as_of view's, nothing was injected.
-    assert any(f.startswith("measure tf: look_ahead (its value at ") and f.endswith("in the as_of view)")
-               for f in r.failing)
+    assert any(
+        f.startswith("measure tf: look_ahead (its value at ") and f.endswith("in the as_of view)")
+        for f in r.failing
+    )
     assert not any("removed or injected" in f for f in r.failing)
 
 
@@ -830,7 +1001,9 @@ def test_dry_run_warns_when_a_measure_is_never_testable(tmp_path, monkeypatch):
     r = dry_run(clean_study(), CAT, tmp_path, null_draws=5)
     body = json.loads((tmp_path / DRYRUN_FILE).read_text(encoding="utf-8"))
     assert {x["outcome"] for x in body["lookahead"] if x["check"] == "truncation"} == {"not_testable"}
-    assert [w["code"] for w in body["warnings"] if w["code"] == "lookahead_untested"] == ["lookahead_untested"]
+    assert [w["code"] for w in body["warnings"] if w["code"] == "lookahead_untested"] == [
+        "lookahead_untested"
+    ]
     # No look-ahead evidence is not a clean bill of health.
     assert r.verdict == "suspect" and body["verdict"] == "suspect"
     assert any(f.startswith("measure tf: lookahead_untested (") for f in r.failing)
@@ -891,11 +1064,19 @@ def test_run_confirmatory_refuses_a_snapshot_other_than_the_gates(tmp_git_repo, 
     from quant_lab.study import confirm
 
     real = check_gate(*gate_args(tmp_git_repo), null_draws=200)
-    monkeypatch.setattr(confirm, "check_gate", lambda *a, **k: dataclasses.replace(real, snapshot_id="0" * 64))
+    monkeypatch.setattr(
+        confirm, "check_gate", lambda *a, **k: dataclasses.replace(real, snapshot_id="0" * 64)
+    )
     out = tmp_path / "run"
     with pytest.raises(QuantLabError, match=r"^\[snapshot_mismatch\]"):
-        confirm.run_confirmatory(tmp_git_repo.prereg, CAT, out, snapshot=snapshot_for(tmp_git_repo),
-                                 dryrun_path=tmp_git_repo.dryrun, null_draws=200)
+        confirm.run_confirmatory(
+            tmp_git_repo.prereg,
+            CAT,
+            out,
+            snapshot=snapshot_for(tmp_git_repo),
+            dryrun_path=tmp_git_repo.dryrun,
+            null_draws=200,
+        )
     assert not (out / "result.json").exists()
 
 
@@ -906,8 +1087,14 @@ def test_run_confirmatory_refuses_files_changed_after_the_gate(tmp_git_repo, tmp
     real = check_gate(*gate_args(tmp_git_repo), null_draws=200)
     monkeypatch.setattr(confirm, "check_gate", lambda *a, **k: dataclasses.replace(real, **{field: "f" * 64}))
     with pytest.raises(QuantLabError, match=r"^\[gate_stale\]"):
-        confirm.run_confirmatory(tmp_git_repo.prereg, CAT, tmp_path / "run", snapshot=snapshot_for(tmp_git_repo),
-                                 dryrun_path=tmp_git_repo.dryrun, null_draws=200)
+        confirm.run_confirmatory(
+            tmp_git_repo.prereg,
+            CAT,
+            tmp_path / "run",
+            snapshot=snapshot_for(tmp_git_repo),
+            dryrun_path=tmp_git_repo.dryrun,
+            null_draws=200,
+        )
     assert not (tmp_path / "run").exists()
 
 
@@ -922,7 +1109,8 @@ def late_catalog(delay: timedelta, every: int = 1) -> Catalog:
     late = {f"d{i}" for i in range(0, 30, every)}
     docs = [
         replace(d, known_at=KnownAt(d.known_at.at + delay, d.known_at.kind, d.known_at.basis))
-        if d.doc_id in late else d
+        if d.doc_id in late
+        else d
         for d in text.documents()
     ]
     return Catalog({"text": MemText(docs), "vec": CAT.get("vec"), "mkt": CAT.get("mkt"), "ev": CAT.get("ev")})
@@ -965,7 +1153,8 @@ def test_dry_run_checks_item_visibility_for_every_kept_event(tmp_path):
     text = CAT.get("text")
     docs = [
         replace(d, known_at=KnownAt(d.known_at.at + timedelta(days=5), "published", "test"))
-        if d.doc_id == "d1" else d
+        if d.doc_id == "d1"
+        else d
         for d in text.documents()
     ]
     cat = Catalog({"text": MemText(docs), "vec": CAT.get("vec"), "mkt": CAT.get("mkt"), "ev": CAT.get("ev")})
@@ -998,8 +1187,12 @@ def test_run_warns_when_the_dry_run_read_other_data(tmp_path):
 
     snap = create_snapshot(CAT, tmp_path / "snap").snapshot_id
     for dry_snap, warned in ((snap, False), ("f" * 64, True)):
-        gate = {"prereg": {"label": "confirmatory", "snapshot_id": snap},
-                "dryrun_ref": {"snapshot_id": dry_snap}}
-        r = run_study(clean_study(), CAT, tmp_path / dry_snap[:4], label="confirmatory", null_draws=200, gate=gate)
+        gate = {
+            "prereg": {"label": "confirmatory", "snapshot_id": snap},
+            "dryrun_ref": {"snapshot_id": dry_snap},
+        }
+        r = run_study(
+            clean_study(), CAT, tmp_path / dry_snap[:4], label="confirmatory", null_draws=200, gate=gate
+        )
         codes = [w.code for w in r.warnings]
         assert ("dryrun_other_snapshot" in codes) is warned

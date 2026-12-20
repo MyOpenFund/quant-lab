@@ -89,7 +89,8 @@ def _split_narrative(text: str) -> dict[str, str]:
             name = line[3:].strip()
             if name.lower() not in canonical:
                 raise QuantLabError(
-                    "bad_narrative", f"unknown narrative section {name!r}; use one of {list(NARRATIVE_SECTIONS)}"
+                    "bad_narrative",
+                    f"unknown narrative section {name!r}; use one of {list(NARRATIVE_SECTIONS)}",
                 )
             current = canonical[name.lower()]
             if current in out and any(x.strip() for x in out[current]):
@@ -97,7 +98,9 @@ def _split_narrative(text: str) -> dict[str, str]:
             out[current] = []
             continue
         if line.startswith("# "):
-            raise QuantLabError("bad_narrative", "the narrative has no title: the report's title is generated")
+            raise QuantLabError(
+                "bad_narrative", "the narrative has no title: the report's title is generated"
+            )
         out.setdefault(current, []).append(line)
     return {k: "\n".join(v).strip() for k, v in out.items() if "\n".join(v).strip()}
 
@@ -134,17 +137,23 @@ def _fill(ctx: dict[str, Any], match: re.Match) -> str:
     value = _resolve(ctx, path)
     if flt is not None:
         if isinstance(value, bool) or not isinstance(value, int | float):
-            raise QuantLabError("bad_placeholder", f"{{{{ {path} | {flt} }}}}: {flt} needs a number, got "
-                                f"{type(value).__name__}")
+            raise QuantLabError(
+                "bad_placeholder",
+                f"{{{{ {path} | {flt} }}}}: {flt} needs a number, got {type(value).__name__}",
+            )
         try:
             return (num if flt == "num" else pct)(value)
         except Exception as e:  # noqa: BLE001 - a formatter failing on a value: never a raw error
-            raise QuantLabError("bad_placeholder", f"{{{{ {path} | {flt} }}}}: {type(e).__name__}: {e}") from None
+            raise QuantLabError(
+                "bad_placeholder", f"{{{{ {path} | {flt} }}}}: {type(e).__name__}: {e}"
+            ) from None
     if value is None:
         return "n/a"
     if isinstance(value, bool) or not isinstance(value, str | int | float):
-        raise QuantLabError("bad_placeholder", f"{{{{ {path} }}}}: a placeholder names a single value, not a "
-                            f"{type(value).__name__}")
+        raise QuantLabError(
+            "bad_placeholder",
+            f"{{{{ {path} }}}}: a placeholder names a single value, not a {type(value).__name__}",
+        )
     return str(value)
 
 
@@ -222,13 +231,18 @@ def _scalar_meta(meta: dict[str, Any]) -> list[list[Any]]:
 def _data(result: Result) -> str:
     s, design, snap = result.study, result.design, result.snapshot
     parts = [
-        (f"Every read goes through one point-in-time view at {s.get('as_of')}: a document, an observation "
-        "or an event enters only once it was known."),
+        (
+            f"Every read goes through one point-in-time view at {s.get('as_of')}: a document, an observation "
+            "or an event enters only once it was known."
+        ),
         "**Sources and licences.**\n\n" + table(["Source", "Licence"], sorted(result.licences.items())),
         f"**Data snapshot** {_code(snap.get('snapshot_id'))}.\n\n"
         + table(
             ["Input", "Rows", "Latest known at", "sha256"],
-            [[i["name"], i["rows"], i["max_known_at"] or "n/a", i["sha256"][:12]] for i in snap.get("inputs", [])],
+            [
+                [i["name"], i["rows"], i["max_known_at"] or "n/a", i["sha256"][:12]]
+                for i in snap.get("inputs", [])
+            ],
         ),
     ]
     sample = design.get("sample")
@@ -248,8 +262,10 @@ def _data(result: Result) -> str:
     )
     if "n_members" in design:
         m = design["n_members"]
-        parts.append(f"**Universe.** Point-in-time members per row: min {m['min']}, median {num(m['median'])}, "
-                     f"max {m['max']}.")
+        parts.append(
+            f"**Universe.** Point-in-time members per row: min {m['min']}, median {num(m['median'])}, "
+            f"max {m['max']}."
+        )
     meta = design.get("meta", {})
     if meta:
         parts.append("**Design.**\n\n" + table(["Setting", "Value"], _scalar_meta(meta)))
@@ -259,8 +275,14 @@ def _data(result: Result) -> str:
             + table(
                 ["Source", "Model", "Revision", "Effective cutoff", "Basis", "Card hash"],
                 [
-                    [e["source"], e["card"]["model_id"], e["card"]["revision"], e["effective_cutoff"],
-                     e["cutoff_basis"], e["card_hash"][:12]]
+                    [
+                        e["source"],
+                        e["card"]["model_id"],
+                        e["card"]["revision"],
+                        e["effective_cutoff"],
+                        e["cutoff_basis"],
+                        e["card_hash"][:12],
+                    ]
                     for e in result.encoders
                 ],
             )
@@ -297,7 +319,9 @@ def _graph_summaries(result: Result) -> str:
         items = g.get("items") or {}
         rows = summary_rows(items)
         hashes = ", ".join(_code(h) for h in g.get("rule_hashes", [])) or "none"
-        head = f"Measure column {_code(col)}: {g.get('n_items', len(items))} items; graph rule hashes {hashes}."
+        head = (
+            f"Measure column {_code(col)}: {g.get('n_items', len(items))} items; graph rule hashes {hashes}."
+        )
         if rows:
             head += "\n\n" + table(["Diagnostic", "Items", "First", "Median", "Last", "Min", "Max"], rows)
         blocks.append(head)
@@ -330,8 +354,9 @@ def _legs(result: Result) -> list[str]:
             "to another event of the same type; two-sided p."
         )
     if any(t.encoder_split for t in result.tests):
-        out.append("*Encoder split*: every encoder-based test is re-estimated before and after its encoder's "
-                   "cutoff.")
+        out.append(
+            "*Encoder split*: every encoder-based test is re-estimated before and after its encoder's cutoff."
+        )
     return out
 
 
@@ -350,8 +375,12 @@ def _ordering(result: Result) -> str:
 
 
 def _method(result: Result) -> str:
-    parts = [("**Measures.** Each measure states the algebraic object it computes and how it moves when its "
-             "inputs move; a measured stability, when declared, says where it was measured.")]
+    parts = [
+        (
+            "**Measures.** Each measure states the algebraic object it computes and how it moves when its "
+            "inputs move; a measured stability, when declared, says where it was measured."
+        )
+    ]
     parts += [_measure_block(col, m) for col, m in result.measures.items()]
     if result.graph:
         rule = result.graph["rule"]
@@ -365,22 +394,36 @@ def _method(result: Result) -> str:
         + table(
             ["Test", "Measure", "Target", "Controls", "Method", "Statistic", "Direction", "Primary"],
             [
-                [t.test_id, t.measure, t.target, ", ".join(t.controls) or "none", t.method,
-                 t.estimate_statistic, t.direction, t.primary]
+                [
+                    t.test_id,
+                    t.measure,
+                    t.target,
+                    ", ".join(t.controls) or "none",
+                    t.method,
+                    t.estimate_statistic,
+                    t.direction,
+                    t.primary,
+                ]
                 for t in result.tests
             ],
         )
     )
-    families = ", ".join(f"{_code(f)} ({', '.join(v.test_id for v in vs)})" for f, vs in result.families.items())
+    families = ", ".join(
+        f"{_code(f)} ({', '.join(v.test_id for v in vs)})" for f, vs in result.families.items()
+    )
     rule = _rule_text(result)
     if rule:
-        legs = (f"its analytic p is below {num(rule['analytic_alpha'])}, its random-text null p is below "
-                f"{num(rule['null_alpha'])}, and it survives Benjamini–Hochberg at q {num(rule['bh_q'])} applied "
-                "to the larger of its two p-values within each family")
+        legs = (
+            f"its analytic p is below {num(rule['analytic_alpha'])}, its random-text null p is below "
+            f"{num(rule['null_alpha'])}, and it survives Benjamini–Hochberg at q {num(rule['bh_q'])} applied "
+            "to the larger of its two p-values within each family"
+        )
     else:
-        legs = ("its analytic p and its random-text null p are both below their alphas and it survives "
-                "Benjamini–Hochberg applied to the larger of the two within each family (this result does "
-                "not record the alphas)")
+        legs = (
+            "its analytic p and its random-text null p are both below their alphas and it survives "
+            "Benjamini–Hochberg applied to the larger of the two within each family (this result does "
+            "not record the alphas)"
+        )
     parts.append(
         f"**Decision rule.** A test is supported when {legs}. Families: {families or 'none declared'}. A test "
         "outside every family is reported, not decided."
@@ -420,27 +463,60 @@ def _supported(t: TestRecord) -> Any:
 def _results(result: Result) -> str:
     parts = [
         table(
-            ["Test", "Statistic", "n", "Estimate", "Analytic p", "Null p", "Draws", "Null MC SE",
-             "FL p", "FL statistic", "Placebo p", "Power", "Supported"],
             [
-                [t.test_id, t.estimate_statistic, t.n, t.estimate, t.p_analytic, t.p_null, t.null_draws,
-                 t.null_mc_se, t.p_fl, t.p_fl_statistic or "n/a", t.p_placebo, t.power, _supported(t)]
+                "Test",
+                "Statistic",
+                "n",
+                "Estimate",
+                "Analytic p",
+                "Null p",
+                "Draws",
+                "Null MC SE",
+                "FL p",
+                "FL statistic",
+                "Placebo p",
+                "Power",
+                "Supported",
+            ],
+            [
+                [
+                    t.test_id,
+                    t.estimate_statistic,
+                    t.n,
+                    t.estimate,
+                    t.p_analytic,
+                    t.p_null,
+                    t.null_draws,
+                    t.null_mc_se,
+                    t.p_fl,
+                    t.p_fl_statistic or "n/a",
+                    t.p_placebo,
+                    t.power,
+                    _supported(t),
+                ]
                 for t in result.tests
             ],
         ),
-        ("`n` counts events (event designs) or kept periods (panels). FL: Freedman–Lane; its statistic can "
-        "differ from the estimate's (for quantile sorts it is the rank coefficient, not the spread)."),
+        (
+            "`n` counts events (event designs) or kept periods (panels). FL: Freedman–Lane; its statistic can "
+            "differ from the estimate's (for quantile sorts it is the rank coefficient, not the spread)."
+        ),
     ]
     if any(len(t.verdicts) > 1 for t in result.tests):
-        parts[-1] += (" A test in several families is supported only if every family supports it; its cell "
-                      "lists each family's verdict.")
+        parts[-1] += (
+            " A test in several families is supported only if every family supports it; its cell "
+            "lists each family's verdict."
+        )
     if result.families:
         parts.append(
             "**Family decisions.**\n\n"
             + table(
                 ["Family", "Test", "Supported", "Larger p", "BH", "Reason"],
-                [[v.family, v.test_id, v.supported, v.p_max, v.bh, v.reason or "none"]
-                 for vs in result.families.values() for v in vs],
+                [
+                    [v.family, v.test_id, v.supported, v.p_max, v.bh, v.reason or "none"]
+                    for vs in result.families.values()
+                    for v in vs
+                ],
             )
         )
     split = [t for t in result.tests if t.encoder_split is not None]
@@ -464,25 +540,33 @@ def _robustness(result: Result) -> str:
         bits = []
         nl = t.null or {}
         if nl.get("n_draws"):
-            bits.append(f"random-text null over {nl['n_draws']} draws ({nl.get('n_nan', 0)} missing), one-sided p "
-                        f"{num(t.p_null)} (Monte Carlo SE {num(t.null_mc_se)}), seed {nl.get('seed')}")
+            bits.append(
+                f"random-text null over {nl['n_draws']} draws ({nl.get('n_nan', 0)} missing), one-sided p "
+                f"{num(t.p_null)} (Monte Carlo SE {num(t.null_mc_se)}), seed {nl.get('seed')}"
+            )
         else:
             bits.append(f"no random-text null ({nl.get('reason', 'not run')})")
         fl = t.freedman_lane or {}
         if fl.get("n_draws"):
-            bits.append(f"Freedman–Lane over {fl['n_draws']} permutations on {fl.get('scale')}, p {num(t.p_fl)} "
-                        f"for the {t.p_fl_statistic}")
+            bits.append(
+                f"Freedman–Lane over {fl['n_draws']} permutations on {fl.get('scale')}, p {num(t.p_fl)} "
+                f"for the {t.p_fl_statistic}"
+            )
         elif fl:
             bits.append(f"no Freedman–Lane ({fl.get('reason')})")
         pl = t.placebo
         if pl:
             shifts = pl.get("shifts") or []
-            bits.append(f"date-shift placebo over {len(shifts)} shifts up to ±{pl.get('max_shift')} sessions "
-                        f"(excluding days within {pl.get('exclusion_within')} of a same-type event), two-sided "
-                        f"p {num(t.p_placebo)}")
+            bits.append(
+                f"date-shift placebo over {len(shifts)} shifts up to ±{pl.get('max_shift')} sessions "
+                f"(excluding days within {pl.get('exclusion_within')} of a same-type event), two-sided "
+                f"p {num(t.p_placebo)}"
+            )
         if t.column_cost:
-            bits.append("rows removed by columns it does not use: "
-                        + ", ".join(f"{c} {n}" for c, n in t.column_cost.items()))
+            bits.append(
+                "rows removed by columns it does not use: "
+                + ", ".join(f"{c} {n}" for c, n in t.column_cost.items())
+            )
         items.append(f"- {_code(t.test_id)}: " + "; ".join(bits) + ".")
     parts = ["\n".join(items)]
     dr = result.dryrun_ref
@@ -506,8 +590,10 @@ def _robustness(result: Result) -> str:
 def _limitations(result: Result) -> str:
     items = []
     if result.label not in CONFIRMATORY_LABELS:
-        items.append(f"This is a{'n' if result.label[0] in 'aeiou' else ''} {result.label} run, not "
-                     "pre-registered: it cannot confirm the hypothesis.")
+        items.append(
+            f"This is a{'n' if result.label[0] in 'aeiou' else ''} {result.label} run, not "
+            "pre-registered: it cannot confirm the hypothesis."
+        )
     for t in result.tests:
         if t.analytic_p_oversized:
             unit = "events" if t.method == "ols_hac" else "periods"
@@ -526,11 +612,15 @@ def _limitations(result: Result) -> str:
         if s is None:
             continue
         if s.share_pre:
-            items.append(f"Encoder look-ahead: {pct(s.share_pre)} of the rows of test {_code(t.test_id)} are on or "
-                         f"before the cutoff of {s.encoder} ({s.cutoff}); the encoder may have read about them.")
+            items.append(
+                f"Encoder look-ahead: {pct(s.share_pre)} of the rows of test {_code(t.test_id)} are on or "
+                f"before the cutoff of {s.encoder} ({s.cutoff}); the encoder may have read about them."
+            )
         if not s.post.inference:
-            items.append(f"Test {_code(t.test_id)} has too few {s.unit} after the encoder's cutoff for inference "
-                         f"({s.post.n}, fewer than {s.min_post}).")
+            items.append(
+                f"Test {_code(t.test_id)} has too few {s.unit} after the encoder's cutoff for inference "
+                f"({s.post.n}, fewer than {s.min_post})."
+            )
     for w in result.warnings:
         lead = WARNING_LEADS.get(w.code, "")
         if w.origin == "validator":
@@ -547,13 +637,19 @@ def _disclosure(result: Result) -> str:
     parts = [f"**Encoder.** {result.disclosure}"]
     anchors = {c: [d for d in ds if d] for c, ds in result.anchors_authored_at.items()}
     if any(anchors.values()):
-        parts.append("**Researcher look-ahead.** Hand-written anchors, authored at: "
-                     + "; ".join(f"{_code(c)} {', '.join(ds)}" for c, ds in anchors.items() if ds) + ".")
+        parts.append(
+            "**Researcher look-ahead.** Hand-written anchors, authored at: "
+            + "; ".join(f"{_code(c)} {', '.join(ds)}" for c, ds in anchors.items() if ds)
+            + "."
+        )
     else:
         parts.append("**Researcher look-ahead.** No measure uses hand-written anchors.")
     if result.ex_post_metadata:
-        parts.append("**Later knowledge.** Read with later knowledge on purpose: "
-                     + "; ".join(result.ex_post_metadata) + ".")
+        parts.append(
+            "**Later knowledge.** Read with later knowledge on purpose: "
+            + "; ".join(result.ex_post_metadata)
+            + "."
+        )
     else:
         parts.append("**Later knowledge.** No input was read with later knowledge.")
     parts.append("**Licences.** " + "; ".join(f"{k}: {v}" for k, v in sorted(result.licences.items())) + ".")
@@ -570,8 +666,9 @@ def _disclosure(result: Result) -> str:
                 f"Limits of the gate: {g.get('limits', LIMITS)}."
             )
         else:
-            parts.append(f"**Registration.** No gate record is attached to this result. Limits of the gate: "
-                         f"{LIMITS}.")
+            parts.append(
+                f"**Registration.** No gate record is attached to this result. Limits of the gate: {LIMITS}."
+            )
     parts.append(NOT_ADVICE)
     return "\n\n".join(parts)
 
@@ -589,15 +686,19 @@ def _reproducibility(result: Result) -> str:
     g = result.prereg or {}
     env = result.environment
     packages = ", ".join(f"{k} {v}" for k, v in env.get("packages", {}).items())
-    seeds = "; ".join(f"{k}: null {v.get('null')}, Freedman–Lane {v.get('freedman_lane')}"
-                      for k, v in result.seeds.get("tests", {}).items())
+    seeds = "; ".join(
+        f"{k}: null {v.get('null')}, Freedman–Lane {v.get('freedman_lane')}"
+        for k, v in result.seeds.get("tests", {}).items()
+    )
     lines = [
         f"- Run {_code(result.run_id)}, created {result.created_at}, label {_code(result.label)}.",
         f"- Study analysis hash {_code(result.study.get('analysis_hash'))}.",
     ]
     if g:
-        lines.append(f"- Pre-registration hash {_code(g.get('prereg_hash'))}; registration commit "
-                     f"{_code(g.get('commit_sha'))}.")
+        lines.append(
+            f"- Pre-registration hash {_code(g.get('prereg_hash'))}; registration commit "
+            f"{_code(g.get('commit_sha'))}."
+        )
     else:
         lines.append("- No registration commit (not a gated run).")
     lines += [
@@ -606,8 +707,10 @@ def _reproducibility(result: Result) -> str:
         f"- Environment: {env.get('implementation')} {env.get('python')}; {packages}.",
         f"- Command: {_code(_command(result))}.",
         "",
-        ("The same study on the same snapshot with the same seeds gives the same result, except its run id "
-        "and creation time."),
+        (
+            "The same study on the same snapshot with the same seeds gives the same result, except its run id "
+            "and creation time."
+        ),
     ]
     return "\n".join(lines)
 
@@ -633,8 +736,13 @@ def _references(result: Result) -> str:
 
 
 def _template() -> jinja2.Template:
-    env = jinja2.Environment(autoescape=False, trim_blocks=True, lstrip_blocks=True,
-                             keep_trailing_newline=True, undefined=jinja2.StrictUndefined)
+    env = jinja2.Environment(
+        autoescape=False,
+        trim_blocks=True,
+        lstrip_blocks=True,
+        keep_trailing_newline=True,
+        undefined=jinja2.StrictUndefined,
+    )
     source = files("quant_lab.report").joinpath("templates", "academic.md.j2").read_text(encoding="utf-8")
     return env.from_string(source)
 
@@ -655,7 +763,9 @@ def render_report(result: Result, narrative: str | None = None) -> str:
         "Reproducibility": _reproducibility(result),
         "References": _references(result),
     }
-    sections = [(name, "\n\n".join(x for x in (text.get(name), body) if x)) for name, body in generated.items()]
+    sections = [
+        (name, "\n\n".join(x for x in (text.get(name), body) if x)) for name, body in generated.items()
+    ]
     return _template().render(
         run_id=result.run_id,
         plain=result.plain,
@@ -675,8 +785,9 @@ def write_report(result: Result, narrative: Path | None, out_dir: Path) -> Path:
         try:
             text = Path(narrative).read_text(encoding="utf-8")
         except OSError as e:
-            raise QuantLabError("bad_narrative", f"cannot read narrative {Path(narrative).name!r}: "
-                                f"{type(e).__name__}") from None
+            raise QuantLabError(
+                "bad_narrative", f"cannot read narrative {Path(narrative).name!r}: {type(e).__name__}"
+            ) from None
     md = render_report(result, text)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)

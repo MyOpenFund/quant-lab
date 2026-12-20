@@ -172,8 +172,13 @@ def test_null_prints_the_random_text_null_and_resumes(example, capsys):
 
 
 def test_dryrun_suspect_exits_1(example, capsys):
-    edit_study(example, design={**yaml.safe_load((example / "study.yaml").read_text())["design"],
-                                "sample": {"start": "2021-01-01", "end": "2025-12-31"}})
+    edit_study(
+        example,
+        design={
+            **yaml.safe_load((example / "study.yaml").read_text())["design"],
+            "sample": {"start": "2021-01-01", "end": "2025-12-31"},
+        },
+    )
     code, _out, err = run(["dryrun", example / "study.yaml", "--draws", "10"], capsys)
     assert code == EXIT_ERROR and "[dryrun_suspect]" in err and "sample_drift" in err
     assert (example / "dryrun" / "dryrun.json").is_file()
@@ -187,8 +192,11 @@ def test_report_and_report_lint(example, capsys):
     result = example / "runs" / "exploratory" / "result.json"
     code, out, _ = run(["report", result, "--narrative", example / "narrative.md"], capsys)
     assert code == 0 and Path(out.strip()) == result.parent / "report.md"
-    assert (result.parent / "report.md").read_text(encoding="utf-8").splitlines()[2].startswith(
-        "> **In plain words:**"
+    assert (
+        (result.parent / "report.md")
+        .read_text(encoding="utf-8")
+        .splitlines()[2]
+        .startswith("> **In plain words:**")
     )
     assert run(["report", "lint", example / "narrative.md"], capsys)[0] == 0
     bad = example / "bad.md"
@@ -212,8 +220,19 @@ def test_graph_rule_compare_aggregates_over_vector_sets(tmp_path, capsys):
         np.save(p, rng.standard_normal((30, 6)))
         paths.append(p)
     code, out, _ = run(
-        ["graph-rule", "compare", *paths, "--rule", '{"rule": "quantile", "q": 0.9}',
-         "--rule", '{"rule": "mutual_knn", "k": 3}', "--draws", "4", "--seed", "1"],
+        [
+            "graph-rule",
+            "compare",
+            *paths,
+            "--rule",
+            '{"rule": "quantile", "q": 0.9}',
+            "--rule",
+            '{"rule": "mutual_knn", "k": 3}',
+            "--draws",
+            "4",
+            "--seed",
+            "1",
+        ],
         capsys,
     )
     body = json.loads(out)
@@ -231,13 +250,16 @@ def test_graph_rule_compare_refuses_a_bad_rule(tmp_path, capsys):
     assert code == EXIT_ERROR and "[bad_rule]" in err
 
 
-@pytest.mark.skipif(importlib.util.find_spec("sentence_transformers") is not None,
-                    reason="the [embed] extra is installed")
+@pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is not None, reason="the [embed] extra is installed"
+)
 def test_embed_needs_the_extra(example, tmp_path, capsys):
     card = tmp_path / "card.yaml"
     card.write_text(yaml.safe_dump(load_embedding_set(example / "data" / "vectors").card.to_dict()))
-    code, _, err = run(["embed", example / "study.yaml", "--source", "text", "--card", card,
-                        "--out", tmp_path / "vec"], capsys)
+    code, _, err = run(
+        ["embed", example / "study.yaml", "--source", "text", "--card", card, "--out", tmp_path / "vec"],
+        capsys,
+    )
     assert code == EXIT_ERROR and "[missing_extra]" in err
 
 
@@ -254,8 +276,10 @@ def test_embed_with_an_encoder(example, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "SentenceTransformerEncoder", Fake)
     card = tmp_path / "card.yaml"
     card.write_text(yaml.safe_dump(load_embedding_set(example / "data" / "vectors").card.to_dict()))
-    code, _out, _ = run(["embed", example / "study.yaml", "--source", "text", "--card", card,
-                        "--out", tmp_path / "vec"], capsys)
+    code, _out, _ = run(
+        ["embed", example / "study.yaml", "--source", "text", "--card", card, "--out", tmp_path / "vec"],
+        capsys,
+    )
     es = load_embedding_set(tmp_path / "vec")
     assert code == 0 and len(es.chunk_ids) == 120 and es.card.model_id == "example/synthetic-encoder"
 

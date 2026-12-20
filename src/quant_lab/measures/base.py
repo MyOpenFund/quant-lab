@@ -57,6 +57,7 @@ FAMILIES: tuple[str, ...] = ("baseline", "graph", "subspace", "custom")
 VectorLookup = Callable[[Sequence[str]], np.ndarray]
 """Rows (one per chunk id, in order) for the given chunk ids."""
 
+
 class TokenLookup(Protocol):
     """Tokens of one chunk's text, in order: ``tokens(text, chunk_id)`` (both positional). Measures always
     pass the chunk id; the default tokenizer ignores it, and the random-text null keys its random tokens

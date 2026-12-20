@@ -108,7 +108,9 @@ class Prereg(_Strict):
     @property
     def study_spec(self) -> StudySpec:
         if self._spec is None:
-            raise QuantLabError("prereg_unbound", "no study is bound to this pre-registration (use load_prereg)")
+            raise QuantLabError(
+                "prereg_unbound", "no study is bound to this pre-registration (use load_prereg)"
+            )
         return self._spec
 
     def study_for_run(self) -> StudySpec:
@@ -136,7 +138,9 @@ def read_prereg(path: str | Path) -> Prereg:
     try:
         raw = yaml.safe_load(p.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as e:
-        raise QuantLabError("bad_prereg", f"cannot read pre-registration {p.name!r}: {type(e).__name__}") from None
+        raise QuantLabError(
+            "bad_prereg", f"cannot read pre-registration {p.name!r}: {type(e).__name__}"
+        ) from None
     if not isinstance(raw, dict):
         raise QuantLabError("bad_prereg", f"pre-registration {p.name!r} is not a mapping")
     try:

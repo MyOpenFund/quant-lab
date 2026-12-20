@@ -1101,13 +1101,19 @@ def test_a_test_in_two_families_is_supported_only_if_supported_in_both(tmp_path,
     from quant_lab.stats.decision import Verdict
 
     def by_family_size(outcomes, rule):  # supported in a family of one, not in a family of two
-        return [Verdict(o.test_id, len(outcomes) == 1, 0.01, len(outcomes) == 1,
-                        None if len(outcomes) == 1 else "bh") for o in outcomes]
+        return [
+            Verdict(
+                o.test_id, len(outcomes) == 1, 0.01, len(outcomes) == 1, None if len(outcomes) == 1 else "bh"
+            )
+            for o in outcomes
+        ]
 
     monkeypatch.setattr(runner_module, "decide", by_family_size)
     tests = copy.deepcopy(event_study()["tests"])
     tests[0]["primary"], tests[1]["primary"] = False, True
-    spec = study_with(tests=tests, families={"solo": {"tests": ["t_terms"]}, "main": {"tests": ["t_emb", "t_terms"]}})
+    spec = study_with(
+        tests=tests, families={"solo": {"tests": ["t_terms"]}, "main": {"tests": ["t_emb", "t_terms"]}}
+    )
     r = run_study(spec, CAT, tmp_path, label="exploratory", null_draws=10)
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert [(v.family, v.supported) for v in t.verdicts] == [("solo", True), ("main", False)]
@@ -1117,8 +1123,11 @@ def test_a_test_in_two_families_is_supported_only_if_supported_in_both(tmp_path,
     assert "False (solo: True; main: False)" in md.split("## Results", 1)[1].split("## Robustness", 1)[0]
 
     # Supported in both: supported.
-    monkeypatch.setattr(runner_module, "decide", lambda outcomes, rule: [
-        Verdict(o.test_id, True, 0.01, True, None) for o in outcomes])
+    monkeypatch.setattr(
+        runner_module,
+        "decide",
+        lambda outcomes, rule: [Verdict(o.test_id, True, 0.01, True, None) for o in outcomes],
+    )
     r = run_study(spec, CAT, tmp_path / "both", label="exploratory", null_draws=10)
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert t.verdict.supported is True and t.verdict.family == "solo"
@@ -1145,8 +1154,9 @@ def half_nan_null(monkeypatch):
 
 
 def test_confirmatory_run_needs_200_usable_null_draws(tmp_path, half_nan_null):
-    spec = study_with(families={"main": {"tests": ["t_terms"]}}, tests=[
-        {**event_study()["tests"][1], "primary": True}])
+    spec = study_with(
+        families={"main": {"tests": ["t_terms"]}}, tests=[{**event_study()["tests"][1], "primary": True}]
+    )
     gate = {"prereg": {"label": "confirmatory", "snapshot_id": "0" * 64}, "dryrun_ref": {}}
     with pytest.raises(QuantLabError, match=r"^\[null_too_small\].*50 usable draws"):
         run_study(spec, CAT, tmp_path / "c", label="confirmatory", null_draws=200, gate=gate)
@@ -1154,8 +1164,9 @@ def test_confirmatory_run_needs_200_usable_null_draws(tmp_path, half_nan_null):
 
 
 def test_exploratory_box_and_confidence_use_usable_null_draws(tmp_path, half_nan_null):
-    spec = study_with(families={"main": {"tests": ["t_terms"]}}, tests=[
-        {**event_study()["tests"][1], "primary": True}])
+    spec = study_with(
+        families={"main": {"tests": ["t_terms"]}}, tests=[{**event_study()["tests"][1], "primary": True}]
+    )
     r = run_study(spec, CAT, tmp_path, label="exploratory", null_draws=200)
     t = r.tests[0]
     assert t.null["n_draws"] == 200 and t.null["n_nan"] == 150
@@ -1180,8 +1191,10 @@ def test_panel_study_declares_own_series_ended_and_the_box_discloses_it(tmp_path
     r = run_study(spec, panel_catalog(), tmp_path, label="exploratory", null_draws=10)
     r.design["dropped"]["series_ended"] = 3
     box = plain_box(spec, r, "exploratory", 10)
-    assert any(s.startswith("3 rows were left out because the entity's own price series ended") and
-               "survived" in s for s in box.does_not_show)
+    assert any(
+        s.startswith("3 rows were left out because the entity's own price series ended") and "survived" in s
+        for s in box.does_not_show
+    )
     r.design["dropped"].pop("series_ended")
     r.design["meta"]["own_series_to_cash"] = ["x", "y"]
     box = plain_box(spec, r, "exploratory", 10)
@@ -1191,8 +1204,10 @@ def test_panel_study_declares_own_series_ended_and_the_box_discloses_it(tmp_path
 # --- final review: a panel window that straddles the decision ---------------------------------------
 
 
-@pytest.mark.parametrize("window, straddles", [([0, 5], True), ([-3, 2], True), ([-5, 0], True),
-                                                ([1, 5], False), ([-5, -1], False), ([2, 22], False)])
+@pytest.mark.parametrize(
+    "window, straddles",
+    [([0, 5], True), ([-3, 2], True), ([-5, 0], True), ([1, 5], False), ([-5, -1], False), ([2, 22], False)],
+)
 def test_panel_window_straddling_the_decision_is_a_problem(window, straddles):
     d = json.loads(panel_study().model_dump_json(by_alias=True))
     d["design"]["windows"] = {"fwd": window, "unused": [0, 3]}  # an untested window is not a problem
@@ -1207,7 +1222,9 @@ def test_confirmatory_run_refuses_a_straddling_window(tmp_path):
     d = json.loads(panel_study().model_dump_json(by_alias=True))
     d["design"]["windows"] = {"fwd": [0, 22]}
     with pytest.raises(QuantLabError, match=r"^\[window_straddles_decision\]"):
-        run_study(StudySpec.model_validate(d), panel_catalog(), tmp_path, label="confirmatory", null_draws=200)
+        run_study(
+            StudySpec.model_validate(d), panel_catalog(), tmp_path, label="confirmatory", null_draws=200
+        )
 
 
 # --- final review: a plain "yes" against contradicting robustness legs -------------------------------
@@ -1225,8 +1242,18 @@ def _split(estimate, p, inference=True):
     from quant_lab.study.result import EncoderSplit, SplitSide
 
     side = SplitSide(n=40, n_rows=40, estimate=estimate, p=p if inference else None, inference=inference)
-    return EncoderSplit(encoder="test/encoder", source="vec", cutoff="2024-01-01", cutoff_basis="release_date",
-                        unit="events", min_post=20, share_pre=0.5, pre=side, post=side, notes=[])
+    return EncoderSplit(
+        encoder="test/encoder",
+        source="vec",
+        cutoff="2024-01-01",
+        cutoff_basis="release_date",
+        unit="events",
+        min_post=20,
+        share_pre=0.5,
+        pre=side,
+        post=side,
+        notes=[],
+    )
 
 
 def test_quiet_robustness_legs_keep_a_high_yes(result):

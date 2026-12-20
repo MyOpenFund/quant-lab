@@ -35,8 +35,17 @@ DATA = HERE / "data"
 EXPECTED = HERE / "expected"
 GOLDEN_RESULT = DATA / "event_synthetic.result.json"
 EXAMPLES = ("event_synthetic", "panel_synthetic")
-SECTIONS = ["Abstract", "Data", "Method", "Results", "Robustness", "Limitations", "Disclosure",
-            "Reproducibility", "References"]
+SECTIONS = [
+    "Abstract",
+    "Data",
+    "Method",
+    "Results",
+    "Robustness",
+    "Limitations",
+    "Disclosure",
+    "Reproducibility",
+    "References",
+]
 
 
 def normalise(md: str, result: Result) -> str:
@@ -78,7 +87,9 @@ def test_report_starts_with_plain_box_and_matches_golden(tmp_path):
 def test_golden_reports_with_and_without_narrative(example, tmp_path):
     result = golden(example)
     md = write_report(result, None, tmp_path / "plain").read_text(encoding="utf-8")
-    assert normalise(md, result) == normalise((EXPECTED / f"{example}.md").read_text(encoding="utf-8"), result)
+    assert normalise(md, result) == normalise(
+        (EXPECTED / f"{example}.md").read_text(encoding="utf-8"), result
+    )
     narrative = ROOT / "examples" / example / "narrative.md"
     md = write_report(result, narrative, tmp_path / "narr").read_text(encoding="utf-8")
     want = (EXPECTED / f"{example}.narrative.md").read_text(encoding="utf-8")
@@ -108,9 +119,22 @@ def test_lint_allows_placeholders_integers_code_and_versions():
     assert lint_narrative(text) == []
 
 
-@pytest.mark.parametrize("word", ["Freedman–Lane", "Freedman-Lane", "freedman lane", "Newey–West",
-                                  "Benjamini-Hochberg", "bitemporal", "eigengap", "Fama–MacBeth", "p-value",
-                                  "p value", "analytic p"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "Freedman–Lane",
+        "Freedman-Lane",
+        "freedman lane",
+        "Newey–West",
+        "Benjamini-Hochberg",
+        "bitemporal",
+        "eigengap",
+        "Fama–MacBeth",
+        "p-value",
+        "p value",
+        "analytic p",
+    ],
+)
 def test_jargon_in_plain_sections_only(word):
     assert lint_narrative(f"We used {word} here.", plain_section=True)
     assert lint_narrative(f"We used {word} here.") == []
@@ -149,9 +173,18 @@ def test_generated_plain_box_is_free_of_jargon(example):
 # --- fix round 1 -------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", ["{{ 0.99 }}", "{{ '0.42' }}", "{{ tests.t_emb.estimate + 1 }}",
-                                 "{{ tests.t_emb.estimate | round(2) }}", "{% if plain %}x{% endif %}",
-                                 "{{ tests[0] }}", "{{ range(3) }}"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{{ 0.99 }}",
+        "{{ '0.42' }}",
+        "{{ tests.t_emb.estimate + 1 }}",
+        "{{ tests.t_emb.estimate | round(2) }}",
+        "{% if plain %}x{% endif %}",
+        "{{ tests[0] }}",
+        "{{ range(3) }}",
+    ],
+)
 def test_placeholders_hold_no_literal_or_expression(bad):
     assert lint_narrative(f"Value {bad}.")
     with pytest.raises(QuantLabError, match=r"^\[narrative_lint\]"):
@@ -206,10 +239,20 @@ def test_plain_box_tally_agrees_in_number_and_names_primary_tests_only():
 FIELD = "{{ tests.t_emb.null_draws }}"
 
 
-@pytest.mark.parametrize("bad", ["0{# #}.{# #}5", f"0.{FIELD}", f"{FIELD}.{FIELD}", f"{FIELD}5",
-                                 "{{ tests.t_emb.estimate | reverse }}", "{{ tests.t_emb.estimate | float }}",
-                                 "{{ tests.t_emb.n | filesizeformat }}", "{{ tests.t_emb.method | replace }}",
-                                 "{# a comment #}"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "0{# #}.{# #}5",
+        f"0.{FIELD}",
+        f"{FIELD}.{FIELD}",
+        f"{FIELD}5",
+        "{{ tests.t_emb.estimate | reverse }}",
+        "{{ tests.t_emb.estimate | float }}",
+        "{{ tests.t_emb.n | filesizeformat }}",
+        "{{ tests.t_emb.method | replace }}",
+        "{# a comment #}",
+    ],
+)
 def test_typed_digits_cannot_reach_the_report(bad):
     assert lint_narrative(f"Value {bad} here.")
     with pytest.raises(QuantLabError, match=r"^\[narrative_lint\]"):
@@ -220,8 +263,10 @@ def test_only_the_report_filters_are_allowed():
     from quant_lab.report.lint import ALLOWED_FILTERS
 
     assert ALLOWED_FILTERS == ("num", "pct")
-    md = render_report(golden("event_synthetic"),
-                       "## Results\n\nIt is {{ tests.t_emb.estimate | num }}, {{ tests.t_emb.p_null | pct }}.\n")
+    md = render_report(
+        golden("event_synthetic"),
+        "## Results\n\nIt is {{ tests.t_emb.estimate | num }}, {{ tests.t_emb.p_null | pct }}.\n",
+    )
     assert "It is 0.583" in section(md, "Results")
 
 
@@ -241,10 +286,23 @@ def test_a_failing_placeholder_is_a_coded_error(monkeypatch):
 F = "{{ tests.t_emb.null_draws }}"
 EST = "{{ tests.t_emb.estimate | num }}"
 REVIEW_ROWS = [
-    "0. {{- tests.t_emb.null_draws }}", "0.\n{{- tests.t_emb.null_draws }}", "5 {{- tests.t_emb.null_draws }}",
-    "{{ tests.t_emb.null_draws -}} 5", "{{ tests.t_emb.null_draws -}} . {{- tests.t_emb.null_draws }}",
-    f"{F}{F}", f"1e{F}", f"{EST}e5", f"-{EST}", f"0.<!-- -->{F}", f"0.**{F}**", f"0._{F}_", f"0.\\{F}",
-    f"`0.`{F}", f"0.&#8203;{F}", f"0.\u200b{F}", "{{ 0.99 }}",
+    "0. {{- tests.t_emb.null_draws }}",
+    "0.\n{{- tests.t_emb.null_draws }}",
+    "5 {{- tests.t_emb.null_draws }}",
+    "{{ tests.t_emb.null_draws -}} 5",
+    "{{ tests.t_emb.null_draws -}} . {{- tests.t_emb.null_draws }}",
+    f"{F}{F}",
+    f"1e{F}",
+    f"{EST}e5",
+    f"-{EST}",
+    f"0.<!-- -->{F}",
+    f"0.**{F}**",
+    f"0._{F}_",
+    f"0.\\{F}",
+    f"`0.`{F}",
+    f"0.&#8203;{F}",
+    f"0.\u200b{F}",
+    "{{ 0.99 }}",
 ]
 
 
@@ -255,13 +313,20 @@ def test_review_rows_are_refused_by_the_lint_and_the_renderer(bad):
         render_report(golden("event_synthetic"), f"## Results\n\nValue {bad} here.\n")
 
 
-@pytest.mark.parametrize("bad, code", [
-    ("{{ tests.t_emb.n.denominator }}", "bad_placeholder"), ("{{ tests.t_emb.estimate.imag }}", "bad_placeholder"),
-    ("{{ tests | num }}", "bad_placeholder"), ("{{ tests }}", "bad_placeholder"),
-    ("{{ tests.t_emb.method | num }}", "bad_placeholder"), ("{{ tests.t_emb.primary | num }}", "bad_placeholder"),
-    ("{{ range }}", "bad_placeholder"), ("{{ lipsum }}", "bad_placeholder"),
-    ("{{ result.tests.5.n }}", "bad_placeholder"),
-])
+@pytest.mark.parametrize(
+    "bad, code",
+    [
+        ("{{ tests.t_emb.n.denominator }}", "bad_placeholder"),
+        ("{{ tests.t_emb.estimate.imag }}", "bad_placeholder"),
+        ("{{ tests | num }}", "bad_placeholder"),
+        ("{{ tests }}", "bad_placeholder"),
+        ("{{ tests.t_emb.method | num }}", "bad_placeholder"),
+        ("{{ tests.t_emb.primary | num }}", "bad_placeholder"),
+        ("{{ range }}", "bad_placeholder"),
+        ("{{ lipsum }}", "bad_placeholder"),
+        ("{{ result.tests.5.n }}", "bad_placeholder"),
+    ],
+)
 def test_paths_follow_keys_and_indices_to_single_values(bad, code):
     assert lint_narrative(f"Value {bad} here.") == []  # grammatical: the renderer refuses it
     with pytest.raises(QuantLabError, match=rf"^\[{code}\]"):
@@ -269,13 +334,25 @@ def test_paths_follow_keys_and_indices_to_single_values(bad, code):
 
 
 def test_grammatical_placeholders_render():
-    md = render_report(golden("event_synthetic"), "## Results\n\nN {{ result.tests.0.n }}, test "
-                       "{{ tests.t_emb.method }}, p {{ tests.t_emb.p_null | num }} ({{ tests.t_emb.p_null | pct }}).\n")
+    md = render_report(
+        golden("event_synthetic"),
+        "## Results\n\nN {{ result.tests.0.n }}, test "
+        "{{ tests.t_emb.method }}, p {{ tests.t_emb.p_null | num }} ({{ tests.t_emb.p_null | pct }}).\n",
+    )
     assert "N 59, test partial_spearman, p 0.004975 (0.5 %)." in section(md, "Results")
 
 
-@pytest.mark.parametrize("ok", [f"It is {EST}.", f"It is {EST}, then {F} draws.", f"({EST})", f"**{EST}**",
-                                f"{F} and {F}", f"{EST}; next"])
+@pytest.mark.parametrize(
+    "ok",
+    [
+        f"It is {EST}.",
+        f"It is {EST}, then {F} draws.",
+        f"({EST})",
+        f"**{EST}**",
+        f"{F} and {F}",
+        f"{EST}; next",
+    ],
+)
 def test_sentence_punctuation_and_emphasis_next_to_a_placeholder_pass(ok):
     assert lint_narrative(ok) == []
 
@@ -341,28 +418,45 @@ def test_statistic_labels_are_shown():
 def test_post_cutoff_estimate_below_minimum_is_never_next_to_a_p_column():
     r = golden("event_synthetic")
     t = r.tests[0]
-    post = t.encoder_split.post.model_copy(update={"n": 5, "n_rows": 5, "estimate": 0.987654, "p": None,
-                                                   "inference": False})
+    post = t.encoder_split.post.model_copy(
+        update={"n": 5, "n_rows": 5, "estimate": 0.987654, "p": None, "inference": False}
+    )
     split = t.encoder_split.model_copy(update={"post": post})
     tests = [t.model_copy(update={"encoder_split": split}), *r.tests[1:]]
     md = render_report(r.model_copy(update={"tests": tests}))
     assert "0.9877" in md  # disclosed in prose ...
-    assert not [line for line in md.splitlines() if line.startswith("|") and "0.9877" in line]  # ... not in a table
+    assert not [
+        line for line in md.splitlines() if line.startswith("|") and "0.9877" in line
+    ]  # ... not in a table
 
 
 def test_limitations_come_from_warnings_and_power():
     r = golden("panel_synthetic")
     extra = [
-        WarningRecord(code="column_cost", message="[column_cost] test 't_fwd': columns removed rows", count=1,
-                      origin="run"),
-        WarningRecord(code="lookahead_untested", message="measure 'terms': not testable", count=1, origin="run"),
+        WarningRecord(
+            code="column_cost",
+            message="[column_cost] test 't_fwd': columns removed rows",
+            count=1,
+            origin="run",
+        ),
+        WarningRecord(
+            code="lookahead_untested", message="measure 'terms': not testable", count=1, origin="run"
+        ),
         WarningRecord(code="python_warning", message="RuntimeWarning: overflow", count=2, origin="run"),
-        WarningRecord(code="baseline_missing", message="test 't_x': no baseline", count=1, origin="validator"),
+        WarningRecord(
+            code="baseline_missing", message="test 't_x': no baseline", count=1, origin="validator"
+        ),
     ]
     md = render_report(r.model_copy(update={"warnings": [*r.warnings, *extra]}))
     lim = section(md, "Limitations")
-    for code in ("power_not_computed", "column_cost", "lookahead_untested", "python_warning", "baseline_missing",
-                 "analytic_p_oversized"):
+    for code in (
+        "power_not_computed",
+        "column_cost",
+        "lookahead_untested",
+        "python_warning",
+        "baseline_missing",
+        "analytic_p_oversized",
+    ):
         assert code in lim, code
     assert "15 periods" in lim and "60" in lim  # the oversized analytic p: periods and the threshold
     assert "RuntimeWarning: overflow (2 times)" in lim
@@ -379,7 +473,9 @@ def test_disclosure_of_a_confirmatory_run():
 
 
 def test_disclosure_of_an_exploratory_run_has_no_gate_sentence():
-    r = golden("event_synthetic").model_copy(update={"label": "exploratory", "prereg": None, "dryrun_ref": None})
+    r = golden("event_synthetic").model_copy(
+        update={"label": "exploratory", "prereg": None, "dryrun_ref": None}
+    )
     md = render_report(r)
     assert LIMITS not in md.lower() and "not pre-registered" in section(md, "Limitations")
     assert "Not investment advice" in section(md, "Disclosure")
@@ -387,8 +483,13 @@ def test_disclosure_of_an_exploratory_run_has_no_gate_sentence():
 
 def test_graph_summaries_over_time_are_tabulated():
     r = golden("event_synthetic")
-    items = {f"ev_{i:03d}": {"graph_summary": {"nodes": 10 + i, "components": 1 + i % 3, "rule_hash": "ab" * 8},
-                             "eigengap": 0.1 * i} for i in range(5)}
+    items = {
+        f"ev_{i:03d}": {
+            "graph_summary": {"nodes": 10 + i, "components": 1 + i % 3, "rule_hash": "ab" * 8},
+            "eigengap": 0.1 * i,
+        }
+        for i in range(5)
+    }
     gs = {"emb": {"n_items": 5, "rule_hashes": ["ab" * 8], "items": items}}
     method = section(render_report(r.model_copy(update={"graph_summaries": gs})), "Method")
     assert "graph_summary.nodes" in method and "eigengap" in method and "abababababababab" in method
@@ -446,8 +547,14 @@ def gated_run(example: str, repo: ScratchRepo) -> Path:
 
 
 VOLATILE = {
-    "run_id", "created_at", "environment",  # per run, per machine
-    "commit_sha", "dryrun_commit_sha", "dryrun_hash", "sha256", "snapshot_created_at",  # the dry run's created_at
+    "run_id",
+    "created_at",
+    "environment",  # per run, per machine
+    "commit_sha",
+    "dryrun_commit_sha",
+    "dryrun_hash",
+    "sha256",
+    "snapshot_created_at",  # the dry run's created_at
 }
 
 
@@ -496,7 +603,9 @@ def test_example_runs_end_to_end(example, tmp_git_repo):
     text = result_path.read_text(encoding="utf-8")
     assert str(tmp_git_repo.root) not in text and str(tmp_git_repo.root) not in md
     # the whole result equals the stored golden one, up to what differs between two runs
-    assert_same(comparable(json.loads(text)), comparable(json.loads((DATA / f"{example}.result.json").read_text())))
+    assert_same(
+        comparable(json.loads(text)), comparable(json.loads((DATA / f"{example}.result.json").read_text()))
+    )
 
 
 @pytest.mark.slow
@@ -504,8 +613,9 @@ def test_gate_refusal_exit_code_is_1(tmp_git_repo, capsys):
     folder = materialise("event_synthetic", tmp_git_repo.work / "event_synthetic")
     assert cli(["dryrun", folder / "prereg.yaml", "--draws", "200"]) == 0
     rel = "event_synthetic/"
-    tmp_git_repo.commit_and_push(rel + "study.yaml", rel + "prereg.yaml", rel + "dryrun/dryrun.json",
-                                 when=REGISTERED_AT)
+    tmp_git_repo.commit_and_push(
+        rel + "study.yaml", rel + "prereg.yaml", rel + "dryrun/dryrun.json", when=REGISTERED_AT
+    )
     assert cli(["snapshot", "create", folder / "study.yaml"]) == 0
     capsys.readouterr()
     with (folder / "prereg.yaml").open("a", encoding="utf-8") as fh:  # a dirty pre-registration
@@ -517,6 +627,11 @@ def test_gate_refusal_exit_code_is_1(tmp_git_repo, capsys):
 
 def test_tmp_copy_helper_copies_only_the_example_files(tmp_path):
     folder = materialise("event_synthetic", tmp_path / "x")
-    assert sorted(p.name for p in folder.iterdir()) == ["data", "generate.py", "narrative.md", "prereg.yaml",
-                                                        "study.yaml"]
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "data",
+        "generate.py",
+        "narrative.md",
+        "prereg.yaml",
+        "study.yaml",
+    ]
     shutil.rmtree(folder)

@@ -503,7 +503,9 @@ class PanelDesign:
         """The instant a row's measures are computed at: the decision instant of its row date (None when
         the calendar has no session for it)."""
         try:
-            return decision_instant(self.availability, self.availability.first_tradable_session(event_known_at(event)))
+            return decision_instant(
+                self.availability, self.availability.first_tradable_session(event_known_at(event))
+            )
         except QuantLabError as err:
             if err.code != "calendar_out_of_range":
                 raise

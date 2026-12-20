@@ -104,11 +104,19 @@ class OLSResult:
     __hash__ = None
 
     def to_dict(self) -> dict:
-        return json_safe({
-            "params": self.params, "bse": self.bse, "t": self.t, "p": self.p, "n": self.n,
-            "lags_used": self.lags, "small_sample": self.small_sample, "dropped": self.dropped,
-            "p_dist": self.p_dist,
-        })
+        return json_safe(
+            {
+                "params": self.params,
+                "bse": self.bse,
+                "t": self.t,
+                "p": self.p,
+                "n": self.n,
+                "lags_used": self.lags,
+                "small_sample": self.small_sample,
+                "dropped": self.dropped,
+                "p_dist": self.p_dist,
+            }
+        )
 
 
 def _bartlett_long_run(u: np.ndarray, lags: int) -> np.ndarray:
@@ -165,8 +173,19 @@ class MeanT(tuple):
 
     _FIELDS = ("p", "df", "p_dist", "n", "dropped", "lags_used", "reason")
 
-    def __new__(cls, mean: float, t: float, *, p: float, df: int, p_dist: str, n: int, dropped: int,
-                lags_used: int, reason: str | None):
+    def __new__(
+        cls,
+        mean: float,
+        t: float,
+        *,
+        p: float,
+        df: int,
+        p_dist: str,
+        n: int,
+        dropped: int,
+        lags_used: int,
+        reason: str | None,
+    ):
         obj = super().__new__(cls, (mean, t))
         obj.p, obj.df, obj.p_dist, obj.n = p, df, p_dist, n
         obj.dropped, obj.lags_used, obj.reason = dropped, lags_used, reason
@@ -189,8 +208,14 @@ class MeanT(tuple):
         return self.n < OVERSIZED_BELOW_PERIODS
 
     def to_dict(self) -> dict:
-        return json_safe({"mean": self[0], "t": self[1], **{f: getattr(self, f) for f in self._FIELDS},
-                          "analytic_p_oversized": self.analytic_p_oversized})
+        return json_safe(
+            {
+                "mean": self[0],
+                "t": self[1],
+                **{f: getattr(self, f) for f in self._FIELDS},
+                "analytic_p_oversized": self.analytic_p_oversized,
+            }
+        )
 
     def __reduce__(self):
         return (_mean_t, (self[0], self[1], *(getattr(self, f) for f in self._FIELDS)))

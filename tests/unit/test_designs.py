@@ -1080,7 +1080,9 @@ def test_panel_own_series_ended_to_cash_keeps_the_row_at_its_last_price():
     view = panel_view(members=_ab_members(), skip={"B": after})
     events = [filing("A_may", "A", ny(2024, 5, 1, 10)), filing("B_may", "B", ny(2024, 5, 1, 10))]
     with pytest.warns(UserWarning, match=r"^\[series_ended\] 1 row.*held as cash"):
-        f = PanelDesign({"fwd": (1, 5)}, universe="members", own_series_ended="to_cash").rows(view, events, {}, TR)
+        f = PanelDesign({"fwd": (1, 5)}, universe="members", own_series_ended="to_cash").rows(
+            view, events, {}, TR
+        )
     got = f.df.set_index("event_id")
     assert sorted(got.index) == ["A_may", "B_may"] and "series_ended" not in f.dropped
     # B earns 2 * 0.002 up to its last price (5/3), then cash; the benchmark is (0.005 + 0.004) / 2.
@@ -1109,6 +1111,8 @@ def test_panel_universe_role_comes_from_the_source_not_from_disclosure_strings()
     assert view.ex_post_metadata == ["mkt:x:members"]
     assert view.table_role("mkt:x", "members") == "observations"
     assert view.table_role("mkt", "x:members") == "system_knowledge"
-    f = PanelDesign({"fwd": (1, 5)}, universe="members", universe_source="mkt:x").rows(view, filings(), {}, TR)
+    f = PanelDesign({"fwd": (1, 5)}, universe="members", universe_source="mkt:x").rows(
+        view, filings(), {}, TR
+    )
     assert f.meta["universe_role"] == "observations"
     assert sorted(f.dropped_ids["not_in_universe"]) == ["B_aug", "C_may"]  # C's backfill not used in May

@@ -77,12 +77,7 @@ def generate(out: Path, seed: int = SEED) -> None:
             fresh /= np.linalg.norm(fresh)
             direction = np.cos(s * np.pi / 2) * direction + np.sin(s * np.pi / 2) * fresh
         doc_dirs.append(direction.copy())
-        text = (
-            " ".join(words[:WORDS_PER_PARAGRAPH])
-            + ".\n\n"
-            + " ".join(words[WORDS_PER_PARAGRAPH:])
-            + "."
-        )
+        text = " ".join(words[:WORDS_PER_PARAGRAPH]) + ".\n\n" + " ".join(words[WORDS_PER_PARAGRAPH:]) + "."
         at = datetime.combine(d, time(14, 0), tzinfo=NY)
         released, known = at - timedelta(hours=2), at - timedelta(hours=1)
         doc_id, event_id = f"note_{i:03d}", f"ev_{i:03d}"

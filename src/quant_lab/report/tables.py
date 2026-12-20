@@ -23,39 +23,57 @@ __all__ = [
 METHOD_REFERENCES: dict[str, tuple[str, ...]] = {
     "partial_spearman": (),
     "ols_hac": (
-        ("Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
-        "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"),
+        (
+            "Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
+            "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"
+        ),
     ),
     "pesaran_timmermann": (
-        ("Pesaran, M. H. and Timmermann, A. (1992), A simple nonparametric test of predictive performance, "
-        "Journal of Business & Economic Statistics 10(4), 461-465"),
+        (
+            "Pesaran, M. H. and Timmermann, A. (1992), A simple nonparametric test of predictive performance, "
+            "Journal of Business & Economic Statistics 10(4), 461-465"
+        ),
     ),
     "fama_macbeth": (
-        ("Fama, E. F. and MacBeth, J. D. (1973), Risk, return, and equilibrium: empirical tests, Journal of "
-        "Political Economy 81(3), 607-636"),
-        ("Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
-        "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"),
+        (
+            "Fama, E. F. and MacBeth, J. D. (1973), Risk, return, and equilibrium: empirical tests, Journal of "
+            "Political Economy 81(3), 607-636"
+        ),
+        (
+            "Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
+            "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"
+        ),
     ),
     "quantile_sorts": (
-        ("Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
-        "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"),
+        (
+            "Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
+            "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"
+        ),
     ),
     "freedman_lane": (
-        ("Freedman, D. and Lane, D. (1983), A nonstochastic interpretation of reported significance levels, "
-        "Journal of Business & Economic Statistics 1(4), 292-298"),
+        (
+            "Freedman, D. and Lane, D. (1983), A nonstochastic interpretation of reported significance levels, "
+            "Journal of Business & Economic Statistics 1(4), 292-298"
+        ),
     ),
     "empirical_p": (
-        ("Phipson, B. and Smyth, G. K. (2010), Permutation p-values should never be zero: calculating exact "
-        "p-values when permutations are randomly drawn, Statistical Applications in Genetics and Molecular "
-        "Biology 9(1), Article 39"),
+        (
+            "Phipson, B. and Smyth, G. K. (2010), Permutation p-values should never be zero: calculating exact "
+            "p-values when permutations are randomly drawn, Statistical Applications in Genetics and Molecular "
+            "Biology 9(1), Article 39"
+        ),
     ),
     "benjamini_hochberg": (
-        ("Benjamini, Y. and Hochberg, Y. (1995), Controlling the false discovery rate: a practical and powerful "
-        "approach to multiple testing, Journal of the Royal Statistical Society B 57(1), 289-300"),
+        (
+            "Benjamini, Y. and Hochberg, Y. (1995), Controlling the false discovery rate: a practical and powerful "
+            "approach to multiple testing, Journal of the Royal Statistical Society B 57(1), 289-300"
+        ),
     ),
     "power": (
-        ("Fisher, R. A. (1915), Frequency distribution of the values of the correlation coefficient in samples "
-        "from an indefinitely large population, Biometrika 10(4), 507-521"),
+        (
+            "Fisher, R. A. (1915), Frequency distribution of the values of the correlation coefficient in samples "
+            "from an indefinitely large population, Biometrika 10(4), 507-521"
+        ),
     ),
 }
 """Public references of the inference methods, cited when a test uses them."""
