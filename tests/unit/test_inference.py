@@ -18,9 +18,12 @@ from quant_lab.stats import (
     exclusion_mask,
     freedman_lane,
     naive_permutation,
+    random_text_lookups,
     random_text_null,
     shift_placebo,
 )
+
+VOCAB = ("alpha", "beta", "gamma", "delta", "alpha")
 
 
 def PIPE(vectors, tokens, rng):
@@ -39,8 +42,8 @@ def VEC_PIPE(vectors, tokens, rng):
 
 
 def test_null_checkpoint_resumes(tmp_path):
-    a = random_text_null(PIPE, n_draws=20, seed=1, checkpoint=tmp_path / "n.jsonl")
-    b = random_text_null(PIPE, n_draws=40, seed=1, checkpoint=tmp_path / "n.jsonl")
+    a = random_text_null(PIPE, vocabulary=VOCAB, n_draws=20, seed=1, checkpoint=tmp_path / "n.jsonl")
+    b = random_text_null(PIPE, vocabulary=VOCAB, n_draws=40, seed=1, checkpoint=tmp_path / "n.jsonl")
     assert b.values[:20].tolist() == a.values.tolist()
 
 
@@ -228,18 +231,73 @@ def test_vector_dimension_from_a_reference_lookup():
         random_text_null(pipe, n_draws=2, seed=0)
 
 
-def test_token_shuffle_is_a_deterministic_within_document_permutation():
+def test_random_tokens_are_unigram_draws_with_lengths_kept():
     text = "one two three four five six seven eight nine ten"
+    pool = ("red", "green", "blue", "red")
     out = []
 
     def pipe(vectors, tokens, rng):
         a, b = tokens(text), tokens(text)
-        assert a == b and sorted(a) == sorted(text.split())
+        assert a == b and len(a) == 10 and set(a) <= set(pool)  # same text, same tokens within a draw
+        assert tokens("Short, text.") != [] and len(tokens("Short, text.")) == 2 and tokens("...") == []
         out.append(a)
         return 0.0
 
-    random_text_null(pipe, n_draws=4, seed=11)
-    assert len({tuple(t) for t in out}) > 1
+    random_text_null(pipe, n_draws=4, seed=11, vocabulary=pool)
+    assert len({tuple(t) for t in out}) > 1  # new tokens in every draw
+    # a bag-of-words statistic changes (a within-text shuffle would leave it fixed)
+    assert len({tuple(sorted(t)) for t in out}) > 1
+
+
+def test_random_tokens_follow_the_pool_frequencies_and_are_order_free():
+    pool = ("a",) * 3 + ("b",)
+    counts = []
+
+    def pipe(vectors, tokens, rng):
+        later = tokens("w " * 400)
+        first = tokens("x y")
+        assert tokens("x y") == first  # order of calls does not matter
+        counts.append(later.count("a") / len(later))
+        return 0.0
+
+    random_text_null(pipe, n_draws=5, seed=2, vocabulary=pool)
+    assert abs(np.mean(counts) - 0.75) < 0.05
+    a, b = random_text_null(PIPE, n_draws=8, seed=3, vocabulary=VOCAB, workers=1), random_text_null(
+        PIPE, n_draws=8, seed=3, vocabulary=VOCAB, workers=3)
+    assert a.values.tolist() == b.values.tolist()
+
+
+def test_token_lookup_without_vocabulary_is_refused():
+    with pytest.raises(QuantLabError, match=r"^\[missing_param\]"):
+        random_text_null(PIPE, n_draws=2, seed=0)
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        random_text_null(PIPE, n_draws=2, seed=0, vocabulary=())
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        random_text_null(PIPE, n_draws=2, seed=0, vocabulary="abc")
+
+
+def test_lookup_factory_gives_the_draws_lookups():
+    seen = {}
+
+    def pipe(vectors, tokens, rng):
+        seen.setdefault("v", []).append(vectors(["c1", "c2"]).tolist())
+        seen.setdefault("t", []).append(tokens("one two three"))
+        seen.setdefault("r", []).append(float(rng.random()))
+        return 0.0
+
+    random_text_null(pipe, n_draws=3, seed=9, dim=4, vocabulary=VOCAB)
+    for i in range(3):
+        v, t, r = random_text_lookups(9, i, dim=4, vocabulary=VOCAB)
+        assert v(["c1", "c2"]).tolist() == seen["v"][i]
+        assert t("one two three") == seen["t"][i]
+        assert float(r.random()) == seen["r"][i]
+
+
+def test_checkpoint_refuses_another_vocabulary(tmp_path):
+    path = tmp_path / "n.jsonl"
+    random_text_null(PIPE, n_draws=2, seed=1, checkpoint=path, vocabulary=VOCAB)
+    with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
+        random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path, vocabulary=("other",))
 
 
 def test_workers_give_bitwise_identical_values():
@@ -269,28 +327,28 @@ def test_checkpoint_resume_computes_only_missing_draws(tmp_path):
 
 def test_checkpoint_refuses_another_seed_and_bad_indices(tmp_path):
     path = tmp_path / "n.jsonl"
-    random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path)
+    random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=1, checkpoint=path)
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
-        random_text_null(PIPE, n_draws=3, seed=2, checkpoint=path)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=2, checkpoint=path)
     with path.open("a") as fh:
         fh.write(json.dumps({"draw": 1, "value": 0.5}) + "\n")
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
-        random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=1, checkpoint=path)
     bad = tmp_path / "b.jsonl"
-    random_text_null(PIPE, n_draws=3, seed=1, checkpoint=bad)
+    random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=1, checkpoint=bad)
     with bad.open("a") as fh:
         fh.write(json.dumps({"draw": -1, "value": 0.5}) + "\n")
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
-        random_text_null(PIPE, n_draws=3, seed=1, checkpoint=bad)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=1, checkpoint=bad)
 
 
 def test_checkpoint_drops_a_torn_last_line(tmp_path):
     path = tmp_path / "n.jsonl"
-    full = random_text_null(PIPE, n_draws=4, seed=9)
-    random_text_null(PIPE, n_draws=2, seed=9, checkpoint=path)
+    full = random_text_null(PIPE, vocabulary=VOCAB, n_draws=4, seed=9)
+    random_text_null(PIPE, vocabulary=VOCAB, n_draws=2, seed=9, checkpoint=path)
     with path.open("a") as fh:
         fh.write('{"draw": 2, "val')
-    res = random_text_null(PIPE, n_draws=4, seed=9, checkpoint=path)
+    res = random_text_null(PIPE, vocabulary=VOCAB, n_draws=4, seed=9, checkpoint=path)
     assert res.values.tolist() == full.values.tolist()
     assert all(json.loads(x) for x in path.read_text().splitlines())
 
@@ -317,11 +375,11 @@ def test_null_refuses_bad_values_and_parameters():
     with pytest.raises(QuantLabError, match=r"^\[bad_null_value\]"):
         random_text_null(lambda v, t, r: float("inf"), n_draws=1, seed=0)
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
-        random_text_null(PIPE, n_draws=0, seed=0)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=0, seed=0)
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
-        random_text_null(PIPE, n_draws=2, seed=-1)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=2, seed=-1)
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
-        random_text_null(PIPE, n_draws=2, seed=0, workers=0)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=2, seed=0, workers=0)
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
         NullResult(np.array([1.0]), seed=0).p_one_sided(0.0, "both")
 
@@ -415,15 +473,15 @@ def test_random_vectors_have_isotropic_moments_and_independent_directions():
 
 def test_checkpoint_identity_is_recorded_and_checked(tmp_path):
     path = tmp_path / "n.jsonl"
-    random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path, identity="hash-a")
+    random_text_null(PIPE, vocabulary=VOCAB, n_draws=3, seed=1, checkpoint=path, identity="hash-a")
     assert json.loads(path.read_text().splitlines()[0])["identity"] == "hash-a"
-    assert random_text_null(PIPE, n_draws=5, seed=1, checkpoint=path, identity="hash-a").n_draws == 5
+    assert random_text_null(PIPE, vocabulary=VOCAB, n_draws=5, seed=1, checkpoint=path, identity="hash-a").n_draws == 5
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
-        random_text_null(PIPE, n_draws=5, seed=1, checkpoint=path, identity="hash-b")
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=5, seed=1, checkpoint=path, identity="hash-b")
     with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
-        random_text_null(PIPE, n_draws=5, seed=1, checkpoint=path)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=5, seed=1, checkpoint=path)
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
-        random_text_null(PIPE, n_draws=5, seed=1, identity=3)
+        random_text_null(PIPE, vocabulary=VOCAB, n_draws=5, seed=1, identity=3)
 
 
 def test_checkpoint_records_reference_dimension_and_refuses_another(tmp_path):

@@ -8,11 +8,13 @@ the prospective arm's events are read from it. Every check reads git through ``g
 fetch or push); time stamps written in files are never read. The checks, in this order, each refusing
 with a ``QuantLabError`` of that code:
 
-1. ``not_committed``: ``repo_dir`` is not a git work tree, the pre-registration file is outside it, or no
-   commit touches the file;
-2. ``uncommitted_changes``: ``git status`` reports a change (modified, staged, deleted or untracked) on
-   the pre-registration file or the study file it names. Scope: those two files only; the rest of the
-   tree may be dirty;
+1. ``not_committed``: ``repo_dir`` is not a git work tree, or the pre-registration file or the study file
+   it names is outside it or touched by no commit (each file is checked on its own, so an ignored,
+   never-committed study is refused);
+2. ``uncommitted_changes``: the pre-registration or its study differs from what ``HEAD`` holds: ``git
+   status`` reports a change, or the file's ``git hash-object`` is not the blob ``git rev-parse
+   HEAD:<path>`` (this also catches edits hidden by ``--assume-unchanged`` or ``--skip-worktree``, and a
+   deleted file). Scope: those two files only; the rest of the tree may be dirty;
 3. ``not_pushed``: the **registration commit** is in no remote-tracking branch. The registration commit
    is the latest commit touching the pre-registration file or its study file (the study is part of the
    registration: a study edited after the pre-registration moves the registration time). With
@@ -21,12 +23,19 @@ with a ``QuantLabError`` of that code:
    ``snapshot.created_at``;
 5. ``snapshot_mismatch``: ``verify_snapshot(snapshot, catalog)`` fails;
 6. ``dryrun_missing``: no file at ``dryrun_path``; ``dryrun_uncommitted`` (extra): the dry-run file is
-   outside the work tree, never committed, or has uncommitted changes (the spec asks for a committed dry
-   run); ``bad_dryrun`` (extra): it is not a ``quant-lab/dryrun/v1`` file;
+   outside the work tree, never committed, or differs from ``HEAD`` (same blob check as 2; the spec asks
+   for a committed dry run); ``not_pushed`` again when the dry run's last commit is in no
+   remote-tracking branch (``allow_unpushed``: the label becomes ``confirmatory-local``); ``bad_dryrun``
+   (extra): it is not a ``quant-lab/dryrun/v1`` file;
 7. ``dryrun_suspect``: its verdict is not ``clean``;
 8. ``dryrun_hash_mismatch``: its ``analysis_hash`` is not the analysis hash of the study the
-   pre-registration names, or its ``decision_rule`` is not the pre-registration's (the dry run was made
-   on another analysis);
+   pre-registration names, its ``prereg_hash`` is not the pre-registration's analysis hash (a dry run made
+   with ``dry_run_prereg`` on this pre-registration), or its ``decision_rule`` is not the
+   pre-registration's: the dry run was made on another analysis;
+   ``dryrun_weakened``: a criterion is weaker than ``DEFAULT_CRITERIA`` (fewer null draws or look-ahead
+   instants, a smaller placebo alpha, a larger size tolerance or location z), its ``expected_n`` is not the
+   pre-registration's ``power.expected_n``, or its ``seed`` is not the study's (a suspect verdict cannot be
+   re-rolled with another seed);
 9. ``null_too_small``: ``null_draws`` below ``MIN_CONFIRMATORY_NULL_DRAWS`` (200);
 10. ``prospective_violation``: the prospective arm is enabled and an event of the sample (the design's
     events visible at the study's ``as_of``, filtered by the sample rule, as the run reads them) has an
@@ -39,8 +48,11 @@ with a ``QuantLabError`` of that code:
 
 Earlier, ``bad_prereg``, ``bad_study`` and ``decision_rule_conflict`` come from loading the files.
 
-The label is ``prospective`` when the arm is enabled (and passed), else ``confirmatory``, or
-``confirmatory-local`` for an unpushed commit allowed by ``allow_unpushed``. ``GateResult`` records the
+The label is ``prospective`` when the arm is enabled, passed and everything is pushed; else
+``confirmatory``, or ``confirmatory-local`` for an unpushed registration or dry-run commit allowed by
+``allow_unpushed`` (an unpushed prospective arm is ``confirmatory-local``: only a pushed commit makes the
+ordering checkable by others). Git runs with every ``GIT_*`` variable removed from its environment, so
+the gate cannot be pointed at another repository or index. ``GateResult`` records the
 commit sha and committer time, the remote branch, the snapshot id, the dry run's file hash and the limits
 sentence (``LIMITS``) that every confirmatory report prints: the gate proves ordering, not ignorance.
 Paths in it are relative to the work tree (POSIX).
@@ -63,7 +75,7 @@ from quant_lab.measures import get_measure
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.base import event_known_at
 from quant_lab.study._build import effective_params
-from quant_lab.study.dryrun import DRYRUN_SCHEMA
+from quant_lab.study.dryrun import DEFAULT_CRITERIA, DRYRUN_SCHEMA
 from quant_lab.study.prereg import Prereg, read_prereg, study_path
 from quant_lab.study.runner import select_events
 from quant_lab.study.spec import StudySpec, analysis_hash, load_study
@@ -113,7 +125,8 @@ class GateResult:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=False
@@ -151,6 +164,19 @@ def _status(top: Path, rels: list[str]) -> list[str]:
     return [line for line in r.stdout.splitlines() if line.strip()]
 
 
+def _differs_from_head(top: Path, rel: str) -> bool:
+    """True when the work-tree file is missing, changed per ``git status``, or not the ``HEAD`` blob."""
+    if _status(top, [rel]):
+        return True
+    if not (top / rel).is_file():
+        return True
+    head = _git(top, "rev-parse", "--verify", "--quiet", f"HEAD:{rel}")
+    here = _git(top, "hash-object", "--", rel)
+    if head.returncode != 0 or here.returncode != 0:
+        return True
+    return head.stdout.strip() != here.stdout.strip()
+
+
 def _remote_branch(top: Path, sha: str) -> str | None:
     r = _git(top, "branch", "-r", "--contains", sha, "--format=%(refname:short)")
     if r.returncode != 0:
@@ -162,13 +188,21 @@ def _remote_branch(top: Path, sha: str) -> str | None:
 # --- checks --------------------------------------------------------------------------------------
 
 
-def _check_dryrun(top: Path, path: Path, spec: StudySpec, prereg: Prereg) -> tuple[str, str]:
+def _check_dryrun(
+    top: Path, path: Path, spec: StudySpec, prereg: Prereg, allow_unpushed: bool
+) -> tuple[str, str, str | None]:
     if not path.is_file():
         raise QuantLabError("dryrun_missing", f"no dry-run file {path.name!r}: run the dry run and commit it")
     rel = _relative(top, path)
-    if rel is None or _last_commit(top, [rel]) is None or _status(top, [rel]):
+    last = _last_commit(top, [rel]) if rel is not None else None
+    if rel is None or last is None or _differs_from_head(top, rel):
         raise QuantLabError(
             "dryrun_uncommitted", f"the dry-run file {path.name!r} must be committed, unchanged, in the work tree"
+        )
+    branch = _remote_branch(top, last[0])
+    if branch is None and not allow_unpushed:
+        raise QuantLabError(
+            "not_pushed", f"the dry run's commit {last[0][:12]} is in no remote-tracking branch"
         )
     raw = path.read_bytes()
     try:
@@ -190,13 +224,43 @@ def _check_dryrun(top: Path, path: Path, spec: StudySpec, prereg: Prereg) -> tup
             f"the dry run was made on analysis {str(body.get('analysis_hash'))[:12]}, the study registered is "
             f"{want[:12]}",
         )
+    if body.get("prereg_hash") != prereg.analysis_hash:
+        raise QuantLabError(
+            "dryrun_hash_mismatch",
+            f"the dry run records pre-registration {str(body.get('prereg_hash'))[:12]}, this one is "
+            f"{prereg.analysis_hash[:12]} (dry-run it with dry_run_prereg)",
+        )
     rule = prereg.decision_rule.model_dump(mode="json")
     if body.get("decision_rule") != rule:
         raise QuantLabError(
             "dryrun_hash_mismatch",
             f"the dry run ran the decision rule {body.get('decision_rule')}, the pre-registration's is {rule}",
         )
-    return rel, hashlib.sha256(raw).hexdigest()
+    weak = _weakened(body, spec, prereg)
+    if weak:
+        raise QuantLabError("dryrun_weakened", "the dry run is weaker than the defaults: " + "; ".join(weak))
+    return rel, hashlib.sha256(raw).hexdigest(), branch
+
+
+_AT_LEAST = ("null_draws", "lookahead_instants", "placebo_alpha")
+_AT_MOST = ("n_tolerance", "z_location")
+
+
+def _weakened(body: dict[str, Any], spec: StudySpec, prereg: Prereg) -> list[str]:
+    crit = body.get("criteria")
+    crit = crit if isinstance(crit, dict) else {}
+    out = []
+    for name in (*_AT_LEAST, *_AT_MOST):
+        v, default = crit.get(name), DEFAULT_CRITERIA[name]
+        if isinstance(v, bool) or not isinstance(v, int | float):
+            out.append(f"{name} not recorded")
+        elif (name in _AT_LEAST and v < default) or (name in _AT_MOST and v > default):
+            out.append(f"{name} {v} (default {default})")
+    if body.get("expected_n") != prereg.power.expected_n:
+        out.append(f"expected_n {body.get('expected_n')} is not the registered {prereg.power.expected_n}")
+    if body.get("seed") != spec.seed:
+        out.append(f"seed {body.get('seed')} is not the study's {spec.seed}")
+    return out
 
 
 def _check_prospective(spec: StudySpec, catalog: Any, at: datetime) -> dict[str, Any]:
@@ -282,11 +346,13 @@ def check_gate(
     study_rel = _relative(top, study_file)
     if study_rel is None:
         raise QuantLabError("not_committed", f"the study {prereg.study!r} is outside the work tree")
+    if _last_commit(top, [study_rel]) is None:
+        raise QuantLabError("not_committed", f"no commit touches the study {study_rel!r}")
     rels = [prereg_rel, study_rel]
-    changes = _status(top, rels)
-    if changes:
+    changed = [rel for rel in rels if _differs_from_head(top, rel)]
+    if changed:
         raise QuantLabError(
-            "uncommitted_changes", f"the pre-registration or its study has uncommitted changes: {changes}"
+            "uncommitted_changes", f"differs from the committed version (HEAD): {changed}"
         )
     prereg = prereg.bind(load_study(study_file))
     spec = prereg.study_spec
@@ -307,7 +373,7 @@ def check_gate(
             f"the registration commit ({at.isoformat()}) is not before the data snapshot ({created.isoformat()})",
         )
     verify_snapshot(snapshot, catalog)
-    dry_rel, dry_hash = _check_dryrun(top, Path(dryrun_path), spec, prereg)
+    dry_rel, dry_hash, dry_branch = _check_dryrun(top, Path(dryrun_path), spec, prereg, allow_unpushed)
     if null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
         raise QuantLabError(
             "null_too_small",
@@ -317,10 +383,12 @@ def check_gate(
     if prereg.prospective.enabled:
         prospective = _check_prospective(spec, catalog, at)
     anchors = _check_anchors(spec, at)
-    if prereg.prospective.enabled:
-        label: Literal["confirmatory", "confirmatory-local", "prospective"] = "prospective"
+    pushed = branch is not None and dry_branch is not None
+    label: Literal["confirmatory", "confirmatory-local", "prospective"]
+    if not pushed:
+        label = "confirmatory-local"
     else:
-        label = "confirmatory" if branch is not None else "confirmatory-local"
+        label = "prospective" if prereg.prospective.enabled else "confirmatory"
     return GateResult(
         label=label,
         prereg_hash=prereg.analysis_hash,

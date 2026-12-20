@@ -30,7 +30,7 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.sources.base import SnapshotInput
 from quant_lab.sources.files import chunk_document
 from quant_lab.sources.registry import Catalog
-from quant_lab.study.dryrun import DRYRUN_FILE, dry_run
+from quant_lab.study.dryrun import DRYRUN_FILE, dry_run, dry_run_prereg
 from quant_lab.study.gate import LIMITS, check_gate
 from quant_lab.study.prereg import Prereg, load_prereg
 from quant_lab.study.spec import StudySpec, analysis_hash
@@ -216,20 +216,21 @@ def study_with_sample_drift() -> StudySpec:
     return StudySpec.model_validate(d)
 
 
-DRAWS = 30  # dry-run null draws in tests (default 200): enough to tell the planted leak apart
+DRAWS = 30  # dry-run null draws in the dry-run tests (default 200); the gate's fixture uses the default
 
 
 # --- dry run -------------------------------------------------------------------------------------
 
 
 def test_dry_run_flags_planted_full_sample_tfidf(tmp_path):
-    r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path, seed=1, null_draws=DRAWS)
+    r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path, null_draws=DRAWS)
     assert r.verdict == "suspect"
-    assert any(f.startswith("t_tf:") for f in r.failing)
+    assert any(f.startswith("measure tf: look_ahead") for f in r.failing)
+    assert {x["outcome"] for x in r.lookahead} == {"look_ahead"} and len(r.lookahead) == 3
 
 
 def test_dry_run_flags_planted_sample_drift(tmp_path):  # executed years differ from the registered ones
-    r = dry_run(study_with_sample_drift(), CAT, tmp_path, seed=1, null_draws=DRAWS)
+    r = dry_run(study_with_sample_drift(), CAT, tmp_path, null_draws=DRAWS)
     assert r.verdict == "suspect"
     assert any(f.startswith("sample:") for f in r.failing)
     body = json.loads((tmp_path / DRYRUN_FILE).read_text(encoding="utf-8"))
@@ -241,8 +242,10 @@ def test_dry_run_flags_planted_sample_drift(tmp_path):  # executed years differ 
 
 @pytest.fixture(scope="module")
 def clean_dry(tmp_path_factory):
+    """A real dry run of the clean study through its pre-registration, with the default criteria."""
     out = tmp_path_factory.mktemp("dry")
-    return dry_run(clean_study(), CAT, out, seed=1, null_draws=DRAWS), out
+    prereg = load_prereg(write_pair(out / "registration"))
+    return dry_run_prereg(prereg, CAT, out), out
 
 
 def test_dry_run_clean_writes_dryrun_json(clean_dry):
@@ -251,20 +254,33 @@ def test_dry_run_clean_writes_dryrun_json(clean_dry):
     assert r.analysis_hash == analysis_hash(clean_study())
     body = json.loads((out / DRYRUN_FILE).read_text(encoding="utf-8"))
     assert body["schema"] == "quant-lab/dryrun/v1"
-    assert body["analysis_hash"] == r.analysis_hash and body["verdict"] == "clean" and body["seed"] == 1
+    assert body["analysis_hash"] == r.analysis_hash and body["verdict"] == "clean" and body["seed"] == 7
+    assert body["prereg_hash"] == load_prereg(out / "registration" / "prereg.yaml").analysis_hash
+    assert body["expected_n"] == 30
+    assert body["criteria"] == {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 3.29,
+                                "lookahead_instants": 3}
     assert body["failing"] == [] and set(body["statistics"]) == {"t_tf"}
     st = body["statistics"]["t_tf"]
-    assert {"estimate", "p_analytic", "p_null", "p_fl", "p_placebo", "passes_rule", "placebo_misbehaves"} <= set(st)
+    assert {"estimate", "p_analytic", "p_null", "p_fl", "p_placebo", "passes_rule", "placebo_misbehaves",
+            "null_location", "null_off_centre"} <= set(st)
+    assert {x["outcome"] for x in body["lookahead"]} == {"invariant"}
     text = (out / DRYRUN_FILE).read_text(encoding="utf-8")
     assert str(out) not in text and "/tmp" not in text and "/home/" not in text
 
 
 def test_dry_run_observed_is_random_text_and_keyed_by_seed(tmp_path):
+    from quant_lab.study.runner import run_study
+
+    real = run_study(clean_study(), CAT, tmp_path / "real", label="exploratory", null_draws=5).tests[0].estimate
     a = dry_run(clean_study(), CAT, tmp_path / "a", seed=1, null_draws=5)
     b = dry_run(clean_study(), CAT, tmp_path / "b", seed=1, null_draws=5)
     c = dry_run(clean_study(), CAT, tmp_path / "c", seed=2, null_draws=5)
+    d = dry_run(clean_study(), CAT, tmp_path / "d", null_draws=5)
     assert a.statistics == b.statistics
     assert a.statistics["t_tf"]["observed_draw_seed"] == 1 and c.statistics["t_tf"]["observed_draw_seed"] == 2
+    assert d.seed == 7  # the study's seed by default
+    # a term measure on random text: the estimate changes with the seed and differs from the real one
+    assert len({real, a.statistics["t_tf"]["estimate"], c.statistics["t_tf"]["estimate"]}) == 3
 
 
 def test_dry_run_replaces_vectors_by_random_ones(tmp_path):
@@ -409,7 +425,7 @@ class Repo:
 
 
 def make_repo(tmp_path: Path, clean_dry, *, study: dict | None = None, prospective=False,
-              commit_at=T_COMMIT, catalog=CAT) -> Repo:
+              commit_at=T_COMMIT, catalog=CAT, ignore_study=False) -> Repo:
     _, dry_dir = clean_dry
     root = tmp_path
     work, remote = root / "work", root / "remote.git"
@@ -420,10 +436,16 @@ def make_repo(tmp_path: Path, clean_dry, *, study: dict | None = None, prospecti
     repo.git("remote", "add", "origin", str(remote))
     write_pair(work, study=study, prereg=prereg_dict(prospective=prospective))
     body = json.loads((dry_dir / DRYRUN_FILE).read_text(encoding="utf-8"))
-    if study is not None:
-        body["analysis_hash"] = analysis_hash(StudySpec.model_validate(study))
+    # the fixture's dry run stands for this registration's (same study rows; hashes of this prereg)
+    registered = load_prereg(repo.prereg)
+    body["analysis_hash"] = analysis_hash(registered.study_spec)
+    body["prereg_hash"] = registered.analysis_hash
     repo.dryrun.write_text(json.dumps(body, indent=2), encoding="utf-8")
-    repo.commit("study.yaml", "prereg.yaml", "dryrun.json", message="register")
+    if ignore_study:
+        (work / ".gitignore").write_text("study.yaml\n", encoding="utf-8")
+        repo.commit(".gitignore", "prereg.yaml", "dryrun.json", message="register without the study")
+    else:
+        repo.commit("study.yaml", "prereg.yaml", "dryrun.json", message="register")
     repo.push()
     return repo
 
@@ -608,3 +630,137 @@ def test_gate_records_anchor_dates(tmp_path, clean_dry):
     repo = make_repo(tmp_path, clean_dry, study=anchor_study("2025-06-01T00:00:00Z"))
     r = check_gate(*gate_args(repo), null_draws=200)
     assert r.anchors == [{"column": "sub", "anchors_authored_at": "2025-06-01T00:00:00+00:00"}]
+
+
+# --- fix round 1: blob-checked files, bound dry run, pushed prospective arm, git environment --------
+
+
+def test_gate_refuses_an_ignored_never_committed_study(tmp_path, clean_dry):
+    repo = make_repo(tmp_path / "a", clean_dry, ignore_study=True)
+    assert repo.git("status", "--porcelain") == ""  # git status sees nothing
+    with pytest.raises(QuantLabError, match=r"^\[not_committed\]"):
+        check_gate(*gate_args(repo), null_draws=200)
+
+
+def test_gate_refuses_a_study_untracked_after_its_commit(tmp_path, clean_dry):
+    repo = make_repo(tmp_path, clean_dry)
+    repo.git("rm", "-q", "--cached", "study.yaml")
+    (repo.work / ".gitignore").write_text("study.yaml\n", encoding="utf-8")
+    repo.commit(".gitignore", message="ignore the study")
+    repo.push()
+    assert repo.git("status", "--porcelain", "--", "study.yaml") == ""  # git status sees nothing
+    with pytest.raises(QuantLabError, match=r"^\[uncommitted_changes\]"):
+        check_gate(*gate_args(repo), null_draws=200)
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_gate_sees_edits_hidden_from_git_status(tmp_git_repo, flag):
+    tmp_git_repo.git("update-index", flag, "study.yaml")
+    dirty_tree(tmp_git_repo)
+    assert tmp_git_repo.git("status", "--porcelain") == ""
+    with pytest.raises(QuantLabError, match=r"^\[uncommitted_changes\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+
+
+def test_gate_dryrun_edit_hidden_from_git_status(tmp_git_repo):
+    tmp_git_repo.git("update-index", "--assume-unchanged", "dryrun.json")
+    body = json.loads(tmp_git_repo.dryrun.read_text(encoding="utf-8"))
+    body["verdict"] = "clean"
+    body["created_at"] = "edited"
+    tmp_git_repo.dryrun.write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(QuantLabError, match=r"^\[dryrun_uncommitted\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+
+
+@pytest.mark.parametrize("change", [
+    {"criteria": {"null_draws": 200, "placebo_alpha": 1e-6, "n_tolerance": 0.10, "z_location": 3.29,
+                  "lookahead_instants": 3}},
+    {"criteria": {"null_draws": 50, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 3.29,
+                  "lookahead_instants": 3}},
+    {"criteria": {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.5, "z_location": 3.29,
+                  "lookahead_instants": 3}},
+    {"criteria": {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 10.0,
+                  "lookahead_instants": 3}},
+    {"criteria": {"null_draws": 200, "placebo_alpha": 0.05, "n_tolerance": 0.10, "z_location": 3.29,
+                  "lookahead_instants": 0}},
+    {"criteria": None},
+    {"expected_n": 31},
+    {"seed": 8},
+])
+def test_gate_refuses_a_weakened_dry_run(tmp_git_repo, change):
+    tmp_git_repo.write_dryrun(**change)
+    with pytest.raises(QuantLabError, match=r"^\[dryrun_weakened\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+
+
+def test_gate_accepts_stricter_criteria(tmp_git_repo):
+    tmp_git_repo.write_dryrun(criteria={"null_draws": 500, "placebo_alpha": 0.10, "n_tolerance": 0.05,
+                                        "z_location": 2.0, "lookahead_instants": 5})
+    assert check_gate(*gate_args(tmp_git_repo), null_draws=200).label == "confirmatory"
+
+
+def test_gate_dry_run_must_name_this_prereg(tmp_git_repo):
+    tmp_git_repo.write_dryrun(prereg_hash=None)
+    with pytest.raises(QuantLabError, match=r"^\[dryrun_hash_mismatch\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+
+
+def test_leaky_dry_run_with_weakened_criteria_cannot_pass_the_gate(tmp_path):
+    """The reviewer's case: a leaky study dry-run with a tiny placebo alpha (and look-ahead off) comes out
+    clean, but the gate refuses it."""
+    r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path / "dry", null_draws=5, placebo_alpha=1e-6,
+                lookahead_instants=0)
+    assert r.verdict == "clean"
+    repo = make_repo(tmp_path / "repo", (None, tmp_path / "dry"), study=study_dict("full_sample"))
+    with pytest.raises(QuantLabError, match=r"^\[dryrun_weakened\]"):
+        check_gate(*gate_args(repo), null_draws=200)
+
+
+def test_prospective_arm_unpushed_is_confirmatory_local(tmp_git_repo):
+    _, snap, work, dry, cat = ok_args(tmp_git_repo, events_after_commit=True)
+    repo_root = work
+    with (repo_root / "prereg.yaml").open("a", encoding="utf-8") as fh:
+        fh.write("description: local amendment\n")
+    env = _env(tmp_git_repo.root, T_EARLY + timedelta(hours=1))
+    subprocess.run(["git", "-C", str(work), "commit", "-q", "-am", "amend"], env=env, check=True)
+    # the amendment does not change the analysis: refresh nothing else
+    r = check_gate(work / "prereg.yaml", snap, work, dry, cat, null_draws=200, allow_unpushed=True)
+    assert r.label == "confirmatory-local"
+    with pytest.raises(QuantLabError, match=r"^\[not_pushed\]"):
+        check_gate(work / "prereg.yaml", snap, work, dry, cat, null_draws=200)
+
+
+def test_gate_unpushed_dry_run(tmp_git_repo):
+    body = json.loads(tmp_git_repo.dryrun.read_text(encoding="utf-8"))
+    body["created_at"] = "again"
+    tmp_git_repo.dryrun.write_text(json.dumps(body), encoding="utf-8")
+    tmp_git_repo.commit("dryrun.json", message="dry run again")
+    with pytest.raises(QuantLabError, match=r"^\[not_pushed\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    assert check_gate(*gate_args(tmp_git_repo), null_draws=200, allow_unpushed=True).label == "confirmatory-local"
+
+
+def test_gate_ignores_a_forged_author_date(tmp_git_repo):
+    """Only the author date is back-dated; the committer date (what the gate reads) is honest."""
+    with tmp_git_repo.prereg.open("a", encoding="utf-8") as fh:
+        fh.write("description: amended\n")
+    honest = T_COMMIT + timedelta(days=3)
+    tmp_git_repo.git("add", "prereg.yaml")
+    env = _env(tmp_git_repo.root, honest)
+    env["GIT_AUTHOR_DATE"] = "2020-01-01T00:00:00+0000"
+    subprocess.run(["git", "-C", str(tmp_git_repo.work), "commit", "-q", "-m", "back-dated"], env=env, check=True)
+    tmp_git_repo.push()
+    # snapshot at T_COMMIT + 1 day: after the forged author date, before the honest committer date
+    with pytest.raises(QuantLabError, match=r"^\[prereg_after_snapshot\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    tmp_git_repo.snapshot_at = honest + timedelta(days=1)
+    assert check_gate(*gate_args(tmp_git_repo), null_draws=200).commit_time == honest
+
+
+def test_gate_cannot_be_pointed_at_another_repository(tmp_git_repo, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(other)], env=_env(tmp_path), check=True)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    r = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    assert r.commit_sha == tmp_git_repo.git("rev-parse", "HEAD").strip()

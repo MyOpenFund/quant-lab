@@ -22,8 +22,9 @@
    ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
    names the statistic (``estimate_statistic``, ``ESTIMATE_STATISTIC``).
 5. **Random-text null** (``null_draws``): the test's measure and its measure controls are recomputed on
-   every kept row with random vectors and shuffled tokens (a fresh view per draw), then the same
-   estimator; ``p_null`` is one-sided in the test's direction with its Monte Carlo SE. Seeds: per test,
+   every kept row with random vectors and random tokens (a fresh view per draw), then the same
+   estimator. Random tokens are i.i.d. draws from a unigram pool: every token of the documents visible at
+   ``as_of`` in the text sources of the recomputed columns (``_Run.vocabulary``), text lengths kept; ``p_null`` is one-sided in the test's direction with its Monte Carlo SE. Seeds: per test,
    ``SeedSequence(root, spawn_key=(k, 0))`` (null) and ``(k, 1)`` (Freedman–Lane) with ``k`` the first
    four bytes of the sha256 of the test id, i.e. ``SeedSequence(root).spawn`` keyed by the test id
    (stable whatever the other tests). Checkpoint: ``out_dir/null/<test id>.jsonl`` with the identity
@@ -89,6 +90,7 @@ from quant_lab.designs._common import SeriesReader
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.graph.rule import GraphRule
 from quant_lab.measures import bind_measure, get_measure
+from quant_lab.measures.base import default_tokenizer
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.stats import (
@@ -344,6 +346,9 @@ class _Run:
         self.design = build_design(spec)
         self.seeds: dict[str, dict[str, int]] = {}
         self.checkpoint_tag: str | None = None
+        self.null_values: dict[str, np.ndarray] = {}
+        """The random-text null's values per test id (draw order), kept for the dry run's location check."""
+        self._pools: dict[str, tuple[str, ...]] = {}
         """When set, added to the null checkpoints' identity (``"mode"``) so another kind of run (the dry
         run) never shares checkpoints with this one."""
 
@@ -380,6 +385,28 @@ class _Run:
 
     def _estimate(self, test: TestSpec, df: pd.DataFrame) -> Analytic:
         return _analytic(test, df, self._min_entities())
+
+    def _text_source(self, column: str) -> str | None:
+        src = effective_params(self.spec, column).get("text_source")
+        return src if isinstance(src, str) and src else None
+
+    def vocabulary(self, columns: list[str]) -> tuple[str, ...] | None:
+        """The random-text null's unigram pool for these measure columns: every token (default tokenizer,
+        with multiplicity) of every chunk of the documents visible at the study's ``as_of`` in the columns'
+        text sources (several sources: concatenated in name order); None when no column names a text
+        source. Built once per source."""
+        sources = sorted({s for c in columns if (s := self._text_source(c)) is not None})
+        if not sources:
+            return None
+        pool: list[str] = []
+        for name in sources:
+            if name not in self._pools:
+                view = PointInTimeView(self.catalog, self.spec.as_of)
+                ids = [d.doc_id for d in view.documents(name)]
+                chunks = view.chunks(name, ids) if ids else []
+                self._pools[name] = tuple(t for c in chunks for t in default_tokenizer(c.text))
+            pool.extend(self._pools[name])
+        return tuple(pool) if pool else None
 
     def _null(
         self, test: TestSpec, df: pd.DataFrame, events: list[Event], observed: float, snapshot_id: str
@@ -421,7 +448,9 @@ class _Run:
             workers=self.workers,
             dim=dim,
             identity=identity,
+            vocabulary=self.vocabulary(cols),
         )
+        self.null_values[test.id] = res.values
         p = res.p_one_sided(observed, test.direction)
         return {
             "method": "random_text",
