@@ -1,0 +1,28 @@
+{
+  "card": {
+    "cutoff_source": null,
+    "dim": 8,
+    "licence": "MIT",
+    "model_id": "synthetic/fixture-encoder",
+    "prefixes": {},
+    "release_date": "2024-01-01",
+    "release_source": "synthetic fixture",
+    "revision": "fixture-1",
+    "training_cutoff": null
+  },
+  "card_hash": "3b991a1702740ea6be57193af059e57757ef983935d43ec3c368cfd62405edc0",
+  "device": "unspecified",
+  "dim": 8,
+  "dtype": "float32",
+  "format": "quant-lab/embeddings/v1",
+  "hashes": {
+    "card": "3b991a1702740ea6be57193af059e57757ef983935d43ec3c368cfd62405edc0",
+    "index": "35e02352c16c1ca1d2b42900f68e6ec94bb6c8e938b94c9094d2fd6d7859c6c5",
+    "payload": "c0acebee72d3dc81b00a139177cc2b4dbecff374f7f36a3d6db7917bfa1ef266",
+    "vectors": "98ebb49f3babfe5b563fedeb83dd1facc3bc9c5c11b7f3f4ddb8cc91ed3a777f"
+  },
+  "meta": {},
+  "prefix": "",
+  "revision": "fixture-1",
+  "rows": 114
+}
