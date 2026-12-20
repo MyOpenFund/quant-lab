@@ -929,3 +929,132 @@ def test_derived_trim_follows_max_shift_and_target_spans():
     assert EventDesign("e", "close_to_close", "drop", trim=(3, 4)).trim_for(both) == (3, 4)
     with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
         EventDesign("e", "close_to_close", "drop", max_shift=-1)
+
+
+# --- the item's document must be known at the row's instant ------------------------------------
+
+WORDS = ["alpha", "beta", "gamma", "delta", "kappa", "omega", "sigma", "theta"]
+
+
+def _write_jsonl(path, rows):
+    import json
+
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _doc_row(doc_id, entity, released, known, i):
+    return {
+        "doc_id": doc_id,
+        "entity": {"scheme": "code", "value": entity},
+        "doc_type": "note",
+        "released_at": released.astimezone(UTC).isoformat(),
+        "known_at": known.astimezone(UTC).isoformat(),
+        "known_at_kind": "published",
+        "known_at_basis": "test",
+        "text": " ".join(WORDS[(i + k) % len(WORDS)] for k in range(5)),
+    }
+
+
+def _event_row(event_id, event_type, entity, when, doc_id):
+    # JSONL events carry no known_at: the event is known at its event_time.
+    return {
+        "event_type": event_type,
+        "event_id": event_id,
+        "entity": {"scheme": "code", "value": entity},
+        "event_time": when.astimezone(UTC).isoformat(),
+        "doc_ids": [doc_id],
+        "attrs": {},
+    }
+
+
+def _text_catalog(tmp_path, market, items, event_type, lateness):
+    """``items``: (event id, entity, event time); the document of item ``k`` is known ``lateness[k]``
+    after its event (negative: before). Each entity has one earlier reference document."""
+    from quant_lab.sources.files import FileDocuments, FileEvents
+
+    docs, events = [], []
+    for entity in sorted({e for _, e, _ in items}):
+        ref = ny(2024, 1, 3, 9)
+        docs.append(_doc_row(f"{entity}_ref", entity, ref, ref, 99))
+    for k, (eid, entity, when) in enumerate(items):
+        known = when + lateness.get(eid, timedelta(hours=-1))
+        docs.append(_doc_row(f"d_{eid}", entity, when - timedelta(hours=2), known, k))
+        events.append(_event_row(eid, event_type, entity, when, f"d_{eid}"))
+    return Catalog(
+        {
+            **market,
+            "text": FileDocuments(_write_jsonl(tmp_path / "docs.jsonl", docs)),
+            "ev": FileEvents(_write_jsonl(tmp_path / "events.jsonl", events)),
+        }
+    )
+
+
+TERMS = {"terms": MeasureSpec("novelty.terms", {"text_source": "text"})}
+NOTES = [(f"n{k}", "Y", ny(2024, 3, 4 + 7 * k, 12)) for k in range(4)]
+
+
+def test_event_rows_drop_an_item_document_known_after_the_aligned_instant(tmp_path):
+    from quant_lab.errors import QuantLabWarning
+
+    market = {"mkt": MemSeries({"y": daily("y", "Y", yield_value)})}
+    cat = _text_catalog(tmp_path, market, NOTES, "note", {"n2": timedelta(days=5)})
+    view = PointInTimeView(cat, datetime(2025, 1, 15, tzinfo=UTC))
+    design = EventDesign("note", "close_to_close", "next", trim=(0, 0))
+    with pytest.warns(QuantLabWarning, match=r"^\[item_not_known\] 1 row"):
+        f = design.rows(view, "ev", TERMS, T_ABS)
+    assert list(f.df["event_id"]) == ["n0", "n1", "n3"]
+    assert f.dropped["item_not_known"] == 1 and f.dropped_ids["item_not_known"] == ["n2"]
+    # Kept rows: the measure at the row's instant is the value pinned to the item's clock.
+    for eid, value in zip(f.df["event_id"], f.df["terms"], strict=True):
+        e = next(x for x in cat.get("ev").events("note") if x.event_id == eid)
+        assert value == base.bind_measure("novelty.terms", e, {"text_source": "text"})(view)
+
+
+def test_event_rows_with_every_document_late_keep_nothing(tmp_path):
+    market = {"mkt": MemSeries({"y": daily("y", "Y", yield_value)})}
+    late = {eid: timedelta(days=5) for eid, _, _ in NOTES}
+    cat = _text_catalog(tmp_path, market, NOTES, "note", late)
+    view = PointInTimeView(cat, datetime(2025, 1, 15, tzinfo=UTC))
+    with pytest.warns(UserWarning, match=r"item_not_known"):
+        f = EventDesign("note", "close_to_close", "next", trim=(0, 0)).rows(view, "ev", TERMS, T_ABS)
+    assert f.df.empty and f.dropped["item_not_known"] == 4
+
+
+def test_event_rows_with_post_after_accept_a_document_known_before_the_aligned_instant(tmp_path):
+    market = {"mkt": MemSeries({"y": daily("y", "Y", yield_value)})}
+    cat = _text_catalog(tmp_path, market, NOTES, "note", {"n2": timedelta(minutes=30)})
+    view = PointInTimeView(cat, datetime(2025, 1, 15, tzinfo=UTC))
+    design = EventDesign("note", "close_to_close", "next", trim=(0, 0), post_after=timedelta(hours=1))
+    f = design.rows(view, "ev", TERMS, T_ABS)
+    assert list(f.df["event_id"]) == ["n0", "n1", "n2", "n3"] and "item_not_known" not in f.dropped
+
+
+FILINGS = [(f"{e}_{k}", e, ny(2024, 4 + k, 3, 10)) for k in range(3) for e in ("A", "B")]
+
+
+def test_panel_rows_drop_an_item_document_known_after_the_decision_instant(tmp_path):
+    from quant_lab.errors import QuantLabWarning
+
+    market = {"mkt": MemSeries({"tr": tr_frame(), "members": members_frame()})}
+    # A_1's document comes 45 days late (past the window); B_2's at 17:00 the same day, after the
+    # 16:00 decision instant of its 10:00 filing.
+    late = {"A_1": timedelta(days=45), "B_2": timedelta(hours=7)}
+    cat = _text_catalog(tmp_path, market, FILINGS, "filing", late)
+    view = PointInTimeView(cat, AS_OF)
+    design = PanelDesign({"fwd": (1, 5)}, universe="members", event_type="filing", require_member=False)
+    with pytest.warns(QuantLabWarning, match=r"^\[item_not_known\] 2 row"):
+        f = design.rows(view, "ev", TERMS, TR)
+    assert sorted(f.dropped_ids["item_not_known"]) == ["A_1", "B_2"]
+    assert sorted(f.df["event_id"]) == ["A_0", "A_2", "B_0", "B_1"]
+    assert (pd.to_datetime(f.df["decision_at"]) >= pd.to_datetime(f.df["known_at"])).all()
+
+
+def test_panel_rows_with_every_document_late_keep_nothing(tmp_path):
+    market = {"mkt": MemSeries({"tr": tr_frame(), "members": members_frame()})}
+    late = {eid: timedelta(days=45) for eid, _, _ in FILINGS}
+    cat = _text_catalog(tmp_path, market, FILINGS, "filing", late)
+    design = PanelDesign({"fwd": (1, 5)}, universe="members", event_type="filing", require_member=False)
+    with pytest.warns(UserWarning, match=r"item_not_known"):
+        f = design.rows(PointInTimeView(cat, AS_OF), "ev", TERMS, TR)
+    assert f.df.empty and f.dropped["item_not_known"] == len(FILINGS)

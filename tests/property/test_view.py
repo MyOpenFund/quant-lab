@@ -632,3 +632,43 @@ def test_view_over_truncated_catalog_refuses_two_versions_of_a_document():
     cat = Catalog({"d": TwoVersionDocuments()})
     with pytest.raises(QuantLabError, match=r"^\[duplicate_doc_id\]"):
         PointInTimeView(cat.truncated(T0), T0).chunks("d", ["X"])
+
+
+# --- a view at an earlier instant ------------------------------------------------------------------
+
+
+def test_view_at_an_earlier_instant_sees_only_what_was_known_then():
+    late = PointInTimeView(CAT, as_of=utc(2030, 1, 1))
+    early = late.at(T0)
+    assert early.as_of == T0 and early.basis == late.basis
+    assert [d.doc_id for d in early.documents("d")] == [d.doc_id for d in PointInTimeView(CAT, T0).documents("d")]
+    assert len(early.documents("d")) < len(late.documents("d"))
+    assert early.at(T0, basis="released_at").basis == "released_at"
+    with pytest.raises(LookAheadError, match=r"^\[after_as_of\]"):
+        early.at(T0 + timedelta(seconds=1))
+    with pytest.raises(QuantLabError, match=r"^\[naive_datetime\]"):
+        late.at(datetime(2020, 1, 1))
+
+
+def test_view_at_shares_disclosures_but_not_served_chunks():
+    cat = Catalog({"d": LeakyDocuments(), "v": MemoryVectors(_card(date(2023, 7, 1)), ids)})
+    parent = PointInTimeView(cat, as_of=utc(2024, 1, 1))  # after the cutoff: nothing to disclose
+    parent.vectors("v", [])
+    assert parent.ex_post_metadata == []
+    child = parent.at(utc(2020, 1, 1))  # before the cutoff: the encoder is later knowledge there
+    child.vectors("v", [])
+    assert parent.ex_post_metadata == ["v:encoder:test/encoder@2023-07-01"]
+    assert len(parent.access_log) == 1 and len(child.access_log) == 1  # each view logs its own reads
+    strict = PointInTimeView(cat, as_of=utc(2024, 1, 1), strict_encoder=True)
+    with pytest.raises(LookAheadError, match=r"^\[encoder_after_as_of\]"):
+        strict.at(utc(2020, 1, 1)).vectors("v", [])
+
+
+def test_chunks_served_by_a_view_at_an_earlier_instant_do_not_unlock_the_parent():
+    parent = PointInTimeView(CAT, as_of=utc(2030, 1, 1))
+    child = parent.at(T0)
+    doc = child.documents("d")[0]
+    served = [c.chunk_id for c in child.chunks("d", [doc.doc_id])]
+    assert served and child.vectors("v", served).shape[0] == len(served)
+    with pytest.raises(LookAheadError, match=r"^\[unserved_chunk\]"):
+        parent.vectors("v", served)

@@ -18,7 +18,7 @@ random-text null with ``null_draws`` draws (the study's per-test seeds; checkpoi
 (event designs), the encoder split, the family decisions.
 
 **Verdict.** ``suspect`` when any leg fails, ``clean`` otherwise; ``failing`` has one entry per cause,
-``"<test id>: <code> (<detail>)"``, ``"measure <column>: look_ahead (<detail>)"`` or
+``"<test id>: <code> (<detail>)"``, ``"measure <column>: look_ahead (<what changed or was not known>)"`` or
 ``"sample: sample_drift (<detail>)"``. The legs:
 
 - ``null_location``: the null's draws are centred away from zero: ``|mean| > z_location · sd / √N`` over
@@ -30,17 +30,24 @@ random-text null with ``null_draws`` draws (the study's per-test seeds; checkpoi
 - ``placebo`` (event designs; panels have no date-shift placebo): the two-sided date-shift p is below
   ``placebo_alpha`` / ``m``, ``m`` the size of the largest declared family holding the test (Bonferroni
   over a family; 1 for a test in no family): the event date stands out although the text is noise;
-- ``look_ahead``: ``assert_truncation_invariant`` (``quant_lab.pit.invariance``) on every measure column
-  of the study, bound to an event of the sample and run on the real catalog, at ``lookahead_instants``
-  (3) instants: the ``event_known_at`` of the kept events (ordered by it) at positions
+- ``look_ahead``, two checks. (a) ``assert_truncation_invariant`` (``quant_lab.pit.invariance``) on every
+  measure column of the study, bound to an event of the sample and run on the real catalog, at the row
+  instants (``design.measure_instant``: a panel row's decision instant, an event row's aligned instant, at
+  most ``as_of``) of ``lookahead_instants`` (3) kept events (ordered by ``event_known_at``) at positions
   ``floor((j + 1) · n / (instants + 1))``, ``j = 0 … instants - 1`` (evenly spread through the sample).
   A result that changes when rows known after the instant are removed or injected is a look-ahead (e.g.
   a full-sample fit read around the view); so is a result at the instant that differs from the result
-  in a view at the study's ``as_of``, where the run computes it (a fit over everything the view shows,
-  not clamped to the item's clock; the ``make_context`` contract: an item's value depends only on what
-  was known at its availability time). A measure not testable at any instant gets a
-  ``[lookahead_untested]`` warning in ``warnings`` (no look-ahead evidence for it). A measure that raises the same ``QuantLabError`` in every view is recorded as not testable (any
-  other exception propagates);
+  in a view at the study's ``as_of`` (a fit over everything the view shows, not clamped to the item's
+  clock; the ``make_context`` contract: an item's value depends only on what was known at its
+  availability time); so is a ``LookAheadError`` at the instant (the item reads what was not known when
+  its row was decided). A measure that raises the same other ``QuantLabError`` in every view is recorded
+  as not testable (any other exception propagates); one with no truncation outcome ``invariant`` or
+  ``look_ahead`` gets a ``[lookahead_untested]`` warning in ``warnings``. Records carry ``"check":
+  "truncation"``. (b) For **every** kept event and every measure naming a ``text_source``, the item
+  document must be known at the row's instant (``ItemClocks``): one record per measure, ``"check":
+  "item_visibility"``, with ``n_checked``, ``n_not_known``, the first 20 ``event_ids`` and the outcome
+  ``visible`` or ``look_ahead``. The run drops such rows (``item_not_known``); the dry run calls the
+  study suspect;
 - ``sample_drift``: the executed sample differs from the registered one. Registered: the study's
   ``design.sample`` (``start``, ``end``) and ``expected_n``. Executed: the events kept by the sample rule
   and the design's analysed rows on the real data. It differs when (a) ``start`` and ``end`` are both
@@ -76,7 +83,8 @@ from threadpoolctl import threadpool_limits
 
 from quant_lab.data.records import Event
 from quant_lab.designs import DesignFrame
-from quant_lab.errors import QuantLabError
+from quant_lab.designs._common import ItemClocks, row_view
+from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.measures import bind_measure
 from quant_lab.pit.invariance import assert_truncation_invariant, results_equal
 from quant_lab.pit.view import PointInTimeView
@@ -138,6 +146,7 @@ class _DryRun(_Run):
         self.kept = list(events.values())
         df = frame.df.copy()
         row_events = [events[eid] for eid in df["event_id"]]
+        instants = self.measure_instants(df)
         for col, ms in self.measures.items():
             src = self._vector_source(col)
             dim = self.catalog.get(src).encoder.dim if src is not None else None
@@ -146,8 +155,10 @@ class _DryRun(_Run):
             )
             v = PointInTimeView(self.catalog, self.spec.as_of, "known_at")
             df[col] = [
-                bind_measure(ms.name, e, ms.params, vectors=lambda _v, vectors=vectors: vectors, tokens=tokens)(v)
-                for e in row_events
+                bind_measure(ms.name, e, ms.params, vectors=lambda _v, vectors=vectors: vectors, tokens=tokens)(
+                    row_view(v, t, "known_at")
+                )
+                for e, t in zip(row_events, instants, strict=True)
             ]
         nan = df[list(self.measures)].isna().any(axis=1)
         self.random_dropped = [str(e) for e in df.loc[nan, "event_id"]]
@@ -197,8 +208,18 @@ def _same(a: tuple[str, Any], b: tuple[str, Any]) -> bool:
     return a[0] == b[0] and (results_equal(a[1], b[1]) if a[0] == "ok" else a[1] == b[1])
 
 
-def _untested(lookahead: list[dict[str, Any]], columns: list[str]) -> list[WarningRecord]:
-    tested = {r["measure"] for r in lookahead if r["outcome"] in ("invariant", "look_ahead")}
+def _untested(lookahead: list[dict[str, Any]], columns: list[str]) -> list[str]:
+    """Measure columns with no look-ahead evidence: no truncation check at any instant came out
+    ``invariant`` or ``look_ahead`` (every one was ``not_testable``, or there was no instant)."""
+    tested = {
+        r["measure"]
+        for r in lookahead
+        if r.get("check") == "truncation" and r["outcome"] in ("invariant", "look_ahead")
+    }
+    return [col for col in columns if col not in tested]
+
+
+def _untested_warnings(columns: list[str]) -> list[WarningRecord]:
     return [
         WarningRecord(
             code="lookahead_untested",
@@ -208,16 +229,26 @@ def _untested(lookahead: list[dict[str, Any]], columns: list[str]) -> list[Warni
             origin="run",
         )
         for col in columns
-        if col not in tested
     ]
 
 
-def _lookahead(runner: _DryRun, k: int, seed: int) -> list[dict[str, Any]]:
+def _row_instant(runner: _DryRun, e: Event) -> datetime | None:
+    """Where the run computes ``e``'s measures: the design's row instant, at most the study's as_of."""
+    t = runner.design.measure_instant(e)
+    return None if t is None else min(t, runner.spec.as_of)
+
+
+def _truncation(runner: _DryRun, k: int, seed: int) -> list[dict[str, Any]]:
     out = []
     for j, e in enumerate(_instants(runner.kept, k)):
-        t = event_known_at(e)
+        t = _row_instant(runner, e)
         for col, ms in runner.measures.items():
-            rec: dict[str, Any] = {"measure": col, "event_id": e.event_id, "at": t.isoformat()}
+            rec: dict[str, Any] = {"check": "truncation", "measure": col, "event_id": e.event_id}
+            if t is None:
+                rec.update({"at": None, "outcome": "not_testable", "detail": "[calendar_out_of_range]"})
+                out.append(rec)
+                continue
+            rec["at"] = t.isoformat()
             fn = bind_measure(ms.name, e, ms.params)
             try:
                 assert_truncation_invariant(fn, runner.catalog, t, rng=np.random.default_rng([seed, j]))
@@ -226,19 +257,62 @@ def _lookahead(runner: _DryRun, k: int, seed: int) -> list[dict[str, Any]]:
                 if _same(at_t, at_as_of):
                     rec["outcome"] = "invariant"
                 else:
-                    rec["outcome"] = "look_ahead"
+                    rec.update({"outcome": "look_ahead", "reason": "as_of_view"})
                     rec["detail"] = (
-                        f"value at the item's time {at_t[1]!r} differs from the value in the study's as_of "
+                        f"value at the row's instant {at_t[1]!r} differs from the value in the study's as_of "
                         f"view {at_as_of[1]!r}"
                     )[:400]
             except AssertionError as err:
-                rec["outcome"] = "look_ahead"
-                rec["detail"] = str(err)[:400]
+                rec.update({"outcome": "look_ahead", "reason": "truncation", "detail": str(err)[:400]})
+            except LookAheadError as err:  # the item reads what was not known at its own instant
+                rec.update({"outcome": "look_ahead", "reason": "not_known", "detail": str(err)[:400]})
             except QuantLabError as err:
                 rec["outcome"] = "not_testable"
                 rec["detail"] = f"[{err.code}]"
             out.append(rec)
     return out
+
+
+def _visibility(runner: _DryRun) -> list[dict[str, Any]]:
+    """For every kept event and every measure naming a text source: is the item document known at the
+    row's instant? One record per measure column."""
+    view = PointInTimeView(runner.catalog, runner.spec.as_of)
+    placed = [(e, t) for e in runner.kept if (t := _row_instant(runner, e)) is not None]
+    out = []
+    for col, ms in runner.measures.items():
+        clocks = ItemClocks(view, {col: ms}, "known_at")
+        if not clocks.sources:
+            continue
+        late = [e.event_id for e, t in placed if clocks.not_known(e, t)]
+        out.append(
+            {
+                "check": "item_visibility",
+                "measure": col,
+                "n_checked": len(placed),
+                "n_not_known": len(late),
+                "event_ids": late[:20],
+                "outcome": "look_ahead" if late else "visible",
+            }
+        )
+    return out
+
+
+def _lookahead(runner: _DryRun, k: int, seed: int) -> list[dict[str, Any]]:
+    return _truncation(runner, k, seed) + _visibility(runner)
+
+
+def _lookahead_failing(rec: dict[str, Any]) -> str:
+    col = rec["measure"]
+    if rec["check"] == "item_visibility":
+        return (
+            f"measure {col}: look_ahead (the item document of {rec['n_not_known']} of {rec['n_checked']} kept "
+            f"event(s) is not known at the row's instant: {rec['event_ids'][:5]})"
+        )
+    if rec["reason"] == "not_known":
+        return f"measure {col}: look_ahead (reads data not known at the row's instant {rec['at']})"
+    if rec["reason"] == "as_of_view":
+        return f"measure {col}: look_ahead (its value at {rec['at']} differs from its value in the as_of view)"
+    return f"measure {col}: look_ahead (changes when rows known after {rec['at']} are removed or injected)"
 
 
 def _sample(spec: StudySpec, executed: dict[str, Any], n_rows: int, expected_n: int | None,
@@ -317,7 +391,8 @@ def dry_run(
         lookahead = _lookahead(runner, lookahead_instants, seed)
     records = [WarningRecord(code=p.code, message=p.message, count=1, origin="validator") for p in problems]
     records += _collect_warnings(caught)
-    records += _untested(lookahead, list(runner.measures))
+    untested = _untested(lookahead, list(runner.measures))
+    records += _untested_warnings(untested)
     records.sort(key=lambda w: (w.origin != "validator", w.code, w.message))
 
     statistics: dict[str, dict[str, Any]] = {}
@@ -357,7 +432,7 @@ def dry_run(
             )
     for rec in lookahead:
         if rec["outcome"] == "look_ahead":
-            failing.append(f"measure {rec['measure']}: look_ahead (changes with rows known after {rec['at']})")
+            failing.append(_lookahead_failing(rec))
     sample = _sample(spec, result.design["sample"], runner.real_rows, expected_n, n_tolerance)
     if sample["drift"]:
         failing.append(f"sample: sample_drift ({'; '.join(sample['reasons'])})")

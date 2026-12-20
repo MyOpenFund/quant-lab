@@ -38,13 +38,15 @@ one-session forward target gives (60, 61), ``abs_change`` (span (-1, 0)) gives (
 - ``controls``: ``{column: TargetSpec | AttrControl | PriorEventControl}``. A series control must end
   before the post row and is computed from the versions known at ``t``;
 - ``measures``: ``{column: MeasureSpec}``, computed per event through ``bind_measure`` with a
-  diagnostics sink.
+  diagnostics sink, in a view at the row's aligned instant ``t`` (``view.at``, the view's basis;
+  ``meta["measure_instant"]``; an instant after ``as_of`` reads at ``as_of``).
 
 Drops, in this order of precedence: ``non_trading_day``; ``edge`` (a target's span with the trim, or a
 series control's span, leaves its series, or the calendar has no session for it); ``missing_target``
 (a NaN target); ``prior_same_row`` (a prior-event control whose prior post row is at or after the
 event's own post row on that series: the control would repeat the target); ``missing_control``;
-``measure_nan``. Nothing is ever filled with zero.
+``item_not_known`` (the event's document, in a measure's ``text_source``, was not known at ``t``; a
+``QuantLabWarning`` ``[item_not_known]`` is raised); ``measure_nan``. Nothing is ever filled with zero.
 
 Target vintage: targets read the latest version known at ``as_of`` (``meta["target_vintage"]``);
 series controls read the versions known at ``t``.
@@ -74,6 +76,7 @@ from quant_lab.designs._common import (
     Control,
     DesignFrame,
     Drops,
+    ItemClocks,
     MeasureSpec,
     PriorEventControl,
     SeriesReader,
@@ -85,6 +88,8 @@ from quant_lab.designs._common import (
     check_events,
     check_measures,
     compute_measures,
+    row_view,
+    warn_item_not_known,
 )
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.pit.calendar import TradingCalendar
@@ -254,6 +259,7 @@ class EventDesign:
         reader = SeriesReader(view, cal)
         cache: dict = {}
         priors: dict[tuple[str, str], list[Event]] = {}
+        items = ItemClocks(view, ms, view.basis)
         drops = Drops()
         out_rows: list[dict[str, Any]] = []
         diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
@@ -328,7 +334,10 @@ class EventDesign:
                 drops.add("missing_control", e.event_id, [c for c in cs if np.isnan(row[c])])
                 continue
 
-            values, diags = compute_measures(view, e, ms)
+            if items.not_known(e, t):
+                drops.add("item_not_known", e.event_id)
+                continue
+            values, diags = compute_measures(row_view(view, t), e, ms)
             if any(np.isnan(v) for v in values.values()):
                 drops.add("measure_nan", e.event_id, [c for c, v in values.items() if np.isnan(v)])
                 continue
@@ -367,6 +376,8 @@ class EventDesign:
             *ms,
         ]
         df = pd.DataFrame(out_rows, columns=columns)
+        if df.empty:  # no row: the value columns are still numeric, so estimators see an empty sample
+            df = df.astype({c: float for c in [*targets, *cs, *ms]})
         meta = {
             "design": "event",
             "event_type": self.event_type,
@@ -380,6 +391,7 @@ class EventDesign:
             "n_events": len(evs),
             "off_calendar_rows": reader.off_calendar(),
             "target_vintage": TARGET_VINTAGE,
+            "measure_instant": "aligned_at",
             "observation_before_event": early,
         }
         if early:
@@ -391,9 +403,14 @@ class EventDesign:
                 ),
                 stacklevel=2,
             )
+        warn_item_not_known(drops, "its aligned instant")
         return DesignFrame(
             df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta, drops.columns()
         )
+
+    def measure_instant(self, event: Event) -> datetime:
+        """The instant a row's measures are computed at: the aligned instant ``event_time + post_after``."""
+        return event.event_time + self.post_after
 
     def _prior_value(
         self,

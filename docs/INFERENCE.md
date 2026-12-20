@@ -117,9 +117,11 @@ checked; the dry run is `suspect` when any of them fails:
   event);
 - **placebo**: the date-shift p on random text is below 0.05 divided by the size of the test's family
   (event designs);
-- **look-ahead**: every measure is checked for truncation invariance at three instants spread through
-  the sample, and its value at each instant must equal its value in the study's `as_of` view (see
-  [POINT_IN_TIME.md](POINT_IN_TIME.md)); a measure that cannot be tested gets a `lookahead_untested`
+- **look-ahead**: every measure is checked for truncation invariance at the row instants of three events
+  spread through the sample, and its value at each instant must equal its value in the study's `as_of`
+  view; a measure that cannot read its own item at its row's instant is a look-ahead, not an untestable
+  measure; and for every kept event the item document must be known at the row's instant (see
+  [POINT_IN_TIME.md](POINT_IN_TIME.md)). A measure that cannot be tested gets a `lookahead_untested`
   warning;
 - **sample drift**: the executed sample differs from the registered one (calendar years from the sample's
   start to its end not all present, or an analysed row count more than 10 % away from the registered

@@ -226,7 +226,9 @@ def test_dry_run_flags_planted_full_sample_tfidf(tmp_path):
     r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path, null_draws=DRAWS)
     assert r.verdict == "suspect"
     assert any(f.startswith("measure tf: look_ahead") for f in r.failing)
-    assert {x["outcome"] for x in r.lookahead} == {"look_ahead"} and len(r.lookahead) == 3
+    instants = [x for x in r.lookahead if x["check"] == "truncation"]
+    assert {x["outcome"] for x in instants} == {"look_ahead"} and len(instants) == 3
+    assert [x["outcome"] for x in r.lookahead if x["check"] == "item_visibility"] == ["visible"]
 
 
 def test_dry_run_flags_planted_sample_drift(tmp_path):  # executed years differ from the registered ones
@@ -263,7 +265,8 @@ def test_dry_run_clean_writes_dryrun_json(clean_dry):
     st = body["statistics"]["t_tf"]
     assert {"estimate", "p_analytic", "p_null", "p_fl", "p_placebo", "passes_rule", "placebo_misbehaves",
             "null_location", "null_off_centre"} <= set(st)
-    assert {x["outcome"] for x in body["lookahead"]} == {"invariant"}
+    assert {x["outcome"] for x in body["lookahead"] if x["check"] == "truncation"} == {"invariant"}
+    assert [x["outcome"] for x in body["lookahead"] if x["check"] == "item_visibility"] == ["visible"]
     text = (out / DRYRUN_FILE).read_text(encoding="utf-8")
     assert str(out) not in text and "/tmp" not in text and "/home/" not in text
 
@@ -811,19 +814,15 @@ def test_honest_tfidf_equal_at_the_item_time_and_at_as_of():
 
 
 def test_dry_run_warns_when_a_measure_is_never_testable(tmp_path, monkeypatch):
-    from quant_lab.measures.novelty import TfidfNovelty
+    import quant_lab.study.dryrun as dryrun_module
 
-    honest = TfidfNovelty.compute
+    def refuses(fn, catalog, t, *, rng, n_inject=20):
+        raise QuantLabError("planted_refusal", "the measure refuses every truncated catalog")
 
-    def only_at_as_of(self, ctx):
-        if ctx.view.as_of < datetime(2025, 12, 31, tzinfo=UTC):
-            raise QuantLabError("planted_refusal", "refuses every earlier view")
-        return honest(self, ctx)
-
-    monkeypatch.setattr(TfidfNovelty, "compute", only_at_as_of)
+    monkeypatch.setattr(dryrun_module, "assert_truncation_invariant", refuses)
     dry_run(clean_study(), CAT, tmp_path, null_draws=5)
     body = json.loads((tmp_path / DRYRUN_FILE).read_text(encoding="utf-8"))
-    assert {x["outcome"] for x in body["lookahead"]} == {"not_testable"}
+    assert {x["outcome"] for x in body["lookahead"] if x["check"] == "truncation"} == {"not_testable"}
     assert [w["code"] for w in body["warnings"] if w["code"] == "lookahead_untested"] == ["lookahead_untested"]
 
 
@@ -900,3 +899,49 @@ def test_run_confirmatory_refuses_files_changed_after_the_gate(tmp_git_repo, tmp
         confirm.run_confirmatory(tmp_git_repo.prereg, CAT, tmp_path / "run", snapshot=snapshot_for(tmp_git_repo),
                                  dryrun_path=tmp_git_repo.dryrun, null_draws=200)
     assert not (tmp_path / "run").exists()
+
+
+# --- final review: an item document known after its row's instant ----------------------------------
+
+
+def late_catalog(delay: timedelta, every: int = 1) -> Catalog:
+    """The planted catalog with every ``every``-th note's document known ``delay`` after its event."""
+    from dataclasses import replace
+
+    text = CAT.get("text")
+    late = {f"d{i}" for i in range(0, 30, every)}
+    docs = [
+        replace(d, known_at=KnownAt(d.known_at.at + delay, d.known_at.kind, d.known_at.basis))
+        if d.doc_id in late else d
+        for d in text.documents()
+    ]
+    return Catalog({"text": MemText(docs), "vec": CAT.get("vec"), "mkt": CAT.get("mkt"), "ev": CAT.get("ev")})
+
+
+def test_dry_run_counts_an_item_unknown_at_its_instant_as_look_ahead(tmp_path):
+    r = dry_run(clean_study(), late_catalog(timedelta(days=5)), tmp_path, null_draws=5)
+    assert r.verdict == "suspect"
+    instants = [x for x in r.lookahead if x["check"] == "truncation"]
+    assert len(instants) == 3 and {x["outcome"] for x in instants} == {"look_ahead"}
+    assert all("[lookahead]" in x["detail"] for x in instants)
+    (vis,) = [x for x in r.lookahead if x["check"] == "item_visibility"]
+    assert vis["outcome"] == "look_ahead" and vis["n_checked"] == 30 and vis["n_not_known"] == 30
+    assert any(f.startswith("measure tf: look_ahead (") and "not known at" in f for f in r.failing)
+
+
+def test_dry_run_checks_item_visibility_for_every_kept_event(tmp_path):
+    # Only d1 is late: the three evenly spread instants miss it, the visibility check does not.
+    from dataclasses import replace
+
+    text = CAT.get("text")
+    docs = [
+        replace(d, known_at=KnownAt(d.known_at.at + timedelta(days=5), "published", "test"))
+        if d.doc_id == "d1" else d
+        for d in text.documents()
+    ]
+    cat = Catalog({"text": MemText(docs), "vec": CAT.get("vec"), "mkt": CAT.get("mkt"), "ev": CAT.get("ev")})
+    r = dry_run(clean_study(), cat, tmp_path, null_draws=5)
+    assert {x["outcome"] for x in r.lookahead if x["check"] == "truncation"} == {"invariant"}
+    (vis,) = [x for x in r.lookahead if x["check"] == "item_visibility"]
+    assert vis["event_ids"] == ["e1"] and vis["n_not_known"] == 1
+    assert r.verdict == "suspect"

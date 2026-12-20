@@ -904,7 +904,10 @@ def test_system_knowledge_tables_are_disclosed(tmp_path):
         }
     )
     r = run_study(panel_study(), cat, tmp_path, label="exploratory", null_draws=10)
-    assert r.ex_post_metadata == ["mkt:members"] and r.design["ex_post_metadata"] == ["mkt:members"]
+    # The universe table, then the encoder: rows before its cutoff read their vectors in a view at the
+    # row's instant, where the encoder is later knowledge.
+    assert r.ex_post_metadata[0] == "mkt:members" and r.design["ex_post_metadata"] == r.ex_post_metadata
+    assert r.ex_post_metadata[1:] == ["vec:encoder:test/encoder@2023-08-10"]
     assert any("mkt:members" in s for s in r.plain.does_not_show)
 
 

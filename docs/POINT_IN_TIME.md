@@ -44,6 +44,9 @@ example a static reference list, declared as such with the reason it may be read
 an encoder whose effective cutoff is on or after the date of `as_of` (refused instead with
 `strict_encoder=True`). Every call is recorded in `access_log`.
 
+`view.at(t)` gives a view of the same catalog at an earlier instant `t` (a later one is refused with
+`[after_as_of]`); its disclosures are added to the parent view's.
+
 ## Availability
 
 `AvailabilityRule` maps a `known_at` instant to the first trading session whose close may use it. The
@@ -62,6 +65,16 @@ Designs use it as follows:
   that session's effective cutoff. Universe membership and series controls are read as known strictly
   before the decision instant, so a membership change published later is never used (no survivorship).
 
+**A row's text is read at the row's instant.** Each row's measures are computed in a view at the row's
+own instant, not at the study's `as_of`: the decision instant for a panel row (`known_at` basis), the
+aligned instant (`event_time + post_after`) for an event row (the view's basis). An event whose document
+was published after that instant (an event file records no `known_at`, so the event is known at its
+`event_time` while its document may come days later) cannot be measured: its row is dropped under
+`item_not_known` with its id, a `[item_not_known]` warning is recorded, and the report's limitations and
+plain box say how many rows were left out. Late documents are a property of the data, so the run
+discloses them rather than refusing; the dry run, which checks every kept event, calls such a study
+suspect. A row instant after `as_of` reads at `as_of`.
+
 Rows are never filled with zero: every drop is counted by reason in the result and in the report.
 
 ## Testing for look-ahead
@@ -74,10 +87,12 @@ result. A computation that reads around the view, or fits something on the whole
 them.
 
 Every measure follows one rule: an item's value depends only on what was known at the item's
-availability time, so a study may compute it in a view at a later `as_of` and get the same value. The dry
-run checks this rule for every measure of a study, on the real catalog, at instants spread through the
-sample (see [INFERENCE.md](INFERENCE.md)): truncation invariance at each instant, and equality between the
-value at the instant and the value in the study's `as_of` view. A measure deliberately fitted on the full
+availability time, so a view at any later instant gives the same value. The dry run checks this rule for
+every measure of a study, on the real catalog, at row instants spread through the sample (see
+[INFERENCE.md](INFERENCE.md)): truncation invariance at each instant, equality between the value at the
+instant and the value in the study's `as_of` view, and a measure that cannot read its own item at its row's
+instant counts as look-ahead. It also checks, for every kept event, that the item document is known at the
+row's instant. A measure deliberately fitted on the full
 sample (`novelty.tfidf` with `fit_scope="full_sample"`) exists to show that this check catches it.
 
 ## Encoder look-ahead

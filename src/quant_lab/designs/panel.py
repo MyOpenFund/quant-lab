@@ -47,14 +47,19 @@
 ``rows(view, events, measures, targets, controls)``: ``events`` is a list of ``Event`` (each known at
 ``as_of``) or an event source name, read through the view with ``event_type``. Controls are
 ``AttrControl`` or series ``TargetSpec`` (ending before the row date, read as known before the decision
-instant). Measures go through ``bind_measure`` with a diagnostics sink.
+instant). Measures go through ``bind_measure`` with a diagnostics sink, in a view at the row's decision
+instant (``view.at``, ``known_at`` basis; ``meta["measure_instant"]``), so a row only reads text known
+when it was decided.
 
 Drops, in this order: ``not_in_universe``; ``no_series`` (the entity has no total-return row at all);
 ``edge`` (a window or a series control leaves the data: before the entity's first observation, past
 the last session any entity has, or the calendar has no session for the row); ``series_ended`` (the
 entity's own series ends before a window does while the data goes on); ``missing_target`` (a missing
 value at a window endpoint); ``universe_missing``; ``low_benchmark_coverage``; ``missing_control``;
-``measure_nan``. ``non_trading_day`` is always 0 (availability maps every instant to a session).
+``item_not_known`` (the event's document, in a measure's ``text_source``, was not known at the decision
+instant: an event file records no known-at, so the document may come later than its event); ``measure_nan``.
+``non_trading_day`` is always 0 (availability maps every instant to a session). Rows dropped as
+``item_not_known`` raise a ``QuantLabWarning`` ``[item_not_known]``.
 Nothing is ever filled with zero.
 
 Columns of ``df``: ``event_id``, ``event_type``, ``entity``, ``known_at``, ``row_date``, ``decision_at``,
@@ -81,6 +86,7 @@ from quant_lab.designs._common import (
     Control,
     DesignFrame,
     Drops,
+    ItemClocks,
     MeasureSpec,
     SeriesReader,
     SessionSeries,
@@ -91,6 +97,8 @@ from quant_lab.designs._common import (
     check_events,
     check_measures,
     compute_measures,
+    row_view,
+    warn_item_not_known,
 )
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
@@ -289,6 +297,7 @@ class PanelDesign:
                 bench_cache[key] = (float(np.mean(vals)) if vals else np.nan, len(vals), cut)
             return bench_cache[key]
 
+        items = ItemClocks(view, ms, "known_at")
         drops = Drops()
         out_rows: list[dict[str, Any]] = []
         diagnostics: dict[str, dict[str, dict[str, Any]]] = {}
@@ -372,7 +381,10 @@ class PanelDesign:
                 drops.add("missing_control", e.event_id, [c for c in cs if np.isnan(row[c])])
                 continue
 
-            values, diags = compute_measures(view, e, ms)
+            if items.not_known(e, decision):
+                drops.add("item_not_known", e.event_id)
+                continue
+            values, diags = compute_measures(row_view(view, decision, "known_at"), e, ms)
             if any(np.isnan(v) for v in values.values()):
                 drops.add("measure_nan", e.event_id, [c for c, v in values.items() if np.isnan(v)])
                 continue
@@ -401,6 +413,8 @@ class PanelDesign:
             *win_cols, *cs, *ms,
         ]  # fmt: skip
         df = pd.DataFrame(out_rows, columns=columns)
+        if df.empty:  # no row: the value columns are still numeric, so estimators see an empty sample
+            df = df.astype({c: float for c in ["n_members", *win_cols, *cs, *ms]})
         counts = Counter(df["period"])
         meta = {
             "design": "panel",
@@ -422,9 +436,21 @@ class PanelDesign:
                 "lag_sessions": self.availability.lag_sessions,
             },
             "target_vintage": TARGET_VINTAGE,
+            "measure_instant": "decision_at",
             "n_events": len(evs),
             "off_calendar_rows": {f"{tr.source}:{tr.series_id}": p.off_calendar, **reader.off_calendar()},
         }
+        warn_item_not_known(drops, "its decision instant")
         return DesignFrame(
             df, drops.counts(), drops.ids(), diagnostics, view.ex_post_metadata, meta, drops.columns()
         )
+
+    def measure_instant(self, event: Event) -> datetime | None:
+        """The instant a row's measures are computed at: the decision instant of its row date (None when
+        the calendar has no session for it)."""
+        try:
+            return decision_instant(self.availability, self.availability.first_tradable_session(event_known_at(event)))
+        except QuantLabError as err:
+            if err.code != "calendar_out_of_range":
+                raise
+            return None

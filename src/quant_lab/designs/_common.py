@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -14,10 +15,11 @@ import pandas as pd
 from quant_lab.data.records import Event
 from quant_lab.data.series import SeriesFrame
 from quant_lab.designs.targets import Target
-from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.errors import LookAheadError, QuantLabError, QuantLabWarning
 from quant_lab.measures.base import bind_measure, get_measure
 from quant_lab.pit.calendar import TradingCalendar
-from quant_lab.pit.view import PointInTimeView
+from quant_lab.pit.knownat import ensure_utc
+from quant_lab.pit.view import Basis, PointInTimeView
 from quant_lab.sources.base import event_known_at
 from quant_lab.stats._common import json_safe
 
@@ -25,6 +27,7 @@ __all__ = [
     "BASE_DROP_KEYS",
     "AttrControl",
     "DesignFrame",
+    "ItemClocks",
     "MeasureSpec",
     "PriorEventControl",
     "TargetSpec",
@@ -156,9 +159,9 @@ class DesignFrame:
 
     - ``df``: one row per kept event (columns documented by each design);
     - ``dropped``: counts by reason. ``"edge"``, ``"missing_target"`` and ``"non_trading_day"`` are always
-      present; ``"missing_control"``, ``"measure_nan"``, ``"prior_same_row"``, ``"not_in_universe"``,
-      ``"universe_missing"``, ``"no_series"``, ``"series_ended"`` and ``"low_benchmark_coverage"``
-      appear only when positive. A dropped row is never filled (with zero or
+      present; ``"missing_control"``, ``"measure_nan"``, ``"item_not_known"``, ``"prior_same_row"``,
+      ``"not_in_universe"``, ``"universe_missing"``, ``"no_series"``, ``"series_ended"`` and
+      ``"low_benchmark_coverage"`` appear only when positive. A dropped row is never filled (with zero or
       anything else);
     - ``dropped_ids``: the event ids behind each positive count, in input order;
     - ``diagnostics``: ``{event_id: {measure column: what the measure recorded}}`` for kept rows whose
@@ -450,10 +453,66 @@ class SeriesReader:
         }
 
 
+# --- the row's instant ---------------------------------------------------------------------------
+
+
+def row_view(view: PointInTimeView, t: datetime, basis: Basis | None = None) -> PointInTimeView:
+    """The view a row's measures are computed in: ``view`` at the row's instant ``t`` (an instant after
+    the view's ``as_of`` reads at ``as_of``: no view sees further than the study's)."""
+    t = ensure_utc(pd.Timestamp(t).to_pydatetime(), "t")
+    return view.at(min(t, view.as_of), basis)
+
+
+class ItemClocks:
+    """When each item document became readable, to check it is known at a row's instant.
+
+    The item documents of an event are its ``doc_ids`` in the text source of each measure that names one
+    (``params["text_source"]``); their clock is the document's ``known_at`` (or ``released_at`` under that
+    basis), read once through ``view``. A document the view does not show at all counts as not known (a
+    reader may not tell it from one known later). Measures naming no text source are not checked here: a
+    read they make past the row's instant still raises ``LookAheadError`` in the row's view.
+    """
+
+    def __init__(self, view: PointInTimeView, measures: Mapping[str, MeasureSpec], basis: Basis) -> None:
+        self.sources = sorted(
+            {s for m in measures.values() if isinstance(s := m.params.get("text_source"), str) and s}
+        )
+        whole = view.at(view.as_of, basis)
+        if basis == "released_at":
+            clock = lambda d: d.released_at
+        else:
+            clock = lambda d: d.known_at.at
+        self._clocks = {s: {d.doc_id: clock(d) for d in whole.documents(s)} for s in self.sources}
+
+    def not_known(self, event: Event, t: datetime) -> bool:
+        """Whether one of ``event``'s item documents was not known at ``t``."""
+        for s in self.sources:
+            clocks = self._clocks[s]
+            for doc_id in event.doc_ids:
+                c = clocks.get(doc_id)
+                if c is None or c > t:
+                    return True
+        return False
+
+
+def warn_item_not_known(drops: Drops, instant: str) -> None:
+    """The ``[item_not_known]`` warning when rows were dropped because their document came later."""
+    ids = drops.ids().get("item_not_known")
+    if ids:
+        warnings.warn(
+            QuantLabWarning(
+                f"[item_not_known] {len(ids)} row(s) dropped: their item document was not known at the "
+                f"row's instant ({instant}), it was published later ({ids[:5]})"
+            ),
+            stacklevel=3,
+        )
+
+
 def compute_measures(
     view: PointInTimeView, event: Event, measures: Mapping[str, MeasureSpec]
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-    """Each measure through ``bind_measure`` with its own diagnostics sink."""
+    """Each measure through ``bind_measure`` with its own diagnostics sink, in ``view`` (the designs pass
+    the view at the row's instant, ``row_view``)."""
     values: dict[str, float] = {}
     diags: dict[str, dict[str, Any]] = {}
     for col, spec in measures.items():

@@ -8,7 +8,9 @@
 2. **Data.** Every source the study names must be in the catalog (``[unknown_source]``); the embedding
    set's card must match its ``card_hash`` when one is declared (``[embedding_set_mismatch]``). A data
    snapshot is written under ``out_dir/snapshot`` and its id and inputs go into the result. All reads go
-   through one ``PointInTimeView`` at the study's ``as_of``.
+   through one ``PointInTimeView`` at the study's ``as_of``; each row's measures are computed in a view
+   of it at the row's own instant (``view.at``), and a row whose document came later is dropped
+   (``item_not_known``, warned and disclosed in the plain box).
 3. **Design rows.** Events of the design's type are read through the view and filtered by the sample
    rule; one ``EventDesign`` or ``PanelDesign`` frame holds every measure, target and control. **Shared
    rows**: a row with a missing value in any column is dropped for every test, so a test and its
@@ -22,7 +24,7 @@
    ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
    names the statistic (``estimate_statistic``, ``ESTIMATE_STATISTIC``).
 5. **Random-text null** (``null_draws``): the test's measure and its measure controls are recomputed on
-   every kept row with random vectors and random tokens (a fresh view per draw), then the same
+   every kept row with random vectors and random tokens (a fresh view per draw, at each row's instant), then the same
    estimator. Random tokens are i.i.d. draws from a unigram pool: every token of the documents visible at
    ``as_of`` in the text sources of the recomputed columns (``_Run.vocabulary``), keyed by chunk id (verbatim duplicates broken), text lengths kept; ``p_null`` is one-sided in the test's direction with its Monte Carlo SE. Seeds: per test,
    ``SeedSequence(root, spawn_key=(k, 0))`` (null) and ``(k, 1)`` (Freedman–Lane) with ``k`` the first
@@ -94,7 +96,7 @@ from threadpoolctl import threadpool_limits
 from quant_lab.data.records import Event
 from quant_lab.data.snapshot import create_snapshot
 from quant_lab.designs import DesignFrame, EventDesign, post_row_column
-from quant_lab.designs._common import SeriesReader
+from quant_lab.designs._common import SeriesReader, row_view
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.graph.rule import GraphRule
 from quant_lab.measures import bind_measure, get_measure
@@ -388,6 +390,11 @@ class _Run:
 
     # --- per test ----------------------------------------------------------------------------
 
+    def measure_instants(self, df: pd.DataFrame) -> list[Any]:
+        """Each row's instant, where the design computed its measures (panel: decision instant; event:
+        aligned instant); the null and the dry run recompute the measures there."""
+        return list(df["decision_at" if self.panel else "aligned_at"])
+
     def _min_entities(self) -> int | None:
         return self.spec.design.min_entities if self.panel else None
 
@@ -435,15 +442,17 @@ class _Run:
         dim = dims.pop() if dims else None
         specs = {c: self.measures[c] for c in cols}
         base = df.copy()
-        catalog, as_of, basis = self.catalog, self.spec.as_of, "known_at"
+        catalog, as_of = self.catalog, self.spec.as_of
+        instants = self.measure_instants(base)
 
         def pipeline(vectors, tokens, rng) -> float:
-            view = PointInTimeView(catalog, as_of, basis)
+            view = PointInTimeView(catalog, as_of)
+            views = [row_view(view, t, "known_at") for t in instants]
             frame = base.copy()
             for c, ms in specs.items():
                 frame[c] = [
-                    bind_measure(ms.name, e, ms.params, vectors=lambda _v: vectors, tokens=tokens)(view)
-                    for e in events
+                    bind_measure(ms.name, e, ms.params, vectors=lambda _v: vectors, tokens=tokens)(v)
+                    for e, v in zip(events, views, strict=True)
                 ]
             return self._estimate(test, frame).estimate
 
@@ -1087,6 +1096,14 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
         dns.append(
             f"The random-text null used {null_draws} draws, below the {MIN_CONFIRMATORY_NULL_DRAWS} a "
             "confirmatory decision needs."
+        )
+    dropped = result.design.get("dropped", {}) if isinstance(result.design, dict) else {}
+    late = dropped.get("item_not_known", 0)
+    if late:
+        dns.append(
+            f"{late} row{'s were' if late != 1 else ' was'} left out because its text was not known at the "
+            "row's instant (it was published later): the result covers only rows whose text could be read "
+            "when they were decided."
         )
     if result.ex_post_metadata:
         dns.append(f"Some inputs were read with later knowledge: {', '.join(result.ex_post_metadata)}.")
