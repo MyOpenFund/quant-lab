@@ -25,7 +25,7 @@ from quant_lab.data.records import Chunk, Document, EntityRef, Event, KnownAt, c
 from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
-from quant_lab.sources.base import SnapshotInput, TableRole
+from quant_lab.sources.base import EVENT_KNOWN_AT_ATTR, SnapshotInput, TableRole
 
 __all__ = ["DATE_PRECISIONS", "FileDocuments", "FileEvents", "FileSeries"]
 
@@ -273,6 +273,7 @@ class FileSeries:
         self._system_knowledge = dict(system_knowledge or {})
         self._frames: dict[str, SeriesFrame] = {}
         self._errors: dict[str, QuantLabError] = {}
+        self._file_error: QuantLabError | None = None
         self._problems: list[str] = []
         self._rows = 0
         self._read()
@@ -289,9 +290,14 @@ class FileSeries:
         df = self._load()
         self._rows = len(df)
         if "series_id" not in df.columns:
-            self._problems.append(f"missing_column: {self._path.name}: no series_id column")
+            self._file_error = QuantLabError("missing_column", "no series_id column")
+            self._problems.append(_problem(self._file_error, self._path.name))
             return
-        for sid, group in df.groupby("series_id", sort=True):
+        blank = df["series_id"].isna() | (df["series_id"].astype(str).str.strip() == "")
+        if blank.any():
+            self._file_error = QuantLabError("missing_key", f"{int(blank.sum())} row(s) have no series_id")
+            self._problems.append(_problem(self._file_error, self._path.name))
+        for sid, group in df[~blank].groupby("series_id", sort=True):
             sid = str(sid)
             try:
                 g = group.copy()
@@ -310,6 +316,9 @@ class FileSeries:
         return sorted([*self._frames, *self._errors])
 
     def series(self, series_id: str) -> SeriesFrame:
+        if self._file_error is not None:
+            e = self._file_error
+            raise QuantLabError(e.code, f"{self._path.name}: {e.message}")
         if series_id in self._errors:
             e = self._errors[series_id]
             raise QuantLabError(e.code, f"{self._path.name} series {series_id!r}: {e.message}")
@@ -336,7 +345,9 @@ class FileEvents:
 
     JSONL fields: ``event_type``, ``event_id``, ``entity`` (``{scheme, value}``), ``event_time``, optional
     ``doc_ids`` (list) and ``attrs`` (object). Derived from documents: ``event_type`` = ``doc_type``,
-    ``event_id`` = ``doc_id``, ``event_time`` = ``released_at``, ``doc_ids`` = ``(doc_id,)``.
+    ``event_id`` = ``doc_id``, ``event_time`` = ``released_at``, ``doc_ids`` = ``(doc_id,)``, and
+    ``attrs["known_at"]`` = the document's known_at, so a point-in-time view serves the event only once
+    the document is known (``event_known_at``). Raw JSONL rows may not set ``attrs.known_at``.
     """
 
     def __init__(
@@ -375,6 +386,8 @@ class FileEvents:
                 attrs = row.get("attrs") or {}
                 if not isinstance(attrs, dict):
                     raise QuantLabError("bad_attrs", "attrs must be an object")
+                if EVENT_KNOWN_AT_ATTR in attrs:
+                    raise QuantLabError("reserved_attr", f"attrs.{EVENT_KNOWN_AT_ATTR} is reserved")
                 ev = Event(
                     event_type=str(row["event_type"]),
                     event_id=str(row["event_id"]),
@@ -395,7 +408,14 @@ class FileEvents:
     def _all(self) -> list[Event]:
         if self._docs is not None:
             return [
-                Event(d.doc_type, d.doc_id, d.entity, d.released_at, (d.doc_id,))
+                Event(
+                    d.doc_type,
+                    d.doc_id,
+                    d.entity,
+                    d.released_at,
+                    (d.doc_id,),
+                    {EVENT_KNOWN_AT_ATTR: d.known_at.at},
+                )
                 for d in self._docs.documents()
             ]
         _refuse(self._problems, self._path.name if self._path else self.name)

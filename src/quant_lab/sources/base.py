@@ -14,6 +14,7 @@ if TYPE_CHECKING:  # defined with the encoder cards (Task 7)
     from quant_lab.encoders.card import EmbeddingSet, EncoderCard
 
 __all__ = [
+    "EVENT_KNOWN_AT_ATTR",
     "EventSource",
     "MarketSource",
     "SnapshotInput",
@@ -21,10 +22,23 @@ __all__ = [
     "TableRole",
     "TextSource",
     "VectorSource",
+    "event_known_at",
 ]
 
 TableRole = Literal["observations", "system_knowledge"]
 TABLE_ROLES = ("observations", "system_knowledge")
+
+# An event may carry, under this attribute, the aware time its information became known (e.g. the
+# known_at of the document it is derived from). File readers refuse it in raw event rows.
+EVENT_KNOWN_AT_ATTR = "known_at"
+
+
+def event_known_at(event: Event) -> datetime:
+    """When an event is usable: max(event_time, attrs["known_at"]) when that attribute is a datetime."""
+    known = event.attrs.get(EVENT_KNOWN_AT_ATTR)
+    if isinstance(known, datetime):
+        return max(event.event_time, known)
+    return event.event_time
 
 
 @dataclass(frozen=True, slots=True)

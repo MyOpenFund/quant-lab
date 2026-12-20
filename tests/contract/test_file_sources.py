@@ -432,3 +432,105 @@ def test_fixtures_regenerate_identically(tmp_path):
 
 def test_t0_is_aware():
     assert T0.tzinfo is UTC
+
+
+# --- fix round 1 -------------------------------------------------------------------------------
+
+
+def test_contract_flags_known_before_observed(tmp_path):
+    df = pd.read_csv(fixture("series.csv"), dtype=str)
+    df["known_at"] = [(datetime.fromisoformat(v) - timedelta(hours=5)).isoformat() for v in df["known_at"]]
+    df.to_csv(tmp_path / "s.csv", index=False)
+    probs = check_source(FileSeries(tmp_path / "s.csv"))
+    early = sum(
+        datetime.fromisoformat(k) < datetime.fromisoformat(o)
+        for k, o in zip(df["known_at"], df["observed_at"], strict=True)
+    )
+    assert early == 104  # every first release; the 5 revisions stay after their observation
+    assert f"observed_after_known: table 'level' ({early} rows)" in probs
+
+
+def test_derived_events_wait_for_their_document():
+    t = datetime(2025, 4, 6, 20, 0, tzinfo=UTC)
+    docs = FileDocuments(fixture("docs.jsonl"))
+    doc03 = next(d for d in docs.documents() if d.doc_id == "doc_03")
+    assert doc03.released_at <= t < doc03.known_at.at
+    c = Catalog({"d": docs, "e": FileEvents(None, from_documents=docs)}).truncated(t)
+    assert "doc_03" not in {d.doc_id for d in c.get("d").documents()}
+    served = {e.event_id for et in c.get("e").event_types() for e in c.get("e").events(et)}
+    assert "doc_03" not in served and served == {d.doc_id for d in c.get("d").documents()}
+    later = Catalog({"e": FileEvents(None, from_documents=docs)}).truncated(doc03.known_at.at)
+    assert "doc_03" in {e.event_id for e in later.get("e").events(doc03.doc_type)}
+
+
+def test_jsonl_events_may_not_use_the_reserved_known_at_attr(tmp_path):
+    row = json.loads(fixture("events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    row["attrs"] = {"known_at": "2025-01-01T00:00:00Z"}
+    p = tmp_path / "e.jsonl"
+    p.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert any(x.startswith("reserved_attr") for x in FileEvents(p).problems())
+
+
+def test_null_series_id_is_a_problem_and_reads_refuse(tmp_path):
+    df = pd.read_parquet(fixture("mixed.parquet"))
+    df.loc[df.index[:10], "series_id"] = None
+    df.to_parquet(tmp_path / "m.parquet", index=False)
+    s = FileSeries(tmp_path / "m.parquet", system_knowledge=SK)
+    assert any(p.startswith("missing_key") for p in check_source(s))
+    with pytest.raises(QuantLabError, match=r"^\[missing_key\]"):
+        s.series("level")
+    assert s.fingerprint()[0].rows == len(df)
+
+
+EARLY = datetime(2000, 1, 1, tzinfo=UTC)
+
+
+def test_fully_future_truncation_for_each_kind():
+    t = _catalog().truncated(EARLY)
+    assert t.get("d").documents() == [] and t.get("d").chunks() == []
+    assert t.get("m").series("level").df.empty
+    assert len(t.get("m").series("catalogue").df) == 3
+    assert t.get("e").event_types() == []
+    with pytest.raises(QuantLabError, match=r"^\[unknown_event_type\]"):
+        t.get("e").events("meeting")
+    for name in ("d", "m", "e"):
+        assert check_source(t.get(name)) == []
+
+
+def test_truncated_event_types_follow_the_clock():
+    first = min(
+        e.event_time
+        for et in ("announcement", "meeting")
+        for e in FileEvents(fixture("events.jsonl")).events(et)
+    )
+    t = _catalog().truncated(first)
+    assert t.get("e").event_types() == ["announcement"]
+
+
+def test_future_market_rows_add_new_keys_and_entities():
+    c = _catalog()
+    f = c.with_future_rows(T0, np.random.default_rng(5), n=20)
+    base = c.get("m").series("level").df
+    lv = f.get("m").series("level").df
+    new = lv[lv["known_at_basis"] == "adversarial_future_row"]
+    assert len(new) == 20 and (new["known_at"] > pd.Timestamp(T0)).all()
+    old_keys = set(zip(base["entity"], base["valid_date"], strict=True))
+    new_keys = set(zip(new["entity"], new["valid_date"], strict=True))
+    assert new_keys - old_keys and new_keys & old_keys  # both backfills/new dates and re-versions
+    assert set(new["entity"]) - set(base["entity"])  # at least one new entity
+    pd.testing.assert_frame_equal(
+        f.truncated(T0).get("m").series("level").df, c.truncated(T0).get("m").series("level").df
+    )
+
+
+def test_future_times_are_cheap():
+    import tracemalloc
+
+    from quant_lab.sources.registry import _future_times
+
+    tracemalloc.start()
+    times = _future_times(T0, np.random.default_rng(1), 20)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert len(set(times)) == 20 and all(x > T0 for x in times)
+    assert peak < 5_000_000

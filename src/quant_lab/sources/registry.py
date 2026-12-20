@@ -2,7 +2,8 @@
 
 ``Catalog.truncated(t)`` and ``Catalog.with_future_rows(t, rng)`` return wrapping views; the wrapped
 sources are never changed. Both act on observations only: documents (by ``known_at``), observation
-tables (by ``known_at``, every version kept) and events (by ``event_time``). System-knowledge tables
+tables (by ``known_at``, every version kept) and events (by ``event_known_at``: ``event_time``, or the
+later known_at of the document an event is derived from). System-knowledge tables
 pass through untouched.
 """
 
@@ -21,7 +22,14 @@ from quant_lab.data.records import Chunk, Document, EntityRef, Event, KnownAt
 from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.pit.knownat import ensure_utc
-from quant_lab.sources.base import EventSource, MarketSource, SnapshotInput, TableRole, TextSource
+from quant_lab.sources.base import (
+    EventSource,
+    MarketSource,
+    SnapshotInput,
+    TableRole,
+    TextSource,
+    event_known_at,
+)
 from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, chunk_document
 
 __all__ = ["ENTRY_POINT_GROUP", "Catalog", "get_source", "register_source"]
@@ -136,28 +144,42 @@ class _TruncatedMarket(_View):
 
 
 class _TruncatedEvents(_View):
+    """Events usable at t: ``event_known_at(e) <= t`` (event_time, or later for document-derived events)."""
+
     def __init__(self, inner: EventSource, t: datetime) -> None:
         super().__init__(inner)
         self._t = t
 
+    def _kept(self) -> dict[str, list[Event]]:
+        out: dict[str, list[Event]] = {}
+        for et in self._inner.event_types():
+            evs = [e for e in self._inner.events(et) if event_known_at(e) <= self._t]
+            if evs:
+                out[et] = evs
+        return out
+
     def event_types(self) -> list[str]:
-        return self._inner.event_types()
+        return sorted(self._kept())
 
     def events(self, event_type: str) -> list[Event]:
-        return [e for e in self._inner.events(event_type) if e.event_time <= self._t]
+        kept = self._kept()
+        if event_type not in kept:
+            raise QuantLabError(
+                "unknown_event_type",
+                f"{self.name}: no event type {event_type!r} known at {self._t.isoformat()}",
+            )
+        return kept[event_type]
 
     def fingerprint(self) -> list[SnapshotInput]:
-        evs = [e for et in self.event_types() for e in self.events(et)]
-        times = [e.event_time for e in evs]
-        return [
-            *self._inner.fingerprint(),
-            _view_input("truncated", self._t, len(evs), max(times) if times else None),
-        ]
+        evs = [e for v in self._kept().values() for e in v]
+        times = [event_known_at(e) for e in evs]
+        view = _view_input("truncated", self._t, len(evs), max(times) if times else None)
+        return [*self._inner.fingerprint(), view]
 
 
 def _future_times(t: datetime, rng: np.random.Generator, n: int) -> list[datetime]:
     """``n`` distinct times strictly after ``t``; the random microseconds keep them off round instants."""
-    seconds = np.sort(rng.choice(np.arange(1, _MAX_FUTURE_SECONDS), size=n, replace=False))
+    seconds = np.sort(rng.choice(_MAX_FUTURE_SECONDS - 1, size=n, replace=False) + 1)
     micros = rng.integers(1, 1_000_000, size=n)
     return [t + timedelta(seconds=int(s), microseconds=int(m)) for s, m in zip(seconds, micros, strict=True)]
 
@@ -217,6 +239,33 @@ class _FutureText(_View):
         return [*self._inner.fingerprint(), view]
 
 
+def _future_keys(
+    df: pd.DataFrame, t: datetime, rng: np.random.Generator, n: int
+) -> tuple[list[str], list[Any]]:
+    """Keys for ``n`` future rows: half re-version existing (entity, valid_date) keys, the rest are new
+    valid dates (backfills before t and dates after the last one) for existing entities, and the last
+    row always belongs to a new entity (universe look-ahead)."""
+    keys = list(dict.fromkeys(zip(df["entity"], df["valid_date"], strict=True)))
+    entities = sorted(set(df["entity"])) or ["future_entity"]
+    taken = set(keys)
+    new_entity = "future_entity"
+    while new_entity in entities:
+        new_entity = "_" + new_entity
+    out: list[tuple[str, Any]] = []
+    n_old = n // 2 if keys else 0
+    for i in rng.integers(len(keys), size=n_old) if keys else []:
+        out.append(keys[int(i)])
+    anchor = max(df["valid_date"]) if len(df) else t.date()
+    while len(out) < n - 1:
+        ent = entities[int(rng.integers(len(entities)))]
+        day = anchor + timedelta(days=int(rng.integers(-3650, 400)))
+        if (ent, day) not in taken:
+            taken.add((ent, day))
+            out.append((ent, day))
+    out.append((new_entity, anchor + timedelta(days=int(rng.integers(-3650, 400)))))
+    return [k[0] for k in out], [k[1] for k in out]
+
+
 class _FutureMarket(_View):
     def __init__(self, inner: MarketSource, t: datetime, rng: np.random.Generator, n: int) -> None:
         super().__init__(inner)
@@ -228,16 +277,13 @@ class _FutureMarket(_View):
                 continue
             frame = inner.series(sid)
             df = frame.df
-            keys = df[["entity", "valid_date"]].drop_duplicates().reset_index(drop=True)
-            if keys.empty:
-                keys = pd.DataFrame({"entity": ["future"], "valid_date": [t.date()]})
-            pick = rng.integers(len(keys), size=n)
+            entities, dates = _future_keys(df, t, rng, n)
             times = _future_times(t, rng, n)
             rows = pd.DataFrame(
                 {
                     "series_id": sid,
-                    "entity": keys["entity"].to_numpy()[pick],
-                    "valid_date": keys["valid_date"].to_numpy()[pick],
+                    "entity": entities,
+                    "valid_date": dates,
                     "observed_at": times,
                     "known_at": times,
                     "known_at_kind": "published",
@@ -349,7 +395,7 @@ class Catalog:
         return self._sources[name]
 
     def truncated(self, t: datetime) -> Catalog:
-        """View known at ``t``: observations with ``known_at`` (events: ``event_time``) after ``t`` removed."""
+        """View known at ``t``: observations with ``known_at`` after ``t`` removed (events: ``event_known_at``)."""
         t = ensure_utc(t, "t")
         return Catalog(
             {

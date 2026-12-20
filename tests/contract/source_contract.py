@@ -3,7 +3,7 @@
 ``check_source(src)`` returns a list of problems, each starting with a code (``"<code>: <detail>"``);
 an empty list means the source passes. It checks: the reader's own refused rows (``problems()``),
 aware times, ``released_at <= known_at``, a stable fingerprint, declared table roles and a reason for
-every system-knowledge table. ``estimated_share(src)`` reports the share of rows whose known_at is
+every system-knowledge table, and ``observed_at <= known_at`` for series rows. ``estimated_share(src)`` reports the share of rows whose known_at is
 estimated.
 """
 
@@ -79,9 +79,13 @@ def _check_market(src: Any, problems: list[str]) -> None:
         if frame is None:
             continue
         df = frame.df
-        for col in ("observed_at", "known_at"):
-            if not all(_aware(v) for v in df[col]):
-                problems.append(f"naive_datetime: table {sid!r} column {col}")
+        naive = [col for col in ("observed_at", "known_at") if not all(_aware(v) for v in df[col])]
+        problems.extend(f"naive_datetime: table {sid!r} column {col}" for col in naive)
+        if naive:
+            continue
+        early = int((df["known_at"] < df["observed_at"]).sum()) if len(df) else 0
+        if early:
+            problems.append(f"observed_after_known: table {sid!r} ({early} rows)")
 
 
 def _check_events(src: Any, problems: list[str]) -> None:
