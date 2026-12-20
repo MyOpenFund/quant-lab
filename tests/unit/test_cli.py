@@ -76,8 +76,10 @@ def test_schema_prints_the_json_schemas(capsys):
     body = json.loads(out)
     assert code == 0 and set(body) == {"quant-lab/study/v1", "quant-lab/prereg/v1", "quant-lab/result/v1"}
     assert all("properties" in s for s in body.values())
+    assert all(s["$id"] == name for name, s in body.items())  # each schema names itself
     code, out, _ = run(["schema", "result"], capsys)
     assert code == 0 and "tests" in json.loads(out)["properties"]
+    assert json.loads(out)["$id"] == "quant-lab/result/v1"
 
 
 def test_prereg_hash(example, capsys):

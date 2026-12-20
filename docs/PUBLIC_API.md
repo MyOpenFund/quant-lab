@@ -136,7 +136,8 @@ See [METHODS.md](METHODS.md).
 | `result.json` | `quant-lab/result/v1` | `run_study`, `quant-lab run` |
 | `report.md` | | `write_report`, `quant-lab report` |
 
-`quant-lab schema` prints the JSON schemas of the study, pre-registration and result files. The schema id
+`quant-lab schema` prints the JSON schemas of the study, pre-registration and result files, each with its
+schema id as `$id` (`quant-lab/study/v1`, `quant-lab/prereg/v1`, `quant-lab/result/v1`). The schema id
 `quant-lab/strategy/v1` is reserved for a later version.
 
 Source configs in a study take host paths through `${ENV}` placeholders or paths relative to the study

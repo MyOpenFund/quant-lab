@@ -35,7 +35,7 @@ Subcommands (``quant-lab <command> --help`` for the options):
   so ``report`` keeps its positional ``RESULT``);
 - ``power``: Fisher-z power at ``--effect`` and ``--n``, the ``--n`` needed for ``--target`` power, or the
   power of a pre-registration's assumed effect at its expected n;
-- ``schema [study|prereg|result]``: the JSON schemas;
+- ``schema [study|prereg|result]``: the JSON schemas, each with its name as ``$id``;
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -351,6 +351,7 @@ def _schema(args: argparse.Namespace) -> int:
         "quant-lab/prereg/v1": Prereg.model_json_schema(by_alias=True),
         "quant-lab/result/v1": Result.model_json_schema(by_alias=True),
     }
+    schemas = {name: {"$id": name, **body} for name, body in schemas.items()}  # each schema names itself
     if args.which:
         _print_json(schemas[f"quant-lab/{args.which}/v1"])
     else:
