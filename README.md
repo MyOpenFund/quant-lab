@@ -41,12 +41,44 @@ investment advice.
    at the time)    by similarity)       is it?)      shifted dates)        not enough data)
 ```
 
+## Status
+
+Version `0.1.0`, phase 1 (the generic core), not yet on PyPI. What works today, tested on synthetic data
+with the network disabled (about 1,100 tests on Python `3.11` to `3.13`):
+
+- point-in-time data: documents and series with two clocks (when a value was released, when it was
+  known), a view that only shows what was known at a given instant, and tests that inject future rows to
+  prove it;
+- measures of novelty, from plain word counts to graph and sub-graph measures, each with its algebra and
+  its stability written down;
+- inference: random-text nulls, permutations that respect control variables, shifted-date placebos, a
+  declared decision rule and calibration tests;
+- studies, a rehearsal on random text, a pre-registration gate based on git, and generated reports.
+
+Not yet there:
+
+- phase 2: backtests and strategy tools, pluggable models, and adapters to real data stores;
+- phase 3: hooks for agents that read text and act on it without seeing the future.
+
+Strategies built with quant-lab, and anything that uses real data, live in a separate repository.
+
+Known limits, also stated in every report where they apply: the gate proves the order of events (the
+hypothesis was registered before the data was pinned), not that nobody looked at the data first; git
+commit dates are set by the author's machine. Only prospective tests, on events that happen after the
+registration, cannot be faked.
+
 ## Install
 
+Until the first release, install from source:
+
 ```bash
-pip install myopenfund-quant-lab            # the library and the quant-lab command
-pip install "myopenfund-quant-lab[embed]"   # with sentence-transformers, to embed text
+git clone https://github.com/MyOpenFund/quant-lab && cd quant-lab
+pip install -c constraints.txt -e ".[dev]"   # the library, the quant-lab command and the test tools
+pip install -e ".[embed]"                    # optional: sentence-transformers, to embed text
+pytest -q -m "slow or not slow"              # the whole suite, about 4 minutes
 ```
+
+Once released: `pip install myopenfund-quant-lab` (and `myopenfund-quant-lab[embed]`).
 
 Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) under a fixed,
 hashed rule.
