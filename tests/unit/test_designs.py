@@ -1092,3 +1092,23 @@ def test_panel_own_series_ended_to_cash_keeps_the_row_at_its_last_price():
 def test_bad_own_series_ended_is_refused():
     with pytest.raises(QuantLabError, match=r"^\[bad_design\].*own_series_ended"):
         PanelDesign({"fwd": (1, 5)}, universe="members", own_series_ended="exclude")
+
+
+def test_panel_universe_role_comes_from_the_source_not_from_disclosure_strings():
+    # Source "mkt" discloses its system-knowledge table "x:members" as "mkt:x:members", the same string as
+    # table "members" of source "mkt:x", which holds observations: the universe must stay point in time.
+    sk = members_frame().assign(series_id="x:members")
+    cat = Catalog(
+        {
+            "mkt": MemSeries({"tr": tr_frame(), "x:members": sk}, roles={"x:members": "system_knowledge"}),
+            "mkt:x": MemSeries({"members": members_frame()}, name="mkt:x"),
+        }
+    )
+    view = PointInTimeView(cat, AS_OF)
+    view.series("mkt", "x:members")
+    assert view.ex_post_metadata == ["mkt:x:members"]
+    assert view.table_role("mkt:x", "members") == "observations"
+    assert view.table_role("mkt", "x:members") == "system_knowledge"
+    f = PanelDesign({"fwd": (1, 5)}, universe="members", universe_source="mkt:x").rows(view, filings(), {}, TR)
+    assert f.meta["universe_role"] == "observations"
+    assert sorted(f.dropped_ids["not_in_universe"]) == ["B_aug", "C_may"]  # C's backfill not used in May

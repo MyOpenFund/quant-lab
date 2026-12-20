@@ -145,6 +145,11 @@ class PointInTimeView:
         child._vector_index = self._vector_index  # a cache keyed by source and embedding set
         return child
 
+    def table_role(self, source: str, series_id: str) -> str:
+        """The role a market source declares for a table (``"observations"`` or ``"system_knowledge"``;
+        ``"observations"`` for a table it does not list). Metadata only: no row is read or logged."""
+        return self._source(source, MarketSource, "table_role").table_roles().get(series_id, "observations")
+
     # --- internals -------------------------------------------------------------------------------
 
     def _source(self, name: str, kind: type, method: str) -> Any:

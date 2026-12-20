@@ -303,7 +303,7 @@ class PanelDesign:
         usrc = self.universe_source or tr.source
         u_raw = reader.raw(usrc, self.universe)
         u_versions = u_raw.df.sort_values("known_at", kind="stable")
-        system_knowledge = f"{usrc}:{self.universe}" in view.ex_post_metadata
+        system_knowledge = view.table_role(usrc, self.universe) == "system_knowledge"
         p = _panel(reader.latest(tr.source, tr.series_id), tr.series_id, cal)
         n_grid = len(p.sessions)
 
