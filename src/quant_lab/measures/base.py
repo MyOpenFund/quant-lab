@@ -121,6 +121,10 @@ class MeasureContext:
 
     ``item`` is an ``Event`` (its single document is used) or a mapping ``{"source", "doc_id"}``.
     ``make_context`` builds one with the default lookups.
+
+    Rule for every measure: an item's value depends only on what was known at the item's availability
+    time (its document's clock in the view); callers may still use a later ``as_of`` and must get the
+    same value.
     """
 
     view: PointInTimeView
@@ -159,7 +163,10 @@ def make_context(
 ) -> MeasureContext:
     """A context with default lookups: vectors through ``view.vectors(params["vector_source"], ...)`` and
     the ``default_tokenizer``. Pass ``vectors`` or ``tokens`` to substitute either (the random-text null
-    does)."""
+    does).
+
+    An item's value depends only on what was known at the item's availability time; callers may still
+    use a later ``as_of`` (the view must merely show the item)."""
     if params is None:
         params = {}
     if not isinstance(params, Mapping):
@@ -223,8 +230,17 @@ def list_measures() -> list[Any]:
 
 
 def compute(name: str, ctx: MeasureContext) -> float:
-    """``get_measure(name).compute(ctx)`` as a Python float."""
-    return float(get_measure(name).compute(ctx))
+    """``get_measure(name).compute(ctx)`` as a Python float (NaN allowed).
+
+    A value that is not a real number (``None``, a string, a bool, a sequence) is refused with
+    ``[bad_measure_value]``.
+    """
+    value = get_measure(name).compute(ctx)
+    if isinstance(value, bool | np.bool_) or not isinstance(value, int | float | np.integer | np.floating):
+        raise QuantLabError(
+            "bad_measure_value", f"measure {name!r} returned {type(value).__name__} {value!r}, not a number"
+        )
+    return float(value)
 
 
 def bind_measure(

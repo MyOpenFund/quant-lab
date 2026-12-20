@@ -13,19 +13,25 @@ Parameters (``ctx.params``):
 - ``text_source``: the text source name (required for an ``Event`` item; a mapping item may carry its
   own ``"source"``, which must then agree with ``text_source`` when both are given);
 - ``vector_source``: the vector source name (``novelty.embedding`` only, used by the default lookup);
-- ``part``: the part whose chunks are compared; ``None`` (the default) compares every chunk;
+- ``part``: the part whose chunks are compared (a non-empty string, else ``[bad_params]``); ``None`` (the
+  default) compares every chunk;
 - ``reference``: ``"previous_event"`` (default) or ``{"same_entity_gap_days": [lo, hi]}``:
 
   - ``"previous_event"``: the most recent document visible in the view of the same entity and the same
     ``doc_type`` whose view clock (``known_at`` or ``released_at``, the view's ``basis``) is strictly
     before the item's; ties go to the later ``released_at``, then the larger ``doc_id``;
   - ``{"same_entity_gap_days": [lo, hi]}``: the most recent visible document of the same entity and the
-    same ``doc_type`` released between ``lo`` and ``hi`` days (inclusive, ``0 <= lo <= hi``) before the
-    item's ``released_at``; ties go to the later view clock, then the larger ``doc_id``.
+    same ``doc_type``, with a view clock strictly before the item's, released between ``lo`` and ``hi``
+    days (inclusive, ``0 <= lo <= hi``) before the item's ``released_at``; ties go to the later view
+    clock, then the larger ``doc_id``.
 
 - ``novelty.tfidf`` also takes ``fit_scope`` (``"point_in_time"`` default, or ``"full_sample"``) and
   ``idf_doc_type`` (``"same"`` default: the IDF corpus is the documents of the item's ``doc_type``;
   ``"all"``: every document of the source).
+
+**Pinned to the item's clock.** A reference is always known strictly before the item, and the
+point-in-time IDF corpus stops at the item's clock: an item's value depends only on what was known at
+the item's availability time, so a caller may use any later ``as_of`` and get the same value.
 
 **NaN, never an error, never 0**, when there is nothing to compare: no reference document, no chunk of
 the part in the item or in the reference, no token in either, or a mean vector of zero length. The
@@ -124,6 +130,9 @@ def _reference_rule(params: Mapping[str, Any]) -> tuple[str, tuple[float, float]
 def _pair(ctx: MeasureContext) -> tuple[str, Document, Document | None]:
     """(text source, item document, reference document or None), all read through the view."""
     rule, gap = _reference_rule(ctx.params)
+    part = ctx.params.get("part")
+    if part is not None and not (isinstance(part, str) and part):
+        raise QuantLabError("bad_params", f"part must be a non-empty string or None, got {part!r}")
     source, doc_id = _item_ref(ctx)
     visible = ctx.view.documents(source)
     item = next((d for d in visible if d.doc_id == doc_id), None)
@@ -137,13 +146,15 @@ def _pair(ctx: MeasureContext) -> tuple[str, Document, Document | None]:
         for d in visible
         if d.doc_id != item.doc_id and d.entity == item.entity and d.doc_type == item.doc_type
     ]
+    # Either rule only considers documents known strictly before the item (by the view's clock), so the
+    # reference cannot change when a later as_of reveals a document known after the item.
+    before = [d for d in same if clock(d) < clock(item)]
     if rule == "previous_event":
-        before = [d for d in same if clock(d) < clock(item)]
         ref = max(before, key=lambda d: (clock(d), d.released_at, d.doc_id), default=None)
     else:
         assert gap is not None
         lo, hi = timedelta(days=gap[0]), timedelta(days=gap[1])
-        window = [d for d in same if lo <= item.released_at - d.released_at <= hi]
+        window = [d for d in before if lo <= item.released_at - d.released_at <= hi]
         ref = max(window, key=lambda d: (d.released_at, clock(d), d.doc_id), default=None)
     return source, item, ref
 
@@ -203,7 +214,7 @@ def _counts_cosine(a: Counter, b: Counter, weight: Callable[[str], float] | None
             "entity's previous document of the same type, or the one within a gap window)"
         ),
         stability="Lipschitz in the vectors (a mean of unit vectors, then a cosine)",
-        references=("spec §5.7",),
+        references=(),
         requires_baseline=None,
         encoder_based=True,
     )
@@ -236,7 +247,7 @@ class EmbeddingNovelty:
         family="baseline",
         algebra="1 - cos of term-count vectors of the item and its reference, vocabulary fitted on the pair only",
         stability="no look-ahead by construction: it reads only the item and its reference",
-        references=("spec §5.7",),
+        references=(),
         requires_baseline=None,
         encoder_based=False,
     )
@@ -270,7 +281,12 @@ class TermsNovelty:
             "including those known after as_of) and fails truncation invariance; it exists only to show "
             "that the check catches it"
         ),
-        references=("spec §5.7", "lesson L10"),
+        references=(
+            (
+                "Salton, G. and Buckley, C. (1988), Term-weighting approaches in automatic text "
+                "retrieval, Information Processing & Management 24(5), 513-523"
+            ),
+        ),
         requires_baseline=None,
         encoder_based=False,
     )
@@ -282,7 +298,9 @@ class TfidfNovelty:
     the number of corpus documents with at least one token in the part and ``df`` the number of those
     holding the term. The corpus:
 
-    - ``fit_scope="point_in_time"`` (default): documents visible in the view (``ctx.view.documents``);
+    - ``fit_scope="point_in_time"`` (default): documents visible in the view (``ctx.view.documents``)
+      whose view clock is at or before the item's, plus the pair itself, so the value does not depend on
+      ``as_of`` beyond the item's availability;
     - ``fit_scope="full_sample"``: **deliberate look-ahead**: every document of the raw source, read
       through ``view._catalog`` and so including documents known after ``as_of``. Never use it in a
       study; it is kept only to show that ``assert_truncation_invariant`` catches such a read.
@@ -308,7 +326,7 @@ class TfidfNovelty:
         if not a or not b:
             return NAN
         doc_type = item.doc_type if types == "same" else None
-        n, df = self._document_frequencies(ctx, source, doc_type, scope)
+        n, df = self._document_frequencies(ctx, source, item, ref, doc_type, scope)
 
         def idf(term: str) -> float:
             return math.log((1.0 + n) / (1.0 + df.get(term, 0))) + 1.0
@@ -317,10 +335,19 @@ class TfidfNovelty:
 
     @staticmethod
     def _document_frequencies(
-        ctx: MeasureContext, source: str, doc_type: str | None, scope: str
+        ctx: MeasureContext,
+        source: str,
+        item: Document,
+        ref: Document,
+        doc_type: str | None,
+        scope: str,
     ) -> tuple[int, Counter]:
         if scope == "point_in_time":
-            docs = ctx.view.documents(source, doc_type)
+            clock = _clock(ctx)
+            pair = {item.doc_id, ref.doc_id}
+            docs = [
+                d for d in ctx.view.documents(source, doc_type) if clock(d) <= clock(item) or d.doc_id in pair
+            ]
             chunks = ctx.view.chunks(source, [d.doc_id for d in docs]) if docs else []
         else:  # full_sample: deliberate look-ahead around the view (see the class docstring)
             raw = ctx.view._catalog.get(source)

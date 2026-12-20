@@ -131,7 +131,7 @@ def _text_catalog_rows(rng: np.random.Generator) -> list[dict]:
             "released_at": _iso(released),
             "known_at": _iso(released + timedelta(days=20)),
             "known_at_kind": "estimated",
-            "known_at_basis": "default_delay_1d",
+            "known_at_basis": "late_publication_20d",
             "text": _text(rng, 2),
         }
     )

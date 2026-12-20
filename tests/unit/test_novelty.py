@@ -1,5 +1,6 @@
 """Measure registry and novelty baselines (spec §5.7)."""
 
+import hashlib
 import math
 from datetime import UTC, date, datetime, timedelta
 
@@ -109,10 +110,14 @@ def doc(doc_id, text, day, entity="A", doc_type="report", known_days=0):
     )
 
 
+def stable_seed(text):
+    return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16)
+
+
 def mem_catalog(docs, vector_of=None):
     text = MemText(docs)
     chunks = text.chunks()
-    vector_of = vector_of or (lambda c: np.random.default_rng(abs(hash(c.chunk_id)) % 2**32).normal(size=DIM))
+    vector_of = vector_of or (lambda c: np.random.default_rng(stable_seed(c.chunk_id)).normal(size=DIM))
     return Catalog({"text": text, "vec": MemVectors(chunks, vector_of)})
 
 
@@ -175,6 +180,36 @@ def test_registered_baselines_and_their_info():
     assert "full_sample" in infos["novelty.tfidf"].stability
     assert "look-ahead" in infos["novelty.tfidf"].stability
     assert get_measure("novelty.terms").info is infos["novelty.terms"]
+
+
+def test_references_are_public_citations():
+    for m in list_measures():
+        assert all("spec" not in r.lower() and "lesson" not in r.lower() for r in m.info.references)
+
+
+@pytest.mark.parametrize("value", [None, "0.5", True, [0.1]])
+def test_compute_refuses_a_non_number(monkeypatch, value):
+    monkeypatch.setattr(base, "_REGISTRY", dict(base._REGISTRY))
+
+    @measure(MeasureInfo("test.bad_value", "custom", "a", "s", (), None, False))
+    class BadValue:
+        def compute(self, ctx):
+            return value
+
+    with pytest.raises(QuantLabError, match=r"^\[bad_measure_value\]"):
+        compute("test.bad_value", None)
+
+
+def test_compute_accepts_numpy_floats_and_nan(monkeypatch):
+    monkeypatch.setattr(base, "_REGISTRY", dict(base._REGISTRY))
+
+    @measure(MeasureInfo("test.np_value", "custom", "a", "s", (), None, False))
+    class NpValue:
+        def compute(self, ctx):
+            return np.float32("nan")
+
+    out = compute("test.np_value", None)
+    assert type(out) is float and math.isnan(out)
 
 
 def test_unknown_measure_is_refused():
@@ -310,6 +345,14 @@ def test_reference_without_the_part_is_nan(name):
     assert not math.isnan(compute(name, ctx_for(cat, "A2", part="body")))
 
 
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("part", [1, ["text"], b"text"])
+def test_non_string_part_is_refused(name, part):
+    view = PointInTimeView(CAT_TEXT, T0)
+    with pytest.raises(QuantLabError, match=r"^\[bad_params\]"):
+        compute(name, make_context(view, ITEM, {**SOURCES, "part": part}))
+
+
 def test_part_none_uses_every_part():
     cat = mem_catalog([doc("A1", {"s": "a.", "b": "b."}, 0), doc("A2", {"s": "a.", "b": "c."}, 30)])
     assert compute("novelty.terms", ctx_for(cat, "A2", part=None)) == pytest.approx(0.5)
@@ -364,8 +407,35 @@ def test_late_known_reference_is_never_used():
         at_t0 = fn(PointInTimeView(CAT_TEXT, T0))
         assert at_t0 == fn(PointInTimeView(CAT_TEXT.truncated(T0), T0))
         assert not math.isnan(at_t0)
+        # Still not used once it is visible: it was known after the item (the item's clock bounds it).
         later = datetime(2025, 7, 20, tzinfo=UTC)
-        assert fn(PointInTimeView(CAT_TEXT, later)) != pytest.approx(at_t0)  # the late doc is used then
+        assert fn(PointInTimeView(CAT_TEXT, later)) == at_t0
+
+
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("reference", ["previous_event", {"same_entity_gap_days": [0, 400]}])
+def test_value_does_not_depend_on_as_of_beyond_the_item(name, reference):
+    fn = measure_fn(name, reference=reference)
+    values = [
+        fn(PointInTimeView(CAT_TEXT, t))
+        for t in (T0, datetime(2025, 7, 20, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC))
+    ]
+    assert not math.isnan(values[0])
+    assert values[1] == values[0] and values[2] == values[0]
+
+
+def test_tfidf_full_sample_still_depends_on_the_future():
+    fn = measure_fn("novelty.tfidf", fit_scope="full_sample")
+    assert fn(PointInTimeView(CAT_TEXT, T0)) != fn(PointInTimeView(CAT_TEXT.truncated(T0), T0))
+
+
+def test_tfidf_idf_corpus_stops_at_the_item_clock():
+    early = [doc("A1", "x y", 0), doc("A2", "x z", 30), doc("B1", "x", 10, "B")]
+    later = [*early, doc("C1", "z z w", 40, "C"), doc("C2", "y", 50, "C")]
+    at = datetime(2025, 12, 31, tzinfo=UTC)
+    v_early = compute("novelty.tfidf", ctx_for(mem_catalog(early), "A2", as_of=at))
+    v_later = compute("novelty.tfidf", ctx_for(mem_catalog(later), "A2", as_of=at))
+    assert v_early == v_later
 
 
 @pytest.mark.parametrize("name", NAMES)
