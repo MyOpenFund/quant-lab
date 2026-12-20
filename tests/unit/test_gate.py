@@ -835,3 +835,68 @@ def test_gate_refuses_non_finite_criteria(tmp_git_repo):
     tmp_git_repo.push()
     with pytest.raises(QuantLabError, match=r"^\[bad_dryrun\]"):
         check_gate(*gate_args(tmp_git_repo), null_draws=200)
+
+
+# --- fix round 1: the dry run's commit is ordered against the registration ----------------------------
+
+
+def test_gate_records_the_dry_run_commit(tmp_git_repo):
+    r = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    assert r.dryrun_commit_sha == tmp_git_repo.git("rev-parse", "HEAD").strip()
+    assert r.dryrun_commit_time == T_COMMIT and r.dryrun_commit_time <= r.commit_time
+    assert r.to_dict()["dryrun_commit_time"] == T_COMMIT.isoformat()
+
+
+def test_gate_refuses_a_dry_run_committed_after_the_registration(tmp_git_repo):
+    body = json.loads(tmp_git_repo.dryrun.read_text(encoding="utf-8"))
+    body["note"] = "recommitted later"
+    tmp_git_repo.dryrun.write_text(json.dumps(body, indent=2), encoding="utf-8")
+    tmp_git_repo.commit("dryrun.json", message="late dry run", when=T_COMMIT + timedelta(hours=1))
+    tmp_git_repo.push()
+    with pytest.raises(QuantLabError, match=r"^\[dryrun_after_registration\]"):
+        check_gate(*gate_args(tmp_git_repo), null_draws=200)
+
+
+def test_gate_accepts_a_dry_run_committed_before_the_registration(tmp_git_repo):
+    with tmp_git_repo.prereg.open("a", encoding="utf-8") as fh:
+        fh.write("description: prose edited later\n")  # prose: the analysis hash is unchanged
+    tmp_git_repo.commit("prereg.yaml", message="prose", when=T_COMMIT + timedelta(hours=2))
+    tmp_git_repo.push()
+    r = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    assert r.dryrun_commit_time < r.commit_time
+
+
+# --- fix round 1: only a gated run is confirmatory ----------------------------------------------------
+
+
+def test_run_study_refuses_a_confirmatory_label_without_the_gate(tmp_path):
+    from quant_lab.study.runner import run_study
+
+    for label in ("confirmatory", "confirmatory-local", "prospective"):
+        with pytest.raises(QuantLabError, match=r"^\[ungated_confirmatory\]"):
+            run_study(clean_study(), CAT, tmp_path / label, label=label, null_draws=200)
+        assert not (tmp_path / label / "result.json").exists()
+
+
+def test_run_confirmatory_refuses_a_snapshot_other_than_the_gates(tmp_git_repo, tmp_path, monkeypatch):
+    from quant_lab.study import confirm
+
+    real = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    monkeypatch.setattr(confirm, "check_gate", lambda *a, **k: dataclasses.replace(real, snapshot_id="0" * 64))
+    out = tmp_path / "run"
+    with pytest.raises(QuantLabError, match=r"^\[snapshot_mismatch\]"):
+        confirm.run_confirmatory(tmp_git_repo.prereg, CAT, out, snapshot=snapshot_for(tmp_git_repo),
+                                 dryrun_path=tmp_git_repo.dryrun, null_draws=200)
+    assert not (out / "result.json").exists()
+
+
+@pytest.mark.parametrize("field", ["dryrun_hash", "prereg_hash"])
+def test_run_confirmatory_refuses_files_changed_after_the_gate(tmp_git_repo, tmp_path, monkeypatch, field):
+    from quant_lab.study import confirm
+
+    real = check_gate(*gate_args(tmp_git_repo), null_draws=200)
+    monkeypatch.setattr(confirm, "check_gate", lambda *a, **k: dataclasses.replace(real, **{field: "f" * 64}))
+    with pytest.raises(QuantLabError, match=r"^\[gate_stale\]"):
+        confirm.run_confirmatory(tmp_git_repo.prereg, CAT, tmp_path / "run", snapshot=snapshot_for(tmp_git_repo),
+                                 dryrun_path=tmp_git_repo.dryrun, null_draws=200)
+    assert not (tmp_path / "run").exists()

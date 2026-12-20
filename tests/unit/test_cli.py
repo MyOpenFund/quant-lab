@@ -7,6 +7,7 @@ generated data.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 from pathlib import Path
@@ -228,6 +229,8 @@ def test_graph_rule_compare_refuses_a_bad_rule(tmp_path, capsys):
     assert code == EXIT_ERROR and "[bad_rule]" in err
 
 
+@pytest.mark.skipif(importlib.util.find_spec("sentence_transformers") is not None,
+                    reason="the [embed] extra is installed")
 def test_embed_needs_the_extra(example, tmp_path, capsys):
     card = tmp_path / "card.yaml"
     card.write_text(yaml.safe_dump(load_embedding_set(example / "data" / "vectors").card.to_dict()))
@@ -253,3 +256,20 @@ def test_embed_with_an_encoder(example, tmp_path, capsys, monkeypatch):
                         "--out", tmp_path / "vec"], capsys)
     es = load_embedding_set(tmp_path / "vec")
     assert code == 0 and len(es.chunk_ids) == 120 and es.card.model_id == "example/synthetic-encoder"
+
+
+def test_help_lists_the_commands_without_internal_parsers(capsys):
+    code, out, _ = run(["--help"], capsys)
+    assert code == 0 and "report" in out and "report-lint" not in out and "SUPPRESS" not in out
+    code, out, _ = run(["report", "lint", "--help"], capsys)
+    assert code == 0 and "quant-lab report lint" in out
+
+
+def test_null_of_a_prereg_runs_the_registered_rule(example, capsys):
+    path = example / "prereg.yaml"
+    body = yaml.safe_load(path.read_text(encoding="utf-8"))
+    body["decision_rule"] = {"analytic_alpha": 0.01, "null_alpha": 0.05, "bh_q": 0.10}
+    path.write_text(yaml.safe_dump(body), encoding="utf-8")
+    code, _, _ = run(["null", path, "--draws", "5"], capsys)
+    r = load_result(example / "runs" / "null" / "result.json")
+    assert code == 0 and r.study["decision_rule"]["analytic_alpha"] == 0.01

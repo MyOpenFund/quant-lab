@@ -13,6 +13,13 @@
   (``Freedman–Lane``, ``Freedman-Lane``, ``freedman lane``). A plain-language section is read by people
   who are not statisticians; the technical sections may use these words.
 
+- **placeholders that are not names**: a placeholder may only name a result field (names, attributes,
+  string-keyed items, filters without arguments: ``{{ tests.t1.estimate | num }}``); a literal number or
+  string (``{{ 0.99 }}``, ``{{ '0.42' }}``), arithmetic, a call or a ``{% ... %}`` statement would let a
+  typed value through, so it is a finding (the Jinja syntax tree of each placeholder is checked);
+- decimal commas (``0,21``; thousands such as ``1,000`` are allowed) and scientific notation (``1e-3``)
+  count as hand-typed decimals.
+
 Skipped before matching: ``{{ ... }}``, ``{% ... %}`` and ``{# ... #}`` placeholders, inline code
 (```` `...` ````), fenced code blocks and HTML comments.
 
@@ -25,6 +32,9 @@ are the document's.
 from __future__ import annotations
 
 import re
+
+import jinja2
+from jinja2 import nodes
 
 __all__ = ["JARGON", "PLAIN_HEADING", "lint_markdown", "lint_narrative"]
 
@@ -51,6 +61,9 @@ JARGON: tuple[str, ...] = (
     "TF-IDF",
     "Fisher z",
     "Monte Carlo",
+    # statistics vocabulary: say what is small, not its name
+    "p-value",
+    "analytic p",
 )
 """Words a plain-language section must not use (eponyms match with any dash, a hyphen or a space)."""
 
@@ -67,6 +80,9 @@ _COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _CODE = re.compile(r"`[^`\n]*`")
 _VERSION = re.compile(r"(?<![\w.])\d+(?:\.\d+){2,}(?![\w.]*\d)")
 _DECIMAL = re.compile(r"(?<![\w.])[-+]?(?:\d+\.\d+|\.\d+)(?![\w.]*\d)")
+_SCIENTIFIC = re.compile(r"(?<![\w.])[-+]?(?:\d+(?:\.\d+)?|\.\d+)[eE][-+]?\d+(?![\w.])")
+_COMMA = re.compile(r"(?<![\w,])\d+,\d+(?![\w,])")
+_THOUSANDS = re.compile(r"^[1-9]\d{0,2}(?:,\d{3})+$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
 
@@ -91,6 +107,18 @@ def _masked_lines(text: str) -> list[str]:
 def _lint_lines(lines: list[tuple[int, str]], plain: bool) -> list[str]:
     issues = []
     for n, line in lines:
+        for m in _SCIENTIFIC.finditer(line):
+            issues.append(
+                f"line {n}: hand-typed number {m.group(0).strip()!r} in scientific notation: take numbers from the "
+                "result with a placeholder"
+            )
+        line = _SCIENTIFIC.sub(_blank, line)
+        for m in _COMMA.finditer(line):
+            if not _THOUSANDS.match(m.group(0)):
+                issues.append(
+                    f"line {n}: hand-typed decimal {m.group(0)!r} (decimal comma): take numbers from the result "
+                    "with a placeholder"
+                )
         for m in _DECIMAL.finditer(line):
             issues.append(
                 f"line {n}: hand-typed decimal {m.group(0).strip()!r}: take numbers from the result with a "
@@ -106,9 +134,57 @@ def _lint_lines(lines: list[tuple[int, str]], plain: bool) -> list[str]:
     return issues
 
 
+_PARSER = jinja2.Environment()
+
+
+def _expression_ok(node: nodes.Node) -> bool:
+    if isinstance(node, nodes.Name):
+        return True
+    if isinstance(node, nodes.Getattr):
+        return _expression_ok(node.node)
+    if isinstance(node, nodes.Getitem):
+        key = node.arg
+        return isinstance(key, nodes.Const) and isinstance(key.value, str) and _expression_ok(node.node)
+    if isinstance(node, nodes.Filter):
+        plain = not (node.args or node.kwargs or node.dyn_args or node.dyn_kwargs)
+        return plain and node.node is not None and _expression_ok(node.node)
+    return False
+
+
+def _placeholder_issues(text: str) -> list[str]:
+    """Placeholders may only name result fields: names, attributes, string-keyed items and filters without
+    arguments. A literal (number or string), arithmetic, a call or a statement is a hand-typed value."""
+    issues = []
+    for m in _PLACEHOLDER.finditer(text):
+        source = m.group(0)
+        if source.startswith("{#"):
+            continue
+        n = text.count("\n", 0, m.start()) + 1
+        why = None
+        if source.startswith("{%"):
+            why = "a statement"
+        else:
+            try:
+                body = _PARSER.parse(source).body
+            except jinja2.TemplateSyntaxError:
+                why = "a placeholder that does not parse"
+            else:
+                exprs = [x for out in body if isinstance(out, nodes.Output) for x in out.nodes
+                         if not isinstance(x, nodes.TemplateData)]
+                if len(body) != 1 or len(exprs) != 1 or not _expression_ok(exprs[0]):
+                    why = "a literal or an expression"
+        if why:
+            issues.append(
+                f"line {n}: {source!r} is {why}: placeholders only name result fields, such as "
+                "{{ tests.<id>.estimate | num }}"
+            )
+    return issues
+
+
 def lint_narrative(text: str, *, plain_section: bool = False) -> list[str]:
     """Lint prose; see the module documentation."""
-    return _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section)
+    issues = _placeholder_issues(text) + _lint_lines(list(enumerate(_masked_lines(text), 1)), plain_section)
+    return sorted(issues, key=lambda s: int(s.split(":", 1)[0].split()[1]))
 
 
 def _plain_flags(text: str) -> list[bool]:
@@ -131,5 +207,5 @@ def lint_markdown(text: str) -> list[str]:
     flags = _plain_flags(text)
     plain = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if f]
     rest = [(n, line) for n, (line, f) in enumerate(zip(lines, flags, strict=True), 1) if not f]
-    issues = _lint_lines(plain, True) + _lint_lines(rest, False)
+    issues = _placeholder_issues(text) + _lint_lines(plain, True) + _lint_lines(rest, False)
     return sorted(issues, key=lambda s: int(s.split(":", 1)[0].split()[1]))

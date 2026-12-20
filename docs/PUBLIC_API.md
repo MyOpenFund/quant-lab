@@ -59,7 +59,7 @@ which is what lets the random-text null rerun it on noise. `quant_lab.measures` 
 |---|---|
 | `StudySpec`, `load_study` | The study file (`quant-lab/study/v1`): sources, design, measures, targets, controls, tests, families, decision rule, robustness. Unknown keys are refused at every level. |
 | `Prereg`, `load_prereg` | The pre-registration file (`quant-lab/prereg/v1`): the study, the decision rule, power assumptions and an optional prospective arm; `analysis_hash`. |
-| `run_study` | Runs a study on a catalog with a label (`exploratory`, `confirmatory`, `confirmatory-local`, `prospective`, `dryrun`) and writes `result.json`. Confirmatory labels refuse any validation problem. |
+| `run_study` | Runs a study on a catalog with a label (`exploratory`, `confirmatory`, `confirmatory-local`, `prospective`, `dryrun`) and writes `result.json`. Confirmatory labels refuse any validation problem and need the gate's record (`[ungated_confirmatory]`): use `run_confirmatory`. |
 | `dry_run`, `dry_run_prereg` | The rehearsal on random text with the real market data; writes `dryrun.json` with a `clean` or `suspect` verdict. |
 | `check_gate` | The pre-registration gate: ordering of registration, data snapshot and dry run, checked in git. |
 | `run_confirmatory` | `check_gate`, then `run_study` with the gate's label, then the gate's and dry run's records attached to the result. |
@@ -107,7 +107,7 @@ See [INFERENCE.md](INFERENCE.md).
 
 | Name | What it is |
 |---|---|
-| `GraphRule` | A frozen, hashed description of how a graph is built (`quantile`, `mutual_knn`, `fixed`, `adaptive_cogmaps`; centring). |
+| `GraphRule` | A frozen, hashed description of how a graph is built: `quantile` (keep cosines above their `q`-quantile), `mutual_knn` (mutual `k` nearest neighbours), `fixed` (above `tau`), `adaptive_cogmaps` (the first quantile from 0.88 to 0.96 giving at least three components of two or more nodes, none above 85 % of the nodes, with a threshold of at least 0.65, else a flagged fallback; see [METHODS.md](METHODS.md)); centring before the cosines. |
 | `Graph`, `build_graph` | Builds a graph from vectors through eigenmind under a rule; the summary carries the `rule_hash`. |
 | `mutual_knn`, `quantile_graph` | Shorthands: `build_graph` with `GraphRule(rule="mutual_knn", k=10)` or `GraphRule(rule="quantile", q=0.97)` (defaults from the parameters register). |
 | `mutual_knn_rowwise` | Mutual k-NN neighbours of selected rows of a cosine matrix. |

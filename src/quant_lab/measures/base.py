@@ -24,7 +24,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -57,10 +57,13 @@ FAMILIES: tuple[str, ...] = ("baseline", "graph", "subspace", "custom")
 VectorLookup = Callable[[Sequence[str]], np.ndarray]
 """Rows (one per chunk id, in order) for the given chunk ids."""
 
-TokenLookup = Callable[..., list[str]]
-"""Tokens of one chunk's text, in order: ``tokens(text, chunk_id)``. Measures always pass the chunk id;
-the default tokenizer ignores it, and the random-text null keys its random tokens by it (each chunk gets
-independent tokens, as each chunk gets an independent random vector)."""
+class TokenLookup(Protocol):
+    """Tokens of one chunk's text, in order: ``tokens(text, chunk_id)`` (both positional). Measures always
+    pass the chunk id; the default tokenizer ignores it, and the random-text null keys its random tokens
+    by it (each chunk gets independent tokens, as each chunk gets an independent random vector)."""
+
+    def __call__(self, text: str, chunk_id: str | None = None, /) -> list[str]: ...
+
 
 # Runs of Unicode letters or digits; underscores and every other character separate tokens.
 _TOKEN = re.compile(r"[^\W_]+")

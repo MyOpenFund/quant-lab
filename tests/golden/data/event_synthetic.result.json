@@ -1,7 +1,7 @@
 {
   "schema": "quant-lab/result/v1",
-  "run_id": "455d7719e89c4fa39747f080af188ce6",
-  "created_at": "2026-12-20T12:02:15.615783+00:00",
+  "run_id": "f13c3da9baec417abb51f48cef2063eb",
+  "created_at": "2026-12-20T12:18:10.743528+00:00",
   "label": "confirmatory",
   "study": {
     "id": "event-synthetic",
@@ -25,13 +25,15 @@
     "study_paths": [
       "study.yaml"
     ],
-    "commit_sha": "e278aca08ae6621f6fd8f0e116b1f606635c3830",
+    "commit_sha": "d268657208080414c94dfa736fc27b1ac5171a73",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "remote_branch": "origin/main",
     "snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
-    "snapshot_created_at": "2026-12-20T12:02:08.570093+00:00",
+    "snapshot_created_at": "2026-12-20T12:18:03.617274+00:00",
     "dryrun_path": "dryrun/dryrun.json",
-    "dryrun_hash": "e9717590b318572a4f9fe07974f77dd83ac9cc3614153a5c89f75358ac2b3a44",
+    "dryrun_hash": "6bf32de1c5d6c160778d67d3dd2686a429648555a3555cfbf7c4555853dc9bd8",
+    "dryrun_commit_sha": "d268657208080414c94dfa736fc27b1ac5171a73",
+    "dryrun_commit_time": "2026-01-05T09:00:00+00:00",
     "null_draws": 200,
     "prospective": {
       "enabled": false
@@ -884,7 +886,9 @@
   },
   "dryrun_ref": {
     "path": "dryrun/dryrun.json",
-    "sha256": "e9717590b318572a4f9fe07974f77dd83ac9cc3614153a5c89f75358ac2b3a44",
+    "sha256": "6bf32de1c5d6c160778d67d3dd2686a429648555a3555cfbf7c4555853dc9bd8",
+    "commit_sha": "d268657208080414c94dfa736fc27b1ac5171a73",
+    "commit_time": "2026-01-05T09:00:00+00:00",
     "verdict": "clean",
     "analysis_hash": "b9c968217a1e594f768ef2813c65d65115c8e70cd79e06f3713c6ae27f925ebc",
     "prereg_hash": "9999421bc64c28fa01af6e96caed8c232cd7cbc2b67e7c82394ae8e0b0f86fe4",
@@ -904,7 +908,7 @@
     "expected_n": 59,
     "failing": [],
     "snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
-    "created_at": "2026-12-20T12:02:08.526360+00:00"
+    "created_at": "2026-12-20T12:18:03.569396+00:00"
   },
   "warnings": [],
   "licences": {
@@ -918,7 +922,7 @@
   "plain": {
     "question": "Does a more novel note come with a larger move of the series on its day?",
     "answer": "yes",
-    "confidence": "moderate: 2 of 2 primary tests pass the decision rule (the standard test below 0.05, the comparison with 200 runs on random text below 0.05, and a correction for testing several hypotheses at a false discovery rate of 0.1)",
+    "confidence": "moderate: 2 of 2 primary tests pass the decision rule (the chance of so strong a result if there were no effect is below 0.05, fewer than 5 % of 200 runs on random text do as well, and the result survives a correction for testing several hypotheses (false discovery rate 0.1))",
     "does_not_show": [
       "It shows an association between the text measure and the market target, not that the text caused the move.",
       "The pre-registration gate proves the order of registration and data, not that the data were unseen; only a prospective arm cannot be forged.",

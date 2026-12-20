@@ -31,7 +31,8 @@ Subcommands (``quant-lab <command> --help`` for the options):
   resumable from its checkpoints, ``--workers`` threads); prints each test's null p, draws and Monte
   Carlo SE as JSON;
 - ``prereg check PREREG`` (the gate without the run) / ``prereg hash PREREG`` (the analysis hash);
-- ``report RESULT [--narrative FILE]`` / ``report lint FILE [--plain]``;
+- ``report RESULT [--narrative FILE]`` / ``report lint FILE [--plain]`` (``report lint`` has its own parser,
+  so ``report`` keeps its positional ``RESULT``);
 - ``power``: Fisher-z power at ``--effect`` and ``--n``, the ``--n`` needed for ``--target`` power, or the
   power of a pre-registration's assumed effect at its expected n;
 - ``schema [study|prereg|result]``: the JSON schemas;
@@ -265,7 +266,8 @@ def _run(args: argparse.Namespace) -> int:
 def _null(args: argparse.Namespace) -> int:
     loaded = _load(args.study)
     out = args.out if args.out is not None else loaded.folder / "runs" / "null"
-    result = run_study(loaded.spec, loaded.catalog(), out, label="exploratory", null_draws=args.draws,
+    spec = loaded.prereg.study_for_run() if loaded.prereg is not None else loaded.spec
+    result = run_study(spec, loaded.catalog(), out, label="exploratory", null_draws=args.draws,
                        workers=args.workers)
     _print_json({
         t.test_id: {
@@ -410,7 +412,7 @@ def _compare(args: argparse.Namespace) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     p = _Parser(prog=PROG, description="Point-in-time tests of whether dated text tells markets something new.")
-    sub = p.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    sub = p.add_subparsers(dest="command", required=True, parser_class=_Parser, metavar="COMMAND")
 
     def draws(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--draws", type=int, default=MIN_CONFIRMATORY_NULL_DRAWS,
@@ -478,15 +480,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("prereg", type=Path)
     sp.set_defaults(fn=_prereg_hash)
 
-    sp = sub.add_parser("report", help="academic report of a result; 'report lint FILE' lints prose")
+    sp = sub.add_parser("report", help="academic report of a result; 'report lint FILE [--plain]' lints prose")
     sp.add_argument("result", type=Path)
     sp.add_argument("--narrative", type=Path, default=None)
     sp.add_argument("--out", type=Path, default=None, help="output folder (default: the result's)")
     sp.set_defaults(fn=_report)
-    sp = sub.add_parser("report-lint", help=argparse.SUPPRESS)
-    sp.add_argument("file", type=Path)
-    sp.add_argument("--plain", action="store_true", help="lint the whole file as a plain-language section")
-    sp.set_defaults(fn=_report_lint)
 
     sp = sub.add_parser("power", help="power planning (Fisher z)")
     sp.add_argument("--effect", type=float, default=None, help="assumed correlation")
@@ -515,14 +513,24 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _lint_parser() -> argparse.ArgumentParser:
+    p = _Parser(prog=f"{PROG} report lint", description="Lint prose: hand-typed numbers, and jargon in "
+                "plain-language parts.")
+    p.add_argument("file", type=Path)
+    p.add_argument("--plain", action="store_true", help="lint the whole file as a plain-language section")
+    p.set_defaults(fn=_report_lint)
+    return p
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the command; returns the exit code (see the module documentation)."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:2] == ["report", "lint"]:
-        argv = ["report-lint", *argv[2:]]
     try:
-        args = _parser().parse_args(argv)
+        lint = argv[:2] == ["report", "lint"]
+        args = _lint_parser().parse_args(argv[2:]) if lint else _parser().parse_args(argv)
         return args.fn(args)
+    except SystemExit as e:  # --help
+        return int(e.code or 0) if isinstance(e.code, int | None) else EXIT_ERROR
     except QuantLabError as e:
         print(f"{PROG}: {e}", file=sys.stderr)
         return EXIT_ERROR

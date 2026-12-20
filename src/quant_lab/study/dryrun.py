@@ -8,8 +8,9 @@ workers=1) -> DryRunResult`` writes ``out_dir/dryrun.json``. ``dry_run_prereg(pr
 **What runs.** The study runner (label ``dryrun``) with one change: after the design's rows are built on
 the real data, every measure column is recomputed on **one random-text draw**: draw 0 of the random-text
 null keyed by ``seed`` (``random_text_lookups(seed, 0, ...)``; ``seed`` defaults to, and for the gate must
-be, the study's ``seed``): every vector an i.i.d. random unit vector, every text's tokens i.i.d. draws
-from the unigram pool of the documents visible at ``as_of`` (``_Run.vocabulary``), the same draw for
+be, the study's ``seed``): every vector an i.i.d. random unit vector, every chunk's tokens i.i.d. draws
+from the unigram pool of the documents visible at ``as_of`` (``_Run.vocabulary``), keyed by chunk id (a
+paragraph repeated verbatim in two documents gets independent tokens), the same draw for
 every column. Targets and non-measure controls stay real. Rows whose random-text measures are NaN are
 left out (``random_text_dropped``). Every test is then estimated on that frame with the normal legs: the
 random-text null with ``null_draws`` draws (the study's per-test seeds; checkpoints carry

@@ -24,7 +24,9 @@ with a ``QuantLabError`` of that code:
 5. ``snapshot_mismatch``: ``verify_snapshot(snapshot, catalog)`` fails;
 6. ``dryrun_missing``: no file at ``dryrun_path``; ``dryrun_uncommitted`` (extra): the dry-run file is
    outside the work tree, never committed, or differs from ``HEAD`` (same blob check as 2: the dry run must
-   be committed as it was made); ``not_pushed`` again when the dry run's last commit is in no
+   be committed as it was made); ``dryrun_after_registration`` (extra): the dry run's last commit has a
+   later committer date than the registration commit (the same commit, or an earlier one, is accepted);
+   ``not_pushed`` again when the dry run's last commit is in no
    remote-tracking branch (``allow_unpushed``: the label becomes ``confirmatory-local``); ``bad_dryrun``
    (extra): it is not a ``quant-lab/dryrun/v1`` file, or a recorded criterion is not a finite number;
 7. ``dryrun_suspect``: its verdict is not ``clean``;
@@ -53,9 +55,15 @@ The label is ``prospective`` when the arm is enabled, passed and everything is p
 ``allow_unpushed`` (an unpushed prospective arm is ``confirmatory-local``: only a pushed commit makes the
 ordering checkable by others). Git runs with every ``GIT_*`` variable removed from its environment, so
 the gate cannot be pointed at another repository or index. ``GateResult`` records the
-commit sha and committer time, the remote branch, the snapshot id, the dry run's file hash and the limits
-sentence (``LIMITS``) that every confirmatory report prints: the gate proves ordering, not ignorance.
-Paths in it are relative to the work tree (POSIX).
+registration commit's sha and committer time, the dry run's commit sha and committer time, the remote
+branch, the snapshot id, the dry run's file hash and the limits sentence (``LIMITS``) that every
+confirmatory report prints: the gate proves ordering, not ignorance. Paths in it are relative to the
+work tree (POSIX).
+
+**Intended workflow.** Write the study and the pre-registration, run ``dry_run_prereg``, commit
+``study.yaml``, ``prereg.yaml`` and ``dryrun.json`` together and push, then take the data snapshot, then
+run. What the gate then proves: dry-run commit time <= registration commit time < snapshot creation time,
+all three files unchanged since, and the dry run bound to this analysis.
 """
 
 from __future__ import annotations
@@ -103,6 +111,8 @@ class GateResult:
     snapshot_created_at: datetime
     dryrun_path: str
     dryrun_hash: str
+    dryrun_commit_sha: str
+    dryrun_commit_time: datetime
     null_draws: int
     prospective: dict[str, Any] = field(default_factory=dict)
     anchors: list[dict[str, Any]] = field(default_factory=list)
@@ -112,6 +122,7 @@ class GateResult:
         d = asdict(self)
         d["commit_time"] = self.commit_time.isoformat()
         d["snapshot_created_at"] = self.snapshot_created_at.isoformat()
+        d["dryrun_commit_time"] = self.dryrun_commit_time.isoformat()
         return d
 
     def __str__(self) -> str:
@@ -190,8 +201,8 @@ def _remote_branch(top: Path, sha: str) -> str | None:
 
 
 def _check_dryrun(
-    top: Path, path: Path, spec: StudySpec, prereg: Prereg, allow_unpushed: bool
-) -> tuple[str, str, str | None]:
+    top: Path, path: Path, spec: StudySpec, prereg: Prereg, allow_unpushed: bool, registered_at: datetime
+) -> tuple[str, str, str | None, str, datetime]:
     if not path.is_file():
         raise QuantLabError("dryrun_missing", f"no dry-run file {path.name!r}: run the dry run and commit it")
     rel = _relative(top, path)
@@ -199,6 +210,12 @@ def _check_dryrun(
     if rel is None or last is None or _differs_from_head(top, rel):
         raise QuantLabError(
             "dryrun_uncommitted", f"the dry-run file {path.name!r} must be committed, unchanged, in the work tree"
+        )
+    if last[1] > registered_at:
+        raise QuantLabError(
+            "dryrun_after_registration",
+            f"the dry run's commit {last[0][:12]} ({last[1].isoformat()}) is later than the registration commit "
+            f"({registered_at.isoformat()}): commit the study, the pre-registration and dryrun.json together",
         )
     branch = _remote_branch(top, last[0])
     if branch is None and not allow_unpushed:
@@ -240,7 +257,7 @@ def _check_dryrun(
     weak = _weakened(body, spec, prereg)
     if weak:
         raise QuantLabError("dryrun_weakened", "the dry run is weaker than the defaults: " + "; ".join(weak))
-    return rel, hashlib.sha256(raw).hexdigest(), branch
+    return rel, hashlib.sha256(raw).hexdigest(), branch, last[0], last[1]
 
 
 _AT_LEAST = ("null_draws", "lookahead_instants", "placebo_alpha")
@@ -376,7 +393,9 @@ def check_gate(
             f"the registration commit ({at.isoformat()}) is not before the data snapshot ({created.isoformat()})",
         )
     verify_snapshot(snapshot, catalog)
-    dry_rel, dry_hash, dry_branch = _check_dryrun(top, Path(dryrun_path), spec, prereg, allow_unpushed)
+    dry_rel, dry_hash, dry_branch, dry_sha, dry_at = _check_dryrun(
+        top, Path(dryrun_path), spec, prereg, allow_unpushed, at
+    )
     if null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
         raise QuantLabError(
             "null_too_small",
@@ -405,6 +424,8 @@ def check_gate(
         snapshot_created_at=created,
         dryrun_path=dry_rel,
         dryrun_hash=dry_hash,
+        dryrun_commit_sha=dry_sha,
+        dryrun_commit_time=dry_at,
         null_draws=null_draws,
         prospective=prospective,
         anchors=anchors,

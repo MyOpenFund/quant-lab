@@ -280,6 +280,46 @@ def _graph_summaries(result: Result) -> str:
     )
 
 
+def _legs(result: Result) -> list[str]:
+    """The inference legs that ran in this result, described once each."""
+    out = []
+    if any(t.null_draws for t in result.tests):
+        out.append(
+            "*Random-text null*: the whole measure pipeline is rerun with every vector replaced by an "
+            "independent random unit vector and every chunk's tokens by draws from the unigram pool of the "
+            "documents visible at the view's date (keyed by chunk, text lengths kept); the empirical one-sided "
+            "p is (1 + count) / (1 + draws), with its Monte Carlo standard error."
+        )
+    if any(t.freedman_lane and t.freedman_lane.get("n_draws") for t in result.tests):
+        out.append(
+            "*Freedman–Lane*: residuals of the reduced model are permuted (across events, or within periods "
+            "for panels), on ranks for rank-based methods."
+        )
+    if any(t.placebo for t in result.tests):
+        out.append(
+            "*Date-shift placebo*: the target is recomputed on shifted sessions, excluding shifted days next "
+            "to another event of the same type; two-sided p."
+        )
+    if any(t.encoder_split for t in result.tests):
+        out.append("*Encoder split*: every encoder-based test is re-estimated before and after its encoder's "
+                   "cutoff.")
+    return out
+
+
+def _ordering(result: Result) -> str:
+    """What the gate proved about the order of the dry run, the registration and the data, or that no
+    gate ran."""
+    g, dr = result.prereg or {}, result.dryrun_ref or {}
+    if not (g.get("commit_sha") and dr.get("commit_sha")):
+        return "No gate checked the order of this dry run against a registration."
+    return (
+        f"The gate checked in git that the dry run's commit {_code(str(dr['commit_sha'])[:12])} "
+        f"({dr.get('commit_time')}) is no later than the registration commit "
+        f"{_code(str(g['commit_sha'])[:12])} ({g.get('commit_time')}), which is before the data snapshot "
+        f"({g.get('snapshot_created_at')}), and that the three files are unchanged since."
+    )
+
+
 def _method(result: Result) -> str:
     parts = [("**Measures.** Each measure states the algebraic object it computes and how it moves when its "
              "inputs move; a measured stability, when declared, says where it was measured.")]
@@ -316,16 +356,9 @@ def _method(result: Result) -> str:
         f"**Decision rule.** A test is supported when {legs}. Families: {families or 'none declared'}. A test "
         "outside every family is reported, not decided."
     )
-    parts.append(
-        "**Inference legs.** *Random-text null*: the whole measure pipeline is rerun with every vector replaced "
-        "by an independent random unit vector and every token by a draw from the unigram pool of the "
-        "documents visible at the view's date (text lengths kept); the empirical one-sided p is "
-        "(1 + count) / (1 + draws), with its Monte Carlo standard error. *Freedman–Lane*: residuals of the "
-        "reduced model are permuted (across events, or within periods for panels), on ranks for rank-based "
-        "methods. *Date-shift placebo* (event designs): the target is recomputed on shifted sessions, "
-        "excluding shifted days next to another event of the same type; two-sided p. *Encoder split*: every "
-        "encoder-based test is re-estimated before and after its encoder's cutoff."
-    )
+    legs = _legs(result)
+    if legs:
+        parts.append("**Inference legs.** " + " ".join(legs))
     return "\n\n".join(parts)
 
 
@@ -420,8 +453,8 @@ def _robustness(result: Result) -> str:
             f"{dr.get('verdict')}, made on analysis {_code(str(dr.get('analysis_hash'))[:12])} with seed "
             f"{dr.get('seed')} and criteria "
             + ", ".join(f"{k} {num(v)}" for k, v in sorted(crit.items()))
-            + ". The whole study ran on random text with the real market data before the registration "
-            "commit."
+            + ". The whole study ran on random text with the real market data. "
+            + _ordering(result)
         )
     else:
         parts.append("**Dry run.** None is attached to this result.")
@@ -490,7 +523,9 @@ def _disclosure(result: Result) -> str:
             parts.append(
                 f"**Registration.** Pre-registration {_code(g.get('prereg_path'))} (hash "
                 f"{_code(str(g.get('prereg_hash'))[:12])}) registered in commit {_code(str(g.get('commit_sha'))[:12])} "
-                f"at {g.get('commit_time')} ({where}), before the data snapshot of {g.get('snapshot_created_at')}. "
+                f"at {g.get('commit_time')} ({where}), before the data snapshot of {g.get('snapshot_created_at')}; "
+                f"dry run committed in {_code(str(g.get('dryrun_commit_sha'))[:12])} at "
+                f"{g.get('dryrun_commit_time')}, no later than the registration. "
                 f"Limits of the gate: {g.get('limits', LIMITS)}."
             )
         else:

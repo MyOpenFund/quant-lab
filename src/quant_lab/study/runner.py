@@ -57,6 +57,12 @@
 9. **Decision**: ``decide`` over each declared family with ``DecisionRule(direction of the family,
    decision_rule alphas)``.
 10. **Plain-language box** (rule documented in ``plain_box``).
+11. **Gate record.** A confirmatory label (``confirmatory``, ``confirmatory-local``, ``prospective``) needs
+    ``gate``, the gate's record ``{"prereg": GateResult.to_dict(), "dryrun_ref": {...}}`` with the same
+    label (``[ungated_confirmatory]`` without it, so only ``run_confirmatory`` makes a confirmatory
+    result); the run's snapshot must be the one the gate checked (``[snapshot_mismatch]``, nothing
+    written); the record fills ``Result.prereg`` and ``Result.dryrun_ref`` before ``result.json`` is
+    written.
 
 BLAS is limited to one thread for the whole run (``threadpoolctl``); ``workers`` threads run the null's
 draws, whose values do not depend on ``workers``. ``QuantLabWarning``s emitted during the run are
@@ -74,6 +80,7 @@ import re
 import uuid
 import warnings
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from importlib.metadata import PackageNotFoundError, distributions, version
@@ -973,7 +980,9 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     "no", ``moderate`` when power was computed for every primary test and each is >= 0.8, else ``low``
     (a "no" with unknown power cannot tell a missing effect from a weak test); ``low`` for "not enough
     data". When power is missing for a primary test, ``does_not_show`` says so. Every number in the
-    texts comes from the result.
+    texts comes from the result. The texts are plain-language: the decision rule's legs are described
+    in words (no "analytic p"), the tally agrees in number ("1 of 1 primary test passes"), and the
+    encoder and short-series sentences cover the primary tests only.
     """
     by_id = {r.test_id: r for r in result.tests}
     in_family = [i for fam in spec.families.values() for i in fam.tests]
@@ -1013,24 +1022,26 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     well_powered = not unknown_power and all(p >= HIGH_POWER for p in powers)
     rule = spec.decision_rule
     legs = (
-        f"the standard test below {rule.analytic_alpha}, the comparison with {null_draws} runs on random text "
-        f"below {rule.null_alpha}, and a correction for testing several hypotheses at a false discovery rate of "
-        f"{rule.bh_q}"
+        f"the chance of so strong a result if there were no effect is below {rule.analytic_alpha}, fewer than "
+        f"{100 * rule.null_alpha:g} % of {null_draws} runs on random text do as well, and the result survives a "
+        f"correction for testing several hypotheses (false discovery rate {rule.bh_q})"
+    )
+    n_primary, n_supported = len(primary), len(supported)
+    tally = (
+        f"{n_supported} of {n_primary} primary test{'s' if n_primary != 1 else ''} "
+        f"{'passes' if n_supported == 1 else 'pass'} the decision rule ({legs})"
     )
     if lacking:
         answer, confidence = "not enough data", "low: " + "; ".join(lacking)
-    elif len(supported) == len(primary):
+    elif n_supported == n_primary:
         level = "high" if well_powered and null_draws >= MIN_CONFIRMATORY_NULL_DRAWS else "moderate"
         answer = "yes"
-        confidence = (
-            f"{level}: {len(supported)} of {len(primary)} primary tests pass the decision rule ({legs})"
-        )
+        confidence = f"{level}: {tally}"
     else:
         level = "moderate" if well_powered else "low"
         answer = "no"
-        confidence = (
-            f"{level}: {len(supported)} of {len(primary)} primary tests pass the decision rule ({legs})"
-            + (f"; power was not computed for {', '.join(unknown_power)}" if unknown_power else "")
+        confidence = f"{level}: {tally}" + (
+            f"; power was not computed for {', '.join(unknown_power)}" if unknown_power else ""
         )
     question = spec.question or f"Does {primary[0].measure} predict {primary[0].target}?"
     dns = [
@@ -1047,7 +1058,7 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
             "The pre-registration gate proves the order of registration and data, not that the data were "
             "unseen; only a prospective arm cannot be forged."
         )
-    for r in result.tests:
+    for r in primary:
         s = r.encoder_split
         if s is not None:
             if s.share_pre == 0:
@@ -1064,8 +1075,8 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                 )
         if r.analytic_p_oversized:
             dns.append(
-                f"The analytic p of test {r.test_id} rests on {r.n} periods, too few for its nominal size; the "
-                "decision also needs the random-text null."
+                f"Test {r.test_id} rests on {r.n} periods; with so few, the standard test finds effects too "
+                "often, so the decision also needs the comparison with random text."
             )
     if unknown_power:
         dns.append(
@@ -1106,6 +1117,26 @@ def _collect_warnings(caught: list[warnings.WarningMessage]) -> list[WarningReco
     return out
 
 
+def _check_gate_record(label: str, gate: Mapping[str, Any] | None) -> None:
+    """A confirmatory label needs the gate's record; a gate record needs its own confirmatory label."""
+    if gate is None:
+        if label in CONFIRMATORY_LABELS:
+            raise QuantLabError(
+                "ungated_confirmatory",
+                f"a {label} run needs the gate's record: use run_confirmatory (or quant-lab run PREREG "
+                "--confirmatory)",
+            )
+        return
+    if not isinstance(gate, Mapping) or not isinstance(gate.get("prereg"), Mapping) or not isinstance(
+        gate.get("dryrun_ref"), Mapping
+    ):
+        raise QuantLabError("invalid_parameter", "gate must map 'prereg' and 'dryrun_ref' to mappings")
+    if gate["prereg"].get("label") != label:
+        raise QuantLabError(
+            "invalid_parameter", f"the gate labelled the run {gate['prereg'].get('label')!r}, not {label!r}"
+        )
+
+
 def run_study(
     spec: StudySpec,
     catalog: Any,
@@ -1114,6 +1145,7 @@ def run_study(
     label: str,
     null_draws: int,
     workers: int = 1,
+    gate: Mapping[str, Any] | None = None,
 ) -> Result:
     """Run ``spec`` on ``catalog``; write ``out_dir/result.json``; see the module documentation."""
     if not isinstance(spec, StudySpec):
@@ -1125,6 +1157,7 @@ def run_study(
     problems = validate_study(spec, label=label, null_draws=null_draws)
     if problems and label in CONFIRMATORY_LABELS:
         raise QuantLabError(problems[0].code, "; ".join(f"[{p.code}] {p.message}" for p in problems))
+    _check_gate_record(label, gate)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     with warnings.catch_warnings(record=True) as caught, threadpool_limits(limits=1, user_api="blas"):
@@ -1137,5 +1170,15 @@ def run_study(
         {"warning": w.message, "count": w.count} for w in result.warnings if w.code == "selector_completed"
     ]
     result.plain = plain_box(spec, result, label, null_draws)
+    if gate is not None:
+        gated = gate["prereg"]["snapshot_id"]
+        if result.snapshot["snapshot_id"] != gated:
+            raise QuantLabError(
+                "snapshot_mismatch",
+                f"the run read snapshot {result.snapshot['snapshot_id'][:12]}, the gate checked {gated[:12]}: the "
+                "data changed between the gate and the run (no result written)",
+            )
+        result.prereg = dict(gate["prereg"])
+        result.dryrun_ref = dict(gate["dryrun_ref"])
     (out / RESULT_FILE).write_text(result.model_dump_json(by_alias=True, indent=2) + "\n", encoding="utf-8")
     return result

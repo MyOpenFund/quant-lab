@@ -139,7 +139,9 @@ pipeline.
    labels the run `confirmatory-local` instead);
 3. the registration commit is strictly before the data snapshot (`[prereg_after_snapshot]`), and the
    snapshot matches the data (`[snapshot_mismatch]`);
-4. a dry run exists, is committed and pushed (`[dryrun_missing]`, `[dryrun_uncommitted]`), is `clean`
+4. a dry run exists, is committed and pushed (`[dryrun_missing]`, `[dryrun_uncommitted]`), was committed
+   no later than the registration commit (`[dryrun_after_registration]`; the same commit is the intended
+   case), is `clean`
    (`[dryrun_suspect]`), was made on this analysis and this pre-registration (`[dryrun_hash_mismatch]`),
    with criteria no weaker than the defaults, the registered expected n and the study's seed
    (`[dryrun_weakened]`);
@@ -153,9 +155,18 @@ Labels: `exploratory`, `confirmatory`, `confirmatory-local` (not pushed), `prosp
 
 **Limits.** The gate proves ordering, not ignorance; only prospective arms are unforgeable. A researcher
 may have seen the data before writing the hypothesis, and the committer date is set by the client: a
-deliberate forger who rewrites history and force-pushes passes the gate. What the gate does guarantee is
-that the registered analysis, the data and the dry run are the ones that ran, in that order. Every
-confirmatory report prints this sentence.
+deliberate forger who rewrites history and force-pushes passes the gate. What the gate does check, by
+committer dates in git: the dry run's commit is no later than the registration commit, which is strictly
+before the data snapshot was taken; the study, pre-registration and dry-run files are unchanged since
+those commits; the dry run was made on this analysis; the run read the snapshot the gate checked. The
+report states both commit times and the snapshot time. Every confirmatory report prints the limits
+sentence above.
+
+**Intended workflow.** Write the study and the pre-registration, run the dry run on the
+pre-registration, commit `study.yaml`, `prereg.yaml` and `dryrun.json` together and push, then take the
+data snapshot, then run `quant-lab run prereg.yaml --confirmatory`. A confirmatory result exists only
+through this path: `run_study` refuses a confirmatory label without the gate's record
+(`[ungated_confirmatory]`).
 
 ## Parameters register
 

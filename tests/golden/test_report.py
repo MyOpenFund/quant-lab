@@ -109,7 +109,8 @@ def test_lint_allows_placeholders_integers_code_and_versions():
 
 
 @pytest.mark.parametrize("word", ["Freedman–Lane", "Freedman-Lane", "freedman lane", "Newey–West",
-                                  "Benjamini-Hochberg", "bitemporal", "eigengap", "Fama–MacBeth"])
+                                  "Benjamini-Hochberg", "bitemporal", "eigengap", "Fama–MacBeth", "p-value",
+                                  "p value", "analytic p"])
 def test_jargon_in_plain_sections_only(word):
     assert lint_narrative(f"We used {word} here.", plain_section=True)
     assert lint_narrative(f"We used {word} here.") == []
@@ -145,6 +146,61 @@ def test_generated_plain_box_is_free_of_jargon(example):
     assert box and not [i for i in lint_narrative(box, plain_section=True) if "jargon" in i]
 
 
+# --- fix round 1 -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["{{ 0.99 }}", "{{ '0.42' }}", "{{ tests.t_emb.estimate + 1 }}",
+                                 "{{ tests.t_emb.estimate | round(2) }}", "{% if plain %}x{% endif %}",
+                                 "{{ tests[0] }}", "{{ range(3) }}"])
+def test_placeholders_hold_no_literal_or_expression(bad):
+    assert any("placeholders only name result fields" in i for i in lint_narrative(f"Value {bad}."))
+    with pytest.raises(QuantLabError, match=r"^\[narrative_lint\]"):
+        render_report(golden("event_synthetic"), f"## Results\n\nValue {bad}.\n")
+
+
+def test_placeholders_that_name_fields_pass():
+    text = "{{ tests.t_emb.estimate | num }} {{ tests['t_emb'].n }} {{ plain.answer }} {# a note #}"
+    assert lint_narrative(text) == []
+
+
+@pytest.mark.parametrize("text", ["rho was 0,21", "p was 1e-3", "p was 2.5E+02", "-.5e3 here"])
+def test_comma_decimals_and_scientific_notation_are_hand_typed(text):
+    assert lint_narrative(text)
+
+
+@pytest.mark.parametrize("text", ["1,000 runs", "6,000 nodes and 12,500 rows", "in 2024, 3 tests"])
+def test_thousands_and_integers_pass(text):
+    assert lint_narrative(text) == []
+
+
+def test_report_states_the_order_the_gate_proved():
+    r = golden("event_synthetic")
+    rob = section(render_report(r), "Robustness")
+    assert r.dryrun_ref["commit_time"] in rob and r.prereg["commit_time"] in rob
+    assert "no later than the registration commit" in rob and r.prereg["snapshot_created_at"] in rob
+    assert "before the registration commit" not in rob.replace("no later than the registration commit", "")
+    disc = section(render_report(r), "Disclosure")
+    assert r.prereg["dryrun_commit_time"] in disc
+    ungated = r.model_copy(update={"label": "exploratory", "prereg": None})
+    assert "No gate checked the order" in section(render_report(ungated), "Robustness")
+
+
+def test_inference_legs_name_only_the_legs_that_ran():
+    panel = section(render_report(golden("panel_synthetic")), "Method")
+    assert "*Random-text null*" in panel and "*Freedman–Lane*" in panel
+    assert "placebo" not in panel.lower() and "Encoder split" not in panel
+    event = section(render_report(golden("event_synthetic")), "Method")
+    assert "*Date-shift placebo*" in event and "*Encoder split*" in event
+
+
+def test_plain_box_tally_agrees_in_number_and_names_primary_tests_only():
+    panel = golden("panel_synthetic").plain
+    assert "1 of 1 primary test passes" in panel.confidence
+    assert "2 of 2 primary tests pass" in golden("event_synthetic").plain.confidence
+    box = " ".join([panel.confidence, *panel.does_not_show])
+    assert "t_pre" not in box and "analytic p" not in box and "nominal size" not in box
+
+
 # --- narrative -------------------------------------------------------------------------------------
 
 
@@ -172,6 +228,8 @@ def test_narrative_unknown_placeholder_or_section_is_refused():
 
 def test_narrative_cannot_reach_python_internals():
     with pytest.raises(QuantLabError, match=r"^\[bad_placeholder\]"):
+        render_report(golden("event_synthetic"), "## Results\n\n{{ tests.__class__.__mro__ }}\n")
+    with pytest.raises(QuantLabError, match=r"^\[narrative_lint\]"):  # a literal never gets that far
         render_report(golden("event_synthetic"), "## Results\n\n{{ ''.__class__.__mro__ }}\n")
 
 
@@ -297,16 +355,47 @@ def tmp_git_repo(tmp_path):
 
 
 def gated_run(example: str, repo: ScratchRepo) -> Path:
-    folder = materialise(example, repo.work / example)
+    folder = materialise(example, repo.work)  # at the root, as make_golden.py does
     assert cli(["sources", "check", folder / "study.yaml"]) == 0
     assert cli(["dryrun", folder / "prereg.yaml"]) == 0
     assert json.loads((folder / "dryrun" / "dryrun.json").read_text(encoding="utf-8"))["verdict"] == "clean"
-    rel = f"{example}/"
-    repo.commit_and_push(rel + "study.yaml", rel + "prereg.yaml", rel + "dryrun/dryrun.json", when=REGISTERED_AT)
+    repo.commit_and_push("study.yaml", "prereg.yaml", "dryrun/dryrun.json", when=REGISTERED_AT)
     assert cli(["snapshot", "create", folder / "prereg.yaml"]) == 0
     assert cli(["prereg", "check", folder / "prereg.yaml"]) == 0
     assert cli(["run", folder / "prereg.yaml", "--confirmatory"]) == 0
     return folder
+
+
+VOLATILE = {
+    "run_id", "created_at", "environment",  # per run, per machine
+    "commit_sha", "dryrun_commit_sha", "dryrun_hash", "sha256", "snapshot_created_at",  # the dry run's created_at
+}
+
+
+def comparable(obj):
+    """The result without what differs between two runs of the same registration: run id, creation and
+    snapshot times, the environment, and the commit and dry-run hashes (the dry-run file holds its own
+    creation time, so its blob and the commits holding it change)."""
+    if isinstance(obj, dict):
+        return {k: comparable(v) for k, v in obj.items() if k not in VOLATILE}
+    if isinstance(obj, list):
+        return [comparable(v) for v in obj]
+    return obj
+
+
+def assert_same(a, b, path="result"):
+    if isinstance(a, dict) and isinstance(b, dict):
+        assert set(a) == set(b), f"{path}: keys {sorted(set(a) ^ set(b))}"
+        for k in a:
+            assert_same(a[k], b[k], f"{path}.{k}")
+    elif isinstance(a, list) and isinstance(b, list):
+        assert len(a) == len(b), f"{path}: lengths {len(a)} != {len(b)}"
+        for i, (x, y) in enumerate(zip(a, b, strict=True)):
+            assert_same(x, y, f"{path}[{i}]")
+    elif isinstance(a, float) and isinstance(b, float):
+        assert a == pytest.approx(b, rel=1e-9, abs=1e-12), f"{path}: {a} != {b}"
+    else:
+        assert a == b, f"{path}: {a!r} != {b!r}"
 
 
 @pytest.mark.slow
@@ -327,6 +416,8 @@ def test_example_runs_end_to_end(example, tmp_git_repo):
     assert plain_box(md) == plain_box(want)  # the golden plain box
     text = result_path.read_text(encoding="utf-8")
     assert str(tmp_git_repo.root) not in text and str(tmp_git_repo.root) not in md
+    # the whole result equals the stored golden one, up to what differs between two runs
+    assert_same(comparable(json.loads(text)), comparable(json.loads((DATA / f"{example}.result.json").read_text())))
 
 
 @pytest.mark.slow
@@ -343,10 +434,6 @@ def test_gate_refusal_exit_code_is_1(tmp_git_repo, capsys):
     assert cli(["run", folder / "prereg.yaml", "--confirmatory"]) == 1
     assert "[uncommitted_changes]" in capsys.readouterr().err
     assert not (folder / "runs" / "confirmatory" / "result.json").exists()
-
-
-def test_make_golden_script_exists():
-    assert (HERE / "make_golden.py").is_file()
 
 
 def test_tmp_copy_helper_copies_only_the_example_files(tmp_path):
