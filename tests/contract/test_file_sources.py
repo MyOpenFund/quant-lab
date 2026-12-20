@@ -12,8 +12,9 @@ import pytest
 from contract.source_contract import check_source, estimated_share
 from fixtures import DATA, T0, fixture
 from fixtures.make_fixtures import generate
+from quant_lab.data.records import EntityRef, Event
 from quant_lab.errors import LookAheadError, QuantLabError
-from quant_lab.sources.base import EventSource, MarketSource, SnapshotInput, TextSource
+from quant_lab.sources.base import EventSource, MarketSource, SnapshotInput, TextSource, event_known_at
 from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries
 from quant_lab.sources.registry import Catalog, get_source, register_source
 
@@ -534,3 +535,62 @@ def test_future_times_are_cheap():
     tracemalloc.stop()
     assert len(set(times)) == 20 and all(x > T0 for x in times)
     assert peak < 5_000_000
+
+
+# --- fix round 2 -------------------------------------------------------------------------------
+
+
+class _MemEvents:
+    name = "mem"
+    licence = "MIT"
+
+    def __init__(self, known):
+        self._ev = [
+            Event(
+                "x", "e1", EntityRef("code", "E1"), datetime(2025, 1, 1, tzinfo=UTC), (), {"known_at": known}
+            )
+        ]
+
+    def fingerprint(self):
+        return [SnapshotInput("mem", "0" * 64, 1, None)]
+
+    def event_types(self):
+        return ["x"]
+
+    def events(self, event_type):
+        return list(self._ev)
+
+
+@pytest.mark.parametrize(
+    ("known", "code"),
+    [("2030-01-01T00:00:00+00:00", "bad_attrs"), (datetime(2030, 1, 1), "naive_datetime")],
+    ids=["iso-string", "naive"],
+)
+def test_malformed_event_clock_is_refused_not_leaked(known, code):
+    src = _MemEvents(known)
+    t = Catalog({"e": src}).truncated(datetime(2025, 1, 2, tzinfo=UTC)).get("e")
+    with pytest.raises(QuantLabError, match=rf"^\[{code}\]"):
+        t.events("x")
+    with pytest.raises(QuantLabError, match=rf"^\[{code}\]"):
+        event_known_at(src.events("x")[0])
+    assert any(p.startswith(f"{code}:") for p in check_source(src))
+
+
+def test_event_known_at_returns_utc():
+    from zoneinfo import ZoneInfo
+
+    ev = _MemEvents(datetime(2030, 1, 1, 9, tzinfo=ZoneInfo("America/New_York"))).events("x")[0]
+    assert event_known_at(ev) == datetime(2030, 1, 1, 14, tzinfo=UTC) and event_known_at(ev).tzinfo is UTC
+
+
+def test_injected_events_include_one_known_after_its_time():
+    c = Catalog({"e": FileEvents(fixture("events.jsonl"))})
+    f = c.with_future_rows(T0, np.random.default_rng(2), n=5)
+    injected = [
+        e for et in f.get("e").event_types() for e in f.get("e").events(et) if e.attrs.get("adversarial")
+    ]
+    late = [e for e in injected if e.event_time <= T0]
+    assert late and all(event_known_at(e) > T0 for e in late)
+    assert all(event_known_at(e) > T0 for e in injected)
+    assert check_source(f.get("e")) == []
+    assert f.truncated(T0).get("e").events("meeting") == c.truncated(T0).get("e").events("meeting")

@@ -15,7 +15,14 @@ from typing import Any
 
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import KNOWN_AT_KINDS
-from quant_lab.sources.base import TABLE_ROLES, EventSource, MarketSource, SnapshotInput, TextSource
+from quant_lab.sources.base import (
+    TABLE_ROLES,
+    EventSource,
+    MarketSource,
+    SnapshotInput,
+    TextSource,
+    event_known_at,
+)
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 
@@ -94,6 +101,11 @@ def _check_events(src: Any, problems: list[str]) -> None:
         for e in _guard(problems, src.events, et) or []:
             if not _aware(e.event_time):
                 problems.append(f"naive_datetime: event {e.event_id!r}")
+                continue
+            try:
+                event_known_at(e)
+            except QuantLabError as err:
+                problems.append(f"{err.code}: {err.message}")
 
 
 def _check_fingerprint(src: Any, problems: list[str]) -> None:

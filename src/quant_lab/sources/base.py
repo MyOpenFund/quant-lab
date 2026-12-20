@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from quant_lab.data.records import Chunk, Document, Event
 from quant_lab.data.series import SeriesFrame
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.knownat import ensure_utc
 
 if TYPE_CHECKING:  # defined with the encoder cards (Task 7)
     from quant_lab.encoders.card import EmbeddingSet, EncoderCard
@@ -34,11 +36,19 @@ EVENT_KNOWN_AT_ATTR = "known_at"
 
 
 def event_known_at(event: Event) -> datetime:
-    """When an event is usable: max(event_time, attrs["known_at"]) when that attribute is a datetime."""
-    known = event.attrs.get(EVENT_KNOWN_AT_ATTR)
-    if isinstance(known, datetime):
-        return max(event.event_time, known)
-    return event.event_time
+    """When an event is usable, in UTC: max(event_time, attrs["known_at"]), or event_time without the attr.
+
+    A present attr must be an aware datetime: naive → ``[naive_datetime]``, any other type → ``[bad_attrs]``.
+    """
+    if EVENT_KNOWN_AT_ATTR not in event.attrs:
+        return event.event_time
+    known = event.attrs[EVENT_KNOWN_AT_ATTR]
+    if not isinstance(known, datetime):
+        raise QuantLabError(
+            "bad_attrs",
+            f"event {event.event_id!r}: attrs.{EVENT_KNOWN_AT_ATTR} must be an aware datetime, got {known!r}",
+        )
+    return max(event.event_time, ensure_utc(known, f"event {event.event_id!r} attrs.{EVENT_KNOWN_AT_ATTR}"))
 
 
 @dataclass(frozen=True, slots=True)

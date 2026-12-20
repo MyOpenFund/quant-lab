@@ -23,6 +23,7 @@ from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import (
+    EVENT_KNOWN_AT_ATTR,
     EventSource,
     MarketSource,
     SnapshotInput,
@@ -338,15 +339,17 @@ class _FutureEvents(_View):
                 event_id = f"future_{i:04d}"
                 while event_id in taken:
                     event_id = "_" + event_id
-                evs.append(
-                    Event(
-                        et,
-                        event_id,
-                        entities[int(rng.integers(len(entities)))],
+                # The first injected event happens at t but is known only later (a late-known event).
+                event_time, attrs = (
+                    (t, {"adversarial": True, EVENT_KNOWN_AT_ATTR: when})
+                    if i == 0
+                    else (
                         when,
-                        (),
                         {"adversarial": True},
                     )
+                )
+                evs.append(
+                    Event(et, event_id, entities[int(rng.integers(len(entities)))], event_time, (), attrs)
                 )
             self._future[et] = evs
 
@@ -361,7 +364,7 @@ class _FutureEvents(_View):
 
     def fingerprint(self) -> list[SnapshotInput]:
         evs = [e for et in sorted(self._future) for e in self._future[et]]
-        times = [e.event_time for e in evs]
+        times = [event_known_at(e) for e in evs]
         view = _view_input(
             "future_rows", self._t, len(evs), max(times) if times else None, _future_digest(evs)
         )
@@ -413,8 +416,11 @@ class Catalog:
     def with_future_rows(self, t: datetime, rng: np.random.Generator | int, n: int = 20) -> Catalog:
         """View with ``n`` adversarial rows per observation table, each known strictly after ``t``.
 
-        Documents get ``n`` new documents; each observation table gets ``n`` new versions of existing
-        (entity, valid_date) keys with extreme values; each event type gets ``n`` new events.
+        Each text source gets ``n`` new documents. Each observation table gets ``n`` rows with extreme
+        values: half new versions of existing (entity, valid_date) keys, the rest new valid dates
+        (backfills and later dates) for existing entities, the last one for a new entity. Each event type
+        gets ``n`` new events, the first with ``event_time = t`` but ``attrs["known_at"]`` after ``t``.
+        System-knowledge tables are untouched.
         """
         t = ensure_utc(t, "t")
         if n < 1:
