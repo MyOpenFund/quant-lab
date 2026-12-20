@@ -38,6 +38,9 @@ packages = ["src/quant_lab"]
 addopts = "--disable-socket -p no:cacheprovider"
 testpaths = ["tests"]
 pythonpath = ["tests"]
+markers = [
+  "slow: calibration tests (seconds, fixed seeds); run by default and in CI",
+]
 
 [tool.ruff]
 line-length = 110

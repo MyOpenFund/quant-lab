@@ -96,6 +96,48 @@ def _doc_row(rng, doc_id, k, *, kind=None, precision=None, released=None, known=
     return row
 
 
+TEXT_ENTITIES = ["E1", "E2", "E3", "E4"]
+TEXT_TYPES = ["report", "note"]
+
+
+def _text_catalog_rows(rng: np.random.Generator) -> list[dict]:
+    """Several entities, each with repeated doc types every 90 days from mid-2024 to early 2026 (around
+    T0 = 2025-06-30), single-part ``text`` documents known two hours after release. One extra document,
+    ``late_E1_report``, is released before T0 but known only after it (a late-known reference)."""
+    rows = []
+    start = datetime(2024, 7, 1, 13, 0, tzinfo=UTC)
+    for e, ent in enumerate(TEXT_ENTITIES):
+        for t, doc_type in enumerate(TEXT_TYPES):
+            for k in range(7):
+                released = start + timedelta(days=90 * k + 7 * e + 3 * t)
+                rows.append(
+                    {
+                        "doc_id": f"{ent}_{doc_type}_{k}",
+                        "entity": {"scheme": "code", "value": ent},
+                        "doc_type": doc_type,
+                        "released_at": _iso(released),
+                        "known_at": _iso(released + timedelta(hours=2)),
+                        "known_at_kind": "published",
+                        "known_at_basis": "stamped_by_producer",
+                        "text": _text(rng, 2),
+                    }
+                )
+    released = datetime(2025, 6, 20, 13, 0, tzinfo=UTC)
+    rows.append(
+        {
+            "doc_id": "late_E1_report",
+            "entity": {"scheme": "code", "value": "E1"},
+            "doc_type": "report",
+            "released_at": _iso(released),
+            "known_at": _iso(released + timedelta(days=20)),
+            "known_at_kind": "estimated",
+            "known_at_basis": "late_publication_20d",
+            "text": _text(rng, 2),
+        }
+    )
+    return rows
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     text = "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows)
     path.write_text(text, encoding="utf-8", newline="\n")
@@ -243,6 +285,22 @@ def generate(out: Path = OUT) -> list[Path]:
         vec_dir,
     )
     written.extend(vec_dir / n for n in (INDEX_FILE, META_FILE, VECTORS_FILE))
+
+    # Text catalog for the measures (drawn after everything above, so earlier fixtures stay identical).
+    _write_jsonl(target("docs_text.jsonl"), _text_catalog_rows(rng))
+    text_chunks = FileDocuments(out / "docs_text.jsonl").chunks()
+    text_vectors = rng.normal(size=(len(text_chunks), VECTOR_CARD.dim))
+    text_vec_dir = out / "vectors_text"
+    save_embedding_set(
+        EmbeddingSet(
+            text_vectors,
+            [c.chunk_id for c in text_chunks],
+            [text_sha256(c.text) for c in text_chunks],
+            VECTOR_CARD,
+        ),
+        text_vec_dir,
+    )
+    written.extend(text_vec_dir / n for n in (INDEX_FILE, META_FILE, VECTORS_FILE))
     return written
 
 
