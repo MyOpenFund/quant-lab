@@ -1,0 +1,77 @@
+"""Source protocols (spec §5.5). Every source has a name, a licence and a snapshot fingerprint."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+
+from quant_lab.data.records import Chunk, Document, Event
+from quant_lab.data.series import SeriesFrame
+
+if TYPE_CHECKING:  # defined with the encoder cards (Task 7)
+    from quant_lab.encoders.card import EmbeddingSet, EncoderCard
+
+__all__ = [
+    "EventSource",
+    "MarketSource",
+    "SnapshotInput",
+    "Source",
+    "TableRole",
+    "TextSource",
+    "VectorSource",
+]
+
+TableRole = Literal["observations", "system_knowledge"]
+TABLE_ROLES = ("observations", "system_knowledge")
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotInput:
+    """One input of a snapshot: a file (or view) with its content hash, row count and latest known_at."""
+
+    name: str
+    sha256: str
+    rows: int
+    max_known_at: datetime | None
+
+
+@runtime_checkable
+class Source(Protocol):
+    name: str
+    licence: str
+
+    def fingerprint(self) -> list[SnapshotInput]: ...
+
+
+@runtime_checkable
+class TextSource(Source, Protocol):
+    def documents(self) -> list[Document]: ...
+
+    def chunks(self, doc_ids: Sequence[str] | None = None) -> list[Chunk]: ...
+
+
+@runtime_checkable
+class VectorSource(Source, Protocol):
+    encoder: EncoderCard
+
+    def load(self) -> EmbeddingSet: ...
+
+
+@runtime_checkable
+class MarketSource(Source, Protocol):
+    def series_ids(self) -> list[str]: ...
+
+    def series(self, series_id: str) -> SeriesFrame: ...
+
+    def table_roles(self) -> dict[str, TableRole]: ...
+
+    def system_knowledge_reasons(self) -> dict[str, str]: ...
+
+
+@runtime_checkable
+class EventSource(Source, Protocol):
+    def event_types(self) -> list[str]: ...
+
+    def events(self, event_type: str) -> list[Event]: ...

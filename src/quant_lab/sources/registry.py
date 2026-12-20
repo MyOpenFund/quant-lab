@@ -1,0 +1,388 @@
+"""Source registry and the catalog with its point-in-time views (spec §5.4, §5.5).
+
+``Catalog.truncated(t)`` and ``Catalog.with_future_rows(t, rng)`` return wrapping views; the wrapped
+sources are never changed. Both act on observations only: documents (by ``known_at``), observation
+tables (by ``known_at``, every version kept) and events (by ``event_time``). System-knowledge tables
+pass through untouched.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
+from importlib.metadata import entry_points
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from quant_lab.data.records import Chunk, Document, EntityRef, Event, KnownAt
+from quant_lab.data.series import SeriesFrame
+from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.pit.knownat import ensure_utc
+from quant_lab.sources.base import EventSource, MarketSource, SnapshotInput, TableRole, TextSource
+from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, chunk_document
+
+__all__ = ["ENTRY_POINT_GROUP", "Catalog", "get_source", "register_source"]
+
+ENTRY_POINT_GROUP = "quant_lab.sources"
+FUTURE_BASIS = "adversarial_future_row"
+# Future rows land between 1 second and about 400 days after t.
+_MAX_FUTURE_SECONDS = 400 * 86400
+
+_REGISTRY: dict[str, Callable[..., Any]] = {}
+
+
+def register_source(kind: str, name: str, factory: Callable[..., Any]) -> None:
+    """Register ``factory`` under ``"<kind>.<name>"``; a later registration replaces an earlier one."""
+    _REGISTRY[f"{kind}.{name}"] = factory
+
+
+def get_source(kind: str, name: str, **config: Any) -> Any:
+    """Build a source by name, from the registry or else from the ``quant_lab.sources`` entry points."""
+    key = f"{kind}.{name}"
+    factory = _REGISTRY.get(key)
+    if factory is None:
+        for ep in entry_points(group=ENTRY_POINT_GROUP):
+            if ep.name == key:
+                factory = ep.load()
+                break
+    if factory is None:
+        raise QuantLabError("unknown_source", f"no source registered as {key!r}")
+    return factory(**config)
+
+
+register_source("files", "documents", FileDocuments)
+register_source("files", "series", FileSeries)
+register_source("files", "events", FileEvents)
+
+
+# --- views ------------------------------------------------------------------------------------
+
+
+def _view_input(
+    label: str, t: datetime, rows: int, max_known_at: datetime | None, extra: str = ""
+) -> SnapshotInput:
+    sha = hashlib.sha256(f"{label}|{t.isoformat()}|{extra}".encode()).hexdigest()
+    return SnapshotInput(f"{label}@{t.isoformat()}", sha, rows, max_known_at)
+
+
+class _View:
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.name = inner.name
+        self.licence = inner.licence
+
+
+class _TruncatedText(_View):
+    def __init__(self, inner: TextSource, t: datetime) -> None:
+        super().__init__(inner)
+        self._t = t
+
+    def documents(self) -> list[Document]:
+        return [d for d in self._inner.documents() if d.known_at.at <= self._t]
+
+    def chunks(self, doc_ids: Sequence[str] | None = None) -> list[Chunk]:
+        kept = [d.doc_id for d in self.documents()]
+        if doc_ids is None:
+            return self._inner.chunks(kept)
+        late = sorted(set(doc_ids) - set(kept))
+        if late:
+            raise LookAheadError(f"{self.name}: documents {late} are not known at {self._t.isoformat()}")
+        return self._inner.chunks(list(doc_ids))
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        docs = self.documents()
+        times = [d.known_at.at for d in docs]
+        view = _view_input("truncated", self._t, len(docs), max(times) if times else None)
+        return [*self._inner.fingerprint(), view]
+
+
+class _TruncatedMarket(_View):
+    def __init__(self, inner: MarketSource, t: datetime) -> None:
+        super().__init__(inner)
+        self._t = t
+
+    def series_ids(self) -> list[str]:
+        return self._inner.series_ids()
+
+    def table_roles(self) -> dict[str, TableRole]:
+        return self._inner.table_roles()
+
+    def system_knowledge_reasons(self) -> dict[str, str]:
+        return self._inner.system_knowledge_reasons()
+
+    def series(self, series_id: str) -> SeriesFrame:
+        frame = self._inner.series(series_id)
+        if self._inner.table_roles().get(series_id) == "system_knowledge":
+            return frame
+        df = frame.df
+        return SeriesFrame.from_frame(
+            df[df["known_at"] <= pd.Timestamp(self._t)].reset_index(drop=True), meta=frame.meta
+        )
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        rows, times = 0, []
+        for sid in self.series_ids():
+            f = self.series(sid)
+            rows += len(f.df)
+            if (m := f.max_known_at()) is not None:
+                times.append(m)
+        return [
+            *self._inner.fingerprint(),
+            _view_input("truncated", self._t, rows, max(times) if times else None),
+        ]
+
+
+class _TruncatedEvents(_View):
+    def __init__(self, inner: EventSource, t: datetime) -> None:
+        super().__init__(inner)
+        self._t = t
+
+    def event_types(self) -> list[str]:
+        return self._inner.event_types()
+
+    def events(self, event_type: str) -> list[Event]:
+        return [e for e in self._inner.events(event_type) if e.event_time <= self._t]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        evs = [e for et in self.event_types() for e in self.events(et)]
+        times = [e.event_time for e in evs]
+        return [
+            *self._inner.fingerprint(),
+            _view_input("truncated", self._t, len(evs), max(times) if times else None),
+        ]
+
+
+def _future_times(t: datetime, rng: np.random.Generator, n: int) -> list[datetime]:
+    """``n`` distinct times strictly after ``t``; the random microseconds keep them off round instants."""
+    seconds = np.sort(rng.choice(np.arange(1, _MAX_FUTURE_SECONDS), size=n, replace=False))
+    micros = rng.integers(1, 1_000_000, size=n)
+    return [t + timedelta(seconds=int(s), microseconds=int(m)) for s, m in zip(seconds, micros, strict=True)]
+
+
+def _future_digest(items: Sequence[Any]) -> str:
+    return hashlib.sha256(repr(items).encode()).hexdigest()
+
+
+class _FutureText(_View):
+    def __init__(self, inner: TextSource, t: datetime, rng: np.random.Generator, n: int) -> None:
+        super().__init__(inner)
+        self._t = t
+        base = inner.documents()
+        taken = {d.doc_id for d in base}
+        entities = sorted({d.entity for d in base}, key=lambda e: (e.scheme, e.value)) or [
+            EntityRef("future", "x")
+        ]
+        types = sorted({d.doc_type for d in base}) or ["future"]
+        self._future: list[Document] = []
+        for i, when in enumerate(_future_times(t, rng, n)):
+            doc_id = f"future_{i:04d}"
+            while doc_id in taken:
+                doc_id = "_" + doc_id
+            words = " ".join(f"w{int(x)}" for x in rng.integers(0, 10_000, size=8))
+            self._future.append(
+                Document(
+                    doc_id=doc_id,
+                    entity=entities[int(rng.integers(len(entities)))],
+                    doc_type=types[int(rng.integers(len(types)))],
+                    released_at=when,
+                    known_at=KnownAt(when, "published", FUTURE_BASIS),
+                    parts={"text": words},
+                    meta={"adversarial": True},
+                )
+            )
+        self._future_ids = {d.doc_id for d in self._future}
+
+    def documents(self) -> list[Document]:
+        return [*self._inner.documents(), *self._future]
+
+    def chunks(self, doc_ids: Sequence[str] | None = None) -> list[Chunk]:
+        if doc_ids is None:
+            return [*self._inner.chunks(), *(c for d in self._future for c in chunk_document(d))]
+        inner_ids = [x for x in doc_ids if x not in self._future_ids]
+        out = self._inner.chunks(inner_ids) if inner_ids else []
+        wanted = set(doc_ids)
+        return [*out, *(c for d in self._future if d.doc_id in wanted for c in chunk_document(d))]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        view = _view_input(
+            "future_rows",
+            self._t,
+            len(self._future),
+            self._future[-1].known_at.at if self._future else None,
+            _future_digest(self._future),
+        )
+        return [*self._inner.fingerprint(), view]
+
+
+class _FutureMarket(_View):
+    def __init__(self, inner: MarketSource, t: datetime, rng: np.random.Generator, n: int) -> None:
+        super().__init__(inner)
+        self._t = t
+        self._frames: dict[str, SeriesFrame] = {}
+        roles = inner.table_roles()
+        for sid in inner.series_ids():
+            if roles.get(sid) != "observations":
+                continue
+            frame = inner.series(sid)
+            df = frame.df
+            keys = df[["entity", "valid_date"]].drop_duplicates().reset_index(drop=True)
+            if keys.empty:
+                keys = pd.DataFrame({"entity": ["future"], "valid_date": [t.date()]})
+            pick = rng.integers(len(keys), size=n)
+            times = _future_times(t, rng, n)
+            rows = pd.DataFrame(
+                {
+                    "series_id": sid,
+                    "entity": keys["entity"].to_numpy()[pick],
+                    "valid_date": keys["valid_date"].to_numpy()[pick],
+                    "observed_at": times,
+                    "known_at": times,
+                    "known_at_kind": "published",
+                    "known_at_basis": FUTURE_BASIS,
+                    "value": rng.normal(0.0, 1e6, size=n),
+                }
+            )
+            self._frames[sid] = SeriesFrame.from_frame(
+                pd.concat([df, rows], ignore_index=True), meta=frame.meta
+            )
+
+    def series_ids(self) -> list[str]:
+        return self._inner.series_ids()
+
+    def table_roles(self) -> dict[str, TableRole]:
+        return self._inner.table_roles()
+
+    def system_knowledge_reasons(self) -> dict[str, str]:
+        return self._inner.system_knowledge_reasons()
+
+    def series(self, series_id: str) -> SeriesFrame:
+        if series_id in self._frames:
+            return self._frames[series_id]
+        return self._inner.series(series_id)
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        digest = _future_digest([(sid, f.df.to_csv(index=False)) for sid, f in sorted(self._frames.items())])
+        times = [m for f in self._frames.values() if (m := f.max_known_at()) is not None]
+        view = _view_input(
+            "future_rows",
+            self._t,
+            sum(len(f.df) for f in self._frames.values()),
+            max(times) if times else None,
+            digest,
+        )
+        return [*self._inner.fingerprint(), view]
+
+
+class _FutureEvents(_View):
+    def __init__(self, inner: EventSource, t: datetime, rng: np.random.Generator, n: int) -> None:
+        super().__init__(inner)
+        self._t = t
+        self._future: dict[str, list[Event]] = {}
+        for et in inner.event_types():
+            base = inner.events(et)
+            taken = {e.event_id for e in base}
+            entities = sorted({e.entity for e in base}, key=lambda e: (e.scheme, e.value)) or [
+                EntityRef("future", "x")
+            ]
+            evs = []
+            for i, when in enumerate(_future_times(t, rng, n)):
+                event_id = f"future_{i:04d}"
+                while event_id in taken:
+                    event_id = "_" + event_id
+                evs.append(
+                    Event(
+                        et,
+                        event_id,
+                        entities[int(rng.integers(len(entities)))],
+                        when,
+                        (),
+                        {"adversarial": True},
+                    )
+                )
+            self._future[et] = evs
+
+    def event_types(self) -> list[str]:
+        return self._inner.event_types()
+
+    def events(self, event_type: str) -> list[Event]:
+        return sorted(
+            [*self._inner.events(event_type), *self._future.get(event_type, [])],
+            key=lambda e: (e.event_time, e.event_id),
+        )
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        evs = [e for et in sorted(self._future) for e in self._future[et]]
+        times = [e.event_time for e in evs]
+        view = _view_input(
+            "future_rows", self._t, len(evs), max(times) if times else None, _future_digest(evs)
+        )
+        return [*self._inner.fingerprint(), view]
+
+
+def _wrap(name: str, src: Any, text: Callable, market: Callable, events: Callable) -> Any:
+    if isinstance(src, TextSource):
+        return text(src)
+    if isinstance(src, MarketSource):
+        return market(src)
+    if isinstance(src, EventSource):
+        return events(src)
+    raise QuantLabError(
+        "unsupported_source", f"source {name!r} has no point-in-time view yet ({type(src).__name__})"
+    )
+
+
+class Catalog:
+    """Named sources. The views it returns wrap the sources; they never change them."""
+
+    def __init__(self, sources: Mapping[str, object]) -> None:
+        self._sources = dict(sources)
+
+    def names(self) -> list[str]:
+        return list(self._sources)
+
+    def get(self, name: str) -> Any:
+        if name not in self._sources:
+            raise QuantLabError("unknown_source", f"catalog has no source {name!r}")
+        return self._sources[name]
+
+    def truncated(self, t: datetime) -> Catalog:
+        """View known at ``t``: observations with ``known_at`` (events: ``event_time``) after ``t`` removed."""
+        t = ensure_utc(t, "t")
+        return Catalog(
+            {
+                n: _wrap(
+                    n,
+                    s,
+                    lambda x: _TruncatedText(x, t),
+                    lambda x: _TruncatedMarket(x, t),
+                    lambda x: _TruncatedEvents(x, t),
+                )
+                for n, s in self._sources.items()
+            }
+        )
+
+    def with_future_rows(self, t: datetime, rng: np.random.Generator | int, n: int = 20) -> Catalog:
+        """View with ``n`` adversarial rows per observation table, each known strictly after ``t``.
+
+        Documents get ``n`` new documents; each observation table gets ``n`` new versions of existing
+        (entity, valid_date) keys with extreme values; each event type gets ``n`` new events.
+        """
+        t = ensure_utc(t, "t")
+        if n < 1:
+            raise QuantLabError("bad_config", f"n must be at least 1, got {n}")
+        gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
+        return Catalog(
+            {
+                name: _wrap(
+                    name,
+                    s,
+                    lambda x: _FutureText(x, t, gen, n),
+                    lambda x: _FutureMarket(x, t, gen, n),
+                    lambda x: _FutureEvents(x, t, gen, n),
+                )
+                for name, s in self._sources.items()
+            }
+        )

@@ -1,0 +1,434 @@
+"""File sources, registry, catalog views and the shared source contract suite (spec §5.4, §5.5)."""
+
+import filecmp
+import json
+import shutil
+from datetime import UTC, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from contract.source_contract import check_source, estimated_share
+from fixtures import DATA, T0, fixture
+from fixtures.make_fixtures import generate
+from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.sources.base import EventSource, MarketSource, SnapshotInput, TextSource
+from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries
+from quant_lab.sources.registry import Catalog, get_source, register_source
+
+SK = {"catalogue": "universe definition"}
+
+ALL_FILE_SOURCES = [
+    pytest.param(FileDocuments(fixture("docs.jsonl")), id="documents"),
+    pytest.param(
+        FileDocuments(fixture("docs_mixed.jsonl"), exclusions=fixture("exclusions.yaml")),
+        id="documents-mixed",
+    ),
+    pytest.param(FileSeries(fixture("mixed.parquet"), system_knowledge=SK), id="series-parquet"),
+    pytest.param(FileSeries(fixture("series.csv")), id="series-csv"),
+    pytest.param(FileEvents(fixture("events.jsonl")), id="events-jsonl"),
+    pytest.param(
+        FileEvents(None, from_documents=FileDocuments(fixture("docs.jsonl"))), id="events-from-docs"
+    ),
+]
+
+
+def _catalog():
+    return Catalog(
+        {
+            "d": FileDocuments(fixture("docs.jsonl")),
+            "m": FileSeries(fixture("mixed.parquet"), system_knowledge=SK),
+            "e": FileEvents(fixture("events.jsonl")),
+        }
+    )
+
+
+# --- brief tests ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("src", ALL_FILE_SOURCES)
+def test_file_source_passes_contract(src):
+    assert check_source(src) == []
+
+
+def test_contract_flags_released_after_known():
+    assert "released_after_known" in " ".join(check_source(FileDocuments(fixture("bad_released.jsonl"))))
+
+
+def test_system_knowledge_needs_reason():
+    s = FileSeries(fixture("catalogue.parquet"), system_knowledge={"catalogue": ""})
+    assert any("system_knowledge_without_reason" in p for p in check_source(s))
+
+
+def test_exclusions_and_imprecise_dates_dropped_unless_opted_in():  # spec §5.4
+    d = FileDocuments(fixture("docs_mixed.jsonl"), exclusions=fixture("exclusions.yaml"))
+    ids = {x.doc_id for x in d.documents()}
+    assert "excluded_1" not in ids and "month_precision" not in ids and "placeholder_jan1" not in ids
+    assert "month_precision" in {
+        x.doc_id for x in FileDocuments(fixture("docs_mixed.jsonl"), allow_imprecise=True).documents()
+    }
+
+
+def test_truncation_keeps_system_knowledge():
+    c = Catalog(
+        {"m": FileSeries(fixture("mixed.parquet"), system_knowledge={"catalogue": "universe definition"})}
+    )
+    assert len(c.truncated(T0).get("m").series("catalogue").df) == len(c.get("m").series("catalogue").df)
+
+
+# --- documents ---------------------------------------------------------------------------------
+
+
+def test_documents_fields_and_drop_counts():
+    d = FileDocuments(fixture("docs_mixed.jsonl"), exclusions=fixture("exclusions.yaml"))
+    ids = {x.doc_id for x in d.documents()}
+    assert ids == {"good_0", "good_1", "good_2", "day_explicit"}
+    assert d.dropped() == {"excluded": 1, "imprecise": 4}
+    doc = next(x for x in d.documents() if x.doc_id == "day_explicit")
+    assert doc.meta["date_precision"] == "day"
+    assert doc.released_at.tzinfo is not None and doc.known_at.at.utcoffset() == timedelta(0)
+    imprecise = FileDocuments(fixture("docs_mixed.jsonl"), allow_imprecise=True)
+    assert {"month_precision", "year_precision", "undated_1", "placeholder_jan1", "excluded_1"} <= {
+        x.doc_id for x in imprecise.documents()
+    }
+
+
+def test_documents_text_becomes_one_part_and_parts_are_kept():
+    docs = {x.doc_id: x for x in FileDocuments(fixture("docs.jsonl")).documents()}
+    assert set(docs["doc_00"].parts) == {"text"}
+    assert set(docs["doc_02"].parts) == {"summary", "body"}
+
+
+def test_bad_released_row_is_reported_and_reads_refuse():
+    d = FileDocuments(fixture("bad_released.jsonl"))
+    assert [p.split(":")[0] for p in d.problems()] == ["released_after_known"]
+    with pytest.raises(QuantLabError, match=r"^\[released_after_known\]"):
+        d.documents()
+
+
+def _write_docs(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _row(**kw):
+    r = {
+        "doc_id": "x",
+        "entity": {"scheme": "code", "value": "E1"},
+        "doc_type": "note",
+        "released_at": "2025-01-02T13:00:00Z",
+        "known_at": "2025-01-02T14:00:00Z",
+        "known_at_kind": "published",
+        "known_at_basis": "b",
+        "text": "a b c",
+    }
+    r.update(kw)
+    return r
+
+
+def test_naive_times_are_contract_problems(tmp_path):
+    p = _write_docs(tmp_path / "d.jsonl", [_row(known_at="2025-01-02T14:00:00")])
+    assert any(x.startswith("naive_datetime") for x in check_source(FileDocuments(p)))
+
+
+def test_unknown_date_precision_is_a_coded_error(tmp_path):
+    p = _write_docs(tmp_path / "d.jsonl", [_row(date_precision="week")])
+    d = FileDocuments(p)
+    assert any(x.startswith("bad_date_precision") for x in d.problems())
+    with pytest.raises(QuantLabError, match=r"^\[bad_date_precision\]"):
+        d.documents()
+
+
+def test_duplicate_doc_id_and_missing_text_are_problems(tmp_path):
+    p = _write_docs(
+        tmp_path / "d.jsonl", [_row(), _row(), {k: v for k, v in _row(doc_id="y").items() if k != "text"}]
+    )
+    codes = sorted(x.split(":")[0] for x in FileDocuments(p).problems())
+    assert codes == ["duplicate_doc_id", "missing_field"]
+
+
+def test_bad_exclusions_file_refused(tmp_path):
+    p = tmp_path / "ex.yaml"
+    p.write_text("- doc_id: a\n  reason: ''\n  reference: r\n", encoding="utf-8")
+    with pytest.raises(QuantLabError, match=r"^\[bad_exclusions\]"):
+        FileDocuments(fixture("docs.jsonl"), exclusions=p)
+
+
+def test_missing_file_refused(tmp_path):
+    with pytest.raises(QuantLabError, match=r"^\[source_not_found\]"):
+        FileDocuments(tmp_path / "nope.jsonl")
+
+
+def test_chunks_are_stable_and_filtered():
+    d = FileDocuments(fixture("docs.jsonl"))
+    all_chunks = d.chunks()
+    assert all_chunks == FileDocuments(fixture("docs.jsonl")).chunks()
+    assert {c.doc_id for c in all_chunks} == {x.doc_id for x in d.documents()}
+    only = d.chunks(["doc_02"])
+    assert {c.part for c in only} == {"summary", "body"} and {c.doc_id for c in only} == {"doc_02"}
+    assert [c.index for c in only if c.part == "body"] == [0, 1]
+    with pytest.raises(QuantLabError, match=r"^\[unknown_doc_id\]"):
+        d.chunks(["nope"])
+
+
+def test_estimated_share_reported():
+    docs = FileDocuments(fixture("docs.jsonl")).documents()
+    expected = sum(x.known_at.kind == "estimated" for x in docs) / len(docs)
+    assert 0 < expected < 1
+    assert estimated_share(FileDocuments(fixture("docs.jsonl"))) == pytest.approx(expected)
+    df = FileSeries(fixture("series.csv")).series("level").df
+    assert estimated_share(FileSeries(fixture("series.csv"))) == pytest.approx(
+        (df["known_at_kind"] == "estimated").mean()
+    )
+    assert estimated_share(FileEvents(fixture("events.jsonl"))) == 0.0
+
+
+# --- series -------------------------------------------------------------------------------------
+
+
+def test_series_roles_and_reasons():
+    s = FileSeries(fixture("mixed.parquet"), system_knowledge=SK)
+    assert s.series_ids() == ["catalogue", "level"]
+    assert s.table_roles() == {"catalogue": "system_knowledge", "level": "observations"}
+    assert s.system_knowledge_reasons() == SK
+    with pytest.raises(QuantLabError, match=r"^\[unknown_series\]"):
+        s.series("nope")
+
+
+def test_csv_and_parquet_give_the_same_frame():
+    a = FileSeries(fixture("series.csv")).series("level").df
+    b = FileSeries(fixture("mixed.parquet"), system_knowledge=SK).series("level").df
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_unknown_system_knowledge_table_is_a_problem():
+    s = FileSeries(fixture("catalogue.parquet"), system_knowledge={"catalogue": "x", "ghost": "y"})
+    assert any(p.startswith("unknown_system_knowledge_table") for p in check_source(s))
+
+
+def test_bad_series_rows_reported(tmp_path):
+    df = pd.read_csv(fixture("series.csv"), dtype=str)
+    df.loc[0, "known_at"] = "2025-01-03T22:00:00"
+    df.to_csv(tmp_path / "s.csv", index=False)
+    s = FileSeries(tmp_path / "s.csv")
+    assert any(p.startswith("naive_datetime") for p in check_source(s))
+    with pytest.raises(QuantLabError, match=r"^\[naive_datetime\]"):
+        s.series("level")
+
+
+# --- events ------------------------------------------------------------------------------------
+
+
+def test_events_from_jsonl():
+    e = FileEvents(fixture("events.jsonl"))
+    assert e.event_types() == ["announcement", "meeting"]
+    ev = e.events("meeting")
+    assert len(ev) == 5 and all(x.event_type == "meeting" for x in ev)
+    assert [x.event_time for x in ev] == sorted(x.event_time for x in ev)
+    with pytest.raises(QuantLabError, match=r"^\[unknown_event_type\]"):
+        e.events("nope")
+
+
+def test_events_from_documents():
+    docs = FileDocuments(fixture("docs.jsonl"))
+    e = FileEvents(None, from_documents=docs)
+    assert e.event_types() == sorted({d.doc_type for d in docs.documents()})
+    by_id = {d.doc_id: d for d in docs.documents()}
+    for ev in e.events("report"):
+        d = by_id[ev.doc_ids[0]]
+        assert ev.doc_ids == (d.doc_id,) and ev.event_time == d.released_at and ev.entity == d.entity
+    assert e.fingerprint() == docs.fingerprint()
+
+
+def test_events_need_exactly_one_input():
+    with pytest.raises(QuantLabError, match=r"^\[bad_config\]"):
+        FileEvents(None)
+    with pytest.raises(QuantLabError, match=r"^\[bad_config\]"):
+        FileEvents(fixture("events.jsonl"), from_documents=FileDocuments(fixture("docs.jsonl")))
+
+
+# --- fingerprint -------------------------------------------------------------------------------
+
+
+def test_fingerprint_stable_across_instances_and_sensitive_to_bytes(tmp_path):
+    a = FileDocuments(fixture("docs_mixed.jsonl"), exclusions=fixture("exclusions.yaml")).fingerprint()
+    b = FileDocuments(fixture("docs_mixed.jsonl"), exclusions=fixture("exclusions.yaml")).fingerprint()
+    assert a == b and len(a) == 2 and all(isinstance(x, SnapshotInput) for x in a)
+    assert a[0].name == "docs_mixed.jsonl" and a[0].rows == 4 and a[0].max_known_at.tzinfo is not None
+    assert a[1].name == "exclusions.yaml" and a[1].rows == 1 and a[1].max_known_at is None
+    copy = tmp_path / "docs.jsonl"
+    shutil.copy(fixture("docs.jsonl"), copy)
+    before = FileDocuments(copy).fingerprint()[0].sha256
+    copy.write_text(copy.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert FileDocuments(copy).fingerprint()[0].sha256 != before
+    s1 = FileSeries(fixture("mixed.parquet"), system_knowledge=SK).fingerprint()
+    assert s1 == FileSeries(fixture("mixed.parquet"), system_knowledge=SK).fingerprint()
+    assert s1[0].rows == len(pd.read_parquet(fixture("mixed.parquet")))
+
+
+# --- contract suite catches broken sources ------------------------------------------------------
+
+
+class _Market:
+    name = "fake"
+    licence = "MIT"
+
+    def __init__(self, roles, fps):
+        self._roles, self._fps = roles, iter(fps)
+
+    def fingerprint(self):
+        return [next(self._fps)]
+
+    def series_ids(self):
+        return ["a", "b"]
+
+    def series(self, series_id):
+        return FileSeries(fixture("series.csv")).series("level")
+
+    def table_roles(self):
+        return self._roles
+
+    def system_knowledge_reasons(self):
+        return {}
+
+
+def _fp(sha):
+    return SnapshotInput("f", sha * 64, 1, None)
+
+
+def test_contract_flags_missing_role_and_unstable_fingerprint():
+    probs = check_source(_Market({"a": "observations"}, [_fp("a"), _fp("b")]))
+    codes = {p.split(":")[0] for p in probs}
+    assert {"missing_role", "unstable_fingerprint"} <= codes
+
+
+def test_contract_flags_unknown_kind():
+    assert any(p.startswith("unknown_kind") for p in check_source(object()))
+
+
+def test_file_sources_satisfy_protocols():
+    assert isinstance(FileDocuments(fixture("docs.jsonl")), TextSource)
+    assert isinstance(FileSeries(fixture("series.csv")), MarketSource)
+    assert isinstance(FileEvents(fixture("events.jsonl")), EventSource)
+
+
+# --- catalog -----------------------------------------------------------------------------------
+
+
+def test_truncation_filters_observations_and_keeps_originals():
+    c = _catalog()
+    t = c.truncated(T0)
+    level = t.get("m").series("level").df
+    full = c.get("m").series("level").df
+    assert 0 < len(level) < len(full) and (level["known_at"] <= pd.Timestamp(T0)).all()
+    assert len(level) == (full["known_at"] <= pd.Timestamp(T0)).sum()  # all versions, not asof
+    docs = t.get("d").documents()
+    assert 0 < len(docs) < len(c.get("d").documents()) and all(x.known_at.at <= T0 for x in docs)
+    ev = [x for et in t.get("e").event_types() for x in t.get("e").events(et)]
+    assert 0 < len(ev) < 10 and all(x.event_time <= T0 for x in ev)
+    assert len(c.get("m").series("level").df) == len(full)  # original untouched
+    assert (
+        check_source(t.get("d")) == [] and check_source(t.get("m")) == [] and check_source(t.get("e")) == []
+    )
+
+
+def test_truncated_chunks_refuse_future_documents():
+    t = _catalog().truncated(T0)
+    kept = {x.doc_id for x in t.get("d").documents()}
+    assert {c.doc_id for c in t.get("d").chunks()} == kept
+    with pytest.raises(LookAheadError):
+        t.get("d").chunks(["doc_11"])
+
+
+def test_future_rows_are_injected_after_t_and_truncation_removes_them():
+    c = _catalog()
+    f = c.with_future_rows(T0, np.random.default_rng(7), n=20)
+    docs = f.get("d").documents()
+    future = [x for x in docs if x.doc_id not in {y.doc_id for y in c.get("d").documents()}]
+    assert len(future) == 20 and all(x.known_at.at > T0 for x in future)
+    assert {c_.doc_id for c_ in f.get("d").chunks([future[0].doc_id])} == {future[0].doc_id}
+    lv = f.get("m").series("level").df
+    base = c.get("m").series("level").df
+    assert (
+        len(lv) == len(base) + 20
+        and (lv["known_at"] > pd.Timestamp(T0)).sum() == (base["known_at"] > pd.Timestamp(T0)).sum() + 20
+    )
+    assert len(f.get("m").series("catalogue").df) == len(c.get("m").series("catalogue").df)
+    n_ev = sum(len(f.get("e").events(et)) for et in f.get("e").event_types())
+    assert n_ev == 10 + 20 * len(c.get("e").event_types())  # n per event type, like n per table
+    # truncating the poisoned catalog at t gives exactly the truncated clean catalog
+    tf, tc = f.truncated(T0), c.truncated(T0)
+    assert tf.get("d").documents() == tc.get("d").documents()
+    pd.testing.assert_frame_equal(tf.get("m").series("level").df, tc.get("m").series("level").df)
+    assert tf.get("e").events("meeting") == tc.get("e").events("meeting")
+    for name in ("d", "m", "e"):
+        assert check_source(f.get(name)) == []
+
+
+def test_future_rows_deterministic_for_a_seed():
+    a = _catalog().with_future_rows(T0, np.random.default_rng(3)).get("d").documents()
+    b = _catalog().with_future_rows(T0, np.random.default_rng(3)).get("d").documents()
+    assert a == b
+
+
+def test_catalog_refuses_naive_t_and_unknown_names():
+    c = _catalog()
+    with pytest.raises(QuantLabError, match=r"^\[naive_datetime\]"):
+        c.truncated(datetime(2025, 6, 30))
+    with pytest.raises(QuantLabError, match=r"^\[unknown_source\]"):
+        c.get("nope")
+    with pytest.raises(QuantLabError, match=r"^\[unsupported_source\]"):
+        Catalog({"x": object()}).truncated(T0)
+
+
+# --- registry ----------------------------------------------------------------------------------
+
+
+def test_registry_builtins_and_unknown():
+    d = get_source("files", "documents", path=fixture("docs.jsonl"))
+    assert isinstance(d, FileDocuments)
+    assert isinstance(get_source("files", "series", path=fixture("series.csv")), FileSeries)
+    assert isinstance(get_source("files", "events", path=fixture("events.jsonl")), FileEvents)
+    with pytest.raises(QuantLabError, match=r"^\[unknown_source\]"):
+        get_source("files", "nope")
+
+
+def test_register_source_and_entry_point_fallback(monkeypatch):
+    import quant_lab.sources.registry as reg
+
+    register_source("test", "custom", lambda **kw: ("custom", kw))
+    assert get_source("test", "custom", a=1) == ("custom", {"a": 1})
+
+    class _EP:
+        name = "plugin.thing"
+
+        def load(self):
+            return lambda **kw: ("plugin", kw)
+
+    seen = {}
+
+    def fake_entry_points(group):
+        seen["group"] = group
+        return [_EP()]
+
+    monkeypatch.setattr(reg, "entry_points", fake_entry_points)
+    assert get_source("plugin", "thing", b=2) == ("plugin", {"b": 2})
+    assert seen["group"] == "quant_lab.sources"
+
+
+# --- fixtures ----------------------------------------------------------------------------------
+
+
+def test_fixtures_regenerate_identically(tmp_path):
+    written = generate(tmp_path)
+    assert sorted(p.name for p in written) == sorted(p.name for p in DATA.iterdir())
+    for p in written:
+        if p.suffix == ".parquet":  # footer names the pyarrow version: compare content
+            pd.testing.assert_frame_equal(pd.read_parquet(p), pd.read_parquet(DATA / p.name))
+        else:
+            assert filecmp.cmp(p, DATA / p.name, shallow=False), p.name
+
+
+def test_t0_is_aware():
+    assert T0.tzinfo is UTC

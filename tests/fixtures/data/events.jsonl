@@ -1,0 +1,10 @@
+{"attrs": {"size": 1.005644}, "doc_ids": [], "entity": {"scheme": "code", "value": "E1"}, "event_id": "ev_00", "event_time": "2025-01-15T14:00:00Z", "event_type": "announcement"}
+{"attrs": {"size": -0.73599}, "doc_ids": [], "entity": {"scheme": "code", "value": "E2"}, "event_id": "ev_01", "event_time": "2025-02-20T14:00:00Z", "event_type": "meeting"}
+{"attrs": {"size": -0.051229}, "doc_ids": [], "entity": {"scheme": "code", "value": "E3"}, "event_id": "ev_02", "event_time": "2025-03-28T14:00:00Z", "event_type": "announcement"}
+{"attrs": {"size": 0.038955}, "doc_ids": [], "entity": {"scheme": "code", "value": "E1"}, "event_id": "ev_03", "event_time": "2025-05-03T14:00:00Z", "event_type": "meeting"}
+{"attrs": {"size": 1.189665}, "doc_ids": [], "entity": {"scheme": "code", "value": "E2"}, "event_id": "ev_04", "event_time": "2025-06-08T14:00:00Z", "event_type": "announcement"}
+{"attrs": {"size": 0.710558}, "doc_ids": [], "entity": {"scheme": "code", "value": "E3"}, "event_id": "ev_05", "event_time": "2025-07-14T14:00:00Z", "event_type": "meeting"}
+{"attrs": {"size": -1.219278}, "doc_ids": [], "entity": {"scheme": "code", "value": "E1"}, "event_id": "ev_06", "event_time": "2025-08-19T14:00:00Z", "event_type": "announcement"}
+{"attrs": {"size": 0.457608}, "doc_ids": [], "entity": {"scheme": "code", "value": "E2"}, "event_id": "ev_07", "event_time": "2025-09-24T14:00:00Z", "event_type": "meeting"}
+{"attrs": {"size": 0.745089}, "doc_ids": [], "entity": {"scheme": "code", "value": "E3"}, "event_id": "ev_08", "event_time": "2025-10-30T14:00:00Z", "event_type": "announcement"}
+{"attrs": {"size": 2.123806}, "doc_ids": [], "entity": {"scheme": "code", "value": "E1"}, "event_id": "ev_09", "event_time": "2025-12-05T14:00:00Z", "event_type": "meeting"}

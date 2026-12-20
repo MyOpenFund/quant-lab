@@ -1,0 +1,427 @@
+"""File sources: documents (JSONL), series (Parquet or CSV) and events (JSONL or derived from documents).
+
+Readers never drop a malformed row silently. Each row a reader refuses (naive time, ``released_at`` after
+``known_at``, unknown ``date_precision``, missing field, duplicate id) is listed by ``problems()`` as
+``"<code>: <file> <where>: <message>"``, and reads that would include it refuse with that code. The
+shared contract suite reports ``problems()`` as contract failures.
+
+Rows dropped on purpose (exclusion list, imprecise dates without opt-in) are counted by ``dropped()``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import yaml
+
+from quant_lab.data.records import Chunk, Document, EntityRef, Event, KnownAt, chunk_id_for
+from quant_lab.data.series import SeriesFrame
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.knownat import ensure_utc
+from quant_lab.sources.base import SnapshotInput, TableRole
+
+__all__ = ["DATE_PRECISIONS", "FileDocuments", "FileEvents", "FileSeries"]
+
+DATE_PRECISIONS = ("day", "month", "year", "undated", "placeholder")
+DOC_FIELDS = ("doc_id", "entity", "doc_type", "released_at", "known_at", "known_at_kind", "known_at_basis")
+EVENT_FIELDS = ("event_type", "event_id", "entity", "event_time")
+DEFAULT_LICENCE = "unspecified"
+_PARAGRAPH = re.compile(r"\n\s*\n")
+
+
+def _existing(path: str | Path) -> Path:
+    p = Path(path)
+    if not p.is_file():
+        raise QuantLabError("source_not_found", f"no file at {p.name!r}")
+    return p
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _parse_time(value: Any, field: str) -> datetime:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError as e:
+            raise QuantLabError("bad_datetime", f"{field}: cannot read {value!r}") from e
+    if not isinstance(value, datetime):
+        raise QuantLabError("bad_datetime", f"{field}: expected an ISO 8601 time, got {value!r}")
+    return ensure_utc(value, field)
+
+
+def _require(row: dict, fields: Sequence[str]) -> None:
+    missing = [f for f in fields if row.get(f) in (None, "")]
+    if missing:
+        raise QuantLabError("missing_field", f"missing {missing}")
+
+
+def _entity(value: Any) -> EntityRef:
+    if not isinstance(value, dict) or not value.get("scheme") or not value.get("value"):
+        raise QuantLabError("bad_entity", f"entity must be {{scheme, value}}, got {value!r}")
+    return EntityRef(str(value["scheme"]), str(value["value"]))
+
+
+def _read_jsonl(path: Path) -> list[tuple[int, Any]]:
+    """(line number, parsed row or the QuantLabError) for every non-blank line."""
+    rows: list[tuple[int, Any]] = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as e:
+            row = QuantLabError("bad_json", str(e))
+        if not isinstance(row, dict | QuantLabError):
+            row = QuantLabError("bad_json", "a row must be a JSON object")
+        rows.append((n, row))
+    return rows
+
+
+def _problem(e: QuantLabError, where: str) -> str:
+    return f"{e.code}: {where}: {e.message}"
+
+
+def _refuse(problems: list[str], what: str) -> None:
+    if problems:
+        code = problems[0].split(":", 1)[0]
+        raise QuantLabError(code, f"{what} has {len(problems)} refused row(s): " + "; ".join(problems))
+
+
+def _max_time(times: Sequence[datetime]) -> datetime | None:
+    return max(times) if times else None
+
+
+class FileDocuments:
+    """Documents from a JSONL file (spec §5.5), one object per line.
+
+    Fields: ``doc_id``, ``entity`` (``{scheme, value}``), ``doc_type``, ``released_at``, ``known_at``,
+    ``known_at_kind``, ``known_at_basis``, ``text`` or ``parts`` (``{name: text}``), and optionally
+    ``date_precision`` in ``DATE_PRECISIONS`` (``day`` when absent). Other fields go to ``meta``.
+
+    Documents listed in ``exclusions`` (YAML list of ``{doc_id, reason, reference}``) are always dropped;
+    documents whose ``date_precision`` is not ``day`` are dropped unless ``allow_imprecise`` (spec §5.4).
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        exclusions: str | Path | None = None,
+        allow_imprecise: bool = False,
+        *,
+        name: str | None = None,
+        licence: str = DEFAULT_LICENCE,
+    ) -> None:
+        self._path = _existing(path)
+        self._exclusions_path = _existing(exclusions) if exclusions is not None else None
+        self._excluded = self._read_exclusions() if self._exclusions_path else {}
+        self.allow_imprecise = allow_imprecise
+        self.name = name or self._path.stem
+        self.licence = licence
+        self._docs: list[Document] = []
+        self._problems: list[str] = []
+        self._dropped = {"excluded": 0, "imprecise": 0}
+        self._read()
+
+    def _read_exclusions(self) -> dict[str, str]:
+        assert self._exclusions_path is not None
+        entries = yaml.safe_load(self._exclusions_path.read_text(encoding="utf-8")) or []
+        if not isinstance(entries, list):
+            raise QuantLabError(
+                "bad_exclusions", "the exclusion file must be a list of {doc_id, reason, reference}"
+            )
+        out: dict[str, str] = {}
+        for i, e in enumerate(entries):
+            if not isinstance(e, dict) or not str(e.get("doc_id") or "").strip():
+                raise QuantLabError("bad_exclusions", f"entry {i} has no doc_id")
+            if not str(e.get("reason") or "").strip():
+                raise QuantLabError("bad_exclusions", f"entry {i} ({e['doc_id']!r}) has no reason")
+            out[str(e["doc_id"])] = str(e["reason"])
+        return out
+
+    def _read(self) -> None:
+        seen: set[str] = set()
+        for n, row in _read_jsonl(self._path):
+            where = f"{self._path.name} line {n}"
+            if isinstance(row, QuantLabError):
+                self._problems.append(_problem(row, where))
+                continue
+            if str(row.get("doc_id")) in self._excluded:
+                self._dropped["excluded"] += 1
+                continue
+            try:
+                precision = row.get("date_precision") or "day"
+                if precision not in DATE_PRECISIONS:
+                    raise QuantLabError(
+                        "bad_date_precision",
+                        f"date_precision must be one of {DATE_PRECISIONS}, got {precision!r}",
+                    )
+                doc = self._document(row, precision)
+                if doc.doc_id in seen:
+                    raise QuantLabError("duplicate_doc_id", f"doc_id {doc.doc_id!r} appears twice")
+            except QuantLabError as e:
+                self._problems.append(_problem(e, where))
+                continue
+            seen.add(doc.doc_id)
+            if precision != "day" and not self.allow_imprecise:
+                self._dropped["imprecise"] += 1
+                continue
+            self._docs.append(doc)
+
+    @staticmethod
+    def _document(row: dict, precision: str) -> Document:
+        _require(row, DOC_FIELDS)
+        if row.get("parts"):
+            parts = row["parts"]
+            if not isinstance(parts, dict) or not all(isinstance(v, str) for v in parts.values()):
+                raise QuantLabError("bad_parts", "parts must map part names to text")
+            parts = {str(k): v for k, v in parts.items()}
+        elif isinstance(row.get("text"), str) and row["text"]:
+            parts = {"text": row["text"]}
+        else:
+            raise QuantLabError("missing_field", "a document needs text or parts")
+        known = KnownAt(
+            _parse_time(row["known_at"], "known_at"), row["known_at_kind"], str(row["known_at_basis"])
+        )
+        meta = {k: v for k, v in row.items() if k not in (*DOC_FIELDS, "text", "parts", "date_precision")}
+        meta["date_precision"] = precision
+        return Document(
+            doc_id=str(row["doc_id"]),
+            entity=_entity(row["entity"]),
+            doc_type=str(row["doc_type"]),
+            released_at=_parse_time(row["released_at"], "released_at"),
+            known_at=known,
+            parts=parts,
+            meta=meta,
+        )
+
+    def problems(self) -> list[str]:
+        return list(self._problems)
+
+    def dropped(self) -> dict[str, int]:
+        return dict(self._dropped)
+
+    def documents(self) -> list[Document]:
+        _refuse(self._problems, self._path.name)
+        return list(self._docs)
+
+    def chunks(self, doc_ids: Sequence[str] | None = None) -> list[Chunk]:
+        """One chunk per paragraph (blank-line separated) of each part, in document then part order."""
+        docs = self.documents()
+        if doc_ids is not None:
+            wanted = set(doc_ids)
+            unknown = sorted(wanted - {d.doc_id for d in docs})
+            if unknown:
+                raise QuantLabError("unknown_doc_id", f"{self.name}: no document {unknown}")
+            docs = [d for d in docs if d.doc_id in wanted]
+        return [c for d in docs for c in chunk_document(d)]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        out = [
+            SnapshotInput(
+                self._path.name,
+                _sha256(self._path),
+                len(self._docs),
+                _max_time([d.known_at.at for d in self._docs]),
+            )
+        ]
+        if self._exclusions_path is not None:
+            out.append(
+                SnapshotInput(
+                    self._exclusions_path.name, _sha256(self._exclusions_path), len(self._excluded), None
+                )
+            )
+        return out
+
+
+def chunk_document(doc: Document) -> list[Chunk]:
+    out: list[Chunk] = []
+    for part, text in (doc.parts or {}).items():
+        paras = [p.strip() for p in _PARAGRAPH.split(text) if p.strip()]
+        out.extend(
+            Chunk(chunk_id_for(doc.doc_id, part, i, p), doc.doc_id, part, i, p) for i, p in enumerate(paras)
+        )
+    return out
+
+
+class FileSeries:
+    """Series from a Parquet or CSV file holding the ``SeriesFrame`` columns; one table per ``series_id``.
+
+    Every table is an ``observations`` table unless it is a key of ``system_knowledge`` (table -> reason
+    it may be read latest without the clock, spec §5.4).
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        system_knowledge: dict[str, str] | None = None,
+        *,
+        name: str | None = None,
+        licence: str = DEFAULT_LICENCE,
+    ) -> None:
+        self._path = _existing(path)
+        self.name = name or self._path.stem
+        self.licence = licence
+        self._system_knowledge = dict(system_knowledge or {})
+        self._frames: dict[str, SeriesFrame] = {}
+        self._errors: dict[str, QuantLabError] = {}
+        self._problems: list[str] = []
+        self._rows = 0
+        self._read()
+
+    def _load(self) -> pd.DataFrame:
+        suffix = self._path.suffix.lower()
+        if suffix == ".parquet":
+            return pd.read_parquet(self._path)
+        if suffix == ".csv":
+            return pd.read_csv(self._path, dtype=str, keep_default_na=False)
+        raise QuantLabError("bad_format", f"{self._path.name}: expected .parquet or .csv")
+
+    def _read(self) -> None:
+        df = self._load()
+        self._rows = len(df)
+        if "series_id" not in df.columns:
+            self._problems.append(f"missing_column: {self._path.name}: no series_id column")
+            return
+        for sid, group in df.groupby("series_id", sort=True):
+            sid = str(sid)
+            try:
+                g = group.copy()
+                for col in ("observed_at", "known_at"):
+                    if col in g.columns:
+                        g[col] = [_parse_time(v, col) if isinstance(v, str) else v for v in g[col]]
+                self._frames[sid] = SeriesFrame.from_frame(g.reset_index(drop=True))
+            except QuantLabError as e:
+                self._errors[sid] = e
+                self._problems.append(_problem(e, f"{self._path.name} series {sid!r}"))
+
+    def problems(self) -> list[str]:
+        return list(self._problems)
+
+    def series_ids(self) -> list[str]:
+        return sorted([*self._frames, *self._errors])
+
+    def series(self, series_id: str) -> SeriesFrame:
+        if series_id in self._errors:
+            e = self._errors[series_id]
+            raise QuantLabError(e.code, f"{self._path.name} series {series_id!r}: {e.message}")
+        if series_id not in self._frames:
+            raise QuantLabError("unknown_series", f"{self.name}: no series {series_id!r}")
+        return self._frames[series_id]
+
+    def table_roles(self) -> dict[str, TableRole]:
+        return {
+            sid: "system_knowledge" if sid in self._system_knowledge else "observations"
+            for sid in self.series_ids()
+        }
+
+    def system_knowledge_reasons(self) -> dict[str, str]:
+        return dict(self._system_knowledge)
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        times = [t for f in self._frames.values() if (t := f.max_known_at()) is not None]
+        return [SnapshotInput(self._path.name, _sha256(self._path), self._rows, _max_time(times))]
+
+
+class FileEvents:
+    """Events from a JSONL file, or derived from documents.
+
+    JSONL fields: ``event_type``, ``event_id``, ``entity`` (``{scheme, value}``), ``event_time``, optional
+    ``doc_ids`` (list) and ``attrs`` (object). Derived from documents: ``event_type`` = ``doc_type``,
+    ``event_id`` = ``doc_id``, ``event_time`` = ``released_at``, ``doc_ids`` = ``(doc_id,)``.
+    """
+
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        from_documents: FileDocuments | None = None,
+        *,
+        name: str | None = None,
+        licence: str | None = None,
+    ) -> None:
+        if (path is None) == (from_documents is None):
+            raise QuantLabError("bad_config", "FileEvents needs exactly one of path or from_documents")
+        self._path = _existing(path) if path is not None else None
+        self._docs = from_documents
+        if from_documents is not None:
+            self.name = name or f"{from_documents.name}_events"
+            self.licence = licence or from_documents.licence
+        else:
+            assert self._path is not None
+            self.name = name or self._path.stem
+            self.licence = licence or DEFAULT_LICENCE
+        self._events: list[Event] = []
+        self._problems: list[str] = []
+        if self._path is not None:
+            self._read()
+
+    def _read(self) -> None:
+        assert self._path is not None
+        seen: set[tuple[str, str]] = set()
+        for n, row in _read_jsonl(self._path):
+            where = f"{self._path.name} line {n}"
+            try:
+                if isinstance(row, QuantLabError):
+                    raise row
+                _require(row, EVENT_FIELDS)
+                attrs = row.get("attrs") or {}
+                if not isinstance(attrs, dict):
+                    raise QuantLabError("bad_attrs", "attrs must be an object")
+                ev = Event(
+                    event_type=str(row["event_type"]),
+                    event_id=str(row["event_id"]),
+                    entity=_entity(row["entity"]),
+                    event_time=_parse_time(row["event_time"], "event_time"),
+                    doc_ids=tuple(str(x) for x in row.get("doc_ids") or ()),
+                    attrs=attrs,
+                )
+                key = (ev.event_type, ev.event_id)
+                if key in seen:
+                    raise QuantLabError("duplicate_event_id", f"event {key} appears twice")
+            except QuantLabError as e:
+                self._problems.append(_problem(e, where))
+                continue
+            seen.add(key)
+            self._events.append(ev)
+
+    def _all(self) -> list[Event]:
+        if self._docs is not None:
+            return [
+                Event(d.doc_type, d.doc_id, d.entity, d.released_at, (d.doc_id,))
+                for d in self._docs.documents()
+            ]
+        _refuse(self._problems, self._path.name if self._path else self.name)
+        return list(self._events)
+
+    def problems(self) -> list[str]:
+        return self._docs.problems() if self._docs is not None else list(self._problems)
+
+    def event_types(self) -> list[str]:
+        return sorted({e.event_type for e in self._all()})
+
+    def events(self, event_type: str) -> list[Event]:
+        out = [e for e in self._all() if e.event_type == event_type]
+        if not out and event_type not in self.event_types():
+            raise QuantLabError("unknown_event_type", f"{self.name}: no event type {event_type!r}")
+        return sorted(out, key=lambda e: (e.event_time, e.event_id))
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        if self._docs is not None:
+            return self._docs.fingerprint()
+        assert self._path is not None
+        return [
+            SnapshotInput(
+                self._path.name,
+                _sha256(self._path),
+                len(self._events),
+                _max_time([e.event_time for e in self._events]),
+            )
+        ]

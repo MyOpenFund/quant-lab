@@ -37,6 +37,7 @@ packages = ["src/quant_lab"]
 [tool.pytest.ini_options]
 addopts = "--disable-socket -p no:cacheprovider"
 testpaths = ["tests"]
+pythonpath = ["tests"]
 
 [tool.ruff]
 line-length = 110
