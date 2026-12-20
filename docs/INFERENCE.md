@@ -45,20 +45,24 @@ spectra, everything) with:
 
 - every vector replaced by an independent random unit vector (isotropic), stable within a draw for a
   given chunk and new in every draw;
-- every text's tokens replaced by draws with replacement from one fixed unigram pool: the tokens of the
-  documents the study can read at its `as_of`, keyed by (draw, text, position), text lengths kept. A
+- every chunk's tokens replaced by draws with replacement from one fixed unigram pool: the tokens of the
+  documents the study can read at its `as_of`, keyed by (draw, chunk id, position), text lengths kept. A
   within-document shuffle would be a no-op: word counts and TF-IDF ignore order, so the null would equal
   the observed value. The pool is fixed, so word frequencies do not drift over the sample.
 
 The real statistic is compared with the null's distribution: one-sided p = (1 + count of null values at
 least as extreme) / (1 + draws), with its Monte Carlo standard error. Draws are counter-based (a value is
-a hash of the seed, the draw, the chunk or text and the position), so a draw does not depend on the
+a hash of the seed, the draw, the chunk id and the position), so a draw does not depend on the
 number of workers or the order of lookups, and an interrupted run resumes from its checkpoint, which is
 bound to the analysis hash and the data snapshot. A confirmatory run needs at least 200 draws.
 
-Identical texts get identical random tokens within a draw, so two exact duplicates stay at novelty zero
-under the null. Duplication (boilerplate, a repeated paragraph) therefore survives the null; when it
-tracks the outcome, the null is centred away from zero and the dry run's location leg flags the study.
+Each chunk gets independent random tokens, as it gets an independent random vector: chunk ids include
+the document id, so a paragraph repeated verbatim in two documents gets different tokens and verbatim
+duplicates are broken under the null. The null p therefore tests whether the real text, its duplication
+(boilerplate, a repeated paragraph) included, carries signal; real corpora are full of copied text, and a
+null that kept duplicates would leave the copying's own association with the outcome in the null. The
+vocabulary hash recorded in null checkpoints covers this keying, so a checkpoint written under another
+keying is refused.
 
 **Calibration evidence** (the slow tests in `tests/calibration`, fixed seeds): on pure noise, with 1,000
 replications and 200 draws each, the null rejects at a rate inside [3.5 %, 6.5 %] at a 5 % level, both

@@ -168,7 +168,7 @@ def _chunks(ctx: MeasureContext, source: str, doc_id: str) -> list[Chunk]:
 
 
 def _tokens(ctx: MeasureContext, chunks: Sequence[Chunk]) -> list[str]:
-    return [t for c in chunks for t in ctx.tokens(c.text)]
+    return [t for c in chunks for t in ctx.tokens(c.text, c.chunk_id)]
 
 
 def _one_minus_cos(a: np.ndarray, b: np.ndarray) -> float:
@@ -355,7 +355,7 @@ class TfidfNovelty:
             chunks = raw.chunks([d.doc_id for d in docs]) if docs else []
         by_doc: dict[str, set[str]] = {}
         for c in _part_chunks(chunks, ctx.params.get("part")):
-            by_doc.setdefault(c.doc_id, set()).update(ctx.tokens(c.text))
+            by_doc.setdefault(c.doc_id, set()).update(ctx.tokens(c.text, c.chunk_id))
         sets = [s for s in by_doc.values() if s]
         df: Counter = Counter()
         for s in sets:

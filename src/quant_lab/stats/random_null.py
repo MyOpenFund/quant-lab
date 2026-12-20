@@ -13,21 +13,24 @@ tokenizer=default_tokenizer, identity=None, vocabulary=None) -> NullResult``
   and new in every draw. The dimension is ``dim``, or the column count of ``reference(chunk_ids)`` (the
   real lookup, read once on the first call); with neither, a vector lookup is refused with
   ``[missing_param]``;
-- ``tokens(text)``: as many tokens as ``tokenizer(text)`` gives, each drawn i.i.d. with replacement from
-  ``vocabulary``, a fixed unigram pool: a sequence of tokens with their multiplicity, or a mapping from
-  token to a positive integer count (e.g. every token of the documents a study can read at its
+- ``tokens(text, chunk_id)``: as many tokens as ``tokenizer(text)`` gives, each drawn i.i.d. with
+  replacement from ``vocabulary``, a fixed unigram pool: a sequence of tokens with their multiplicity, or a
+  mapping from token to a positive integer count (e.g. every token of the documents a study can read at its
   ``as_of``). The pool is held as its unique tokens in sorted order with cumulative counts; token ``j`` of
-  a text is the unique token whose cumulative interval holds ``floor(u * total)``, with ``u`` a uniform that
-  is a pure function of (draw, text, ``j``). Text lengths are preserved, the content is noise, and
-  identical texts get identical tokens within a draw (so two exact duplicates stay at novelty 0). The
-  pool is the same for every item and draw, so the null's word frequencies are stationary (no vocabulary
-  drift over the sample). A within-text shuffle would leave every bag-of-words measure unchanged, which
-  is why the pool is used. Without ``vocabulary`` a token lookup is refused with ``[missing_param]`` (as
-  a vector lookup without a dimension).
+  a chunk is the unique token whose cumulative interval holds ``floor(u * total)``, with ``u`` a uniform
+  that is a pure function of (draw, ``chunk_id``, ``j``), exactly like the vectors, which are keyed by
+  chunk id. Text lengths are preserved and the content is noise. Each chunk gets independent random
+  tokens: a paragraph repeated verbatim in two documents (two chunk ids, since chunk ids include the
+  document id) gets different tokens, so verbatim duplicates are broken under the null and the null p
+  tests whether the real text, its duplication included, carries signal. A call without a chunk id is
+  refused with ``[missing_param]``. The pool is the same for every item and draw, so the null's word
+  frequencies are stationary (no vocabulary drift over the sample). A within-text shuffle would leave
+  every bag-of-words measure unchanged, which is why the pool is used. Without ``vocabulary`` a token
+  lookup is refused with ``[missing_param]`` (as a vector lookup without a dimension).
 
 The vectors and shuffles are counter-based: a value is a SplitMix64 hash (Steele, Lea and Flood 2014,
 "Fast splittable pseudorandom number generators", OOPSLA) of a key from the draw's ``SeedSequence``
-(``child.spawn(2)``: vectors, tokens), a BLAKE2b hash of the chunk id or text, and the component index,
+(``child.spawn(2)``: vectors, tokens), a BLAKE2b hash of the chunk id, and the component or token index,
 turned into a normal deviate by the inverse normal CDF (vectors) or a pool index (tokens).
 ``random_text_lookups(seed, i, dim=..., vocabulary=...)`` returns draw ``i``'s lookups and generator,
 exactly those a pipeline receives, for a caller that needs one draw outside the null (the dry run). Nothing depends on the order of lookups or on
@@ -43,7 +46,8 @@ The minimum number of draws for confirmatory runs is enforced by the study gate,
 
 **Checkpoint.** With ``checkpoint`` (a path), the file is append-only JSON Lines: a header
 ``{"checkpoint": "quant-lab/null-checkpoint/v1", "seed": s, "dim": d, "identity": id, "vocabulary": h}``
-(``h`` the sha256 of the canonical JSON of the sorted ``[token, count]`` pairs, or null) then one line
+(``h`` the sha256 of the canonical JSON of ``{"key": TOKEN_KEY, "pool": <sorted [token, count] pairs>}``,
+or null; a checkpoint from a text-keyed version has another ``h`` and is refused) then one line
 ``{"draw": i, "value": v}`` per finished draw (NaN as ``null``), flushed as each draw ends. ``identity``
 (optional string) names what produced the values, e.g. the hash of the analysis (pipeline, data,
 embeddings); ``dim`` is the ``dim`` argument; when the dimension comes from the reference lookup, it is
@@ -84,6 +88,8 @@ from quant_lab.stats._common import check_direction, check_int, json_safe, mc_se
 __all__ = ["NullResult", "random_text_lookups", "random_text_null"]
 
 CHECKPOINT_SCHEMA = "quant-lab/null-checkpoint/v1"
+TOKEN_KEY = "draw,chunk_id,position"
+"""What a random token is keyed by (hashed into the vocabulary digest of checkpoints)."""
 
 Pipeline = Callable[[VectorLookup, TokenLookup, np.random.Generator], float]
 
@@ -208,9 +214,12 @@ class _Pool:
         return int(self.cumulative[-1])
 
     def digest(self) -> str:
+        """sha256 of ``{"key": TOKEN_KEY, "pool": [[token, count], ...]}``: the key scheme is hashed with the
+        pool, so a checkpoint written under another keying of the random tokens is refused."""
         counts = np.diff(np.concatenate([[0], self.cumulative]))
         pairs = [[t, int(c)] for t, c in zip(self.tokens, counts, strict=True)]
-        return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
+        body = {"key": TOKEN_KEY, "pool": pairs}
+        return hashlib.sha256(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _check_vocabulary(vocabulary: Sequence[str] | Mapping[str, int] | None) -> _Pool | None:
@@ -245,15 +254,19 @@ def _vocabulary_hash(pool: _Pool | None) -> str | None:
 
 
 def _token_lookup(key: int, tokenizer: TokenLookup, pool: _Pool | None) -> TokenLookup:
-    def lookup(text: str) -> list[str]:
+    def lookup(text: str, chunk_id: str | None = None) -> list[str]:
         if pool is None:
             raise QuantLabError(
                 "missing_param", "the pipeline reads tokens: pass a vocabulary (the unigram pool) to the null"
             )
+        if not (isinstance(chunk_id, str) and chunk_id):
+            raise QuantLabError(
+                "missing_param", "random tokens are keyed by chunk id: call tokens(text, chunk_id)"
+            )
         n = len(list(tokenizer(text)))
         if n == 0:
             return []
-        k = np.minimum((_uniforms(key, [text], n)[0] * pool.total).astype(np.int64), pool.total - 1)
+        k = np.minimum((_uniforms(key, [chunk_id], n)[0] * pool.total).astype(np.int64), pool.total - 1)
         idx = np.searchsorted(pool.cumulative, k, side="right")
         return [pool.tokens[i] for i in idx]
 

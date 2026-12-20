@@ -570,9 +570,16 @@ def test_vectors_are_substitutable():
 
 def test_tokens_are_substitutable():
     view = PointInTimeView(CAT_TEXT, T0)
-    c = make_context(view, ITEM, {**SOURCES, "part": "text"}, tokens=lambda text: ["same"])
+    seen = []
+
+    def tokens(text, chunk_id):
+        seen.append(chunk_id)
+        return ["same"]
+
+    c = make_context(view, ITEM, {**SOURCES, "part": "text"}, tokens=tokens)
     assert compute("novelty.terms", c) == pytest.approx(0.0)
     assert compute("novelty.tfidf", c) == pytest.approx(0.0)
+    assert seen and all(isinstance(cid, str) and cid for cid in seen)  # measures pass the chunk id
 
 
 def test_context_is_a_plain_record():

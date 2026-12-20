@@ -779,7 +779,7 @@ def _within_view_fit(ctx, source, item, ref, doc_type, scope):
     chunks = ctx.view.chunks(source, [d.doc_id for d in docs]) if docs else []
     by_doc: dict[str, set[str]] = {}
     for c in _part_chunks(chunks, ctx.params.get("part")):
-        by_doc.setdefault(c.doc_id, set()).update(ctx.tokens(c.text))
+        by_doc.setdefault(c.doc_id, set()).update(ctx.tokens(c.text, c.chunk_id))
     sets = [x for x in by_doc.values() if x]
     df: Counter = Counter()
     for x in sets:

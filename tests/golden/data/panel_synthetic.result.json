@@ -1,7 +1,7 @@
 {
   "schema": "quant-lab/result/v1",
-  "run_id": "f102539c213e45eb9e4cefef374fd17d",
-  "created_at": "2026-12-20T11:48:29.298736+00:00",
+  "run_id": "fc1e070b97b94a538cd2b764f8cf5dbe",
+  "created_at": "2026-12-20T12:03:09.156545+00:00",
   "label": "confirmatory",
   "study": {
     "id": "panel-synthetic",
@@ -25,13 +25,13 @@
     "study_paths": [
       "study.yaml"
     ],
-    "commit_sha": "a1451a3dd81366b54ad1df6374e005e18b101988",
+    "commit_sha": "8d944b45595ddc784f30c8a9b67924b8936db5a0",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "remote_branch": "origin/main",
-    "snapshot_id": "fa74c5b0bb9b0660feda9bd16ab53eddb559ab37b12620b2f8102cba53718958",
-    "snapshot_created_at": "2026-12-20T11:48:02.424510+00:00",
+    "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
+    "snapshot_created_at": "2026-12-20T12:02:42.629350+00:00",
     "dryrun_path": "dryrun/dryrun.json",
-    "dryrun_hash": "9b7a2e9e34a7182a68df563dee7ea9bd5636d6a18782593fcf85cc3725dcf374",
+    "dryrun_hash": "faef2b64fa49a5a014a64584878dcc6560df1b305670ff668a11de9637bbdb28",
     "null_draws": 200,
     "prospective": {
       "enabled": false
@@ -40,25 +40,25 @@
     "limits": "the gate proves ordering, not ignorance; only prospective arms are unforgeable"
   },
   "snapshot": {
-    "snapshot_id": "fa74c5b0bb9b0660feda9bd16ab53eddb559ab37b12620b2f8102cba53718958",
+    "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
     "inputs": [
       {
         "name": "ev/events.jsonl",
-        "sha256": "b6616d055d882741f122b7413d498ae511b601dd8880ec6373a7aca9bf9dbfaf",
+        "sha256": "4a6d0d7af3d03740132d55400bbb63dedfac659285a545f89d97d5239a6df959",
         "rows": 160,
-        "max_known_at": "2024-06-23T19:00:00+00:00"
+        "max_known_at": "2024-06-23T16:00:00+00:00"
       },
       {
         "name": "mkt/series.csv",
-        "sha256": "50dc6db8222007a2e143a0e6e316784bd497757975b947a67f09f75bbfad779a",
+        "sha256": "0c65d8b618d53ca462b9e30555c38b008db296cd0cbf1d9b8a751470c9e4fe3d",
         "rows": 5240,
         "max_known_at": "2024-12-31T22:00:00+00:00"
       },
       {
         "name": "text/documents.jsonl",
-        "sha256": "a7b843103a439bc7338d1a032542bd43b4b7d281c258f38bfe25b8864cf7ed7a",
+        "sha256": "7f9736069e0c45ffea0556205ef954153d8e3f4baba8408d13230a266b5eea6f",
         "rows": 160,
-        "max_known_at": "2024-06-23T19:00:00+00:00"
+        "max_known_at": "2024-06-23T16:00:00+00:00"
       }
     ]
   },
@@ -123,30 +123,30 @@
     },
     "dropped_ids": {
       "measure_nan": [
-        "E08_00",
-        "E07_00",
-        "E10_00",
         "E03_00",
+        "E05_00",
         "E01_00",
         "E02_00",
-        "E05_00",
-        "E06_00",
+        "E09_00",
+        "E08_00",
         "E04_00",
-        "E09_00"
+        "E07_00",
+        "E10_00",
+        "E06_00"
       ]
     },
     "dropped_by_column": {
       "terms": [
-        "E08_00",
-        "E07_00",
-        "E10_00",
         "E03_00",
+        "E05_00",
         "E01_00",
         "E02_00",
-        "E05_00",
-        "E06_00",
+        "E09_00",
+        "E08_00",
         "E04_00",
-        "E09_00"
+        "E07_00",
+        "E10_00",
+        "E06_00"
       ]
     },
     "ex_post_metadata": [],
@@ -190,7 +190,7 @@
       },
       "n_events_read": 160,
       "n_events_in_sample": 160,
-      "first_event": "2023-03-05",
+      "first_event": "2023-03-03",
       "last_event": "2024-06-23",
       "years": [
         2023,
@@ -214,17 +214,17 @@
       "primary": true,
       "n": 15,
       "estimate_statistic": "mean_period_slope",
-      "estimate": 0.5316876077851689,
-      "p_analytic": 4.4207161614034583e-10,
+      "estimate": 0.4025720620842573,
+      "p_analytic": 2.437007537596908e-9,
       "analytic": {
         "slopes": {
-          "terms": 0.5316876077851689
+          "terms": 0.4025720620842573
         },
         "ts": {
-          "terms": 15.160464552359022
+          "terms": 13.314332960528278
         },
         "ps": {
-          "terms": 4.4207161614034583e-10
+          "terms": 2.437007537596908e-9
         },
         "p_dist": "t",
         "periods": 15,
@@ -237,63 +237,63 @@
         "period_slopes": [
           {
             "period": "2023-04",
-            "terms": 0.06666666666666674
+            "terms": 0.16363636363636366
           },
           {
             "period": "2023-05",
-            "terms": 0.6969696969696971
+            "terms": 0.41818181818181854
           },
           {
             "period": "2023-06",
-            "terms": 0.5636363636363637
+            "terms": 0.47878787878787876
           },
           {
             "period": "2023-07",
-            "terms": 0.23636363636363625
+            "terms": 0.09090909090909088
           },
           {
             "period": "2023-08",
-            "terms": 0.8424242424242425
+            "terms": 0.3658536585365855
           },
           {
             "period": "2023-09",
-            "terms": 0.7621951219512195
+            "terms": 0.5393939393939395
           },
           {
             "period": "2023-10",
-            "terms": 0.575757575757576
+            "terms": 0.5757575757575759
           },
           {
             "period": "2023-11",
-            "terms": 0.16463414634146345
+            "terms": 0.24848484848484836
           },
           {
             "period": "2023-12",
-            "terms": 0.612121212121212
+            "terms": 0.6121212121212121
           },
           {
             "period": "2024-01",
-            "terms": 0.11515151515151517
+            "terms": 0.2606060606060604
           },
           {
             "period": "2024-02",
-            "terms": 0.7090909090909095
+            "terms": 0.20000000000000018
           },
           {
             "period": "2024-03",
-            "terms": 0.8181818181818183
+            "terms": 0.6484848484848484
           },
           {
             "period": "2024-04",
-            "terms": 0.6484848484848487
+            "terms": 0.503030303030303
           },
           {
             "period": "2024-05",
-            "terms": 0.5515151515151516
+            "terms": 0.527272727272727
           },
           {
             "period": "2024-06",
-            "terms": 0.6121212121212121
+            "terms": 0.40606060606060607
           }
         ]
       },
@@ -314,7 +314,7 @@
       "p_fl": 0.001996007984031936,
       "p_fl_statistic": "rank_coefficient",
       "freedman_lane": {
-        "observed": 0.5317428224828146,
+        "observed": 0.40258690379951484,
         "p_one_sided": 0.001996007984031936,
         "mc_se": 0.001996007984031936,
         "direction": "positive",
@@ -360,17 +360,17 @@
       "primary": false,
       "n": 15,
       "estimate_statistic": "mean_period_slope",
-      "estimate": 0.06261394432126141,
-      "p_analytic": 0.08113726519961008,
+      "estimate": -0.007292436560729221,
+      "p_analytic": 0.91199043720149,
       "analytic": {
         "slopes": {
-          "terms": 0.06261394432126141
+          "terms": -0.007292436560729221
         },
         "ts": {
-          "terms": 1.8796008293428053
+          "terms": -0.11254329660526997
         },
         "ps": {
-          "terms": 0.08113726519961008
+          "terms": 0.91199043720149
         },
         "p_dist": "t",
         "periods": 15,
@@ -383,86 +383,86 @@
         "period_slopes": [
           {
             "period": "2023-04",
-            "terms": 0.381818181818182
+            "terms": 0.5515151515151517
           },
           {
             "period": "2023-05",
-            "terms": -0.11515151515151519
+            "terms": -0.05454545454545464
           },
           {
             "period": "2023-06",
-            "terms": -0.03030303030303029
+            "terms": 0.042424242424242455
           },
           {
             "period": "2023-07",
-            "terms": 0.27272727272727265
+            "terms": -0.1030303030303031
           },
           {
             "period": "2023-08",
-            "terms": -0.515151515151515
+            "terms": -0.048780487804878064
           },
           {
             "period": "2023-09",
-            "terms": 0.20731707317073161
+            "terms": -0.2727272727272727
           },
           {
             "period": "2023-10",
-            "terms": -0.3939393939393941
+            "terms": 0.17575757575757583
           },
           {
             "period": "2023-11",
-            "terms": 0.7621951219512195
+            "terms": -0.6727272727272725
           },
           {
             "period": "2023-12",
-            "terms": 0.030303030303030196
+            "terms": 0.13939393939393935
           },
           {
             "period": "2024-01",
-            "terms": -0.1757575757575757
+            "terms": -0.11515151515151514
           },
           {
             "period": "2024-02",
-            "terms": 0.3696969696969698
+            "terms": -0.15151515151515166
           },
           {
             "period": "2024-03",
-            "terms": 0.00606060606060602
+            "terms": -0.01818181818181822
           },
           {
             "period": "2024-04",
-            "terms": -0.1636363636363638
+            "terms": -0.07878787878787873
           },
           {
             "period": "2024-05",
-            "terms": 0.3939393939393941
+            "terms": 0.2848484848484848
           },
           {
             "period": "2024-06",
-            "terms": -0.09090909090909086
+            "terms": 0.21212121212121215
           }
         ]
       },
       "analytic_p_oversized": true,
       "lags_used": 6,
       "p_dist": "t",
-      "p_null": 0.20398009950248755,
+      "p_null": 0.46766169154228854,
       "null_draws": 200,
-      "null_mc_se": 0.028493176245326074,
+      "null_mc_se": 0.03528131472933611,
       "null": {
         "method": "random_text",
         "n_draws": 200,
         "n_nan": 0,
         "seed": 7304297338802266296,
-        "mc_se": 0.028493176245326074,
-        "p_one_sided": 0.20398009950248755
+        "mc_se": 0.03528131472933611,
+        "p_one_sided": 0.46766169154228854
       },
-      "p_fl": 0.24550898203592814,
+      "p_fl": 0.49700598802395207,
       "p_fl_statistic": "rank_coefficient",
       "freedman_lane": {
-        "observed": 0.062272543469470296,
-        "p_one_sided": 0.24550898203592814,
-        "mc_se": 0.01924756201577802,
+        "observed": -0.0072756669361358,
+        "p_one_sided": 0.49700598802395207,
+        "mc_se": 0.02236027888432017,
         "direction": "positive",
         "method": "freedman_lane",
         "n_draws": 500,
@@ -495,7 +495,7 @@
   },
   "dryrun_ref": {
     "path": "dryrun/dryrun.json",
-    "sha256": "9b7a2e9e34a7182a68df563dee7ea9bd5636d6a18782593fcf85cc3725dcf374",
+    "sha256": "faef2b64fa49a5a014a64584878dcc6560df1b305670ff668a11de9637bbdb28",
     "verdict": "clean",
     "analysis_hash": "6b1e65c5d549521992fbfb6ee45b837c4783d67c4601614009ce35c9375258d1",
     "prereg_hash": "4825823cb95916a19d5cfb57664993ffe5aeaeeaa4e7c761a8cfdbeb86a27b07",
@@ -514,8 +514,8 @@
     "seed": 7,
     "expected_n": 150,
     "failing": [],
-    "snapshot_id": "fa74c5b0bb9b0660feda9bd16ab53eddb559ab37b12620b2f8102cba53718958",
-    "created_at": "2026-12-20T11:48:02.340448+00:00"
+    "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
+    "created_at": "2026-12-20T12:02:42.543654+00:00"
   },
   "warnings": [
     {

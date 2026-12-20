@@ -83,9 +83,6 @@ def generate(out: Path, seed: int = SEED) -> None:
             s = float(rng.uniform(0.05, 1.0))
             if m:
                 replace = rng.random(len(words)) < s
-                for half in (0, WORDS_PER_PARAGRAPH):  # no paragraph repeats the previous one verbatim
-                    if not replace[half : half + WORDS_PER_PARAGRAPH].any():
-                        replace[half + int(rng.integers(WORDS_PER_PARAGRAPH))] = True
                 words = [str(rng.choice(vocab)) if r else w for w, r in zip(words, replace, strict=True)]
             text = (
                 " ".join(words[:WORDS_PER_PARAGRAPH]) + ".\n\n" + " ".join(words[WORDS_PER_PARAGRAPH:]) + "."

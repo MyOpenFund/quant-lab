@@ -28,7 +28,7 @@ VOCAB = ("alpha", "beta", "gamma", "delta", "alpha")
 
 def PIPE(vectors, tokens, rng):
     """A pipeline that reads only the token lookup and the draw's rng."""
-    return float(rng.normal()) + 0.01 * len(tokens("alpha beta gamma delta"))
+    return float(rng.normal()) + 0.01 * len(tokens("alpha beta gamma delta", "c0"))
 
 
 def VEC_PIPE(vectors, tokens, rng):
@@ -237,9 +237,12 @@ def test_random_tokens_are_unigram_draws_with_lengths_kept():
     out = []
 
     def pipe(vectors, tokens, rng):
-        a, b = tokens(text), tokens(text)
-        assert a == b and len(a) == 10 and set(a) <= set(pool)  # same text, same tokens within a draw
-        assert tokens("Short, text.") != [] and len(tokens("Short, text.")) == 2 and tokens("...") == []
+        a, b = tokens(text, "d1:c0"), tokens(text, "d1:c0")
+        assert a == b and len(a) == 10 and set(a) <= set(pool)  # same chunk, same tokens within a draw
+        assert tokens(text, "d2:c0") != a  # the same text in another chunk gets independent tokens
+        assert len(tokens("Short, text.", "s")) == 2 and tokens("...", "e") == []
+        with pytest.raises(QuantLabError, match=r"^\[missing_param\]"):
+            tokens(text)  # random tokens are keyed by chunk id
         out.append(a)
         return 0.0
 
@@ -254,9 +257,9 @@ def test_random_tokens_follow_the_pool_frequencies_and_are_order_free():
     counts = []
 
     def pipe(vectors, tokens, rng):
-        later = tokens("w " * 400)
-        first = tokens("x y")
-        assert tokens("x y") == first  # order of calls does not matter
+        later = tokens("w " * 400, "long")
+        first = tokens("x y", "short")
+        assert tokens("x y", "short") == first  # order of calls does not matter
         counts.append(later.count("a") / len(later))
         return 0.0
 
@@ -281,7 +284,7 @@ def test_lookup_factory_gives_the_draws_lookups():
 
     def pipe(vectors, tokens, rng):
         seen.setdefault("v", []).append(vectors(["c1", "c2"]).tolist())
-        seen.setdefault("t", []).append(tokens("one two three"))
+        seen.setdefault("t", []).append(tokens("one two three", "c1"))
         seen.setdefault("r", []).append(float(rng.random()))
         return 0.0
 
@@ -289,7 +292,7 @@ def test_lookup_factory_gives_the_draws_lookups():
     for i in range(3):
         v, t, r = random_text_lookups(9, i, dim=4, vocabulary=VOCAB)
         assert v(["c1", "c2"]).tolist() == seen["v"][i]
-        assert t("one two three") == seen["t"][i]
+        assert t("one two three", "c1") == seen["t"][i]
         assert float(r.random()) == seen["r"][i]
 
 
@@ -539,7 +542,7 @@ def test_vocabulary_as_counts_is_the_same_pool():
     _, s_t, _ = random_text_lookups(4, 2, vocabulary=seq)
     _, m_t, _ = random_text_lookups(4, 2, vocabulary=counts)
     text = "w " * 50
-    assert s_t(text) == m_t(text)
+    assert s_t(text, "c") == m_t(text, "c")
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
         random_text_lookups(4, 2, vocabulary={"a": 0})
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
@@ -551,3 +554,29 @@ def test_checkpoint_vocabulary_hash_ignores_pool_order(tmp_path):
     a = random_text_null(PIPE, n_draws=2, seed=1, checkpoint=path, vocabulary=("x", "y", "x"))
     b = random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path, vocabulary={"y": 1, "x": 2})
     assert b.values[:2].tolist() == a.values.tolist()
+
+
+def test_a_text_keyed_checkpoint_is_refused(tmp_path):
+    """Checkpoints written when random tokens were keyed by the text carry the bare pool hash: refused."""
+    import hashlib
+    import json
+
+    path = tmp_path / "n.jsonl"
+    random_text_null(PIPE, n_draws=2, seed=1, checkpoint=path, vocabulary=VOCAB)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    pairs = [["alpha", 2], ["beta", 1], ["delta", 1], ["gamma", 1]]
+    old = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert header["vocabulary"] != old
+    header["vocabulary"] = old
+    path.write_text("\n".join([json.dumps(header), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(QuantLabError, match=r"^\[checkpoint_mismatch\]"):
+        random_text_null(PIPE, n_draws=3, seed=1, checkpoint=path, vocabulary=VOCAB)
+
+
+def test_verbatim_duplicates_are_broken_by_the_term_null():
+    """Two chunks with the same text get independent random tokens, as they get independent vectors."""
+    _, tokens, _ = random_text_lookups(5, 0, vocabulary=("a", "b", "c", "d"))
+    text = "one two three four five six seven eight"
+    assert tokens(text, "doc1:p0") != tokens(text, "doc2:p0")
+    assert tokens(text, "doc1:p0") == tokens("other words of the same length here ok", "doc1:p0")

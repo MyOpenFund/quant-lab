@@ -24,7 +24,7 @@
 5. **Random-text null** (``null_draws``): the test's measure and its measure controls are recomputed on
    every kept row with random vectors and random tokens (a fresh view per draw), then the same
    estimator. Random tokens are i.i.d. draws from a unigram pool: every token of the documents visible at
-   ``as_of`` in the text sources of the recomputed columns (``_Run.vocabulary``), text lengths kept; ``p_null`` is one-sided in the test's direction with its Monte Carlo SE. Seeds: per test,
+   ``as_of`` in the text sources of the recomputed columns (``_Run.vocabulary``), keyed by chunk id (verbatim duplicates broken), text lengths kept; ``p_null`` is one-sided in the test's direction with its Monte Carlo SE. Seeds: per test,
    ``SeedSequence(root, spawn_key=(k, 0))`` (null) and ``(k, 1)`` (Freedman–Lane) with ``k`` the first
    four bytes of the sha256 of the test id, i.e. ``SeedSequence(root).spawn`` keyed by the test id
    (stable whatever the other tests). Checkpoint: ``out_dir/null/<test id>.jsonl`` with the identity
