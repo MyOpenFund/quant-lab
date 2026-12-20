@@ -217,9 +217,55 @@ def test_fixed_rule_uses_tau_and_mutual_knn_has_no_threshold():
     np.testing.assert_array_equal(h.W, knn_graph(h.C, 5, mutual=True))
 
 
-def test_mutual_knn_k_not_below_n_is_coded():
-    with pytest.raises(QuantLabError, match=r"^\[knn_k_too_large\]"):
-        build_graph(rand_unit(5), GraphRule("mutual_knn", k=5))
+@pytest.mark.parametrize("n, skipped", [(2, True), (5, True), (10, True), (11, True), (12, False)])
+def test_mutual_knn_on_small_graphs_is_one_policy(n, skipped):
+    # k >= n - 1 (or n < 3): the rule is not applied, edgeless degenerate graph, never an error or a clipped k
+    g = build_graph(rand_unit(n), GraphRule("mutual_knn", k=10))
+    assert g.summary["rule_skipped"] is skipped
+    if skipped:
+        assert not g.W.any() and g.threshold_used is None and g.summary["graph_degenerate"] is True
+    else:
+        np.testing.assert_array_equal(g.W, knn_graph(g.C, 10, mutual=True))
+
+
+def test_graph_degenerate_means_fewer_than_three_non_isolated_nodes():
+    allisolated = build_graph(rand_unit(50), GraphRule("fixed", tau=0.99))
+    assert allisolated.summary["isolates"] == 50
+    assert allisolated.summary["graph_degenerate"] is True and allisolated.summary["rule_skipped"] is False
+    # one edge: two non-isolated nodes, still degenerate; two disjoint edges: four, not degenerate
+    pair = np.array([[1.0, 0, 0, 0], [0.99, 0.1, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]])
+    assert build_graph(pair, GraphRule("fixed", tau=0.9, centring="none")).summary["graph_degenerate"] is True
+    two = np.array([[1.0, 0, 0], [0.99, 0.1, 0], [0, 0, 1.0], [0, 0.1, 0.99], [0, 1.0, 0]])
+    assert build_graph(two, GraphRule("fixed", tau=0.9, centring="none")).summary["graph_degenerate"] is False
+
+
+def test_raw_threshold_and_clipping_are_disclosed():
+    V = rand_unit(60)
+    low = build_graph(V, GraphRule("quantile", q=0.1, centring="none"))
+    assert low.summary["raw_threshold"] < 0 and low.threshold_used == 0.0
+    assert low.summary["threshold_clipped"] is True
+    high = build_graph(V, GraphRule("quantile", q=0.97))
+    assert high.summary["raw_threshold"] == pytest.approx(high.threshold_used)
+    assert high.summary["threshold_clipped"] is False
+    fixed = build_graph(V, GraphRule("fixed", tau=0.3)).summary
+    assert (fixed["raw_threshold"], fixed["threshold_clipped"]) == (0.3, False)
+    knn = build_graph(V, GraphRule("mutual_knn", k=5)).summary
+    assert (knn["raw_threshold"], knn["threshold_clipped"]) == (None, False)
+
+
+def test_unrelated_warnings_are_re_emitted_and_do_not_mark_a_centring_fallback(monkeypatch):
+    import quant_lab.graph.build as build_mod
+
+    real = build_mod.normalize_embeddings
+
+    def noisy(V, **kw):
+        warnings.warn("overflow encountered somewhere", RuntimeWarning, stacklevel=1)
+        return real(V, **kw)
+
+    monkeypatch.setattr(build_mod, "normalize_embeddings", noisy)
+    with pytest.warns(RuntimeWarning, match="overflow encountered"):
+        g = build_graph(rand_unit(30), GraphRule("quantile", q=0.9))
+    assert g.summary["centring_fallback"] is False and g.summary["centring_applied"] == "mean"
 
 
 def test_isolates_count_as_components():
@@ -259,6 +305,7 @@ def test_fewer_than_three_nodes_gives_edgeless_degenerate_graph(n, rule):
     assert g.W.shape == (n, n) and not g.W.any()
     assert g.threshold_used is None
     assert g.summary["graph_degenerate"] is True and g.summary["n"] == n
+    assert g.summary["rule_skipped"] is True
     assert g.summary["components"] == n and g.summary["isolates"] == n
 
 
@@ -269,10 +316,13 @@ def test_identical_vectors_give_a_defined_graph_and_disclose_the_centring_fallba
         g = build_graph(V, GraphRule("quantile", q=0.9))
         a = build_graph(V, GraphRule("adaptive_cogmaps"))
     assert g.summary["centring_fallback"] is True
+    assert (g.summary["centring"], g.summary["centring_applied"]) == ("mean", "none")
+    assert g.summary["threshold_clipped"] is True  # all cosines are 1, clipped to 1 - 1e-12
     assert g.summary["components"] == 1 and g.summary["edges"] == 45
     assert a.summary["rule_fallback"] is True and a.summary["components"] == 1
     plain = build_graph(rand_unit(30), GraphRule("quantile", q=0.9))
     assert plain.summary["centring_fallback"] is False and plain.summary["graph_degenerate"] is False
+    assert plain.summary["centring_applied"] == "mean"
 
 
 def test_vectors_are_not_mutated():
@@ -295,6 +345,30 @@ def test_adaptive_skips_quantiles_below_the_floor(monkeypatch):
     g = build_graph(three_clusters(), GraphRule("adaptive_cogmaps"))
     assert g.summary["adaptive_quantile"] == 0.94
     assert g.threshold_used == pytest.approx(np.quantile(offdiag(g.C), 0.94))
+
+
+def chain_and_pairs(delta=0.05, gap=3.5, seg=17, dim=16, seed=0):
+    """Three arcs of 17 points (spacing delta) separated by gaps of 3.5 delta, plus two tight groups of 4.
+
+    Uncentred, the 0.88 and 0.90 quantile thresholds are above the floor but link the arcs into one
+    component of 51 / 59 > 85 %; at 0.92 the arcs separate (5 components of >= 2 nodes): accepted.
+    """
+    rng = np.random.default_rng(seed)
+    angles = np.concatenate([np.arange(seg) * delta + s * (seg - 1 + gap) * delta for s in range(3)])
+    arc = np.zeros((len(angles), dim))
+    arc[:, 0], arc[:, 1] = np.cos(angles), np.sin(angles)
+    groups = [np.eye(dim)[c] + 0.01 * rng.normal(size=(4, dim)) for c in (2, 3)]
+    return np.vstack([arc, *groups])
+
+
+def test_adaptive_skips_a_candidate_above_the_floor_that_fails_the_structure_test():
+    V = chain_and_pairs()
+    first = build_graph(V, GraphRule("quantile", q=0.88, centring="none")).summary
+    assert first["threshold_used"] >= ADAPTIVE_FLOOR and first["giant_share"] > ADAPTIVE_MAX_SHARE
+    g = build_graph(V, GraphRule("adaptive_cogmaps", centring="none"))
+    assert g.summary["adaptive_quantile"] == 0.92 and g.summary["rule_fallback"] is False
+    assert g.threshold_used == pytest.approx(np.quantile(offdiag(g.C), 0.92))
+    assert g.summary["largest_component"] == 17 and g.summary["components"] == 5
 
 
 def _blocks(*sizes):
@@ -368,7 +442,13 @@ def test_rowwise_subset_of_rows():
 @pytest.mark.parametrize(
     "C, k, rows, code",
     [
-        (np.eye(3), 3, [0], "bad_rule"),
+        (np.eye(3), 3, [0], "knn_k_too_large"),
+        (np.eye(3), True, [0], "bad_rule"),
+        (np.eye(3), 1, ["a"], "bad_rows"),
+        (np.eye(3), 1, [None], "bad_rows"),
+        (np.eye(3), 1, [1.7], "bad_rows"),
+        (np.eye(3), 1, [True], "bad_rows"),
+        (np.eye(3), 1, 5, "bad_rows"),
         (np.eye(3), 0, [0], "bad_rule"),
         (np.ones((2, 3)), 1, [0], "bad_matrix"),
         (np.array([[1.0, np.nan], [np.nan, 1.0]]), 1, [0], "bad_matrix"),
@@ -405,7 +485,44 @@ def test_compare_rules_jaccard_is_one_for_a_rule_stable_under_subsampling():
     df = compare_rules(
         [rand_unit(60)], [GraphRule("fixed", tau=0.4, centring="none")], rng=np.random.default_rng(1), B=4
     )
-    assert df["edge_jaccard"].iloc[0] == 1.0
+    assert df["edge_jaccard"].iloc[0] == 1.0 and df["jaccard_nan"].iloc[0] == 0
+
+
+def test_compare_rules_edgeless_graphs_are_nan_not_perfectly_stable():
+    df = compare_rules([rand_unit(40)], [GraphRule("fixed", tau=0.99)], rng=np.random.default_rng(1), B=4)
+    assert np.isnan(df["edge_jaccard"].iloc[0]) and df["jaccard_nan"].iloc[0] == 4
+
+
+def test_compare_rules_small_set_with_large_k_runs_through():
+    # n = 12, k = 10: the full graph is built, every subsample of 10 nodes is skipped (edgeless)
+    df = compare_rules([rand_unit(12)], [GraphRule("mutual_knn", k=10)], rng=np.random.default_rng(2), B=5)
+    row = df.iloc[0]
+    assert row["jaccard_nan"] + (row["edge_jaccard"] == 0.0) >= 1
+    assert np.isnan(row["edge_jaccard"]) or row["edge_jaccard"] == 0.0
+
+
+def test_compare_rules_reports_fallbacks():
+    same = np.tile(np.array([1.0, 2.0, 3.0]), (20, 1))
+    df = compare_rules(
+        [same, rand_unit(60)],
+        [GraphRule("quantile", q=0.9), GraphRule("adaptive_cogmaps")],
+        rng=np.random.default_rng(4),
+        B=3,
+    )
+    first = df[df["set_index"] == 0]
+    assert (first["centring_applied"] == "none").all() and (first["subsample_centring_fallbacks"] == 3).all()
+    second = df[df["set_index"] == 1]
+    assert (second["centring_applied"] == "mean").all() and (
+        second["subsample_centring_fallbacks"] == 0
+    ).all()
+    adaptive = df[(df.rule == "adaptive_cogmaps")]
+    assert (adaptive["subsample_rule_fallbacks"] == 3).all()  # identical points and an isotropic sphere
+
+
+def test_compare_rules_accepts_a_3d_array_of_sets():
+    stack = np.stack([rand_unit(30, seed=1), rand_unit(30, seed=2)])
+    df = compare_rules(stack, [GraphRule("quantile", q=0.9)], rng=np.random.default_rng(0), B=2)
+    assert list(df["set_index"]) == [0, 1]
 
 
 def test_compare_rules_is_reproducible_with_the_same_seed():
@@ -419,6 +536,8 @@ def test_compare_rules_is_reproducible_with_the_same_seed():
     "kwargs",
     [
         {"vector_sets": []},
+        {"vector_sets": 5},
+        {"rules": GraphRule("quantile", q=0.9)},
         {"rules": []},
         {"rules": ["quantile"]},
         {"B": 0},
