@@ -14,10 +14,13 @@ class QuantLabError(Exception):
 
 
 class LookAheadError(QuantLabError):
-    """A read would have used information not yet known at the requested date."""
+    """A read would have used information not yet known at the requested date.
 
-    def __init__(self, message: str) -> None:
-        super().__init__("lookahead", message)
+    The code is ``lookahead`` unless a more precise one is given (e.g. ``unserved_chunk``).
+    """
+
+    def __init__(self, message: str, code: str = "lookahead") -> None:
+        super().__init__(code, message)
 
     def __reduce__(self):
-        return (type(self), (self.message,))
+        return (type(self), (self.message, self.code))
