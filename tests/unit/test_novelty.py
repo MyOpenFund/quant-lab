@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import re
 from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
@@ -29,6 +30,8 @@ from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.files import FileDocuments, FileVectors, chunk_document
 from quant_lab.sources.registry import Catalog
 
+# internal document ids ("spec §5.7", "lesson L10") never belong in a public citation
+INTERNAL_ID = re.compile(r"\bspec\b|§|\blesson\b", re.IGNORECASE)
 DIM = 4
 CARD = EncoderCard(
     model_id="test/encoder",
@@ -184,7 +187,7 @@ def test_registered_baselines_and_their_info():
 
 def test_references_are_public_citations():
     for m in list_measures():
-        assert all("spec" not in r.lower() and "lesson" not in r.lower() for r in m.info.references)
+        assert not any(INTERNAL_ID.search(r) for r in m.info.references)
 
 
 @pytest.mark.parametrize("value", [None, "0.5", True, [0.1]])

@@ -29,3 +29,11 @@ class LookAheadError(QuantLabError):
 def _lookahead_error(cls: type[LookAheadError], message: str, code: str) -> LookAheadError:
     """Unpickling helper: the code is keyword-only."""
     return cls(message, code=code)
+
+
+class QuantLabWarning(UserWarning):
+    """A recoverable condition reported without stopping the computation.
+
+    Its message starts with a bracketed code like errors do, e.g. ``[graph_degenerate] ...``: a graph
+    measure on a graph with fewer than three non-isolated nodes returns NaN and emits this warning.
+    """

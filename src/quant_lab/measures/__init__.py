@@ -1,6 +1,6 @@
 """Measures: the registry (``base``) and the registered measures, loaded on import (spec §5.7)."""
 
-from quant_lab.measures import base, novelty  # noqa: F401  (novelty registers its measures on import)
+from quant_lab.measures import base, graphs, novelty  # noqa: F401  (they register their measures on import)
 from quant_lab.measures.base import (
     MeasureContext,
     MeasureInfo,
