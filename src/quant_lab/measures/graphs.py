@@ -8,12 +8,12 @@ read next to the plain embedding novelty of the same documents):
 - ``graph.betti0_distance``: L1 distance between the two windows' Betti-0 curves (``quantiles``);
 - ``graph.h0_shock``: max |difference| between the two windows' top-``m`` H0 merge heights;
 - ``subspace.novelty``: energy of the current window's vectors outside the top-``r`` subspace of the
-  previous window's (the eigengap is not part of the value; ``quant_lab.graph.subspace_novelty`` returns
-  it);
+  previous window's (the eigengap is recorded in the diagnostics);
 - ``graph.residual``: the item entity's ``novelty.embedding`` minus the weighted mean of its neighbours'
   on a mutual k-NN network of the entities active in the current window;
 - ``graph.bridge_similarity``: single-linkage merge height (bridges through eigenmind) between the item
-  document's chunks and the previous window's chunks.
+  document's chunks and a comparison window's chunks (``against``: the previous window, default, or the
+  current window's documents known strictly before the item).
 
 **Windows.** Let ``t`` be the item document's view clock (``known_at`` or ``released_at``, the view's
 ``basis``) and ``w = window_days``. The current window holds the visible documents of the item's
@@ -36,9 +36,16 @@ thresholds).
 **Parameters**: ``text_source``, ``vector_source``, ``part`` as for the novelty baselines; ``window_days``
 (required, a number > 0: there is no register value); ``scope``; ``rule``; ``k`` (spectrum length,
 default 20); ``quantiles`` (default the register's filtration quantiles); ``m`` (default 10); ``r``
-(required for ``subspace.novelty``, an int in [1, dimension)); ``reference`` (``graph.residual``, passed to
-``novelty.embedding``). Unknown or malformed parameters are refused with ``[bad_params]``; a missing
-``window_days`` or ``r`` with ``[missing_param]``.
+(required for ``subspace.novelty``, an int in [1, dimension)); ``centring`` (``subspace.novelty``:
+``"none"`` default or ``"mean"``); ``against`` (``graph.bridge_similarity``); ``reference``
+(``graph.residual``, passed to ``novelty.embedding``). Unknown or malformed parameters are refused with
+``[bad_params]``; a missing ``window_days`` or ``r`` with ``[missing_param]``.
+
+**Diagnostics.** Beside the float value, measures record (``quant_lab.measures.base.record``, a no-op
+without a sink) each built graph's summary with its rule hash (``current_graph``, ``previous_graph``,
+``item_and_against_graph``), ``eigengap`` and ``nodes`` (``subspace.novelty``), ``nodes``
+(``graph.residual``), ``bridge_count`` and ``set_sizes`` (``graph.bridge_similarity``). The value never
+depends on the sink.
 
 **NaN with a ``[graph_degenerate]`` warning, never an error**, when a window graph is degenerate: fewer
 than three nodes, or (for measures reading ``W``) fewer than three non-isolated nodes. NaN without a
@@ -57,7 +64,7 @@ import numpy as np
 from quant_lab.data.records import Chunk, Document
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.graph._checks import MIN_NODES, warn_degenerate
-from quant_lab.graph.bridges import bridge_similarity
+from quant_lab.graph.bridges import bridge_count, bridge_similarity
 from quant_lab.graph.build import Graph, build_graph
 from quant_lab.graph.filtration import (
     FILTRATION_QUANTILES,
@@ -70,7 +77,15 @@ from quant_lab.graph.residual import graph_residual
 from quant_lab.graph.rule import GraphRule
 from quant_lab.graph.spectral import SPECTRUM_LENGTH, laplacian_spectrum, spectral_distance
 from quant_lab.graph.subspace import subspace_novelty
-from quant_lab.measures.base import MeasureContext, MeasureInfo, check_params, compute, make_context, measure
+from quant_lab.measures.base import (
+    MeasureContext,
+    MeasureInfo,
+    check_params,
+    compute,
+    make_context,
+    measure,
+    record,
+)
 from quant_lab.measures.novelty import _clock, _item_ref, _mean_unit, _part_chunks
 
 __all__ = [
@@ -84,6 +99,8 @@ __all__ = [
 
 NAN = float("nan")
 SCOPES = ("entity", "all")
+AGAINST = ("previous", "current_before_item")
+SUBSPACE_CENTRINGS = ("none", "mean")
 DEFAULT_RULE = {"rule": "quantile", "q": 0.97, "centring": "mean"}  # register: graph quantile 0.97
 DEFAULT_KNN_RULE = {"rule": "mutual_knn", "k": 10, "centring": "mean"}  # register: mutual k-NN k = 10
 H0_TOP = 10
@@ -238,12 +255,29 @@ def _doc_vectors(
     return kept, (np.vstack(means) if means else np.zeros((0, rows.shape[1])))
 
 
-def _graph(V: np.ndarray, rule: GraphRule, name: str, what: str, *, needs_edges: bool) -> Graph | None:
-    """The graph of ``V``, or None (with a warning) when it is degenerate for this measure."""
+def _plain(value: Any) -> Any:
+    """``value`` with numpy scalars turned into Python ones and non-finite floats into None (JSON-safe)."""
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _graph(
+    ctx: MeasureContext, V: np.ndarray, rule: GraphRule, name: str, what: str, *, needs_edges: bool
+) -> Graph | None:
+    """The graph of ``V``, or None (with a warning) when it is degenerate for this measure. The built
+    graph's summary (with its ``rule_hash``) is recorded as ``f"{what}_graph"``, degenerate or not."""
     if len(V) < MIN_NODES:
         warn_degenerate(f"{name}: the {what} window has {len(V)} node(s), need {MIN_NODES}")
         return None
     g = build_graph(V, rule)
+    record(ctx, f"{what}_graph", _plain(g.summary))
     if needs_edges and g.summary["graph_degenerate"]:
         warn_degenerate(f"{name}: the {what} window graph has fewer than {MIN_NODES} non-isolated nodes")
         return None
@@ -256,10 +290,10 @@ def _two_graphs(ctx: MeasureContext, name: str, rule: GraphRule, *, needs_edges:
     current, previous = _windows(ctx, item, visible, scope, w)
     _, Vc = _doc_vectors(ctx, source, current)
     _, Vp = _doc_vectors(ctx, source, previous)
-    gc = _graph(Vc, rule, name, "current", needs_edges=needs_edges)
+    gc = _graph(ctx, Vc, rule, name, "current", needs_edges=needs_edges)
     if gc is None:
         return None
-    gp = _graph(Vp, rule, name, "previous", needs_edges=needs_edges)
+    gp = _graph(ctx, Vp, rule, name, "previous", needs_edges=needs_edges)
     if gp is None:
         return None
     return gc, gp
@@ -364,7 +398,7 @@ class H0Shock:
         ),
         stability=(
             "Davis-Kahan: the subspace moves at most ||d(second moment)||_2 / eigengap; the eigengap is "
-            "returned by quant_lab.graph.subspace_novelty, not by this value"
+            "recorded in the diagnostics"
         ),
         references=(_REF_DAVIS_KAHAN,),
         requires_baseline="novelty.embedding",
@@ -372,12 +406,20 @@ class H0Shock:
     )
 )
 class SubspaceNovelty:
-    PARAMS = _WINDOW | {"r"}
+    """``centring="none"`` (default): unit document vectors as they are (uncentred second moment).
+    ``centring="mean"``: the previous window's mean unit vector is subtracted from both windows' rows, so
+    the subspace is the previous window's principal directions around its centre. The eigengap is recorded
+    as ``eigengap``."""
+
+    PARAMS = _WINDOW | {"r", "centring"}
 
     def compute(self, ctx: MeasureContext) -> float:
         check_params(ctx.params, self.PARAMS, "subspace.novelty")
         _part(ctx.params)
         r = _int(ctx.params, "r", None)
+        centring = ctx.params.get("centring", "none")
+        if centring not in SUBSPACE_CENTRINGS:
+            raise _bad(f"centring must be one of {SUBSPACE_CENTRINGS}, got {centring!r}")
         scope, w = _scope(ctx.params), _window_days(ctx.params)
         source, item, visible = _item(ctx)
         current, previous = _windows(ctx, item, visible, scope, w)
@@ -386,8 +428,14 @@ class SubspaceNovelty:
         if len(Vc) == 0 or len(Vp) < MIN_NODES:
             warn_degenerate(f"subspace.novelty: {len(Vp)} previous and {len(Vc)} current node(s)")
             return NAN
-        unit = lambda V: V / np.linalg.norm(V, axis=1, keepdims=True)
-        value, _ = subspace_novelty(unit(Vp), unit(Vc), r)
+        Up = Vp / np.linalg.norm(Vp, axis=1, keepdims=True)
+        Uc = Vc / np.linalg.norm(Vc, axis=1, keepdims=True)
+        if centring == "mean":
+            mu = Up.mean(axis=0)
+            Up, Uc = Up - mu, Uc - mu
+        value, gap = subspace_novelty(Up, Uc, r)
+        record(ctx, "eigengap", _plain(gap))
+        record(ctx, "nodes", {"current": len(Uc), "previous": len(Up)})
         return value
 
 
@@ -399,7 +447,10 @@ class SubspaceNovelty:
             "x - D^-1 A x at the item's entity: x is each entity's novelty.embedding over the current "
             "window, A a point-in-time mutual k-NN network of the entities' document vectors"
         ),
-        stability="linear in x for a fixed graph; the graph is recorded (rule hash)",
+        stability=(
+            "linear in x for a fixed graph; the graph summary (with its rule hash) and the node count are "
+            "recorded in the diagnostics"
+        ),
         references=(_REF_GSP,),
         requires_baseline="novelty.embedding",
         encoder_based=True,
@@ -409,7 +460,12 @@ class GraphResidual:
     """Entities active in the current window (every entity, the item's ``doc_type``): each contributes
     its latest document there (the item for the item's entity), its ``novelty.embedding`` (computed with
     the same view, lookups, ``part`` and ``reference``) and its document vector. Entities whose novelty is
-    NaN are not nodes. NaN when the item's own novelty is NaN or the item's entity is isolated."""
+    NaN are not nodes. NaN when the item's own novelty is NaN or the item's entity is isolated.
+
+    With the default mutual k-NN rule (k = 10) the rule needs k < n - 1, so the value is NaN (with a
+    ``[graph_degenerate]`` warning) until at least 12 entities have a non-NaN novelty in the window.
+    Records ``current_graph`` (the summary) and ``nodes`` (the number of entities in the network); the
+    nested novelty computations get no diagnostics sink."""
 
     PARAMS = _SOURCES | {"window_days", "rule", "reference"}
 
@@ -435,6 +491,7 @@ class GraphResidual:
                 nov_params,
                 vectors=ctx.vectors,
                 tokens=ctx.tokens,
+                diagnostics=None,
             )
             v = compute("novelty.embedding", nctx)
             if not math.isnan(v):
@@ -446,7 +503,8 @@ class GraphResidual:
         xs = np.array([x[docs.index(d)] for d in kept])
         if item not in kept:
             return NAN
-        g = _graph(V, rule, name, "current", needs_edges=True)
+        record(ctx, "nodes", len(kept))
+        g = _graph(ctx, V, rule, name, "current", needs_edges=True)
         if g is None:
             return NAN
         return float(graph_residual(xs, g.W)[kept.index(item)])
@@ -458,12 +516,12 @@ class GraphResidual:
         family="graph",
         algebra=(
             "highest cosine of a maximum-spanning-tree bridge path between the item document's chunks and "
-            "the previous window's chunks (H0 merge height between the sets), cosine matrix, isolates "
-            "excluded"
+            "a comparison window's chunks, cosine matrix, isolates excluded: the H0 merge height between "
+            "the sets on a threshold graph; under a mutual k-NN rule a lower bound of it"
         ),
         stability=(
-            "moves at most ||dC||_inf for a fixed graph (single-linkage stability); measured bootstrap "
-            "stability stored"
+            "moves at most ||dC||_inf for a fixed graph (single-linkage stability); bootstrap stability "
+            "measured by the runner; bridge count and set sizes recorded in the diagnostics"
         ),
         references=(_REF_MST, _REF_SINGLE_LINKAGE),
         requires_baseline="novelty.embedding",
@@ -472,11 +530,17 @@ class GraphResidual:
 )
 class BridgeSimilarity:
     """Nodes are chunks, not documents: the item document is one theme (its chunks of ``part``) and the
-    previous window another (all its documents' chunks). One node per document would make the item a
+    comparison window another (all its documents' chunks). One node per document would make the item a
     single node, an isolate in most graphs, and isolates are never bridged. The graph is built under
-    ``rule`` on the union of both chunk sets."""
+    ``rule`` on the union of both chunk sets.
 
-    PARAMS = _WINDOW | {"rule"}
+    ``against`` chooses the comparison window: ``"previous"`` (default, the previous window
+    ``(t - 2w, t - w]``) or ``"current_before_item"`` (the current window's documents with a view clock
+    strictly before the item's). With ``scope="all"`` a chunk graph can exceed the dense graph limit:
+    ``build_graph`` then refuses it with ``[graph_too_large]``, by design (narrow the window or the scope).
+    Records ``item_and_against_graph`` (the summary), ``bridge_count`` and ``set_sizes``."""
+
+    PARAMS = _WINDOW | {"rule", "against"}
 
     def compute(self, ctx: MeasureContext) -> float:
         name = "graph.bridge_similarity"
@@ -484,20 +548,31 @@ class BridgeSimilarity:
         _part(ctx.params)
         rule = _rule(ctx.params, DEFAULT_RULE)
         scope, w = _scope(ctx.params), _window_days(ctx.params)
+        against = ctx.params.get("against", "previous")
+        if against not in AGAINST:
+            raise _bad(f"against must be one of {AGAINST}, got {against!r}")
         source, item, visible = _item(ctx)
-        _, previous = _windows(ctx, item, visible, scope, w)
+        current, previous = _windows(ctx, item, visible, scope, w)
+        if against == "previous":
+            others = previous
+        else:
+            clock = _clock(ctx)
+            others = [d for d in current if clock(d) < clock(item)]
         mine = _doc_chunks(ctx, source, [item]).get(item.doc_id, [])
         if not mine:
             return NAN
-        by_doc = _doc_chunks(ctx, source, previous)
-        theirs = [c for d in previous for c in by_doc.get(d.doc_id, [])]
+        by_doc = _doc_chunks(ctx, source, others)
+        theirs = [c for d in others for c in by_doc.get(d.doc_id, [])]
+        record(ctx, "set_sizes", {"item": len(mine), "against": len(theirs)})
         if not theirs:
-            warn_degenerate(f"{name}: the previous window has no chunk")
+            warn_degenerate(f"{name}: the {against} window has no chunk")
             return NAN
         V = _lookup(ctx, [*mine, *theirs])
-        g = _graph(V, rule, name, "item and previous", needs_edges=True)
+        g = _graph(ctx, V, rule, name, "item_and_against", needs_edges=True)
         if g is None:
             return NAN
         a = list(range(len(mine)))
         b = list(range(len(mine), len(mine) + len(theirs)))
+        if ctx.diagnostics is not None:
+            record(ctx, "bridge_count", _plain(bridge_count(g.C, g.W, a, b)))
         return bridge_similarity(g.C, g.W, a, b)

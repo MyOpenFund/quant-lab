@@ -98,11 +98,11 @@ def _vectors(vectors: Any) -> np.ndarray:
     try:
         V = np.asarray(vectors, dtype=float)
     except (TypeError, ValueError) as exc:
-        raise QuantLabError("bad_vectors", f"vectors are not numeric: {exc}") from None
+        raise QuantLabError("bad_vector", f"vectors are not numeric: {exc}") from None
     if V.ndim != 2 or V.shape[0] == 0 or V.shape[1] == 0:
-        raise QuantLabError("bad_vectors", f"vectors must be a non-empty 2-D array, got shape {V.shape}")
+        raise QuantLabError("bad_vector", f"vectors must be a non-empty 2-D array, got shape {V.shape}")
     if not np.isfinite(V).all():
-        raise QuantLabError("bad_vectors", "vectors contain NaN or infinite values")
+        raise QuantLabError("bad_vector", "vectors contain NaN or infinite values")
     if len(V) > GRAPH_MAX_NODES:
         raise QuantLabError(
             "graph_too_large", f"{len(V)} nodes exceed the dense graph limit of {GRAPH_MAX_NODES}"
@@ -162,7 +162,7 @@ def _adaptive(C: np.ndarray) -> tuple[np.ndarray, float, float, float | None]:
 def build_graph(vectors: np.ndarray, rule: GraphRule) -> Graph:
     """Build the graph of ``vectors`` (one row per node) under ``rule``.
 
-    Refused with ``[bad_vectors]`` (not a finite non-empty 2-D numeric array), ``[graph_too_large]``
+    Refused with ``[bad_vector]`` (not a finite non-empty 2-D numeric array), ``[graph_too_large]``
     (more than ``GRAPH_MAX_NODES`` rows, checked before any n x n allocation), ``[zero_vector]``,
     and ``[bad_rule]`` (``top_d`` not below the dimension, or not a ``GraphRule``). Small graphs are
     never an error (see the module docstring).
@@ -299,7 +299,7 @@ def compare_rules(
 
     Refused with ``[bad_compare]``: ``vector_sets`` or ``rules`` not an iterable or empty, a rule that
     is not a ``GraphRule``, ``B`` not an int >= 1, ``frac`` outside (0, 1], ``rng`` not a
-    ``numpy.random.Generator``. Building errors (``[bad_vectors]``...) propagate unchanged.
+    ``numpy.random.Generator``. Building errors (``[bad_vector]``...) propagate unchanged.
     """
     try:
         vector_sets, rules = list(vector_sets), list(rules)

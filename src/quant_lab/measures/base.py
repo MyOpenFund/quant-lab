@@ -20,8 +20,9 @@ them, sorted by name. Registering a name twice is refused with ``[duplicate_meas
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -46,6 +47,7 @@ __all__ = [
     "list_measures",
     "make_context",
     "measure",
+    "record",
     "view_vector_lookup",
 ]
 
@@ -122,6 +124,10 @@ class MeasureContext:
     ``item`` is an ``Event`` (its single document is used) or a mapping ``{"source", "doc_id"}``.
     ``make_context`` builds one with the default lookups.
 
+    ``diagnostics`` is an optional sink for what a measure computes beside its value (graph summaries,
+    eigengaps, counts), written only through ``record``. A measure's value never depends on it: the same
+    inputs give the same value with or without a sink.
+
     Rule for every measure: an item's value depends only on what was known at the item's availability
     time (its document's clock in the view); callers may still use a later ``as_of`` and must get the
     same value.
@@ -132,6 +138,25 @@ class MeasureContext:
     params: Mapping[str, Any]
     vectors: VectorLookup
     tokens: TokenLookup
+    diagnostics: MutableMapping[str, Any] | None = None
+
+
+def record(ctx: MeasureContext, key: str, value: Any) -> None:
+    """Write ``value`` under ``key`` into ``ctx.diagnostics``; a no-op when the context has no sink.
+
+    ``key`` must be a non-empty string and ``value`` JSON-safe (``json.dumps`` with ``allow_nan=False``:
+    plain dicts, lists, strings, finite numbers, bools, None), else ``[bad_diagnostic]``. A key recorded
+    twice keeps the last value.
+    """
+    if ctx.diagnostics is None:
+        return
+    if not _nonempty(key):
+        raise QuantLabError("bad_diagnostic", f"a diagnostic key must be a non-empty string, got {key!r}")
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise QuantLabError("bad_diagnostic", f"diagnostic {key!r} is not JSON-safe: {exc}") from None
+    ctx.diagnostics[key] = value
 
 
 def view_vector_lookup(view: PointInTimeView, source: str | None) -> VectorLookup:
@@ -160,10 +185,11 @@ def make_context(
     *,
     vectors: VectorLookup | None = None,
     tokens: TokenLookup | None = None,
+    diagnostics: MutableMapping[str, Any] | None = None,
 ) -> MeasureContext:
     """A context with default lookups: vectors through ``view.vectors(params["vector_source"], ...)`` and
     the ``default_tokenizer``. Pass ``vectors`` or ``tokens`` to substitute either (the random-text null
-    does).
+    does), and ``diagnostics`` (a mutable mapping) to collect what the measure records.
 
     An item's value depends only on what was known at the item's availability time; callers may still
     use a later ``as_of`` (the view must merely show the item)."""
@@ -178,6 +204,7 @@ def make_context(
         params=params,
         vectors=vectors if vectors is not None else view_vector_lookup(view, params.get("vector_source")),
         tokens=tokens if tokens is not None else default_tokenizer,
+        diagnostics=diagnostics,
     )
 
 
@@ -250,17 +277,21 @@ def bind_measure(
     *,
     vectors: Callable[[PointInTimeView], VectorLookup] | None = None,
     tokens: TokenLookup | None = None,
+    diagnostics: MutableMapping[str, Any] | None = None,
 ) -> Callable[[PointInTimeView], float]:
     """The measure for a fixed item and parameters, as a function of the view.
 
     This is the shape ``assert_truncation_invariant`` runs. ``vectors``, when given, builds the vector
-    lookup from each view (default: ``view_vector_lookup``); ``tokens`` replaces the tokenizer.
+    lookup from each view (default: ``view_vector_lookup``); ``tokens`` replaces the tokenizer;
+    ``diagnostics`` is passed to every context (each call overwrites the keys it records).
     """
     get_measure(name)  # unknown names fail here, not at the first view
     fixed = dict(params or {})
 
     def fn(view: PointInTimeView) -> float:
         lookup = vectors(view) if vectors is not None else None
-        return compute(name, make_context(view, item, fixed, vectors=lookup, tokens=tokens))
+        return compute(
+            name, make_context(view, item, fixed, vectors=lookup, tokens=tokens, diagnostics=diagnostics)
+        )
 
     return fn

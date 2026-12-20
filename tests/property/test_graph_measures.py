@@ -24,7 +24,7 @@ from quant_lab.graph.filtration import betti0_curve, betti0_distance, h0_heights
 from quant_lab.graph.residual import graph_residual
 from quant_lab.graph.spectral import laplacian_spectrum, normalized_laplacian, spectral_distance
 from quant_lab.graph.subspace import subspace_novelty
-from quant_lab.measures.base import bind_measure, compute, get_measure, make_context
+from quant_lab.measures.base import bind_measure, compute, get_measure, list_measures, make_context
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.files import chunk_document
 from quant_lab.sources.registry import Catalog
@@ -153,6 +153,17 @@ def test_bad_adjacency_is_refused(W):
 
 
 # --- filtration and H0 ---------------------------------------------------------------------------
+
+
+@FAST
+@given(st.integers(3, 25), st.data())
+def test_betti0_curve_monotone_on_heavily_tied_matrices(n, data):
+    # few distinct values, so many pairs tie at the quantile thresholds
+    A = data.draw(hnp.arrays(float, (n, n), elements=st.sampled_from([-0.5, 0.0, 0.5, 0.9])))
+    C = np.triu(A, 1) + np.triu(A, 1).T
+    np.fill_diagonal(C, 1.0)
+    c = betti0_curve(C)
+    assert np.all(np.diff(c) >= 0) and np.all((c > 0) & (c <= 1))
 
 
 def test_betti0_curve_values_and_distance():
@@ -476,7 +487,7 @@ def test_vectors_are_substitutable(name):
         warnings.simplefilter("ignore", QuantLabWarning)
         v = compute(name, make_context(view, ITEM, PARAMS[name], vectors=lookup))
         base = compute(name, make_context(view, ITEM, PARAMS[name]))
-    assert calls and (math.isnan(v) or v != base)
+    assert calls and math.isfinite(v) and v != base
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -519,3 +530,105 @@ def test_entity_scope_uses_only_the_item_entity():
     with pytest.warns(QuantLabWarning, match="graph_degenerate"):
         # entity scope: two documents per window, too few nodes for a graph
         assert math.isnan(compute("graph.h0_shock", make_context(view, ITEM, {**BASE, "scope": "entity"})))
+
+
+# --- fix round 1: diagnostics, degenerate default rules, comparison window ---------------------
+
+NOVELTY_PARAMS = {"text_source": "text", "vector_source": "vec", "part": "text"}
+
+
+def _params_for(name):
+    return PARAMS.get(name, NOVELTY_PARAMS)
+
+
+def test_every_registered_measure_gives_the_same_value_with_and_without_a_sink():
+    names = [m.info.name for m in list_measures()]
+    assert set(NAMES) <= set(names)
+    view = PointInTimeView(CAT, ITEM_AT)
+    for name in names:
+        sink = {}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", QuantLabWarning)
+            without = compute(name, make_context(view, ITEM, _params_for(name)))
+            with_sink = compute(name, make_context(view, ITEM, _params_for(name), diagnostics=sink))
+        assert with_sink == without or (math.isnan(with_sink) and math.isnan(without)), name
+
+
+@pytest.mark.parametrize(
+    "name, keys",
+    [
+        ("graph.spectral_distance", {"current_graph", "previous_graph"}),
+        ("graph.betti0_distance", {"current_graph", "previous_graph"}),
+        ("graph.h0_shock", {"current_graph", "previous_graph"}),
+        ("subspace.novelty", {"eigengap", "nodes"}),
+        ("graph.residual", {"current_graph", "nodes"}),
+        ("graph.bridge_similarity", {"item_and_against_graph", "bridge_count", "set_sizes"}),
+    ],
+)
+def test_measures_record_their_diagnostics(name, keys):
+    import json
+
+    sink = {}
+    compute(name, make_context(PointInTimeView(CAT, ITEM_AT), ITEM, PARAMS[name], diagnostics=sink))
+    assert set(sink) == keys
+    json.dumps(sink, allow_nan=False)
+    for key in keys & {"current_graph", "previous_graph", "item_and_against_graph"}:
+        assert len(sink[key]["rule_hash"]) == 16
+    if name == "graph.residual":
+        assert sink["nodes"] == 15 and sink["current_graph"]["rule_hash"]
+    if name == "graph.bridge_similarity":
+        assert sink["set_sizes"] == {"item": 3, "against": 2 * 15 * 3}
+        assert isinstance(sink["bridge_count"], int)
+
+
+@pytest.mark.parametrize("n_entities", [3, 4, 5])
+@pytest.mark.parametrize("name", ["graph.spectral_distance", "graph.residual"])
+def test_small_windows_under_default_rules_are_degenerate(name, n_entities):
+    # Default rules on real-sized windows (25 days: two documents per entity in the current window, one in
+    # the previous): quantile 0.97 keeps at most a couple of edges among 3-10 nodes, and mutual k-NN with
+    # k = 10 is skipped below 12 nodes. The graphs are built (>= 3 nodes) and found degenerate.
+    params = {k: v for k, v in PARAMS[name].items() if k != "rule"} | {"window_days": 25}
+    view = PointInTimeView(_catalog(n_entities=n_entities), ITEM_AT)
+    sink = {}
+    with pytest.warns(QuantLabWarning, match=r"\[graph_degenerate\].*non-isolated"):
+        assert math.isnan(compute(name, make_context(view, ITEM, params, diagnostics=sink)))
+    graphs = [v for k, v in sink.items() if k.endswith("_graph")]
+    assert graphs and graphs[-1]["graph_degenerate"] is True
+    if name == "graph.residual":
+        assert sink["current_graph"]["rule_skipped"] is True
+
+
+def test_bridge_comparison_window():
+    view = PointInTimeView(CAT, ITEM_AT)
+    params = PARAMS["graph.bridge_similarity"]
+    sink = {}
+    v_prev = compute("graph.bridge_similarity", make_context(view, ITEM, params))
+    v_cur = compute(
+        "graph.bridge_similarity",
+        make_context(view, ITEM, {**params, "against": "current_before_item"}, diagnostics=sink),
+    )
+    assert math.isfinite(v_prev) and math.isfinite(v_cur) and v_prev != v_cur
+    assert sink["set_sizes"]["item"] == 3
+    with pytest.raises(QuantLabError, match="bad_params"):
+        compute("graph.bridge_similarity", make_context(view, ITEM, {**params, "against": "next"}))
+
+
+def test_bridge_current_before_item_excludes_documents_known_with_or_after_the_item():
+    # current window (55, 100]: days 60 and 80 of the 15 entities, 3 chunks each; E01..E14 also publish on
+    # day 100, the item's clock, so they are not "strictly before" the item
+    view = PointInTimeView(CAT, ITEM_AT)
+    params = {**PARAMS["graph.bridge_similarity"], "against": "current_before_item"}
+    sink = {}
+    compute("graph.bridge_similarity", make_context(view, ITEM, params, diagnostics=sink))
+    assert sink["set_sizes"]["against"] == 15 * 2 * 3
+
+
+def test_subspace_centring():
+    view = PointInTimeView(CAT, ITEM_AT)
+    params = PARAMS["subspace.novelty"]
+    plain = compute("subspace.novelty", make_context(view, ITEM, params))
+    assert compute("subspace.novelty", make_context(view, ITEM, {**params, "centring": "none"})) == plain
+    centred = compute("subspace.novelty", make_context(view, ITEM, {**params, "centring": "mean"}))
+    assert math.isfinite(centred) and centred != plain
+    with pytest.raises(QuantLabError, match="bad_params"):
+        compute("subspace.novelty", make_context(view, ITEM, {**params, "centring": "top"}))

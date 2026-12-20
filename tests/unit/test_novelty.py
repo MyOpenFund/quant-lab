@@ -24,6 +24,7 @@ from quant_lab.measures.base import (
     list_measures,
     make_context,
     measure,
+    record,
 )
 from quant_lab.pit.invariance import assert_truncation_invariant
 from quant_lab.pit.view import PointInTimeView
@@ -591,3 +592,34 @@ def test_default_tokenizer():
         "x",
     ]
     assert default_tokenizer("") == []
+
+
+# --- diagnostics sink ----------------------------------------------------------------------------
+
+
+def test_record_is_a_no_op_without_a_sink():
+    c = ctx(same_vectors)
+    assert c.diagnostics is None
+    record(c, "anything", object())  # not even checked: there is nowhere to write it
+
+
+def test_record_writes_json_safe_values_and_refuses_others():
+    sink = {}
+    c = make_context(ctx(same_vectors).view, {"source": "text", "doc_id": "A2"}, SOURCES, diagnostics=sink)
+    summary = {"n": 3, "share": 0.5, "hash": "ab", "flag": True, "none": None, "xs": [1, 2]}
+    record(c, "summary", summary)
+    record(c, "n", 1)
+    record(c, "n", 2)
+    assert sink == {"summary": summary, "n": 2}
+    for key, value in [("x", float("nan")), ("x", np.int64(3)), ("x", object()), ("", 1), (3, 1)]:
+        with pytest.raises(QuantLabError, match=r"^\[bad_diagnostic\]"):
+            record(c, key, value)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_baselines_give_the_same_value_with_and_without_a_sink(name):
+    sink = {}
+    fn_plain = bind_measure(name, ITEM, {**SOURCES, "part": "text"})
+    fn_sink = bind_measure(name, ITEM, {**SOURCES, "part": "text"}, diagnostics=sink)
+    view = PointInTimeView(CAT_TEXT, T0)
+    assert fn_sink(view) == fn_plain(view)

@@ -31,9 +31,9 @@ def _rows(X: Any, what: str) -> np.ndarray:
     try:
         A = np.asarray(X, dtype=float)
     except (TypeError, ValueError):
-        raise QuantLabError("bad_vectors", f"{what} is not numeric") from None
+        raise QuantLabError("bad_vector", f"{what} is not numeric") from None
     if A.ndim != 2 or A.shape[1] == 0 or not np.isfinite(A).all():
-        raise QuantLabError("bad_vectors", f"{what} must be a finite 2-D array, got shape {A.shape}")
+        raise QuantLabError("bad_vector", f"{what} must be a finite 2-D array, got shape {A.shape}")
     return A
 
 
@@ -41,7 +41,7 @@ def subspace_novelty(prev: np.ndarray, new: np.ndarray, r: int) -> tuple[float, 
     """(energy share of ``new`` outside the top-``r`` subspace of ``prev``, eigengap); see the module."""
     P, N = _rows(prev, "prev"), _rows(new, "new")
     if P.shape[1] != N.shape[1]:
-        raise QuantLabError("bad_vectors", f"dimensions differ: {P.shape[1]} and {N.shape[1]}")
+        raise QuantLabError("bad_vector", f"dimensions differ: {P.shape[1]} and {N.shape[1]}")
     d = P.shape[1]
     if isinstance(r, bool) or not isinstance(r, (int, np.integer)) or not 1 <= r < d:
         raise QuantLabError("bad_params", f"r must be an int in [1, {d}), got {r!r}")

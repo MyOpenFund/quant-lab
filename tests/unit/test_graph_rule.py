@@ -278,8 +278,8 @@ def test_isolates_count_as_components():
 @pytest.mark.parametrize(
     "bad", [np.zeros((0, 4)), np.ones(5), np.array([[1.0, np.nan], [0.0, 1.0]]), np.array([["a", "b"]])]
 )
-def test_bad_vectors_refused(bad):
-    with pytest.raises(QuantLabError, match=r"^\[bad_vectors\]"):
+def test_bad_vector_refused(bad):
+    with pytest.raises(QuantLabError, match=r"^\[bad_vector\]"):
         build_graph(bad, GraphRule("quantile", q=0.9))
 
 
