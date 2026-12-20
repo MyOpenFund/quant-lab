@@ -951,6 +951,7 @@ def decided(result, supported, power):
     for t in r.tests:
         t.encoder_split = None
         t.power = power
+        t.null = {**t.null, "n_draws": 500, "n_nan": 0}  # the draws the callers pass to plain_box
         t.verdict = VerdictRecord(
             family="main",
             test_id=t.test_id,
@@ -1121,3 +1122,44 @@ def test_a_test_in_two_families_is_supported_only_if_supported_in_both(tmp_path,
     r = run_study(spec, CAT, tmp_path / "both", label="exploratory", null_draws=10)
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert t.verdict.supported is True and t.verdict.family == "solo"
+
+
+# --- final review: the null's size is its usable draws ---------------------------------------------
+
+
+@pytest.fixture
+def half_nan_null(monkeypatch):
+    """The random-text null with its first 150 draws missing (NaN), as a fragile measure would give."""
+    import quant_lab.study.runner as runner_module
+    from quant_lab.stats.random_null import NullResult
+
+    real = runner_module.random_text_null
+
+    def wrapped(*args, **kwargs):
+        res = real(*args, **kwargs)
+        values = res.values.copy()
+        values[: min(150, values.size)] = np.nan
+        return NullResult(values, res.seed)
+
+    monkeypatch.setattr(runner_module, "random_text_null", wrapped)
+
+
+def test_confirmatory_run_needs_200_usable_null_draws(tmp_path, half_nan_null):
+    spec = study_with(families={"main": {"tests": ["t_terms"]}}, tests=[
+        {**event_study()["tests"][1], "primary": True}])
+    gate = {"prereg": {"label": "confirmatory", "snapshot_id": "0" * 64}, "dryrun_ref": {}}
+    with pytest.raises(QuantLabError, match=r"^\[null_too_small\].*50 usable draws"):
+        run_study(spec, CAT, tmp_path / "c", label="confirmatory", null_draws=200, gate=gate)
+    assert not (tmp_path / "c" / "result.json").exists()
+
+
+def test_exploratory_box_and_confidence_use_usable_null_draws(tmp_path, half_nan_null):
+    spec = study_with(families={"main": {"tests": ["t_terms"]}}, tests=[
+        {**event_study()["tests"][1], "primary": True}])
+    r = run_study(spec, CAT, tmp_path, label="exploratory", null_draws=200)
+    t = r.tests[0]
+    assert t.null["n_draws"] == 200 and t.null["n_nan"] == 150
+    assert any("50 usable draws" in s for s in r.plain.does_not_show)
+    assert "of 50 runs on random text" in r.plain.confidence
+    assert [w.code for w in r.warnings if w.code == "null_too_small"] == ["null_too_small"]
+    assert not r.plain.confidence.startswith("high")

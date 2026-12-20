@@ -54,7 +54,10 @@ The real statistic is compared with the null's distribution: one-sided p = (1 + 
 least as extreme) / (1 + draws), with its Monte Carlo standard error. Draws are counter-based (a value is
 a hash of the seed, the draw, the chunk id and the position), so a draw does not depend on the
 number of workers or the order of lookups, and an interrupted run resumes from its checkpoint, which is
-bound to the analysis hash and the data snapshot. A confirmatory run needs at least 200 draws.
+bound to the analysis hash and the data snapshot. A confirmatory run needs at least 200 draws, counted as
+usable draws: a draw whose recomputed measure is missing (NaN) does not count. A confirmatory run whose
+decided tests have fewer than 200 usable draws stops (`[null_too_small]`) before writing a result; other
+runs record the warning, and the plain box's confidence and its sentence on the null use the usable count.
 
 Each chunk gets independent random tokens, as it gets an independent random vector: chunk ids include
 the document id, so a paragraph repeated verbatim in two documents gets different tokens and verbatim
@@ -175,7 +178,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 
 | Parameter | Default |
 |---|---|
-| random-text null draws | at least 200 for confirmatory runs |
+| random-text null draws | at least 200 usable draws for confirmatory runs |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |
 | Fama–MacBeth | rank regressions, Newey–West 6 lags, at least 10 entities per period |

@@ -68,6 +68,11 @@
     written); the record fills ``Result.prereg`` and ``Result.dryrun_ref`` before ``result.json`` is
     written.
 
+**Usable null draws.** After the run, the decided tests (those of the declared families; every test
+without families) need at least 200 usable random-text null draws (run minus missing): below that a
+confirmatory label raises ``[null_too_small]`` and writes nothing; another label records the warning when
+draws were lost (``usable_null_draws``).
+
 BLAS is limited to one thread for the whole run (``threadpoolctl``); ``workers`` threads run the null's
 draws, whose values do not depend on ``workers``. ``QuantLabWarning``s emitted during the run are
 recorded (code, message, count), sorted, so two runs give the same list; any other warning is recorded
@@ -988,7 +993,8 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
       supported (the claim as stated does not hold; none supported is the plain case).
 
     ``confidence`` is ``"<level>: <reasons>"``: ``high`` for a "yes" only when power was computed for
-    every primary test, each is >= 0.8, and the null has at least 200 draws, else ``moderate``; for a
+    every primary test, each is >= 0.8, and the null has at least 200 usable draws (draws run minus
+    missing ones, the fewest over the primary tests: ``usable_null_draws``), else ``moderate``; for a
     "no", ``moderate`` when power was computed for every primary test and each is >= 0.8, else ``low``
     (a "no" with unknown power cannot tell a missing effect from a weak test); ``low`` for "not enough
     data". When power is missing for a primary test, ``does_not_show`` says so. Every number in the
@@ -1029,13 +1035,15 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
                     f"{100 * spec.robustness.max_skipped_share:.0f} %"
                 )
     supported = [r for r in primary if r.verdict is not None and r.verdict.supported]
+    usable = usable_null_draws(primary)
+    draws = null_draws if usable is None else usable
     powers = [r.power for r in primary if r.power is not None]
     unknown_power = [r.test_id for r in primary if r.power is None]
     well_powered = not unknown_power and all(p >= HIGH_POWER for p in powers)
     rule = spec.decision_rule
     legs = (
         f"the chance of so strong a result if there were no effect is below {rule.analytic_alpha}, fewer than "
-        f"{100 * rule.null_alpha:g} % of {null_draws} runs on random text do as well, and the result survives a "
+        f"{100 * rule.null_alpha:g} % of {draws} runs on random text do as well, and the result survives a "
         f"correction for testing several hypotheses (false discovery rate {rule.bh_q})"
     )
     n_primary, n_supported = len(primary), len(supported)
@@ -1046,7 +1054,7 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     if lacking:
         answer, confidence = "not enough data", "low: " + "; ".join(lacking)
     elif n_supported == n_primary:
-        level = "high" if well_powered and null_draws >= MIN_CONFIRMATORY_NULL_DRAWS else "moderate"
+        level = "high" if well_powered and draws >= MIN_CONFIRMATORY_NULL_DRAWS else "moderate"
         answer = "yes"
         confidence = f"{level}: {tally}"
     else:
@@ -1095,11 +1103,17 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
             f"Power was not computed for test(s) {', '.join(unknown_power)}: a negative result there does "
             "not show the absence of an effect."
         )
-    if null_draws < MIN_CONFIRMATORY_NULL_DRAWS:
-        dns.append(
-            f"The random-text null used {null_draws} draws, below the {MIN_CONFIRMATORY_NULL_DRAWS} a "
-            "confirmatory decision needs."
-        )
+    if draws < MIN_CONFIRMATORY_NULL_DRAWS:
+        if draws < null_draws:
+            dns.append(
+                f"The random-text null had {draws} usable draws (of {null_draws} run; a draw whose measure is "
+                f"missing does not count), below the {MIN_CONFIRMATORY_NULL_DRAWS} a confirmatory decision needs."
+            )
+        else:
+            dns.append(
+                f"The random-text null used {null_draws} draws, below the {MIN_CONFIRMATORY_NULL_DRAWS} a "
+                "confirmatory decision needs."
+            )
     dropped = result.design.get("dropped", {}) if isinstance(result.design, dict) else {}
     late = dropped.get("item_not_known", 0)
     if late:
@@ -1111,6 +1125,15 @@ def plain_box(spec: StudySpec, result: Result, label: str, null_draws: int) -> P
     if result.ex_post_metadata:
         dns.append(f"Some inputs were read with later knowledge: {', '.join(result.ex_post_metadata)}.")
     return PlainBox(question=question, answer=answer, confidence=confidence, does_not_show=dns)
+
+
+def usable_null_draws(records: list[TestRecord]) -> int | None:
+    """The fewest usable random-text null draws (run minus missing) over ``records`` whose null ran (a test
+    with a missing estimate runs none); None when no null ran."""
+    usable = [
+        int(r.null["n_draws"]) - int(r.null.get("n_nan", 0)) for r in records if r.null.get("n_draws")
+    ]
+    return min(usable) if usable else None
 
 
 def _scrub(text: str) -> str:
@@ -1185,6 +1208,19 @@ def run_study(
         result = _Run(spec, catalog, out, label, null_draws, workers).execute()
     records = [WarningRecord(code=p.code, message=p.message, count=1, origin="validator") for p in problems]
     records += _collect_warnings(caught)
+    decided_ids = {i for fam in spec.families.values() for i in fam.tests} or {t.id for t in spec.tests}
+    usable = usable_null_draws([r for r in result.tests if r.test_id in decided_ids])
+    if usable is not None and usable < MIN_CONFIRMATORY_NULL_DRAWS and (
+        label in CONFIRMATORY_LABELS or usable < null_draws
+    ):
+        msg = (
+            f"the random-text null of a decided test has {usable} usable draws (of {null_draws} run; a draw "
+            f"whose measure is missing does not count), below the {MIN_CONFIRMATORY_NULL_DRAWS} a confirmatory "
+            "decision needs"
+        )
+        if label in CONFIRMATORY_LABELS:
+            raise QuantLabError("null_too_small", msg + " (no result written)")
+        records.append(WarningRecord(code="null_too_small", message=f"[null_too_small] {msg}", count=1, origin="run"))
     result.warnings = sorted(records, key=lambda w: (w.origin != "validator", w.code, w.message))
     result.selector_completions += [
         {"warning": w.message, "count": w.count} for w in result.warnings if w.code == "selector_completed"

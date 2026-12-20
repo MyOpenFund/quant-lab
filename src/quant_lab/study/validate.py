@@ -22,7 +22,8 @@ codes, in the order they are checked:
   ``is_audit_only``). The stability is declared in the study with its source, not recomputed here;
 - ``null_too_small``: a label in ``CONFIRMATORY_LABELS`` with ``null_draws`` below
   ``MIN_CONFIRMATORY_NULL_DRAWS`` (200), whatever the measures: the decision rule uses the null p of
-  every test. Skipped when ``null_draws`` is None;
+  every test. Skipped when ``null_draws`` is None. This counts the draws asked for; after the null has
+  run, ``run_study`` checks the usable draws (missing draws excluded) against the same floor;
 - ``encoder_unresolved`` (extra): a test whose measure is encoder-based but has no resolvable
   ``vector_source`` (neither its own nor the embedding set's): its encoder cannot be dated, so the
   encoder split cannot be made.
