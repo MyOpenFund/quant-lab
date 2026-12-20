@@ -1,0 +1,700 @@
+"""Event and panel designs, targets and the information timeline (spec §5.8)."""
+
+import math
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from quant_lab.data.records import EntityRef, Event
+from quant_lab.designs import (
+    AttrControl,
+    DesignFrame,
+    EventDesign,
+    MeasureSpec,
+    PanelDesign,
+    PriorEventControl,
+    Target,
+    TargetSpec,
+    Timeline,
+)
+from quant_lab.designs.targets import (
+    abs_change,
+    fwd_mean_abs,
+    signed_change,
+    trailing_mean_abs,
+    window_change,
+)
+from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.measures import base
+from quant_lab.measures.base import MeasureInfo, measure, record
+from quant_lab.pit.availability import AvailabilityRule
+from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.pit.view import PointInTimeView
+from quant_lab.sources.registry import Catalog
+
+NY = ZoneInfo("America/New_York")
+CAL = TradingCalendar("XNYS")
+SESSIONS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))
+AS_OF = datetime(2025, 6, 1, tzinfo=UTC)
+
+
+def ny(y, m, d, hh=0, mm=0, ss=0):
+    return datetime(y, m, d, hh, mm, ss, tzinfo=NY)
+
+
+def D(y, m, d):
+    return date(y, m, d)
+
+
+# --- in-memory sources -------------------------------------------------------------------------
+
+
+class MemSeries:
+    licence = "test"
+
+    def __init__(self, frames, roles=None, name="mkt"):
+        self.name = name
+        self._frames = dict(frames)
+        self._roles = dict(roles or {})
+
+    def series_ids(self):
+        return sorted(self._frames)
+
+    def series(self, series_id):
+        from quant_lab.data.series import SeriesFrame
+
+        if series_id not in self._frames:
+            raise QuantLabError("unknown_series", series_id)
+        return SeriesFrame.from_frame(self._frames[series_id])
+
+    def table_roles(self):
+        return {s: self._roles.get(s, "observations") for s in self._frames}
+
+    def system_knowledge_reasons(self):
+        return {s: "test universe" for s, r in self._roles.items() if r == "system_knowledge"}
+
+    def fingerprint(self):
+        return []
+
+
+class MemEvents:
+    licence = "test"
+
+    def __init__(self, events, name="ev"):
+        self.name = name
+        self._events = list(events)
+
+    def event_types(self):
+        return sorted({e.event_type for e in self._events})
+
+    def events(self, event_type):
+        out = [e for e in self._events if e.event_type == event_type]
+        if not out:
+            raise QuantLabError("unknown_event_type", event_type)
+        return out
+
+    def fingerprint(self):
+        return []
+
+
+def daily(series_id, entity, value_of, obs=time(15, 30), skip=(), delay=timedelta(hours=1)):
+    """One row per 2024 XNYS session, observed at ``obs`` New York time, known ``delay`` later."""
+    rows = []
+    for i, d in enumerate(SESSIONS):
+        if d in skip:
+            continue
+        observed = datetime.combine(d, obs, tzinfo=NY)
+        rows.append(
+            {
+                "series_id": series_id,
+                "entity": entity,
+                "valid_date": d,
+                "observed_at": observed,
+                "known_at": observed + delay,
+                "known_at_kind": "published",
+                "known_at_basis": "test",
+                "value": value_of(i),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def yield_value(i):
+    # Changes are never zero: +0.013 or -0.008 from one session to the next.
+    return 4.0 + 0.01 * i + 0.003 * (i % 7)
+
+
+def ev(event_id, when, event_type="e", entity="CB", **attrs):
+    return Event(event_type, event_id, EntityRef("code", entity), when, (), attrs)
+
+
+# --- a test measure, registered per test -------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def attr_measure(monkeypatch):
+    monkeypatch.setattr(base, "_REGISTRY", dict(base._REGISTRY))
+
+    @measure(MeasureInfo("test.design_attr", "custom", "attrs['x'] of the item", "exact", (), None, False))
+    class AttrMeasure:
+        def compute(self, ctx):
+            record(ctx, "seen", ctx.item.event_id)
+            return float(ctx.item.attrs.get("x", float("nan")))
+
+
+M = {"m": MeasureSpec("test.design_attr")}
+T_ABS = {"target": TargetSpec("mkt", "y", abs_change, entity="Y")}
+C = {"surprise": AttrControl("surprise"), "vol": TargetSpec("mkt", "y", trailing_mean_abs(20), entity="Y")}
+
+
+def level(values, i):
+    return float(values[i])
+
+
+LEVEL = Target("level", (0, 0), level)
+
+
+def event_view(skip=(), events=(), as_of=datetime(2025, 1, 15, tzinfo=UTC)):
+    cat = Catalog(
+        {
+            "mkt": MemSeries({"y": daily("y", "Y", yield_value, skip=skip)}),
+            "ev": MemEvents(events or [ev("dummy", ny(2024, 1, 3, 12))]),
+        }
+    )
+    return PointInTimeView(cat, as_of)
+
+
+# --- targets -----------------------------------------------------------------------------------
+
+
+S = pd.Series([1.0, 1.5, 1.2, 1.2, 2.0, float("nan"), 3.0])
+
+
+def test_targets_on_a_hand_built_series():
+    assert abs_change(S, 1) == pytest.approx(0.5)
+    assert signed_change(S, 2) == pytest.approx(-0.3 * 10_000)  # basis points of a decimal-unit series
+    assert signed_change.with_scale(100)(S, 2) == pytest.approx(-30.0)  # a series quoted in percent
+    assert fwd_mean_abs(2)(S, 1) == pytest.approx((0.3 + 0.0) / 2)
+    assert trailing_mean_abs(2)(S, 3) == pytest.approx((0.5 + 0.3) / 2)
+    assert window_change(1, 3)(S, 0) == pytest.approx(1.2 - 1.0)  # sessions 1..3 after the row
+    assert window_change(0, 0)(S, 1) == pytest.approx(0.5)  # the row's own session change
+
+
+@pytest.mark.parametrize(
+    "target, i",
+    [
+        (abs_change, 0),
+        (signed_change, 0),
+        (fwd_mean_abs(3), 4),
+        (trailing_mean_abs(3), 3),
+        (window_change(2, 10), 0),
+        (abs_change, 7),
+        (abs_change, -1),
+    ],
+)
+def test_targets_out_of_range_are_nan_not_errors(target, i):
+    assert math.isnan(target(S, i))
+
+
+def test_targets_propagate_missing_values_as_nan():
+    assert math.isnan(abs_change(S, 5)) and math.isnan(abs_change(S, 6))
+    assert math.isnan(fwd_mean_abs(2)(S, 4))
+
+
+def test_target_spans_and_bad_parameters():
+    assert abs_change.span == (-1, 0)
+    assert fwd_mean_abs(5).span == (0, 5)
+    assert trailing_mean_abs(20).span == (-21, -1)
+    assert window_change(2, 127).span == (1, 127)
+    for bad in (
+        lambda: fwd_mean_abs(0),
+        lambda: trailing_mean_abs(0),
+        lambda: window_change(3, 2),
+        lambda: fwd_mean_abs(1.5),
+        lambda: Target("x", (1, 0), level),
+    ):
+        with pytest.raises(QuantLabError, match=r"^\[bad_target\]"):
+            bad()
+
+
+# --- event design ------------------------------------------------------------------------------
+
+
+def events_with_edge_and_gap():
+    return [
+        ev("ok", ny(2024, 6, 12, 14), x=0.5, surprise=1.0),
+        ev("edge", ny(2024, 2, 1, 14), x=0.5, surprise=1.0),  # 21 sessions after the series start
+        ev("gap", ny(2024, 7, 10, 14), x=0.5, surprise=1.0),  # its post session row is missing
+    ]
+
+
+def test_event_near_edge_and_missing_target_are_dropped_and_counted():
+    view = event_view(skip={D(2024, 7, 10)})
+    f = EventDesign("e", "close_to_close", "drop").rows(view, events_with_edge_and_gap(), M, T_ABS, C)
+    assert f.dropped == {"edge": 1, "missing_target": 1, "non_trading_day": 0}
+    assert not (f.df["target"] == 0).any()
+    assert list(f.df["event_id"]) == ["ok"]
+    assert f.dropped_ids == {"edge": ["edge"], "missing_target": ["gap"]}
+    i = SESSIONS.index(D(2024, 6, 12))
+    assert f.df["target"].iloc[0] == pytest.approx(abs(yield_value(i) - yield_value(i - 1)))
+    assert f.df["post_row_date"].iloc[0] == D(2024, 6, 12)
+    assert f.df["pre_row_date"].iloc[0] == D(2024, 6, 11)
+
+
+def test_event_far_edge_counts_too():
+    view = event_view()
+    f = EventDesign("e", "close_to_close", "drop").rows(view, [ev("late", ny(2024, 12, 2, 10))], {}, T_ABS)
+    assert f.dropped["edge"] == 1 and f.df.empty
+
+
+def test_trim_zero_keeps_events_near_the_edges():
+    view = event_view()
+    f = EventDesign("e", "close_to_close", "drop", trim=(0, 0)).rows(
+        view, [ev("early", ny(2024, 1, 3, 10)), ev("first", ny(2024, 1, 2, 10))], {}, T_ABS
+    )
+    assert list(f.df["event_id"]) == ["early"]  # the first session has no pre row: edge
+    assert f.dropped == {"edge": 1, "missing_target": 0, "non_trading_day": 0}
+
+
+def test_event_time_aware_uses_observed_at():  # statement 14:00 ET, yield observed 15:30 ET same day
+    view = event_view()
+    ev_14h = ev("s", ny(2024, 5, 1, 14))
+    f = EventDesign("e", "event_time_aware", "next").rows(view, [ev_14h], {}, T_ABS)
+    assert f.df["post_row_date"].iloc[0] == D(2024, 5, 1)
+    ev_16h = ev("s", ny(2024, 5, 1, 16))  # after the 15:30 observation: next session
+    f = EventDesign("e", "event_time_aware", "next").rows(view, [ev_16h], {}, T_ABS)
+    assert f.df["post_row_date"].iloc[0] == D(2024, 5, 2)
+
+
+def test_close_to_close_uses_the_session_close():
+    view = event_view()
+    d = EventDesign("e", "close_to_close", "next")
+    assert d.rows(view, [ev("a", ny(2024, 5, 1, 15, 59))], {}, T_ABS).df["post_row_date"].iloc[0] == D(
+        2024, 5, 1
+    )
+    assert d.rows(view, [ev("a", ny(2024, 5, 1, 16))], {}, T_ABS).df["post_row_date"].iloc[0] == D(2024, 5, 2)
+
+
+def post_dates(design, view, events, target=None):
+    target = target or {"target": TargetSpec("mkt", "y", LEVEL, entity="Y")}
+    f = design.rows(view, events, {}, target)
+    return dict(zip(f.df["event_id"], f.df["post_row_date"], strict=True)), f
+
+
+def test_close_to_close_across_dst_fridays_and_after_hours():
+    view = event_view()
+    design = EventDesign("e", "close_to_close", "next", trim=(0, 0))
+    got, _ = post_dates(
+        design,
+        view,
+        [
+            ev("fri_1559", ny(2024, 3, 8, 15, 59)),
+            ev("fri_160001", ny(2024, 3, 8, 16, 0, 1)),  # Friday before DST starts: next session Monday
+            ev("mon_1630_edt", datetime(2024, 3, 11, 20, 30, tzinfo=UTC)),  # 16:30 EDT: after the close
+            ev("fri_1630_edt", datetime(2024, 11, 1, 20, 30, tzinfo=UTC)),  # Friday before DST ends
+            ev("mon_1530_est", datetime(2024, 11, 4, 20, 30, tzinfo=UTC)),  # 15:30 EST: before the close
+        ],
+    )
+    assert got == {
+        "fri_1559": D(2024, 3, 8),
+        "fri_160001": D(2024, 3, 11),
+        "mon_1630_edt": D(2024, 3, 12),
+        "fri_1630_edt": D(2024, 11, 4),
+        "mon_1530_est": D(2024, 11, 4),
+    }
+
+
+def test_event_time_aware_across_dst_and_on_a_missing_observation():
+    design = EventDesign("e", "event_time_aware", "next", trim=(0, 0))
+    events = [
+        ev("fri", datetime(2024, 3, 8, 19, 45, tzinfo=UTC)),  # 14:45 EST, before the 15:30 observation
+        ev("mon", datetime(2024, 3, 11, 19, 45, tzinfo=UTC)),  # 15:45 EDT, after the 15:30 observation
+    ]
+    got, _ = post_dates(design, event_view(), events)
+    assert got == {"fri": D(2024, 3, 8), "mon": D(2024, 3, 12)}
+    # With Monday's row missing, its observation instant is inferred at 15:30 local (EDT), not from UTC.
+    got, f = post_dates(design, event_view(skip={D(2024, 3, 11)}), events)
+    assert got == {"fri": D(2024, 3, 8), "mon": D(2024, 3, 12)}
+    assert f.dropped["missing_target"] == 0
+
+
+def test_non_trading_day_next_or_drop():
+    view = event_view()
+    sat = [ev("sat", ny(2024, 6, 15, 11)), ev("ok", ny(2024, 6, 12, 11))]
+    f = EventDesign("e", "close_to_close", "drop").rows(view, sat, {}, T_ABS)
+    assert f.dropped == {"edge": 0, "missing_target": 0, "non_trading_day": 1}
+    assert f.dropped_ids == {"non_trading_day": ["sat"]}
+    f = EventDesign("e", "close_to_close", "next").rows(view, sat, {}, T_ABS)
+    assert dict(zip(f.df["event_id"], f.df["post_row_date"], strict=True))["sat"] == D(2024, 6, 17)
+    f = EventDesign("e", "event_time_aware", "drop").rows(view, sat, {}, T_ABS)
+    assert f.dropped["non_trading_day"] == 1
+
+
+def test_post_after_is_added_before_alignment():
+    view = event_view()
+    e = [ev("a", ny(2024, 5, 1, 15, 30))]
+    d0 = EventDesign("e", "close_to_close", "next").rows(view, e, {}, T_ABS)
+    d1 = EventDesign("e", "close_to_close", "next", post_after=timedelta(hours=1)).rows(view, e, {}, T_ABS)
+    assert d0.df["post_row_date"].iloc[0] == D(2024, 5, 1)
+    assert d1.df["post_row_date"].iloc[0] == D(2024, 5, 2)
+    assert d1.df["aligned_at"].iloc[0] == ny(2024, 5, 1, 16, 30)
+
+
+def test_measures_controls_and_diagnostics():
+    view = event_view()
+    events = [
+        ev("a", ny(2024, 6, 12, 14), x=0.25, surprise=2.0),
+        ev("no_measure", ny(2024, 6, 13, 14), surprise=1.0),  # the measure is NaN: dropped, not zero
+        ev("no_control", ny(2024, 6, 14, 14), x=0.5),  # no surprise attribute
+    ]
+    f = EventDesign("e", "close_to_close", "drop").rows(view, events, M, T_ABS, C)
+    assert list(f.df["event_id"]) == ["a"]
+    assert f.df["m"].iloc[0] == 0.25 and f.df["surprise"].iloc[0] == 2.0
+    i = SESSIONS.index(D(2024, 6, 12))
+    vol = np.mean([abs(yield_value(i - k) - yield_value(i - k - 1)) for k in range(1, 21)])
+    assert f.df["vol"].iloc[0] == pytest.approx(vol)
+    assert f.dropped == {
+        "edge": 0,
+        "missing_target": 0,
+        "non_trading_day": 0,
+        "measure_nan": 1,
+        "missing_control": 1,
+    }
+    assert f.diagnostics == {"a": {"m": {"seen": "a"}}}
+    d = f.to_dict()
+    assert d["n_rows"] == 1 and d["dropped"] == f.dropped and d["ex_post_metadata"] == []
+
+
+def test_series_controls_must_look_before_the_row():
+    with pytest.raises(QuantLabError, match=r"^\[bad_control\]"):
+        EventDesign("e", "close_to_close", "drop").rows(
+            event_view(),
+            [ev("a", ny(2024, 6, 12, 14))],
+            {},
+            T_ABS,
+            {"bad": TargetSpec("mkt", "y", abs_change, entity="Y")},
+        )
+
+
+def test_series_control_is_read_as_known_at_the_event():
+    # The previous session's value is published 20 hours after its 15:30 observation: not yet known
+    # at a 10:00 event, so the trailing control is missing (dropped and counted), never filled.
+    cat = Catalog({"mkt": MemSeries({"y": daily("y", "Y", yield_value, delay=timedelta(hours=20))})})
+    view = PointInTimeView(cat, AS_OF)
+    f = EventDesign("e", "close_to_close", "drop").rows(
+        view,
+        [ev("a", ny(2024, 6, 12, 10)), ev("b", ny(2024, 6, 12, 14))],
+        {},
+        T_ABS,
+        {"vol": TargetSpec("mkt", "y", trailing_mean_abs(20), entity="Y")},
+    )
+    assert list(f.df["event_id"]) == ["b"]
+    assert f.dropped["missing_control"] == 1
+
+
+def test_events_read_through_the_view_and_look_ahead_refused():
+    events = [ev("a", ny(2024, 6, 12, 14)), ev("b", ny(2025, 3, 1, 14))]
+    view = event_view(events=events, as_of=datetime(2025, 1, 15, tzinfo=UTC))
+    f = EventDesign("e", "close_to_close", "drop").rows(view, "ev", {}, T_ABS)
+    assert list(f.df["event_id"]) == ["a"]  # b is not known at as_of
+    with pytest.raises(LookAheadError):
+        EventDesign("e", "close_to_close", "drop").rows(view, events, {}, T_ABS)
+    with pytest.raises(QuantLabError, match=r"^\[bad_events\]"):
+        EventDesign("other", "close_to_close", "drop").rows(view, events[:1], {}, T_ABS)
+
+
+def test_bad_event_design_parameters():
+    for kwargs in ({"align": "open"}, {"non_trading_day": "skip"}, {"trim": (-1, 3)}):
+        args = {"event_type": "e", "align": "close_to_close", "non_trading_day": "drop", **kwargs}
+        with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+            EventDesign(**args)
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+        EventDesign("e", "close_to_close", "drop").rows(event_view(), [], {}, {})
+
+
+def test_prior_event_control():
+    statement = ev("st", ny(2024, 6, 12, 14), event_type="statement")
+    later = ev("st2", ny(2024, 7, 31, 14), event_type="statement")
+    minutes = ev("mn", ny(2024, 7, 2, 14), event_type="minutes")
+    view = event_view(events=[statement, later, minutes])
+    prior = PriorEventControl("ev", "statement", TargetSpec("mkt", "y", abs_change, entity="Y"))
+    f = EventDesign("minutes", "close_to_close", "drop").rows(view, [minutes], {}, T_ABS, {"prior": prior})
+    i = SESSIONS.index(D(2024, 6, 12))
+    assert f.df["prior"].iloc[0] == pytest.approx(abs(yield_value(i) - yield_value(i - 1)))
+    first = ev("mn0", ny(2024, 5, 22, 14), event_type="minutes")  # no statement before it
+    f = EventDesign("minutes", "close_to_close", "drop").rows(view, [first], {}, T_ABS, {"prior": prior})
+    assert f.df.empty and f.dropped["missing_control"] == 1
+
+
+# --- timeline ----------------------------------------------------------------------------------
+
+
+def test_prior_control_required_when_timeline_declares_priors():
+    assert Timeline({"minutes": ["statement"]}).requires_prior_control("minutes") is True
+    assert Timeline({"minutes": ["statement"]}).requires_prior_control("statement") is False
+
+
+def test_timeline_validator_needs_a_prior_control_or_a_reason():
+    tl = Timeline({"minutes": ["statement", "speech"]})
+    target = TargetSpec("mkt", "y", abs_change, entity="Y")
+    problems = tl.problems("minutes", {"p": PriorEventControl("ev", "statement", target)})
+    assert len(problems) == 1 and "speech" in problems[0]
+    assert tl.problems("minutes", {}, reason="the speech and statement days never overlap") == []
+    assert tl.problems("statement", {}) == []
+    stray = tl.problems("statement", {"p": PriorEventControl("ev", "speech", target)})
+    assert len(stray) == 1 and "speech" in stray[0]
+    with pytest.raises(QuantLabError, match=r"^\[bad_timeline\]"):
+        Timeline({"minutes": "statement"})
+
+
+# --- panel design ------------------------------------------------------------------------------
+
+R = {"A": 0.001, "B": 0.002, "C": -0.001}  # daily log total returns
+
+
+def tr_frame(skip=None):
+    skip = skip or {}
+    return pd.concat(
+        [
+            daily("tr", e, lambda i, r=r: 100.0 * math.exp(r * i), obs=time(16), skip=skip.get(e, ()))
+            for e, r in R.items()
+        ],
+        ignore_index=True,
+    )
+
+
+def member_row(entity, valid, value, known):
+    return {
+        "series_id": "members",
+        "entity": entity,
+        "valid_date": valid,
+        "observed_at": known,
+        "known_at": known,
+        "known_at_kind": "published",
+        "known_at_basis": "test",
+        "value": value,
+    }
+
+
+def members_frame():
+    return pd.DataFrame(
+        [
+            member_row("A", D(2024, 1, 2), 1.0, ny(2024, 1, 2, 8)),
+            member_row("B", D(2024, 1, 2), 1.0, ny(2024, 1, 2, 8)),
+            member_row("B", D(2024, 6, 3), 0.0, ny(2024, 6, 3, 8)),  # B leaves in June
+            # C joins as of April, but the change is published only in July (a backfill).
+            member_row("C", D(2024, 4, 1), 1.0, ny(2024, 7, 1, 8)),
+        ]
+    )
+
+
+def panel_view(roles=None, members=None, skip=None):
+    cat = Catalog(
+        {
+            "mkt": MemSeries(
+                {"tr": tr_frame(skip), "members": members if members is not None else members_frame()}, roles
+            )
+        }
+    )
+    return PointInTimeView(cat, AS_OF)
+
+
+TR = TargetSpec("mkt", "tr")
+
+
+def filing(event_id, entity, when, **attrs):
+    return ev(event_id, when, event_type="filing", entity=entity, **attrs)
+
+
+def filings():
+    return [
+        filing("A_may", "A", ny(2024, 5, 1, 10)),
+        filing("C_may", "C", ny(2024, 5, 1, 10)),  # C's membership is not yet known in May
+        filing("A_aug", "A", ny(2024, 8, 1, 10)),
+        filing("B_aug", "B", ny(2024, 8, 1, 10)),  # B has left
+        filing("C_aug", "C", ny(2024, 8, 1, 10)),
+    ]
+
+
+def test_panel_abnormal_return_is_relative_to_pit_universe():
+    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(panel_view(), filings(), {}, TR)
+    got = f.df.set_index("event_id")
+    assert sorted(got.index) == ["A_aug", "A_may", "C_aug"]
+    # May: the universe is {A, B}; C's backfilled joining row was not known yet.
+    assert got.loc["A_may", "fwd"] == pytest.approx(5 * R["A"] - 5 * (R["A"] + R["B"]) / 2)
+    assert got.loc["A_may", "n_universe_fwd"] == 2
+    # August: B has left and C has joined: the universe is {A, C}.
+    assert got.loc["A_aug", "fwd"] == pytest.approx(5 * R["A"] - 5 * (R["A"] + R["C"]) / 2)
+    assert got.loc["C_aug", "fwd"] == pytest.approx(5 * R["C"] - 5 * (R["A"] + R["C"]) / 2)
+    assert got.loc["A_aug", "raw_fwd"] == pytest.approx(5 * R["A"])
+    assert got.loc["A_aug", "bench_fwd"] == pytest.approx(5 * (R["A"] + R["C"]) / 2)
+    assert got.loc["A_may", "period"] == "2024-05" and got.loc["A_aug", "row_date"] == D(2024, 8, 1)
+    assert f.dropped == {"edge": 0, "missing_target": 0, "non_trading_day": 0, "not_in_universe": 2}
+    assert sorted(f.dropped_ids["not_in_universe"]) == ["B_aug", "C_may"]
+    assert f.ex_post_metadata == []
+    assert f.meta["periods_below_min_entities"] == ["2024-05", "2024-08"]
+
+
+def test_panel_rows_follow_availability_after_hours_and_dst():
+    events = [
+        filing("fri_1559", "A", ny(2024, 3, 8, 15, 59)),
+        filing("fri_160001", "A", ny(2024, 3, 8, 16, 0, 1)),  # after hours on the Friday before DST
+        # Released in the morning, but known only after the close: the known clock decides.
+        filing("late_known", "A", ny(2024, 3, 8, 10), known_at=ny(2024, 3, 8, 16, 0, 1)),
+        filing("sat", "A", ny(2024, 3, 9, 12)),
+    ]
+    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(panel_view(), events, {}, TR)
+    got = dict(zip(f.df["event_id"], f.df["row_date"], strict=True))
+    assert got == {
+        "fri_1559": D(2024, 3, 8),
+        "fri_160001": D(2024, 3, 11),
+        "late_known": D(2024, 3, 11),
+        "sat": D(2024, 3, 11),
+    }
+    assert f.dropped["non_trading_day"] == 0
+
+
+def test_window_change_reads_only_its_endpoints():
+    # A level index carries the return across a missing interior session.
+    view = panel_view(skip={"A": (D(2024, 9, 5),)})
+    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(
+        view, [filing("a", "A", ny(2024, 9, 3, 10))], {}, TR
+    )
+    assert f.df["raw_fwd"].iloc[0] == pytest.approx(5 * R["A"])
+
+
+def test_panel_edge_and_missing_target_dropped_never_zero():
+    events = [
+        filing("edge", "A", ny(2024, 12, 26, 10)),  # the window runs past the series end
+        filing("gap", "A", ny(2024, 9, 3, 10)),  # the window's last session (9/10) has no row
+        filing("ok", "A", ny(2024, 9, 16, 10)),
+    ]
+    view = panel_view(skip={"A": (D(2024, 9, 10),)})
+    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(view, events, {}, TR)
+    assert list(f.df["event_id"]) == ["ok"]
+    assert f.dropped == {"edge": 1, "missing_target": 1, "non_trading_day": 0}
+
+
+def test_panel_skips_universe_members_without_returns_and_counts_an_empty_universe():
+    # B has no row at the window's end: the benchmark is over the members that have a full window.
+    view = panel_view(skip={"B": (D(2024, 5, 8),)})
+    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(view, filings()[:1], {}, TR)
+    assert f.df["fwd"].iloc[0] == pytest.approx(0.0) and f.df["n_universe_fwd"].iloc[0] == 1
+    members = pd.DataFrame([member_row("A", D(2024, 1, 2), 1.0, ny(2024, 1, 2, 8))])
+    view = panel_view(members=members, skip={"A": (D(2024, 5, 8),)})
+    f = PanelDesign({"fwd": (1, 5)}, universe="members", require_member=False).rows(
+        view, [filing("B_may", "B", ny(2024, 5, 1, 10))], {}, TR
+    )
+    assert f.df.empty and f.dropped["universe_missing"] == 1
+
+
+def test_panel_system_knowledge_universe_is_disclosed():
+    # Published once, long after the sample: read latest and disclosed, membership still by valid date.
+    later = ny(2026, 12, 1, 8)
+    members = pd.DataFrame(
+        [
+            member_row("A", D(2024, 1, 2), 1.0, later),
+            member_row("B", D(2024, 1, 2), 1.0, later),
+            member_row("B", D(2024, 6, 3), 0.0, later),
+            member_row("C", D(2024, 4, 1), 1.0, later),
+        ]
+    )
+    view = panel_view(roles={"members": "system_knowledge"}, members=members)
+    f = PanelDesign({"fwd": (1, 5)}, universe="members").rows(view, filings(), {}, TR)
+    assert f.ex_post_metadata == ["mkt:members"]
+    got = f.df.set_index("event_id")
+    # Read latest, C counts from April: the May universe is {A, B, C}.
+    assert got.loc["A_may", "n_universe_fwd"] == 3
+
+
+def test_panel_measures_controls_and_bad_inputs():
+    events = [filing("A_may", "A", ny(2024, 5, 1, 10), x=0.5, size=3.0)]
+    f = PanelDesign({"fwd": (1, 5), "pre": (-5, -1)}, universe="members").rows(
+        panel_view(), events, M, TR, {"size": AttrControl("size")}
+    )
+    assert f.df["m"].iloc[0] == 0.5 and f.df["size"].iloc[0] == 3.0
+    assert f.df["pre"].iloc[0] == pytest.approx(5 * R["A"] - 5 * (R["A"] + R["B"]) / 2)
+    assert f.diagnostics == {"A_may": {"m": {"seen": "A_may"}}}
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+        PanelDesign({}, universe="members")
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+        PanelDesign({"w": (5, 1)}, universe="members")
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+        PanelDesign({"w": (1, 5)}, universe="members", period="fortnight")
+    with pytest.raises(QuantLabError, match=r"^\[bad_design\]"):
+        PanelDesign({"w": (1, 5)}, universe="members").rows(
+            panel_view(), events, {}, TargetSpec("mkt", "tr", abs_change)
+        )
+    with pytest.raises(QuantLabError, match=r"^\[bad_control\]"):
+        PanelDesign({"w": (1, 5)}, universe="members").rows(
+            panel_view(), events, {}, TR, {"p": PriorEventControl("ev", "x", TR)}
+        )
+
+
+def test_design_frame_defaults():
+    f = DesignFrame(pd.DataFrame(), {"edge": 0, "missing_target": 0, "non_trading_day": 0})
+    assert f.diagnostics == {} and f.ex_post_metadata == [] and f.dropped_ids == {}
+
+
+def test_panel_availability_rule_is_configurable():
+    lagged = PanelDesign({"fwd": (1, 5)}, universe="members", availability=AvailabilityRule(lag_sessions=1))
+    f = lagged.rows(panel_view(), filings()[:1], {}, TR)
+    assert f.df["row_date"].iloc[0] == D(2024, 5, 2)
+
+
+# --- point-in-time: truncation invariance ------------------------------------------------------
+
+
+def test_event_design_is_truncation_invariant():
+    from quant_lab.pit.invariance import assert_truncation_invariant
+
+    events = [
+        ev("a", ny(2024, 6, 12, 14), surprise=1.0),
+        ev("b", ny(2024, 8, 14, 14), surprise=2.0),
+        ev("c", ny(2024, 12, 20, 14), surprise=3.0),
+    ]
+    cat = Catalog({"mkt": MemSeries({"y": daily("y", "Y", yield_value)}), "ev": MemEvents(events)})
+    design = EventDesign("e", "close_to_close", "drop", trim=(5, 5))
+
+    def fn(view):
+        f = design.rows(
+            view,
+            "ev",
+            {},
+            T_ABS,
+            {
+                "surprise": AttrControl("surprise"),
+                "vol": TargetSpec("mkt", "y", trailing_mean_abs(3), entity="Y"),
+            },
+        )
+        return f.df, f.dropped
+
+    assert_truncation_invariant(fn, cat, datetime(2024, 9, 1, tzinfo=UTC), rng=np.random.default_rng(3))
+
+
+def test_panel_design_is_truncation_invariant():
+    from quant_lab.pit.invariance import assert_truncation_invariant
+
+    cat = Catalog(
+        {
+            "mkt": MemSeries({"tr": tr_frame(), "members": members_frame()}),
+            "ev": MemEvents([*filings(), filing("A_nov", "A", ny(2024, 11, 1, 10))]),
+        }
+    )
+    design = PanelDesign({"fwd": (1, 5)}, universe="members", event_type="filing")
+
+    def fn(view):
+        f = design.rows(view, "ev", {}, TR)
+        return f.df, f.dropped
+
+    for t in (datetime(2024, 8, 9, tzinfo=UTC), AS_OF):
+        assert_truncation_invariant(fn, cat, t, rng=np.random.default_rng(4))
+
+
+def test_calendar_sessions_in_range():
+    assert CAL.sessions_in_range(D(2024, 3, 8), D(2024, 3, 11)) == [D(2024, 3, 8), D(2024, 3, 11)]
+    assert CAL.sessions_in_range(D(2024, 3, 9), D(2024, 3, 10)) == []
+    assert CAL.sessions_in_range(D(2024, 3, 11), D(2024, 3, 8)) == []
