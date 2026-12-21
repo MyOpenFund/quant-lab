@@ -92,6 +92,7 @@ class IntervalRecord:
         self.cash_end = 0.0
         self.cash_legs: dict[str, float] = dict.fromkeys(LEGS, 0.0)
         self.trades: list = []  # the TradeRecords of the interval (filled by the engine)
+        self.cancelled: list[tuple[str, str, datetime]] = []  # (entity, reason, at), filled by the engine
         self._names = names if names is not None else []
         self._ops: list[tuple] = []
         self._end: np.ndarray | None = None
@@ -155,6 +156,11 @@ class IntervalRecord:
     @property
     def positions(self) -> dict[str, dict]:
         return self._expand()[0]
+
+    @property
+    def equity_end(self) -> float:
+        """Cash plus every position at the interval's end (the ledger's equity then)."""
+        return self.cash_end + (float(self._end.sum()) if self._end is not None else 0.0)
 
     @property
     def growths(self) -> dict[str, list]:

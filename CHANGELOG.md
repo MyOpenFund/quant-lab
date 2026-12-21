@@ -16,6 +16,12 @@ Phase 2b-1: the backtest engine (in progress).
   booked to cash and grown) with an identity check, the `next_close` executor, the model protocol and
   registry (`quant_lab.models` entry points) with `constant`, `momentum` and `moving_average`, portfolio
   construction rules, and `run_backtest` (decision-date loop, replay and prepared reruns).
+- **Journal** `quant-lab/journal/v1` (`quant_lab.backtest`): one hash-chained line per decision (its reads,
+  child views included, with system-knowledge tables apart; universe; model; prediction; target; and what its
+  interval booked: trades, cancelled orders, cash legs, per-position steps, growths), bound to the sheet hash
+  and the data fingerprint, built on first access; `check_journal_lines` checks the chain, the order of
+  decisions, fills after decisions, weights, and positions, cash and equity recomputed from the lines,
+  without the data.
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
   by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
   of 20 years x 500 entities takes about 4 s (was 22 s).

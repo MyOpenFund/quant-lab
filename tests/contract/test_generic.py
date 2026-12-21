@@ -93,6 +93,8 @@ BACKTEST = [
     "RunOptions",
     "PreparedRun",
     "BacktestResult",
+    "JournalLine",
+    "check_journal_lines",
 ]
 GRAPH = [
     "mutual_knn",

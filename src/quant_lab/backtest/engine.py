@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ import pandas as pd
 from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.execution import Order, get_executor
 from quant_lab.backtest.instruments import Disclosure, InstrumentBook, MarkBatch, MarkTracker, NewMark
+from quant_lab.backtest.journal import JournalLine, build_journal
 from quant_lab.backtest.models import (
     InputServices,
     LabelSet,
@@ -128,9 +130,38 @@ class BacktestResult:
     ex_post_metadata: list[str] = field(default_factory=list)
     cache_stats: dict[str, Any] = field(default_factory=dict)
     prepared: PreparedRun | None = None
-    journal: Any = None
+    journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     lookahead: Any = None
     result: Any = None
+
+    @cached_property
+    def journal(self) -> list[JournalLine]:
+        """One journal line per decision, built on first access from the decision lines and intervals (a
+        rerun that never reads it, such as a replay, does not pay for it)."""
+        return build_journal(
+            sheet_hash=self.sheet_hash,
+            data_fingerprint=self.data_fingerprint,
+            decision_lines=self.decision_lines,
+            intervals=self.intervals,
+            predictions=self.predictions,
+            targets=self.targets,
+            fits=self.fits,
+            **self.journal_inputs,
+        )
+
+
+def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
+    """The catalog's system-knowledge tables and the sheet's price tables, as ``(source, series_id)``."""
+    system = set()
+    for name in catalog.names():
+        roles = getattr(catalog.get(name), "table_roles", None)
+        if callable(roles):
+            system.update((name, sid) for sid, role in roles().items() if role == "system_knowledge")
+    prices = set()
+    for c in sheet.instruments.values():
+        sid = getattr(c, "close", None) or getattr(c, "level", None) or getattr(c, "returns", None)
+        prices.add((c.source, sid))
+    return frozenset(system), frozenset(prices)
 
 
 def _rate_reader(sheet, root):
@@ -258,10 +289,18 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     rate = _rate_reader(sheet, root)
     counters: Counter = Counter()
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
+    system_tables, price_tables = _table_sets(sheet, catalog)
+    res.journal_inputs = {
+        "model_name": sheet.signal.model.name,
+        "model_version": str(sheet.signal.model.version),
+        "system_tables": system_tables,
+        "price_tables": price_tables,
+    }
     exposures: list[tuple[date, float, float]] = []
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
     interval_trades: list = []
+    interval_cancels: list[tuple[str, str, datetime]] = []
     stream_out: list[tuple] = []
     universes: list[tuple[str, ...]] = []
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
@@ -302,8 +341,8 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                         ledger.delist(names[i], it.at, it.session, policy)
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
-                        if stale[ledger.code(e)]:
-                            executor.cancel(e, "stale", it.at)
+                        if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
+                            interval_cancels.append((e, "stale", it.at))
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()
                 exposures.append((it.session, gross, net))
@@ -343,8 +382,10 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         rec = ledger.take_interval()  # the interval of decision d-1 (before decision 0: history, dropped)
         if d.index > 0:
             rec.trades = list(interval_trades)
+            rec.cancelled = list(interval_cancels)
             res.intervals.append(rec)
         interval_trades.clear()
+        interval_cancels.clear()
         ledger.check_identity()
         v = root.at(d.at, track=True)  # unfilled orders are cancelled and counted when new orders are placed
         if prepared is not None:
@@ -404,6 +445,8 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             units = w * max(equity, 0.0) / lv - ledger.values()[idx] / lv
             orders = [Order(d.index, e, u, d.at, fs) for e, u in zip(sized, units.tolist(), strict=True)
                       if abs(u) > DUST_UNITS]  # fmt: skip
+        if d.index > 0:  # what is still pending is cancelled now: the previous interval's unfilled orders
+            res.intervals[-1].cancelled.extend((e, "unfilled", d.at) for e in sorted(executor.pending()))
         executor.place(orders, d.at)  # a skipped decision places nothing and cancels what is pending
         if skipped:
             counters[f"skipped_{skipped}"] += 1
@@ -418,6 +461,10 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 "equity": equity,
                 "orders": len(orders),
                 "tree_log": v.tree_access_log,
+                "t_d": d.at,
+                "view_as_of": v.as_of,
+                "universe": universe,
+                "held": ctx.state.weights,
             }
         )
         if opts.progress is not None:
@@ -434,6 +481,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         final_items = ()
     rec = ledger.take_interval()
     rec.trades = list(interval_trades)
+    rec.cancelled = list(interval_cancels) + [(e, "end_of_run", root_at) for e in sorted(executor.pending())]
     res.intervals.append(rec)
     ledger.check_identity()
 
