@@ -63,6 +63,42 @@ def test_ols_hac_nw_slope():
     assert r.p[1] == pytest.approx(float(nw_fixed_b_p(r.t[1], 16 / 150)[0]), rel=1e-12)
 
 
-def test_nw_tiny_sample_flags_bound():
-    r = hac_mean([0.1, -0.2, 0.4, 0.3, -0.1], lrv="nw")  # S = 3, b = 0.6 beyond the table
-    assert r.p_bound is True
+def test_nw_needs_eight_observations():
+    # below 8 rows S/T > 0.5 or the fixed-b size is far off (9.6 % at T = 5): no p rather than a wrong one
+    r = hac_mean([0.1, -0.2, 0.4, 0.3, -0.1, 0.2, 0.05], lrv="nw")
+    assert r.reason == "too_few_observations" and np.isnan(r.p) and r.p_bound is False
+    o = ols_hac([0.1, -0.2, 0.4, 0.3, -0.1, 0.2, 0.05], np.ones(7), lrv="nw")
+    assert np.isnan(o.p).all()
+    assert np.isfinite(hac_mean(np.random.default_rng(1).normal(size=8), lrv="nw").p)
+
+
+def test_ols_p_bound_is_per_coefficient():
+    rng = np.random.default_rng(13)
+    x = rng.normal(size=100)
+    y = 50.0 + 0.0 * x + rng.normal(size=100)  # huge intercept t, slope near zero
+    r = ols_hac(y, np.column_stack([np.ones(100), x]), lrv="nw")
+    assert r.p_bound.tolist() == [True, False] and r.to_dict()["p_bound"] == [True, False]
+
+
+def test_fixed_b_p_is_continuous_at_the_clip_edge():
+    b = 0.0525  # between two grid rows
+    q = np.linspace(3.0, 4.6, 4001)
+    p, bound = nw_fixed_b_p(q, b)
+    assert np.all(np.diff(p) <= 1e-12)
+    assert np.max(np.abs(np.diff(p))) < 2e-5  # no jump at the clip edge
+    assert np.all(p[bound] == 0.001) and np.all(p[~bound] >= 0.001)
+
+
+def test_fixed_b_exact_on_a_grid_point():
+    from scipy import stats as sps
+
+    assert float(nw_fixed_b_p(sps.norm.isf(0.025), 0.0)[0]) == pytest.approx(0.05, rel=1e-9)
+
+
+def test_table_matches_its_generator():
+    import hashlib
+    from pathlib import Path
+
+    src = (Path(__file__).parents[2] / "tools" / "fixed_b_bartlett.py").read_bytes()
+    blob = hashlib.sha1(b"blob %d\0" % len(src) + src).hexdigest()
+    assert load_fixed_b_table()["meta"]["generator_blob"] == blob

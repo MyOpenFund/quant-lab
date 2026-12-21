@@ -215,7 +215,8 @@ class OLSResult:
     p_dist: str = "normal"
     lrv: str = "nw_legacy"
     nu: int | None = None
-    p_bound: bool = False
+    p_bound: bool | np.ndarray = False
+    """Per coefficient for ``lrv="nw"`` (True where p was clipped at the fixed-b table's 0.001); False else."""
 
     @property
     def lags_used(self) -> int:
@@ -256,14 +257,16 @@ def _bartlett_lrv_llsw(u: np.ndarray, S: int) -> np.ndarray:
     return out
 
 
-def _fixed_b_p(t, S: int, n: int):
-    from quant_lab.stats.fixed_b import B_MAX, nw_fixed_b_p
+NW_MIN_OBSERVATIONS = 8
+"""Below 8 rows S/T exceeds the fixed-b table (b > 0.5) or the fixed-b size is far off (9.6 % at T = 5 for a
+nominal 5 %); the ``nw`` option then gives no p rather than a wrong one."""
 
-    b = S / n
-    if b > B_MAX:
-        p, _ = nw_fixed_b_p(t, B_MAX)
-        return p, (np.ones(np.shape(p), dtype=bool) if np.ndim(p) else True)
-    return nw_fixed_b_p(t, b)
+
+def _fixed_b_p(t, S: int, n: int):
+    """``(p, p_bound)``; ``p_bound`` means only "p clipped at the table's smallest level"."""
+    from quant_lab.stats.fixed_b import nw_fixed_b_p
+
+    return nw_fixed_b_p(t, S / n)
 
 
 def _bartlett_long_run(u: np.ndarray, lags: int) -> np.ndarray:
@@ -340,11 +343,17 @@ def _ols_nw_fixed_b(params, XtX_inv, u, n, dropped) -> OLSResult:
     S = nw_truncation(n)
     cov = XtX_inv @ _bartlett_lrv_llsw(u, S) @ XtX_inv
     bad = _degenerate_coefficients(cov, XtX_inv, u)
+    if n < NW_MIN_OBSERVATIONS:
+        bad = np.ones_like(bad)
     bse = np.sqrt(np.clip(np.diag(cov), 0.0, None))
     t = params / np.where(bad, 1.0, bse)
-    p, bound = _fixed_b_p(t, S, n)
+    if n >= NW_MIN_OBSERVATIONS:
+        p, bound = _fixed_b_p(np.where(bad, 0.0, t), S, n)
+    else:
+        p, bound = np.full(t.shape, math.nan), np.zeros(t.shape, dtype=bool)
     bse, t, p = _nan_where(bad, bse, t, p)
-    return OLSResult(params, bse, t, p, n, S, False, dropped, "fixed_b", "nw", None, bool(np.any(bound)))
+    bound = np.asarray(bound, dtype=bool) & ~bad
+    return OLSResult(params, bse, t, p, n, S, False, dropped, "fixed_b", "nw", None, bound)
 
 
 class MeanT(tuple):
@@ -489,8 +498,8 @@ def _mean_nw_fixed_b(v, n, dropped) -> MeanT:
             p_bound=bool(bound),
         )
 
-    if n < 2:
-        return out(float(v[0]) if n == 1 else math.nan, math.nan, "too_few_observations")
+    if n < NW_MIN_OBSERVATIONS:
+        return out(float(v.mean()) if n >= 1 else math.nan, math.nan, "too_few_observations")
     mean = float(v.mean())
     d = (v - mean)[:, None]
     lrv_value = float(_bartlett_lrv_llsw(d, S)[0, 0]) / n
