@@ -190,6 +190,13 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             "prepared_mismatch", "the prepared run was built on other data or another booking (period, instruments, "
             "universe, schedule, execution): rerun without prepared",
         )  # fmt: skip
+    if prepared is not None and (
+        len(prepared.intervals) < len(decisions_run) or (opts.stop_after is None and not prepared.complete)
+    ):
+        raise QuantLabError(
+            "prepared_mismatch", f"the prepared run stops after decision {len(prepared.intervals) - 1}: it cannot "
+            "book a longer run; rerun without prepared",
+        )  # fmt: skip
     cal = TradingCalendar(sheet.schedule.calendar)
     hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
     avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
@@ -269,11 +276,11 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         if prepared is None:
             stream_out.append(items)
         book_stream(items)
+        rec = ledger.take_interval()  # the interval of decision d-1 (before decision 0: history, dropped)
         if d.index > 0:
-            rec = ledger.take_interval()
             rec.trades = list(interval_trades)
-            interval_trades.clear()
             res.intervals.append(rec)
+        interval_trades.clear()
         ledger.check_identity()
         v = root.at(d.at, track=True)  # unfilled orders are cancelled and counted when new orders are placed
         if prepared is not None:
@@ -303,7 +310,15 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         elif len(universe) < sheet.universe.min_size:
             skipped, target, pred = "universe_too_small", None, Prediction({})
         else:
-            pred = opts.replay[d.index] if opts.replay is not None else mdl.predict(ctx)
+            if opts.replay is not None:
+                if d.index not in opts.replay:
+                    raise QuantLabError(
+                        "bad_replay",
+                        f"the replay has no prediction for decision {d.index} ({d.at.isoformat()})",
+                    )
+                pred = opts.replay[d.index]
+            else:
+                pred = mdl.predict(ctx)
             pred = validate_prediction(pred, universe)
             target = constructor.construct(ctx, pred)
         res.predictions[d.index] = pred

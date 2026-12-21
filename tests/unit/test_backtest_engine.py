@@ -339,3 +339,32 @@ def test_skips_are_disclosed_with_their_counts():
     s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
     small = {x.code: x for x in run_backtest(s, w.catalog()).disclosures}["universe_too_small"]
     assert small.count == 1
+
+
+def test_history_before_the_first_decision_is_not_an_interval():
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for d in CAL.sessions_in_range(date(2023, 6, 1), DAYS[-1]):
+            w.price(e, d, 100.0)
+    res = run_backtest(constant_sheet(w), w.catalog())
+    first = min(g[0][0] for g in res.intervals[0].growths.values())
+    assert first > res.decisions[0].session
+
+
+def test_a_prepared_run_cut_short_is_refused_for_a_longer_run():
+    w = flat_world()
+    s = constant_sheet(w)
+    part = run_backtest(s, w.catalog(), options=RunOptions(stop_after=3))
+    with pytest.raises(QuantLabError, match="prepared_mismatch"):
+        run_backtest(s, w.catalog(), options=RunOptions(prepared=part.prepared))
+    with pytest.raises(QuantLabError, match="prepared_mismatch"):
+        run_backtest(s, w.catalog(), options=RunOptions(prepared=part.prepared, stop_after=4))
+    shorter = run_backtest(s, w.catalog(), options=RunOptions(prepared=part.prepared, stop_after=2))
+    assert shorter.booking_curve == part.booking_curve[: len(shorter.booking_curve)]
+
+
+def test_a_replay_missing_a_decision_is_refused():
+    w = flat_world()
+    s = constant_sheet(w)
+    with pytest.raises(QuantLabError, match="bad_replay"):
+        run_backtest(s, w.catalog(), options=RunOptions(replay={0: Prediction({"A": 1.0, "B": 1.0})}))
