@@ -460,6 +460,18 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
                     f"declare it under sources or use one of {sorted(s.sources)}",
                 )
             )
+    from quant_lab.backtest.portfolio import has_short_leg
+
+    pf = s.portfolio
+    if pf.net is not None and not has_short_leg(pf) and pf.net != pf.gross:
+        out.append(
+            _problem(
+                "portfolio.net",
+                "net_without_short_leg",
+                f"rule {pf.rule} has no short leg, so net equals gross ({pf.gross}); got {pf.net}",
+                "remove net, or add a short leg to the rule",
+            )
+        )
     try:
         json.dumps(s.signal.model.params, allow_nan=False)
     except ValueError:
