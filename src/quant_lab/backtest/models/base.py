@@ -13,6 +13,7 @@ import hashlib
 import importlib.metadata as md
 import inspect
 import math
+import numbers
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -110,40 +111,80 @@ class Model(Protocol):
 
 
 _REGISTRY: dict[str, dict[str, type]] = {}
+ENTRY_POINT_GROUP = "quant_lab.models"
 
 
 def model(cls: type) -> type:
-    """Register a model class (its ``info`` names it and its version)."""
+    """Register a model class (its ``info`` names it and its version). A second class for one (name,
+    version) is refused (``[model_conflict]``)."""
     info = cls.info
+    have = _REGISTRY.get(info.name, {}).get(info.version)
+    if have is not None and have is not cls:
+        raise QuantLabError(
+            "model_conflict",
+            f"model {info.name!r} version {info.version!r} is already registered by "
+            f"{have.__module__}.{have.__qualname__}",
+        )
     _REGISTRY.setdefault(info.name, {})[info.version] = cls
     return cls
 
 
-def _entry_point_classes(name: str) -> list[type]:
-    out = []
-    for ep in md.entry_points(group="quant_lab.models"):
-        if ep.name == name:
-            out.append(ep.load())
+def _load(ep) -> type:
+    """The class behind one entry point, refused when broken or named otherwise (``[bad_model_plugin]``)."""
+    where = f"entry point {ep.name!r} = {ep.value!r} in {ENTRY_POINT_GROUP}"
+    try:
+        cls = ep.load()
+        info = cls.info
+        name, version = info.name, str(info.version)
+    except Exception as e:  # any failure of a plugin is reported the same way
+        raise QuantLabError("bad_model_plugin", f"{where} cannot be loaded: {type(e).__name__}: {e}") from e
+    if name != ep.name:
+        raise QuantLabError("bad_model_plugin", f"{where} declares the model {name!r}: name them the same")
+    have = _REGISTRY.get(name, {}).get(version)
+    if have is not None and have is not cls:  # a plugin may also register itself with @model
+        raise QuantLabError(
+            "model_conflict", f"{where} declares {name!r} version {version!r}, already a registered model"
+        )
+    return cls
+
+
+def _plugins(name: str | None = None) -> dict[str, dict[str, type]]:
+    """Entry-point models (all, or those named ``name``); collisions refused (``[model_conflict]``)."""
+    out: dict[str, dict[str, type]] = {}
+    for ep in md.entry_points(group=ENTRY_POINT_GROUP):
+        if name is not None and ep.name != name:
+            continue
+        cls = _load(ep)
+        v = str(cls.info.version)
+        have = out.setdefault(ep.name, {}).get(v)
+        if have is not None and have is not cls:
+            raise QuantLabError(
+                "model_conflict",
+                f"two plugins declare {ep.name!r} version {v!r}: {have.__module__} and {cls.__module__}",
+            )
+        out[ep.name][v] = cls
     return out
 
 
 def list_models() -> dict[str, list[str]]:
-    found = {k: sorted(v) for k, v in _REGISTRY.items()}
-    for ep in md.entry_points(group="quant_lab.models"):
-        try:
-            cls = ep.load()
-            found.setdefault(cls.info.name, []).append(cls.info.version)
-        except (ImportError, AttributeError):  # a broken plugin is listed by name only
-            found.setdefault(ep.name, [])
-    return found
+    """Every model name with its versions, sorted, built-ins first then plugins (a broken or colliding
+    plugin is refused, as in ``build_model``)."""
+    found = {k: set(v) for k, v in _REGISTRY.items()}
+    for k, v in _plugins().items():
+        found.setdefault(k, set()).update(v)
+    return {k: sorted(v) for k, v in sorted(found.items())}
 
 
 def build_model(name: str, version: str, params: Mapping[str, Any] | None = None):
+    """The registry first, then the ``quant_lab.models`` entry points named ``name``. Refused: an unknown
+    name, a version that is not there, bad params, a broken plugin, or a plugin colliding with a registered
+    (name, version)."""
     versions = dict(_REGISTRY.get(name, {}))
-    for cls in _entry_point_classes(name):
-        versions[cls.info.version] = cls
+    for v, cls in _plugins(name).get(name, {}).items():
+        versions.setdefault(v, cls)
     if not versions:
-        raise QuantLabError("unknown_model", f"no model {name!r}; available: {sorted(list_models())}")
+        known = sorted(set(_REGISTRY) | {ep.name for ep in md.entry_points(group=ENTRY_POINT_GROUP)})
+        raise QuantLabError("unknown_model", f"no model {name!r}; available: {known}")
     cls = versions.get(str(version))
     if cls is None:
         raise QuantLabError(
@@ -159,29 +200,49 @@ def build_model(name: str, version: str, params: Mapping[str, Any] | None = None
 
 
 def model_code_version(m) -> dict:
+    """``{"distribution", "version", "source_sha256"}``: the installed distribution of the model's top
+    package (``None`` when not installed) and always the sha256 of the model's module source."""
     mod = sys.modules.get(type(m).__module__)
     top = type(m).__module__.split(".")[0]
     dist = md.packages_distributions().get(top)
-    if dist:
-        name = dist[0]
-        return {"distribution": name, "version": md.version(name), "source_sha256": None}
     try:
         src = inspect.getsource(mod) if mod is not None else inspect.getsource(type(m))
     except (OSError, TypeError):
         src = repr(type(m))
-    return {"distribution": None, "version": None, "source_sha256": hashlib.sha256(src.encode()).hexdigest()}
+    sha = hashlib.sha256(src.encode()).hexdigest()
+    if dist:
+        return {"distribution": dist[0], "version": md.version(dist[0]), "source_sha256": sha}
+    return {"distribution": None, "version": None, "source_sha256": sha}
 
 
-def validate_prediction(p: Prediction, universe) -> None:
+def _number(where: str, e: str, v: Any) -> float:
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        raise QuantLabError("bad_prediction", f"{where} of {e!r} is {v!r}: use a real number or NaN")
+    x = float(v)
+    if math.isinf(x):
+        raise QuantLabError("bad_prediction", f"{where} of {e!r} is {v!r}: use a finite number or NaN")
+    return x
+
+
+def validate_prediction(p: Prediction, universe) -> Prediction:
+    """``p`` with every value coerced with ``float``. Refused: keys outside the universe
+    (``[prediction_outside_universe]``) and, in scores, expected returns and uncertainties, a value that is
+    not a real number (strings, complex, booleans, ``None``) or is infinite (``[bad_prediction]``). NaN is
+    allowed (no view on that member)."""
     members = set(universe)
-    outside = sorted(set(p.scores) - members)
-    if outside:
-        raise QuantLabError(
-            "prediction_outside_universe", f"scores for entities outside the universe: {outside[:5]}"
-        )
-    for e, v in p.scores.items():
-        if v is None or (isinstance(v, float) and math.isinf(v)):
-            raise QuantLabError("bad_prediction", f"score of {e!r} is {v!r}: use a finite number or NaN")
+    out = {}
+    for where, values in (("score", p.scores), ("expected_return", p.expected_return),
+                          ("uncertainty", p.uncertainty)):  # fmt: skip
+        if values is None:
+            out[where] = None
+            continue
+        outside = sorted(set(values) - members)
+        if outside:
+            raise QuantLabError(
+                "prediction_outside_universe", f"{where} for entities outside the universe: {outside[:5]}"
+            )
+        out[where] = {e: _number(where, e, v) for e, v in values.items()}
+    return Prediction(out["score"], out["expected_return"], out["uncertainty"], p.meta)
 
 
 def make_context(
@@ -189,6 +250,11 @@ def make_context(
 ) -> DecisionContext:
     from quant_lab.pit.calendar import TradingCalendar
 
+    if view.as_of != at:
+        raise QuantLabError(
+            "bad_context",
+            f"the view is at {view.as_of.isoformat()}, the decision at {at.isoformat()}: use view.at(at)",
+        )
     st = state or PortfolioState(at, 0.0, 0.0, {}, {}, {})
     cal = book.calendar if hasattr(book, "calendar") else TradingCalendar("XNYS")
     return DecisionContext(

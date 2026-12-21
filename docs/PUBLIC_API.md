@@ -119,9 +119,11 @@ The backtest engine of phase 2 (see [BACKTEST.md](BACKTEST.md)); `quant_lab` doe
 | `canonical_sheet`, `sheet_hash`, `booking_hash` | The hashed content (no label, description or source configs) and the variant hash; the hash of the blocks that decide the booked event stream. |
 | `build_sheet_catalog` | Build the sheet's sources, relative paths against a base directory. |
 | `Model`, `ModelInfo`, `ModelCard`, `model` | The model protocol (`fit(ctx, labels)`, `predict(ctx)`), its declaration (name, version, params model, look-back and horizon in sessions, inputs, card) and the registering decorator. |
-| `build_model`, `list_models`, `model_code_version` | Build a model by name, pinned version and params (registry, then `quant_lab.models` entry points); list them; the code version a result records. |
+| `build_model`, `list_models`, `model_code_version` | Build a model by name, pinned version and params (registry, then `quant_lab.models` entry points; a plugin colliding with a registered name and version, named otherwise than its model, or broken is refused); list them; the code version a result records (distribution, version and always the source sha256). |
 | `DecisionContext`, `InputServices`, `Prediction`, `PortfolioState` | What a model sees at a decision (view, universe, state, generator, market reader, input services) and returns (scores, optional expected returns and uncertainty). |
-| `check_model` | The public contract suite: truncation invariance and a valid prediction at given instants. |
+| `make_context`, `validate_prediction`, `LabelSet` | Build the context a model sees at an instant (the view must be at that instant, else `[bad_context]`); check and coerce a prediction to floats (keys outside the universe, non-numbers and infinities refused; NaN allowed); the labels passed to `fit` (empty until labels exist). |
+| `MarketReader` | Total returns and returns as known at the view's instant, in the sheet's instrument conventions: print-to-print growth as the mark (actions wait for the next print, a session with no print carries the close), a margin of `BASE_MARGIN_SESSIONS` sessions read before the window. |
+| `check_model` | The public contract suite: at each instant, the whole prediction is truncation invariant (fresh model and input services per variant) and valid; a valid predict on random prices; no instant or a prediction with no finite score anywhere is refused. |
 
 ## `quant_lab.graph`
 

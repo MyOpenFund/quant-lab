@@ -13,6 +13,7 @@ from quant_lab.backtest.models import (
     InputServices,
     Prediction,
     build_model,
+    list_models,
     make_context,
     model_code_version,
     validate_prediction,
@@ -130,3 +131,161 @@ def test_info_lookback_follows_the_params():
     from quant_lab.backtest.models.builtin import Momentum
 
     assert Momentum.info.lookback == 252  # the class declaration keeps the defaults
+
+
+def _plugin(
+    tmp_path, monkeypatch, module: str, ep_name: str, info_name: str, version: str, *, body: str = ""
+):
+    """A third-party distribution exposing ``ep_name = module:TP`` in ``quant_lab.models``."""
+    (tmp_path / f"{module}.py").write_text(
+        body
+        or (
+            "from pydantic import BaseModel\n"
+            "from quant_lab.backtest.models import ModelInfo, Prediction\n"
+            "class P(BaseModel):\n    pass\n"
+            "class TP:\n"
+            f"    info = ModelInfo(name={info_name!r}, version={version!r}, params=P, lookback=0, horizon=0,"
+            " inputs=())\n"
+            "    def __init__(self, params):\n        self.params = params\n"
+            "    def fit(self, ctx, labels):\n        return ''\n"
+            "    def predict(self, ctx):\n        return Prediction({e: 0.5 for e in ctx.universe})\n"
+        )
+    )
+    dist = tmp_path / f"{module}-0.1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {module.replace('_', '-')}\nVersion: 0.1\n")
+    (dist / "entry_points.txt").write_text(f"[quant_lab.models]\n{ep_name} = {module}:TP\n")
+    (dist / "top_level.txt").write_text(f"{module}\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+
+def test_entry_point_colliding_with_a_builtin_is_refused(tmp_path, monkeypatch):
+    _plugin(tmp_path, monkeypatch, "tp_collide", "momentum", "momentum", "1")
+    with pytest.raises(QuantLabError, match=r"model_conflict.*momentum"):
+        build_model("momentum", "1", {})
+    with pytest.raises(QuantLabError, match="model_conflict"):
+        list_models()
+
+
+def test_entry_point_named_differently_from_its_info_is_refused(tmp_path, monkeypatch):
+    _plugin(tmp_path, monkeypatch, "tp_misnamed", "alias", "real_name", "0.1")
+    with pytest.raises(QuantLabError, match=r"bad_model_plugin.*'alias'.*'real_name'"):
+        build_model("alias", "0.1", {})
+
+
+def test_broken_plugin_is_refused(tmp_path, monkeypatch):
+    _plugin(
+        tmp_path, monkeypatch, "tp_broken", "broken", "broken", "0.1", body="raise ImportError('no numpy')\n"
+    )
+    with pytest.raises(QuantLabError, match=r"bad_model_plugin.*broken.*no numpy"):
+        build_model("broken", "0.1", {})
+    with pytest.raises(QuantLabError, match="bad_model_plugin"):
+        list_models()
+
+
+def test_second_registration_of_a_name_and_version_is_refused():
+    from quant_lab.backtest.models import ModelInfo, model
+    from quant_lab.backtest.models.builtin import ConstantParams
+
+    class Again:
+        info = ModelInfo("constant", "1", ConstantParams, 0, 0, ())
+
+    with pytest.raises(QuantLabError, match=r"model_conflict.*'constant'.*'1'"):
+        model(Again)
+    assert build_model("constant", "1", {}).predict  # the built-in is untouched
+
+
+def test_list_models_has_no_duplicates(tmp_path, monkeypatch):
+    _plugin(tmp_path, monkeypatch, "tp_listed", "listed", "listed", "0.1")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "tp_listed-0.1.dist-info").mkdir()
+    for f in ("METADATA", "entry_points.txt", "top_level.txt"):
+        src = tmp_path / "tp_listed-0.1.dist-info" / f
+        (copy / "tp_listed-0.1.dist-info" / f).write_text(src.read_text())
+    monkeypatch.syspath_prepend(str(copy))  # the same distribution reached twice
+    found = list_models()
+    assert found["listed"] == ["0.1"] and found["momentum"] == ["1"]
+    assert all(len(v) == len(set(v)) for v in found.values())
+
+
+def test_two_plugins_with_one_name_and_version_are_refused(tmp_path, monkeypatch):
+    for d in ("a", "b"):
+        (tmp_path / d).mkdir()
+        _plugin(tmp_path / d, monkeypatch, f"tp_twin_{d}", "twin", "twin", "0.1")
+    with pytest.raises(QuantLabError, match=r"model_conflict.*'twin'"):
+        build_model("twin", "0.1", {})
+
+
+def test_model_code_version_records_the_source_of_installed_models(tmp_path, monkeypatch):
+    _plugin(tmp_path, monkeypatch, "tp_hashed", "hashed", "hashed", "0.1")
+    v = model_code_version(build_model("hashed", "0.1", {}))
+    assert v["distribution"] == "tp-hashed" and v["version"] == "0.1" and len(v["source_sha256"]) == 64
+    b = model_code_version(build_model("momentum", "1", {}))
+    assert b["source_sha256"] is not None and len(b["source_sha256"]) == 64
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        Prediction({"A": float("-inf")}),
+        Prediction({"A": np.float32("inf")}),
+        Prediction({"A": "1.5"}),
+        Prediction({"A": 1 + 2j}),
+        Prediction({"A": None}),
+        Prediction({"A": 1.0}, expected_return={"A": float("inf")}),
+        Prediction({"A": 1.0}, uncertainty={"A": np.float32("-inf")}),
+        Prediction({"A": 1.0}, expected_return={"A": "x"}),
+        Prediction({"A": 1.0}, uncertainty={"A": 1j}),
+    ],
+)
+def test_validate_prediction_refuses_non_finite_and_non_numeric(bad):
+    with pytest.raises(QuantLabError, match="bad_prediction"):
+        validate_prediction(bad, ("A",))
+
+
+def test_validate_prediction_coerces_to_float():
+    p = validate_prediction(
+        Prediction(
+            {"A": np.float32(0.5), "B": 2}, expected_return={"A": np.int64(1)}, uncertainty={"B": np.nan}
+        ),
+        ("A", "B"),
+    )
+    assert type(p.scores["A"]) is float and p.scores == {"A": 0.5, "B": 2.0}
+    assert type(p.expected_return["A"]) is float and np.isnan(p.uncertainty["B"])
+    with pytest.raises(QuantLabError, match="prediction_outside_universe"):
+        validate_prediction(Prediction({"A": 1.0}, expected_return={"Z": 1.0}), ("A",))
+
+
+def test_make_context_refuses_a_view_at_another_instant():
+    w = World(("A",)).price("A", DAYS[0], 1)
+    book = InstrumentBook.from_sheet(w.sheet())
+    view = PointInTimeView(w.catalog(), close_at(DAYS[2]))
+    with pytest.raises(QuantLabError, match="bad_context"):
+        make_context(view, close_at(DAYS[1]), ("A",), book, np.random.default_rng(0))
+
+
+def test_plugin_that_also_registers_itself_is_accepted(tmp_path, monkeypatch):
+    from quant_lab.backtest.models import base
+
+    monkeypatch.setattr(base, "_REGISTRY", {k: dict(v) for k, v in base._REGISTRY.items()})
+    body = (
+        "from pydantic import BaseModel\n"
+        "from quant_lab.backtest.models import ModelInfo, Prediction, model\n"
+        "class P(BaseModel):\n    pass\n"
+        "@model\n"
+        "class TP:\n"
+        "    info = ModelInfo(name='selfreg', version='0.1', params=P, lookback=0, horizon=0, inputs=())\n"
+        "    def __init__(self, params):\n        self.params = params\n"
+        "    def predict(self, ctx):\n        return Prediction({})\n"
+    )
+    _plugin(tmp_path, monkeypatch, "tp_selfreg", "selfreg", "selfreg", "0.1", body=body)
+    assert type(build_model("selfreg", "0.1", {})).__name__ == "TP"
+    assert list_models()["selfreg"] == ["0.1"]
+
+
+def test_model_helpers_are_public():
+    import quant_lab.backtest as bt
+
+    for name in ("LabelSet", "make_context", "validate_prediction", "MarketReader"):
+        assert name in bt.__all__ and hasattr(bt, name)

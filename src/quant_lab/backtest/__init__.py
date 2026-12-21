@@ -6,17 +6,21 @@ Public names live here; ``quant_lab`` does not re-export them. See docs/BACKTEST
 from __future__ import annotations
 
 from quant_lab.backtest.accounting import PortfolioState
+from quant_lab.backtest.market import MarketReader
 from quant_lab.backtest.models import (
     DecisionContext,
     InputServices,
+    LabelSet,
     Model,
     ModelCard,
     ModelInfo,
     Prediction,
     build_model,
     list_models,
+    make_context,
     model,
     model_code_version,
+    validate_prediction,
 )
 from quant_lab.backtest.models.contract import check_model
 from quant_lab.backtest.sheet import (
@@ -36,6 +40,8 @@ __all__ = [
     "STRATEGY_SCHEMA",
     "DecisionContext",
     "InputServices",
+    "LabelSet",
+    "MarketReader",
     "Model",
     "ModelCard",
     "ModelInfo",
@@ -51,8 +57,10 @@ __all__ = [
     "check_model",
     "list_models",
     "load_sheet",
+    "make_context",
     "model",
     "model_code_version",
     "parse_sheet",
     "sheet_hash",
+    "validate_prediction",
 ]
