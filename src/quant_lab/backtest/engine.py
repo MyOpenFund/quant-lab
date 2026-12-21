@@ -20,6 +20,8 @@ identity is checked at every session close and at every decision.
 from __future__ import annotations
 
 import contextlib
+import io
+import os
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -186,10 +188,21 @@ class BacktestResult:
 
         return first_release_curve(self)
 
+    @cached_property
+    def equity_parquet(self) -> bytes:
+        """``result_equity()`` as the bytes of ``equity.parquet`` (``result.curves.equity_sha256`` binds them)."""
+        buf = io.BytesIO()
+        self.result_equity().to_parquet(buf, index=False)
+        return buf.getvalue()
+
     def result_equity(self) -> pd.DataFrame:
-        """The equity frame with the first-release curve (``first_release``), as ``equity.parquet`` holds it."""
+        """The equity frame with the first-release curve (``first_release``), as ``equity.parquet`` holds it (NaN
+        where the curve cannot be built: the result discloses ``first_release_gap_unavailable``)."""
         df = self.equity.copy()
-        fr = self.first_release
+        try:
+            fr = self.first_release
+        except QuantLabError:
+            fr = np.full(len(df), np.nan)
         df["first_release"] = fr if fr is not None else np.zeros(len(df))
         return df
 
@@ -273,17 +286,18 @@ def _stream(
 
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
-    first removes the run files an earlier run left there (``RUN_FILES``), then the directory's status follows
-    the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
-    the error (when the status can still be written), then raises. An ``out_dir`` that is a file is
-    ``[bad_out_dir]``."""
+    writes its ``running`` status, then removes the other run files an earlier run left there (``RUN_FILES``);
+    the status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
+    the error (when the status can still be written), then raises. The run holds the directory's lock
+    (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
+    holds run files without a quant-lab status, is ``[bad_out_dir]``."""
     opts = options or RunOptions()
     if opts.out_dir is None:
         return _run(sheet, catalog, opts)
     from quant_lab.backtest import jobs
 
     out = Path(opts.out_dir)
-    if out.exists() and not out.is_dir():
+    if os.path.lexists(out) and not out.is_dir():
         raise QuantLabError("bad_out_dir", f"the run directory {out.name!r} is a file: give a directory")
     total = len(decision_schedule(sheet))
     where = {"phase": "decisions", "done": 0, "total": total}
@@ -303,17 +317,25 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             user_progress(done, n)
 
     try:
-        jobs.clear_run_files(out)
-        phase("decisions", 0, total)
-        res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
-        phase("writing", 0, 4)
-        jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
-        phase("done", 1, 1)
-        status("completed")
-    except BaseException as e:
-        with contextlib.suppress(Exception):  # the run's error, not the status's, is the one raised
-            status("failed", f"{type(e).__name__}: {e}")
-        raise
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise QuantLabError(
+            "bad_out_dir", f"cannot make the run directory {out.name!r}: {type(e).__name__}"
+        ) from None
+    with jobs.run_lock(out):
+        jobs.check_clearable(out)
+        try:
+            phase("decisions", 0, total)  # the running status first, then the earlier run's other files go
+            jobs.clear_run_files(out, keep=(jobs.STATUS_FILE,))
+            res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+            phase("writing", 0, 4)
+            jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
+            phase("done", 1, 1)
+            status("completed")
+        except BaseException as e:
+            with contextlib.suppress(Exception):  # the run's error, not the status's, is the one raised
+                status("failed", f"{type(e).__name__}: {e}")
+            raise
     return res
 
 
@@ -418,9 +440,30 @@ def _run(
         if tr is not None:
             interval_trades.append(tr)
 
-    def record(entity: str, session: date) -> None:
+    last_val = np.zeros(0)  # by code: the last value recorded (0 before any record)
+    last_day = np.zeros(0, dtype="datetime64[D]")  # by code: the session of that record
+
+    def keep(codes: np.ndarray, days: np.ndarray, vals: np.ndarray) -> np.ndarray:
+        """The records that change the carried value: a value other than the entity's last recorded one, or a
+        session before that record's (an entity never held, or held flat, adds nothing)."""
+        nonlocal last_val, last_day
+        n = len(ledger.entities)
+        if len(last_val) < n:
+            grow = n - len(last_val)
+            last_val = np.concatenate([last_val, np.zeros(grow)])
+            last_day = np.concatenate([last_day, np.full(grow, np.datetime64("1970-01-01", "D"))])
+        out = (vals != last_val[codes]) | (days < last_day[codes])
+        last_val[codes[out]] = vals[out]
+        last_day[codes[out]] = days[out]
+        return out
+
+    def record(entity: str, session: date, value: float | None = None) -> None:
         i = ledger.code(entity)
-        mark_values.append((np.array([session], dtype="datetime64[D]"), np.array([i]), ledger.values()[[i]]))
+        v = np.array([ledger.values()[i] if value is None else value])
+        codes = np.array([i], dtype=np.intp)
+        days = np.array([session], dtype="datetime64[D]")
+        if keep(codes, days, v)[0]:
+            mark_values.append((days, codes, v))
 
     def book_stream(items) -> None:
         for it in items:
@@ -439,9 +482,11 @@ def _run(
                 codes_ = np.fromiter(
                     map(ledger.codes().__getitem__, it.entities), dtype=np.intp, count=len(it)
                 )
-                mark_values.append(
-                    (np.array(it.sessions, dtype="datetime64[D]"), codes_, ledger.values()[codes_])
-                )
+                vals = ledger.values()[codes_]
+                days = np.array(it.unique_sessions, dtype="datetime64[D]")[it.session_inverse]
+                sel = keep(codes_, days, vals)
+                if sel.any():
+                    mark_values.append((days[sel], codes_[sel], vals[sel]))
             elif kind is CloseInstant:
                 prev = last_accrued[0]
                 days = (it.session - prev).days if prev is not None else 0
@@ -473,8 +518,8 @@ def _run(
                 if kind is NewMark:
                     fill(it)
                     record(it.entity, it.session)
-                elif kind is MarkCorrection:
-                    record(it.entity, it.session)
+                elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
+                    record(it.entity, it.session, ledger.exit_value(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []

@@ -85,6 +85,24 @@ class _CliRaises:
         raise RuntimeError("boom in /home/someone/models/raises.py")
 
 
+@model
+class _CliRaisesCoded:
+    """Refuses with a coded error naming an absolute path."""
+
+    info = ModelInfo("cli_raises_coded", "1", _NoParams, 0, 0, ("prices",))
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        from quant_lab.errors import QuantLabError
+
+        raise QuantLabError("model_refused", "cannot read /home/someone/models/weights.bin")
+
+
 def cli(argv) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -311,6 +329,42 @@ def test_an_error_before_the_run_writes_a_failed_status_in_the_out_dir(run_copy,
     assert st["state"] == "failed" and st["error"].startswith(f"[{err['code']}]")
     assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]
     assert str(tmp_path) not in (run_copy / "status.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["model_raises", "sheet_typo"])
+def test_a_run_into_the_sheet_folder_never_deletes_the_input_sheet(folder, tmp_path, monkeypatch, how):
+    dest = tmp_path / "proj"
+    shutil.copytree(folder, dest, ignore=shutil.ignore_patterns("runs"))
+    body = yaml.safe_load((dest / "strategy.yaml").read_text(encoding="utf-8"))
+    if how == "model_raises":
+        body["signal"] = {"model": {"name": "cli_raises", "version": "1", "params": {}}}
+    else:
+        body["scheduel"] = body.pop("schedule")
+    text = yaml.safe_dump(body, sort_keys=False)
+    (dest / "sheet.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.chdir(dest)
+    code, stdout, stderr = cli(["backtest", "run", "sheet.yaml", "--out", ".", "--no-lookahead"])
+    assert code == EXIT_ERROR and stdout == "" and stderr.startswith("quant-lab: [bad_out_dir]")
+    assert (dest / "sheet.yaml").read_text(encoding="utf-8") == text
+    assert not (dest / "status.json").exists()
+
+
+def test_a_rerun_from_the_run_dirs_own_sheet_into_it_is_refused(run_copy):
+    before = {p.name: p.read_bytes() for p in run_copy.iterdir()}
+    code, _, stderr = cli(["backtest", "run", run_copy / "sheet.yaml", "--out", run_copy, "--no-lookahead"])
+    assert code == EXIT_ERROR and stderr.startswith("quant-lab: [bad_out_dir]")
+    assert {p.name: p.read_bytes() for p in run_copy.iterdir()} == before
+
+
+def test_a_model_error_naming_a_path_leaves_no_path_on_stderr(folder, tmp_path):
+    coded = edit_sheet(
+        folder, "coded.yaml", signal={"model": {"name": "cli_raises_coded", "version": "1", "params": {}}}
+    )
+    code, stdout, stderr = cli(["backtest", "run", coded, "--out", tmp_path / "c", "--no-lookahead"])
+    assert code == EXIT_ERROR and stdout == ""
+    assert stderr.startswith("quant-lab: [model_refused] cannot read <path>")
+    assert "/home/" not in stderr and str(tmp_path) not in stderr
+    assert json.loads(stderr.split("\n", 1)[1])["code"] == "model_refused"
 
 
 # --- status -------------------------------------------------------------------------------------------------

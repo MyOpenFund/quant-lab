@@ -67,7 +67,14 @@ from quant_lab.backtest import (
     read_status,
     run_backtest,
 )
-from quant_lab.backtest.jobs import clear_run_files, scrub_paths, write_status
+from quant_lab.backtest.jobs import (
+    STATUS_FILE,
+    check_clearable,
+    clear_run_files,
+    run_lock,
+    scrub_paths,
+    write_status,
+)
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -474,7 +481,7 @@ UNREADABLE_CHECK = "readable"
 
 
 def _warn(code: str, message: str) -> None:
-    print(f"{PROG}: warning [{code}] {message}", file=sys.stderr)
+    print(f"{PROG}: warning [{code}] {scrub_paths(message)}", file=sys.stderr)
 
 
 def _shown(path: Path, base: Path) -> str:
@@ -490,25 +497,48 @@ def _codes(notices) -> list[str]:
 
 
 def _failed_before_run(out: Path, e: BaseException) -> None:
-    """An error before ``run_backtest`` starts, with the run directory known: remove an earlier run's files and
-    write a ``failed`` status (nothing when the status cannot be written; the error raised is the run's)."""
+    """An error before ``run_backtest`` starts, with the run directory known: under the directory's lock, write
+    a ``failed`` status, then remove an earlier run's other files. Nothing is written when another run holds
+    the directory, when it holds run files without a quant-lab status, or when the status cannot be written
+    (the error raised is the run's)."""
     error = str(e) if isinstance(e, QuantLabError) else f"{type(e).__name__}: {e}"
     with contextlib.suppress(Exception):
         if not out.exists() or out.is_dir():
-            clear_run_files(out)
-            write_status(out, "failed", "decisions", 0, 0, error)
+            out.mkdir(parents=True, exist_ok=True)
+            with run_lock(out):
+                check_clearable(out)
+                write_status(out, "failed", "decisions", 0, 0, error)
+                clear_run_files(out, keep=(STATUS_FILE,))
+
+
+def _refuse_sheet_inside(sheet_path: Path, out: Path) -> None:
+    """``[bad_out_dir]`` when the input sheet is one of the run files of ``out``: the run would remove it."""
+    p = Path(sheet_path).resolve()
+    if p.parent == Path(out).resolve() and p.name in RUN_FILES:
+        raise QuantLabError(
+            "bad_out_dir", f"the sheet {p.name!r} is a run file of the run directory: a run there would remove "
+            "it; give another --out, or copy the sheet out of it",
+        )  # fmt: skip
 
 
 def _backtest_run(args: argparse.Namespace) -> int:
     base = args.sheet.parent
     out = args.out
+    if out is not None:
+        _refuse_sheet_inside(args.sheet, out)
     try:
         sheet = load_sheet(args.sheet)
-        out = out if out is not None else base / "runs" / "backtest" / sheet.id
-        catalog = build_sheet_catalog(sheet, base)
     except BaseException as e:
         if out is not None:
             _failed_before_run(out, e)
+        raise
+    if out is None:
+        out = base / "runs" / "backtest" / sheet.id
+        _refuse_sheet_inside(args.sheet, out)
+    try:
+        catalog = build_sheet_catalog(sheet, base)
+    except BaseException as e:
+        _failed_before_run(out, e)
         raise
     options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None)
     res = run_backtest(sheet, catalog, options=options)
@@ -549,7 +579,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
         bad = sorted(k for k, v in check.checks.items() if not v.ok)
         failed.append(QuantLabError("journal_check_failed", f"the written journal fails {bad}"))
     for e in failed[:-1]:
-        print(f"{PROG}: {e}", file=sys.stderr)
+        print(f"{PROG}: {scrub_paths(str(e))}", file=sys.stderr)
     if failed:
         raise failed[-1]
     if lookahead.status == "vacuous":
@@ -611,6 +641,7 @@ def _json_errors(fn, unexpected: str | None = None):
             problems = [dataclasses.asdict(p) for p in e.problems] if isinstance(e, SheetError) else []
             body = {"code": e.code, "message": e.message, "problems": problems}
             e.json_detail = scrub_paths(json.dumps(body, indent=2, sort_keys=True, default=str))
+            e.coded_line = scrub_paths(str(e))
             raise
 
     return wrapped
@@ -790,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as e:  # --help
         return int(e.code or 0) if isinstance(e.code, int | None) else EXIT_ERROR
     except QuantLabError as e:
-        print(f"{PROG}: {e}", file=sys.stderr)
+        print(f"{PROG}: {getattr(e, 'coded_line', None) or e}", file=sys.stderr)
         detail = getattr(e, "json_detail", None)
         if detail is not None:
             print(detail, file=sys.stderr)

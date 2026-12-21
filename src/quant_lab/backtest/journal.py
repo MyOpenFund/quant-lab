@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 from quant_lab.backtest.accounting import LEGS
 from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
-from quant_lab.backtest.sheet import UTCDatetime
+from quant_lab.backtest.sheet import UTCDatetime, load_sheet, sheet_hash
 from quant_lab.backtest.universe import members_hash
 from quant_lab.errors import QuantLabError
 
@@ -729,6 +729,8 @@ def check_journal_lines(
 
 RUN_JOURNAL = "journal.jsonl"
 RUN_RESULT = "result.json"
+RUN_SHEET = "sheet.yaml"
+RUN_EQUITY = "equity.parquet"
 DATA_CHECKS = ("decisions_on_schedule", "growths_rederived", "fills_rederived", "delistings_rederived",
                "max_known_at_le_decision")  # fmt: skip
 
@@ -739,6 +741,7 @@ class _RunFiles(BaseModel):
     data_fingerprint: str
     last_hash: str | None
     root_as_of: datetime | None
+    equity_sha256: str | None = None
 
 
 def _read_run_dir(run_dir: str | Path) -> _RunFiles:
@@ -755,12 +758,14 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
         fp = r["data_fingerprint"]
         fp = fp["snapshot_id"] if isinstance(fp, Mapping) else fp
         root = (r.get("period") or {}).get("root_as_of")
+        curves = r.get("curves") or {}
         files = _RunFiles(
             lines=[],
             sheet_hash=r["sheet"]["sheet_hash"],
             data_fingerprint=fp,
             last_hash=r["journal"]["last_hash"],
             root_as_of=datetime.fromisoformat(root) if root is not None else None,
+            equity_sha256=curves.get("equity_sha256") if isinstance(curves, Mapping) else None,
         )
         if files.root_as_of is not None and files.root_as_of.tzinfo is None:
             raise ValueError(f"period.root_as_of {root!r} is not an aware instant")
@@ -771,6 +776,32 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
     except UnicodeDecodeError as e:
         raise QuantLabError("bad_run_dir", f"{RUN_JOURNAL} is not UTF-8: {e.reason}") from None
     return files
+
+
+def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
+    """``sheet_bound``: ``sheet.yaml`` hashes to the result's sheet hash; ``equity_bound`` (when the result
+    binds one): ``equity.parquet`` has the sha256 the result binds. A directory mixing two runs' files fails."""
+    out = {}
+    sheet = d / RUN_SHEET
+    if not sheet.is_file():
+        out["sheet_bound"] = CheckItem(ok=False, detail=f"no {RUN_SHEET} beside the journal")
+    else:
+        try:
+            got = sheet_hash(load_sheet(sheet))
+        except QuantLabError as e:
+            out["sheet_bound"] = CheckItem(ok=False, detail=f"{RUN_SHEET} does not load: [{e.code}]")
+        else:
+            ok = got == run.sheet_hash
+            out["sheet_bound"] = CheckItem(ok=ok, detail="" if ok else f"{RUN_SHEET} hashes to {got[:12]}, "
+                                           f"{RUN_RESULT} binds {run.sheet_hash[:12]}")  # fmt: skip
+    if run.equity_sha256 is not None:
+        eq = d / RUN_EQUITY
+        got = hashlib.sha256(eq.read_bytes()).hexdigest() if eq.is_file() else None
+        ok = got == run.equity_sha256
+        out["equity_bound"] = CheckItem(ok=ok, detail="" if ok else (f"no {RUN_EQUITY}" if got is None else
+                                        f"{RUN_EQUITY} has sha256 {got[:12]}, {RUN_RESULT} binds "
+                                        f"{run.equity_sha256[:12]}"))  # fmt: skip
+    return out
 
 
 def check_journal(
@@ -799,6 +830,7 @@ def check_journal(
         checks["last_hash_bound"] = CheckItem(
             ok=False, detail=f"{RUN_RESULT} binds no last hash, the journal has {len(run.lines)} line(s)"
         )
+    checks |= _file_checks(Path(run_dir), run)
     if with_data:
         if sheet_path is None:
             raise QuantLabError(

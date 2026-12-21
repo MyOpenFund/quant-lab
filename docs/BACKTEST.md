@@ -192,6 +192,8 @@ alone and returns a `JournalCheck` with one `CheckItem` per check; a detail name
 | `cash_recomputes` | `end = start + legs - trade values + delisted values`; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs the costs leg, and no cost is negative |
 | `equity_recomputes` | positions plus cash equal `equity_end` and, at the start, `equity_at_decision`; the next line's `equity_at_decision` equals `equity_end` |
 | `last_hash_bound` | the last hash (the genesis for an empty journal) equals `last_hash`, when given |
+| `sheet_bound` | `check_journal` only: the run directory's `sheet.yaml` loads and hashes to the result's `sheet.sheet_hash` |
+| `equity_bound` | `check_journal` only, when the result binds one: `equity.parquet` has the sha256 of `curves.equity_sha256` |
 
 Value checks pass within `1e-10` times a scale: `max(1, |V|)` for a position, `max(1, |start|, sum |legs|,
 sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash|`) for equity, so a large
@@ -447,8 +449,10 @@ run's fields and the positions booked at each close, and it builds the journal w
   mark session: an entity's value at the mark of session s, after the fills priced at s (a correction of that
   mark or a delisting at s updates it), held until its next booking; the cash is the cash each close accrued on.
   So closes known after their close instant (a lag in the price `known_at`) do not shift the positions.
-  It is near zero when nothing was revised; first releases later corrected, costs, the financing spread, borrow,
-  delistings and late entries show in it. `equity.parquet` carries the curve (`first_release`).
+  A delisted holding's exit value, corrected while it is delisted, stands at its mark. It is near zero when
+  nothing was revised; first releases later corrected, costs, borrow, delistings, late entries and the
+  financing spread show in it (the spread is the part of the `financing` leg above the cash rate: the whole
+  leg only without a rate). `equity.parquet` carries the curve (`first_release`).
 - **Diagnostics.** The run's counters, the measure cache's hits and misses, the age of the newest price the model
   read at each decision (min, median, max hours), the exits from the tradable universe, `corrections_booked`
   (corrections of an entity's current mark that the tracker applied, held or not; a correction of an older
@@ -489,11 +493,16 @@ absolute path.
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `warnings` and `disclosures` (codes). `--no-lookahead` skips the look-ahead test (the result discloses
   `lookahead_not_run`); without it the sheet's `evaluation.lookahead_check` decides.
-  A run into a directory that holds an earlier run's files (`RUN_FILES`) removes them first, so a failed run
-  leaves its `failed` status only. An error before the run starts (a bad sheet, missing data) with the run
-  directory known (`--out`, or the default once the sheet loads) also removes them and writes a `failed`
-  status (phase `decisions`, `0` of `0`, the coded error); a bad sheet without `--out` writes nothing.
-  `--out` on a file is `[bad_out_dir]`.
+  A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
+  the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
+  earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
+  directory only when the directory holds no run file or a readable quant-lab `status.json`; run files without
+  one (files the run did not write) are `[bad_out_dir]` and nothing is removed. An error before the run starts
+  (a bad sheet, missing data) with the run directory known (`--out`, or the default once the sheet loads)
+  writes a `failed` status (phase `decisions`, `0` of `0`, the coded error) and removes them too, under the
+  same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
+  one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
+  `[bad_out_dir]` before anything is written.
 - `quant-lab backtest status DIR` prints `status.json` as written (`state` `running`, `completed` or
   `failed`; `phase`, `done`, `total`, `error`, `updated_at`). An MCP launches `run` in the background and
   polls it.
@@ -501,11 +510,13 @@ absolute path.
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
   with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
   running, or one that failed) is `[run_not_completed]`, from `check_journal` too; a directory without a
-  status (files written by `write_run_files` alone) is checked.
+  status (files written by `write_run_files` alone) is checked; a `status.json` without a known `state` and
+  `phase`, or a dangling link, is `[bad_status]`. The check also binds the other files: `sheet_bound` and
+  `equity_bound` fail on a directory that mixes two runs' files.
 
 **Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
-`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty; absolute
-paths replaced by `<path>`). An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
+`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); absolute
+paths are replaced by `<path>` on every stderr line of a backtest command, the coded line included. An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
 scrubbed. Or, after
 writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
 written journal that does not check (`[journal_check_failed]`); or a journal check that fails
@@ -539,6 +550,8 @@ used by the backtest commands.
 | unreadable journal line | a failed check named `readable` (exit 1, `[journal_check_failed]`), not an error | `cli.UNREADABLE_CHECK` | [OURS] |
 | an error before the run starts | with the run directory known, its earlier run files are removed and a `failed` status is written; a bad sheet without `--out` writes nothing | `cli` | [OURS] |
 | an earlier run's files in the run directory | removed when a run starts there (`jobs.clear_run_files`) | `run_backtest` | [OURS] |
+| run lock | `.run.lock` in the run directory, `flock` (released by the system when the process ends), removed after the run; without `fcntl`, a file created exclusively (a lock left by a killed process is removed by hand); a second run is `[run_in_progress]` | `jobs.run_lock`, `jobs.LOCK_FILE` | [OURS] |
+| clearing a run directory | only with no run file in it, or a readable quant-lab `status.json`; else `[bad_out_dir]`, nothing removed; an input sheet among the run files is `[bad_out_dir]` | `jobs.check_clearable`, `cli` | [OURS] |
 | a run directory whose status is not `completed` | `[run_not_completed]` in `check_journal` and `journal check`; no status file is accepted | `jobs.require_completed` | [OURS] |
 | unexpected exception in `backtest run` | `[run_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
 | paths in CLI output | a run directory relative to the sheet's folder when inside it, else its name | `cli` | [OURS] |

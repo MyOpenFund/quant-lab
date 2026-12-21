@@ -37,6 +37,7 @@ and the plain box answers "indication, not a test". Fields:
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
 import uuid
 from collections.abc import Mapping
@@ -167,6 +168,7 @@ class Curves(_M):
     attribution_final: float | None
     gap: Gap
     first_release_gap: Gap | None
+    equity_sha256: str  # of equity.parquet (``BacktestResult.equity_parquet``): the check binds the file
 
 
 class JournalRecord(_M):
@@ -465,6 +467,7 @@ def build_strategy_result(res) -> StrategyResult:
         attribution_final=_f(lv[-1]) if lv.size else None,
         gap=_gap(booking, lv),
         first_release_gap=first,
+        equity_sha256=hashlib.sha256(res.equity_parquet).hexdigest(),
     )
 
     n = len(res.decision_lines)

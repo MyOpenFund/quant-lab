@@ -97,8 +97,11 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   A run removes an earlier run's files from its directory first, and an error before the run starts writes a
   `failed` status into a known run directory, so a failed run never leaves older files that still check;
   `check_journal` and `journal check` refuse a directory whose status is not `completed`
-  (`[run_not_completed]`). An unexpected exception in `run` is `[run_failed]` (paths scrubbed); `--out` on a
-  file is `[bad_out_dir]`.
+  (`[run_not_completed]`), and bind `sheet.yaml` and `equity.parquet` (`sheet_bound`, `equity_bound`; the
+  result carries `curves.equity_sha256`). A run holds the directory's lock (`[run_in_progress]` for a second),
+  clears only a directory with no run file or a quant-lab status, and never an input sheet that is one of its
+  run files (`[bad_out_dir]`). An unexpected exception in `run` is `[run_failed]`; every stderr line of a
+  backtest command has its paths scrubbed; `--out` on a file is `[bad_out_dir]`.
 - **Price momentum example** (`examples/price_momentum`): 30 synthetic entities on XNYS from 2015 to 2019 with
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
