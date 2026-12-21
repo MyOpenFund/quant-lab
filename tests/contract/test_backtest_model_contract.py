@@ -1,4 +1,4 @@
-"""Public model contract suite on the built-ins, and what the suite itself refuses (plan 2b-1, Task 8)."""
+"""Public model contract suite on the built-ins, and what the suite itself refuses."""
 
 from __future__ import annotations
 
@@ -134,3 +134,18 @@ def test_predicts_on_random_prices(registry):
     w, _ = _run("probe")
     real = {r["value"] for r in w.rows if r["series_id"] == "close"}
     assert any(v not in real for v in seen)
+
+
+def test_check_model_guesses_the_class_of_unassigned_names_and_refuses_ambiguity():
+    w = world()
+    price = {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "dividends": "dividends",
+             "splits": "splits"}  # fmt: skip
+    split = {"a": {**price, "entities": ["A"]}, "b": {**price, "entities": ["B"]}}
+    book = InstrumentBook.from_sheet(w.sheet(kinds=split))
+    check_model("momentum", "1", PARAMS["momentum"], w.catalog(), book, instants=INSTANTS, universe=("A", "B"),
+                rng=np.random.default_rng(0))  # fmt: skip
+    assert book.class_of("A") is None  # nothing assigned: every class came from the guess
+    both = InstrumentBook.from_sheet(w.sheet(kinds={"a": price, "b": dict(price)}))
+    with pytest.raises(QuantLabError, match="ambiguous_class"):
+        check_model("momentum", "1", PARAMS["momentum"], w.catalog(), both, instants=INSTANTS,
+                    universe=("A", "B"), rng=np.random.default_rng(0))  # fmt: skip

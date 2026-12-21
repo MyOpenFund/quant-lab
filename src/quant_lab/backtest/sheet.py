@@ -3,7 +3,7 @@
 ``parse_sheet(raw)`` resolves ``${ENV}`` in source ``config`` blocks only (an unset variable is
 ``[missing_env]``) and validates; every refusal is a ``SheetError`` (``[bad_sheet]``) carrying
 ``problems``: ``SheetProblem(path, code, message, fix)``, one per field, so a client (the MCP, an LLM)
-can say which key to change and how. Features of a later chantier (2d) are refused with code
+can say which key to change and how. Features of a later version are refused with code
 ``not_yet_supported``.
 
 ``sheet_hash`` identifies a variant: the sha256 of the canonical JSON (sorted keys, no spaces, UTF-8) of
@@ -330,9 +330,9 @@ class StrategySheet(_Strict):
     evaluation: EvaluationSpec = Field(default_factory=EvaluationSpec)
 
 
-# --- later-chantier features ---------------------------------------------------------------------------
+# --- later-version features ----------------------------------------------------------------------------
 
-_LATER = "a later chantier (2d) adds it; remove it for now"
+_LATER = "a later version adds it; remove it for now"
 
 
 def _later_features(raw: Mapping[str, Any]) -> list[SheetProblem]:

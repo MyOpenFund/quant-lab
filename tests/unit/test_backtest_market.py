@@ -164,3 +164,20 @@ def test_total_return_equals_the_mark_chain_on_a_random_world():
         np.testing.assert_allclose(
             tr[e].to_numpy() / tr[e].iloc[0], np.array(carried) / carried[0], rtol=1e-12
         )
+
+
+def test_an_unassigned_entity_admitted_by_two_classes_is_refused():
+    w = World(("A",))
+    for d in DAYS[:10]:
+        w.price("A", d, 100.0)
+    kinds = {"one": PRICE, "two": dict(PRICE)}
+    r, book, _ = reader(w, close_at(DAYS[9]), kinds=kinds)
+    assert book.class_of("A") is None
+    from quant_lab.errors import QuantLabError
+
+    with pytest.raises(QuantLabError, match="ambiguous_class"):
+        r.total_return(["A"], 5)
+    one = reader(
+        w, close_at(DAYS[9]), kinds={"one": {**PRICE, "entities": ["A"]}, "two": {**PRICE, "entities": ["B"]}}
+    )
+    assert one[0].total_return(["A"], 5)["A"].iloc[-1] == pytest.approx(1.0)

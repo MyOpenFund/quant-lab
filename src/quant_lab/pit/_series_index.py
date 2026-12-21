@@ -1,4 +1,4 @@
-"""Per-table sorted arrays behind the fast ``PointInTimeView`` series paths (plan 2b-1, Task 1).
+"""Per-table sorted arrays behind the fast ``PointInTimeView`` series paths.
 
 A ``_SeriesIndex`` is built once per (source, series id) and shared by a view and every view derived from it
 with ``at``. It answers three questions without a per-row Python loop:

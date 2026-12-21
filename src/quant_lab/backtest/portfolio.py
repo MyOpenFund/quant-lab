@@ -24,7 +24,20 @@ from scipy.stats import rankdata
 
 from quant_lab.errors import QuantLabError
 
-__all__ = ["Constructor", "RuleConstructor", "Target", "build_constructor", "has_short_leg"]
+__all__ = [
+    "CAP_EPS",
+    "WEIGHTS_TOL",
+    "Constructor",
+    "RuleConstructor",
+    "Target",
+    "build_constructor",
+    "has_short_leg",
+]
+
+# a target's weights plus cash sum to 1 within this (the journal checks the same) [OURS]
+WEIGHTS_TOL = 1e-12
+# a name counts as over max_weight above cap + CAP_EPS, so the iteration stops on float noise [OURS]
+CAP_EPS = 1e-15
 
 
 @dataclass(frozen=True)
@@ -34,7 +47,7 @@ class Target:
 
     def __post_init__(self) -> None:
         total = sum(self.weights.values()) + self.cash
-        if not math.isfinite(total) or abs(total - 1.0) > 1e-12:
+        if not math.isfinite(total) or abs(total - 1.0) > WEIGHTS_TOL:
             raise QuantLabError("bad_target", f"weights and cash sum to {total!r}, not 1")
         if any(w == 0.0 for w in self.weights.values()):
             raise QuantLabError("bad_target", "a target lists only non-zero weights")
@@ -73,7 +86,7 @@ def _cap(weights: dict[str, float], total: float, cap: float | None) -> dict[str
     fixed: dict[str, float] = {}
     free = dict(w)
     for _ in range(len(w) + 1):
-        over = {k: v for k, v in free.items() if v > cap + 1e-15}
+        over = {k: v for k, v in free.items() if v > cap + CAP_EPS}
         if not over:
             break
         for k in over:

@@ -26,11 +26,17 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-__all__ = ["BASE_MARGIN_SESSIONS", "MarketReader"]
+from quant_lab.errors import QuantLabError
+
+__all__ = ["BASE_MARGIN_SESSIONS", "CALENDAR_DAYS_PER_SESSION", "CALENDAR_MARGIN_DAYS", "MarketReader"]
 
 # Sessions read before the window's base so a base inside a gap keeps the carried close [OURS: about one
 # trading month; a longer gap at the base reads NaN].
 BASE_MARGIN_SESSIONS = 21
+# The calendar span read to find the last k sessions: k * CALENDAR_DAYS_PER_SESSION + CALENDAR_MARGIN_DAYS days
+# [OURS: 7/5 days per session plus holidays; a span too short would return fewer sessions]
+CALENDAR_DAYS_PER_SESSION = 1.6
+CALENDAR_MARGIN_DAYS = 10
 
 
 def _first_session(cal) -> date:
@@ -51,7 +57,7 @@ class MarketReader:
         hi = min(t.date() + timedelta(days=1), cal._cal.last_session.date())
         if hi < first:
             return []
-        lo = max(first, hi - timedelta(days=int(k * 1.6) + 10))
+        lo = max(first, hi - timedelta(days=int(k * CALENDAR_DAYS_PER_SESSION) + CALENDAR_MARGIN_DAYS))
         sessions = cal.sessions_in_range(lo, hi)
         while sessions and cal.close_utc(sessions[-1]) > t:
             sessions.pop()
@@ -147,10 +153,16 @@ class MarketReader:
         return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
 
     def _guess_class(self, e: str) -> str | None:
-        for name, spec in self.book.classes.items():
-            if spec.entities is None or e in spec.entities:
-                return name
-        return None
+        """The class of an entity not assigned yet (no mark known): the one class that admits it; more than
+        one is refused with ``[ambiguous_class]``, as the mark tracker refuses it."""
+        found = [n for n, spec in self.book.classes.items() if spec.entities is None or e in spec.entities]
+        if len(found) > 1:
+            raise QuantLabError(
+                "ambiguous_class",
+                f"entity {e!r} is admitted by classes {found!r} and has no mark yet to decide; "
+                "restrict each class with entities:",
+            )
+        return found[0] if found else None
 
     def returns(self, entities, n_sessions: int) -> pd.DataFrame:
         tr = self.total_return(entities, n_sessions + 1)

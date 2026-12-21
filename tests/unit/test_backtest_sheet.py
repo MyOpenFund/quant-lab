@@ -92,9 +92,9 @@ def test_booking_hash_ignores_signal_and_portfolio():
 
 
 @pytest.mark.parametrize("override", LATER_FEATURES)
-def test_later_chantier_features_refused(override):
+def test_later_version_features_refused(override):
     p = raises_sheet(sheet_dict(**override)).problems[0]
-    assert p.code == "not_yet_supported" and "2d" in p.fix
+    assert p.code == "not_yet_supported" and "later version" in p.fix
 
 
 def test_spec_defaults():
