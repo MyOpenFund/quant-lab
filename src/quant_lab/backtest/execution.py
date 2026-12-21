@@ -1,0 +1,103 @@
+"""Orders and the ``next_close`` executor (spec §4.6).
+
+An order is pending from its decision instant ``t_d``. It fills at the first price that **becomes known**
+after ``t_d``, for a session newer than the entity's mark, on or after
+``AvailabilityRule.first_tradable_session(t_d)``, with ``observed_at`` strictly after ``t_d``; it is booked at
+that price's ``known_at``, so fills and marks follow one clock. The engine applies a mark to the ledger first
+and then calls ``on_mark``, so a fill books after the session's growth, at ``tau = units L(s)``. An order still
+unfilled at the next decision is cancelled and replaced (``unfilled_orders``); an order on a stale or delisted
+entity is cancelled (``cancelled_stale`` / ``cancelled_delisted``).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Protocol
+
+from quant_lab.backtest.instruments import NewMark
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.availability import AvailabilityRule
+
+__all__ = ["DefaultExecutor", "Executor", "Order", "TradeRecord", "get_executor"]
+
+
+@dataclass(frozen=True)
+class Order:
+    decision: int
+    entity: str
+    units: float
+    placed_at: datetime
+    first_session: date
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    decision: int
+    entity: str
+    units: float
+    value: float
+    price: float
+    cost: float
+    session: date
+    decision_at: datetime
+    fill_at: datetime
+    observed_at: datetime
+
+
+class Executor(Protocol):
+    counters: dict[str, int]
+
+    def place(self, orders: list[Order], at: datetime) -> int: ...
+
+    def on_mark(self, ev: NewMark, ledger) -> TradeRecord | None: ...
+
+    def cancel(self, entity: str, reason: str, at: datetime) -> bool: ...
+
+    def pending(self) -> dict[str, Order]: ...
+
+
+class DefaultExecutor:
+    """``next_close`` fills under the rule of the module docstring."""
+
+    def __init__(self, rule: AvailabilityRule, book=None) -> None:
+        self.rule, self.book = rule, book
+        self._pending: dict[str, Order] = {}
+        self.counters: dict[str, int] = defaultdict(int)
+
+    def place(self, orders: list[Order], at: datetime) -> int:
+        cancelled = len(self._pending)
+        self.counters["unfilled_orders"] += cancelled
+        self._pending = {o.entity: o for o in orders if o.units != 0.0}
+        self.counters["orders_placed"] += len(self._pending)
+        return cancelled
+
+    def pending(self) -> dict[str, Order]:
+        return dict(self._pending)
+
+    def cancel(self, entity: str, reason: str, at: datetime) -> bool:
+        if self._pending.pop(entity, None) is None:
+            return False
+        self.counters[f"cancelled_{reason}"] += 1
+        return True
+
+    def on_mark(self, ev: NewMark, ledger) -> TradeRecord | None:
+        o = self._pending.get(ev.entity)
+        if o is None:
+            return None
+        if not (ev.known_at > o.placed_at and ev.observed_at > o.placed_at and ev.session >= o.first_session):
+            return None
+        cost_bp = self.book.cost_bp(ev.entity) if self.book is not None else None
+        booking = ledger.trade(ev.entity, o.units, ev.known_at, ev.session, cost_bp)
+        del self._pending[ev.entity]
+        return TradeRecord(
+            o.decision, o.entity, o.units, booking.value, ev.value, booking.cost, ev.session, o.placed_at,
+            ev.known_at, ev.observed_at,
+        )  # fmt: skip
+
+
+def get_executor(name: str, rule: AvailabilityRule, book=None) -> Executor:
+    if name == "default":
+        return DefaultExecutor(rule, book)
+    raise QuantLabError("unknown_executor", f"unknown executor {name!r}; the only one is 'default'")
