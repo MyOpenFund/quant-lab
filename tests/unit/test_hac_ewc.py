@@ -114,3 +114,48 @@ def test_nw_lags_refused_without_nw_legacy():
 def test_unknown_lrv_refused():
     with pytest.raises(QuantLabError, match="invalid_parameter"):
         hac_mean([0.1, 0.2, 0.3], lrv="qs")
+
+
+# ---------------------------------------------------------------- Task 1 review fixes
+
+
+def test_ewc_mean_palindrome_is_degenerate_not_infinite():
+    r = hac_mean([-1e5, 0.0, 2e5 + 3, 0.0, -1e5])  # one cosine, antisymmetric: Lambda_1 = 0
+    assert r.reason == "degenerate_lrv" and math.isnan(r.t) and math.isnan(r.p)
+
+
+def test_ewc_mean_small_scale_series_is_not_zero_variance():
+    r = hac_mean(np.random.default_rng(10).normal(0, 1e-13, 50))
+    assert r.reason is None and math.isfinite(r.t)
+
+
+def test_ewc_ols_palindrome_coefficient_is_nan():
+    r = ols_hac([1.0, 2.0, 3.0, 2.0, 1.0], np.ones(5))
+    assert math.isnan(r.t[0]) and math.isnan(r.p[0]) and math.isnan(r.bse[0])
+
+
+def test_ols_intercept_only_equals_hac_mean():
+    s = np.random.default_rng(11).normal(0.2, 1.0, 80)
+    r, m = ols_hac(s, np.ones(80)), hac_mean(s)
+    assert r.t[0] == pytest.approx(m.t, rel=1e-10) and r.p[0] == pytest.approx(m.p, rel=1e-10)
+
+
+def test_ewc_lrv_input_checks():
+    with pytest.raises(QuantLabError, match="invalid_parameter"):
+        ewc_lrv(np.ones(5), 5)  # nu must be below T
+    with pytest.raises(QuantLabError, match="invalid_parameter"):
+        ewc_lrv(np.ones(5), 1.5)
+    with pytest.raises(QuantLabError, match="invalid_parameter"):
+        ewc_nu(-1)
+
+
+def test_hac_mean_refuses_p_dist_without_nw_legacy():
+    with pytest.raises(QuantLabError, match="invalid_parameter"):
+        hac_mean([0.1, 0.2, 0.3], p_dist="bogus")
+
+
+def test_mean_t_pickles_new_fields():
+    import pickle
+
+    r = pickle.loads(pickle.dumps(hac_mean(np.random.default_rng(12).normal(size=30))))
+    assert r.lrv == "ewc" and r.nu == ewc_nu(30) and r.p_bound is False

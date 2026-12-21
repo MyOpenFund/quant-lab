@@ -15,10 +15,13 @@ from scipy import stats as sps
 from quant_lab.errors import QuantLabError
 from quant_lab.stats import (
     benjamini_hochberg,
+    ewc_nu,
     fama_macbeth,
+    hac_mean,
     holm,
     n_required,
     newey_west_mean,
+    nw_truncation,
     ols_hac,
     partial_spearman,
     pesaran_timmermann,
@@ -222,7 +225,7 @@ def test_fama_macbeth_skips_degenerate_periods():
 
 def test_fama_macbeth_matches_manual_rank_ols_and_newey_west():
     df = _panel(months=12)
-    r = fama_macbeth(df, "y", ["x"], ["c"], "month", nw_lags=2)
+    r = fama_macbeth(df, "y", ["x"], ["c"], "month", nw_lags=2, lrv="nw_legacy")
     slopes = []
     for _, g in df.groupby("month"):
         X = sm.add_constant(np.column_stack([rank(g.x), rank(g.c)]))
@@ -283,7 +286,7 @@ def test_overlapping_sorts_flag_overstated_t():
 
 def test_quantile_sorts_spread_matches_manual():
     df = _sort_panel(months=4, n=10)
-    r = quantile_sorts(df, "s", "fwd6", "month", q=5, overlapping=False, nw_lags=0)
+    r = quantile_sorts(df, "s", "fwd6", "month", q=5, overlapping=False, nw_lags=0, lrv="nw_legacy")
     spreads = []
     for _, g in df.groupby("month"):
         o = g.sort_values("s")
@@ -454,7 +457,7 @@ def test_ols_hac_refuses_non_numeric_x():
 
 def test_fama_macbeth_p_min_periods_and_disclosure():
     df = _panel(months=12)
-    r = fama_macbeth(df, "y", ["x"], [], "month")
+    r = fama_macbeth(df, "y", ["x"], [], "month", lrv="nw_legacy")
     ref = newey_west_mean(r.period_slopes["x"].to_numpy(), lags=6)
     assert r.p == pytest.approx(ref.p) and r.p_dist == "t" and r.lags_used == 6
     assert r.periods == 12 and r.analytic_p_oversized is True
@@ -466,7 +469,7 @@ def test_fama_macbeth_p_min_periods_and_disclosure():
 
 def test_quantile_sorts_p_min_periods_and_disclosure():
     df = _sort_panel(months=10)
-    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False)
+    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False, lrv="nw_legacy")
     assert r.p == pytest.approx(newey_west_mean(r.period_spreads.to_numpy(), lags=6).p)
     assert r.lags_used == 6 and r.analytic_p_oversized is True and r.p_dist == "t"
     short = quantile_sorts(df, "s", "fwd6", "month", overlapping=False, min_periods=11)
@@ -546,3 +549,40 @@ def test_partial_spearman_collinear_controls_use_effective_df(xyc):
     one = partial_spearman(x, y, [c])
     two = partial_spearman(x, y, [c, 2 * c])
     assert two.df == one.df == 77 and two.rho == pytest.approx(one.rho) and two.p == pytest.approx(one.p)
+
+
+# ---------------------------------------------------------------- EWC by default (phase 2a)
+
+
+def test_fama_macbeth_default_is_ewc():
+    df = _panel(months=12)
+    r = fama_macbeth(df, "y", ["x"], [], "month")
+    ref = hac_mean(r.period_slopes["x"].to_numpy())
+    assert r.lrv == "ewc" and r.nu == ewc_nu(12) == r.df and r.p_dist == "t"
+    assert (r.t, r.p) == pytest.approx((ref.t, ref.p)) and r.analytic_p_oversized is False
+    assert r.to_dict()["lrv"] == "ewc" and r.to_dict()["nu"] == 2
+
+
+def test_quantile_sorts_default_is_ewc():
+    df = _sort_panel(months=10)
+    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False)
+    ref = hac_mean(r.period_spreads.to_numpy())
+    assert r.lrv == "ewc" and r.nu == ewc_nu(10) and (r.t, r.p) == pytest.approx((ref.t, ref.p))
+    assert r.analytic_p_oversized is False and r.lags_used == 0
+
+
+def test_fama_macbeth_and_sorts_nw_option():
+    df = _panel(months=30)
+    r = fama_macbeth(df, "y", ["x"], [], "month", lrv="nw")
+    assert (
+        r.lrv == "nw"
+        and r.lags_used == nw_truncation(30)
+        and r.p == pytest.approx(hac_mean(r.period_slopes["x"].to_numpy(), lrv="nw").p)
+    )
+
+
+def test_fama_macbeth_and_sorts_refuse_nw_lags_without_nw_legacy():
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        fama_macbeth(_panel(months=6), "y", ["x"], [], "month", nw_lags=6)
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        quantile_sorts(_sort_panel(months=6), "s", "fwd6", "month", overlapping=False, p_dist="normal")

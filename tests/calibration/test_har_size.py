@@ -16,25 +16,31 @@ pytestmark = pytest.mark.slow
 SEED = 20261221
 T_GRID = (12, 24, 36, 60, 120)
 BAND = (0.035, 0.065)
-# OLS slopes with the unrestricted EWC estimator (the paper's recommendation) are mildly oversized in short
-# samples with persistent regressor and error: LLSW 2018 Table 1 row 3 reports 6.2 % at T = 200 for
-# rho_x = rho_u = 0.3 ** 0.5. The band for slopes follows the paper, not the location-model band.
-SLOPE_BAND = {12: 0.085, 24: 0.08, 36: 0.075, 60: 0.07, 120: 0.07}
+# OLS slopes with the unrestricted EWC estimator (the paper's recommendation) are oversized in short samples,
+# mostly from estimated residuals (about 7.6 % at T = 12 even with i.i.d. x and u; Task 1 review). The anchor
+# is LLSW 2018 Table 1 row 3: 6.2 % at T = 200 with rho_x = rho_u = 0.3 ** 0.5, replicated below. Upper
+# bounds sit at least 3 Monte Carlo s.e. above the sizes measured over several seeds (about 8.2 % at T = 12).
+SLOPE_BAND = {12: 0.095, 24: 0.085, 36: 0.08, 60: 0.075, 120: 0.07}
 BURN = 100
 NW_AR_BAND = {24: 0.085, 60: 0.07, 120: 0.065}
 KIND_SEED = {"iid": 1, "ar1_0.3": 2, "garch": 3}
 
 
-def _series(kind: str, T: int, rng: np.random.Generator) -> np.ndarray:
+def _ar1(rho: float, T: int, rng: np.random.Generator) -> np.ndarray:
     z = rng.normal(size=T + BURN)
+    e = np.empty_like(z)
+    e[0] = z[0]
+    for i in range(1, z.size):
+        e[i] = rho * e[i - 1] + z[i]
+    return e[BURN:]
+
+
+def _series(kind: str, T: int, rng: np.random.Generator) -> np.ndarray:
     if kind == "iid":
-        return z[BURN:]
+        return rng.normal(size=T + BURN)[BURN:]
     if kind == "ar1_0.3":
-        e = np.empty_like(z)
-        e[0] = z[0]
-        for i in range(1, z.size):
-            e[i] = 0.3 * e[i - 1] + z[i]
-        return e[BURN:]
+        return _ar1(0.3, T, rng)
+    z = rng.normal(size=T + BURN)
     if kind == "garch":  # GARCH(1,1): omega 0.05, alpha 0.10, beta 0.85
         e, s2 = np.empty_like(z), 0.05 / (1 - 0.10 - 0.85)
         for i in range(z.size):
@@ -50,11 +56,11 @@ def _size_mean(kind: str, T: int, draws: int, **kw) -> float:
     return rejections / draws
 
 
-def _size_slope(T: int, draws: int) -> float:
+def _size_slope(T: int, draws: int, rho: float = 0.3) -> float:
     rng = np.random.default_rng([SEED, T, 7])
     rej = 0
     for _ in range(draws):
-        x, e = _series("ar1_0.3", T, rng), _series("ar1_0.3", T, rng)
+        x, e = _ar1(rho, T, rng), _ar1(rho, T, rng)
         rej += ols_hac(e, np.column_stack([np.ones(T), x])).p[1] < 0.05
     return rej / draws
 
@@ -67,13 +73,19 @@ def test_ewc_mean_size_in_band_at_every_T(kind):
 
 
 def test_ewc_slope_size_within_the_papers_distortion():
-    sizes = {T: _size_slope(T, 10_000) for T in T_GRID}
+    sizes = {T: _size_slope(T, 40_000) for T in T_GRID}
     print(
         "\nEWC OLS slope, AR(1) 0.3 regressor and error: "
         + ", ".join(f"T={T}: {s:.3f}" for T, s in sizes.items())
     )
     assert all(BAND[0] <= s <= SLOPE_BAND[T] for T, s in sizes.items()), sizes
     assert sizes[120] < sizes[12]  # the distortion shrinks with T
+
+
+def test_ewc_slope_replicates_llsw_table_1():
+    size = _size_slope(200, 20_000, rho=0.3**0.5)
+    print(f"\nEWC OLS slope, T=200, rho_x = rho_u = 0.3 ** 0.5: {size:.3f} (LLSW Table 1 row 3: 0.062)")
+    assert abs(size - 0.062) < 0.008
 
 
 def test_nw_legacy_lags_6_is_oversized_at_12_periods():

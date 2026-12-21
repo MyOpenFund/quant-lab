@@ -79,6 +79,7 @@ from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import (
     OVERSIZED_BELOW_PERIODS,
     as_vector,
+    check_int,
     check_lags,
     check_lrv,
     check_p_dist,
@@ -101,11 +102,13 @@ __all__ = [
 
 def ewc_nu(T: int) -> int:
     """LLSW (2018) eq. (4): ``max(1, floor(0.4 T^(2/3)))`` cosine terms (the 1e-9 guards 0.4 * 1000^(2/3))."""
+    T = check_int(T, "T", minimum=0)
     return max(1, math.floor(0.4 * T ** (2.0 / 3.0) + 1e-9))
 
 
 def nw_truncation(T: int) -> int:
     """LLSW (2018) eq. (3): ``S = ceil(1.3 T^(1/2))``, capped at ``T - 1`` (and at least 0)."""
+    T = check_int(T, "T", minimum=0)
     return max(0, min(math.ceil(1.3 * math.sqrt(T) - 1e-9), T - 1))
 
 
@@ -117,13 +120,45 @@ def ewc_lrv(z, nu: int):
     one_d = zz.ndim == 1
     if one_d:
         zz = zz[:, None]
+    if zz.ndim != 2:
+        raise QuantLabError("invalid_shape", f"z must be 1-D or 2-D, got shape {zz.shape}")
     T = zz.shape[0]
-    if nu < 1:
-        raise QuantLabError("invalid_parameter", f"nu must be at least 1, got {nu}")
+    nu = check_int(nu, "nu", minimum=1)
+    if nu > T - 1:
+        raise QuantLabError(
+            "invalid_parameter", f"nu = {nu} cosine terms need at least {nu + 1} rows, got {T}"
+        )
     basis = math.sqrt(2.0 / T) * np.cos(np.pi * np.outer(np.arange(1, nu + 1), np.arange(T) + 0.5) / T)
     lam = basis @ zz
     out = lam.T @ lam / nu
     return float(out[0, 0]) if one_d else out
+
+
+def _degenerate_coefficients(cov: np.ndarray, XtX_inv: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """True where the HAC variance is rounding noise against the lag-0 (White) variance: with few rows a
+    time-symmetric score is orthogonal to every cosine, and the t would be astronomically large."""
+    white = np.diag(XtX_inv @ (u.T @ u) @ XtX_inv)
+    return np.diag(cov) <= 1e-20 * white
+
+
+def _nan_where(mask: np.ndarray, *arrays: np.ndarray) -> list[np.ndarray]:
+    out = []
+    for a in arrays:
+        a = np.array(a, dtype=float)
+        a[mask] = math.nan
+        out.append(a)
+    return out
+
+
+def _mean_degeneracy(d: np.ndarray, mean: float, lrv_value: float) -> str | None:
+    """``zero_variance`` for a constant series (relative to its mean), ``degenerate_lrv`` when the long-run
+    variance is rounding noise against the variance (a time-symmetric short series), else None."""
+    var = float(d @ d) / d.size
+    if var <= 1e-28 * mean * mean or not np.any(d):
+        return "zero_variance"
+    if lrv_value <= 1e-20 * var:
+        return "degenerate_lrv"
+    return None
 
 
 def check_lrv_args(lrv: str, lags) -> str:
@@ -135,6 +170,26 @@ def check_lrv_args(lrv: str, lags) -> str:
             "truncation from the sample size",
         )
     return lrv
+
+
+def resolve_hac(lrv: str, lags, p_dist) -> tuple[str, int | None, str]:
+    """``(lrv, lags, p_dist)`` for callers of ``hac_mean`` (Fama-MacBeth, sorts): ``lags`` and ``p_dist`` only
+    with ``nw_legacy`` (defaults 6 and ``"t"``); EWC reports ``p_dist="t"``, NW ``"fixed_b"``."""
+    lrv = check_lrv_args(lrv, lags)
+    if lrv == "nw_legacy":
+        return lrv, check_lags(6 if lags is None else lags), check_p_dist("t" if p_dist is None else p_dist)
+    if p_dist is not None:
+        raise QuantLabError("invalid_parameter", f"p_dist applies only to lrv='nw_legacy' (got lrv={lrv!r})")
+    return lrv, None, "t" if lrv == "ewc" else "fixed_b"
+
+
+def lags_reported(lrv: str, lags: int | None, n: int) -> int:
+    """``lags_used`` of a mean over ``n`` periods: 0 for EWC, S for NW, the capped lag for ``nw_legacy``."""
+    if lrv == "ewc":
+        return 0
+    if lrv == "nw":
+        return nw_truncation(n)
+    return min(lags, max(n - 1, 0))
 
 
 def default_lags(n: int) -> int:
@@ -261,9 +316,11 @@ def ols_hac(
     if lrv == "ewc":
         nu = ewc_nu(n)
         cov = n * XtX_inv @ ewc_lrv(u, nu) @ XtX_inv
-        bse = np.sqrt(np.diag(cov))
-        t = params / bse
+        bad = _degenerate_coefficients(cov, XtX_inv, u)
+        bse = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+        t = params / np.where(bad, 1.0, bse)
         p = two_sided_p(t, "t", nu)
+        bse, t, p = _nan_where(bad, bse, t, p)
         return OLSResult(params, bse, t, p, n, 0, False, int((~keep).sum()), "t", "ewc", nu)
     if lrv == "nw":
         return _ols_nw_fixed_b(params, XtX_inv, u, n, int((~keep).sum()))
@@ -282,9 +339,11 @@ def ols_hac(
 def _ols_nw_fixed_b(params, XtX_inv, u, n, dropped) -> OLSResult:
     S = nw_truncation(n)
     cov = XtX_inv @ _bartlett_lrv_llsw(u, S) @ XtX_inv
-    bse = np.sqrt(np.diag(cov))
-    t = params / bse
+    bad = _degenerate_coefficients(cov, XtX_inv, u)
+    bse = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+    t = params / np.where(bad, 1.0, bse)
     p, bound = _fixed_b_p(t, S, n)
+    bse, t, p = _nan_where(bad, bse, t, p)
     return OLSResult(params, bse, t, p, n, S, False, dropped, "fixed_b", "nw", None, bool(np.any(bound)))
 
 
@@ -366,11 +425,16 @@ def _mean_t(
     )
 
 
-def hac_mean(s, *, lrv: str = "ewc", lags: int | None = None, p_dist: str = "t") -> MeanT:
-    """The HAC t of the mean of ``s`` (NaN dropped first); see the module docstring for ``lrv``."""
+def hac_mean(s, *, lrv: str = "ewc", lags: int | None = None, p_dist: str | None = None) -> MeanT:
+    """The HAC t of the mean of ``s`` (NaN dropped first); see the module docstring for ``lrv``.
+
+    ``reason``: ``too_few_observations``, ``zero_variance`` (a constant series) or, for ``ewc`` and ``nw``,
+    ``degenerate_lrv`` (a short, time-symmetric series whose long-run variance is rounding noise)."""
     lrv = check_lrv_args(lrv, lags)
     if lrv == "nw_legacy":
-        return newey_west_mean(s, 6 if lags is None else lags, p_dist=p_dist)
+        return newey_west_mean(s, 6 if lags is None else lags, p_dist="t" if p_dist is None else p_dist)
+    if p_dist is not None:
+        raise QuantLabError("invalid_parameter", f"p_dist applies only to lrv='nw_legacy' (got lrv={lrv!r})")
     v = as_vector(s, "s")
     ok = ~np.isnan(v)
     v = v[ok]
@@ -398,9 +462,11 @@ def hac_mean(s, *, lrv: str = "ewc", lags: int | None = None, p_dist: str = "t")
     if n < 2:
         return out(float(v[0]) if n == 1 else math.nan, math.nan, "too_few_observations")
     mean = float(v.mean())
-    lrv_value = ewc_lrv(v - mean, nu)
-    if lrv_value <= 1e-24 * max(1.0, mean * mean):
-        return out(mean, math.nan, "zero_variance")
+    d = v - mean
+    lrv_value = ewc_lrv(d, nu)
+    reason = _mean_degeneracy(d, mean, lrv_value)
+    if reason:
+        return out(mean, math.nan, reason)
     return out(mean, mean / math.sqrt(lrv_value / n), None)
 
 
@@ -428,8 +494,9 @@ def _mean_nw_fixed_b(v, n, dropped) -> MeanT:
     mean = float(v.mean())
     d = (v - mean)[:, None]
     lrv_value = float(_bartlett_lrv_llsw(d, S)[0, 0]) / n
-    if lrv_value <= 1e-24 * max(1.0, mean * mean):
-        return out(mean, math.nan, "zero_variance")
+    reason = _mean_degeneracy(d[:, 0], mean, lrv_value)
+    if reason:
+        return out(mean, math.nan, reason)
     return out(mean, mean / math.sqrt(lrv_value / n), None)
 
 

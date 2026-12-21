@@ -52,14 +52,12 @@ from quant_lab.stats._common import (
     OVERSIZED_BELOW_PERIODS,
     check_columns,
     check_int,
-    check_lags,
-    check_p_dist,
     is_constant,
     json_safe,
     numeric_frame,
     series_records,
 )
-from quant_lab.stats.hac import newey_west_mean
+from quant_lab.stats.hac import ewc_nu, hac_mean, lags_reported, resolve_hac
 from quant_lab.stats.ranks import rank_scaled
 
 __all__ = ["FMResult", "fama_macbeth"]
@@ -84,10 +82,19 @@ class FMResult:
     ps: dict[str, float] = field(default_factory=dict)
     p_dist: str = "t"
     lags_used: int = 0
+    lrv: str = "ewc"
+    nu: int | None = None
 
     @property
     def analytic_p_oversized(self) -> bool:
-        return self.periods < OVERSIZED_BELOW_PERIODS
+        """Only the legacy Newey-West t is oversized on short series."""
+        return self.lrv == "nw_legacy" and self.periods < OVERSIZED_BELOW_PERIODS
+
+    @property
+    def df(self) -> int | None:
+        if self.lrv == "ewc":
+            return self.nu
+        return self.periods - 1 if self.lrv == "nw_legacy" and self.p_dist == "t" else None
 
     def _single(self, values: dict[str, float]) -> float:
         if len(values) != 1:
@@ -121,6 +128,8 @@ class FMResult:
                 "reason": self.reason,
                 "lags_used": self.lags_used,
                 "analytic_p_oversized": self.analytic_p_oversized,
+                "lrv": self.lrv,
+                "nu": self.nu,
                 "period_slopes": series_records(ps.index, {c: ps[c].to_numpy() for c in ps.columns}),
             }
         )
@@ -133,10 +142,11 @@ def fama_macbeth(
     controls: Sequence[str],
     period: str,
     min_entities: int = 10,
-    nw_lags: int = 6,
+    nw_lags: int | None = None,
     *,
     min_periods: int = 2,
-    p_dist: str = "t",
+    lrv: str = "ewc",
+    p_dist: str | None = None,
 ) -> FMResult:
     x, controls = list(x), list(controls)
     if not x:
@@ -144,9 +154,8 @@ def fama_macbeth(
     check_columns(df, [y, *x, *controls, period])
     regs = [*x, *controls]
     min_entities = check_int(min_entities, "min_entities", minimum=len(regs) + 2)
-    nw_lags = check_lags(nw_lags)
+    lrv, nw_lags, p_dist = resolve_hac(lrv, nw_lags, p_dist)
     min_periods = check_int(min_periods, "min_periods", minimum=2)
-    p_dist = check_p_dist(p_dist)
     values = numeric_frame(df, [y, *regs])
     values[period] = df[period]
     complete = values.notna().all(axis=1)
@@ -180,7 +189,8 @@ def fama_macbeth(
     per = pd.DataFrame(
         np.array(kept_slopes).reshape(-1, len(x)), index=pd.Index(kept_index, name=period), columns=x
     )
-    lags_used = min(nw_lags, max(len(per) - 1, 0))
+    lags_used = lags_reported(lrv, nw_lags, len(per))
+    nu = ewc_nu(len(per)) if lrv == "ewc" else None
     if len(per) < min_periods:
         nan = dict.fromkeys(x, math.nan)
         return FMResult(
@@ -195,10 +205,17 @@ def fama_macbeth(
             dict(nan),
             p_dist,
             lags_used,
+            lrv,
+            nu,
         )
     slopes, ts, ps, reason = {}, {}, {}, None
     for c in x:
-        r = newey_west_mean(per[c].to_numpy(), lags=nw_lags, p_dist=p_dist)
+        if lrv == "nw_legacy":
+            r = hac_mean(per[c].to_numpy(), lrv=lrv, lags=nw_lags, p_dist=p_dist)
+        else:
+            r = hac_mean(per[c].to_numpy(), lrv=lrv)
         slopes[c], ts[c], ps[c] = r.mean, r.t, r.p
         reason = reason or r.reason  # zero_variance: identical slopes in every period, t is NaN
-    return FMResult(slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used)
+    return FMResult(
+        slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used, lrv, nu
+    )
