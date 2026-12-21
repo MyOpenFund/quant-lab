@@ -153,16 +153,26 @@ class MarketReader:
         return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
 
     def _guess_class(self, e: str) -> str | None:
-        """The class of an entity not assigned yet (no mark known): the one class that admits it; more than
-        one is refused with ``[ambiguous_class]``, as the mark tracker refuses it."""
+        """The class of an entity not assigned yet (no mark booked): the class that admits it; when several
+        do, the one whose price series (close, level or returns) has a row for it visible at the view. Several
+        such classes are refused with ``[ambiguous_class]`` (the mark tracker would refuse it too); none gives
+        no class (NaN returns)."""
         found = [n for n, spec in self.book.classes.items() if spec.entities is None or e in spec.entities]
-        if len(found) > 1:
+        if len(found) <= 1:
+            return found[0] if found else None
+        priced = [n for n in found if self._has_row(self.book.classes[n], e)]
+        if len(priced) > 1:
             raise QuantLabError(
                 "ambiguous_class",
-                f"entity {e!r} is admitted by classes {found!r} and has no mark yet to decide; "
+                f"entity {e!r} has prices in classes {priced!r} and no mark yet to decide; "
                 "restrict each class with entities:",
             )
-        return found[0] if found else None
+        return priced[0] if priced else None
+
+    def _has_row(self, spec, e: str) -> bool:
+        sid = getattr(spec, {"price": "close", "index": "level", "return": "returns"}[spec.kind])
+        p = self.view.panel(spec.source, sid, entities=[e])
+        return bool(p.size) and bool(p.notna().to_numpy().any())
 
     def returns(self, entities, n_sessions: int) -> pd.DataFrame:
         tr = self.total_return(entities, n_sessions + 1)

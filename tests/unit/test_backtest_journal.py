@@ -407,6 +407,8 @@ from quant_lab.backtest.journal import (
     TOP_N,
     VALUE_TOL,
     WEIGHTS_TOL,
+    CancelLine,
+    PositionRecord,
     _reads,
     build_journal,
     prediction_summary,
@@ -940,3 +942,136 @@ def test_positions_list_only_held_or_stepped_names():
             assert p.steps or p.start != 0.0 or p.end != 0.0
     assert all("B" not in x.positions for x in lines) and any("B" in x.growths for x in lines)
     assert all("A" in x.positions for x in lines) and check_journal_lines(lines).ok
+
+
+# --- re-review follow-ups -------------------------------------------------------------------------------------
+
+
+def _forward_stamped_world() -> World:
+    """B's print of each session is known an hour after the previous close, before 00:00 UTC of its session."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, 100.0)
+        if i == 0:
+            w.price("B", d, 100.0)
+        else:
+            early = close_at(DAYS[i - 1]) + timedelta(hours=1)
+            w.price("B", d, 100.0, known=early, observed=early)
+    return w
+
+
+def test_a_fill_known_before_its_sessions_utc_date_checks():
+    w = _forward_stamped_world()
+    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    assert any(t.fill_at.date() < t.session for x in lines for t in x.trades)
+    c = check_journal_lines(lines)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+def test_line_zero_after_the_genesis_holds_nothing(messy):
+    lines = _copy(messy.journal)
+    x = lines[0]
+    x.positions["ZZ"] = PositionRecord(start=0.5, steps=[("t", -0.5)], end=0.0)
+    x.cash.start -= 0.5
+    lines = rehash(lines)
+    c = check_journal_lines(lines, genesis=lines[0].prev_hash)
+    assert "line 0: 'ZZ' is held before the first decision" in c.checks["positions_recompute"].detail
+    assert "held before" not in check_journal_lines(lines).checks["positions_recompute"].detail
+
+
+def test_target_and_prediction_no_larger_than_the_universe(messy):
+    lines = _copy(messy.journal)
+    lines[1].universe.count = 1
+    lines[1].universe.entities = None  # hidden universe: the sizes still bind
+    lines[2].prediction.count = lines[2].universe.count + 1
+    d = _detail(rehash(lines), "universe_and_prediction")
+    assert "line 1: target lists" in d and "line 2: prediction of" in d
+
+
+def test_a_decision_without_target_has_no_trades(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines) if x.trades)
+    lines[i].target, lines[i].skipped = None, "universe_too_small"
+    assert f"line {i}: trades on a decision without a target" in _detail(
+        rehash(lines), "fills_after_decisions"
+    )
+
+
+def test_top_and_bottom_names_are_consistent(messy):
+    lines = _copy(messy.journal)
+    lines[1].prediction.top5 = [("NOPE", 5.0)] + lines[1].prediction.top5[1:]
+    lines[2].prediction.top5 = lines[2].prediction.top5[::-1]
+    lines[3].prediction.bottom5 = [(e, s + 100.0) for e, s in lines[3].prediction.bottom5]
+    d = _detail(rehash(lines), "universe_and_prediction")
+    assert "line 1: top or bottom names outside the universe" in d
+    assert "line 2: top names not sorted" in d and "line 3:" in d
+
+
+def test_a_name_cancelled_and_filled_in_one_interval_is_refused(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines[:-1]) if x.trades)
+    t = lines[i].trades[0]
+    lines[i].cancelled.append(CancelLine(entity=t.entity, reason="unfilled", at=lines[i + 1].t_d))
+    assert f"line {i}: {t.entity!r} is both filled and cancelled" in _detail(
+        rehash(lines), "fills_after_decisions"
+    )
+
+
+def test_an_unlisted_small_universe_is_refused(messy):
+    lines = _copy(messy.journal)
+    lines[1].universe.entities = None
+    assert "line 1: a universe of" in _detail(rehash(lines), "universe_and_prediction")
+
+
+def test_end_of_run_cancellation_only_on_the_last_line(messy):
+    lines = _copy(messy.journal)
+    lines[1].cancelled.append(CancelLine(entity="A", reason="end_of_run", at=lines[1].t_d))
+    assert "line 1: end_of_run cancellation" in _detail(rehash(lines), "fills_after_decisions")
+
+
+@pytest.mark.parametrize("where", ["at the decision", "after the next decision"])
+def test_stale_cancellation_inside_its_interval(messy, where):
+    lines = _copy(messy.journal)
+    at = lines[1].t_d if where == "at the decision" else lines[2].t_d + timedelta(seconds=1)
+    lines[1].cancelled.append(CancelLine(entity="A", reason="stale", at=at))
+    assert "line 1: stale cancellation" in _detail(rehash(lines), "fills_after_decisions")
+
+
+def test_nested_records_validate_strictly(messy):
+    from pydantic import ValidationError
+
+    x = messy.journal[1].model_copy(deep=True)
+    p = next(iter(x.positions.values()))
+    for obj, field, bad in ((p, "start", "0.3"), (x.cash, "end", "1"), (x.target, "cash", "0.5"),
+                            (x.universe, "count", 2.0)):  # fmt: skip
+        with pytest.raises(ValidationError):
+            setattr(obj, field, bad)
+    with pytest.raises(ValidationError):
+        PositionRecord(start=1.0, steps=[("g", math.nan)], end=1.0)
+    with pytest.raises(ValidationError):
+        x.equity_end = math.inf
+
+
+def test_non_finite_steps_and_other_invalid_values_have_their_codes(messy):
+    inputs = dict(messy.journal_inputs)
+    lines = list(inputs["decision_lines"])
+    lines[1] = dict(lines[1], skipped=7)
+    with pytest.raises(QuantLabError, match="journal_invalid") as e:
+        build_journal(**{**inputs, "decision_lines": lines})
+    assert "decision 1" in str(e.value) and "journal_not_finite" not in str(e.value)
+
+
+def test_a_first_mark_sets_the_mark_age():
+    """A's only print is its first one, known at the decision instant: the mark age is 0, not unknown."""
+    w = World(("A",), start=DAYS[0], end=DAYS[-1])
+    w.price("A", DAYS[0], 100.0)
+    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    assert lines[0].t_d == close_at(DAYS[0]) and lines[0].mark_age_hours == 0.0
+
+
+def test_a_listed_position_is_held_or_stepped(messy):
+    lines = _copy(messy.journal)
+    lines[2].positions["QQ"] = PositionRecord(start=0.0, steps=[], end=0.0)
+    assert "line 2: 'QQ' is listed but neither held nor stepped" in _detail(
+        rehash(lines), "positions_recompute"
+    )

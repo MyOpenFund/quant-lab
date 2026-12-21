@@ -149,3 +149,14 @@ def test_check_model_guesses_the_class_of_unassigned_names_and_refuses_ambiguity
     with pytest.raises(QuantLabError, match="ambiguous_class"):
         check_model("momentum", "1", PARAMS["momentum"], w.catalog(), both, instants=INSTANTS,
                     universe=("A", "B"), rng=np.random.default_rng(0))  # fmt: skip
+
+
+def test_check_model_on_two_unrestricted_classes_on_different_series():
+    w = World(("A", "B"))
+    for d in DAYS[:60]:
+        w.price("A", d, 100.0 + d.day % 5).level("B", d, 50.0 + d.day % 3)
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
+             "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"}}  # fmt: skip
+    book = InstrumentBook.from_sheet(w.sheet(kinds=kinds))
+    check_model("momentum", "1", {"lookback": 5, "skip": 0}, w.catalog(), book, instants=[close_at(DAYS[40])],
+                universe=("A", "B"), rng=np.random.default_rng(0))  # fmt: skip

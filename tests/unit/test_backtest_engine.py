@@ -477,3 +477,39 @@ def test_attribution_lands_on_its_own_session_row():
 
     df = _equity_frame(_L(), [(d, 0.0, 0.0) for d in DAYS[:4]], [0.0] * 4, 100.0)
     assert df["attribution"].tolist() == [100.0, 105.0, 105.0, 105.0]
+
+
+@model
+class _LongShort:
+    info = ModelInfo("test_long_short", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "s"
+
+    def predict(self, ctx):
+        return Prediction({e: (-1.0 if e == "A" else 1.0) for e in ctx.universe})
+
+
+def test_a_large_long_short_book_through_zero_equity_runs():
+    """1e9 long-short, the short A jumps so that equity at a close is within float noise of zero: the
+    per-close identity scales on the gross book and does not refuse a valid run."""
+    names = ("A", "B", "C", "D", "E", "F")
+    w = World(names, start=DAYS[0], end=DAYS[-1])
+    rng = np.random.default_rng(1)
+    p = dict.fromkeys(names, 100.0)
+    for d in DAYS:
+        for e in names:
+            p[e] *= float(np.exp(rng.normal(0, 0.01)))
+            if e == "A" and d == date(2024, 1, 24):
+                p[e] *= 2.9580156801048942
+            w.price(e, d, p[e])
+    s = w.sheet(signal={"model": {"name": "test_long_short", "version": "1", "params": {}}},
+                portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}},
+                cash={"initial_equity": 1e9, "short_borrow_bp": 0.0, "financing_spread_bp": 0.0},
+                schedule={"weekly": "tue"}, evaluation={"lookahead_check": "off"})  # fmt: skip
+    res = run_backtest(s, w.catalog())
+    eq = float(res.equity.loc[res.equity.session == date(2024, 1, 24), "booking"].iloc[0])
+    assert abs(eq) < 1e-3

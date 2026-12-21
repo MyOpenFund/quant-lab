@@ -181,3 +181,17 @@ def test_an_unassigned_entity_admitted_by_two_classes_is_refused():
         w, close_at(DAYS[9]), kinds={"one": {**PRICE, "entities": ["A"]}, "two": {**PRICE, "entities": ["B"]}}
     )
     assert one[0].total_return(["A"], 5)["A"].iloc[-1] == pytest.approx(1.0)
+
+
+def test_an_unassigned_name_takes_the_class_whose_series_it_has():
+    """Two unrestricted classes on different series (closes and levels): a name with no mark yet takes the class
+    whose price series has a visible row for it; none gives NaN."""
+    w = World(("A", "B"))
+    for d in DAYS[:30]:
+        w.price("A", d, 100.0 + d.day % 5).level("B", d, 50.0 + d.day % 3)
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
+             "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"}}  # fmt: skip
+    r, _, _ = reader(w, close_at(DAYS[29]), kinds=kinds)
+    tr = r.total_return(["A", "B", "Z"], 5)
+    assert np.isfinite(tr[["A", "B"]].to_numpy()).all() and tr["Z"].isna().all()
+    assert tr["B"].iloc[-1] == pytest.approx((50.0 + DAYS[29].day % 3) / (50.0 + DAYS[24].day % 3))

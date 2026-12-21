@@ -15,7 +15,7 @@ Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) a
   the reversal ``V_exit R - V_exit (1 + exit_return)``.
 
 A separate tally ``E`` adds every P&L entry; ``check_identity`` requires ``|cash + sum V - E| <=
-IDENTITY_TOL max(1, |E|)``. A trade that leaves less than ``CLOSE_DUST_REL`` of the larger of the position
+IDENTITY_TOL max(1, |E|, |cash| + sum |V|)``. A trade that leaves less than ``CLOSE_DUST_REL`` of the larger of the position
 and the trade is a close (the position goes to exactly zero). Entity codes are assigned at their first mark, in the order entities become known.
 
 Storage: values, levels and marks are arrays by entity code; the booked level history and the ``V_after``
@@ -54,8 +54,8 @@ from quant_lab.errors import QuantLabError
 __all__ = ["CLOSE_DUST_REL", "IDENTITY_TOL", "CashTerms", "IntervalRecord", "Ledger", "PortfolioState",
            "TradeBooking"]  # fmt: skip
 
-# |cash + sum V - P&L tally| <= IDENTITY_TOL max(1, |tally|) [OURS: 1e-10 as the journal's recompute; the scale
-# max(1, |E|) makes it relative for large books]
+# |cash + sum V - P&L tally| <= IDENTITY_TOL max(1, |tally|, |cash| + sum |V|) [OURS: 1e-10 as the journal's
+# recompute; the gross book in the scale keeps it relative when a large long-short book's equity nears zero]
 IDENTITY_TOL = 1e-10
 # a trade leaving |V + tau| <= CLOSE_DUST_REL max(|V|, |tau|) closes the position exactly [OURS: float dust of
 # a full close is about 1e-16 relative]
@@ -290,12 +290,12 @@ class Ledger:
 
     def check_identity(self) -> None:
         e = self._tally
-        if not (np.isfinite(e) and np.isfinite(self.equity)) or abs(self.equity - e) > IDENTITY_TOL * max(
-            1.0, abs(e)
-        ):
+        eq = self.equity
+        scale = max(1.0, abs(e), abs(self.cash) + float(np.abs(self._V).sum()))
+        if not (np.isfinite(e) and np.isfinite(eq)) or abs(eq - e) > IDENTITY_TOL * scale:
             raise QuantLabError(
                 "ledger_identity",
-                f"cash + positions = {self.equity!r} but the P&L tally is {e!r}: a ledger bug",
+                f"cash + positions = {eq!r} but the P&L tally is {e!r}: a ledger bug",
             )
 
     # --- internals --------------------------------------------------------------------------------------

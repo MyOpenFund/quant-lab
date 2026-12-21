@@ -133,7 +133,7 @@ class PositionRecord(_Rec):
 
 
 class JournalLine(_Rec):
-    model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True, populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True)  # strict, validated on assignment, as every record
 
     schema_: Literal[JOURNAL_SCHEMA] = Field(JOURNAL_SCHEMA, alias="schema")  # type: ignore[valid-type]
     # decision
@@ -339,7 +339,8 @@ def build_journal(
     price_tables: frozenset = frozenset(),
 ) -> list[JournalLine]:
     """The journal of a run from its decision lines and interval records (one interval per decision). A
-    non-finite value in a required float is refused with ``[journal_not_finite]``."""
+    non-finite value in a required float is refused with ``[journal_not_finite]``, any other invalid value
+    with ``[journal_invalid]``."""
     lines: list[JournalLine] = []
     prev = journal_genesis(sheet_hash, data_fingerprint)
     state = None
@@ -392,7 +393,10 @@ def build_journal(
             )
         except ValidationError as e:
             where = " ".join(x.strip() for x in str(e).splitlines()[1:3])
-            raise QuantLabError("journal_not_finite", f"decision {k}: {where}") from None
+            finite = all(err["type"] == "finite_number" for err in e.errors())
+            raise QuantLabError(
+                "journal_not_finite" if finite else "journal_invalid", f"decision {k}: {where}"
+            ) from None
         line.hash = line_hash(line)
         prev = line.hash
         lines.append(line)
@@ -519,6 +523,23 @@ def check_journal_lines(
             summary.add(i, f"prediction NaN count {pr.nan_count} outside 0..{pr.count}")
         elif max(len(pr.top5), len(pr.bottom5)) > min(TOP_N, pr.count - pr.nan_count):
             summary.add(i, "more top or bottom names than finite scores")
+        if pr.count > u.count:
+            summary.add(i, f"prediction of {pr.count} scores, the universe has {u.count} name(s)")
+        if x.target is not None and len(x.target.weights) > u.count:
+            summary.add(i, f"target lists {len(x.target.weights)} names, the universe has {u.count}")
+        top, bottom = pr.top5, pr.bottom5
+        if u.entities is not None and not {e for e, _ in top + bottom} <= set(u.entities):
+            summary.add(i, "top or bottom names outside the universe")
+        if top != sorted(top, key=lambda t: (-t[1], t[0])):
+            summary.add(i, "top names not sorted (score down, then entity)")
+        if bottom != sorted(bottom, key=lambda t: (t[1], t[0])):
+            summary.add(i, "bottom names not sorted (score up, then entity)")
+        if (
+            top
+            and bottom
+            and (max(s for _, s in bottom) > top[0][1] or min(s for _, s in top) < bottom[0][1])
+        ):
+            summary.add(i, "bottom names score above the top or top names below the bottom")
         # fills after decisions
         for t in x.trades:
             if t.decision != x.decision_id or t.decision_at != x.t_d:
@@ -531,13 +552,15 @@ def check_journal_lines(
                              f"{t.observed_at.isoformat()}), not after the decision")  # fmt: skip
             elif after is not None and t.fill_at > after.t_d:
                 fills.add(i, f"trade on {t.entity!r} filled after the next decision")
-            if not x.t_d.date() <= t.session <= t.fill_at.date():
-                fills.add(
-                    i,
-                    f"trade on {t.entity!r} at session {t.session} outside the decision date and the fill date",
-                )
+            if t.session < x.t_d.date():  # no upper bound: a print may be known before its session's UTC date
+                fills.add(i, f"trade on {t.entity!r} at session {t.session}, before the decision date")
             if t.cost < 0:
                 cash.add(i, f"trade on {t.entity!r} has a negative cost {t.cost!r}")
+        if x.target is None and x.trades:
+            fills.add(i, "trades on a decision without a target")
+        filled = {t.entity for t in x.trades}
+        for e in sorted(filled & {c.entity for c in x.cancelled}):
+            fills.add(i, f"{e!r} is both filled and cancelled")
         for c in x.cancelled:
             if c.reason == "unfilled":
                 ok = after is not None and c.at == after.t_d
@@ -570,7 +593,13 @@ def check_journal_lines(
         if not _close(turnover, x.turnover, turnover):
             weights.add(i, f"turnover recomputes to {turnover!r}, the line says {x.turnover!r}")
         # positions recompute
+        if i == 0 and genesis is not None:  # nothing is held before the first decision
+            for e, p in sorted(x.positions.items()):
+                if p.start != 0.0:
+                    pos.add(i, f"{e!r} is held before the first decision ({p.start!r})")
         for e, p in x.positions.items():
+            if not p.steps and p.start == 0.0 and p.end == 0.0:
+                pos.add(i, f"{e!r} is listed but neither held nor stepped")
             v, closed = _walk(p.start, p.steps)
             if not _close(v, p.end, p.end):
                 pos.add(i, f"{e!r} recomputes to {v!r}, the line says {p.end!r}")

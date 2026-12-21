@@ -1,4 +1,4 @@
-"""The ledger (plan 2b-1, Task 6): closed forms."""
+"""The ledger: closed forms."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 from quant_lab.backtest.accounting import CashTerms, Ledger
 from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, SegmentDelta
 from quant_lab.backtest.universe import DelistingPolicy
+from quant_lab.errors import QuantLabError
 
 S = [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9, 10)]
 AT = datetime(2024, 1, 2, 21, tzinfo=UTC)
@@ -245,4 +246,31 @@ def test_identity_fails_on_nan():  # I4
     led = ledger_with(value=1.0, cash=1.0)
     led.accrue(S[1], AT, 1, float("nan"))
     with pytest.raises(Exception, match="ledger_identity"):
+        led.check_identity()
+
+
+def test_interval_snapshot_owns_its_lists():
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 1.1))
+    rec = led.take_interval()
+    rec.cancelled.append(("A", "stale", AT))
+    snap = rec.snapshot()
+    rec.cancelled.clear()
+    rec.trades.append("x")
+    rec.cash_legs["costs"] = 9.0
+    assert snap.cancelled == [("A", "stale", AT)] and snap.trades == [] and snap.cash_legs["costs"] == 0.0
+
+
+def test_identity_scales_on_the_gross_book():
+    """A 1e9 long-short book whose equity passes near zero: float error of the gross book, not of the
+    equity, is what the identity allows."""
+    led = Ledger(0.0)
+    led.apply(FirstMark("A", AT, S[0], 100.0, AT))
+    led.apply(FirstMark("B", AT, S[0], 100.0, AT))
+    led.trade("A", 1e7, AT, S[0], None)
+    led.trade("B", -1e7, AT, S[0], None)
+    led.cash += 2.0**-24  # an error of one ulp of the 1e9 book
+    led.check_identity()
+    led.cash += 1.0
+    with pytest.raises(QuantLabError, match="ledger_identity"):
         led.check_identity()
