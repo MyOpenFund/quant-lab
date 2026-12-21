@@ -103,6 +103,10 @@ and counted; degenerate data gives NaN with a `reason`. Result objects have `to_
 | `benjamini_hochberg`, `holm` | Multiple-testing corrections. |
 | `decide`, `DecisionRule`, `TestOutcome`, `Verdict` | The decision rule over a family of tests. |
 | `power_at`, `n_required` | Fisher-z power of a (partial) correlation test, and the sample size for a target power. |
+| `mde_t` | The minimum detectable effect of a t test, (t₁₋α*,ν + t_power,ν)·SE, at a corrected level α*. |
+| `sidak`, `sidak_level`, `effective_n` | Šidák correction of the best of N_eff trials and its per-trial level; the effective number of trials ρ̄ + (1 − ρ̄)·M (warns `[n_eff_unreliable]` when M > T). |
+| `sharpe_moments`, `SharpeMoments`, `psr`, `sharpe_se` | The non-annualised Sharpe ratio with its skewness and non-excess kurtosis; the probabilistic Sharpe ratio (Bailey and López de Prado 2012) and its standard error. |
+| `deflated_sharpe`, `DSRResult`, `expected_max_sharpe`, `mde_sharpe` | The deflated Sharpe ratio (Bailey and López de Prado 2014) with the 1/T trial-variance floor and SR₀ ≥ 0; the expected maximum Sharpe SR₀; the minimum detectable Sharpe at SR₀. |
 | `spec_curve` | Specification-curve summary for exploratory grids. |
 
 See [INFERENCE.md](INFERENCE.md).

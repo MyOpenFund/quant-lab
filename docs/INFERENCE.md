@@ -167,6 +167,50 @@ dates do about as well), the side after the encoder's cutoff has enough data and
 (p at least 0.05) or of the wrong sign, or a declared encoder-free sibling is not supported. The decision
 rule itself does not change.
 
+## Search and multiplicity
+
+A backtest is rarely the first variant tried. The library corrects the best of N trials in two ways
+(`quant_lab.stats`; the backtest's evaluation applies them).
+
+- **Effective number of trials** (`effective_n`). Bailey and López de Prado (2014), "The deflated Sharpe
+  ratio", *J. of Portfolio Management* 40(5), Appendix A.3, eq. (9): N_eff = ρ̄ + (1 − ρ̄)·M, with M the
+  number of trials and ρ̄ their average pairwise correlation, clipped to [0, 1]. N_eff is a real number:
+  M near-identical trials (ρ̄ ≈ 1) count as about one, M independent ones as M. The paper warns that the
+  estimate is unreliable with more trials than observations: given the series length T, M > T emits an
+  `[n_eff_unreliable]` warning, which the caller discloses.
+- **Šidák** (`sidak`, `sidak_level`). Šidák (1967), "Rectangular confidence regions for the means of
+  multivariate normal distributions", *JASA* 62(318), 626–633: the corrected p of the best of N_eff
+  trials is p* = 1 − (1 − p)^N_eff, and the per-trial level is α* = 1 − (1 − α)^(1/N_eff).
+- **Probabilistic Sharpe ratio** (`sharpe_moments`, `psr`, `sharpe_se`). Bailey and López de Prado
+  (2012), "The Sharpe ratio efficient frontier", *J. of Risk* 15(2), eq. (8):
+  PSR(SR*) = Φ((ŜR − SR*)·√(T − 1) / √(1 − γ̂₃·ŜR + ((γ̂₄ − 1)/4)·ŜR²)). ŜR is non-annualised
+  (mean / sd, ddof = 1), γ̂₃ the sample skewness and γ̂₄ the sample **non-excess** kurtosis (moment
+  estimators). A non-positive radicand gives NaN with `degenerate_moments`; it is never clipped.
+- **Deflated Sharpe ratio** (`expected_max_sharpe`, `deflated_sharpe`). Bailey and López de Prado (2014),
+  eqs. (1) and (2): DSR = PSR(SR₀), with the expected maximum Sharpe of N_eff trials
+  SR₀ = √V·((1 − γ)·Φ⁻¹(1 − 1/N_eff) + γ·Φ⁻¹(1 − 1/(N_eff·e))), γ = 0.5772156649 (Euler–Mascheroni) and
+  V the variance of the trials' non-annualised Sharpes. Two guards:
+  - **trial-variance floor**: V is max(V, 1/T), and 1/T with fewer than two comparable trials
+    (`floor_applied`); 1/T is the variance of a Sharpe estimate under the null;
+  - **SR₀ ≥ 0**: the bracket turns negative below N_eff ≈ 1.28 (N_eff = 1.05 gives SR₀ ≈ −0.48·√V),
+    which would make DSR larger than PSR(0) and let two near-identical variants pass. SR₀ is clipped at 0
+    (`sr0_clipped`). With N_eff = 1 the result is PSR(0), labelled `psr`.
+
+  The paper's numerical example (pp. 9–10: N = 100, V = 1/2 annualised, T = 1,250, ŜR = 2.5 annualised,
+  γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
+  four digits.
+
+## Minimum detectable effect
+
+- **t form** (`mde_t`), the standard power formula: MDE = (t₁₋α*,ν + t_power,ν)·SE, one-sided (two-sided
+  uses α*/2), with α* the Šidák level and the normal when no ν is given. Defaults: 5 % and 80 % power. It
+  approximates the exact power, the noncentral t: at one-sided 5 % and 80 % power the exact power at the
+  MDE is 0.8005 at ν = 119, 0.8018 at ν = 30 and 0.8070 at ν = 5, so the formula slightly overstates the
+  MDE on few degrees of freedom.
+- **Sharpe form** (`mde_sharpe`) [OURS], for the hypotheses that DSR governs: the t form has no DSR
+  equivalent, so the MDE is given in Sharpe units, SR_MDE = SR₀ + (z₀.₉₅ + z₀.₈₀)·σ̂(SR) with σ̂(SR) the PSR
+  standard error evaluated at SR₀. Multiplying by the series' standard deviation gives a mean.
+
 ## The dry run
 
 Before the real run, `dry_run` runs the whole study on **one random-text draw** in place of the text, with
@@ -256,6 +300,10 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | movement score | 10 subsamples of 80 %, reporting threshold z 1.645 |
 | dense graph limit | 6,000 nodes |
 | availability | 16:00 local cutoff, then the next session |
+| effective number of trials | N_eff = ρ̄ + (1 − ρ̄)·M, ρ̄ clipped to [0, 1]; `[n_eff_unreliable]` when M > T (B&LdP 2014, App. A.3) |
+| Šidák | p* = 1 − (1 − p)^N_eff; level α* = 1 − (1 − α)^(1/N_eff) |
+| deflated Sharpe | non-annualised inputs; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
+| minimum detectable effect | 5 % at the Šidák level, 80 % power (`mde_t`); Sharpe units at SR₀ for DSR-governed hypotheses (`mde_sharpe`, level 0.95) [OURS] |
 
 ## Reports and narratives
 

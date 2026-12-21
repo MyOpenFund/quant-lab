@@ -1,5 +1,6 @@
 """Inference statistics: ranks, partial Spearman, HAC OLS and the Newey-West mean,
-Fama-MacBeth, quantile sorts, BH and Holm, Fisher-z power, Pesaran-Timmermann, specification curve;
+Fama-MacBeth, quantile sorts, BH and Holm, Sidak with an effective number of trials, the probabilistic and
+deflated Sharpe ratios, Fisher-z power and the minimum detectable effect, Pesaran-Timmermann, specification curve;
 the date-shift placebo, Freedman-Lane permutation, the random-text null and the decision rule.
 
 Every function validates its inputs and refuses bad ones with a coded ``QuantLabError``. Missing values
@@ -23,17 +24,28 @@ from quant_lab.stats.hac import (
     nw_truncation,
     ols_hac,
 )
-from quant_lab.stats.multiple import benjamini_hochberg, holm
+from quant_lab.stats.multiple import benjamini_hochberg, effective_n, holm, sidak, sidak_level
 from quant_lab.stats.partial import PartialResult, partial_spearman
 from quant_lab.stats.permutation import PermResult, freedman_lane, naive_permutation
 from quant_lab.stats.placebo import PlaceboResult, exclusion_mask, shift_placebo
-from quant_lab.stats.power import n_required, power_at
+from quant_lab.stats.power import mde_t, n_required, power_at
 from quant_lab.stats.random_null import NullResult, random_text_lookups, random_text_null
 from quant_lab.stats.ranks import rank_scaled
+from quant_lab.stats.sharpe import (
+    DSRResult,
+    SharpeMoments,
+    deflated_sharpe,
+    expected_max_sharpe,
+    mde_sharpe,
+    psr,
+    sharpe_moments,
+    sharpe_se,
+)
 from quant_lab.stats.sorts import SortResult, quantile_sorts
 from quant_lab.stats.speccurve import spec_curve
 
 __all__ = [
+    "DSRResult",
     "DecisionRule",
     "FMResult",
     "MeanT",
@@ -43,19 +55,25 @@ __all__ = [
     "PartialResult",
     "PermResult",
     "PlaceboResult",
+    "SharpeMoments",
     "SortResult",
     "TestOutcome",
     "Verdict",
     "benjamini_hochberg",
     "decide",
     "default_lags",
+    "deflated_sharpe",
+    "effective_n",
     "ewc_lrv",
     "ewc_nu",
     "exclusion_mask",
+    "expected_max_sharpe",
     "fama_macbeth",
     "freedman_lane",
     "hac_mean",
     "holm",
+    "mde_sharpe",
+    "mde_t",
     "n_required",
     "naive_permutation",
     "newey_west_mean",
@@ -64,10 +82,15 @@ __all__ = [
     "partial_spearman",
     "pesaran_timmermann",
     "power_at",
+    "psr",
     "quantile_sorts",
     "random_text_lookups",
     "random_text_null",
     "rank_scaled",
+    "sharpe_moments",
+    "sharpe_se",
     "shift_placebo",
+    "sidak",
+    "sidak_level",
     "spec_curve",
 ]
