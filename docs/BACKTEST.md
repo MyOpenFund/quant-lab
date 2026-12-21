@@ -538,6 +538,7 @@ used by the backtest commands.
 | delisting legs re-derived | within `1e-10` times the sum of the absolute exit, correction and reversal terms | `journal.check_journal` | [OURS] |
 | null last hash | binds an empty journal only (the genesis) | `journal.check_journal` | [OURS] |
 | reference re-base detection | the median of one instant's ratios; at least `rebase_min_sessions` ratios within `rebase_tolerance` of it, the median off 1 by more | `reference.ReferencePath` | thresholds from the spec; the median rule [OURS] |
+| Amihud–Hurvich slope (one-entity `signal_link`) | t referred to N(0, 1); at least 20 pairs; ρ̂ᶜ ≥ 1 is "not enough data"; `se`: `ols` (default) or `ewc` | `stats.predictive.amihud_hurvich`, `AH_MIN_N` | AH 2004 eqs. (7), (10); the reference distribution and the minimum [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
