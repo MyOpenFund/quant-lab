@@ -275,7 +275,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             skipped, target, pred = "universe_too_small", None, Prediction({})
         else:
             pred = opts.replay[d.index] if opts.replay is not None else mdl.predict(ctx)
-            validate_prediction(pred, universe)
+            pred = validate_prediction(pred, universe)
             target = constructor.construct(ctx, pred)
         res.predictions[d.index] = pred
         fs = avail.first_tradable_session(d.at)
