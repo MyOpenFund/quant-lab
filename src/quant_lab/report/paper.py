@@ -44,7 +44,7 @@ import jinja2
 
 from quant_lab.errors import QuantLabError
 from quant_lab.report.lint import PLACEHOLDER, PLAIN_HEADING, lint_markdown
-from quant_lab.report.tables import METHOD_REFERENCES, num, pct, summary_rows, table
+from quant_lab.report.tables import LRV_LABELS, METHOD_REFERENCES, num, pct, summary_rows, table
 from quant_lab.stats._common import OVERSIZED_BELOW_PERIODS
 from quant_lab.study.gate import LIMITS
 from quant_lab.study.result import Result, TestRecord
@@ -392,7 +392,17 @@ def _method(result: Result) -> str:
     parts.append(
         "**Tests.**\n\n"
         + table(
-            ["Test", "Measure", "Target", "Controls", "Method", "Statistic", "Direction", "Primary"],
+            [
+                "Test",
+                "Measure",
+                "Target",
+                "Controls",
+                "Method",
+                "Long-run variance",
+                "Statistic",
+                "Direction",
+                "Primary",
+            ],
             [
                 [
                     t.test_id,
@@ -400,6 +410,7 @@ def _method(result: Result) -> str:
                     t.target,
                     ", ".join(t.controls) or "none",
                     t.method,
+                    _lrv_label(t),
                     t.estimate_statistic,
                     t.direction,
                     t.primary,
@@ -408,6 +419,14 @@ def _method(result: Result) -> str:
             ],
         )
     )
+    if any(_lrv(t) == "ewc" for t in result.tests):
+        parts.append(
+            "**Long-run variance.** EWC (Lazarus, Lewis, Stock and Watson 2018; Müller 2004): the average of "
+            "ν = ⌊0.4·T^(2/3)⌋ squared projections of the scores on Type II cosines, with Student's t(ν) "
+            "critical values (fixed-b exact). It keeps the size of the t of a mean (Fama–MacBeth slopes, sort "
+            "spreads) near its nominal level from about a dozen periods on; an OLS slope on fewer than 60 events "
+            "stays oversized and is flagged (see docs/INFERENCE.md)."
+        )
     families = ", ".join(
         f"{_code(f)} ({', '.join(v.test_id for v in vs)})" for f, vs in result.families.items()
     )
@@ -432,6 +451,35 @@ def _method(result: Result) -> str:
     if legs:
         parts.append("**Inference legs.** " + " ".join(legs))
     return "\n\n".join(parts)
+
+
+def _oversized_cause(t: TestRecord) -> str:
+    if (t.lrv or "nw_legacy") == "nw_legacy":
+        return "a phase 1 Newey–West t"
+    return "an OLS slope's HAC t (even with EWC or fixed-b Newey–West)"
+
+
+def _p_max_text(result: Result, v) -> Any:
+    """The decision table's larger p, marked "≤" when it is a clipped analytic p (fixed-b table bound)."""
+    t = next((x for x in result.tests if x.test_id == v.test_id), None)
+    if t is not None and t.p_bound and v.p_max is not None and v.p_max == t.p_analytic:
+        return f"≤ {num(v.p_max)}"
+    return v.p_max
+
+
+def _lrv(t: TestRecord) -> str | None:
+    """The test's long-run variance; results written before phase 2a carry none and used Newey–West."""
+    if t.method not in ("ols_hac", "fama_macbeth", "quantile_sorts"):
+        return None
+    return t.lrv or "nw_legacy"
+
+
+def _lrv_label(t: TestRecord) -> str:
+    lrv = _lrv(t)
+    if lrv is None:
+        return "none"
+    nu = t.analytic.get("nu") if isinstance(t.analytic, dict) else None
+    return LRV_LABELS[lrv].format(nu=nu if nu is not None else "n/a", lags=t.lags_used)
 
 
 def _split_rows(t: TestRecord) -> tuple[list[list[Any]], str | None]:
@@ -484,7 +532,7 @@ def _results(result: Result) -> str:
                     t.estimate_statistic,
                     t.n,
                     t.estimate,
-                    t.p_analytic,
+                    f"≤ {num(t.p_analytic)}" if t.p_bound else t.p_analytic,
                     t.p_null,
                     t.null_draws,
                     t.null_mc_se,
@@ -513,7 +561,7 @@ def _results(result: Result) -> str:
             + table(
                 ["Family", "Test", "Supported", "Larger p", "BH", "Reason"],
                 [
-                    [v.family, v.test_id, v.supported, v.p_max, v.bh, v.reason or "none"]
+                    [v.family, v.test_id, v.supported, _p_max_text(result, v), v.bh, v.reason or "none"]
                     for vs in result.families.values()
                     for v in vs
                 ],
@@ -599,7 +647,7 @@ def _limitations(result: Result) -> str:
             unit = "events" if t.method == "ols_hac" else "periods"
             items.append(
                 f"`analytic_p_oversized`: the analytic p of test {_code(t.test_id)} rests on {t.n} {unit}, fewer "
-                f"than {OVERSIZED_BELOW_PERIODS}; a Newey–West t over so few {unit} rejects too often (see the "
+                f"than {OVERSIZED_BELOW_PERIODS}; {_oversized_cause(t)} over so few {unit} rejects too often (see the "
                 "size table in docs/INFERENCE.md), so the decision also requires the random-text null."
             )
     for t in _primary(result):
@@ -721,6 +769,8 @@ def _references(result: Result) -> str:
         refs.update(m.get("references") or [])
     for t in result.tests:
         refs.update(METHOD_REFERENCES.get(t.method, ()))
+        if _lrv(t):
+            refs.update(METHOD_REFERENCES[f"lrv_{_lrv(t)}"])
         if t.freedman_lane and t.freedman_lane.get("n_draws"):
             refs.update(METHOD_REFERENCES["freedman_lane"])
         if t.null_draws or t.placebo:

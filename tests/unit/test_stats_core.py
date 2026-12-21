@@ -15,10 +15,13 @@ from scipy import stats as sps
 from quant_lab.errors import QuantLabError
 from quant_lab.stats import (
     benjamini_hochberg,
+    ewc_nu,
     fama_macbeth,
+    hac_mean,
     holm,
     n_required,
     newey_west_mean,
+    nw_truncation,
     ols_hac,
     partial_spearman,
     pesaran_timmermann,
@@ -136,7 +139,7 @@ def ar_reg():
 @pytest.mark.parametrize("small_sample", [False, True])
 def test_ols_hac_matches_statsmodels(ar_reg, small_sample):
     y, X = ar_reg
-    r = ols_hac(y, X, lags=5, small_sample=small_sample)
+    r = ols_hac(y, X, lags=5, lrv="nw_legacy", small_sample=small_sample)
     ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 5, "use_correction": small_sample})
     np.testing.assert_allclose(r.params, ref.params, rtol=1e-10)
     np.testing.assert_allclose(r.bse, ref.bse, rtol=1e-10)
@@ -147,7 +150,7 @@ def test_ols_hac_matches_statsmodels(ar_reg, small_sample):
 
 def test_ols_hac_default_lags_newey_west_1994(ar_reg):
     y, X = ar_reg
-    r = ols_hac(y, X)
+    r = ols_hac(y, X, lrv="nw_legacy")
     assert r.lags == math.floor(4 * (200 / 100) ** (2 / 9)) == 4
     ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 4})
     np.testing.assert_allclose(r.bse, ref.bse, rtol=1e-10)
@@ -157,12 +160,12 @@ def test_ols_hac_drops_nan_rows_and_refuses_singular(ar_reg):
     y, X = ar_reg
     y = y.copy()
     y[3] = np.nan
-    r = ols_hac(y, X, lags=2)
+    r = ols_hac(y, X, lags=2, lrv="nw_legacy")
     assert r.n == 199 and r.dropped == 1
     with pytest.raises(QuantLabError, match=r"^\[singular_design\]"):
-        ols_hac(y, np.column_stack([X, X[:, 1] * 2]), lags=2)
+        ols_hac(y, np.column_stack([X, X[:, 1] * 2]), lags=2, lrv="nw_legacy")
     with pytest.raises(QuantLabError, match=r"^\[invalid_lags\]"):
-        ols_hac(y, X, lags=-1)
+        ols_hac(y, X, lags=-1, lrv="nw_legacy")
 
 
 # ---------------------------------------------------------------- Newey-West mean
@@ -222,7 +225,7 @@ def test_fama_macbeth_skips_degenerate_periods():
 
 def test_fama_macbeth_matches_manual_rank_ols_and_newey_west():
     df = _panel(months=12)
-    r = fama_macbeth(df, "y", ["x"], ["c"], "month", nw_lags=2)
+    r = fama_macbeth(df, "y", ["x"], ["c"], "month", nw_lags=2, lrv="nw_legacy")
     slopes = []
     for _, g in df.groupby("month"):
         X = sm.add_constant(np.column_stack([rank(g.x), rank(g.c)]))
@@ -283,7 +286,7 @@ def test_overlapping_sorts_flag_overstated_t():
 
 def test_quantile_sorts_spread_matches_manual():
     df = _sort_panel(months=4, n=10)
-    r = quantile_sorts(df, "s", "fwd6", "month", q=5, overlapping=False, nw_lags=0)
+    r = quantile_sorts(df, "s", "fwd6", "month", q=5, overlapping=False, nw_lags=0, lrv="nw_legacy")
     spreads = []
     for _, g in df.groupby("month"):
         o = g.sort_values("s")
@@ -441,10 +444,10 @@ def test_newey_west_mean_p_uses_t_by_default_and_flags_size():
 
 def test_ols_hac_t_distribution_matches_statsmodels_use_t(ar_reg):
     y, X = ar_reg
-    r = ols_hac(y, X, lags=5, p_dist="t")
+    r = ols_hac(y, X, lags=5, lrv="nw_legacy", p_dist="t")
     ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 5}, use_t=True)
     np.testing.assert_allclose(r.p, ref.pvalues, rtol=1e-8)
-    assert r.lags_used == 5 and ols_hac(y, X, lags=5).p_dist == "normal"
+    assert r.lags_used == 5 and ols_hac(y, X, lags=5, lrv="nw_legacy").p_dist == "normal"
 
 
 def test_ols_hac_refuses_non_numeric_x():
@@ -454,7 +457,7 @@ def test_ols_hac_refuses_non_numeric_x():
 
 def test_fama_macbeth_p_min_periods_and_disclosure():
     df = _panel(months=12)
-    r = fama_macbeth(df, "y", ["x"], [], "month")
+    r = fama_macbeth(df, "y", ["x"], [], "month", lrv="nw_legacy")
     ref = newey_west_mean(r.period_slopes["x"].to_numpy(), lags=6)
     assert r.p == pytest.approx(ref.p) and r.p_dist == "t" and r.lags_used == 6
     assert r.periods == 12 and r.analytic_p_oversized is True
@@ -466,7 +469,7 @@ def test_fama_macbeth_p_min_periods_and_disclosure():
 
 def test_quantile_sorts_p_min_periods_and_disclosure():
     df = _sort_panel(months=10)
-    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False)
+    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False, lrv="nw_legacy")
     assert r.p == pytest.approx(newey_west_mean(r.period_spreads.to_numpy(), lags=6).p)
     assert r.lags_used == 6 and r.analytic_p_oversized is True and r.p_dist == "t"
     short = quantile_sorts(df, "s", "fwd6", "month", overlapping=False, min_periods=11)
@@ -481,12 +484,12 @@ def test_results_compare_equal_and_serialise_to_json():
     sa = quantile_sorts(sp, "s", "fwd6", "month", overlapping=True)
     assert sa == quantile_sorts(sp, "s", "fwd6", "month", overlapping=True)
     y, X = np.arange(10.0) + np.sin(np.arange(10.0)), sm.add_constant(np.arange(10.0))
-    assert ols_hac(y, X, lags=1) == ols_hac(y, X, lags=1)
+    assert ols_hac(y, X, lags=1, lrv="nw_legacy") == ols_hac(y, X, lags=1, lrv="nw_legacy")
     nan_fm = fama_macbeth(df.assign(x=0.0), "y", ["x"], [], "month")
     for res in (
         a,
         sa,
-        ols_hac(y, X, lags=1),
+        ols_hac(y, X, lags=1, lrv="nw_legacy"),
         newey_west_mean(np.arange(5.0)),
         nan_fm,
         partial_spearman(np.ones(5), np.arange(5.0), []),
@@ -546,3 +549,51 @@ def test_partial_spearman_collinear_controls_use_effective_df(xyc):
     one = partial_spearman(x, y, [c])
     two = partial_spearman(x, y, [c, 2 * c])
     assert two.df == one.df == 77 and two.rho == pytest.approx(one.rho) and two.p == pytest.approx(one.p)
+
+
+# ---------------------------------------------------------------- EWC by default (phase 2a)
+
+
+def test_fama_macbeth_default_is_ewc():
+    df = _panel(months=12)
+    r = fama_macbeth(df, "y", ["x"], [], "month")
+    ref = hac_mean(r.period_slopes["x"].to_numpy())
+    assert r.lrv == "ewc" and r.nu == ewc_nu(12) == r.df and r.p_dist == "t"
+    assert (r.t, r.p) == pytest.approx((ref.t, ref.p)) and r.analytic_p_oversized is False
+    assert r.to_dict()["lrv"] == "ewc" and r.to_dict()["nu"] == 2
+
+
+def test_quantile_sorts_default_is_ewc():
+    df = _sort_panel(months=10)
+    r = quantile_sorts(df, "s", "fwd6", "month", overlapping=False)
+    ref = hac_mean(r.period_spreads.to_numpy())
+    assert r.lrv == "ewc" and r.nu == ewc_nu(10) and (r.t, r.p) == pytest.approx((ref.t, ref.p))
+    assert r.analytic_p_oversized is False and r.lags_used == 0
+
+
+def test_fama_macbeth_and_sorts_nw_option():
+    df = _panel(months=30)
+    r = fama_macbeth(df, "y", ["x"], [], "month", lrv="nw")
+    assert (
+        r.lrv == "nw"
+        and r.lags_used == nw_truncation(30)
+        and r.p == pytest.approx(hac_mean(r.period_slopes["x"].to_numpy(), lrv="nw").p)
+    )
+
+
+def test_fama_macbeth_and_sorts_refuse_nw_lags_without_nw_legacy():
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        fama_macbeth(_panel(months=6), "y", ["x"], [], "month", nw_lags=6)
+    with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
+        quantile_sorts(_sort_panel(months=6), "s", "fwd6", "month", overlapping=False, p_dist="normal")
+
+
+def test_fama_macbeth_and_sorts_carry_p_bound():
+    df = _panel(months=40, beta=3.0)
+    r = fama_macbeth(df, "y", ["x"], [], "month", lrv="nw")
+    assert r.p == 0.001 and r.p_bound == {"x": True} and r.to_dict()["p_bound"] == {"x": True}
+    assert fama_macbeth(df, "y", ["x"], [], "month").p_bound == {"x": False}
+    sp = _sort_panel(months=40)
+    sp["fwd6"] = sp["s"] * 5 + 0.01 * np.random.default_rng(3).normal(size=len(sp))
+    s = quantile_sorts(sp, "s", "fwd6", "month", overlapping=False, lrv="nw")
+    assert s.p == 0.001 and s.p_bound is True and s.to_dict()["p_bound"] is True

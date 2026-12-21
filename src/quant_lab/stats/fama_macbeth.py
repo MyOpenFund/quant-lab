@@ -1,9 +1,10 @@
 """Fama-MacBeth regressions on ranks.
 
 Reference: Fama and MacBeth (1973), "Risk, return, and equilibrium: empirical tests", Journal of Political
-Economy 81(3). Standard errors of the mean slope: Newey and West (1987).
+Economy 81(3). Standard errors of the mean slope: the HAC t of ``quant_lab.stats.hac.hac_mean`` (EWC by
+default, Lazarus, Lewis, Stock and Watson 2018).
 
-``fama_macbeth(df, y, x, controls, period, min_entities=10, nw_lags=6)``
+``fama_macbeth(df, y, x, controls, period, min_entities=10, nw_lags=None, *, lrv="ewc", p_dist=None)``
 
 Per period (periods in sorted order of the ``period`` column):
 
@@ -19,10 +20,10 @@ A period is skipped and counted in ``skipped_periods`` (only non-zero counts app
 - ``singular_design``: the rank design is rank-deficient (e.g. two collinear regressors).
 
 The slope of each ``x`` is the mean of its period slopes over the kept periods; its t and two-sided p are
-``newey_west_mean(period slopes, nw_lags, p_dist=p_dist)``: by default Student's t with ``periods - 1``
-degrees of freedom. The analytic p is oversized with few periods (size table in
-``quant_lab.stats.hac.newey_west_mean``); ``analytic_p_oversized`` is True below 60 kept periods and
-``lags_used`` is the lag actually used. With fewer than ``min_periods`` (default 2, at least 2) kept periods
+``hac_mean(period slopes, lrv=lrv)``: by default EWC with Student's t(nu); ``lrv="nw"`` Newey-West with
+fixed-b p; ``lrv="nw_legacy"`` the phase 1 Newey-West with ``nw_lags`` (6) and ``p_dist`` ("t"), whose p is
+oversized with few periods (``analytic_p_oversized`` below 60 kept periods). ``lrv``, ``nu``, ``df`` and
+``lags_used`` (0 for EWC, S for NW, the lag for ``nw_legacy``) are on the result. With fewer than ``min_periods`` (default 2, at least 2) kept periods
 every slope, t and p is NaN and ``reason`` is ``too_few_periods``; when an ``x`` has the same slope in every kept period its t is NaN and
 ``reason`` is ``zero_variance``. The function never raises on degenerate data.
 
@@ -52,14 +53,12 @@ from quant_lab.stats._common import (
     OVERSIZED_BELOW_PERIODS,
     check_columns,
     check_int,
-    check_lags,
-    check_p_dist,
     is_constant,
     json_safe,
     numeric_frame,
     series_records,
 )
-from quant_lab.stats.hac import newey_west_mean
+from quant_lab.stats.hac import ewc_nu, hac_mean, lags_reported, resolve_hac
 from quant_lab.stats.ranks import rank_scaled
 
 __all__ = ["FMResult", "fama_macbeth"]
@@ -84,10 +83,20 @@ class FMResult:
     ps: dict[str, float] = field(default_factory=dict)
     p_dist: str = "t"
     lags_used: int = 0
+    lrv: str = "ewc"
+    nu: int | None = None
+    p_bound: dict[str, bool] = field(default_factory=dict)
 
     @property
     def analytic_p_oversized(self) -> bool:
-        return self.periods < OVERSIZED_BELOW_PERIODS
+        """Only the legacy Newey-West t is oversized on short series."""
+        return self.lrv == "nw_legacy" and self.periods < OVERSIZED_BELOW_PERIODS
+
+    @property
+    def df(self) -> int | None:
+        if self.lrv == "ewc":
+            return self.nu
+        return self.periods - 1 if self.lrv == "nw_legacy" and self.p_dist == "t" else None
 
     def _single(self, values: dict[str, float]) -> float:
         if len(values) != 1:
@@ -121,6 +130,9 @@ class FMResult:
                 "reason": self.reason,
                 "lags_used": self.lags_used,
                 "analytic_p_oversized": self.analytic_p_oversized,
+                "lrv": self.lrv,
+                "nu": self.nu,
+                "p_bound": self.p_bound,
                 "period_slopes": series_records(ps.index, {c: ps[c].to_numpy() for c in ps.columns}),
             }
         )
@@ -133,10 +145,11 @@ def fama_macbeth(
     controls: Sequence[str],
     period: str,
     min_entities: int = 10,
-    nw_lags: int = 6,
+    nw_lags: int | None = None,
     *,
     min_periods: int = 2,
-    p_dist: str = "t",
+    lrv: str = "ewc",
+    p_dist: str | None = None,
 ) -> FMResult:
     x, controls = list(x), list(controls)
     if not x:
@@ -144,9 +157,8 @@ def fama_macbeth(
     check_columns(df, [y, *x, *controls, period])
     regs = [*x, *controls]
     min_entities = check_int(min_entities, "min_entities", minimum=len(regs) + 2)
-    nw_lags = check_lags(nw_lags)
+    lrv, nw_lags, p_dist = resolve_hac(lrv, nw_lags, p_dist)
     min_periods = check_int(min_periods, "min_periods", minimum=2)
-    p_dist = check_p_dist(p_dist)
     values = numeric_frame(df, [y, *regs])
     values[period] = df[period]
     complete = values.notna().all(axis=1)
@@ -180,7 +192,8 @@ def fama_macbeth(
     per = pd.DataFrame(
         np.array(kept_slopes).reshape(-1, len(x)), index=pd.Index(kept_index, name=period), columns=x
     )
-    lags_used = min(nw_lags, max(len(per) - 1, 0))
+    lags_used = lags_reported(lrv, nw_lags, len(per))
+    nu = ewc_nu(len(per)) if lrv == "ewc" else None
     if len(per) < min_periods:
         nan = dict.fromkeys(x, math.nan)
         return FMResult(
@@ -195,10 +208,18 @@ def fama_macbeth(
             dict(nan),
             p_dist,
             lags_used,
+            lrv,
+            nu,
+            dict.fromkeys(x, False),
         )
-    slopes, ts, ps, reason = {}, {}, {}, None
+    slopes, ts, ps, bounds, reason = {}, {}, {}, {}, None
     for c in x:
-        r = newey_west_mean(per[c].to_numpy(), lags=nw_lags, p_dist=p_dist)
-        slopes[c], ts[c], ps[c] = r.mean, r.t, r.p
+        if lrv == "nw_legacy":
+            r = hac_mean(per[c].to_numpy(), lrv=lrv, lags=nw_lags, p_dist=p_dist)
+        else:
+            r = hac_mean(per[c].to_numpy(), lrv=lrv)
+        slopes[c], ts[c], ps[c], bounds[c] = r.mean, r.t, r.p, bool(r.p_bound)
         reason = reason or r.reason  # zero_variance: identical slopes in every period, t is NaN
-    return FMResult(slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used)
+    return FMResult(
+        slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used, lrv, nu, bounds
+    )

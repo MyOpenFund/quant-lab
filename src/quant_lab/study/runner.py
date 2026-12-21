@@ -18,11 +18,10 @@
    ``dropped_by_column`` says which column removed which rows, and each test's ``column_cost`` (with a
    ``[column_cost]`` warning) counts the rows removed from it by columns it does not use.
 4. **Tests.** Per test, the analytic estimate and p: event designs ``partial_spearman`` (rho),
-   ``ols_hac`` (slope of the measure in ``y ~ 1 + measure + controls``, Newey–West, ``nw_lags`` or the
-   rule-of-thumb default, Student's t p with ``n - k`` degrees of freedom unless ``p_dist``, as the panel
-   estimators; ``analytic_p_oversized`` below 60 rows, like their 60 periods), ``pesaran_timmermann`` (statistic; ``actual`` is
-   the target, ``predicted`` the measure; one-sided p); panels ``fama_macbeth`` (rank slope, NW lags 6,
-   ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
+   ``ols_hac`` (slope of the measure in ``y ~ 1 + measure + controls``; the test's ``lrv``, EWC with t(nu)
+   by default, ``nw_legacy`` with ``nw_lags`` / ``p_dist`` and ``analytic_p_oversized`` below 60 rows),
+   ``pesaran_timmermann`` (statistic; ``actual`` is the target, ``predicted`` the measure; one-sided p);
+   panels ``fama_macbeth`` (rank slope, the test's ``lrv``, ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
    names the statistic (``estimate_statistic``, ``ESTIMATE_STATISTIC``).
 5. **Random-text null** (``null_draws``): the test's measure and its measure controls are recomputed on
    every kept row with random vectors and random tokens (a fresh view per draw, at each row's instant), then the same
@@ -224,6 +223,9 @@ class Analytic:
     oversized: bool | None = None
     lags_used: int | None = None
     p_dist: str | None = None
+    lrv: str | None = None
+    df: int | None = None
+    p_bound: bool | None = None
 
 
 def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Analytic:
@@ -236,23 +238,54 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
         return Analytic(r.rho, r.p, r.n, r.to_dict())
     if test.method == "ols_hac":
         X = np.column_stack([np.ones(len(df)), df[m].to_numpy(float), *(df[c].to_numpy(float) for c in cs)])
+        lrv = test.lrv or "ewc"
         try:
-            r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, p_dist=test.p_dist or "t")
+            if lrv == "nw_legacy":
+                r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, lrv=lrv, p_dist=test.p_dist or "t")
+            else:
+                r = ols_hac(df[y].to_numpy(float), X, lrv=lrv)
         except QuantLabError as e:
             if e.code not in ("too_few_observations", "singular_design", "invalid_lags"):
                 raise
-            return Analytic(nan, nan, 0, {"reason": e.code})
+            return Analytic(nan, nan, 0, {"reason": e.code}, lrv=lrv)
+        # An OLS slope's HAC t stays oversized on short samples under every estimator (EWC: about 8 % at 12
+        # rows, 10 % with two controls; docs/INFERENCE.md), so it is flagged below 60 rows whatever the lrv.
         oversized = r.n < OVERSIZED_BELOW_PERIODS
-        return Analytic(float(r.params[1]), float(r.p[1]), r.n, r.to_dict(), oversized, r.lags, r.p_dist)
+        df_ = r.nu if r.lrv == "ewc" else (r.n - X.shape[1] if r.p_dist == "t" else None)
+        bound = bool(np.atleast_1d(r.p_bound)[1]) if np.ndim(r.p_bound) else bool(r.p_bound)
+        return Analytic(
+            float(r.params[1]),
+            float(r.p[1]),
+            r.n,
+            r.to_dict(),
+            oversized,
+            r.lags,
+            r.p_dist,
+            r.lrv,
+            df_,
+            bound,
+        )
     if test.method == "pesaran_timmermann":
         r = pesaran_timmermann(df[y].to_numpy(float), df[m].to_numpy(float))
         return Analytic(r.stat, r.p, r.n, r.to_dict())
-    lags = 6 if test.nw_lags is None else test.nw_lags
+    lrv = test.lrv or "ewc"
+    hac = {"lrv": lrv}
+    if lrv == "nw_legacy":
+        hac.update(nw_lags=6 if test.nw_lags is None else test.nw_lags, p_dist=test.p_dist or "t")
     if test.method == "fama_macbeth":
-        r = fama_macbeth(
-            df, y, [m], cs, "period", min_entities=min_entities or 10, nw_lags=lags, p_dist=test.p_dist or "t"
+        r = fama_macbeth(df, y, [m], cs, "period", min_entities=min_entities or 10, **hac)
+        return Analytic(
+            r.slope,
+            r.p,
+            r.periods,
+            r.to_dict(),
+            r.analytic_p_oversized,
+            r.lags_used,
+            r.p_dist,
+            r.lrv,
+            r.df,
+            r.p_bound.get(m, False),
         )
-        return Analytic(r.slope, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist)
     r = quantile_sorts(
         df,
         m,
@@ -260,10 +293,20 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
         "period",
         q=test.quantiles,
         overlapping=bool(test.overlapping),
-        nw_lags=lags,
-        p_dist=test.p_dist or "t",
+        **hac,
     )
-    return Analytic(r.spread, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist)
+    return Analytic(
+        r.spread,
+        r.p,
+        r.periods,
+        r.to_dict(),
+        r.analytic_p_oversized,
+        r.lags_used,
+        r.p_dist,
+        r.lrv,
+        r.df,
+        r.p_bound,
+    )
 
 
 def _skipped_share(a: Analytic) -> float | None:
@@ -727,6 +770,9 @@ class _Run:
             analytic_p_oversized=a.oversized,
             lags_used=a.lags_used,
             p_dist=a.p_dist,
+            lrv=a.lrv,
+            df=a.df,
+            p_bound=a.p_bound,
             p_null=p_null,
             null_draws=null_info["n_draws"],
             null_mc_se=null_info.get("mc_se"),

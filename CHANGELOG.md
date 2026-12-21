@@ -4,6 +4,16 @@
 
 Phase 1: the generic, point-in-time core, tested on synthetic data only.
 
+- **Changed before release (phase 2a): long-run variance.** Every HAC test (`ols_hac`, `fama_macbeth`,
+  `quantile_sorts`, new `hac_mean`) defaults to the EWC estimator of Lazarus, Lewis, Stock and Watson (2018)
+  with Student's t(ν) p-values, ν = ⌊0.4·T^(2/3)⌋: the size of the t of a mean is 4.8–5.8 % from 12 to 120
+  periods (it was 19.6 % at 12 periods with Newey–West 6 lags). New `lrv` option and study key: `ewc`, `nw`
+  (S = ⌈1.3·T^(1/2)⌉ with simulated fixed-b p-values, `tools/fixed_b_bartlett.py`) and `nw_legacy` (the
+  earlier method). `nw_lags` and `p_dist` now require `lrv: nw_legacy`; a study that sets them otherwise is
+  refused with the fix. Results record `lrv`, `nu`, `df` and `p_bound`; `analytic_p_oversized` is raised
+  for `nw_legacy` below 60 periods and for every `ols_hac` test below 60 rows; a short time-symmetric series returns `degenerate_lrv`. Analysis hashes of studies change
+  (the new key is part of every test). No result had been published.
+
 - **Data and point in time.** Records with two clocks (`Document`, `Chunk`, `Event`, `KnownAt`),
   bitemporal series (`SeriesFrame`), the `PointInTimeView` as the only door to data, availability rules
   (16:00 local cutoff, next session, daylight saving and early closes), truncation-invariance testing

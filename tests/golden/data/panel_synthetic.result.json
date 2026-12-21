@@ -1,14 +1,14 @@
 {
   "schema": "quant-lab/result/v1",
-  "run_id": "c62b4c857ecf4a6eb80843c6bb3e10e5",
-  "created_at": "2026-12-20T13:22:06.524150+00:00",
+  "run_id": "aa1c90e9cccd464e917cbcb0e9067111",
+  "created_at": "2026-12-21T12:01:10.687346+00:00",
   "label": "confirmatory",
   "study": {
     "id": "panel-synthetic",
     "label": "Synthetic panel study",
     "question": "Do entities whose filing is more novel earn more than the others over the next month?",
     "schema": "quant-lab/study/v1",
-    "analysis_hash": "3ef04c28198af83a14fad0219119b1cf09c5d7cc8e528d4257cc0a76e39cf149",
+    "analysis_hash": "29ac59cf4ccf2de4713a8702277907788e68249a136fcd3d6e303c1635c42070",
     "as_of": "2025-12-31T00:00:00+00:00",
     "design": "panel",
     "decision_rule": {
@@ -19,20 +19,20 @@
   },
   "prereg": {
     "label": "confirmatory",
-    "prereg_hash": "5a97259fd3e9dc9193842e18925ba93ca0dd444d1a696c0e19a519ecb4c30c83",
-    "study_hash": "3ef04c28198af83a14fad0219119b1cf09c5d7cc8e528d4257cc0a76e39cf149",
+    "prereg_hash": "7ca4913bb1971b8d95b586cec6903c403660e7e50a4a32e86dc2127babd88884",
+    "study_hash": "29ac59cf4ccf2de4713a8702277907788e68249a136fcd3d6e303c1635c42070",
     "prereg_path": "prereg.yaml",
     "study_paths": [
       "study.yaml"
     ],
-    "commit_sha": "6c56b0af9f805b207b825e362ca56ea6d3a65fe1",
+    "commit_sha": "82c7908e0964c80495c906d7feb86bae82d8cc8e",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "remote_branch": "origin/main",
     "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
-    "snapshot_created_at": "2026-12-20T13:21:41.320399+00:00",
+    "snapshot_created_at": "2026-12-21T12:00:34.131836+00:00",
     "dryrun_path": "dryrun/dryrun.json",
-    "dryrun_hash": "6227d1c00d13c3876189d3d256fbb700583631c3f831b2bf979084354eb484f4",
-    "dryrun_commit_sha": "6c56b0af9f805b207b825e362ca56ea6d3a65fe1",
+    "dryrun_hash": "7761f2dc1b59a44f3f99e626eac22c98b4cbe1affbcf01db590bd919610baca4",
+    "dryrun_commit_sha": "82c7908e0964c80495c906d7feb86bae82d8cc8e",
     "dryrun_commit_time": "2026-01-05T09:00:00+00:00",
     "null_draws": 200,
     "dryrun_snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
@@ -221,16 +221,16 @@
       "n": 15,
       "estimate_statistic": "mean_period_slope",
       "estimate": 0.4025720620842573,
-      "p_analytic": 2.437007537596908e-9,
+      "p_analytic": 0.00963169398862683,
       "analytic": {
         "slopes": {
           "terms": 0.4025720620842573
         },
         "ts": {
-          "terms": 13.314332960528278
+          "terms": 10.115647092356575
         },
         "ps": {
-          "terms": 2.437007537596908e-9
+          "terms": 0.00963169398862683
         },
         "p_dist": "t",
         "periods": 15,
@@ -238,8 +238,13 @@
         "skipped_periods": {},
         "dropped": 0,
         "reason": null,
-        "lags_used": 6,
-        "analytic_p_oversized": true,
+        "lags_used": 0,
+        "analytic_p_oversized": false,
+        "lrv": "ewc",
+        "nu": 2,
+        "p_bound": {
+          "terms": false
+        },
         "period_slopes": [
           {
             "period": "2023-04",
@@ -303,9 +308,12 @@
           }
         ]
       },
-      "analytic_p_oversized": true,
-      "lags_used": 6,
+      "analytic_p_oversized": false,
+      "lags_used": 0,
       "p_dist": "t",
+      "lrv": "ewc",
+      "df": 2,
+      "p_bound": false,
       "p_null": 0.004975124378109453,
       "null_draws": 200,
       "null_mc_se": 0.004975124378109453,
@@ -339,7 +347,7 @@
         "family": "main",
         "test_id": "t_fwd",
         "supported": true,
-        "p_max": 0.004975124378109453,
+        "p_max": 0.00963169398862683,
         "bh": true,
         "reason": null
       },
@@ -348,7 +356,7 @@
           "family": "main",
           "test_id": "t_fwd",
           "supported": true,
-          "p_max": 0.004975124378109453,
+          "p_max": 0.00963169398862683,
           "bh": true,
           "reason": null
         }
@@ -367,16 +375,16 @@
       "n": 15,
       "estimate_statistic": "mean_period_slope",
       "estimate": -0.007292436560729221,
-      "p_analytic": 0.91199043720149,
+      "p_analytic": 0.9520075598104852,
       "analytic": {
         "slopes": {
           "terms": -0.007292436560729221
         },
         "ts": {
-          "terms": -0.11254329660526997
+          "terms": -0.06794985850113354
         },
         "ps": {
-          "terms": 0.91199043720149
+          "terms": 0.9520075598104852
         },
         "p_dist": "t",
         "periods": 15,
@@ -384,8 +392,13 @@
         "skipped_periods": {},
         "dropped": 0,
         "reason": null,
-        "lags_used": 6,
-        "analytic_p_oversized": true,
+        "lags_used": 0,
+        "analytic_p_oversized": false,
+        "lrv": "ewc",
+        "nu": 2,
+        "p_bound": {
+          "terms": false
+        },
         "period_slopes": [
           {
             "period": "2023-04",
@@ -449,9 +462,12 @@
           }
         ]
       },
-      "analytic_p_oversized": true,
-      "lags_used": 6,
+      "analytic_p_oversized": false,
+      "lags_used": 0,
       "p_dist": "t",
+      "lrv": "ewc",
+      "df": 2,
+      "p_bound": false,
       "p_null": 0.46766169154228854,
       "null_draws": 200,
       "null_mc_se": 0.03528131472933611,
@@ -493,7 +509,7 @@
         "family": "main",
         "test_id": "t_fwd",
         "supported": true,
-        "p_max": 0.004975124378109453,
+        "p_max": 0.00963169398862683,
         "bh": true,
         "reason": null
       }
@@ -501,12 +517,12 @@
   },
   "dryrun_ref": {
     "path": "dryrun/dryrun.json",
-    "sha256": "6227d1c00d13c3876189d3d256fbb700583631c3f831b2bf979084354eb484f4",
-    "commit_sha": "6c56b0af9f805b207b825e362ca56ea6d3a65fe1",
+    "sha256": "7761f2dc1b59a44f3f99e626eac22c98b4cbe1affbcf01db590bd919610baca4",
+    "commit_sha": "82c7908e0964c80495c906d7feb86bae82d8cc8e",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "verdict": "clean",
-    "analysis_hash": "3ef04c28198af83a14fad0219119b1cf09c5d7cc8e528d4257cc0a76e39cf149",
-    "prereg_hash": "5a97259fd3e9dc9193842e18925ba93ca0dd444d1a696c0e19a519ecb4c30c83",
+    "analysis_hash": "29ac59cf4ccf2de4713a8702277907788e68249a136fcd3d6e303c1635c42070",
+    "prereg_hash": "7ca4913bb1971b8d95b586cec6903c403660e7e50a4a32e86dc2127babd88884",
     "decision_rule": {
       "analytic_alpha": 0.05,
       "bh_q": 0.1,
@@ -523,7 +539,7 @@
     "expected_n": 150,
     "failing": [],
     "snapshot_id": "c4197bbcab2504e9e04c0e4f6f8c91bf5df3862024160e1bbc9b1c10476fdd9d",
-    "created_at": "2026-12-20T13:21:41.237452+00:00"
+    "created_at": "2026-12-21T12:00:33.986789+00:00"
   },
   "warnings": [
     {
@@ -547,7 +563,6 @@
     "does_not_show": [
       "It shows an association between the text measure and the market target, not that the text caused the move.",
       "The pre-registration gate proves the order of registration and data, not that the data were unseen; only a prospective arm cannot be forged.",
-      "Test t_fwd rests on 15 periods; with so few, the standard test finds effects too often, so the decision also needs the comparison with random text.",
       "Power was not computed for test(s) t_fwd: a negative result there does not show the absence of an effect."
     ]
   }

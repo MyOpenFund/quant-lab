@@ -806,7 +806,7 @@ def test_panel_study_runs_fama_macbeth_sorts_and_the_period_split(tmp_path):
     r = run_study(panel_study(), panel_catalog(), tmp_path, label="exploratory", null_draws=10)
     t = {x.test_id: x for x in r.tests}
     fm = t["t_emb"]
-    assert fm.method == "fama_macbeth" and fm.lags_used is not None and fm.analytic_p_oversized is True
+    assert fm.method == "fama_macbeth" and fm.lrv == "ewc" and fm.analytic_p_oversized is False
     assert fm.p_placebo is None and fm.placebo is None  # date-shift placebos belong to event designs
     assert fm.freedman_lane is not None and fm.freedman_lane["n_draws"] == 500
     s = fm.encoder_split
@@ -1298,6 +1298,12 @@ def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path
     tests = copy.deepcopy(event_study()["tests"])
     tests[1]["method"] = "ols_hac"
     tests[1]["primary"] = True  # the plain box speaks of primary tests
+    r = run_study(study_with(tests=tests), CAT, tmp_path / "ewc", label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert (
+        t.n < 60 and t.lrv == "ewc" and t.analytic_p_oversized is True and t.p_dist == "t"
+    )  # OLS slopes: flagged
+    tests[1]["lrv"] = "nw_legacy"  # the phase 1 method keeps its oversized flag
     r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert t.n < 60 and t.analytic_p_oversized is True and t.p_dist == "t"
@@ -1306,3 +1312,87 @@ def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert t.p_dist == "normal" and t.analytic_p_oversized is True
     assert any("rests on" in s and "events" in s and "t_terms" in s for s in r.plain.does_not_show)
+
+
+# ---------------------------------------------------------------- long-run variance choice (phase 2a)
+
+
+def _with_test_override(**over):
+    d = panel_study().model_dump(mode="json", by_alias=True)
+    d["tests"][0].update(over)
+    return d
+
+
+def test_nw_lags_requires_nw_legacy():
+    with pytest.raises(ValidationError, match="nw_lags applies only to lrv: nw_legacy"):
+        StudySpec.model_validate(_with_test_override(nw_lags=6))
+    with pytest.raises(ValidationError, match="p_dist applies only to lrv: nw_legacy"):
+        StudySpec.model_validate(_with_test_override(p_dist="normal"))
+    ok = StudySpec.model_validate(_with_test_override(nw_lags=6, lrv="nw_legacy"))
+    assert ok.tests[0].lrv == "nw_legacy"
+
+
+def test_lrv_refused_on_methods_without_a_long_run_variance():
+    d = panel_study().model_dump(mode="json", by_alias=True)
+    d["tests"][0].update(method="partial_spearman", lrv="nw")
+    with pytest.raises(ValidationError, match="lrv applies only to"):
+        StudySpec.model_validate(d)
+
+
+def test_result_records_lrv(tmp_path):
+    r = run_study(panel_study(), panel_catalog(), tmp_path, label="exploratory", null_draws=10)
+    for t in r.tests:
+        assert t.lrv == "ewc" and t.analytic_p_oversized is False
+        assert t.df == t.analytic["nu"]
+
+
+def test_report_names_the_long_run_variance_and_its_references(tmp_path):
+    from quant_lab.report import render_report
+
+    r = run_study(panel_study(), panel_catalog(), tmp_path, label="exploratory", null_draws=10)
+    md = render_report(r)
+    method = md.split("## Method", 1)[1].split("## Results", 1)[0]
+    assert "EWC" in method and "t(ν)" in method and "Lazarus" in md and "Müller" in md
+    assert "Newey, W. K. and West" not in md  # no Newey–West test in this study
+    assert "analytic_p_oversized" not in md
+
+
+def test_ewc_ols_slope_is_flagged_on_short_samples(tmp_path):
+    from quant_lab.report import render_report
+
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[1]["method"] = "ols_hac"
+    tests[1]["primary"] = True
+    r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.lrv == "ewc" and t.n < 60 and t.analytic_p_oversized is True
+    md = render_report(r)
+    assert "OLS slope" in md.split("## Limitations", 1)[1].split("## Disclosure", 1)[0]
+
+
+def test_failed_ols_hac_still_records_its_lrv(tmp_path, monkeypatch):
+    from quant_lab.report import render_report
+    from quant_lab.study import runner as runner_module
+
+    def singular(*a, **k):
+        raise QuantLabError("singular_design", "forced")
+
+    monkeypatch.setattr(runner_module, "ols_hac", singular)
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[1]["method"] = "ols_hac"
+    r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.lrv == "ewc"
+    assert "Newey–West (phase 1)" not in render_report(r)
+
+
+def test_report_marks_a_clipped_p(tmp_path):
+    from quant_lab.report import render_report
+
+    r = run_study(panel_study(), panel_catalog(), tmp_path, label="exploratory", null_draws=10)
+    tests = [
+        t.model_copy(update={"p_bound": True, "p_analytic": 0.001}) if t.test_id == "t_emb" else t
+        for t in r.tests
+    ]
+    md = render_report(r.model_copy(update={"tests": tests}))
+    assert "≤ 0.001" in md.split("## Results", 1)[1].split("## Robustness", 1)[0]

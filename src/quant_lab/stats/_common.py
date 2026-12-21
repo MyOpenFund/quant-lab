@@ -79,9 +79,20 @@ def is_constant(a: np.ndarray, scale: float = 1.0) -> bool:
 
 P_DISTS = ("t", "normal")
 
+LRV_METHODS = ("ewc", "nw", "nw_legacy")
+"""Long-run variance estimators: EWC (default, LLSW 2018), Newey-West with the LLSW truncation rule and
+fixed-b p-values, and the phase 1 Newey-West (``nw_legacy``)."""
+
+
+def check_lrv(value) -> str:
+    if value not in LRV_METHODS:
+        raise QuantLabError("invalid_parameter", f"lrv must be one of {LRV_METHODS}, got {value!r}")
+    return value
+
+
 OVERSIZED_BELOW_PERIODS = 60
-"""Below this many periods a Newey-West t with lags 6 has an analytic p that is materially oversized
-(see ``quant_lab.stats.hac.newey_west_mean``); results flag it with ``analytic_p_oversized``."""
+"""Below this many periods the phase 1 Newey-West t (``lrv="nw_legacy"``, lags 6) has a materially oversized
+analytic p; results of that method flag it with ``analytic_p_oversized``."""
 
 
 def check_p_dist(value) -> str:
