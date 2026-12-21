@@ -1,14 +1,14 @@
 {
   "schema": "quant-lab/result/v1",
-  "run_id": "b164eafc539245e0aa90435c063ea0ee",
-  "created_at": "2026-12-20T13:21:15.909218+00:00",
+  "run_id": "9b4c86c5d26645e98a55198f7cd02bd0",
+  "created_at": "2026-12-21T11:18:15.978354+00:00",
   "label": "confirmatory",
   "study": {
     "id": "event-synthetic",
     "label": "Synthetic event study",
     "question": "Does a more novel note come with a larger move of the series on its day?",
     "schema": "quant-lab/study/v1",
-    "analysis_hash": "b9c968217a1e594f768ef2813c65d65115c8e70cd79e06f3713c6ae27f925ebc",
+    "analysis_hash": "b1c3c2aa5cb9d2b553a5de57b414fe78db4ea47aba797d8f22cb8735366d2c3b",
     "as_of": "2025-12-31T00:00:00+00:00",
     "design": "event",
     "decision_rule": {
@@ -19,20 +19,20 @@
   },
   "prereg": {
     "label": "confirmatory",
-    "prereg_hash": "9999421bc64c28fa01af6e96caed8c232cd7cbc2b67e7c82394ae8e0b0f86fe4",
-    "study_hash": "b9c968217a1e594f768ef2813c65d65115c8e70cd79e06f3713c6ae27f925ebc",
+    "prereg_hash": "4e5c0016820b3f5e91ee09fd7fa35a9ea9b0c90c69df614def32c2740eebd6b7",
+    "study_hash": "b1c3c2aa5cb9d2b553a5de57b414fe78db4ea47aba797d8f22cb8735366d2c3b",
     "prereg_path": "prereg.yaml",
     "study_paths": [
       "study.yaml"
     ],
-    "commit_sha": "4a499c2b122b3709e63ba0d8d0acfbb92dd5119d",
+    "commit_sha": "c79887ac59d6f6d2fbb2ffc795c0805f1a7ece49",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "remote_branch": "origin/main",
     "snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
-    "snapshot_created_at": "2026-12-20T13:21:09.180920+00:00",
+    "snapshot_created_at": "2026-12-21T11:18:07.817522+00:00",
     "dryrun_path": "dryrun/dryrun.json",
-    "dryrun_hash": "ddbc9ae3c0e56ed321010e44f299466734344df3e5dc39e61a54d3843fb1a249",
-    "dryrun_commit_sha": "4a499c2b122b3709e63ba0d8d0acfbb92dd5119d",
+    "dryrun_hash": "f320c68e9c150cdaa1b248d59d6241c0a57cdb340f5f93778a0cfa09892ab738",
+    "dryrun_commit_sha": "c79887ac59d6f6d2fbb2ffc795c0805f1a7ece49",
     "dryrun_commit_time": "2026-01-05T09:00:00+00:00",
     "null_draws": 200,
     "dryrun_snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
@@ -249,6 +249,8 @@
       "analytic_p_oversized": null,
       "lags_used": null,
       "p_dist": null,
+      "lrv": null,
+      "df": null,
       "p_null": 0.004975124378109453,
       "null_draws": 200,
       "null_mc_se": 0.004975124378109453,
@@ -581,6 +583,8 @@
       "analytic_p_oversized": null,
       "lags_used": null,
       "p_dist": null,
+      "lrv": null,
+      "df": null,
       "p_null": 0.004975124378109453,
       "null_draws": 200,
       "null_mc_se": 0.004975124378109453,
@@ -888,12 +892,12 @@
   },
   "dryrun_ref": {
     "path": "dryrun/dryrun.json",
-    "sha256": "ddbc9ae3c0e56ed321010e44f299466734344df3e5dc39e61a54d3843fb1a249",
-    "commit_sha": "4a499c2b122b3709e63ba0d8d0acfbb92dd5119d",
+    "sha256": "f320c68e9c150cdaa1b248d59d6241c0a57cdb340f5f93778a0cfa09892ab738",
+    "commit_sha": "c79887ac59d6f6d2fbb2ffc795c0805f1a7ece49",
     "commit_time": "2026-01-05T09:00:00+00:00",
     "verdict": "clean",
-    "analysis_hash": "b9c968217a1e594f768ef2813c65d65115c8e70cd79e06f3713c6ae27f925ebc",
-    "prereg_hash": "9999421bc64c28fa01af6e96caed8c232cd7cbc2b67e7c82394ae8e0b0f86fe4",
+    "analysis_hash": "b1c3c2aa5cb9d2b553a5de57b414fe78db4ea47aba797d8f22cb8735366d2c3b",
+    "prereg_hash": "4e5c0016820b3f5e91ee09fd7fa35a9ea9b0c90c69df614def32c2740eebd6b7",
     "decision_rule": {
       "analytic_alpha": 0.05,
       "bh_q": 0.1,
@@ -910,7 +914,7 @@
     "expected_n": 59,
     "failing": [],
     "snapshot_id": "b145cb7e73abdb67ad0baa80c8a02e886237324d6415effacfc13e9768b75125",
-    "created_at": "2026-12-20T13:21:09.133420+00:00"
+    "created_at": "2026-12-21T11:18:07.752288+00:00"
   },
   "warnings": [],
   "licences": {

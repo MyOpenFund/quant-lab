@@ -9,17 +9,64 @@ a declared, recorded study parameter, never a hidden constant.
 | Design | Method | Statistic (`estimate_statistic`) | Analytic p |
 |---|---|---|---|
 | event | `partial_spearman` | `partial_spearman_rho` | two-sided t with n − 2 − k degrees of freedom |
-| event | `ols_hac` | `ols_coefficient` (slope of the measure) | two-sided Newey–West t, t(n − k) by default (`p_dist: normal` for the normal) |
+| event | `ols_hac` | `ols_coefficient` (slope of the measure) | two-sided HAC t; EWC with t(ν) by default (`lrv`) |
 | event | `pesaran_timmermann` | `pt_statistic` | one-sided normal |
-| panel | `fama_macbeth` | `mean_period_slope` (rank regressions per period) | two-sided Newey–West t over periods, 6 lags, t(T − 1) |
-| panel | `quantile_sorts` | `spread` (top minus bottom quantile) | two-sided Newey–West t over periods; overlapping windows flagged |
+| panel | `fama_macbeth` | `mean_period_slope` (rank regressions per period) | two-sided HAC t over periods; EWC with t(ν) by default (`lrv`) |
+| panel | `quantile_sorts` | `spread` (top minus bottom quantile) | two-sided HAC t over periods, EWC by default; overlapping windows flagged |
 
 A two-sided analytic p is used with the decision rule's sign check (below), so a supported test has
 the declared sign. Panel periods with fewer than the declared minimum of entities (10 by default), or with a constant
 measure, are skipped and counted (`skipped_periods`); too large a skipped share makes the plain answer
 "not enough data".
 
-### The Newey–West size problem
+### The long-run variance: EWC by default
+
+Every HAC test (`ols_hac`, `fama_macbeth`, `quantile_sorts`, and `hac_mean` in the library) estimates the
+long-run variance with the **equal-weighted cosine (EWC)** estimator, the recommendation of Lazarus, Lewis,
+Stock and Watson (2018), "HAR Inference: Recommendations for Practice", *Journal of Business & Economic
+Statistics* 36(4), checked against the accepted manuscript:
+
+- Ω̂ = (1/ν) Σ_{j=1..ν} Λ̂_j Λ̂_j′ with Λ̂_j = √(2/T) Σ_{t=1..T} ẑ_t cos(π j (t − ½) / T) (their eq. (10), the
+  Type II discrete cosine transform; Müller 2004); ẑ_t = y_t − ȳ for a mean, x_t û_t (unrestricted residuals)
+  for a regression;
+- ν = ⌊0.4·T^(2/3)⌋ cosine terms (eq. (4); footnote 3 rounds ν down), at least 1: ν = 2 at T = 12, 6 at 60,
+  13 at 200 (the caption of their Figure 7 says 14 at T = 200; the rule and footnote give 13), 40 at 1,000;
+- the t-ratio is referred to Student's t(ν), which is its fixed-b distribution; for m restrictions eq. (14)
+  gives F* = (ν − m + 1)/ν · W/m ~ F(m, ν − m + 1) (no multi-restriction test in quant-lab uses it yet);
+- a short series whose variance the cosines cannot see (a time-symmetric series of a few rows) returns
+  `degenerate_lrv` and no p, rather than an astronomically large t.
+
+`lrv` selects the estimator per test: `ewc` (default), `nw` (Newey–West with S = ⌈1.3·T^(1/2)⌉ (eq. (3)),
+Bartlett weights 1 − j/S, fixed-b p-values; at least 8 observations), or `nw_legacy` (the phase 1 method
+below, with `nw_lags` and `p_dist`; kept to reproduce earlier results). Results record `lrv` and `nu`.
+
+**Size of a nominal 5 % two-sided test** (`tests/calibration/test_har_size.py`, seed 20261221, 20,000 draws
+per cell for means, 40,000 for slopes):
+
+| T | EWC mean, iid | EWC mean, AR(1) 0.3 | EWC mean, GARCH(1,1) | EWC OLS slope, AR(1) 0.3 x and u | NW fixed-b mean, iid | NW fixed-b mean, AR(1) 0.3 |
+|---|---|---|---|---|---|---|
+| 12 | 5.1 % | 5.8 % | 4.9 % | 8.1 % | 5.6 % | |
+| 24 | 5.1 % | 5.6 % | 5.0 % | 7.3 % | 5.3 % | 7.6 % |
+| 36 | 5.2 % | 5.3 % | 4.9 % | 6.9 % | | |
+| 60 | 5.3 % | 5.3 % | 4.8 % | 6.6 % | 5.2 % | 6.3 % |
+| 120 | 5.1 % | 5.1 % | 4.8 % | 5.9 % | 5.1 % | 5.6 % |
+
+The t of a mean — Fama–MacBeth slopes, sort spreads, and later the backtest's returns — keeps its size
+from 12 periods on. An OLS slope with the unrestricted estimator is mildly oversized in short samples,
+mostly from the estimated residuals (about 7.6 % at T = 12 even with independent x and u); the
+calibration replicates the paper's own Table 1 anchor (6.2 % at T = 200 with ρ_x = ρ_u = √0.3) exactly. The
+paper recommends the unrestricted estimator; the null-imposed (restricted) estimator would size better
+(about 5 %) and is not implemented. Newey–West with the paper's rule is more distorted than EWC under
+persistence, as in the paper.
+
+**Fixed-b p-values for `nw`** [OURS]. The paper gives no closed form for the Newey–West fixed-b critical
+values. `quant_lab/stats/data/fixed_b_bartlett.json` tabulates them by simulation (`tools/fixed_b_bartlett.py`:
+the t of a mean on 200,000 i.i.d. N(0, 1) series of length 2,000, Bartlett weights 1 − j/S, S = round(b·n),
+b = 0.005 … 0.5, seed 20261221). p is interpolated from the table (quantile rows in b, then log α in |t|);
+beyond its smallest level, 0.001, p is clipped and `p_bound` is True. An independent check in the review
+(exact tail probabilities of the limiting quadratic form) gives 4.99–5.07 % at the table's 5 % quantiles.
+
+### The Newey–West size problem (phase 1 method, `lrv: nw_legacy`)
 
 With 6 lags, the Newey–West t of a mean over few periods rejects far more often than its nominal level.
 Simulated true size of a nominal 5 % two-sided test (independent series, 6 lags, 100,000 draws):
@@ -189,8 +236,9 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |
-| Fama–MacBeth | rank regressions, Newey–West 6 lags, at least 10 entities per period |
-| analytic p flagged as oversized | below 60 periods |
+| Fama–MacBeth | rank regressions, at least 10 entities per period |
+| long-run variance (`lrv`) | EWC, ν = ⌊0.4·T^(2/3)⌋, Student's t(ν); `nw`: S = ⌈1.3·T^(1/2)⌉, fixed-b, at least 8 observations; `nw_legacy`: 6 lags |
+| analytic p flagged as oversized | `nw_legacy` only, below 60 periods |
 | date-shift placebo | ±6 … ±60 sessions, excluding days within 1 session of a same-type event |
 | encoder split: minimum after the cutoff | 20 events or 12 periods |
 | power floor | 0.5 (warning, and "not enough data" for a primary test); 0.8 for "high" confidence |

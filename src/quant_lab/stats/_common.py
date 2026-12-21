@@ -91,8 +91,8 @@ def check_lrv(value) -> str:
 
 
 OVERSIZED_BELOW_PERIODS = 60
-"""Below this many periods a Newey-West t with lags 6 has an analytic p that is materially oversized
-(see ``quant_lab.stats.hac.newey_west_mean``); results flag it with ``analytic_p_oversized``."""
+"""Below this many periods the phase 1 Newey-West t (``lrv="nw_legacy"``, lags 6) has a materially oversized
+analytic p; results of that method flag it with ``analytic_p_oversized``."""
 
 
 def check_p_dist(value) -> str:

@@ -1342,3 +1342,14 @@ def test_result_records_lrv(tmp_path):
     for t in r.tests:
         assert t.lrv == "ewc" and t.analytic_p_oversized is False
         assert t.df == t.analytic["nu"]
+
+
+def test_report_names_the_long_run_variance_and_its_references(tmp_path):
+    from quant_lab.report import render_report
+
+    r = run_study(panel_study(), panel_catalog(), tmp_path, label="exploratory", null_draws=10)
+    md = render_report(r)
+    method = md.split("## Method", 1)[1].split("## Results", 1)[0]
+    assert "EWC" in method and "t(ν)" in method and "Lazarus" in md and "Müller" in md
+    assert "Newey, W. K. and West" not in md  # no Newey–West test in this study
+    assert "analytic_p_oversized" not in md

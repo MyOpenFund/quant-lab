@@ -447,8 +447,10 @@ def test_limitations_come_from_warnings_and_power():
             code="baseline_missing", message="test 't_x': no baseline", count=1, origin="validator"
         ),
     ]
-    md = render_report(r.model_copy(update={"warnings": [*r.warnings, *extra]}))
+    legacy = [t.model_copy(update={"lrv": "nw_legacy", "analytic_p_oversized": True}) for t in r.tests]
+    md = render_report(r.model_copy(update={"warnings": [*r.warnings, *extra], "tests": legacy}))
     lim = section(md, "Limitations")
+    assert "analytic_p_oversized" not in section(render_report(r), "Limitations")  # EWC: never oversized
     for code in (
         "power_not_computed",
         "column_cost",

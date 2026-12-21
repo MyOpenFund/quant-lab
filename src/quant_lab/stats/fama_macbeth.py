@@ -1,9 +1,10 @@
 """Fama-MacBeth regressions on ranks.
 
 Reference: Fama and MacBeth (1973), "Risk, return, and equilibrium: empirical tests", Journal of Political
-Economy 81(3). Standard errors of the mean slope: Newey and West (1987).
+Economy 81(3). Standard errors of the mean slope: the HAC t of ``quant_lab.stats.hac.hac_mean`` (EWC by
+default, Lazarus, Lewis, Stock and Watson 2018).
 
-``fama_macbeth(df, y, x, controls, period, min_entities=10, nw_lags=6)``
+``fama_macbeth(df, y, x, controls, period, min_entities=10, nw_lags=None, *, lrv="ewc", p_dist=None)``
 
 Per period (periods in sorted order of the ``period`` column):
 
@@ -19,10 +20,10 @@ A period is skipped and counted in ``skipped_periods`` (only non-zero counts app
 - ``singular_design``: the rank design is rank-deficient (e.g. two collinear regressors).
 
 The slope of each ``x`` is the mean of its period slopes over the kept periods; its t and two-sided p are
-``newey_west_mean(period slopes, nw_lags, p_dist=p_dist)``: by default Student's t with ``periods - 1``
-degrees of freedom. The analytic p is oversized with few periods (size table in
-``quant_lab.stats.hac.newey_west_mean``); ``analytic_p_oversized`` is True below 60 kept periods and
-``lags_used`` is the lag actually used. With fewer than ``min_periods`` (default 2, at least 2) kept periods
+``hac_mean(period slopes, lrv=lrv)``: by default EWC with Student's t(nu); ``lrv="nw"`` Newey-West with
+fixed-b p; ``lrv="nw_legacy"`` the phase 1 Newey-West with ``nw_lags`` (6) and ``p_dist`` ("t"), whose p is
+oversized with few periods (``analytic_p_oversized`` below 60 kept periods). ``lrv``, ``nu``, ``df`` and
+``lags_used`` (0 for EWC, S for NW, the lag for ``nw_legacy``) are on the result. With fewer than ``min_periods`` (default 2, at least 2) kept periods
 every slope, t and p is NaN and ``reason`` is ``too_few_periods``; when an ``x`` has the same slope in every kept period its t is NaN and
 ``reason`` is ``zero_variance``. The function never raises on degenerate data.
 

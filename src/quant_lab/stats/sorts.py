@@ -1,7 +1,7 @@
 """Quantile portfolio sorts.
 
-``quantile_sorts(df, signal, target, period, q=5, *, overlapping, nw_lags=6, min_per_quantile=1,
-min_periods=2, p_dist="t")``
+``quantile_sorts(df, signal, target, period, q=5, *, overlapping, nw_lags=None, min_per_quantile=1,
+min_periods=2, lrv="ewc", p_dist=None)``
 
 Per period (sorted order of the ``period`` column), rows with NaN in ``signal``, ``target`` or the period are
 dropped (``dropped`` counts them). Each row gets a quantile from its average rank of ``signal`` within the
@@ -16,15 +16,13 @@ Skipped and counted in ``skipped_periods`` (only non-zero counts appear), checke
 - ``empty_extreme_quantile``: ties left the top or bottom bucket empty.
 
 ``spread`` is the mean of the period spreads over kept periods; ``t`` and the two-sided ``p`` are
-``newey_west_mean(spreads, nw_lags, p_dist=p_dist)`` (default Student's t with ``periods - 1`` degrees of
-freedom; the analytic p is oversized with few periods, see the size table in
-``quant_lab.stats.hac.newey_west_mean``; ``analytic_p_oversized`` is True below 60 kept periods;
-``lags_used`` is the lag actually used). Fewer than ``min_periods`` (default 2, at least 2) kept periods:
+``hac_mean(spreads, lrv=lrv)`` (EWC with Student's t(nu) by default; ``nw`` or ``nw_legacy`` as in
+``fama_macbeth``; ``analytic_p_oversized`` only for ``nw_legacy`` below 60 kept periods). Fewer than ``min_periods`` (default 2, at least 2) kept periods:
 ``spread``/``t``/``p`` NaN with ``reason`` ``too_few_periods`` (never a raise).
 
 ``overlapping`` is required and declares whether the target windows of consecutive periods overlap (e.g. a
 6-month forward return sampled monthly). Overlapping windows make period spreads serially correlated by
-construction and a Newey-West t with few lags still overstates significance; ``t_overstated`` is then True
+construction and a HAC t on few periods still overstates significance; ``t_overstated`` is then True
 and the t must be read as an upper bound.
 """
 

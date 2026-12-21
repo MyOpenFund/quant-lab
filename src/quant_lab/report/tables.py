@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 __all__ = [
+    "LRV_LABELS",
     "METHOD_REFERENCES",
     "flatten_numbers",
     "num",
@@ -22,12 +23,7 @@ __all__ = [
 
 METHOD_REFERENCES: dict[str, tuple[str, ...]] = {
     "partial_spearman": (),
-    "ols_hac": (
-        (
-            "Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
-            "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"
-        ),
-    ),
+    "ols_hac": (),
     "pesaran_timmermann": (
         (
             "Pesaran, M. H. and Timmermann, A. (1992), A simple nonparametric test of predictive performance, "
@@ -39,12 +35,33 @@ METHOD_REFERENCES: dict[str, tuple[str, ...]] = {
             "Fama, E. F. and MacBeth, J. D. (1973), Risk, return, and equilibrium: empirical tests, Journal of "
             "Political Economy 81(3), 607-636"
         ),
+    ),
+    "quantile_sorts": (),
+    "lrv_ewc": (
+        (
+            "Lazarus, E., Lewis, D. J., Stock, J. H. and Watson, M. W. (2018), HAR inference: recommendations "
+            "for practice, Journal of Business & Economic Statistics 36(4), 541-559"
+        ),
+        (
+            "Müller, U. K. (2004), A theory of robust long-run variance estimation, working paper, Princeton "
+            "University"
+        ),
+    ),
+    "lrv_nw": (
         (
             "Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
             "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"
         ),
+        (
+            "Lazarus, E., Lewis, D. J., Stock, J. H. and Watson, M. W. (2018), HAR inference: recommendations "
+            "for practice, Journal of Business & Economic Statistics 36(4), 541-559"
+        ),
+        (
+            "Kiefer, N. M. and Vogelsang, T. J. (2005), A new asymptotic theory for heteroskedasticity-"
+            "autocorrelation robust tests, Econometric Theory 21(6), 1130-1164"
+        ),
     ),
-    "quantile_sorts": (
+    "lrv_nw_legacy": (
         (
             "Newey, W. K. and West, K. D. (1987), A simple, positive semi-definite, heteroskedasticity and "
             "autocorrelation consistent covariance matrix, Econometrica 55(3), 703-708"
@@ -76,7 +93,14 @@ METHOD_REFERENCES: dict[str, tuple[str, ...]] = {
         ),
     ),
 }
-"""Public references of the inference methods, cited when a test uses them."""
+"""Public references of the inference methods, cited when a test uses them; ``lrv_*`` by long-run variance."""
+
+LRV_LABELS = {
+    "ewc": "EWC, ν = {nu} cosine terms, t(ν)",
+    "nw": "Newey–West, S = {lags}, fixed-b",
+    "nw_legacy": "Newey–West (phase 1), {lags} lags",
+}
+"""How the Tests table names each test's long-run variance."""
 
 
 def num(x: Any) -> str:

@@ -92,9 +92,10 @@ and counted; degenerate data gives NaN with a `reason`. Result objects have `to_
 | `hac_mean`, `MeanT` | The HAC t of a mean, `lrv="ewc"` by default; results record `lrv` and `nu`. |
 | `ewc_lrv`, `ewc_nu` | The EWC long-run variance (Lazarus, Lewis, Stock and Watson 2018, eq. (10)) and its number of cosine terms, ν = ⌊0.4·T^(2/3)⌋. |
 | `nw_truncation` | The Newey–West truncation rule S = ⌈1.3·T^(1/2)⌉ (LLSW 2018, eq. (3)). |
+| `quant_lab.stats.fixed_b`: `nw_fixed_b_p`, `load_fixed_b_table` | Fixed-b p-values of the Newey–West (Bartlett) t from the simulated table, and the table. |
 | `newey_west_mean`, `default_lags` | The phase 1 Newey–West t of a mean (`lrv="nw_legacy"`), with `analytic_p_oversized`; the Newey–West (1994) rule-of-thumb lag count. |
-| `fama_macbeth`, `FMResult` | Per-period rank regressions, mean slope with a Newey–West t over the periods (6 lags, at least 10 entities per period by default). |
-| `quantile_sorts`, `SortResult` | Top-minus-bottom quantile spread per period, overlapping windows flagged. |
+| `fama_macbeth`, `FMResult` | Per-period rank regressions, mean slope with a HAC t over the periods (`lrv="ewc"` by default; at least 10 entities per period by default). |
+| `quantile_sorts`, `SortResult` | Top-minus-bottom quantile spread per period with a HAC t (`lrv="ewc"` by default), overlapping windows flagged. |
 | `pesaran_timmermann`, `PTResult` | Direction-of-change test. |
 | `shift_placebo`, `PlaceboResult`, `exclusion_mask` | The date-shift placebo for event designs. |
 | `freedman_lane`, `naive_permutation`, `PermResult` | Permutation tests of one coefficient with nuisance regressors; the naive version only as a comparison. |

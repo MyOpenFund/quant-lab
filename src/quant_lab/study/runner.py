@@ -18,11 +18,10 @@
    ``dropped_by_column`` says which column removed which rows, and each test's ``column_cost`` (with a
    ``[column_cost]`` warning) counts the rows removed from it by columns it does not use.
 4. **Tests.** Per test, the analytic estimate and p: event designs ``partial_spearman`` (rho),
-   ``ols_hac`` (slope of the measure in ``y ~ 1 + measure + controls``, Newey–West, ``nw_lags`` or the
-   rule-of-thumb default, Student's t p with ``n - k`` degrees of freedom unless ``p_dist``, as the panel
-   estimators; ``analytic_p_oversized`` below 60 rows, like their 60 periods), ``pesaran_timmermann`` (statistic; ``actual`` is
-   the target, ``predicted`` the measure; one-sided p); panels ``fama_macbeth`` (rank slope, NW lags 6,
-   ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
+   ``ols_hac`` (slope of the measure in ``y ~ 1 + measure + controls``; the test's ``lrv``, EWC with t(nu)
+   by default, ``nw_legacy`` with ``nw_lags`` / ``p_dist`` and ``analytic_p_oversized`` below 60 rows),
+   ``pesaran_timmermann`` (statistic; ``actual`` is the target, ``predicted`` the measure; one-sided p);
+   panels ``fama_macbeth`` (rank slope, the test's ``lrv``, ``min_entities`` of the design) and ``quantile_sorts`` (top minus bottom spread). ``TestRecord``
    names the statistic (``estimate_statistic``, ``ESTIMATE_STATISTIC``).
 5. **Random-text null** (``null_draws``): the test's measure and its measure controls are recomputed on
    every kept row with random vectors and random tokens (a fresh view per draw, at each row's instant), then the same
