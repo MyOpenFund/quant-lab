@@ -41,6 +41,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from quant_lab.backtest.accounting import LEGS
+from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
 from quant_lab.backtest.sheet import UTCDatetime
 from quant_lab.backtest.universe import members_hash
@@ -786,7 +787,9 @@ def check_journal(
 
     With data, ``sheet_path`` is required (``[sheet_required]``), its hash must be the run's
     (``[sheet_mismatch]``), and the catalog it builds must have the run's data fingerprint
-    (``[data_mismatch]``). Relative data paths resolve against ``data_dir``, by default the sheet's folder."""
+    (``[data_mismatch]``). Relative data paths resolve against ``data_dir``, by default the sheet's folder. A
+    directory whose ``status.json`` is not ``completed`` is ``[run_not_completed]``."""
+    require_completed(run_dir)
     run = _read_run_dir(run_dir)
     genesis = journal_genesis(run.sheet_hash, run.data_fingerprint)
     bound = run.last_hash if run.last_hash is not None else genesis

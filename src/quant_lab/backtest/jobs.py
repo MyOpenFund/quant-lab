@@ -14,6 +14,10 @@
 - ``sheet.yaml``: the sheet as hashed (defaults filled, source configs left out, so no host path), with its
   label and description; ``load_sheet`` reads it back to the same sheet hash.
 
+A run first removes the ``RUN_FILES`` an earlier run left in the directory (``clear_run_files``), so a failed
+run leaves its ``failed`` status only; ``check_journal`` refuses a directory whose status is not ``completed``
+(``require_completed``, ``[run_not_completed]``).
+
 No file names a host or an absolute path. A client (the CLI, an MCP) launches the run and polls the status.
 """
 
@@ -38,7 +42,9 @@ __all__ = [
     "STATUS_FILE",
     "STATUS_MODE",
     "STATUS_SCHEMA",
+    "clear_run_files",
     "read_status",
+    "require_completed",
     "scrub_paths",
     "sheet_document",
     "write_run_files",
@@ -107,6 +113,30 @@ def read_status(directory: str | Path) -> dict[str, Any]:
     if not isinstance(body, dict) or body.get("schema") != STATUS_SCHEMA:
         raise QuantLabError("bad_status", f"{STATUS_FILE} is not a {STATUS_SCHEMA} status")
     return body
+
+
+def clear_run_files(directory: str | Path) -> None:
+    """Remove the ``RUN_FILES`` an earlier run left in ``directory`` (nothing else), so a run that fails there
+    never leaves an older run's files that still check."""
+    d = Path(directory)
+    if d.is_dir():
+        for name in RUN_FILES:
+            (d / name).unlink(missing_ok=True)
+
+
+def require_completed(directory: str | Path) -> None:
+    """``[run_not_completed]`` when ``directory`` holds a ``status.json`` whose state is not ``completed`` (a
+    run still running, or one that failed); a directory without a status passes [OURS: files written by
+    ``write_run_files`` alone carry no status]."""
+    d = Path(directory)
+    if not (d / STATUS_FILE).exists():
+        return
+    st = read_status(d)
+    if st["state"] != "completed":
+        raise QuantLabError(
+            "run_not_completed", f"the run in {d.name!r} is {st['state']} (phase {st['phase']}): its files are "
+            "not a completed run's",
+        )  # fmt: skip
 
 
 def sheet_document(sheet) -> dict[str, Any]:

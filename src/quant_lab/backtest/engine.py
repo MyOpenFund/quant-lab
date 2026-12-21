@@ -19,6 +19,7 @@ identity is checked at every session close and at every decision.
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -272,19 +273,23 @@ def _stream(
 
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
-    directory's status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that
-    raises writes ``failed`` with the error, then raises."""
+    first removes the run files an earlier run left there (``RUN_FILES``), then the directory's status follows
+    the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
+    the error (when the status can still be written), then raises. An ``out_dir`` that is a file is
+    ``[bad_out_dir]``."""
     opts = options or RunOptions()
     if opts.out_dir is None:
         return _run(sheet, catalog, opts)
-    from quant_lab.backtest.jobs import write_run_files, write_status
+    from quant_lab.backtest import jobs
 
     out = Path(opts.out_dir)
+    if out.exists() and not out.is_dir():
+        raise QuantLabError("bad_out_dir", f"the run directory {out.name!r} is a file: give a directory")
     total = len(decision_schedule(sheet))
     where = {"phase": "decisions", "done": 0, "total": total}
 
     def status(state: str = "running", error: str | None = None) -> None:
-        write_status(out, state, where["phase"], where["done"], where["total"], error)
+        jobs.write_status(out, state, where["phase"], where["done"], where["total"], error)
 
     def phase(name: str, done: int, n: int) -> None:
         where.update(phase=name, done=done, total=n)
@@ -298,14 +303,16 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             user_progress(done, n)
 
     try:
+        jobs.clear_run_files(out)
         phase("decisions", 0, total)
         res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
         phase("writing", 0, 4)
-        write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
+        jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
         phase("done", 1, 1)
         status("completed")
     except BaseException as e:
-        status("failed", f"{type(e).__name__}: {e}")
+        with contextlib.suppress(Exception):  # the run's error, not the status's, is the one raised
+            status("failed", f"{type(e).__name__}: {e}")
         raise
     return res
 

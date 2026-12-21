@@ -488,15 +488,24 @@ absolute path.
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `warnings` and `disclosures` (codes). `--no-lookahead` skips the look-ahead test (the result discloses
   `lookahead_not_run`); without it the sheet's `evaluation.lookahead_check` decides.
+  A run into a directory that holds an earlier run's files (`RUN_FILES`) removes them first, so a failed run
+  leaves its `failed` status only. An error before the run starts (a bad sheet, missing data) with the run
+  directory known (`--out`, or the default once the sheet loads) also removes them and writes a `failed`
+  status (phase `decisions`, `0` of `0`, the coded error); a bad sheet without `--out` writes nothing.
+  `--out` on a file is `[bad_out_dir]`.
 - `quant-lab backtest status DIR` prints `status.json` as written (`state` `running`, `completed` or
   `failed`; `phase`, `done`, `total`, `error`, `updated_at`). An MCP launches `run` in the background and
   polls it.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
-  with `--with-data` (`[usage]` otherwise).
+  with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
+  running, or one that failed) is `[run_not_completed]`, from `check_journal` too; a directory without a
+  status (files written by `write_run_files` alone) is checked.
 
 **Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
-`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); or, after
+`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty; absolute
+paths replaced by `<path>`). An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
+scrubbed. Or, after
 writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
 written journal that does not check (`[journal_check_failed]`); or a journal check that fails
 (`[journal_check_failed]`; a journal with an unreadable line, cut or edited, fails the check `readable`). A
@@ -527,6 +536,10 @@ used by the backtest commands.
 | failed look-ahead test | the run directory is written, then exit 1 with `[lookahead_failed]` (a refusal) | `cli` | [OURS] |
 | vacuous look-ahead test | exit 0 with a `[lookahead_vacuous]` warning on stderr; the result discloses `lookahead_vacuous` | `cli.VACUOUS_LOOKAHEAD_EXIT` | [OURS] |
 | unreadable journal line | a failed check named `readable` (exit 1, `[journal_check_failed]`), not an error | `cli.UNREADABLE_CHECK` | [OURS] |
+| an error before the run starts | with the run directory known, its earlier run files are removed and a `failed` status is written; a bad sheet without `--out` writes nothing | `cli` | [OURS] |
+| an earlier run's files in the run directory | removed when a run starts there (`jobs.clear_run_files`) | `run_backtest` | [OURS] |
+| a run directory whose status is not `completed` | `[run_not_completed]` in `check_journal` and `journal check`; no status file is accepted | `jobs.require_completed` | [OURS] |
+| unexpected exception in `backtest run` | `[run_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
 | paths in CLI output | a run directory relative to the sheet's folder when inside it, else its name | `cli` | [OURS] |
 | journal entity listing | ≤ 500 | `journal.ENTITY_LISTING_MAX` | spec |
 | prediction names listed | top and bottom 5 (the v1 field names `top5`, `bottom5` carry it) | `journal.TOP_N` | spec |

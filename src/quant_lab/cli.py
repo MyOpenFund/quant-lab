@@ -46,6 +46,7 @@ Subcommands (``quant-lab <command> --help`` for the options):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
@@ -66,7 +67,7 @@ from quant_lab.backtest import (
     read_status,
     run_backtest,
 )
-from quant_lab.backtest.jobs import scrub_paths
+from quant_lab.backtest.jobs import clear_run_files, scrub_paths, write_status
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -488,11 +489,27 @@ def _codes(notices) -> list[str]:
     return sorted({n.code for n in notices})
 
 
+def _failed_before_run(out: Path, e: BaseException) -> None:
+    """An error before ``run_backtest`` starts, with the run directory known: remove an earlier run's files and
+    write a ``failed`` status (nothing when the status cannot be written; the error raised is the run's)."""
+    error = str(e) if isinstance(e, QuantLabError) else f"{type(e).__name__}: {e}"
+    with contextlib.suppress(Exception):
+        if not out.exists() or out.is_dir():
+            clear_run_files(out)
+            write_status(out, "failed", "decisions", 0, 0, error)
+
+
 def _backtest_run(args: argparse.Namespace) -> int:
-    sheet = load_sheet(args.sheet)
     base = args.sheet.parent
-    out = args.out if args.out is not None else base / "runs" / "backtest" / sheet.id
-    catalog = build_sheet_catalog(sheet, base)
+    out = args.out
+    try:
+        sheet = load_sheet(args.sheet)
+        out = out if out is not None else base / "runs" / "backtest" / sheet.id
+        catalog = build_sheet_catalog(sheet, base)
+    except BaseException as e:
+        if out is not None:
+            _failed_before_run(out, e)
+        raise
     options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None)
     res = run_backtest(sheet, catalog, options=options)
     result = res.result
@@ -577,13 +594,19 @@ def _backtest_journal_check(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _json_errors(fn):
+def _json_errors(fn, unexpected: str | None = None):
     """A backtest command: an error also prints ``{code, message, problems}`` as JSON on stderr (after the
-    coded line ``main`` prints)."""
+    coded line ``main`` prints), absolute paths replaced by ``<path>``. With ``unexpected``, an exception that
+    is not a ``QuantLabError`` becomes ``[<unexpected>] <type>: <message>``, its paths scrubbed."""
 
     def wrapped(args: argparse.Namespace) -> int:
         try:
-            return fn(args)
+            try:
+                return fn(args)
+            except Exception as e:
+                if unexpected is None or isinstance(e, QuantLabError):
+                    raise
+                raise QuantLabError(unexpected, scrub_paths(f"{type(e).__name__}: {e}")) from e
         except QuantLabError as e:
             problems = [dataclasses.asdict(p) for p in e.problems] if isinstance(e, SheetError) else []
             body = {"code": e.code, "message": e.message, "problems": problems}
@@ -729,7 +752,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--no-lookahead", action="store_true", help="skip the look-ahead test")
     json_flag(sp)
-    sp.set_defaults(fn=_json_errors(_backtest_run))
+    sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
     sp = bt.add_parser("status", help="the status file of a run directory")
     sp.add_argument("dir", type=Path)
     json_flag(sp)

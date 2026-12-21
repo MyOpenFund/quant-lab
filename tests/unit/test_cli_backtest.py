@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from examples_util import materialise
 from quant_lab.backtest import RUN_FILES, ModelInfo, Prediction, model
-from quant_lab.backtest.jobs import scrub_paths
+from quant_lab.backtest.jobs import read_status, scrub_paths, write_status
 from quant_lab.cli import EXIT_ERROR, EXIT_OK, main
 from quant_lab.pit.view import PointInTimeView
 
@@ -67,6 +67,22 @@ class _CliNoScore:
 
     def predict(self, ctx):
         return Prediction({e: float("nan") for e in ctx.universe})
+
+
+@model
+class _CliRaises:
+    """Raises an unexpected error naming an absolute path."""
+
+    info = ModelInfo("cli_raises", "1", _NoParams, 0, 0, ("prices",))
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        raise RuntimeError("boom in /home/someone/models/raises.py")
 
 
 def cli(argv) -> tuple[int, str, str]:
@@ -199,7 +215,67 @@ def test_sheet_error_exits_1_with_its_problems_as_json(folder, tmp_path):
     paths = {p["path"] for p in err["problems"]}
     assert paths and all({"path", "code", "message", "fix"} <= set(p) for p in err["problems"])
     assert any(p.startswith("schedule") for p in paths) or any("typo_block" in p for p in paths)
-    assert not (tmp_path / "x").exists()
+    st = read_status(tmp_path / "x")  # the out dir is known: it gets a failed status
+    assert st["state"] == "failed" and st["error"].startswith("[bad_sheet]")
+    assert sorted(p.name for p in (tmp_path / "x").iterdir()) == ["status.json"]
+
+
+def test_sheet_error_without_out_writes_nothing(folder, tmp_path):
+    dest = tmp_path / "ex"
+    shutil.copytree(folder, dest, ignore=shutil.ignore_patterns("runs"))
+    bad = edit_sheet(dest, "strategy.yaml", schedule={"weekly": "someday"})
+    code, _, stderr = cli(["backtest", "run", bad])
+    assert code == EXIT_ERROR and "[bad_sheet]" in stderr
+    assert not (dest / "runs").exists()
+
+
+def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(run_copy, folder):
+    raises = edit_sheet(
+        folder, "raises.yaml", signal={"model": {"name": "cli_raises", "version": "1", "params": {}}}
+    )
+    code, stdout, stderr = cli(["backtest", "run", raises, "--out", run_copy, "--no-lookahead"])
+    assert code == EXIT_ERROR and stdout == ""
+    first, rest = stderr.split("\n", 1)
+    assert first.startswith("quant-lab: [run_failed] RuntimeError: boom in <path>")
+    err = assert_clean_json(rest, folder, run_copy)
+    assert err["code"] == "run_failed" and "/home/" not in stderr
+    assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]  # the completed run's files are gone
+    code, stdout, stderr = cli(["backtest", "status", run_copy])
+    assert code == EXIT_OK and json.loads(stdout)["state"] == "failed"
+    code, stdout, stderr = cli(["backtest", "journal", "check", run_copy])
+    assert code == EXIT_ERROR and stderr.startswith("quant-lab: [run_not_completed]")
+
+
+def test_journal_check_refuses_a_running_run(run_copy):
+    write_status(run_copy, "running", "decisions", 1, 9)
+    code, _, stderr = cli(["backtest", "journal", "check", run_copy])
+    assert code == EXIT_ERROR and stderr.startswith("quant-lab: [run_not_completed]")
+
+
+def test_out_on_a_file_is_a_coded_error(folder, tmp_path):
+    f = tmp_path / "file"
+    f.write_text("x", encoding="utf-8")
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", f, "--no-lookahead"])
+    assert code == EXIT_ERROR and stdout == ""
+    assert stderr.startswith("quant-lab: [bad_out_dir]")
+    assert json.loads(stderr.split("\n", 1)[1])["code"] == "bad_out_dir"
+    assert f.read_text(encoding="utf-8") == "x"
+
+
+def test_an_error_before_the_run_writes_a_failed_status_in_the_out_dir(run_copy, folder, tmp_path):
+    """Missing data (an error before the run starts): the known out dir gets a ``failed`` status and loses the
+    earlier run's files; the JSON error names no absolute path."""
+    dest = tmp_path / "nodata"
+    shutil.copytree(folder, dest, ignore=shutil.ignore_patterns("runs", "data"))
+    code, stdout, stderr = cli(["backtest", "run", dest / "strategy.yaml", "--out", run_copy])
+    assert code == EXIT_ERROR and stdout == ""
+    first, rest = stderr.split("\n", 1)
+    assert first.startswith("quant-lab: [")
+    err = assert_clean_json(rest, dest, run_copy, tmp_path)
+    st = read_status(run_copy)
+    assert st["state"] == "failed" and st["error"].startswith(f"[{err['code']}]")
+    assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]
+    assert str(tmp_path) not in (run_copy / "status.json").read_text(encoding="utf-8")
 
 
 # --- status -------------------------------------------------------------------------------------------------

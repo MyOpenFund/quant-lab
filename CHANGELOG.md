@@ -92,6 +92,11 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   (with `{code, message, problems}` as JSON on stderr, a sheet error's problems included), and after writing
   the outputs on a failed look-ahead test (`[lookahead_failed]`) or a journal that does not check
   (`[journal_check_failed]`, an unreadable line included); a vacuous look-ahead test exits 0 with a warning.
+  A run removes an earlier run's files from its directory first, and an error before the run starts writes a
+  `failed` status into a known run directory, so a failed run never leaves older files that still check;
+  `check_journal` and `journal check` refuse a directory whose status is not `completed`
+  (`[run_not_completed]`). An unexpected exception in `run` is `[run_failed]` (paths scrubbed); `--out` on a
+  file is `[bad_out_dir]`.
 - **Price momentum example** (`examples/price_momentum`): 30 synthetic entities on XNYS from 2015 to 2019 with
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and

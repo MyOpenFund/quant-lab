@@ -14,7 +14,7 @@ from backtest_world import World, close_at
 from quant_lab.backtest import jobs
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
-from quant_lab.backtest.journal import read_journal
+from quant_lab.backtest.journal import check_journal, read_journal
 from quant_lab.backtest.models import ModelCard, ModelInfo, Prediction, model
 from quant_lab.backtest.result import (
     CANCELLED_WARN_SHARE,
@@ -340,6 +340,57 @@ def test_a_failed_run_writes_a_failed_status(tmp_path):
     st = read_status(tmp_path / "run")
     assert st["state"] == "failed" and st["phase"] == "decisions" and "boom" in st["error"]
     assert str(tmp_path) not in (tmp_path / "run" / "status.json").read_text()
+
+
+def test_a_failed_run_into_a_completed_run_dir_removes_the_old_files(tmp_path):
+    w = flat_world()
+    out = tmp_path / "run"
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+    assert check_journal(out).ok
+    s = constant_sheet(w, signal={"model": {"name": "test_raises", "version": "1", "params": {}}})
+    with pytest.raises(RuntimeError):
+        run_backtest(s, w.catalog(), options=RunOptions(out_dir=out))
+    assert sorted(p.name for p in out.iterdir()) == ["status.json"]  # the old run's files are gone
+    assert read_status(out)["state"] == "failed"
+    with pytest.raises(QuantLabError, match="run_not_completed"):
+        check_journal(out)
+
+
+def test_journal_check_refuses_a_run_dir_whose_status_is_not_completed(run_dir, tmp_path):
+    import shutil
+
+    copy = tmp_path / "run"
+    shutil.copytree(run_dir[1], copy)
+    for state in ("running", "failed"):
+        write_status(copy, state, "writing", 1, 4, None)
+        with pytest.raises(QuantLabError, match=rf"run_not_completed.*{state}"):
+            check_journal(copy)
+    write_status(copy, "completed", "done", 1, 1, None)
+    assert check_journal(copy).ok
+
+
+def test_out_dir_on_a_file_is_a_coded_error(tmp_path):
+    w = flat_world()
+    f = tmp_path / "file"
+    f.write_text("x", encoding="utf-8")
+    with pytest.raises(QuantLabError, match="bad_out_dir"):
+        run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=f))
+    assert f.read_text(encoding="utf-8") == "x"
+
+
+def test_a_failed_status_that_cannot_be_written_keeps_the_run_error(tmp_path, monkeypatch):
+    w = flat_world()
+    s = constant_sheet(w, signal={"model": {"name": "test_raises", "version": "1", "params": {}}})
+    real = jobs.write_status
+
+    def flaky(directory, state, *a, **k):
+        if state == "failed":
+            raise OSError("disk full")
+        return real(directory, state, *a, **k)
+
+    monkeypatch.setattr(jobs, "write_status", flaky)
+    with pytest.raises(RuntimeError, match="boom"):
+        run_backtest(s, w.catalog(), options=RunOptions(out_dir=tmp_path / "run"))
 
 
 @model
