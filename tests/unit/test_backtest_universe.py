@@ -101,3 +101,40 @@ def test_delisting_return_adverse_to_position():
 
 def test_members_hash_is_order_free():
     assert members_hash(("B", "A")) == members_hash(("A", "B")) != members_hash(("A",))
+
+
+# ---------------------------------------------------------------- Task 5 review fixes
+
+
+def test_non_finite_membership_values_refused():
+    w = members_world()
+    w.member("A", date(2024, 1, 3), float("nan"))
+    sheet = w.sheet(universe={"members": {"source": "mkt", "series_id": "members"}})
+    with pytest.raises(QuantLabError, match="bad_member_value"):
+        UniverseRule.from_sheet(sheet, InstrumentBook.from_sheet(sheet), PointInTimeView(w.catalog(), END))
+
+
+def test_revised_member_row_and_reentry():
+    w = members_world()
+    w.member("B", date(2024, 2, 1), 1.0, known=close_at(date(2024, 2, 5)))  # the exit is withdrawn later
+    rule, root = members_rule(w)
+    assert rule.members(root.at(close_at(date(2024, 2, 2))), date(2024, 2, 2)) == ("A",)
+    assert rule.members(root.at(close_at(date(2024, 2, 5))), date(2024, 2, 5)) == ("A", "B")
+
+
+def test_selected_at_after_start_is_disclosed():
+    w = World(("A",), start=date(2024, 1, 3)).price("A", date(2024, 1, 2), 1)
+    sheet = w.sheet(universe={"static": {"entities": ["A"], "selected_at": "2024-01-03T23:30:00Z"}})
+    rule = UniverseRule.from_sheet(sheet, InstrumentBook.from_sheet(sheet), PointInTimeView(w.catalog(), END))
+    assert [d.code for d in rule.disclosures] == ["survivorship_static"]
+
+
+def test_stale_counts_on_session_ordinals_fast():
+    import time
+
+    p, cal = DelistingPolicy(5, -0.30, 0.0), TradingCalendar("XNYS")
+    t0 = time.perf_counter()
+    for _ in range(20_000):
+        p.is_stale(cal, date(2008, 1, 2), date(2024, 6, 3))
+    assert time.perf_counter() - t0 < 0.5
+    assert p.is_stale(cal, date(2008, 1, 2), date(2024, 6, 3))

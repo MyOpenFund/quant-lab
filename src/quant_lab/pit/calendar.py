@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
+import numpy as np
 import pandas as pd
 
 from quant_lab.errors import QuantLabError
@@ -69,6 +70,15 @@ class TradingCalendar:
                 "calendar_out_of_range", f"no {self.name} session after {d} in the calendar range"
             )
         return sessions[pos].date()
+
+    def sessions_strictly_between(self, a: date, b: date) -> int:
+        """How many sessions lie strictly between ``a`` and ``b`` (fast: binary search on the session index)."""
+        days = self.__dict__.get("_days")
+        if days is None:
+            days = self.__dict__["_days"] = self._cal.sessions.values.astype("datetime64[D]")
+        lo = np.searchsorted(days, np.datetime64(a, "D"), side="right")
+        hi = np.searchsorted(days, np.datetime64(b, "D"), side="left")
+        return max(0, int(hi - lo))
 
     def sessions_in_range(self, start: date, end: date) -> list[date]:
         """The sessions from ``start`` to ``end`` inclusive, in order (both inside the calendar range)."""

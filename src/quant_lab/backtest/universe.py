@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 
+import numpy as np
 import pandas as pd
 
 from quant_lab.backtest.instruments import Disclosure
@@ -51,9 +52,7 @@ class DelistingPolicy:
         return self.return_long if value > 0 else self.return_short
 
     def is_stale(self, calendar: TradingCalendar, mark: date, session: date) -> bool:
-        between = calendar.sessions_in_range(mark, session)
-        inner = [s for s in between if mark < s < session]
-        return len(inner) >= self.stale_sessions
+        return calendar.sessions_strictly_between(mark, session) >= self.stale_sessions
 
 
 class UniverseRule:
@@ -66,6 +65,15 @@ class UniverseRule:
     def from_sheet(cls, sheet, book, root_view) -> UniverseRule:
         u = sheet.universe
         if u.members is not None:
+            df = root_view.series(u.members.source, u.members.series_id).df
+            bad = df[~np.isfinite(df["value"].to_numpy(dtype=float))] if len(df) else df
+            if len(bad):
+                r = bad.iloc[0]
+                raise QuantLabError(
+                    "bad_member_value",
+                    f"{u.members.source}:{u.members.series_id}: {len(bad)} non-finite membership value(s), first "
+                    f"{r['entity']} {r['valid_date']}: use 1 for a member and 0 for an exit",
+                )
             return cls("members", (), u.members.source, u.members.series_id, ())
         st = u.static
         ents = tuple(sorted(st.entities))
@@ -85,7 +93,9 @@ class UniverseRule:
                     f"{late}: the list could not have named them then; move selected_at or remove them",
                 )
         disc: tuple[Disclosure, ...] = ()
-        if st.selected_at is None or st.selected_at.date() > sheet.period.start:
+        cal = TradingCalendar(sheet.schedule.calendar)
+        start_instant = datetime.combine(sheet.period.start, time(0, 0), cal.tz)
+        if st.selected_at is None or st.selected_at > start_instant:
             disc = (
                 Disclosure(
                     "survivorship_static",
@@ -101,6 +111,11 @@ class UniverseRule:
         p = view.panel(self.source, self.series_id, end=session)
         if p.empty:
             return ()
-        last = p.ffill().iloc[-1]  # each entity's latest row up to the session
-        out = [e for e, v in last.items() if v > 0]  # NaN > 0 is False
+        arr = p.to_numpy(dtype=float)
+        has = ~np.isnan(arr)
+        last_row = (
+            arr.shape[0] - 1 - np.argmax(has[::-1], axis=0)
+        )  # each entity's latest row up to the session
+        latest = arr[last_row, np.arange(arr.shape[1])]
+        out = [e for e, v, h in zip(p.columns, latest, has.any(axis=0), strict=True) if h and v > 0]
         return tuple(sorted(str(e) for e in out))
