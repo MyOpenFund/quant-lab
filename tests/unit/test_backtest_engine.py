@@ -1,0 +1,197 @@
+"""The engine loop (plan 2b-1, Task 10)."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import numpy as np
+import pytest
+
+from backtest_world import World, close_at
+from quant_lab.backtest.engine import RunOptions, run_backtest
+from quant_lab.backtest.models import ModelInfo, Prediction, model
+from quant_lab.backtest.portfolio import Target
+from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.pit.calendar import TradingCalendar
+
+
+class _NoParams(__import__("pydantic").BaseModel):
+    pass
+
+
+CAL = TradingCalendar("XNYS")
+DAYS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 3, 29))
+
+
+def flat_world(entities=("A", "B"), growth=None, days=DAYS) -> World:
+    w = World(entities, start=days[0], end=days[-1])
+    for e in entities:
+        p = 100.0
+        for i, d in enumerate(days):
+            if growth:
+                p *= growth.get(e, 1.0) if i else 1.0
+            w.price(e, d, p)
+    return w
+
+
+def constant_sheet(w: World, **over):
+    d = {
+        "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+        "portfolio": {"score": {}, "long_only": True},
+        "schedule": {"weekly": "tue"},
+        "evaluation": {"lookahead_check": "off"},
+    }
+    d.update(over)
+    return w.sheet(**d)
+
+
+def codes(ds):
+    return [x.code for x in ds]
+
+
+def test_small_world_closed_form():
+    """One name, constant long-only 100 %, +1 % a day except on Wednesdays: the Tuesday decision fills at the
+    Wednesday close at the decision's price, so no rebalancing trade and equity = growth after the first fill."""
+    w = World(("A",), start=DAYS[0], end=DAYS[-1])
+    p, growths = 100.0, {}
+    for i, d in enumerate(DAYS):
+        g = 1.0 if (i == 0 or d.weekday() == 2) else 1.01
+        p *= g
+        growths[d] = g
+        w.price("A", d, p)
+    res = run_backtest(constant_sheet(w), w.catalog())
+    first_fill = res.intervals[0].trades[0].session
+    want = float(np.prod([g for d, g in growths.items() if d > first_fill]))
+    assert res.booking_curve[-1][1] == pytest.approx(want, rel=1e-9)
+
+
+def test_late_print_after_decision_end_to_end():
+    w = flat_world()
+    d1 = date(2024, 1, 3)  # Wed after the first Tue decision: printed late, on Fri
+    w.rows = [r for r in w.rows if not (r["entity"] == "A" and r["valid_date"] == d1)]
+    w.price("A", d1, 100.0, known=close_at(date(2024, 1, 5)))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    fills_a = [t for rec in res.intervals for t in rec.trades if t.entity == "A"]
+    assert fills_a[0].session == date(2024, 1, 4) and res.counters["late_prints"] == 1
+
+
+def test_delisting_without_final_price_end_to_end():
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert res.counters["delistings"] == 1 and "delisting_return_used" in codes(res.disclosures)
+
+
+def test_static_survivors_end_to_end_discloses():
+    w = flat_world()
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert "survivorship_static" in codes(res.disclosures)
+
+
+@model
+class _Peek:
+    info = ModelInfo("test_peek", "1", _NoParams, 0, 0, ("prices",))
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return ""
+
+    def predict(self, ctx):
+        ctx.view.at(ctx.at + timedelta(days=1))
+        return Prediction({})
+
+
+def test_model_reading_a_later_view_is_refused():
+    w = flat_world()
+    s = constant_sheet(w, signal={"model": {"name": "test_peek", "version": "1", "params": {}}})
+    with pytest.raises(LookAheadError, match="after_as_of"):
+        run_backtest(s, w.catalog())
+
+
+def test_decision_reads_never_after_decision():
+    w = flat_world()
+    res = run_backtest(constant_sheet(w, signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 5, "skip": 0}}},
+                                      portfolio={"top_k": {"k": 1}}), w.catalog())  # fmt: skip
+    for dec, line in zip(res.decisions, res.decision_lines, strict=True):
+        assert all(r.max_known_at is None or r.max_known_at <= dec.at for r in line["tree_log"])
+
+
+def test_equity_depleted_stops_trading():
+    w = World(("A",), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, 100.0 if i < 10 else 1.0)  # a 99 % crash under 3x leverage
+    s = constant_sheet(w, portfolio={"score": {}, "long_only": True, "gross": 3.0})
+    res = run_backtest(s, w.catalog())
+    assert res.decision_lines[-1]["skipped"] == "equity_depleted"
+    assert res.targets[len(res.decisions) - 1] == Target.all_cash()
+
+
+class _Spy:
+    fit_calls = predict_calls = 0
+
+
+@model
+class _SpyModel:
+    info = ModelInfo("test_spy", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        _Spy.fit_calls += 1
+        return "f"
+
+    def predict(self, ctx):
+        _Spy.predict_calls += 1
+        return Prediction({e: 1.0 for e in ctx.universe})
+
+
+def test_replay_replaces_predict_not_fit():
+    w = flat_world()
+    s = constant_sheet(
+        w, signal={"model": {"name": "test_spy", "version": "1", "params": {}}, "refit": {"every": 4}}
+    )
+    base = run_backtest(s, w.catalog())
+    _Spy.fit_calls = _Spy.predict_calls = 0
+    run_backtest(s, w.catalog(), options=RunOptions(replay=base.predictions))
+    n = len(base.decisions)
+    assert _Spy.predict_calls == 0 and _Spy.fit_calls == len(range(0, n, 4))
+
+
+def test_stop_after_builds_the_root_at_the_cut():
+    w = flat_world()
+    s = constant_sheet(w)
+    res = run_backtest(s, w.catalog(), options=RunOptions(stop_after=3))
+    assert res.root_as_of == res.decisions[3].at and len(res.predictions) == 4
+    assert res.booking_curve[-1][0] <= res.decisions[3].at
+
+
+def test_prepared_rerun_equals_full_rerun():
+    from quant_lab.pit.invariance import results_equal
+
+    w = flat_world(growth={"A": 1.002, "B": 0.999})
+    s = constant_sheet(w)
+    res = run_backtest(s, w.catalog())
+    assert results_equal(
+        run_backtest(s, w.catalog(), options=RunOptions(prepared=res.prepared)).equity, res.equity
+    )
+
+
+def test_prepared_mismatch_refused():
+    w = flat_world()
+    res = run_backtest(constant_sheet(w), w.catalog())
+    other = constant_sheet(w, universe={"static": {"entities": ["A"]}})
+    with pytest.raises(QuantLabError, match="prepared_mismatch"):
+        run_backtest(other, w.catalog(), options=RunOptions(prepared=res.prepared))
+
+
+def test_identity_and_curves():
+    w = flat_world(growth={"A": 1.003})
+    res = run_backtest(constant_sheet(w), w.catalog())
+    eq = res.equity
+    assert list(eq.columns) == ["session", "booking", "attribution", "attribution_return", "cash_return",
+                                "gross_exposure", "net_exposure"]  # fmt: skip
+    assert eq["booking"].iloc[-1] == pytest.approx(eq["attribution"].iloc[-1])
+    assert np.isfinite(eq["attribution_return"].iloc[1:]).all()

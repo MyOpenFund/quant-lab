@@ -78,6 +78,7 @@ class IntervalRecord:
     cash_legs: dict[str, float] = field(default_factory=lambda: dict.fromkeys(LEGS, 0.0))
     positions: dict[str, dict] = field(default_factory=dict)
     growths: dict[str, list] = field(default_factory=dict)
+    trades: list = field(default_factory=list)  # the TradeRecords of the interval (filled by the engine)
 
 
 class Ledger:
@@ -118,6 +119,10 @@ class Ledger:
 
     def units(self, e: str) -> float:
         return self.value(e) / self.level(e) if e in self._code else 0.0
+
+    def is_delisted(self, e: str) -> bool:
+        """True while the entity is closed by the delisting policy and its prices have not resumed."""
+        return e in self._provisional
 
     def mark(self, e: str) -> date | None:
         return self._mark[self._code[e]] if e in self._code else None
@@ -188,7 +193,7 @@ class Ledger:
         elif isinstance(ev, SegmentDelta):
             self._on_segment_delta(ev)
         elif isinstance(ev, LatePrint | OlderCorrection):
-            self.counters["late_prints" if isinstance(ev, LatePrint) else "older_corrections"] += 1
+            pass  # counted by the tracker; nothing to book
         else:
             raise QuantLabError("bad_event", f"unknown event {type(ev).__name__}")
 

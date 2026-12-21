@@ -18,7 +18,15 @@ from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import SnapshotInput
 
-__all__ = ["FORMAT", "MANIFEST_FILE", "DataSnapshot", "create_snapshot", "read_snapshot", "verify_snapshot"]
+__all__ = [
+    "FORMAT",
+    "MANIFEST_FILE",
+    "DataSnapshot",
+    "catalog_fingerprint",
+    "create_snapshot",
+    "read_snapshot",
+    "verify_snapshot",
+]
 
 MANIFEST_FILE = "manifest.json"
 FORMAT = "quant-lab/snapshot/v1"
@@ -78,6 +86,11 @@ def _collect(catalog: Any) -> list[SnapshotInput]:
 def _snapshot_id(inputs: list[SnapshotInput]) -> str:
     text = json.dumps([_input_dict(i) for i in inputs], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def catalog_fingerprint(catalog: Any) -> str:
+    """The snapshot id of the catalog's inputs, without writing a manifest (a run records it)."""
+    return _snapshot_id(_collect(catalog))
 
 
 def create_snapshot(catalog: Any, out_dir: str | Path) -> DataSnapshot:

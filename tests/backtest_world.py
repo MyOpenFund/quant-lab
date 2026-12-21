@@ -52,7 +52,15 @@ class MemSeries:
         self._sk = dict(system_knowledge or {})
 
     def fingerprint(self) -> list[SnapshotInput]:
-        return []
+        import hashlib
+
+        out = []
+        for sid, f in sorted(self._frames.items()):
+            df = f.df
+            digest = hashlib.sha256(df.to_csv(index=False).encode()).hexdigest()
+            top = df["known_at"].max().to_pydatetime() if len(df) else None
+            out.append(SnapshotInput(f"{sid}.mem", digest, len(df), top))
+        return out
 
     def series_ids(self) -> list[str]:
         return sorted(self._frames)
