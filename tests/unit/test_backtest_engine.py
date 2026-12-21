@@ -235,3 +235,16 @@ def test_prepared_rerun_keeps_costs_classes_and_counts():
     assert again.equity.equals(full.equity)
     assert again.counters == full.counters and full.counters["late_prints"] == 1
     assert all(again.targets[i] == full.targets[i] for i in full.targets)
+
+
+def test_a_stale_entity_never_held_leaves_the_universe():
+    """B's prices stopped before the period: never held, never delisted, but stale at every decision."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for d in CAL.sessions_in_range(date(2023, 12, 1), DAYS[-1]):
+        w.price("A", d, 100.0)
+        if d <= date(2023, 12, 8):
+            w.price("B", d, 100.0)
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert all(line["universe_n"] == 1 for line in res.decision_lines)
+    assert all(t.weights == {"A": 1.0} for t in res.targets.values())
+    assert res.counters["cancelled_stale"] == 0

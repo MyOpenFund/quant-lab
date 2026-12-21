@@ -284,7 +284,12 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         else:
             members = rule.members(v, d.session)
             universes.append(members)
-        priced = [e for e in members if ledger.mark(e) is not None and not ledger.is_delisted(e)]
+
+        def tradable(e: str, s: date = d.session) -> bool:  # a mark, not delisted, not stale at s
+            m = ledger.mark(e)
+            return m is not None and not ledger.is_delisted(e) and not policy.is_stale(cal, m, s)
+
+        priced = [e for e in members if tradable(e)]
         counters["never_priced"] += sum(1 for e in members if ledger.mark(e) is None)
         universe = tuple(sorted(priced))
         equity = ledger.equity
@@ -311,7 +316,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             res.targets[d.index] = target
             names = set(target.weights) | {e for e in ledger.entities if ledger.value(e) != 0.0}
             for e in sorted(names):
-                if ledger.is_delisted(e) or ledger.mark(e) is None:
+                if not tradable(e):
                     continue
                 want = target.weights.get(e, 0.0) * max(equity, 0.0) / ledger.level(e)
                 units = want - ledger.units(e)
