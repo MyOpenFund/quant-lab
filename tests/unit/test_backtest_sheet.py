@@ -1,0 +1,137 @@
+"""The strategy sheet quant-lab/strategy/v1 (plan 2b-1, Task 2)."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from backtest_world import sheet_dict
+from quant_lab.backtest import SheetError, booking_hash, build_sheet_catalog, parse_sheet, sheet_hash
+from quant_lab.errors import QuantLabError
+
+
+def raises_sheet(d: dict) -> QuantLabError:
+    with pytest.raises(QuantLabError) as info:
+        parse_sheet(d)
+    return info.value
+
+
+def alpha_on(instrument: str, entity: str) -> dict:
+    return {
+        "quantity": "alpha",
+        "direction": "greater",
+        "benchmark": {"instrument": instrument, "entity": entity},
+    }
+
+
+LATER_FEATURES = [
+    {"instruments": {"bond": {"kind": "yield", "source": "mkt", "currency": "USD", "yield": "y"}}},
+    {"schedule": {"on_events": {"source": "ev", "type": "filing"}}},
+    {"universe": {"documents": {"source": "docs", "doc_type": "10-K"}}},
+    {"target": {"fwd_return": 5}},
+    {"signal": {"model": {"name": "momentum", "version": "1", "params": {}}, "train_window": 252}},
+    {"execution": {"fill": "next_open"}},
+    {"portfolio": {"rank": {}, "vol_target": 0.1}},
+    {"portfolio": {"rank": {}, "turnover_cap": 0.2}},
+    {
+        "instruments": {
+            "us": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
+            "eu": {"kind": "price", "source": "mkt", "currency": "EUR", "close": "close_eu"},
+        }
+    },
+]
+
+
+def test_minimal_sheet_loads_frozen():
+    s = parse_sheet(sheet_dict())
+    with pytest.raises(ValidationError):
+        s.id = "x"
+
+
+def test_unknown_key_refused_with_path():
+    e = raises_sheet(sheet_dict(portfolio={"quantile": {"n": 5, "nn": 1}}))
+    assert (
+        isinstance(e, SheetError) and e.code == "bad_sheet" and e.problems[0].path == "portfolio.quantile.nn"
+    )
+    assert e.problems[0].fix
+
+
+def test_env_only_in_source_config(monkeypatch):
+    monkeypatch.setenv("QL_DATA", "/d")
+    s = parse_sheet(sheet_dict(label="${QL_DATA}", mkt_path="${QL_DATA}/p.csv"))
+    assert s.label == "${QL_DATA}" and s.sources["mkt"].config["path"] == "/d/p.csv"
+    monkeypatch.delenv("QL_DATA")
+    assert raises_sheet(sheet_dict(mkt_path="${QL_DATA}")).code == "missing_env"
+
+
+def test_hash_ignores_label_description_and_source_config():
+    a = parse_sheet(sheet_dict())
+    b = parse_sheet(sheet_dict(label="b", description="c", mkt_path="other.csv"))
+    assert sheet_hash(a) == sheet_hash(b) and len(sheet_hash(a)) == 64
+
+
+def test_hash_same_for_omitted_and_explicit_defaults():
+    assert sheet_hash(parse_sheet(sheet_dict())) == sheet_hash(
+        parse_sheet(sheet_dict(cash={"short_borrow_bp": 25}))
+    )
+
+
+def test_hash_changes_with_model_params():
+    assert sheet_hash(parse_sheet(sheet_dict())) != sheet_hash(
+        parse_sheet(sheet_dict(model_params={"lookback": 126}))
+    )
+
+
+def test_booking_hash_ignores_signal_and_portfolio():
+    a = parse_sheet(sheet_dict())
+    other = sheet_dict(
+        signal={"model": {"name": "moving_average", "version": "1", "params": {}}}, portfolio={"rank": {}}
+    )
+    assert booking_hash(a) == booking_hash(parse_sheet(other))
+    assert booking_hash(a) != booking_hash(parse_sheet(sheet_dict(universe={"static": {"entities": ["A"]}})))
+
+
+@pytest.mark.parametrize("override", LATER_FEATURES)
+def test_later_chantier_features_refused(override):
+    p = raises_sheet(sheet_dict(**override)).problems[0]
+    assert p.code == "not_yet_supported" and "2d" in p.fix
+
+
+def test_spec_defaults():
+    s = parse_sheet(sheet_dict())
+    d = s.universe.delisting
+    assert (d.stale_sessions, d.delisting_return.long, d.delisting_return.short) == (5, -0.30, 0.0)
+    assert (
+        s.cash.short_borrow_bp,
+        s.cash.financing_spread_bp,
+        s.schedule.time,
+        s.schedule.roll,
+        s.execution.fill,
+        s.evaluation.lookahead_check,
+        s.evaluation.lookahead_cuts,
+    ) == (25, 50, "16:00", "next", "next_close", "on", 3)
+
+
+def test_alpha_hypothesis_needs_a_declared_benchmark():
+    assert raises_sheet(sheet_dict(hypothesis={"quantity": "alpha", "direction": "greater"})).problems[
+        0
+    ].path == ("hypothesis.benchmark")
+    assert raises_sheet(sheet_dict(hypothesis=alpha_on("nope", "SPX"))).problems[0].path == (
+        "hypothesis.benchmark.instrument"
+    )
+    assert parse_sheet(sheet_dict(hypothesis=alpha_on("stock", "SPX"))).hypothesis.benchmark.entity == "SPX"
+
+
+def test_exactly_one_rule_and_schedule():
+    assert raises_sheet(sheet_dict(portfolio={"rank": {}, "score": {}})).code == "bad_sheet"
+    assert raises_sheet(sheet_dict(schedule={"daily": True, "weekly": "mon"})).code == "bad_sheet"
+    assert raises_sheet(sheet_dict(universe={})).code == "bad_sheet"
+
+
+def test_build_sheet_catalog_resolves_relative_paths(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "p.csv").write_text(
+        "series_id,entity,valid_date,observed_at,known_at,known_at_kind,known_at_basis,value\n"
+        "close,A,2020-01-02,2020-01-02T21:00:00Z,2020-01-02T21:00:00Z,published,test,10\n"
+    )
+    assert build_sheet_catalog(parse_sheet(sheet_dict(mkt_path="data/p.csv")), tmp_path).names() == ["mkt"]

@@ -107,6 +107,18 @@ and counted; degenerate data gives NaN with a `reason`. Result objects have `to_
 
 See [INFERENCE.md](INFERENCE.md).
 
+## `quant_lab.backtest`
+
+The backtest engine of phase 2 (see [BACKTEST.md](BACKTEST.md)); `quant_lab` does not re-export it.
+
+| Name | What it is |
+|---|---|
+| `STRATEGY_SCHEMA`, `StrategySheet` | The strategy sheet `quant-lab/strategy/v1`: one frozen, strictly validated model per variant. |
+| `parse_sheet`, `load_sheet` | Validate a sheet from a mapping or a YAML file (`${ENV}` resolved in source configs only). |
+| `SheetError`, `SheetProblem` | `[bad_sheet]` with one problem per field: dotted path, code, message, fix. |
+| `canonical_sheet`, `sheet_hash`, `booking_hash` | The hashed content (no label, description or source configs) and the variant hash; the hash of the blocks that decide the booked event stream. |
+| `build_sheet_catalog` | Build the sheet's sources, relative paths against a base directory. |
+
 ## `quant_lab.graph`
 
 | Name | What it is |

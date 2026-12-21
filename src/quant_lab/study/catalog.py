@@ -11,14 +11,15 @@ the analysis hash or the result (sources appear there by their names, data input
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from quant_lab.errors import QuantLabError
 from quant_lab.sources.registry import Catalog, get_source
-from quant_lab.study.spec import StudySpec
+from quant_lab.study.spec import SourceSpec, StudySpec
 
-__all__ = ["PATH_KEYS", "build_catalog"]
+__all__ = ["PATH_KEYS", "build_catalog", "build_sources"]
 
 PATH_KEYS = ("path", "directory", "exclusions")
 """Config keys holding a file or directory path (the built-in file sources' arguments)."""
@@ -45,9 +46,14 @@ def build_catalog(spec: StudySpec, base_dir: str | Path) -> Catalog:
     not accept is ``[bad_config]``."""
     if not isinstance(spec, StudySpec):
         raise QuantLabError("bad_study", f"spec must be a StudySpec, got {type(spec).__name__}")
+    return build_sources(spec.sources, base_dir)
+
+
+def build_sources(sources_spec: Mapping[str, SourceSpec], base_dir: str | Path) -> Catalog:
+    """Build named sources from their specs (studies and strategy sheets share it)."""
     base = Path(base_dir)
     sources = {}
-    for key, src in spec.sources.items():
+    for key, src in sources_spec.items():
         try:
             sources[key] = get_source(src.kind, src.name, **_resolve(src.config, base))
         except TypeError as e:

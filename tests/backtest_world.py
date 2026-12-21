@@ -67,3 +67,34 @@ class MemSeries:
 
     def system_knowledge_reasons(self) -> dict[str, str]:
         return dict(self._sk)
+
+
+def sheet_dict(**over) -> dict:
+    """A minimal valid strategy sheet as a dict. Keywords: ``mkt_path`` (the market source's file),
+    ``model_params`` (the signal model's params); any other keyword replaces that top-level block."""
+    d = {
+        "schema": "quant-lab/strategy/v1",
+        "id": "momentum-test",
+        "label": "Momentum test",
+        "question": "Do past winners keep winning?",
+        "seed": 7,
+        "period": {"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+        "sources": {
+            "mkt": {"kind": "files", "name": "series", "config": {"path": over.pop("mkt_path", "p.csv")}}
+        },
+        "instruments": {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}},
+        "universe": {"static": {"entities": ["A", "B", "C"]}},
+        "schedule": {"weekly": "tue"},
+        "signal": {
+            "model": {
+                "name": "momentum",
+                "version": "1",
+                "params": over.pop("model_params", {"lookback": 252}),
+            }
+        },
+        "portfolio": {"quantile": {"n": 3, "long": "top", "short": "bottom"}},
+        "execution": {},
+        "evaluation": {},
+    }
+    d.update(over)
+    return d
