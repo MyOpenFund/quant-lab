@@ -10,7 +10,7 @@ import pandas as pd
 
 from quant_lab.errors import QuantLabError
 
-CALENDAR_START = date(1990, 1, 1)
+CALENDAR_START = date(1980, 1, 1)
 _END_MARGIN_DAYS = 2 * 366
 
 _CACHE: dict[str, xcals.ExchangeCalendar] = {}
@@ -36,7 +36,7 @@ def _load(name: str) -> xcals.ExchangeCalendar:
 
 
 class TradingCalendar:
-    """Sessions of one exchange calendar (for example ``"XNYS"``): 1990 to about two years ahead, clamped to the calendar's own bounds."""
+    """Sessions of one exchange calendar (for example ``"XNYS"``): 1980 to about two years ahead, clamped to the calendar's own bounds."""
 
     def __init__(self, name: str) -> None:
         self.name = name

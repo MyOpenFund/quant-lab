@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+Phase 2b-1: the backtest engine (in progress).
+
+- **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
+  shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
+- **Strategy sheet** `quant-lab/strategy/v1` (`quant_lab.backtest`): strict validation with one problem per
+  field (path, code, message, fix), variant and booking hashes, decision schedule (daily, weekly with
+  holiday roll, monthly first or last).
+- **Calendars** start in 1980 (was 1990), so a 40-year test from 1986 runs.
+
 ## 0.1.0 (unreleased)
 
 Phase 1: the generic, point-in-time core, tested on synthetic data only.
