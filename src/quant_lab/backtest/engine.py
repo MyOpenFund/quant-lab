@@ -367,6 +367,13 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     if counters.get("cash_rate_missing_days"):
         disc.append(Disclosure("cash_rate_missing", f"{counters['cash_rate_missing_days']} day(s) without a known "
                                "cash rate earned nothing", counters["cash_rate_missing_days"]))  # fmt: skip
+    if counters.get("skipped_equity_depleted"):
+        disc.append(Disclosure("equity_depleted", f"{counters['skipped_equity_depleted']} decision(s) skipped with "
+                               "equity at or below zero: the book was sent to cash", counters["skipped_equity_depleted"]))  # fmt: skip
+    if counters.get("skipped_universe_too_small"):
+        disc.append(Disclosure("universe_too_small", f"{counters['skipped_universe_too_small']} decision(s) skipped "
+                               f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
+                               counters["skipped_universe_too_small"]))  # fmt: skip
     res.disclosures = disc
     res.ex_post_metadata = root.ex_post_metadata
     res.prepared = prepared or PreparedRun(

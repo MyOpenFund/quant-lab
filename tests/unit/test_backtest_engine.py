@@ -324,3 +324,18 @@ def test_final_booking_shows_a_late_dividend_known_after_the_end():
     assert res.equity["booking"].iloc[-1] == pytest.approx(1.02)
     assert res.equity["booking"].iloc[-1] == pytest.approx(res.equity["attribution"].iloc[-1])
     assert res.counters["late_actions"] == 1
+
+
+def test_skips_are_disclosed_with_their_counts():
+    w = World(("A",), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, 100.0 if i < 10 else 1.0)
+    res = run_backtest(
+        constant_sheet(w, portfolio={"score": {}, "long_only": True, "gross": 3.0}), w.catalog()
+    )
+    dep = {x.code: x for x in res.disclosures}["equity_depleted"]
+    assert dep.count == res.counters["skipped_equity_depleted"] > 0
+    w = _skip_world()
+    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
+    small = {x.code: x for x in run_backtest(s, w.catalog()).disclosures}["universe_too_small"]
+    assert small.count == 1
