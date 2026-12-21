@@ -160,11 +160,20 @@ def test_replay_replaces_predict_not_fit():
     assert _Spy.predict_calls == 0 and _Spy.fit_calls == len(range(0, n, 4))
 
 
-def test_stop_after_builds_the_root_at_the_cut():
+def test_stop_after_builds_the_root_at_the_cut(monkeypatch):
+    from quant_lab.backtest import engine
+
+    built, real = [], engine.PointInTimeView
+
+    def spy(catalog, as_of, *args, **kw):
+        built.append(as_of)
+        return real(catalog, as_of, *args, **kw)
+
+    monkeypatch.setattr(engine, "PointInTimeView", spy)
     w = flat_world()
     s = constant_sheet(w)
     res = run_backtest(s, w.catalog(), options=RunOptions(stop_after=3))
-    assert res.root_as_of == res.decisions[3].at and len(res.predictions) == 4
+    assert built == [res.decisions[3].at] and len(res.predictions) == 4
     assert res.booking_curve[-1][0] <= res.decisions[3].at
 
 
@@ -378,3 +387,42 @@ def test_rebalancing_dust_threshold_is_a_named_constant(monkeypatch):
     monkeypatch.setattr(engine, "DUST_UNITS", 1e9)  # every trade is dust: nothing is placed
     res = run_backtest(constant_sheet(w), w.catalog())
     assert base.counters["orders_placed"] > 0 and res.counters["orders_placed"] == 0
+
+
+def test_accrual_at_a_close_uses_the_cash_carried_into_it():
+    """Rate 3.65 % (0.01 % a day): the fill at the Jan 3 close does not stop that close's interest on cash 1."""
+    w = flat_world()
+    for d in DAYS:
+        w.rate(d, 3.65)
+    res = run_backtest(constant_sheet(w, cash={"rate": {"source": "mkt", "series_id": "rate"}}), w.catalog())
+    assert res.intervals[0].trades[0].session == date(2024, 1, 3)
+    assert res.intervals[0].cash_legs["interest"] == pytest.approx(1e-4, rel=1e-3)
+
+
+def test_cash_return_is_the_rate_over_calendar_days():
+    w = flat_world()
+    for d in DAYS:
+        w.rate(d, 3.65)
+    res = run_backtest(constant_sheet(w, cash={"rate": {"source": "mkt", "series_id": "rate"}}), w.catalog())
+    cr = dict(zip(res.equity["session"], res.equity["cash_return"], strict=True))
+    assert cr[date(2024, 1, 2)] == 0.0  # the first close accrues nothing
+    assert cr[date(2024, 1, 3)] == pytest.approx(0.0365 / 365)
+    assert cr[date(2024, 1, 8)] == pytest.approx(3 * 0.0365 / 365)  # Friday to Monday
+
+
+def test_resumption_after_delisting_reverses_and_trades_again():
+    """B (half the book) stops after Feb 1 and resumes on Feb 20 at 80: exit at -30 % (-0.15), then the reversal
+    0.5 x 0.8 - 0.5 x 0.7 = +0.05; B re-enters the universe and is bought again."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for d in DAYS:
+        w.price("A", d, 100.0)
+        if d <= date(2024, 2, 1):
+            w.price("B", d, 100.0)
+        elif d >= date(2024, 2, 20):
+            w.price("B", d, 80.0)
+    res = run_backtest(constant_sheet(w), w.catalog())
+    legs = {k: sum(r.cash_legs[k] for r in res.intervals) for k in ("delisting", "reversals")}
+    assert legs == {"delisting": pytest.approx(-0.15), "reversals": pytest.approx(0.05)}
+    assert res.counters["delistings"] == 1
+    assert [t.session for r in res.intervals for t in r.trades if t.entity == "B"][-1] == date(2024, 2, 21)
+    assert res.booking_curve[-1][1] == pytest.approx(0.90)
