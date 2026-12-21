@@ -193,6 +193,41 @@ def test_lookahead_failure_exits_1_after_writing(folder, tmp_path):
     assert json.loads((out / "status.json").read_text(encoding="utf-8"))["state"] == "completed"
 
 
+def test_a_written_journal_that_fails_its_check_exits_1_after_writing(folder, tmp_path, monkeypatch):
+    from quant_lab.backtest import journal
+
+    real = journal.write_journal
+
+    def tampered(lines, path):  # one byte of the last hash, after the result bound it
+        real(lines, path)
+        text = Path(path).read_text(encoding="utf-8").splitlines()
+        line = json.loads(text[-1])
+        line["hash"] = ("0" if line["hash"][0] != "0" else "1") + line["hash"][1:]
+        text[-1] = json.dumps(line, sort_keys=True, separators=(",", ":"))
+        Path(path).write_text("\n".join(text) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(journal, "write_journal", tampered)
+    out = tmp_path / "t"
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", out, "--no-lookahead"])
+    assert code == EXIT_ERROR and "[journal_check_failed]" in stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["state"] == "completed" and not body["journal"]["ok"] and body["journal"]["failed"]
+
+
+def test_a_coded_error_naming_a_path_is_scrubbed_in_the_json(folder, tmp_path, monkeypatch):
+    import quant_lab.cli as cli_mod
+    from quant_lab.errors import QuantLabError
+
+    def boom(sheet, base):
+        raise QuantLabError("missing_file", f"no data at {tmp_path / 'data' / 'series.csv'}")
+
+    monkeypatch.setattr(cli_mod, "build_sheet_catalog", boom)
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "o"])
+    assert code == EXIT_ERROR and stdout == ""
+    err = assert_clean_json(stderr.split("\n", 1)[1], tmp_path)
+    assert err["message"] == "no data at <path>"
+
+
 def test_vacuous_lookahead_exits_0_with_a_warning(folder, tmp_path):
     sheet = edit_sheet(
         folder, "no_score.yaml", signal={"model": {"name": "cli_no_score", "version": "1", "params": {}}}

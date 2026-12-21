@@ -146,12 +146,31 @@ def test_card_split_on_encoder_cutoff(
     assert r.encoders and r.encoders[0]["effective_cutoff"] == "2023-05-01"
 
 
+def test_card_split_on_an_encoder_training_cutoff(tmp_path_factory):
+    data = panel_data(tmp_path_factory.mktemp("panel_tc"))
+    cat = panel_catalog(data)
+    vec = cat.get("vec")
+    vec.encoder = dataclasses.replace(
+        CARD, release_date=date(2023, 6, 1), training_cutoff=date(2023, 5, 1), cutoff_source="the card"
+    )
+    vec._set = dataclasses.replace(vec._set, card=vec.encoder)
+    params = {
+        **TERMS,
+        "measure": "novelty.embedding",
+        "measure_params": {"part": "text", "vector_source": "vec"},
+    }
+    r = run_backtest(text_sheet(params), cat).result
+    assert r.card_split.cutoff == "2023-05-01" and r.card_split.basis == "encoder_training_cutoff"
+
+
 def test_card_split_on_a_model_card_cutoff():
     w = flat_world()
     r = run_backtest(dated(w, "test_dated_mid"), w.catalog()).result
     s = r.card_split
     assert s.basis == "model_training_cutoff" and s.cutoff == "2024-02-15"
     assert s.before.n + s.after.n == len(DAYS) and s.before.n > 0 and s.after.n > 0
+    assert CAL.is_session(date(2024, 2, 15))  # the cutoff session itself is on the before side
+    assert s.before.n == sum(d <= date(2024, 2, 15) for d in DAYS)
     assert "card_split_one_sided" not in codes(r.disclosures)
 
 
@@ -169,6 +188,40 @@ def test_a_cutoff_outside_the_period_leaves_one_side_empty_and_says_so(name, emp
 def test_no_cutoff_gives_no_card_split_and_discloses_it(base):
     _, res = base
     assert res.result.card_split is None and "no_card_cutoff" in codes(res.result.disclosures)
+
+
+def test_cancelled_warning_follows_its_share(monkeypatch):
+    from quant_lab.backtest import result as result_mod
+
+    late = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for d in CAL.sessions_in_range(date(2023, 11, 1), DAYS[-1]):
+        for e in ("A", "B"):
+            late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
+    s = constant_sheet(
+        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+    )
+    res = run_backtest(s, late.catalog())
+    share = res.counters["unfilled_orders"] / res.counters["orders_placed"]
+    monkeypatch.setattr(result_mod, "CANCELLED_WARN_SHARE", share)  # more than the share warns, not equal
+    assert "most_orders_cancelled" not in codes(result_mod.build_strategy_result(res).warnings)
+    monkeypatch.setattr(result_mod, "CANCELLED_WARN_SHARE", share - 1e-9)
+    assert "most_orders_cancelled" in codes(result_mod.build_strategy_result(res).warnings)
+
+
+def test_diagnostics_count_universe_exits_and_price_ages():
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
+    mom = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 5, "skip": 0}}}
+    dg = run_backtest(constant_sheet(w, signal=mom), w.catalog()).result.diagnostics
+    assert dg.universe_exits == 1  # B leaves the tradable universe once its prices go stale
+    a = dg.newest_price_age_hours
+    assert a.min is not None and 0.0 <= a.min <= a.median <= a.max <= 24.0 * 4
+
+
+def test_the_plain_box_says_when_the_lookahead_test_was_not_run(base, run_dir):
+    line = "whether the model reads ahead: the look-ahead test was not run"
+    assert line in base[1].result.plain.what_it_does_not_show
+    assert line not in run_dir[2].result.plain.what_it_does_not_show
 
 
 def test_disclosures():
@@ -437,6 +490,21 @@ def test_write_status_is_atomic(tmp_path, monkeypatch):
         write_status(tmp_path, "running", "decisions", 2, 10, None)
     assert read_status(tmp_path)["done"] == 1  # the old status stands
     assert [p.name for p in tmp_path.iterdir()] == ["status.json"]
+
+
+def test_status_error_names_no_absolute_path(tmp_path):
+    body = write_status(tmp_path, "failed", "decisions", 0, 1, "RuntimeError: boom in /home/someone/m.py")
+    assert body["error"] == "RuntimeError: boom in <path>" == read_status(tmp_path)["error"]
+
+
+def test_sheet_document_leaves_source_configs_out():
+    from backtest_world import sheet_dict
+    from quant_lab.backtest import parse_sheet
+    from quant_lab.backtest.jobs import sheet_document
+
+    d = sheet_document(parse_sheet(sheet_dict(mkt_path="/home/someone/data/p.csv")))
+    assert d["sources"]["mkt"] == {"kind": "files", "name": "series"}
+    assert "/home/" not in json.dumps(d)
 
 
 def test_status_refuses_a_bad_state(tmp_path):
