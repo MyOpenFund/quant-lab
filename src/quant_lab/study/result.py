@@ -113,6 +113,8 @@ class TestRecord(_Model):
     analytic_p_oversized: bool | None
     lags_used: int | None
     p_dist: str | None
+    lrv: str | None = None
+    df: int | None = None
     p_null: float | None
     null_draws: int
     null_mc_se: float | None

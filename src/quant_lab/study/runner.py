@@ -224,6 +224,8 @@ class Analytic:
     oversized: bool | None = None
     lags_used: int | None = None
     p_dist: str | None = None
+    lrv: str | None = None
+    df: int | None = None
 
 
 def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Analytic:
@@ -237,22 +239,32 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
     if test.method == "ols_hac":
         X = np.column_stack([np.ones(len(df)), df[m].to_numpy(float), *(df[c].to_numpy(float) for c in cs)])
         try:
-            r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, lrv="nw_legacy", p_dist=test.p_dist or "t")
+            lrv = test.lrv or "ewc"
+            if lrv == "nw_legacy":
+                r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, lrv=lrv, p_dist=test.p_dist or "t")
+            else:
+                r = ols_hac(df[y].to_numpy(float), X, lrv=lrv)
         except QuantLabError as e:
             if e.code not in ("too_few_observations", "singular_design", "invalid_lags"):
                 raise
             return Analytic(nan, nan, 0, {"reason": e.code})
-        oversized = r.n < OVERSIZED_BELOW_PERIODS
-        return Analytic(float(r.params[1]), float(r.p[1]), r.n, r.to_dict(), oversized, r.lags, r.p_dist)
+        oversized = r.lrv == "nw_legacy" and r.n < OVERSIZED_BELOW_PERIODS
+        df_ = r.nu if r.lrv == "ewc" else (r.n - X.shape[1] if r.p_dist == "t" else None)
+        return Analytic(
+            float(r.params[1]), float(r.p[1]), r.n, r.to_dict(), oversized, r.lags, r.p_dist, r.lrv, df_
+        )
     if test.method == "pesaran_timmermann":
         r = pesaran_timmermann(df[y].to_numpy(float), df[m].to_numpy(float))
         return Analytic(r.stat, r.p, r.n, r.to_dict())
-    lags = 6 if test.nw_lags is None else test.nw_lags
+    lrv = test.lrv or "ewc"
+    hac = {"lrv": lrv}
+    if lrv == "nw_legacy":
+        hac.update(nw_lags=6 if test.nw_lags is None else test.nw_lags, p_dist=test.p_dist or "t")
     if test.method == "fama_macbeth":
-        r = fama_macbeth(
-            df, y, [m], cs, "period", min_entities=min_entities or 10, nw_lags=lags, p_dist=test.p_dist or "t"
+        r = fama_macbeth(df, y, [m], cs, "period", min_entities=min_entities or 10, **hac)
+        return Analytic(
+            r.slope, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist, r.lrv, r.df
         )
-        return Analytic(r.slope, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist)
     r = quantile_sorts(
         df,
         m,
@@ -260,10 +272,11 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
         "period",
         q=test.quantiles,
         overlapping=bool(test.overlapping),
-        nw_lags=lags,
-        p_dist=test.p_dist or "t",
+        **hac,
     )
-    return Analytic(r.spread, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist)
+    return Analytic(
+        r.spread, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist, r.lrv, r.df
+    )
 
 
 def _skipped_share(a: Analytic) -> float | None:
@@ -727,6 +740,8 @@ class _Run:
             analytic_p_oversized=a.oversized,
             lags_used=a.lags_used,
             p_dist=a.p_dist,
+            lrv=a.lrv,
+            df=a.df,
             p_null=p_null,
             null_draws=null_info["n_draws"],
             null_mc_se=null_info.get("mc_se"),

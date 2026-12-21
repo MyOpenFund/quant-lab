@@ -98,6 +98,8 @@ __all__ = [
 
 SCHEMA = "quant-lab/study/v1"
 EVENT_METHODS = ("partial_spearman", "ols_hac", "pesaran_timmermann")
+LRV_METHODS_OF_TESTS = ("ols_hac", "fama_macbeth", "quantile_sorts")
+"""Methods whose analytic p rests on a long-run variance: ``lrv`` (default EWC) applies to them only."""
 PANEL_METHODS = ("fama_macbeth", "quantile_sorts")
 NO_CONTROL_METHODS = ("pesaran_timmermann", "quantile_sorts")
 """Methods with no way to partial out controls: a test using one must declare no control."""
@@ -285,6 +287,7 @@ class TestSpec(_Strict):
     selection: bool = False
     reference_selector: str | None = None
     sibling_of: str | None = None
+    lrv: Literal["ewc", "nw", "nw_legacy"] | None = None
     nw_lags: int | None = Field(default=None, ge=0)
     quantiles: int = Field(default=5, ge=2)
     overlapping: bool | None = None
@@ -307,6 +310,21 @@ class TestSpec(_Strict):
                 f"test {self.id!r}: {self.method} takes no controls (they would be ignored); "
                 "use a method that partials them out"
             )
+        if self.lrv is not None and self.method not in LRV_METHODS_OF_TESTS:
+            raise ValueError(
+                f"test {self.id!r}: lrv applies only to {', '.join(LRV_METHODS_OF_TESTS)}; remove it from {self.method}"
+            )
+        if (self.lrv or "ewc") != "nw_legacy":
+            if self.nw_lags is not None:
+                raise ValueError(
+                    f"test {self.id!r}: nw_lags applies only to lrv: nw_legacy; add `lrv: nw_legacy` to keep the "
+                    "phase 1 Newey-West method, or remove nw_lags (EWC chooses its cosine terms from the sample)"
+                )
+            if self.p_dist is not None and self.method in LRV_METHODS_OF_TESTS:
+                raise ValueError(
+                    f"test {self.id!r}: p_dist applies only to lrv: nw_legacy; EWC uses Student's t(nu) and NW "
+                    "fixed-b p-values"
+                )
         if self.method == "quantile_sorts" and self.overlapping is None:
             raise ValueError(f"test {self.id!r}: quantile_sorts needs overlapping: true or false")
         if len(set(self.controls)) != len(self.controls):
