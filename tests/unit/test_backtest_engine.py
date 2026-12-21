@@ -195,3 +195,43 @@ def test_identity_and_curves():
                                 "gross_exposure", "net_exposure"]  # fmt: skip
     assert eq["booking"].iloc[-1] == pytest.approx(eq["attribution"].iloc[-1])
     assert np.isfinite(eq["attribution_return"].iloc[1:]).all()
+
+
+def _two_class_world():
+    rng = np.random.default_rng(3)
+    w = World(("A", "B", "C", "D"), start=DAYS[0], end=DAYS[-1])
+    hist = CAL.sessions_in_range(date(2023, 11, 1), DAYS[-1])
+    for e in ("A", "B", "C", "D"):
+        p = 100.0
+        for d in hist:
+            p *= float(np.exp(rng.normal(0.0005, 0.02)))
+            w.price(e, d, p)
+    return w
+
+
+def _two_class_kinds():
+    base = {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}
+    return {
+        "stock": {**base, "cost_bp": 50.0, "entities": ["A", "B"]},
+        "etf": {**base, "cost_bp": 10.0, "entities": ["C", "D"]},
+    }
+
+
+def test_prepared_rerun_keeps_costs_classes_and_counts():
+    """A prepared rerun restores the entity classes (costs, market reader) and the tracker counts."""
+    w = _two_class_world()
+    d1 = date(2024, 1, 10)  # a late print, counted by the tracker
+    w.rows = [r for r in w.rows if not (r["entity"] == "C" and r["valid_date"] == d1)]
+    w.price("C", d1, 100.0, known=close_at(date(2024, 1, 12)), observed=close_at(d1))
+    s = w.sheet(
+        kinds=_two_class_kinds(),
+        signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 10, "skip": 0}}},
+        portfolio={"quantile": {"n": 2}, "weighting": "inverse_vol", "vol_lookback": 10},
+        evaluation={"lookahead_check": "off"},
+    )
+    full = run_backtest(s, w.catalog())
+    again = run_backtest(s, w.catalog(), options=RunOptions(prepared=full.prepared))
+    assert sum(r.cash_legs["costs"] for r in full.intervals) < 0
+    assert again.equity.equals(full.equity)
+    assert again.counters == full.counters and full.counters["late_prints"] == 1
+    assert all(again.targets[i] == full.targets[i] for i in full.targets)

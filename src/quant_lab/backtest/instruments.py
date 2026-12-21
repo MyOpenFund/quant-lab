@@ -169,6 +169,25 @@ class InstrumentBook:
     def class_of(self, entity: str) -> str | None:
         return self._class_of.get(entity)
 
+    def assignments(self) -> tuple[tuple[str, str], ...]:
+        """The (entity, class) assignments seen so far, in the order entities became known."""
+        return tuple(self._class_of.items())
+
+    def restore(self, pairs) -> None:
+        """Replay (entity, class) assignments recorded by an earlier run (a prepared rerun reads no rows)."""
+        for e, c in pairs:
+            if c not in self.classes:
+                raise QuantLabError(
+                    "prepared_mismatch", f"the prepared run assigns {e!r} to unknown class {c!r}"
+                )
+            have = self._class_of.get(e)
+            if have is None:
+                self._class_of[e] = c
+            elif have != c:
+                raise QuantLabError(
+                    "prepared_mismatch", f"the prepared run assigns {e!r} to {c!r} and {have!r}"
+                )
+
     def kind_of(self, entity: str) -> str | None:
         c = self._class_of.get(entity)
         return None if c is None else self.classes[c].kind

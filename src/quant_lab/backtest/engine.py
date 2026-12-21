@@ -69,11 +69,19 @@ class CloseEnd:
 
 @dataclass(frozen=True)
 class PreparedRun:
+    """The event stream of a run, per booking window, and what reading it left behind: the per-decision
+    universes, the entity classes assigned in each window (in known order) and the tracker counts of each
+    window. Windows ``0..n-1`` end at the decisions; the last entry of ``classes`` and ``counts`` belongs to
+    ``final`` (the booking after the last decision) when ``complete``."""
+
     data_fingerprint: str
     booking_hash: str
     intervals: tuple[tuple, ...]
     universes: tuple[tuple[str, ...], ...]
     final: tuple = ()
+    classes: tuple[tuple[tuple[str, str], ...], ...] = ()
+    counts: tuple[tuple[tuple[str, int], ...], ...] = ()
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -236,13 +244,32 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 if tr is not None:
                     interval_trades.append(tr)
 
+    window_classes: list[tuple[tuple[str, str], ...]] = []
+    window_counts: list[tuple[tuple[str, int], ...]] = []
+    tracker_counts: Counter = Counter()
+
+    def read_window(k: int, lo: datetime | None, hi: datetime) -> tuple:
+        """The items of booking window ``k`` (from the prepared run, or read and classified now), with the
+        window's class assignments and tracker counts applied."""
+        if prepared is not None:
+            items = prepared.intervals[k] if k < len(prepared.intervals) else prepared.final
+            book.restore(prepared.classes[k])
+            tracker_counts.update(dict(prepared.counts[k]))
+            return items
+        n_known, before = len(book.assignments()), Counter(tracker.counts)
+        items = _stream(tracker, root, cal, lo, hi, sheet.period.start, end_session)
+        window_classes.append(book.assignments()[n_known:])
+        delta = Counter(tracker.counts)
+        delta.subtract(before)
+        window_counts.append(tuple(sorted((c, v) for c, v in delta.items() if v)))
+        tracker_counts.update(dict(window_counts[-1]))
+        return items
+
     prev_t: datetime | None = None
     n = len(decisions_run)
     for d in decisions_run:
-        if prepared is not None:
-            items = prepared.intervals[d.index]
-        else:
-            items = _stream(tracker, root, cal, prev_t, d.at, sheet.period.start, end_session)
+        items = read_window(d.index, prev_t, d.at)
+        if prepared is None:
             stream_out.append(items)
         book_stream(items)
         if d.index > 0:
@@ -311,11 +338,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         prev_t = d.at
     # booking after the last decision, for the sessions of the period
     if opts.stop_after is None:
-        items = (
-            prepared.final
-            if prepared is not None
-            else _stream(tracker, root, cal, prev_t, root_at, sheet.period.start, end_session)
-        )
+        items = read_window(len(decisions_run), prev_t, root_at)
         book_stream(items, until_session=end_session)
         final_items = items
     else:
@@ -327,7 +350,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
 
     res.booking_curve = list(ledger.booking_curve)
     res.equity = _equity_frame(ledger, exposures, cash_returns, sheet.cash.initial_equity)
-    for src in (tracker.counts, ledger.counters, executor.counters):
+    for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     res.counters = dict(counters)
     disc = list(book.disclosures) + list(rule.disclosures)
@@ -343,8 +366,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     res.disclosures = disc
     res.ex_post_metadata = root.ex_post_metadata
     res.prepared = prepared or PreparedRun(
-        fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items)
-    )
+        fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items), tuple(window_classes),
+        tuple(window_counts), complete=opts.stop_after is None,
+    )  # fmt: skip
     return res
 
 
