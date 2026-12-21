@@ -1,4 +1,4 @@
-"""Whole-run properties (plan 2b-1, Task 10)."""
+"""Whole-run properties."""
 
 from __future__ import annotations
 
@@ -45,14 +45,26 @@ def test_double_run_equality():
 
 
 def test_renaming_entities_changes_nothing():
+    """An order-keeping rename gives the same run to the bit; a permuting rename (A -> ZF, ..., F -> ZA) the same
+    targets, and equity equal up to the order of float sums over entities (a few ulps)."""
     names = ["A", "B", "C", "D", "E", "F"]
-    new = {n: f"Z{n}" for n in names}
     w = random_world(names)
-    w2 = random_world([new[n] for n in names])
-    a, b = run_backtest(sheet(w), w.catalog()), run_backtest(sheet(w2), w2.catalog())
-    assert results_equal(a.equity, b.equity)
-    for i in a.targets:
-        assert {new[k]: v for k, v in a.targets[i].weights.items()} == b.targets[i].weights
+    a = run_backtest(sheet(w), w.catalog())
+    for new, exact in (({n: f"Z{n}" for n in names}, True),
+                       ({n: f"Z{chr(ord('F') - i)}" for i, n in enumerate(names)}, False)):  # fmt: skip
+        w2 = random_world([new[n] for n in names])
+        b = run_backtest(sheet(w2), w2.catalog())
+        for i in a.targets:
+            assert {new[k]: v for k, v in a.targets[i].weights.items()} == b.targets[i].weights
+        if exact:
+            assert results_equal(a.equity, b.equity)
+        else:
+            assert list(a.equity.columns) == list(b.equity.columns)
+            assert (a.equity["session"] == b.equity["session"]).all()
+            for c in a.equity.columns[1:]:
+                assert np.allclose(
+                    a.equity[c].to_numpy(float), b.equity[c].to_numpy(float), rtol=1e-12, atol=1e-14
+                )
 
 
 def messy_world(seed: int) -> World:
@@ -163,3 +175,46 @@ def test_prepared_replay_rerun_equals_the_run_on_a_messy_world():
     )
     _same_run(full, again)
     assert again.disclosures == full.disclosures and again.ex_post_metadata == full.ex_post_metadata
+
+
+def test_a_run_cut_at_decision_j_on_the_truncated_catalog_is_the_full_runs_prefix():
+    from quant_lab.backtest.engine import RunOptions
+
+    w = messy_world(1)
+    full = run_backtest(messy_sheet(w), w.catalog())
+    j = 5
+    t_j = full.decisions[j].at
+    cut = run_backtest(messy_sheet(w), w.catalog().truncated(t_j), options=RunOptions(stop_after=j))
+    assert {k: v for k, v in full.decision_equity.items() if k <= j} == cut.decision_equity
+    assert {k: v for k, v in full.targets.items() if k <= j} == cut.targets
+    for x, y in zip(full.intervals[:j], cut.intervals[:j], strict=True):
+        assert (x.cash_start, x.cash_end, x.cash_legs) == (y.cash_start, y.cash_end, y.cash_legs)
+        assert x.positions == y.positions and x.growths == y.growths and x.trades == y.trades
+    n = len(cut.booking_curve)
+    assert full.booking_curve[:n] == cut.booking_curve and cut.booking_curve[-1][0] <= t_j
+
+
+_HASHSEED_SCRIPT = """
+import sys
+sys.path[:0] = [{tests!r}, {prop!r}]
+from test_backtest_runs import random_world
+from quant_lab.backtest.engine import run_backtest
+w = random_world([f"N{{i:03d}}" for i in range(60)], 3)
+s = w.sheet(signal={{"model": {{"name": "momentum", "version": "1", "params": {{"lookback": 10, "skip": 0}}}}}},
+            portfolio={{"rank": {{}}}}, schedule={{"weekly": "wed"}}, evaluation={{"lookahead_check": "off"}})
+print(run_backtest(s, w.catalog()).journal[-1].hash)
+"""
+
+
+def test_the_journal_does_not_depend_on_the_hash_seed():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    here = Path(__file__).resolve().parent
+    code = _HASHSEED_SCRIPT.format(tests=str(here.parent), prop=str(here))
+    out = [subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed},
+                          capture_output=True, text=True, check=True).stdout.strip()
+           for seed in ("0", "1")]  # fmt: skip
+    assert len(out[0]) == 64 and out[0] == out[1]

@@ -11,13 +11,17 @@ the sessions of the period: rows dated after its last session are never read, so
 of the period's sessions known after ``period.end`` is classified against in-period marks and booked. The booking
 curve ends with a point at ``period.as_of`` (the last row of the equity frame books it), so what became known
 after the last close shows in the final equity. Every per-run structure is built from rows the root view can see.
+
+The universe is a booking read: the engine reads members in an untracked view at ``t_d`` (in a fresh run and
+in a prepared rerun alike), so it never shows in the decision's reads, which are the model's. The ledger
+identity is checked at every session close and at every decision.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from functools import cached_property
 from pathlib import Path
@@ -28,7 +32,14 @@ import pandas as pd
 
 from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.execution import Order, get_executor
-from quant_lab.backtest.instruments import Disclosure, InstrumentBook, MarkBatch, MarkTracker, NewMark
+from quant_lab.backtest.instruments import (
+    Disclosure,
+    FirstMark,
+    InstrumentBook,
+    MarkBatch,
+    MarkTracker,
+    NewMark,
+)
 from quant_lab.backtest.journal import JournalLine, build_journal
 from quant_lab.backtest.models import (
     InputServices,
@@ -101,6 +112,9 @@ class PreparedRun:
 
 @dataclass(frozen=True)
 class RunOptions:
+    """``out_dir``, ``lookahead`` and ``measure_cache`` are accepted and not used yet: a run discloses them
+    (``out_dir_ignored``, ``lookahead_not_run``, ``measure_cache_ignored``)."""
+
     out_dir: Path | None = None
     lookahead: bool | None = None
     inputs: InputServices | None = None
@@ -136,18 +150,11 @@ class BacktestResult:
 
     @cached_property
     def journal(self) -> list[JournalLine]:
-        """One journal line per decision, built on first access from the decision lines and intervals (a
-        rerun that never reads it, such as a replay, does not pay for it)."""
-        return build_journal(
-            sheet_hash=self.sheet_hash,
-            data_fingerprint=self.data_fingerprint,
-            decision_lines=self.decision_lines,
-            intervals=self.intervals,
-            predictions=self.predictions,
-            targets=self.targets,
-            fits=self.fits,
-            **self.journal_inputs,
-        )
+        """One journal line per decision, built on first access (a rerun that never reads it, such as a replay,
+        does not pay for it) from ``journal_inputs``: copies of the decision lines, intervals, predictions,
+        targets and fits taken when the run ended. Editing the result's fields, or ``dataclasses.replace``,
+        never changes the journal: it is the run's."""
+        return build_journal(**self.journal_inputs)
 
 
 def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
@@ -290,12 +297,6 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     counters: Counter = Counter()
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
     system_tables, price_tables = _table_sets(sheet, catalog)
-    res.journal_inputs = {
-        "model_name": sheet.signal.model.name,
-        "model_version": str(sheet.signal.model.version),
-        "system_tables": system_tables,
-        "price_tables": price_tables,
-    }
     exposures: list[tuple[date, float, float]] = []
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
@@ -303,6 +304,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     interval_cancels: list[tuple[str, str, datetime]] = []
     stream_out: list[tuple] = []
     universes: list[tuple[str, ...]] = []
+    newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
@@ -316,6 +318,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         for it in items:
             kind = type(it)
             if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
+                newest_mark[0] = it.known[-1]  # one instant per batch
                 ledger.apply_marks(it)
                 if on_marks is not None:
                     interval_trades.extend(on_marks(it, ledger))
@@ -343,11 +346,14 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                     for e in [e for e in names if e in pend] if pend else ():
                         if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
                             interval_cancels.append((e, "stale", it.at))
+                ledger.check_identity()
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()
                 exposures.append((it.session, gross, net))
             else:
                 ledger.apply(it)
+                if kind is NewMark or kind is FirstMark:
+                    newest_mark[0] = it.known_at
                 if kind is NewMark:
                     fill(it)
 
@@ -390,8 +396,8 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         v = root.at(d.at, track=True)  # unfilled orders are cancelled and counted when new orders are placed
         if prepared is not None:
             members = prepared.universes[d.index]
-        else:
-            members = booking_read(rule.members, v, d.session)
+        else:  # a booking read, untracked: the decision's reads are the model's
+            members = booking_read(rule.members, root.at(d.at), d.session)
             universes.append(members)
 
         # tradable: a mark, not delisted, not stale at the decision session
@@ -404,6 +410,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         equity = ledger.equity
         res.decision_equity[d.index] = equity
         skipped = None
+        replayed = False
         rng = np.random.default_rng([sheet.seed, DECISION_STREAM, d.index])
         ctx = make_context(v, d.at, universe, book, rng, inputs, state=ledger.state(d.at))
         every = sheet.signal.refit.every if sheet.signal.refit != "never" else None
@@ -422,6 +429,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                         f"the replay has no prediction for decision {d.index} ({d.at.isoformat()})",
                     )
                 pred = opts.replay[d.index]
+                replayed = True
             else:
                 pred = mdl.predict(ctx)
             pred = validate_prediction(pred, universe)
@@ -465,6 +473,8 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 "view_as_of": v.as_of,
                 "universe": universe,
                 "held": ctx.state.weights,
+                "replayed": replayed,
+                "mark_known_at": newest_mark[0],
             }
         )
         if opts.progress is not None:
@@ -489,7 +499,6 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     res.equity = _equity_frame(ledger, exposures, cash_returns, sheet.cash.initial_equity)
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
-    res.counters = dict(counters)
     disc = list(book.disclosures) + list(rule_disclosures)
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
@@ -497,7 +506,12 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                                counters["delistings"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
-    if counters.get("cash_rate_missing_days"):
+    if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design
+        days = counters.pop("cash_rate_missing_days", 0)
+        counters["no_cash_rate_days"] = days
+        disc.append(Disclosure("no_cash_rate", "the sheet declares no cash rate: cash earned nothing and "
+                               "negative cash paid the financing spread only", days))  # fmt: skip
+    elif counters.get("cash_rate_missing_days"):
         disc.append(Disclosure("cash_rate_missing", f"{counters['cash_rate_missing_days']} day(s) without a known "
                                "cash rate earned nothing", counters["cash_rate_missing_days"]))  # fmt: skip
     if counters.get("skipped_equity_depleted"):
@@ -507,9 +521,18 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         disc.append(Disclosure("universe_too_small", f"{counters['skipped_universe_too_small']} decision(s) skipped "
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
                                counters["skipped_universe_too_small"]))  # fmt: skip
+    lookahead = opts.lookahead if opts.lookahead is not None else sheet.evaluation.lookahead_check == "on"
+    if lookahead:
+        disc.append(Disclosure("lookahead_not_run", "look-ahead test not run in this version"))
+    if opts.out_dir is not None:
+        disc.append(Disclosure("out_dir_ignored", "out_dir is not used in this version: nothing was written"))
+    if not opts.measure_cache:
+        disc.append(Disclosure("measure_cache_ignored", "measure_cache is not used in this version"))
     res.disclosures = disc
+    res.counters = dict(counters)
     ex_post = list(prepared.booking_ex_post) if prepared is not None else []
     res.ex_post_metadata = ex_post + [x for x in root.ex_post_metadata if x not in ex_post]
+    res.journal_inputs = _journal_inputs(res, sheet, system_tables, price_tables)
     res.prepared = prepared or PreparedRun(
         fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items), tuple(window_classes),
         tuple(window_counts), complete=opts.stop_after is None, root_at=root_at,
@@ -517,6 +540,35 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         booking_ex_post=tuple(booking_ex_post),
     )  # fmt: skip
     return res
+
+
+def _journal_inputs(res: BacktestResult, sheet, system_tables, price_tables) -> dict[str, Any]:
+    """Copies of what the journal is built from, taken when the run ends (see ``BacktestResult.journal``)."""
+
+    def frozen_line(dl: dict) -> dict:
+        return dict(dl, tree_log=tuple(dl["tree_log"]), held=dict(dl["held"]), universe=tuple(dl["universe"]))
+
+    def frozen_pred(p: Prediction) -> Prediction:
+        def c(m):
+            return None if m is None else dict(m)
+
+        return replace(
+            p, scores=dict(p.scores), expected_return=c(p.expected_return), uncertainty=c(p.uncertainty)
+        )
+
+    return {
+        "sheet_hash": res.sheet_hash,
+        "data_fingerprint": res.data_fingerprint,
+        "decision_lines": tuple(frozen_line(dl) for dl in res.decision_lines),
+        "intervals": tuple(rec.snapshot() for rec in res.intervals),
+        "predictions": {k: frozen_pred(p) for k, p in res.predictions.items()},
+        "targets": {k: Target(dict(t.weights), t.cash) for k, t in res.targets.items()},
+        "fits": dict(res.fits),
+        "model_name": sheet.signal.model.name,
+        "model_version": str(sheet.signal.model.version),
+        "system_tables": system_tables,
+        "price_tables": price_tables,
+    }
 
 
 def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd.DataFrame:

@@ -1,5 +1,5 @@
 """One cash ledger: positions, marks and corrections, grown late entries, interest, borrow, financing, costs,
-delisting, and two curves (plan 2b-1, Task 6).
+delisting, and two curves.
 
 Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) and units ``u = V / L``.
 
@@ -14,15 +14,17 @@ Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) a
 - Delisting: ``cash += V (1 + exit_return(V))``, ``V = 0``; the entity is provisional and its next mark books
   the reversal ``V_exit R - V_exit (1 + exit_return)``.
 
-A separate tally ``E`` adds every P&L entry; ``check_identity`` requires ``|cash + sum V - E| <= 1e-10
-max(1, |E|)``. Entity codes are assigned at their first mark, in the order entities become known.
+A separate tally ``E`` adds every P&L entry; ``check_identity`` requires ``|cash + sum V - E| <=
+IDENTITY_TOL max(1, |E|)``. A trade that leaves less than ``CLOSE_DUST_REL`` of the larger of the position
+and the trade is a close (the position goes to exactly zero). Entity codes are assigned at their first mark, in the order entities become known.
 
 Storage: values, levels and marks are arrays by entity code; the booked level history and the ``V_after``
 history are session x entity arrays (NaN where nothing is booked) that grow by doubling. ``apply_marks`` books
 a ``MarkBatch`` with array arithmetic and equals applying its marks one by one, to the bit: every element is
 computed by the same floating-point operations, and the P&L tally and attribution add the batch's entries in
 order. A delisted (provisional) entity in a batch goes through the one-by-one path, in its place. Interval
-records keep the raw operations and expand positions, steps and growths on first access.
+records keep the raw operations and expand positions, steps and growths on first access; a position is
+listed when it is held at the start or the end of the interval or has a step (the growths list every mark).
 """
 
 from __future__ import annotations
@@ -49,7 +51,15 @@ from quant_lab.backtest.instruments import (
 )
 from quant_lab.errors import QuantLabError
 
-__all__ = ["CashTerms", "IntervalRecord", "Ledger", "PortfolioState", "TradeBooking"]
+__all__ = ["CLOSE_DUST_REL", "IDENTITY_TOL", "CashTerms", "IntervalRecord", "Ledger", "PortfolioState",
+           "TradeBooking"]  # fmt: skip
+
+# |cash + sum V - P&L tally| <= IDENTITY_TOL max(1, |tally|) [OURS: 1e-10 as the journal's recompute; the scale
+# max(1, |E|) makes it relative for large books]
+IDENTITY_TOL = 1e-10
+# a trade leaving |V + tau| <= CLOSE_DUST_REL max(|V|, |tau|) closes the position exactly [OURS: float dust of
+# a full close is about 1e-16 relative]
+CLOSE_DUST_REL = 1e-12
 
 LEGS = ("interest", "financing", "borrow", "costs", "segment_deltas", "delisting", "reversals")
 
@@ -119,28 +129,28 @@ class IntervalRecord:
                 for i, v, s, r in zip(codes.tolist(), before.tolist(), batch.sessions, batch.growth.tolist(),
                                       strict=True):  # fmt: skip
                     steps = touch(i, v)
-                    growths.setdefault(names[i], []).append([s, r])
+                    growths.setdefault(names[i], []).append((s, r))
                     if v != 0.0:
-                        steps.append(["g", r])
+                        steps.append(("g", r))
             elif kind == "m":
                 _, i, v, s, r = op
                 steps = touch(i, v)
-                growths.setdefault(names[i], []).append([s, r])
+                growths.setdefault(names[i], []).append((s, r))
                 if v != 0.0:
-                    steps.append(["g", r])
+                    steps.append(("g", r))
             elif kind == "T":  # fills at one instant: codes, values before, trade values
                 _, codes, before, taus = op
                 for i, v, x in zip(codes.tolist(), before.tolist(), taus.tolist(), strict=True):
                     steps = touch(i, v)
                     if x:
-                        steps.append(["t", x])
+                        steps.append(("t", x))
             elif kind == "touch":
                 touch(op[1], op[2])
             else:  # t, c, d: (kind, code, start, x)
                 _, i, start, x = op
                 steps = touch(i, start)
                 if kind == "d" or x:
-                    steps.append([kind, x])
+                    steps.append((kind, x))
         end = self._end if self._end is not None else np.zeros(0)
         for i in np.flatnonzero(end).tolist():  # holdings without a step are listed too
             e = names[i]
@@ -150,8 +160,21 @@ class IntervalRecord:
         for e, pos in positions.items():
             i = code.get(e)
             pos["end"] = float(end[i]) if i is not None else 0.0
+        # touched by a mark only, never held: the growths carry it
+        positions = {e: p for e, p in positions.items() if p["steps"] or p["start"] != 0.0 or p["end"] != 0.0}
         self._expanded = (positions, growths)
         return self._expanded
+
+    def snapshot(self) -> IntervalRecord:
+        """A copy whose public fields (legs, trades, cancellations) and expansion are its own, so later edits
+        of this record never reach it (the raw operations are shared: nothing writes them once taken)."""
+        out = IntervalRecord(self.cash_start, self._names)
+        out.cash_end = self.cash_end
+        out.cash_legs = dict(self.cash_legs)
+        out.trades = list(self.trades)
+        out.cancelled = list(self.cancelled)
+        out._ops, out._end = self._ops, self._end
+        return out
 
     @property
     def positions(self) -> dict[str, dict]:
@@ -267,7 +290,7 @@ class Ledger:
 
     def check_identity(self) -> None:
         e = self._tally
-        if not (np.isfinite(e) and np.isfinite(self.equity)) or abs(self.equity - e) > 1e-10 * max(
+        if not (np.isfinite(e) and np.isfinite(self.equity)) or abs(self.equity - e) > IDENTITY_TOL * max(
             1.0, abs(e)
         ):
             raise QuantLabError(
@@ -518,7 +541,7 @@ class Ledger:
         tau = float(units) * float(self._L[i])
         cost = abs(tau) * (cost_bp or 0.0) / 1e4
         before = float(self._V[i])
-        if before and abs(before + tau) <= 1e-12 * max(abs(before), abs(tau)):
+        if before and abs(before + tau) <= CLOSE_DUST_REL * max(abs(before), abs(tau)):
             tau = -before  # a close through float dust is a close
             cost = abs(tau) * (cost_bp or 0.0) / 1e4
         self.cash -= tau + cost
@@ -540,7 +563,9 @@ class Ledger:
         tau = np.asarray(units, dtype=float) * self._L[codes]
         cost = np.abs(tau) * cost_bp / 1e4
         before = self._V[codes]
-        dust = (before != 0.0) & (np.abs(before + tau) <= 1e-12 * np.maximum(np.abs(before), np.abs(tau)))
+        dust = (before != 0.0) & (
+            np.abs(before + tau) <= CLOSE_DUST_REL * np.maximum(np.abs(before), np.abs(tau))
+        )
         if dust.any():  # a close through float dust is a close
             tau = np.where(dust, -before, tau)
             cost = np.where(dust, np.abs(tau) * cost_bp / 1e4, cost)

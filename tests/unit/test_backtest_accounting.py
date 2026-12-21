@@ -178,7 +178,7 @@ def test_interval_records_steps():
     rec = led.take_interval()
     pos = rec.positions["A"]
     assert pos["start"] == pytest.approx(100.0) and pos["end"] == pytest.approx(99.0)
-    assert [k for k, _ in pos["steps"]] == ["g", "t"] and rec.growths["A"] == [[S[1], 1.1]]
+    assert [k for k, _ in pos["steps"]] == ["g", "t"] and rec.growths["A"] == [(S[1], 1.1)]
 
 
 # ---------------------------------------------------------------- Task 6 review fixes

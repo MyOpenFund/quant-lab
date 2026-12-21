@@ -1,4 +1,4 @@
-"""The hash-chained journal and its check without data (plan 2b-1, Task 11)."""
+"""The hash-chained journal and its check without data."""
 
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ from quant_lab.sources.registry import Catalog
 CAL = TradingCalendar("XNYS")
 DAYS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 3, 29))
 HIST = CAL.sessions_in_range(date(2023, 11, 1), DAYS[-1])
-CHECKS = ("chain", "monotone_decisions", "fills_after_decisions", "weights_reconcile", "positions_recompute",
-          "cash_recomputes", "equity_recomputes", "last_hash_bound")  # fmt: skip
+CHECKS = ("chain", "monotone_decisions", "reads_before_decision", "universe_and_prediction", "fills_after_decisions",
+          "weights_reconcile", "positions_recompute", "cash_recomputes", "equity_recomputes", "last_hash_bound")  # fmt: skip
 
 
 class _NoParams(__import__("pydantic").BaseModel):
@@ -305,9 +305,8 @@ def test_fill_at_or_before_its_decision_breaks_fills(messy):
     i = next(k for k, x in enumerate(lines) if x.trades)
     lines[i].trades[0].fill_at = lines[i].t_d
     c = check_journal_lines(rehash(lines))
-    assert (
-        not c.checks["fills_after_decisions"].ok and f"line {i}" in c.checks["fills_after_decisions"].detail
-    )
+    assert f"line {i}: trade on" in c.checks["fills_after_decisions"].detail
+    assert "not after the decision" in c.checks["fills_after_decisions"].detail
     lines = _copy(messy.journal)
     lines[i].trades[0].observed_at = lines[i].t_d - timedelta(hours=1)
     assert not check_journal_lines(rehash(lines)).checks["fills_after_decisions"].ok
@@ -396,3 +395,548 @@ def test_unfilled_orders_are_journaled_as_cancelled():
     lines = run_backtest(s, w.catalog()).journal
     assert [(c.entity, c.reason, c.at) for c in lines[0].cancelled] == [("A", "unfilled", lines[1].t_d)]
     assert check_journal_lines(lines).ok
+
+
+# --- review fixes ---------------------------------------------------------------------------------------------
+
+from dataclasses import replace as dc_replace
+
+from quant_lab.backtest import parse_sheet
+from quant_lab.backtest.engine import RunOptions
+from quant_lab.backtest.journal import (
+    TOP_N,
+    VALUE_TOL,
+    WEIGHTS_TOL,
+    _reads,
+    build_journal,
+    prediction_summary,
+)
+from quant_lab.backtest.universe import members_hash
+from quant_lab.pit.view import AccessRecord
+
+
+def _const_sheet(w: World, **over):
+    d = {
+        "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+        "portfolio": {"score": {}, "long_only": True},
+        "evaluation": {"lookahead_check": "off"},
+    }
+    d.update(over)
+    return w.sheet(**d)
+
+
+def _members_world() -> World:
+    rng = np.random.default_rng(5)
+    w = World(("A", "B", "C"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B", "C"):
+        p = 100.0
+        for d in HIST:
+            p *= float(np.exp(rng.normal(0.0005, 0.02)))
+            w.price(e, d, p)
+        w.member(e, date(2023, 11, 1), 1.0)
+    w.member("C", date(2024, 2, 5), 0.0)
+    return w
+
+
+def _members_sheet(w: World):
+    return w.sheet(
+        signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 10, "skip": 0}}},
+        portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}},
+        universe={"members": {"source": "mkt", "series_id": "members"}},
+        evaluation={"lookahead_check": "off"},
+    )
+
+
+def test_prepared_rerun_journal_equals_the_fresh_one_on_a_members_universe():
+    w = _members_world()
+    s, cat = _members_sheet(w), w.catalog()
+    fresh = run_backtest(s, cat)
+    again = run_backtest(s, cat, options=RunOptions(prepared=fresh.prepared))
+    assert [x.hash for x in again.journal] == [x.hash for x in fresh.journal]
+    # the universe is a booking read: the members table is never among the decision's reads
+    assert all(r.args[:2] != ("mkt", "members") for dl in fresh.decision_lines for r in dl["tree_log"])
+    assert fresh.journal[8].universe.entities == ["A", "B"]
+
+
+def test_replayed_lines_say_so(messy):
+    w = _messy_world()
+    again = run_backtest(_messy_sheet(w), w.catalog(),
+                         options=RunOptions(replay=messy.predictions, prepared=messy.prepared))  # fmt: skip
+    assert not any(x.replayed for x in messy.journal)
+    assert all(x.replayed for x in again.journal if x.skipped is None)
+    assert check_journal_lines(again.journal).ok
+    a, b = messy.journal[1], again.journal[1]
+    assert a.prediction == b.prediction and a.access_fingerprint != b.access_fingerprint
+    assert a.model_copy(update={"replayed": True}).model_dump(exclude={"hash", "prev_hash", "access_fingerprint",
+        "max_known_at", "newest_price_age_hours"}) == b.model_dump(exclude={"hash", "prev_hash",
+        "access_fingerprint", "max_known_at", "newest_price_age_hours"})  # fmt: skip
+
+
+def _detail(lines, check):
+    c = check_journal_lines(lines)
+    assert c.checks["chain"].ok, c.checks["chain"].detail
+    return c.checks[check].detail
+
+
+def _held_line(lines):
+    return next(
+        i for i, x in enumerate(lines) if any(s[0] == "g" for p in x.positions.values() for s in p.steps)
+    )
+
+
+def test_growth_steps_must_be_booked_growths(messy):
+    lines = _copy(messy.journal)
+    i = _held_line(lines)
+    e = next(e for e, p in lines[i].positions.items() if any(s[0] == "g" for s in p.steps))
+    lines[i].growths[e] = [(d, r * 1.01) for d, r in lines[i].growths[e]]
+    assert f"line {i}: {e!r} has growth steps" in _detail(rehash(lines), "positions_recompute")
+
+
+def _delisting_world() -> World:
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for d in DAYS:
+            if e == "B" and d > date(2024, 2, 1):
+                continue
+            w.price(e, d, 100.0)
+    return w
+
+
+def test_delisting_world_checks_and_its_step_matches_the_running_value():
+    lines = run_backtest(_const_sheet(_delisting_world()), _delisting_world().catalog()).journal
+    assert check_journal_lines(lines).ok
+    i, e, j = next((i, e, j) for i, x in enumerate(lines) for e, p in x.positions.items()
+                   for j, s in enumerate(p.steps) if s[0] == "d")  # fmt: skip
+    edited = _copy(lines)
+    p = edited[i].positions[e]
+    p.steps[j] = ("d", p.steps[j][1] * 1.5)
+    assert f"line {i}: {e!r} is delisted at" in _detail(rehash(edited), "positions_recompute")
+
+
+@pytest.mark.parametrize("field", ["gross", "net"])
+def test_edited_exposure_breaks_weights(messy, field):
+    lines = _copy(messy.journal)
+    setattr(lines[2].exposure, field, getattr(lines[2].exposure, field) + 1e-6)
+    assert "line 2: exposure recomputes" in _detail(rehash(lines), "weights_reconcile")
+
+
+def test_edited_turnover_breaks_weights(messy):
+    lines = _copy(messy.journal)
+    lines[2].turnover += 1e-6
+    assert "line 2: turnover recomputes" in _detail(rehash(lines), "weights_reconcile")
+
+
+def test_universe_count_and_hash_match_the_names(messy):
+    lines = _copy(messy.journal)
+    lines[1].universe.count += 1
+    lines[2].universe.entities = ["A", "Z"]
+    d = _detail(rehash(lines), "universe_and_prediction")
+    assert "line 1: universe count" in d and "line 2: universe hash" in d
+
+
+def test_target_outside_the_listed_universe_breaks_weights(messy):
+    lines = _copy(messy.journal)
+    w = lines[1].target.weights
+    e = next(iter(w))
+    w["ZZZ"] = w.pop(e)
+    assert "line 1: target weights outside the universe: ['ZZZ']" in _detail(
+        rehash(lines), "weights_reconcile"
+    )
+
+
+def test_reads_after_the_decision_are_refused(messy):
+    lines = _copy(messy.journal)
+    lines[1].max_known_at["mkt"] = lines[1].t_d + timedelta(seconds=1)
+    lines[2].system_knowledge_reads = ["b:x", "a:y"]
+    lines[3].mark_age_hours = -1.0
+    d = _detail(rehash(lines), "reads_before_decision")
+    assert "line 1: source 'mkt'" in d and "line 2: system-knowledge" in d and "line 3: mark_age_hours" in d
+
+
+def test_unknown_cash_leg_and_negative_cost_break_cash(messy):
+    lines = _copy(messy.journal)
+    lines[1].cash.legs["bonus"] = 0.0
+    i = next(k for k, x in enumerate(lines) if x.trades)
+    lines[i].trades[0].cost = -lines[i].trades[0].cost
+    d = _detail(rehash(lines), "cash_recomputes")
+    assert "line 1: unknown cash legs ['bonus']" in d and f"line {i}: trade on" in d and "negative cost" in d
+
+
+def test_trade_session_and_cancellation_out_of_their_interval(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines) if x.trades)
+    lines[i].trades[0].session = lines[i].t_d.date() - timedelta(days=10)
+    assert f"line {i}: trade on" in _detail(rehash(lines), "fills_after_decisions")
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for d in DAYS:
+            if e == "A" and date(2024, 1, 3) <= d <= date(2024, 1, 9):
+                w.price(e, d, 100.0, known=close_at(date(2024, 1, 10)), observed=close_at(d))
+            else:
+                w.price(e, d, 100.0)
+    lines = _copy(run_backtest(_const_sheet(w), w.catalog()).journal)
+    assert lines[0].cancelled[0].reason == "unfilled"
+    lines[0].cancelled[0].at = lines[0].t_d
+    assert "line 0: unfilled cancellation of 'A'" in _detail(rehash(lines), "fills_after_decisions")
+
+
+def test_prediction_counts_are_consistent(messy):
+    lines = _copy(messy.journal)
+    lines[1].prediction.nan_count = lines[1].prediction.count + 1
+    lines[2].prediction.count = 0
+    d = _detail(rehash(lines), "universe_and_prediction")
+    assert "line 1: prediction NaN count" in d and "line 2:" in d
+
+
+def test_first_line_after_the_genesis_is_decision_zero(messy):
+    x = messy.journal[0].model_copy(deep=True)
+    x.decision_id = 7
+    x.hash = line_hash(x)
+    c = check_journal_lines([x], genesis=x.prev_hash)
+    assert c.checks["chain"].ok and not c.checks["monotone_decisions"].ok
+    assert check_journal_lines([x]).checks["monotone_decisions"].ok
+
+
+def test_a_large_book_with_little_cash_checks():
+    """Flat prices, 1e9 of equity in 7 names: cash ends near zero after large trades and its recompute error
+    scales on the amounts moved, not on the cash left."""
+    names = tuple(f"E{i}" for i in range(7))
+    w = World(names, start=DAYS[0], end=DAYS[-1])
+    for e in names:
+        for d in DAYS:
+            w.price(e, d, 100.0)
+    d = _const_sheet(w).model_dump(mode="json", by_alias=True)
+    d["cash"]["initial_equity"] = 1e9
+    lines = run_backtest(parse_sheet(d), w.catalog()).journal
+    assert abs(lines[1].cash.end) < 1.0 < abs(lines[1].equity_end)
+    c = check_journal_lines(lines)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+def test_mark_age_is_the_booking_side_age():
+    """Closes known two hours after the close: at a Tuesday 16:00 decision the newest mark booked is
+    Monday's, known at Monday 18:00, 22 hours earlier; a constant model reads no price."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for d in DAYS:
+            w.price(e, d, 100.0, known=close_at(d) + timedelta(hours=2), observed=close_at(d))
+    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    x = lines[1]
+    assert x.t_d.weekday() == 1 and x.newest_price_age_hours is None
+    assert x.mark_age_hours == 22.0
+
+
+# --- mutants: one test per check branch ---------------------------------------------------------------------
+
+
+def test_every_prev_hash_is_linked(messy):
+    lines = _copy(messy.journal)
+    lines[3].prev_hash = "0" * 64
+    lines[3].hash = line_hash(lines[3])
+    d = check_journal_lines(lines).checks["chain"].detail
+    assert "line 3: prev_hash does not match the previous line's hash" in d
+
+
+def test_lines_are_written_with_sorted_keys(messy, tmp_path):
+    import json
+
+    write_journal(messy.journal[:3], tmp_path / "j.jsonl")
+    for raw in (tmp_path / "j.jsonl").read_text(encoding="utf-8").splitlines():
+        assert raw == json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def test_fill_after_the_next_decision_breaks_fills(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines[:-1]) if x.trades)
+    lines[i].trades[0].fill_at = lines[i + 1].t_d + timedelta(seconds=1)
+    assert f"line {i}: trade on" in _detail(rehash(lines), "fills_after_decisions")
+    assert "after the next decision" in _detail(rehash(lines), "fills_after_decisions")
+
+
+def test_trade_of_another_decision_breaks_fills(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines) if x.trades)
+    lines[i].trades[0].decision = 99
+    assert "belongs to decision 99" in _detail(rehash(lines), "fills_after_decisions")
+
+
+def test_view_not_at_the_decision_breaks_monotone(messy):
+    lines = _copy(messy.journal)
+    lines[2].view_as_of -= timedelta(seconds=1)
+    assert "line 2: the decision view" in _detail(rehash(lines), "monotone_decisions")
+
+
+def test_skipped_decision_id_breaks_monotone(messy):
+    lines = _copy(messy.journal)
+    for x in lines[3:]:
+        x.decision_id += 1
+    d = _detail(rehash(lines), "monotone_decisions")
+    assert "line 3:" in d and "line 4:" not in d
+
+
+def test_no_target_on_an_unskipped_decision_breaks_weights(messy):
+    lines = _copy(messy.journal)
+    lines[2].target = None
+    assert "line 2: no target" in _detail(rehash(lines), "weights_reconcile")
+
+
+def test_start_differs_from_the_previous_end(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines) if k and any(p.start for p in x.positions.values()))
+    p = next(p for p in lines[i].positions.values() if p.start)
+    p.start += 1e-3
+    p.end += 1e-3 if not any(s[0] == "g" for s in p.steps) else 0.0
+    assert f"line {i}:" in _detail(rehash(lines), "positions_recompute")
+    assert "starts at" in _detail(rehash(lines), "positions_recompute")
+
+
+def test_cash_start_differs_from_the_previous_end(messy):
+    lines = _copy(messy.journal)
+    lines[3].cash.start += 1e-3
+    assert "line 3: cash start differs" in _detail(rehash(lines), "cash_recomputes")
+
+
+def test_trade_value_differs_from_its_step(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines) if x.trades)
+    lines[i].trades[0].value += 1e-3
+    assert f"line {i}: trades on" in _detail(rehash(lines), "cash_recomputes")
+
+
+def test_costs_leg_differs_from_the_trade_costs(messy):
+    lines = _copy(messy.journal)
+    i = next(k for k, x in enumerate(lines) if x.trades)
+    lines[i].cash.legs["costs"] -= 1e-3
+    assert f"line {i}: trade costs" in _detail(rehash(lines), "cash_recomputes")
+
+
+def test_equity_end_differs_from_the_sum(messy):
+    lines = _copy(messy.journal)
+    lines[-1].equity_end += 1e-3
+    d = _detail(rehash(lines), "equity_recomputes")
+    assert f"line {len(lines) - 1}: positions and cash sum to" in d
+
+
+def test_next_equity_link_alone(messy):
+    lines = _copy(messy.journal)
+    lines[5].equity_at_decision += 1e-3
+    d = _detail(rehash(lines), "equity_recomputes")
+    assert "line 4: equity_end" in d and "next decision's equity" in d
+
+
+def test_weights_tolerance_is_tight(messy):
+    assert WEIGHTS_TOL == 1e-12
+    lines = _copy(messy.journal)
+    lines[1].target.cash += 1e-11
+    assert "line 1: weights and cash" in _detail(rehash(lines), "weights_reconcile")
+    lines = _copy(messy.journal)
+    lines[1].target.cash += 1e-13
+    assert "line 1: weights and cash" not in _detail(rehash(lines), "weights_reconcile")
+
+
+def test_value_tolerance_is_tight(messy):
+    lines = _copy(messy.journal)
+    lines[-1].equity_end += 100 * VALUE_TOL * abs(lines[-1].equity_end)
+    assert not check_journal_lines(rehash(lines)).checks["equity_recomputes"].ok
+
+
+def test_swapped_lines_break_chain_and_order(messy):
+    lines = _copy(messy.journal)
+    lines[2], lines[3] = lines[3], lines[2]
+    c = check_journal_lines(lines)
+    assert not c.checks["chain"].ok and not c.checks["monotone_decisions"].ok
+
+
+def test_depleted_and_too_small_worlds_check():
+    w = World(("A",), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, 100.0 if i < 10 else 1.0)
+    lines = run_backtest(_const_sheet(w, portfolio={"score": {}, "long_only": True, "gross": 3.0}),
+                         w.catalog()).journal  # fmt: skip
+    assert lines[-1].skipped == "equity_depleted" and lines[-1].target.weights == {}
+    assert check_journal_lines(lines).ok
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for d in DAYS:
+            w.price(e, d, 100.0)
+    lines = run_backtest(_const_sheet(w, universe={"static": {"entities": ["A", "B"]}, "min_size": 3}),
+                         w.catalog()).journal  # fmt: skip
+    assert all(x.skipped == "universe_too_small" and x.target is None for x in lines)
+    assert check_journal_lines(lines).ok
+
+
+def test_turnover_exposure_and_hash_values(messy):
+    first, second = messy.journal[0], messy.journal[1]
+    w = first.target.weights
+    assert first.exposure.gross == pytest.approx(sum(abs(v) for v in w.values()))
+    assert first.exposure.net == pytest.approx(sum(w.values()))
+    assert first.turnover == pytest.approx(first.exposure.gross)  # nothing held before decision 0
+    held = {e: p.start / second.equity_at_decision for e, p in second.positions.items()}
+    w2 = second.target.weights
+    assert second.turnover == pytest.approx(
+        sum(abs(w2.get(e, 0.0) - held.get(e, 0.0)) for e in set(w2) | set(held))
+    )
+    assert second.turnover != pytest.approx(second.exposure.gross)
+    assert not second.refit and second.state_fingerprint == first.state_fingerprint
+    assert first.universe.hash == members_hash(first.universe.entities)
+    import hashlib
+    import json
+
+    pairs = sorted([e, float(s)] for e, s in messy.predictions[1].scores.items())
+    text = json.dumps(pairs, separators=(",", ":"))
+    assert second.prediction.hash == hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_access_fingerprint_covers_method_args_items_and_clock():
+    t = datetime(2024, 1, 5, tzinfo=UTC)
+    base = AccessRecord("series", ("mkt", "close"), 3, t)
+    variants = [base, AccessRecord("panel", ("mkt", "close"), 3, t), AccessRecord("series", ("mkt", "other"), 3, t),
+                AccessRecord("series", ("mkt", "close"), 4, t),
+                AccessRecord("series", ("mkt", "close"), 3, t - timedelta(seconds=1))]  # fmt: skip
+    fps = {_reads([r], t, frozenset(), frozenset())[2] for r in variants}
+    assert len(fps) == len(variants)
+
+
+def test_price_age_counts_only_price_tables():
+    t = datetime(2024, 1, 5, 21, tzinfo=UTC)
+    log = [AccessRecord("series", ("mkt", "close"), 3, t - timedelta(hours=2)),
+           AccessRecord("series", ("mkt", "volume"), 3, t - timedelta(hours=1))]  # fmt: skip
+    top, _, _, age = _reads(log, t, frozenset(), frozenset({("mkt", "close")}))
+    assert age == 2.0 and top["mkt"] == t - timedelta(hours=1)
+
+
+def test_unknown_read_argument_is_refused():
+    t = datetime(2024, 1, 5, tzinfo=UTC)
+    with pytest.raises(QuantLabError, match="journal_unhashable_read"):
+        _reads([AccessRecord("series", ("mkt", object()), 3, t)], t, frozenset(), frozenset())
+
+
+def test_universe_of_exactly_the_limit_is_listed():
+    names = tuple(f"E{i:03d}" for i in range(ENTITY_LISTING_MAX))
+    days = DAYS[:3]
+    w = World(names, start=days[0], end=days[-1])
+    for e in names:
+        for d in days:
+            w.price(e, d, 100.0)
+    line = run_backtest(_const_sheet(w), w.catalog()).journal[0]
+    assert line.universe.count == ENTITY_LISTING_MAX and line.universe.entities == list(names)
+
+
+@pytest.mark.parametrize("kind", ["level", "returns"])
+def test_price_age_reads_level_and_return_tables(kind):
+    """Rows known an hour after the close: momentum at a Tuesday 16:00 decision reads Monday's row, 23 hours
+    old, whether the class is a level or a return series."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    rng = np.random.default_rng(2)
+    for e in ("A", "B"):
+        v = 100.0
+        for d in HIST:
+            r = float(rng.normal(0.0, 0.01))
+            v *= 1.0 + r
+            add = w.level if kind == "level" else w.ret
+            add(
+                e,
+                d,
+                v if kind == "level" else r,
+                known=close_at(d) + timedelta(hours=1),
+                observed=close_at(d),
+            )
+    cls = {"kind": "index" if kind == "level" else "return", "source": "mkt", "currency": "USD", kind: kind}
+    s = w.sheet(kinds={"x": cls}, signal={"model": {"name": "momentum", "version": "1",
+                "params": {"lookback": 5, "skip": 0}}}, evaluation={"lookahead_check": "off"},
+                portfolio={"score": {}, "long_only": True})  # fmt: skip
+    x = run_backtest(s, w.catalog()).journal[1]
+    assert x.t_d.weekday() == 1 and x.newest_price_age_hours == 23.0 and x.mark_age_hours == 23.0
+
+
+def test_stale_and_end_of_run_cancellations_are_journaled():
+    """A's prints stop after Jan 2: decision 1's order on A is cancelled as stale at the Jan 10 close; a run
+    cut after decision 2 cancels what is pending at its end."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for d in DAYS:
+            if e == "A" and d > date(2024, 1, 2):
+                continue
+            w.price(e, d, 100.0)
+    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    stale = [(c.entity, c.reason, c.at) for c in lines[1].cancelled]
+    assert ("A", "stale", close_at(date(2024, 1, 10))) in stale
+    assert check_journal_lines(lines).ok
+    w = _messy_world()
+    cut = run_backtest(_messy_sheet(w), w.catalog(), options=RunOptions(stop_after=2)).journal
+    ends = cut[-1].cancelled
+    assert ends and {c.reason for c in ends} == {"end_of_run"} and all(c.at == cut[-1].t_d for c in ends)
+    assert check_journal_lines(cut).ok
+
+
+def test_the_journal_is_a_snapshot_of_the_run(messy):
+    """Editing the result after the run, or replacing its fields, never changes its journal."""
+    w = _messy_world()
+    res = run_backtest(_messy_sheet(w), w.catalog())
+    hashes = [x.hash for x in messy.journal]
+    res.targets[1].weights.clear()
+    res.decision_lines[2]["equity"] = 0.0
+    res.decision_lines[2]["held"].clear()
+    res.intervals[1].trades.clear()
+    res.intervals[1].cash_legs["costs"] = 5.0
+    next(iter(res.intervals[2].positions.values()))["steps"].clear()
+    res.predictions[3].scores.clear()
+    res.fits.clear()
+    assert [x.hash for x in res.journal] == hashes
+    assert [x.hash for x in dc_replace(res, targets={}, sheet_hash="0" * 64).journal] == hashes
+
+
+def test_non_finite_required_floats_are_refused(messy):
+    inputs = dict(messy.journal_inputs)
+    lines = list(inputs["decision_lines"])
+    lines[1] = dict(lines[1], equity=math.nan)
+    with pytest.raises(QuantLabError, match="journal_not_finite") as e:
+        build_journal(**{**inputs, "decision_lines": lines})
+    assert "decision 1" in str(e.value)
+
+
+def test_lines_validate_strictly_on_assignment_and_read(messy, tmp_path):
+    from pydantic import ValidationError
+
+    x = messy.journal[0].model_copy(deep=True)
+    with pytest.raises(ValidationError):
+        x.turnover = "0.3"
+    with pytest.raises(ValidationError):
+        x.decision_id = 3.0
+    with pytest.raises(ValidationError):
+        x.equity_at_decision = math.inf
+    write_journal(messy.journal[:1], tmp_path / "j.jsonl")
+    raw = (tmp_path / "j.jsonl").read_text(encoding="utf-8")
+    for bad in (raw.replace('"decision_id":0', '"decision_id":0.0'),
+                raw.replace(f'"turnover":{messy.journal[0].turnover!r}', '"turnover":"0.3"'),
+                raw.replace(f'"equity_end":{messy.journal[0].equity_end!r}', '"equity_end":null')):  # fmt: skip
+        assert bad != raw
+        (tmp_path / "b.jsonl").write_text(bad, encoding="utf-8")
+        with pytest.raises(QuantLabError, match="bad_journal"):
+            read_journal(tmp_path / "b.jsonl")
+
+
+def test_prediction_hash_covers_expected_return_and_uncertainty():
+    plain = prediction_summary(Prediction({"A": 1.0, "B": 2.0}))
+    er = prediction_summary(Prediction({"A": 1.0, "B": 2.0}, expected_return={"A": 0.01, "B": 0.02}))
+    er2 = prediction_summary(Prediction({"A": 1.0, "B": 2.0}, expected_return={"A": 0.01, "B": 0.03}))
+    unc = prediction_summary(Prediction({"A": 1.0, "B": 2.0}, uncertainty={"A": 0.1, "B": 0.2}))
+    assert len({plain.hash, er.hash, er2.hash, unc.hash}) == 4
+
+
+def test_top_lists_are_bounded_by_top_n():
+    p = prediction_summary(Prediction({f"E{i}": float(i) for i in range(20)}))
+    assert len(p.top5) == len(p.bottom5) == TOP_N
+    with pytest.raises(__import__("pydantic").ValidationError):
+        p.top5 = p.top5 + [("X", 1.0)]
+
+
+def test_positions_list_only_held_or_stepped_names():
+    """B is priced but outside the universe: its marks are in the growths, never in the positions."""
+    w = _delisting_world()
+    lines = run_backtest(_const_sheet(w, universe={"static": {"entities": ["A"]}}), w.catalog()).journal
+    for x in lines:
+        for p in x.positions.values():
+            assert p.steps or p.start != 0.0 or p.end != 0.0
+    assert all("B" not in x.positions for x in lines) and any("B" in x.growths for x in lines)
+    assert all("A" in x.positions for x in lines) and check_journal_lines(lines).ok

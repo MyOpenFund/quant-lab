@@ -1,4 +1,4 @@
-"""The engine loop (plan 2b-1, Task 10)."""
+"""The engine loop."""
 
 from __future__ import annotations
 
@@ -426,3 +426,54 @@ def test_resumption_after_delisting_reverses_and_trades_again():
     assert res.counters["delistings"] == 1
     assert [t.session for r in res.intervals for t in r.trades if t.entity == "B"][-1] == date(2024, 2, 21)
     assert res.booking_curve[-1][1] == pytest.approx(0.90)
+
+
+def test_identity_is_checked_at_every_session_close(monkeypatch):
+    from quant_lab.backtest.accounting import Ledger
+
+    calls = []
+    real = Ledger.check_identity
+    monkeypatch.setattr(Ledger, "check_identity", lambda self: (calls.append(1), real(self)))
+    w = flat_world(growth={"A": 1.003})
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert len(calls) >= len(res.equity) + len(res.decisions)
+
+
+def test_ignored_options_and_the_lookahead_test_are_disclosed(tmp_path):
+    w = flat_world()
+    off = run_backtest(constant_sheet(w), w.catalog())
+    assert not {"lookahead_not_run", "out_dir_ignored", "measure_cache_ignored"} & set(codes(off.disclosures))
+    on = run_backtest(constant_sheet(w, evaluation={}), w.catalog())
+    msg = {x.code: x.message for x in on.disclosures}
+    assert msg["lookahead_not_run"] == "look-ahead test not run in this version"
+    opts = RunOptions(out_dir=tmp_path, lookahead=True, measure_cache=False)
+    got = set(codes(run_backtest(constant_sheet(w), w.catalog(), options=opts).disclosures))
+    assert {"lookahead_not_run", "out_dir_ignored", "measure_cache_ignored"} <= got
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_no_cash_rate_declared_is_not_a_data_gap():
+    w = flat_world()
+    res = run_backtest(constant_sheet(w), w.catalog())
+    c = codes(res.disclosures)
+    assert "no_cash_rate" in c and "cash_rate_missing" not in c and res.counters["no_cash_rate_days"] > 0
+    for d in DAYS[20:]:  # no rate known for the first sessions
+        w.rate(d, 5.0)
+    gap = run_backtest(constant_sheet(w, cash={"rate": {"source": "mkt", "series_id": "rate"}}), w.catalog())
+    c = codes(gap.disclosures)
+    assert "cash_rate_missing" in c and "no_cash_rate" not in c and gap.counters["cash_rate_missing_days"] > 0
+
+
+def test_attribution_lands_on_its_own_session_row():
+    """An entry attributed to a middle session shows from that session's row on, not the row after."""
+    from datetime import UTC, datetime
+
+    from quant_lab.backtest.engine import _equity_frame
+
+    class _L:
+        def __init__(self):
+            self.booking_curve = [(datetime(2024, 1, 2 + i, 21, tzinfo=UTC), 100.0) for i in range(4)]
+            self.attribution = {DAYS[1]: 5.0}
+
+    df = _equity_frame(_L(), [(d, 0.0, 0.0) for d in DAYS[:4]], [0.0] * 4, 100.0)
+    assert df["attribution"].tolist() == [100.0, 105.0, 105.0, 105.0]
