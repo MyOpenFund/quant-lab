@@ -11,19 +11,34 @@ import os
 import runpy
 import shutil
 import subprocess
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
-EXAMPLE_FILES = ("generate.py", "study.yaml", "prereg.yaml", "narrative.md")
 
 
-def materialise(example: str, dest: Path) -> Path:
-    """Copy the example's files to ``dest`` and generate its data there (seed 7); returns ``dest``."""
+def materialise(example: str, dest: Path, files: Sequence[str] | None = None) -> Path:
+    """Copy the example's files to ``dest`` and generate its data there (seed 7); returns ``dest``.
+
+    Every file of the example is copied, folders included, except its ``data/`` folder (generated, and
+    git-ignored) and Python caches; ``files`` copies only those names instead (``generate.py`` among them)."""
+    src = EXAMPLES / example
     dest.mkdir(parents=True, exist_ok=True)
-    for name in EXAMPLE_FILES:
-        shutil.copy2(EXAMPLES / example / name, dest / name)
+    if files is None:
+        for p in sorted(src.iterdir()):
+            if p.name in ("data", "__pycache__"):
+                continue
+            if p.is_dir():
+                shutil.copytree(
+                    p, dest / p.name, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__")
+                )
+            else:
+                shutil.copy2(p, dest / p.name)
+    else:
+        for name in files:
+            shutil.copy2(src / name, dest / name)
     module = runpy.run_path(str(dest / "generate.py"), run_name="example_generate")
     module["generate"](dest / "data")
     return dest
