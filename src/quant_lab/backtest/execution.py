@@ -11,6 +11,7 @@ entity is cancelled (``cancelled_stale`` / ``cancelled_delisted``).
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -21,6 +22,9 @@ from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 
 __all__ = ["DefaultExecutor", "Executor", "Order", "TradeRecord", "get_executor"]
+
+COUNTERS = ("unfilled_orders", "orders_placed", "cancelled_stale", "cancelled_delisted")
+CANCEL_REASONS = ("stale", "delisted")
 
 
 @dataclass(frozen=True)
@@ -64,9 +68,24 @@ class DefaultExecutor:
     def __init__(self, rule: AvailabilityRule, book=None) -> None:
         self.rule, self.book = rule, book
         self._pending: dict[str, Order] = {}
-        self.counters: dict[str, int] = defaultdict(int)
+        self.counters: dict[str, int] = defaultdict(int, dict.fromkeys(COUNTERS, 0))
 
     def place(self, orders: list[Order], at: datetime) -> int:
+        fs = self.rule.first_tradable_session(at)
+        seen: set[str] = set()
+        for o in orders:
+            problem = None
+            if o.placed_at != at:
+                problem = f"placed_at {o.placed_at.isoformat()} is not the decision instant {at.isoformat()}"
+            elif o.first_session != fs:
+                problem = f"first_session {o.first_session} is not the availability rule's {fs}"
+            elif not math.isfinite(o.units):
+                problem = f"units {o.units!r} are not finite"
+            elif o.entity in seen:
+                problem = "two orders for one entity"
+            if problem:
+                raise QuantLabError("bad_order", f"order on {o.entity!r}: {problem}")
+            seen.add(o.entity)
         cancelled = len(self._pending)
         self.counters["unfilled_orders"] += cancelled
         self._pending = {o.entity: o for o in orders if o.units != 0.0}
@@ -77,12 +96,26 @@ class DefaultExecutor:
         return dict(self._pending)
 
     def cancel(self, entity: str, reason: str, at: datetime) -> bool:
+        if reason not in CANCEL_REASONS:
+            raise QuantLabError(
+                "bad_reason", f"cancel reason must be one of {CANCEL_REASONS}, got {reason!r}"
+            )
         if self._pending.pop(entity, None) is None:
             return False
         self.counters[f"cancelled_{reason}"] += 1
         return True
 
     def on_mark(self, ev: NewMark, ledger) -> TradeRecord | None:
+        """Fill a pending order on this mark if the rule allows. The tracker emits ``NewMark`` only for a
+        session after the entity's mark, so "newer than the mark" holds by construction; the ledger must have
+        booked this mark already (the fill books after the session's growth)."""
+        if not isinstance(ev, NewMark):
+            raise QuantLabError("bad_event", f"on_mark takes a NewMark, got {type(ev).__name__}")
+        if ledger.mark(ev.entity) != ev.session:
+            raise QuantLabError(
+                "mark_not_applied",
+                f"apply the {ev.session} mark of {ev.entity!r} to the ledger before on_mark",
+            )
         o = self._pending.get(ev.entity)
         if o is None:
             return None
