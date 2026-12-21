@@ -446,12 +446,12 @@ def test_ignored_options_and_the_lookahead_test_are_disclosed(tmp_path):
     assert msg["lookahead_not_run"] == (
         "look-ahead test not run (evaluation.lookahead_check off, or RunOptions.lookahead=False)"
     )
-    assert not {"out_dir_ignored", "measure_cache_ignored"} & set(msg)
+    assert not {"out_dir_ignored", "measure_cache_off"} & set(msg)
     on = run_backtest(constant_sheet(w, evaluation={}), w.catalog())
     assert "lookahead_not_run" not in codes(on.disclosures) and on.lookahead.status == "passed"
     opts = RunOptions(out_dir=tmp_path, lookahead=True, measure_cache=False)
     got = set(codes(run_backtest(constant_sheet(w), w.catalog(), options=opts).disclosures))
-    assert {"out_dir_ignored", "measure_cache_ignored"} <= got and "lookahead_not_run" not in got
+    assert {"out_dir_ignored", "measure_cache_off"} <= got and "lookahead_not_run" not in got
     assert list(tmp_path.iterdir()) == []
 
 

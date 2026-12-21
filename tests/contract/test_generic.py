@@ -99,6 +99,8 @@ BACKTEST = [
     "LookaheadFailure",
     "JournalLine",
     "check_journal_lines",
+    "MeasureCache",
+    "MeasureKey",
 ]
 GRAPH = [
     "mutual_knn",

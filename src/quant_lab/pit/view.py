@@ -17,7 +17,8 @@ Two kinds of reads use information from after ``as_of`` on purpose and are discl
 the clock (``"<source>:<series_id>"``), and an encoder whose effective cutoff is on or after the UTC
 date of ``as_of`` (``"<source>:encoder:<model_id>@<cutoff>"``; refused instead with ``strict_encoder=True``).
 
-``access_log`` holds one ``AccessRecord`` per successful public call.
+``access_log`` holds one ``AccessRecord`` per successful public call (``relog`` adds the reads a cache
+served a value for). ``table_role`` and ``encoder_card`` are metadata: nothing is read or logged.
 
 ``view.at(t)`` gives a view of the same catalog at an earlier instant (never a later one): the designs
 compute each row's measures in a view at the row's own instant.
@@ -28,7 +29,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -41,6 +42,9 @@ from quant_lab.pit._series_index import SeriesIndex, to_ns
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import EventSource, MarketSource, TextSource, VectorSource, event_known_at
 from quant_lab.sources.registry import Catalog
+
+if TYPE_CHECKING:
+    from quant_lab.encode.cards import EncoderCard
 
 __all__ = ["BASES", "AccessRecord", "Basis", "PointInTimeView"]
 
@@ -177,6 +181,32 @@ class PointInTimeView:
         ``"observations"`` for a table it does not list). Metadata only: no row is read or logged."""
         return self._source(source, MarketSource, "table_role").table_roles().get(series_id, "observations")
 
+    def encoder_card(self, source: str) -> EncoderCard:
+        """The encoder card of a vector source. Metadata only: no vector is read or logged, and nothing is
+        disclosed (``vectors()`` discloses an encoder whose cutoff is not before ``as_of``)."""
+        return self._source(source, VectorSource, "encoder_card").encoder
+
+    def relog(self, records: Sequence[AccessRecord], disclosures: Sequence[str] = ()) -> None:
+        """Log reads that a computation made in a view of the same catalog at the same instant, and its
+        disclosures, as if made here: a cache that serves a stored value re-logs the reads that computed it,
+        so the access logs (and the tree logs of tracked ancestors) are the same as on a computation. A
+        record whose clock is after ``as_of`` is refused (``LookAheadError`` ``[after_as_of]``). Re-logged
+        chunk reads do not unlock ``vectors()``."""
+        recs = tuple(records)
+        for r in recs:
+            if not isinstance(r, AccessRecord):
+                raise QuantLabError("bad_args", f"relog takes AccessRecords, got {type(r).__name__}")
+            if r.max_known_at is not None and not r.max_known_at <= self._as_of:
+                raise LookAheadError(
+                    f"a {r.method} read with clock {r.max_known_at.isoformat()} is after as_of "
+                    f"{self._as_of.isoformat()}",
+                    code="after_as_of",
+                )
+        for x in disclosures:
+            self._disclose(str(x))
+        for r in recs:
+            self._push(r)
+
     # --- internals -------------------------------------------------------------------------------
 
     def _source(self, name: str, kind: type, method: str) -> Any:
@@ -229,16 +259,20 @@ class PointInTimeView:
 
     def _visible_documents(self, source: str, method: str) -> list[Document]:
         src = self._source(source, TextSource, method)
-        clock = self._doc_clock()
         docs = src.documents()
         # Two versions under one doc_id would let chunks() serve a hidden version's text: refuse outright.
-        seen: set[str] = set()
-        dup = sorted({d.doc_id for d in docs if d.doc_id in seen or seen.add(d.doc_id)})
-        if dup:
+        ids = [d.doc_id for d in docs]
+        if len(set(ids)) != len(ids):
+            seen: set[str] = set()
+            dup = sorted({i for i in ids if i in seen or seen.add(i)})
             raise QuantLabError(
                 "duplicate_doc_id", f"{source}: document ids appear more than once: {dup[:5]}"
             )
-        return [d for d, ok in zip(docs, self._visible([clock(d) for d in docs]), strict=True) if ok]
+        if self._basis == "released_at":
+            clocks = [d.released_at for d in docs]
+        else:
+            clocks = [d.known_at.at for d in docs]
+        return [d for d, ok in zip(docs, self._visible(clocks), strict=True) if ok]
 
     # --- public reads ----------------------------------------------------------------------------
 
@@ -264,14 +298,14 @@ class PointInTimeView:
         """
         wanted = _ids(doc_ids, "doc_ids")
         clock = self._doc_clock()
-        visible = {d.doc_id: clock(d) for d in self._visible_documents(source, "chunks")}
+        asked = set(wanted)  # the visibility of the ids asked for is all this read needs
+        visible = {d.doc_id: clock(d) for d in self._visible_documents(source, "chunks") if d.doc_id in asked}
         hidden = sorted(set(wanted) - set(visible))
         if hidden:
             raise LookAheadError(f"{source}: documents {hidden} are not visible at {self._as_of.isoformat()}")
         if not wanted:
             out: list[Chunk] = []
         else:
-            asked = set(wanted)
             out = [
                 c
                 for c in self._source(source, TextSource, "chunks").chunks(list(wanted))

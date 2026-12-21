@@ -42,6 +42,16 @@ Phase 2b-1: the backtest engine (in progress).
   `lookahead_vacuous`. A `replay` maps a decision to `None` to recompute it; a missing decision is refused.
   The model protocol states its contract (state only through `fit`), and `validate_prediction` refuses a
   `meta` that is not a mapping.
+- **`measure_score` and the measure cache.** The built-in `measure_score` model scores each member with a
+  registered measure of its latest document of a type within `max_age_days` (400), or the mean over a window
+  (`combine: mean_window`), computed at the document's clock (`evaluate_at: document`, default) or at the
+  decision; `check_model` checks the two clocks agree. Each run gets a fresh `MeasureCache` on its data
+  fingerprint (`MeasureKey`: measure, params, graph rule, encoder card, data, document, evaluation instant,
+  input variant); a hit re-logs the reads that computed the value, so the journal is the same with the cache on
+  and off; each look-ahead rerun gets a cold cache. `RunOptions.measure_cache=False` turns it off
+  (`measure_cache_off`, no longer `measure_cache_ignored`); `BacktestResult.cache_stats` counts hits and misses.
+  `PointInTimeView.encoder_card` (metadata) and `PointInTimeView.relog`; documents and chunks are read faster
+  (the same refusals).
 - **Injected and truncated catalogs.** `Catalog.with_future_rows` injects into a table its source does not
   list in `table_roles` (read as observations, as the view does; it used to be skipped) and adds rows
   anchored on `t` (re-versions of each visible entity's last valid dates before `t` and a recent backfill);

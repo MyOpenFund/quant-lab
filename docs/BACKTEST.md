@@ -101,8 +101,52 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
   decision; a breach is `[ledger_identity]`, a ledger bug.
 - A sheet without a cash rate discloses `no_cash_rate` (cash earns nothing, negative cash pays the spread
   only); a declared rate with no value known on a day discloses `cash_rate_missing` with the day count.
-- `RunOptions.out_dir` and `measure_cache` are accepted and not used yet: `out_dir` discloses
-  `out_dir_ignored` and `measure_cache=False` discloses `measure_cache_ignored`.
+- `RunOptions.out_dir` is accepted and not used yet: it discloses `out_dir_ignored`.
+
+## `measure_score` and the measure cache
+
+`measure_score` (version `"1"`, inputs documents and vectors) turns a registered measure into scores. At each
+decision `t_d`, for each member:
+
+- **Item.** The latest document of `doc_type` visible in the view (matched on the entity's value, and on its
+  scheme when `entity_scheme` is set) with `known_at >= t_d - max_age_days` (400 by default; the bound is
+  inclusive). Ties on `known_at` go to the later `released_at`, then the larger `doc_id`. A document known
+  exactly at `t_d` is used; one known after is not. No document gives NaN.
+- **Combine.** `latest` (default) scores the item. `mean_window` (needs `window_days`) scores the mean of the
+  non-NaN values of the documents known in `(t_d - window_days, t_d]`; none, or all NaN, gives NaN.
+- **Evaluation clock.** Each value is the measure in `view.at(eval_at)`: the document's `known_at`
+  (`evaluate_at: document`, the default) or `t_d` (`decision`). The phase 1 measure contract (a value depends
+  only on what was known at its item's clock) makes the two equal; `check_model` checks it for any model whose
+  params have `evaluate_at`, and the tests check it for every phase 1 measure on the panel example. With
+  `document`, each document is computed once per run.
+- **Inputs.** Vectors and tokens come from `ctx.inputs` when substituted (the random-text null's route), the
+  variant enters the cache key. `Prediction.meta["items"]` names each member's item (`doc_id`, `known_at`; a
+  list with `mean_window`), so the look-ahead test compares the selection too.
+- **Info.** The declared look-back is `ceil(max(max_age_days, window_days) * 252 / 365)` sessions, the horizon
+  0. The card names the vector source when the measure reads vectors: the encoder card itself lives in the
+  catalog, so it is read in the view (`PointInTimeView.encoder_card`, metadata, not logged) and its hash
+  enters the cache key.
+- A source holding two documents under one id is refused (`[duplicate_doc_id]`): a revision is a new document,
+  known later, and becomes the item once it is known.
+
+**The cache.** A run gives the model a fresh `MeasureCache` on its data fingerprint (`RunOptions.measure_cache`,
+on by default; off, every value is computed and the run discloses `measure_cache_off`); `BacktestResult.cache_stats`
+holds `enabled`, `hits` and `misses` of the run. A cache passed in `InputServices.cache` must carry the run's
+fingerprint (`[cache_fingerprint_mismatch]`), and a key on another fingerprint is refused the same way. Each
+look-ahead rerun gets a cold cache on its own data.
+
+- **Key.** `MeasureKey(measure, params_hash, rule_hash, card_hash, data_fingerprint, source, doc_id, eval_at,
+  variant)`: the measure, the sha256 of its parameters, the graph rule hash (when the parameters name a rule),
+  the encoder card hash (when they name a vector source), the data, the document, the evaluation instant and
+  the input variant.
+- **Key equivalence.** Within one data fingerprint, the rows a computation can read are exactly those visible
+  at `eval_at`. So (fingerprint, `eval_at`) determines the (id, `known_at`) of every row the computation read,
+  from every table, and `eval_at` is the time dependence (`max_age`, windows) of the value. There is no
+  separate graph cache: a graph is built inside its measure, so caching the value caches the build.
+- **Reads on a hit.** A miss computes in a tracked child of the view at `eval_at` and keeps the reads it made
+  (and the ex-post disclosures it added); a hit re-logs them into that view (`PointInTimeView.relog`). A
+  decision's reads, their newest clocks, the access-log fingerprint and so the journal are the same with the
+  cache on and off (tested).
 
 ## The look-ahead test
 
@@ -131,8 +175,9 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
   truncated text sources serve (`truncated`), or every vector plus 20 junk vectors (`future`).
 - **What a rerun does.** The first two replay the real run's predictions before `j` and recompute
   prediction `j` (the replay maps `j` to `None`), so a prediction is never read back from the run it tests.
-  Each rerun builds a fresh model and fresh input services with a cold cache (`cache=None`), or new ones from
-  a factory passed as `inputs`. It does not run the look-ahead test itself, and it never writes to the real
+  Each rerun builds a fresh model; its input services are the run's (or new ones from a factory passed as
+  `inputs`) without their cache, so the rerun's engine gives it a cold `MeasureCache` on the rerun's data: a
+  poisoned real cache fails the test (tested). It does not run the look-ahead test itself, and it never writes to the real
   result.
 - **What must be equal**, exactly (NaN equals NaN), field by field:
   - `prediction`: prediction `j`, its scores, expected returns, uncertainties and `meta` (compared exactly:
@@ -201,6 +246,14 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
 | look-ahead injected rows | 20 per observation table (`n_inject`), and 20 junk vectors per vector source | `lookahead_test(n_inject=20)` | the phase 1 `with_future_rows` default |
 | injected rows anchored on t | up to 50 visible entities (a sample when more), their last 3 valid dates re-versioned and 1 backfill in the 10 days before, known within 7 days | `registry.FUTURE_ANCHOR_ENTITIES`, `FUTURE_ANCHOR_DATES`, `FUTURE_BACKFILL_DAYS`, `FUTURE_ANCHOR_SECONDS` | [OURS] |
 | junk vectors | N(0, 1000) per coordinate | `lookahead.JUNK_VECTOR_SCALE` | [OURS] |
-| look-ahead cold cache | the rerun's input services with `cache=None`, unless `inputs` is a factory | `lookahead._fresh_inputs` | cold cache from the spec; `None` [OURS] |
 | look-ahead failed and vacuous boxes | "look-ahead test failed on m of k tested decisions (D decisions)", "look-ahead test vacuous: none of the k tested of D decisions had a finite score" | `LookaheadReport.box_text` | passed text from the spec; the others [OURS] |
 | replay | every decision the run reaches has an entry: a prediction, or `None` to predict; a missing one is `[bad_replay]` | `engine.run_backtest` | [OURS] |
+| look-ahead cold cache | the rerun's input services (or a factory's) with `cache=None`, so its engine makes a fresh `MeasureCache` | `lookahead._fresh_inputs` | cold cache from the spec; the route [OURS] |
+| `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
+| `measure_score` ties | later `known_at`, then later `released_at`, then larger `doc_id` | `models.builtin.MeasureScore` | [OURS] (as phase 1 `previous_event`) |
+| `measure_score` window | `mean_window` over `(t_d - window_days, t_d]`, NaN values dropped; `window_days` required, refused with `latest` | `models.builtin.MeasureScoreParams` | [OURS] |
+| `measure_score` evaluation clock | `evaluate_at: document` (default) or `decision` | `models.builtin.MeasureScoreParams` | [OURS] (both equal by the phase 1 measure contract) |
+| `measure_score` look-back | `ceil(max(max_age_days, window_days) * 252 / 365)` sessions | `models.builtin.SESSIONS_PER_YEAR`, `DAYS_PER_YEAR`, `measure_score_lookback` | [OURS] |
+| measure cache key | (measure, params sha256, rule hash or empty, card hash or empty, data fingerprint, source, doc id, `eval_at`, variant); the visible set is (fingerprint, `eval_at`) | `cache.MeasureKey` | spec key by visible set; the equivalence [OURS] |
+| measure cache lifetime | a fresh cache per run, on by default; a given cache must carry the run's fingerprint | `engine._run_inputs`, `RunOptions.measure_cache` | per run from the spec |
+| text-path benchmark bound | 120 s for 100 entities, monthly documents over 10 years, weekly decisions, `novelty.terms` | `tests/perf/test_text_speed.py` `BOUND_S` | [OURS] |

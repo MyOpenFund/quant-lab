@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
+from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, get_executor
 from quant_lab.backtest.instruments import (
     Disclosure,
@@ -118,8 +119,10 @@ class RunOptions:
     replaces ``predict`` there, or to ``None`` to call ``predict`` (a look-ahead rerun recomputes the decision
     it tests); a missing decision is refused (``[bad_replay]``). ``stop_after=j`` ends the run at decision
     ``j`` (its root view at ``t_j``); ``stop_at=u`` instead decides at every decision up to ``u`` and books
-    until ``u`` (its root view at ``u``, no curve point added at ``u``). ``out_dir`` and ``measure_cache`` are
-    accepted and not used yet: a run discloses them (``out_dir_ignored``, ``measure_cache_ignored``)."""
+    until ``u`` (its root view at ``u``, no curve point added at ``u``). ``measure_cache`` (on by default)
+    gives the run a fresh ``MeasureCache`` on its data fingerprint, unless ``inputs.cache`` holds one (it must
+    carry that fingerprint); off, no cache is used and the run discloses ``measure_cache_off``. ``out_dir`` is
+    accepted and not used yet: a run discloses it (``out_dir_ignored``)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -312,7 +315,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     policy = DelistingPolicy.from_sheet(sheet)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
-    inputs = opts.inputs or InputServices()
+    inputs = _run_inputs(opts, fingerprint)
+    cache = inputs.cache
+    cache_start = cache.stats if cache is not None else None
     rate = _rate_reader(sheet, root)
     counters: Counter = Counter()
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
@@ -549,9 +554,14 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     if opts.out_dir is not None:
         disc.append(Disclosure("out_dir_ignored", "out_dir is not used in this version: nothing was written"))
     if not opts.measure_cache:
-        disc.append(Disclosure("measure_cache_ignored", "measure_cache is not used in this version"))
+        disc.append(
+            Disclosure("measure_cache_off", "the measure cache was off: every measure value was computed")
+        )
     res.disclosures = disc
     res.counters = dict(counters)
+    res.cache_stats = {"enabled": cache is not None, "hits": 0, "misses": 0}
+    if cache is not None:  # this run's hits and misses (a cache given in inputs may hold earlier ones)
+        res.cache_stats.update({k: v - cache_start[k] for k, v in cache.stats.items()})
     ex_post = list(prepared.booking_ex_post) if prepared is not None else []
     res.ex_post_metadata = ex_post + [x for x in root.ex_post_metadata if x not in ex_post]
     res.journal_inputs = _journal_inputs(res, sheet, system_tables, price_tables)
@@ -573,6 +583,28 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
 
         res.lookahead = LookaheadReport.not_run(len(decisions_run))
     return res
+
+
+def _run_inputs(opts: RunOptions, fingerprint: str) -> InputServices:
+    """The run's input services: with the measure cache on, a fresh ``MeasureCache`` on the run's data unless
+    ``inputs`` holds one (``[cache_fingerprint_mismatch]`` when it carries other data; anything else than a
+    ``MeasureCache`` is ``[bad_option]``); off, no cache."""
+    inputs = opts.inputs or InputServices()
+    if not opts.measure_cache:
+        return replace(inputs, cache=None)
+    if inputs.cache is None:
+        return replace(inputs, cache=MeasureCache(fingerprint))
+    if not isinstance(inputs.cache, MeasureCache):
+        raise QuantLabError(
+            "bad_option",
+            f"InputServices.cache must be a MeasureCache or None, got {type(inputs.cache).__name__}",
+        )
+    if inputs.cache.data_fingerprint != fingerprint:
+        raise QuantLabError(
+            "cache_fingerprint_mismatch",
+            "the measure cache given in inputs was built on other data: a cache serves one run's data",
+        )
+    return inputs
 
 
 def _journal_inputs(res: BacktestResult, sheet, system_tables, price_tables) -> dict[str, Any]:

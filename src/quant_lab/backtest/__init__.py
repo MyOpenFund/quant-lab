@@ -6,6 +6,7 @@ Public names live here; ``quant_lab`` does not re-export them. See docs/BACKTEST
 from __future__ import annotations
 
 from quant_lab.backtest.accounting import PortfolioState
+from quant_lab.backtest.cache import MeasureCache, MeasureKey
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
 from quant_lab.backtest.journal import (
     JOURNAL_SCHEMA,
@@ -62,6 +63,8 @@ __all__ = [
     "LookaheadFailure",
     "LookaheadReport",
     "MarketReader",
+    "MeasureCache",
+    "MeasureKey",
     "Model",
     "ModelCard",
     "ModelInfo",

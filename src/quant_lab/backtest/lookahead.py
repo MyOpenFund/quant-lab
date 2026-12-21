@@ -196,13 +196,13 @@ def _curve_diff(a: list, b: list) -> str | None:
 
 
 def _fresh_inputs(inputs: InputServices | Callable[[], InputServices] | None) -> InputServices:
-    """Each rerun's input services: a factory's new services, or the run's services with a cold cache. Lookups
-    the caller supplies (``vectors``, ``tokens``) are passed as they are: the test does not cover them."""
+    """Each rerun's input services: the run's services (or a factory's new ones) without their cache, so the
+    rerun's engine gives it a fresh, cold ``MeasureCache`` on the rerun's own data. Lookups the caller supplies
+    (``vectors``, ``tokens``) are passed as they are: the test does not cover them."""
     if inputs is None:
         return InputServices()
-    if isinstance(inputs, InputServices):
-        return replace(inputs, cache=None)
-    return inputs()
+    made = inputs if isinstance(inputs, InputServices) else inputs()
+    return replace(made, cache=None)
 
 
 class _VariantVectors:
@@ -375,8 +375,8 @@ def lookahead_test(
     """Test ``real`` (the ``BacktestResult`` of ``sheet`` on ``catalog``) for look-ahead (see the module
     docstring). ``k`` defaults to the sheet's ``evaluation.lookahead_cuts``; ``extra`` adds decisions to test
     (refused when out of range); ``n_inject`` rows are injected per observation table (and junk vectors per
-    vector source); ``inputs`` are the run's input services (each rerun gets them with a cold cache) or a
-    factory of fresh ones."""
+    vector source); ``inputs`` are the run's input services or a factory of fresh ones (each rerun gets them
+    without their cache, and so a cold one)."""
     from quant_lab.backtest.engine import INJECTION_STREAM, LOOKAHEAD_STREAM, RunOptions, run_backtest
 
     n = len(real.decisions)
