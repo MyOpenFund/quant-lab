@@ -10,6 +10,12 @@ Phase 2b-1: the backtest engine (in progress).
   field (path, code, message, fix), variant and booking hashes, decision schedule (daily, weekly with
   holiday roll, monthly first or last).
 - **Calendars** start in 1980 (was 1990), so a 40-year test from 1986 runs.
+- **Engine pieces** (`quant_lab.backtest`): instruments with raw closes plus corporate actions and a mark
+  tracker (corrections, late prints, late actions and returns, re-based series refused), the point-in-time
+  universe and delisting policy, one cash ledger (interest, financing, borrow, costs, delisting, late entries
+  booked to cash and grown) with an identity check, the `next_close` executor, the model protocol and
+  registry (`quant_lab.models` entry points) with `constant`, `momentum` and `moving_average`, portfolio
+  construction rules, and `run_backtest` (decision-date loop, replay and prepared reruns).
 
 ## 0.1.0 (unreleased)
 
