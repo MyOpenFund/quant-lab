@@ -34,6 +34,10 @@ def _utc_column(s: pd.Series, field: str) -> pd.Series:
     missing = int(s.isna().sum())
     if missing:  # a missing clock is not a naive one: say which
         raise QuantLabError("missing_time", f"column {field!r} has {missing} missing value(s)")
+    if isinstance(s.dtype, pd.DatetimeTZDtype):  # fast path: already aware, convert as a block
+        return s.dt.tz_convert("UTC").astype("datetime64[ns, UTC]")
+    if pd.api.types.is_datetime64_dtype(s.dtype):
+        raise QuantLabError("naive_datetime", f"column {field!r} holds naive datetimes; give a timezone")
     vals = [ensure_utc(v, field) for v in s]
     return pd.Series(pd.to_datetime(vals, utc=True), index=s.index, dtype="datetime64[ns, UTC]")
 
@@ -60,7 +64,10 @@ def _normalize(df: pd.DataFrame) -> pd.DataFrame:
     out["series_id"] = out["series_id"].astype(str)
     out["entity"] = out["entity"].astype(str)
     out["known_at_basis"] = out["known_at_basis"].astype(str)
-    out["valid_date"] = pd.Series([_to_date(v) for v in out["valid_date"]], index=out.index, dtype=object)
+    if pd.api.types.is_datetime64_any_dtype(out["valid_date"].dtype):  # fast path: a datetime64 column
+        out["valid_date"] = pd.Series(list(out["valid_date"].dt.date), index=out.index, dtype=object)
+    else:
+        out["valid_date"] = pd.Series([_to_date(v) for v in out["valid_date"]], index=out.index, dtype=object)
     out["observed_at"] = _utc_column(out["observed_at"], "observed_at")
     out["known_at"] = _utc_column(out["known_at"], "known_at")
     try:
@@ -92,6 +99,15 @@ class SeriesFrame:
     @classmethod
     def from_frame(cls, df: pd.DataFrame, *, meta: dict | None = None) -> SeriesFrame:
         return cls(df, meta)
+
+    @classmethod
+    def _trusted(cls, df: pd.DataFrame, meta: dict | None = None) -> SeriesFrame:
+        """A frame from rows of an already normalised frame (a subset or a reordering), without
+        re-normalising. Internal: the point-in-time view uses it for its fast paths."""
+        obj = cls.__new__(cls)
+        obj._df = df
+        obj._meta = dict(meta or {})
+        return obj
 
     @property
     def df(self) -> pd.DataFrame:
