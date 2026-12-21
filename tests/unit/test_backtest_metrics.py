@@ -48,6 +48,10 @@ def test_cagr_and_volatility_closed_form():  # 252 sessions of +0.001
     assert m["cagr"] == pytest.approx(1.001**252 - 1) and m["volatility"] == pytest.approx(0.0)
 
 
+def test_hit_rate_counts_positive_sessions_only():
+    assert performance_metrics(frame([0.01, 0.0, -0.01, 0.0]), initial_equity=1.0)["hit_rate"] == 0.25
+
+
 def test_max_drawdown():  # attribution 1, 1.2, 0.9, 1.1
     m = performance_metrics(levels_frame([1.0, 1.2, 0.9, 1.1]), initial_equity=1.0)
     assert m["max_drawdown"] == pytest.approx(-0.25)

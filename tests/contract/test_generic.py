@@ -187,3 +187,25 @@ def test_backtest_is_imported_only_by_cli_and_report():
     import quant_lab
 
     assert not any(n.startswith("backtest") for n in getattr(quant_lab, "__all__", []))
+
+
+def test_no_private_name_is_imported_across_packages():
+    """A module imports public names only from another ``quant_lab`` package (``backtest`` from ``data``, say),
+    and reads no private attribute of a calendar outside ``pit``."""
+    import ast
+
+    src = Path(__file__).resolve().parents[2] / "src" / "quant_lab"
+    offenders = []
+    for f in sorted(src.rglob("*.py")):
+        rel = f.relative_to(src)
+        own = rel.parts[0] if len(rel.parts) > 1 else None
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("quant_lab."):
+                pkg = node.module.split(".")[1]
+                private = [a.name for a in node.names if a.name.startswith("_")]
+                if pkg != own and private:
+                    offenders.append(f"{rel}: {node.module} {private}")
+            if isinstance(node, ast.Attribute) and node.attr == "_cal" and own != "pit":
+                offenders.append(f"{rel}: ._cal")
+    assert offenders == []

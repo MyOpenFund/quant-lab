@@ -153,7 +153,7 @@ from quant_lab.study.validate import (
     validate_study,
 )
 
-__all__ = ["RESULT_FILE", "plain_box", "run_study", "select_events"]
+__all__ = ["RESULT_FILE", "plain_box", "run_environment", "run_study", "select_events"]
 
 RESULT_FILE = "result.json"
 PACKAGES = (
@@ -345,7 +345,8 @@ def _own_distribution() -> list[str]:
     return []
 
 
-def _environment() -> dict[str, Any]:
+def run_environment() -> dict[str, Any]:
+    """The Python version and implementation and the versions of the packages a result records."""
     packages = {}
     for p in (*_own_distribution(), *PACKAGES):
         try:
@@ -956,7 +957,7 @@ class _Run:
                     for i in snap.inputs
                 ],
             },
-            environment=_environment(),
+            environment=run_environment(),
             seeds={"root": spec.seed, "tests": self.seeds},
             encoders=self._encoders(),
             measures=self._measures_info(),

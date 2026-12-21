@@ -14,15 +14,23 @@
 - ``sheet.yaml``: the sheet as hashed (defaults filled, source configs left out, so no host path), with its
   label and description; ``load_sheet`` reads it back to the same sheet hash.
 
+A run holds the directory's lock (``run_lock``: a second run is ``[run_in_progress]``), writes its
+``running`` status, then removes the other ``RUN_FILES`` an earlier run left (``clear_run_files``; only in a
+directory with no run file or a quant-lab status, ``check_clearable``), so a failed run leaves its ``failed``
+status only; ``check_journal`` refuses a directory whose status is not ``completed``
+(``require_completed``, ``[run_not_completed]``).
+
 No file names a host or an absolute path. A client (the CLI, an MCP) launches the run and polls the status.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,14 +39,24 @@ import yaml
 
 from quant_lab.errors import QuantLabError
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not on POSIX
+    fcntl = None
+
 __all__ = [
+    "LOCK_FILE",
     "PHASES",
     "RUN_FILES",
     "STATES",
     "STATUS_FILE",
     "STATUS_MODE",
     "STATUS_SCHEMA",
+    "check_clearable",
+    "clear_run_files",
     "read_status",
+    "require_completed",
+    "run_lock",
     "scrub_paths",
     "sheet_document",
     "write_run_files",
@@ -47,6 +65,8 @@ __all__ = [
 
 STATUS_SCHEMA = "quant-lab/backtest-status/v1"
 STATUS_FILE = "status.json"
+# The run lock, held while a run writes the directory and removed after [OURS].
+LOCK_FILE = ".run.lock"
 RUN_FILES = ("status.json", "journal.jsonl", "result.json", "equity.parquet", "sheet.yaml")
 STATES = ("running", "completed", "failed")
 PHASES = ("decisions", "lookahead", "writing", "done")
@@ -98,7 +118,8 @@ def write_status(
 
 
 def read_status(directory: str | Path) -> dict[str, Any]:
-    """The status of a run directory (``[bad_status]`` when it is missing, unreadable or of another schema)."""
+    """The status of a run directory (``[bad_status]`` when it is missing, unreadable, of another schema, or
+    without a known ``state`` and ``phase``)."""
     p = Path(directory) / STATUS_FILE
     try:
         body = json.loads(p.read_text(encoding="utf-8"))
@@ -106,7 +127,90 @@ def read_status(directory: str | Path) -> dict[str, Any]:
         raise QuantLabError("bad_status", f"cannot read {STATUS_FILE}: {type(e).__name__}") from None
     if not isinstance(body, dict) or body.get("schema") != STATUS_SCHEMA:
         raise QuantLabError("bad_status", f"{STATUS_FILE} is not a {STATUS_SCHEMA} status")
+    if body.get("state") not in STATES or body.get("phase") not in PHASES:
+        raise QuantLabError("bad_status", f"{STATUS_FILE} has no known state ({STATES}) and phase ({PHASES})")
     return body
+
+
+@contextlib.contextmanager
+def run_lock(directory: str | Path) -> Iterator[None]:
+    """Hold the run directory's exclusive lock (``LOCK_FILE``, removed on release); a directory another run
+    holds is ``[run_in_progress]``. With ``fcntl``, an ``flock`` that the system releases when its process
+    dies; without it, a file created exclusively [OURS: a lock left by a killed process is removed by hand]."""
+    d = Path(directory)
+    path = d / LOCK_FILE
+    busy = QuantLabError(
+        "run_in_progress", f"another run is writing {d.name!r} (it holds {LOCK_FILE}): wait for it, or give "
+        "another --out",
+    )  # fmt: skip
+    if fcntl is None:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, STATUS_MODE)
+        except FileExistsError:
+            raise busy from None
+    else:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, STATUS_MODE)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = os.fstat(fd)
+            now = os.stat(path)  # the file locked must still be the one named (a release may have removed it)
+            if (st.st_dev, st.st_ino) != (now.st_dev, now.st_ino):
+                raise BlockingIOError
+        except (BlockingIOError, FileNotFoundError):
+            os.close(fd)
+            raise busy from None
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        os.close(fd)
+
+
+def _has_status(d: Path) -> bool:
+    try:
+        read_status(d)
+    except QuantLabError:
+        return False
+    return True
+
+
+def check_clearable(directory: str | Path) -> None:
+    """``[bad_out_dir]`` when ``directory`` holds a run file but no quant-lab status (files a run did not
+    write): a run clears a directory only when it holds no run file, or a readable ``status.json``."""
+    d = Path(directory)
+    if not d.is_dir() or not any(os.path.lexists(d / n) for n in RUN_FILES):
+        return
+    if not _has_status(d):
+        raise QuantLabError(
+            "bad_out_dir", f"{d.name!r} holds run file names but no quant-lab {STATUS_FILE}: not a run "
+            "directory, so nothing is removed; give another --out",
+        )  # fmt: skip
+
+
+def clear_run_files(directory: str | Path, keep: tuple[str, ...] = ()) -> None:
+    """Remove the ``RUN_FILES`` (but ``keep``) an earlier run left in ``directory`` (nothing else; a link is
+    removed, not its target), so a run that fails there never leaves an older run's files that still check."""
+    d = Path(directory)
+    if d.is_dir():
+        for name in RUN_FILES:
+            if name not in keep and os.path.lexists(d / name):
+                (d / name).unlink()
+
+
+def require_completed(directory: str | Path) -> None:
+    """``[run_not_completed]`` when ``directory`` holds a ``status.json`` whose state is not ``completed`` (a
+    run still running, or one that failed; an unreadable status is ``[bad_status]``); a directory without a
+    status passes [OURS: files written by ``write_run_files`` alone carry no status]."""
+    d = Path(directory)
+    if not os.path.lexists(d / STATUS_FILE):
+        return
+    st = read_status(d)
+    if st["state"] != "completed":
+        raise QuantLabError(
+            "run_not_completed", f"the run in {d.name!r} is {st['state']} (phase {st['phase']}): its files are "
+            "not a completed run's",
+        )  # fmt: skip
 
 
 def sheet_document(sheet) -> dict[str, Any]:
@@ -126,7 +230,7 @@ def write_run_files(directory: str | Path, res, sheet, on_file=None) -> None:
     result = res.result  # builds the journal it binds
     write_journal(res.journal, d / "journal.jsonl")
     _report(on_file, 1)
-    res.result_equity().to_parquet(d / "equity.parquet", index=False)
+    (d / "equity.parquet").write_bytes(res.equity_parquet)
     _report(on_file, 2)
     text = yaml.safe_dump(sheet_document(sheet), sort_keys=False, allow_unicode=True)
     (d / "sheet.yaml").write_text(text, encoding="utf-8", newline="\n")

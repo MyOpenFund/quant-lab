@@ -238,6 +238,11 @@ class Ledger:
         """True while the entity is closed by the delisting policy and its prices have not resumed."""
         return e in self._provisional
 
+    def exit_value(self, e: str) -> float | None:
+        """The exit value of a delisted holding (as corrected since), else ``None``."""
+        p = self._provisional.get(e)
+        return None if p is None else float(p[0])
+
     def mark(self, e: str) -> date | None:
         return self._mark[self._code[e]] if e in self._code else None
 

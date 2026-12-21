@@ -41,8 +41,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from quant_lab.backtest.accounting import LEGS
+from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
-from quant_lab.backtest.sheet import UTCDatetime
+from quant_lab.backtest.sheet import UTCDatetime, load_sheet, sheet_hash
 from quant_lab.backtest.universe import members_hash
 from quant_lab.errors import QuantLabError
 
@@ -728,6 +729,8 @@ def check_journal_lines(
 
 RUN_JOURNAL = "journal.jsonl"
 RUN_RESULT = "result.json"
+RUN_SHEET = "sheet.yaml"
+RUN_EQUITY = "equity.parquet"
 DATA_CHECKS = ("decisions_on_schedule", "growths_rederived", "fills_rederived", "delistings_rederived",
                "max_known_at_le_decision")  # fmt: skip
 
@@ -738,6 +741,7 @@ class _RunFiles(BaseModel):
     data_fingerprint: str
     last_hash: str | None
     root_as_of: datetime | None
+    equity_sha256: str | None = None
 
 
 def _read_run_dir(run_dir: str | Path) -> _RunFiles:
@@ -754,13 +758,17 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
         fp = r["data_fingerprint"]
         fp = fp["snapshot_id"] if isinstance(fp, Mapping) else fp
         root = (r.get("period") or {}).get("root_as_of")
+        curves = r.get("curves") or {}
         files = _RunFiles(
             lines=[],
             sheet_hash=r["sheet"]["sheet_hash"],
             data_fingerprint=fp,
             last_hash=r["journal"]["last_hash"],
             root_as_of=datetime.fromisoformat(root) if root is not None else None,
+            equity_sha256=curves.get("equity_sha256") if isinstance(curves, Mapping) else None,
         )
+        if files.root_as_of is not None and files.root_as_of.tzinfo is None:
+            raise ValueError(f"period.root_as_of {root!r} is not an aware instant")
     except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as e:
         raise QuantLabError("bad_run_dir", f"{RUN_RESULT}: {type(e).__name__} {e}") from None
     try:
@@ -768,6 +776,32 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
     except UnicodeDecodeError as e:
         raise QuantLabError("bad_run_dir", f"{RUN_JOURNAL} is not UTF-8: {e.reason}") from None
     return files
+
+
+def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
+    """``sheet_bound``: ``sheet.yaml`` hashes to the result's sheet hash; ``equity_bound`` (when the result
+    binds one): ``equity.parquet`` has the sha256 the result binds. A directory mixing two runs' files fails."""
+    out = {}
+    sheet = d / RUN_SHEET
+    if not sheet.is_file():
+        out["sheet_bound"] = CheckItem(ok=False, detail=f"no {RUN_SHEET} beside the journal")
+    else:
+        try:
+            got = sheet_hash(load_sheet(sheet))
+        except QuantLabError as e:
+            out["sheet_bound"] = CheckItem(ok=False, detail=f"{RUN_SHEET} does not load: [{e.code}]")
+        else:
+            ok = got == run.sheet_hash
+            out["sheet_bound"] = CheckItem(ok=ok, detail="" if ok else f"{RUN_SHEET} hashes to {got[:12]}, "
+                                           f"{RUN_RESULT} binds {run.sheet_hash[:12]}")  # fmt: skip
+    if run.equity_sha256 is not None:
+        eq = d / RUN_EQUITY
+        got = hashlib.sha256(eq.read_bytes()).hexdigest() if eq.is_file() else None
+        ok = got == run.equity_sha256
+        out["equity_bound"] = CheckItem(ok=ok, detail="" if ok else (f"no {RUN_EQUITY}" if got is None else
+                                        f"{RUN_EQUITY} has sha256 {got[:12]}, {RUN_RESULT} binds "
+                                        f"{run.equity_sha256[:12]}"))  # fmt: skip
+    return out
 
 
 def check_journal(
@@ -784,7 +818,9 @@ def check_journal(
 
     With data, ``sheet_path`` is required (``[sheet_required]``), its hash must be the run's
     (``[sheet_mismatch]``), and the catalog it builds must have the run's data fingerprint
-    (``[data_mismatch]``). Relative data paths resolve against ``data_dir``, by default the sheet's folder."""
+    (``[data_mismatch]``). Relative data paths resolve against ``data_dir``, by default the sheet's folder. A
+    directory whose ``status.json`` is not ``completed`` is ``[run_not_completed]``."""
+    require_completed(run_dir)
     run = _read_run_dir(run_dir)
     genesis = journal_genesis(run.sheet_hash, run.data_fingerprint)
     bound = run.last_hash if run.last_hash is not None else genesis
@@ -794,6 +830,7 @@ def check_journal(
         checks["last_hash_bound"] = CheckItem(
             ok=False, detail=f"{RUN_RESULT} binds no last hash, the journal has {len(run.lines)} line(s)"
         )
+    checks |= _file_checks(Path(run_dir), run)
     if with_data:
         if sheet_path is None:
             raise QuantLabError(
@@ -818,6 +855,14 @@ def check_journal(
                 f"{run.data_fingerprint[:12]}: the check re-derives the run on its own data",
             )  # fmt: skip
         root = run.root_as_of if run.root_as_of is not None else sheet.period.as_of
+        from quant_lab.backtest.schedule import decision_schedule
+
+        first = decision_schedule(sheet)[0].at
+        if not first <= root <= sheet.period.as_of:
+            raise QuantLabError(
+                "bad_run_dir", f"{RUN_RESULT}: period.root_as_of {root.isoformat()} is outside the run, from its first "
+                f"decision {first.isoformat()} to period.as_of {sheet.period.as_of.isoformat()}",
+            )  # fmt: skip
         checks |= _data_checks(run.lines, catalog, sheet, root)
     return JournalCheck(
         ok=all(c.ok for c in checks.values()), checks=checks, n_lines=base.n_lines, last_hash=base.last_hash
@@ -921,6 +966,10 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     c = _first_close(closes, cursor, hi, inclusive=True)
                     if c is None:
                         dl.add(i, f"{e!r} is delisted while it is not stale")
+                        break
+                    skipped = [str(m.session) for m in ref.marks_in(e, cursor, c)]
+                    if skipped:  # a mark known before the stale close is a growth the position held
+                        dl.add(i, f"{e!r} is delisted at {c.isoformat()} before its mark(s) {skipped}")
                         break
                     xr = long_r if val > 0 else short_r
                     exit_leg += val * xr
