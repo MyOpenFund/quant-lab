@@ -26,6 +26,7 @@ from quant_lab.measures.base import bind_measure, get_measure
 
 __all__ = [
     "MEASURE_SCORE_MAX_AGE_DAYS",
+    "MEASURE_SCORE_MAX_DAYS",
     "SESSIONS_PER_YEAR",
     "Constant",
     "MeasureScore",
@@ -37,6 +38,9 @@ __all__ = [
 
 # The newest document older than this many days is no item (the phase 1 novelty gap window).
 MEASURE_SCORE_MAX_AGE_DAYS = 400
+# ``max_age_days`` and ``window_days`` above this many days (a century) are refused [OURS: a bound, so that no
+# window reaches before the calendar].
+MEASURE_SCORE_MAX_DAYS = 36500
 # Calendar days become sessions at this rate in ``measure_score``'s declared look-back [OURS].
 SESSIONS_PER_YEAR = 252
 DAYS_PER_YEAR = 365
@@ -141,9 +145,9 @@ class MeasureScoreParams(_P):
     text_source: str
     doc_type: str
     entity_scheme: str | None = None
-    max_age_days: float = Field(default=MEASURE_SCORE_MAX_AGE_DAYS, ge=0)
+    max_age_days: float = Field(default=MEASURE_SCORE_MAX_AGE_DAYS, ge=0, le=MEASURE_SCORE_MAX_DAYS)
     combine: Literal["latest", "mean_window"] = "latest"
-    window_days: float | None = Field(default=None, gt=0)
+    window_days: float | None = Field(default=None, gt=0, le=MEASURE_SCORE_MAX_DAYS)
     evaluate_at: Literal["document", "decision"] = "document"
 
     @model_validator(mode="after")
@@ -163,6 +167,10 @@ class MeasureScoreParams(_P):
             )
         if "rule" in self.measure_params and not isinstance(self.measure_params["rule"], dict):
             raise ValueError("measure_params.rule must be a mapping of GraphRule fields")
+        try:
+            params_hash(self.measure_params)
+        except QuantLabError as e:
+            raise ValueError(str(e)) from None
         return self
 
 
@@ -243,27 +251,62 @@ class MeasureScore(_Base):
             }
         return picked
 
-    def predict(self, ctx) -> Prediction:
-        p = self.params
-        inputs = ctx.inputs
+    def _check_inputs(self, inputs) -> None:
         cache = inputs.cache
-        if cache is not None and not isinstance(cache, MeasureCache):
+        if cache is None:
+            return
+        if not isinstance(cache, MeasureCache):
             raise QuantLabError(
                 "bad_cache", f"measure_score reads a MeasureCache, got {type(cache).__name__}"
             )
+        if inputs.data_fingerprint is None:
+            raise QuantLabError(
+                "bad_option", "a measure cache needs InputServices.data_fingerprint (the data the view serves; "
+                "the engine sets it): without it a value could be served on other data",
+            )  # fmt: skip
+        if (inputs.vectors is not None or inputs.tokens is not None) and inputs.variant == "real":
+            raise QuantLabError(
+                "bad_option", "substituted vectors or tokens with a measure cache need their own variant (not "
+                "'real'): the variant is the cache's name for the inputs",
+            )  # fmt: skip
+
+    def _vectors(self, inputs, d, eval_at):
+        """The vector lookup builder. At the decision clock the default lookup is held to the document's clock
+        for the encoder (refused or disclosed as at the document clock); a substituted one is used as is."""
+        vs = self.params.measure_params.get("vector_source")
+        if inputs.vectors is not None or vs is None or eval_at == d.known_at.at:
+            return inputs.vectors
+
+        def build(view):
+            def lookup(ids):
+                view._encoder_check(vs, d.known_at.at)
+                return view.vectors(vs, ids)
+
+            return lookup
+
+        return build
+
+    def predict(self, ctx) -> Prediction:
+        p = self.params
+        inputs = ctx.inputs
+        self._check_inputs(inputs)
+        cache = inputs.cache
         vs = p.measure_params.get("vector_source")
-        card = ctx.view.encoder_card(vs).card_hash if vs is not None and cache is not None else ""
+        # the encoder card enters the key when the real vectors are read (in both modes, so a missing vector
+        # source behaves the same with and without a cache)
+        card = ctx.view.encoder_card(vs).card_hash if vs is not None and inputs.vectors is None else ""
         items = self._items(ctx)
 
         def value(d) -> float:
             eval_at = d.known_at.at if p.evaluate_at == "document" else ctx.at
             fn = bind_measure(p.measure, {"source": p.text_source, "doc_id": d.doc_id}, self._mparams,
-                              vectors=inputs.vectors, tokens=inputs.tokens)  # fmt: skip
+                              vectors=self._vectors(inputs, d, eval_at), tokens=inputs.tokens)  # fmt: skip
             view = ctx.view.at(eval_at)
             if cache is None:
                 return fn(view)
-            key = MeasureKey(p.measure, self._phash, self._rhash, card, cache.data_fingerprint, p.text_source,
-                             d.doc_id, eval_at.isoformat(), inputs.variant)  # fmt: skip
+            key = MeasureKey(p.measure, self._phash, self._rhash, card, inputs.data_fingerprint, p.text_source,
+                             d.doc_id, eval_at.isoformat(), inputs.variant, view.basis,
+                             view.strict_encoder)  # fmt: skip
             return cache.get_or_compute(key, fn, view=view)
 
         scores: dict[str, float] = {}

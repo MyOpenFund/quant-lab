@@ -50,8 +50,9 @@ Phase 2b-1: the backtest engine (in progress).
   input variant); a hit re-logs the reads that computed the value, so the journal is the same with the cache on
   and off; each look-ahead rerun gets a cold cache. `RunOptions.measure_cache=False` turns it off
   (`measure_cache_off`, no longer `measure_cache_ignored`); `BacktestResult.cache_stats` counts hits and misses.
-  `PointInTimeView.encoder_card` (metadata) and `PointInTimeView.relog`; documents and chunks are read faster
-  (the same refusals).
+  The engine sets `InputServices.data_fingerprint`, which the key takes; substituted vectors or tokens with a
+  cache need their own variant. `PointInTimeView.encoder_card` (metadata); documents and chunks are read
+  faster (the same refusals).
 - **Injected and truncated catalogs.** `Catalog.with_future_rows` injects into a table its source does not
   list in `table_roles` (read as observations, as the view does; it used to be skipped) and adds rows
   anchored on `t` (re-versions of each visible entity's last valid dates before `t` and a recent backfill);

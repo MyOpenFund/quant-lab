@@ -586,12 +586,26 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
 
 
 def _run_inputs(opts: RunOptions, fingerprint: str) -> InputServices:
-    """The run's input services: with the measure cache on, a fresh ``MeasureCache`` on the run's data unless
-    ``inputs`` holds one (``[cache_fingerprint_mismatch]`` when it carries other data; anything else than a
-    ``MeasureCache`` is ``[bad_option]``); off, no cache."""
+    """The run's input services, with the run's data fingerprint (another one given is
+    ``[cache_fingerprint_mismatch]``). With the measure cache on, a fresh ``MeasureCache`` on the run's data
+    unless ``inputs`` holds one (``[cache_fingerprint_mismatch]`` when it carries other data; anything else than
+    a ``MeasureCache`` is ``[bad_option]``), and substituted vectors or tokens under the variant ``"real"`` are
+    ``[bad_option]``; off, no cache."""
     inputs = opts.inputs or InputServices()
+    if inputs.data_fingerprint not in (None, fingerprint):
+        raise QuantLabError(
+            "cache_fingerprint_mismatch",
+            "the input services name other data than the run's catalog: leave data_fingerprint to the engine",
+        )
+    inputs = replace(inputs, data_fingerprint=fingerprint)
     if not opts.measure_cache:
         return replace(inputs, cache=None)
+    substituted = inputs.vectors is not None or inputs.tokens is not None
+    if substituted and inputs.variant == "real":
+        raise QuantLabError(
+            "bad_option", "substituted vectors or tokens with the measure cache on need their own variant (not "
+            "'real'): the variant is the cache's name for the inputs",
+        )  # fmt: skip
     if inputs.cache is None:
         return replace(inputs, cache=MeasureCache(fingerprint))
     if not isinstance(inputs.cache, MeasureCache):

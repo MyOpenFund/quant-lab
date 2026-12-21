@@ -196,13 +196,13 @@ def _curve_diff(a: list, b: list) -> str | None:
 
 
 def _fresh_inputs(inputs: InputServices | Callable[[], InputServices] | None) -> InputServices:
-    """Each rerun's input services: the run's services (or a factory's new ones) without their cache, so the
-    rerun's engine gives it a fresh, cold ``MeasureCache`` on the rerun's own data. Lookups the caller supplies
-    (``vectors``, ``tokens``) are passed as they are: the test does not cover them."""
+    """Each rerun's input services: the run's services (or a factory's new ones) without their cache and data
+    fingerprint, so the rerun's engine gives it a fresh, cold ``MeasureCache`` on the rerun's own data. Lookups
+    the caller supplies (``vectors``, ``tokens``) are passed as they are: the test does not cover them."""
     if inputs is None:
         return InputServices()
     made = inputs if isinstance(inputs, InputServices) else inputs()
-    return replace(made, cache=None)
+    return replace(made, cache=None, data_fingerprint=None)  # the rerun's data are not the run's
 
 
 class _VariantVectors:

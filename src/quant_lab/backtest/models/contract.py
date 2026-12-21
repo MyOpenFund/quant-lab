@@ -10,7 +10,8 @@
   it is a valid prediction for the universe;
 - a model whose params have an ``evaluate_at`` field (``measure_score``) predicts the same at each instant with
   ``evaluate_at: document`` and ``evaluate_at: decision``: the measure is computed at the document's clock or at
-  the decision, and a measure that reads past its document's clock tells them apart;
+  the decision, and a measure that reads past its document's clock tells them apart; the ex-post disclosures
+  and the refusals (with and without ``strict_encoder``) must be the same too;
 - the model predicts, validly, at each instant on the same catalog with random prices (the rows, dates and
   clocks of every price, level and return series of the book kept, the values drawn at random);
 - refused: no instant (``[bad_contract_check]``) and a prediction with no finite score at every instant
@@ -135,13 +136,22 @@ def check_model(
         )
     if "evaluate_at" in first.info.params.model_fields:
         clocks = {c: {**dict(params or {}), "evaluate_at": c} for c in ("document", "decision")}
+
+        def outcome(t, p, strict):
+            view = PointInTimeView(catalog, t, strict_encoder=strict)
+            try:
+                return ("ok", predict(view, p), view.ex_post_metadata)
+            except Exception as e:  # noqa: BLE001 - a refusal is part of the outcome compared across clocks
+                return ("error", type(e).__name__, getattr(e, "code", None))
+
         for t in instants:
-            got = {c: predict(PointInTimeView(catalog, t), p) for c, p in clocks.items()}
-            if not results_equal(got["document"], got["decision"]):
-                raise AssertionError(
-                    f"evaluate_at is not equivalent at {t.isoformat()}: document {got['document']!r:.200}, "
-                    f"decision {got['decision']!r:.200}"
-                )
+            for strict in (False, True):
+                got = {c: outcome(t, p, strict) for c, p in clocks.items()}
+                if not results_equal(got["document"], got["decision"]):
+                    raise AssertionError(
+                        f"evaluate_at is not equivalent at {t.isoformat()} (strict_encoder={strict}): document "
+                        f"{got['document']!r:.200}, decision {got['decision']!r:.200}"
+                    )
     random = _random_catalog(catalog, book, int(rng.integers(2**63 - 1)))
     for t in instants:
         predict(PointInTimeView(random, t))

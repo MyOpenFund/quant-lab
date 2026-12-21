@@ -17,8 +17,8 @@ Two kinds of reads use information from after ``as_of`` on purpose and are discl
 the clock (``"<source>:<series_id>"``), and an encoder whose effective cutoff is on or after the UTC
 date of ``as_of`` (``"<source>:encoder:<model_id>@<cutoff>"``; refused instead with ``strict_encoder=True``).
 
-``access_log`` holds one ``AccessRecord`` per successful public call (``relog`` adds the reads a cache
-served a value for). ``table_role`` and ``encoder_card`` are metadata: nothing is read or logged.
+``access_log`` holds one ``AccessRecord`` per successful public call (a measure cache re-logs the reads
+that computed a value it serves). ``table_role`` and ``encoder_card`` are metadata: nothing is read or logged.
 
 ``view.at(t)`` gives a view of the same catalog at an earlier instant (never a later one): the designs
 compute each row's measures in a view at the row's own instant.
@@ -186,17 +186,39 @@ class PointInTimeView:
         disclosed (``vectors()`` discloses an encoder whose cutoff is not before ``as_of``)."""
         return self._source(source, VectorSource, "encoder_card").encoder
 
-    def relog(self, records: Sequence[AccessRecord], disclosures: Sequence[str] = ()) -> None:
-        """Log reads that a computation made in a view of the same catalog at the same instant, and its
-        disclosures, as if made here: a cache that serves a stored value re-logs the reads that computed it,
-        so the access logs (and the tree logs of tracked ancestors) are the same as on a computation. A
-        record whose clock is after ``as_of`` is refused (``LookAheadError`` ``[after_as_of]``). Re-logged
-        chunk reads do not unlock ``vectors()``."""
+    # --- the measure cache's path (internal) -----------------------------------------------------
+
+    def _cache_child(self) -> PointInTimeView:
+        """A tracked child at this instant with a disclosure list of its own: what a cached computation in it
+        reads and discloses can be stored, then merged here with ``_relog`` (on a miss and on a hit alike)."""
+        child = self.at(self._as_of, track=True)
+        child._ex_post = []
+        return child
+
+    def _system_read(self, r: AccessRecord) -> bool:
+        """Whether a record reads a system-knowledge table (read latest, without the clock)."""
+        if r.method not in ("series", "panel") or len(r.args) < 2:
+            return False
+        try:
+            src = self._catalog.get(r.args[0])
+        except QuantLabError:
+            return False
+        roles = getattr(src, "table_roles", None)
+        return callable(roles) and roles().get(r.args[1]) == "system_knowledge"
+
+    def _relog(self, records: Sequence[AccessRecord], disclosures: Sequence[str] = ()) -> None:
+        """Log reads that a computation made in a view of the same catalog at the same instant, and merge its
+        disclosures, as if made here: a measure cache that serves a stored value re-logs the reads that
+        computed it, so the access logs (and the tree logs of tracked ancestors) are the same as on a
+        computation. A record whose clock is after ``as_of`` is refused (``LookAheadError``
+        ``[after_as_of]``), except a read of a system-knowledge table (read latest on purpose and disclosed).
+        Re-logged chunk reads do not unlock ``vectors()``."""
         recs = tuple(records)
         for r in recs:
             if not isinstance(r, AccessRecord):
-                raise QuantLabError("bad_args", f"relog takes AccessRecords, got {type(r).__name__}")
-            if r.max_known_at is not None and not r.max_known_at <= self._as_of:
+                raise QuantLabError("bad_args", f"_relog takes AccessRecords, got {type(r).__name__}")
+            late = r.max_known_at is not None and not r.max_known_at <= self._as_of
+            if late and not self._system_read(r):
                 raise LookAheadError(
                     f"a {r.method} read with clock {r.max_known_at.isoformat()} is after as_of "
                     f"{self._as_of.isoformat()}",
@@ -206,6 +228,22 @@ class PointInTimeView:
             self._disclose(str(x))
         for r in recs:
             self._push(r)
+
+    def _encoder_check(self, source: str, at: datetime) -> None:
+        """What ``vectors()`` does about the encoder, judged at ``at`` instead of ``as_of``: refuse
+        (``strict_encoder``) or disclose an encoder whose effective cutoff is on or after the UTC date of
+        ``at``. A value computed at a decision for a document known at ``at`` is held to the document's
+        clock, as one computed in the view at ``at``."""
+        card = self._source(source, VectorSource, "vectors").encoder
+        if card.effective_cutoff < ensure_utc(at, "at").date():
+            return
+        if self._strict_encoder:
+            raise LookAheadError(
+                f"{source}: encoder {card.model_id!r} has effective cutoff {card.effective_cutoff.isoformat()}, "
+                f"not before the date of {at.isoformat()}",
+                code="encoder_after_as_of",
+            )
+        self._disclose(f"{source}:encoder:{card.model_id}@{card.effective_cutoff.isoformat()}")
 
     # --- internals -------------------------------------------------------------------------------
 

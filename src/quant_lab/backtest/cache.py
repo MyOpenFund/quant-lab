@@ -2,7 +2,9 @@
 
 A text or graph signal computes one measure per document at an evaluation instant. ``MeasureCache`` keeps each
 value under a ``MeasureKey``: the measure, a hash of its parameters, the graph rule hash, the encoder card hash,
-the data fingerprint, the document (source and id), the evaluation instant and the input variant.
+the data fingerprint, the document (source and id), the evaluation instant, the input variant, and the
+evaluation view's basis and ``strict_encoder``. The variant names the inputs: a computation with substituted
+vectors or tokens must carry its own variant (the default ``"real"`` names the real inputs).
 
 **Key equivalence.** Within one data fingerprint, the rows a computation can read are exactly those visible at
 its evaluation instant. So (fingerprint, ``eval_at``) determines the (id, ``known_at``) of every row the
@@ -13,16 +15,17 @@ A cache carries one data fingerprint and refuses a key with another (``[cache_fi
 computed on other data is never served. The engine gives each run a fresh cache (on the run's fingerprint) and
 each look-ahead rerun a cold one.
 
-**Reads on a hit.** Given the view at the key's instant, a miss computes in a tracked child of it and keeps the
-reads it made (and the ex-post disclosures it added); a hit re-logs those reads into the view
-(``PointInTimeView.relog``). A decision's reads, its newest clock and its journal are then the same whether a
-value was computed or served.
+**Reads on a hit.** Given the view at the key's instant, a miss computes in a tracked child of it with its own
+disclosure list and keeps the reads and disclosures it made; a hit re-logs those reads and disclosures into the
+view (an internal path of ``PointInTimeView``). A decision's reads, its newest clock, its disclosures and its
+journal are then the same whether a value was computed or served.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -34,7 +37,8 @@ __all__ = ["MeasureCache", "MeasureKey", "params_hash"]
 
 @dataclass(frozen=True, slots=True)
 class MeasureKey:
-    """What a cached measure value depends on (see the module docstring). ``eval_at`` is an ISO instant."""
+    """What a cached measure value depends on (see the module docstring). ``eval_at`` is an ISO instant;
+    ``basis`` and ``strict_encoder`` are the evaluation view's (they change what it serves or refuses)."""
 
     measure: str
     params_hash: str
@@ -45,12 +49,38 @@ class MeasureKey:
     doc_id: str
     eval_at: str
     variant: str
+    basis: str = "known_at"
+    strict_encoder: bool = False
+
+
+def _canonical(x: Any, where: str) -> None:
+    if x is None or isinstance(x, bool | str | int):
+        return
+    if isinstance(x, float):
+        if not math.isfinite(x):
+            raise QuantLabError("bad_params", f"{where} is {x!r}: a measure parameter must be finite")
+        return
+    if isinstance(x, list):
+        for i, v in enumerate(x):
+            _canonical(v, f"{where}[{i}]")
+        return
+    if isinstance(x, dict):
+        for k, v in x.items():
+            if not isinstance(k, str):
+                raise QuantLabError("bad_params", f"{where} has the key {k!r}: keys must be strings")
+            _canonical(v, f"{where}.{k}")
+        return
+    raise QuantLabError(
+        "bad_params", f"{where} is a {type(x).__name__}: use JSON values (strings, numbers, lists, mappings)"
+    )
 
 
 def params_hash(params: Mapping[str, Any]) -> str:
-    """sha256 of the canonical JSON of a measure's parameters (sorted keys, no whitespace; a value with no JSON
-    form is written with ``str``)."""
-    blob = json.dumps(dict(params), sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
+    """sha256 of the canonical JSON of a measure's parameters (sorted keys, no whitespace). Refused with
+    ``[bad_params]``: a value with no exact JSON form (NaN or infinity, a key that is not a string, a tuple, a
+    date, an array, any other object), since two such values could hash the same."""
+    _canonical(dict(params), "params")
+    blob = json.dumps(dict(params), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -107,8 +137,9 @@ class MeasureCache:
         """The value under ``key``, computed by ``fn`` on a miss.
 
         Without ``view``, ``fn()`` is called. With ``view`` (a ``PointInTimeView`` at the key's instant, else
-        ``[bad_cache_key]``), a miss calls ``fn`` on a tracked child of ``view`` and keeps its reads and new
-        ex-post disclosures; a hit re-logs them into ``view``."""
+        ``[bad_cache_key]``), a miss calls ``fn`` on a tracked child of ``view`` with a disclosure list of its
+        own and keeps the reads and every disclosure of that computation; the disclosures are merged into
+        ``view`` on a miss, and the reads and disclosures re-logged into it on a hit."""
         self._check(key)
         if view is not None and view.as_of.isoformat() != key.eval_at:
             raise QuantLabError(
@@ -118,23 +149,26 @@ class MeasureCache:
         if entry is not None:
             self._hits += 1
             if view is not None:
-                view.relog(entry.reads, entry.disclosures)
+                view._relog(entry.reads, entry.disclosures)
             return entry.value
         if view is None:
             entry = _Entry(float(fn()))
         else:
-            before = set(view.ex_post_metadata)
-            child = view.at(view.as_of, track=True)
+            child = view._cache_child()
             value = float(fn(child))
-            added = tuple(x for x in view.ex_post_metadata if x not in before)
-            entry = _Entry(value, tuple(child.tree_access_log), added)
+            entry = _Entry(value, tuple(child.tree_access_log), tuple(child.ex_post_metadata))
+            view._relog((), entry.disclosures)  # the reads reached view's tracked ancestors already
         self._misses += 1
         self._store[key] = entry
         return entry.value
 
     def poison(self, key: MeasureKey, value: float) -> None:
-        """Replace the value under ``key`` (stored if absent, with no reads); counts nothing. For tests: a
-        poisoned real cache must make the look-ahead test fail."""
+        """Replace the value under ``key``, keeping its reads; counts nothing; a key the cache does not hold is
+        ``[bad_cache_key]``. For tests only: a poisoned real cache must make the look-ahead test fail."""
         self._check(key)
         old = self._store.get(key)
-        self._store[key] = _Entry(float(value), old.reads, old.disclosures) if old else _Entry(float(value))
+        if old is None:
+            raise QuantLabError(
+                "bad_cache_key", f"the cache holds no value for {key.doc_id!r} at {key.eval_at}"
+            )
+        self._store[key] = _Entry(float(value), old.reads, old.disclosures)

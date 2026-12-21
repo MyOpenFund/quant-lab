@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import warnings
+from datetime import date
 
 import numpy as np
 import pytest
@@ -13,13 +15,18 @@ from backtest_world import close_at
 from quant_lab.backtest.instruments import InstrumentBook
 from quant_lab.backtest.models import ModelInfo, Prediction, build_model, make_context, model
 from quant_lab.backtest.models import base as base_mod
-from quant_lab.backtest.models.builtin import MEASURE_SCORE_MAX_AGE_DAYS, measure_score_lookback
+from quant_lab.backtest.models.builtin import (
+    MEASURE_SCORE_MAX_AGE_DAYS,
+    MEASURE_SCORE_MAX_DAYS,
+    measure_score_lookback,
+)
 from quant_lab.backtest.models.contract import check_model
-from quant_lab.errors import QuantLabError, QuantLabWarning
+from quant_lab.errors import LookAheadError, QuantLabError, QuantLabWarning
 from quant_lab.measures import list_measures
 from quant_lab.pit.view import PointInTimeView
 from text_world import (
     AT,
+    CARD,
     ENTITIES,
     TERMS,
     MemText,
@@ -170,6 +177,13 @@ def test_a_revision_published_later_is_used_once_known(data, doc_value):
         {"evaluate_at": "never"},
         {"max_age_days": -1},
         {"measure_params": {"text_source": "other"}},
+        {"max_age_days": MEASURE_SCORE_MAX_DAYS + 1},  # past the named bound
+        {"combine": "mean_window", "window_days": MEASURE_SCORE_MAX_DAYS + 1},
+        {"measure_params": {"part": "text", "x": float("nan")}},  # no canonical JSON form
+        {"measure_params": {"part": "text", "x": {1: "a"}}},  # a non-string key
+        {"measure_params": {"part": "text", "x": date(2020, 1, 1)}},
+        {"measure_params": {"part": "text", "x": np.arange(3.0)}},
+        {"measure_params": {"part": "text", "x": object()}},
     ],
 )
 def test_bad_params_are_refused(params):
@@ -270,3 +284,73 @@ def test_the_contract_checks_the_evaluate_at_equivalence(data, registry):
     with pytest.raises(AssertionError, match="evaluate_at"):
         check_model("clock_leak", "1", {}, panel_catalog(data), BOOK, instants=INSTANTS[:1], universe=ENTITIES,
                     rng=np.random.default_rng(0))  # fmt: skip
+
+
+# --- the encoder under either clock -------------------------------------------------------------------
+
+EMB = {**TERMS, "measure": "novelty.embedding", "measure_params": {"part": "text", "vector_source": "vec"}}
+
+
+def _late_encoder(data, release):
+    cat = panel_catalog(data)
+    vec = cat.get("vec")
+    vec.encoder = dataclasses.replace(CARD, release_date=release)
+    vec._set = dataclasses.replace(vec._set, card=vec.encoder)
+    return cat
+
+
+def _clock_outcome(cat, mode, strict):
+    v = PointInTimeView(cat, AT, strict_encoder=strict)
+    ctx = make_context(v, AT, ENTITIES, BOOK, np.random.default_rng(0), None)
+    try:
+        p = build_model("measure_score", "1", {**EMB, "evaluate_at": mode}).predict(ctx)
+    except LookAheadError as e:
+        return ("refused", e.code)
+    return ("ok", v.ex_post_metadata, dict(p.scores))
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_an_encoder_released_between_the_documents_and_the_decision_is_seen_by_both_clocks(data, strict):
+    cat = _late_encoder(data, AT.date() - days(3))  # after the items' clocks, before the decision
+    doc_mode, dec_mode = _clock_outcome(cat, "document", strict), _clock_outcome(cat, "decision", strict)
+    assert str(doc_mode) == str(dec_mode)  # NaN scores compare as text
+    if strict:
+        assert doc_mode == ("refused", "encoder_after_as_of")
+    else:
+        assert doc_mode[0] == "ok" and any(":encoder:test/encoder@" in x for x in doc_mode[1])
+
+
+def test_an_encoder_released_before_every_document_is_disclosed_by_neither(data):
+    cat = _late_encoder(data, date(2020, 1, 1))
+    assert _clock_outcome(cat, "decision", True)[1] == [] == _clock_outcome(cat, "document", True)[1]
+
+
+def test_the_contract_compares_the_disclosures_of_both_clocks(data, registry):
+    class P(BaseModel):
+        evaluate_at: str = "document"
+
+    @model
+    class DisclosureLeak:  # the same scores, but only the decision clock discloses a read
+        info = ModelInfo("disclosure_leak", "1", P, 0, 0, ("documents",))
+
+        def __init__(self, params):
+            self.params = params
+
+        def fit(self, ctx, labels):
+            return ""
+
+        def predict(self, ctx):
+            if self.params.evaluate_at == "decision":
+                ctx.view.encoder_card("vec")
+                ctx.view._disclose("vec:encoder:x@2030-01-01")
+            return Prediction(dict.fromkeys(ctx.universe, 1.0))
+
+    with pytest.raises(AssertionError, match="evaluate_at"):
+        check_model("disclosure_leak", "1", {}, panel_catalog(data), BOOK, instants=INSTANTS[:1],
+                    universe=ENTITIES, rng=np.random.default_rng(0))  # fmt: skip
+
+
+def test_the_contract_runs_measure_score_with_a_late_encoder(data):
+    cat = _late_encoder(data, AT.date() - days(3))
+    check_model("measure_score", "1", EMB, cat, BOOK, instants=INSTANTS[:1], universe=ENTITIES,
+                rng=np.random.default_rng(0))  # fmt: skip

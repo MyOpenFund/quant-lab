@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+from dataclasses import replace
+from datetime import date
+
 import numpy as np
 import pytest
 
@@ -14,6 +18,8 @@ from quant_lab.data.snapshot import catalog_fingerprint
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.pit.invariance import results_equal
 from quant_lab.pit.view import AccessRecord, PointInTimeView
+from quant_lab.sources.files import FileSeries
+from quant_lab.sources.registry import Catalog
 from text_world import AT, CARD, ENTITIES, TERMS, MemText, days, doc, panel_catalog, panel_data, sheet
 
 
@@ -25,6 +31,46 @@ def data(tmp_path_factory):
 @pytest.fixture(scope="module")
 def cat(data):
     return panel_catalog(data)
+
+
+@pytest.fixture(scope="module")
+def sk_cat(data, tmp_path_factory):
+    """The panel with a system-knowledge table (a sector map) whose row is known long after the run."""
+    path = tmp_path_factory.mktemp("sk") / "sk.csv"
+    path.write_text(
+        "series_id,entity,valid_date,observed_at,known_at,known_at_kind,known_at_basis,value\n"
+        "sector,E01,2022-12-01,2030-01-01T00:00:00Z,2030-01-01T00:00:00Z,published,synthetic,3\n"
+    )
+    sk = FileSeries(path, name="sk", system_knowledge={"sector": "a static map"})
+    return Catalog({**{n: panel_catalog(data).get(n) for n in ("text", "mkt", "vec")}, "sk": sk})
+
+
+@pytest.fixture
+def sector_measure(monkeypatch):
+    """``test.sector_len``: the item's text length times the rows of the system-knowledge sector map."""
+    from quant_lab.measures import base as mbase
+
+    monkeypatch.setattr(mbase, "_REGISTRY", dict(mbase._REGISTRY))
+
+    @mbase.measure(mbase.MeasureInfo("test.sector_len", "custom", "text length x sector rows", "exact"))
+    class SectorLen:
+        def compute(self, ctx):
+            rows = len(ctx.view.series("sk", "sector").df)
+            d = next(
+                d for d in ctx.view.documents(ctx.params["text_source"]) if d.doc_id == ctx.item["doc_id"]
+            )
+            return float(len(d.parts["text"]) * rows)
+
+    return {"measure": "test.sector_len", "text_source": "text", "doc_type": "filing"}
+
+
+def late_encoder_catalog(data, release: date):
+    """The panel with the vector source's encoder released on ``release`` (its cutoff then)."""
+    c = panel_catalog(data)
+    vec = c.get("vec")
+    vec.encoder = dataclasses.replace(CARD, release_date=release)
+    vec._set = dataclasses.replace(vec._set, card=vec.encoder)
+    return c
 
 
 def key(**over) -> MeasureKey:
@@ -75,11 +121,9 @@ def test_poison_replaces_a_value():
     c = MeasureCache("fp")
     c.get_or_compute(key(), lambda: 1.0)
     c.poison(key(), 9.0)
-    c.poison(key(doc_id="new"), 3.0)
-    assert (
-        c.get_or_compute(key(), lambda: 1.0) == 9.0
-        and c.get_or_compute(key(doc_id="new"), lambda: 1.0) == 3.0
-    )
+    assert c.get_or_compute(key(), lambda: 1.0) == 9.0
+    with pytest.raises(QuantLabError, match="bad_cache_key"):
+        c.poison(key(doc_id="new"), 3.0)  # only a value the cache holds can be poisoned
 
 
 def test_a_hit_relogs_the_reads_of_the_miss(cat):
@@ -111,9 +155,20 @@ def test_relog_refuses_a_read_after_as_of(cat):
     v = PointInTimeView(cat, AT)
     late = AccessRecord("documents", ("text", None), 1, AT + days(1))
     with pytest.raises(LookAheadError):
-        v.relog([late])
-    v.relog([AccessRecord("documents", ("text", None), 1, AT)], ["text:encoder:x@2020-01-01"])
+        v._relog([late])
+    v._relog([AccessRecord("documents", ("text", None), 1, AT)], ["text:encoder:x@2020-01-01"])
     assert len(v.access_log) == 1 and v.ex_post_metadata == ["text:encoder:x@2020-01-01"]
+    assert not hasattr(PointInTimeView, "relog")  # the cache's path, not a public read
+
+
+def test_relog_takes_a_system_knowledge_read_known_after_as_of(sk_cat):
+    v = PointInTimeView(sk_cat, AT)
+    rec = PointInTimeView(sk_cat, AT)
+    rec.series("sk", "sector")
+    (r,) = rec.access_log
+    assert r.max_known_at > AT  # read latest, without the clock
+    v._relog([r], ["sk:sector"])
+    assert v.access_log == [r]
 
 
 def test_encoder_card_is_metadata_and_not_logged(cat):
@@ -129,6 +184,8 @@ BOOK = InstrumentBook.from_sheet(sheet(TERMS))
 
 
 def predict(cat, params, inputs, at=AT):
+    if inputs.cache is not None and inputs.data_fingerprint is None:
+        inputs = replace(inputs, data_fingerprint=catalog_fingerprint(cat))
     ctx = make_context(PointInTimeView(cat, at), at, ENTITIES, BOOK, np.random.default_rng(0), inputs)
     return build_model("measure_score", "1", params).predict(ctx)
 
@@ -268,7 +325,7 @@ def test_poisoned_real_cache_fails_lookahead(cat):
     cache = MeasureCache(catalog_fingerprint(cat))
     run(cat, InputServices(cache=cache))
     for k in cache:
-        cache.poison(k, 0.5 + 0.01 * len(k.doc_id) + hash(k.eval_at) % 7)
+        cache.poison(k, 0.5 + 0.01 * len(k.doc_id) + int(k.eval_at[8:10]) % 7)
     rep = run(cat, InputServices(cache=cache), lookahead=True).lookahead
     assert rep.status == "failed" and {f.field for f in rep.failures} >= {"prediction"}
 
@@ -285,3 +342,109 @@ def test_the_variant_enters_the_run_cache_keys(cat):
     c = MeasureCache(catalog_fingerprint(cat))
     res = run(cat, InputServices(cache=c, variant="draw-3"))
     assert res.cache_stats["misses"] > 0 and {k.variant for k in c} == {"draw-3"}
+
+
+# --- review fixes -------------------------------------------------------------------------------------
+
+EMB = {**TERMS, "measure": "novelty.embedding", "measure_params": {"part": "text", "vector_source": "vec"}}
+
+
+def test_cache_on_off_equality_with_a_system_knowledge_read(sk_cat, sector_measure):
+    on = run_backtest(sheet(sector_measure), sk_cat, options=RunOptions())
+    off = run_backtest(sheet(sector_measure), sk_cat, options=RunOptions(measure_cache=False))
+    assert on.cache_stats["hits"] > 0
+    assert on.journal == off.journal and on.ex_post_metadata == off.ex_post_metadata
+    assert "sk:sector" in on.ex_post_metadata
+
+
+def test_a_shared_cache_hit_keeps_the_ex_post_disclosure(data):
+    lc = late_encoder_catalog(data, date(2024, 1, 1))  # the encoder is released after every decision
+    fp = catalog_fingerprint(lc)
+    cache = MeasureCache(fp)
+    run_backtest(sheet(EMB), lc, options=RunOptions(inputs=InputServices(cache=cache)))
+    late = sheet(EMB, start="2023-06-01")
+    on = run_backtest(late, lc, options=RunOptions(inputs=InputServices(cache=cache)))
+    off = run_backtest(late, lc, options=RunOptions(measure_cache=False))
+    assert on.cache_stats["misses"] == 0 and on.cache_stats["hits"] > 0  # every value served
+    assert on.ex_post_metadata == off.ex_post_metadata and any(":encoder:" in x for x in off.ex_post_metadata)
+    assert on.journal == off.journal
+
+
+def test_a_model_level_hit_keeps_the_ex_post_disclosure(data):
+    lc = late_encoder_catalog(data, date(2024, 1, 1))
+    inputs = InputServices(cache=MeasureCache(catalog_fingerprint(lc)))
+    predict(lc, EMB, inputs)
+    v_on = PointInTimeView(lc, AT)
+    v_off = PointInTimeView(lc, AT)
+    for v, inp in ((v_on, inputs), (v_off, InputServices())):
+        if inp.cache is not None:
+            inp = replace(inp, data_fingerprint=catalog_fingerprint(lc))
+        ctx = make_context(v, AT, ("E02",), BOOK, np.random.default_rng(0), inp)
+        build_model("measure_score", "1", EMB).predict(ctx)
+    assert v_on.ex_post_metadata == v_off.ex_post_metadata != []
+
+
+def _random(view):
+    return lambda ids: np.random.default_rng(len(ids)).normal(size=(len(ids), CARD.dim))
+
+
+def _tokens(text, chunk_id=None):
+    return ["x", str(chunk_id)]
+
+
+@pytest.mark.parametrize("sub", [{"vectors": _random}, {"tokens": _tokens}])
+def test_substituted_inputs_under_the_real_variant_are_refused(cat, sub):
+    fp = catalog_fingerprint(cat)
+    with pytest.raises(QuantLabError, match="bad_option"):
+        predict(cat, EMB, InputServices(cache=MeasureCache(fp), **sub))
+    with pytest.raises(QuantLabError, match="bad_option"):
+        run(cat, InputServices(**sub))  # the run's fresh cache would be shared with real values
+    predict(cat, EMB, InputServices(**sub))  # no cache: nothing to confuse
+    run(cat, InputServices(**sub), measure_cache=False)
+    predict(cat, EMB, InputServices(cache=MeasureCache(fp), variant="draw-1", **sub))
+
+
+def test_the_key_takes_the_data_fingerprint_of_the_inputs(data):
+    a = panel_catalog(data, MemText([doc("E01", AT - days(40), "alpha beta", "d0"),
+                                     doc("E01", AT - days(5), "alpha beta gamma", "d1")]))  # fmt: skip
+    b = panel_catalog(data, MemText([doc("E01", AT - days(40), "alpha beta", "d0"),
+                                     doc("E01", AT - days(5), "zeta eta theta iota", "d1")]))  # fmt: skip
+    fa, fb = catalog_fingerprint(a), catalog_fingerprint(b)
+    assert fa != fb
+    c = MeasureCache(fa)
+    predict(a, TERMS, InputServices(cache=c, data_fingerprint=fa))
+    with pytest.raises(QuantLabError, match="cache_fingerprint_mismatch"):
+        predict(b, TERMS, InputServices(cache=c, data_fingerprint=fb))
+    ctx = make_context(
+        PointInTimeView(b, AT), AT, ENTITIES, BOOK, np.random.default_rng(0), InputServices(cache=c)
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):  # a cache with no fingerprint to check it against
+        build_model("measure_score", "1", TERMS).predict(ctx)
+    with pytest.raises(QuantLabError, match="cache_fingerprint_mismatch"):
+        run_backtest(sheet(TERMS), b, options=RunOptions(inputs=InputServices(data_fingerprint=fa)))
+
+
+def test_the_run_sets_the_data_fingerprint(cat):
+    c = MeasureCache(catalog_fingerprint(cat))
+    run(cat, InputServices(cache=c))
+    assert {k.data_fingerprint for k in c} == {catalog_fingerprint(cat)}
+
+
+def test_basis_and_strict_encoder_enter_the_key(cat):
+    fp = catalog_fingerprint(cat)
+    c = MeasureCache(fp)
+    for strict in (False, True):
+        v = PointInTimeView(cat, AT, strict_encoder=strict)
+        ctx = make_context(v, AT, ENTITIES, BOOK, np.random.default_rng(0),
+                           InputServices(cache=c, data_fingerprint=fp))  # fmt: skip
+        build_model("measure_score", "1", EMB).predict(ctx)
+    assert {(k.basis, k.strict_encoder) for k in c} == {("known_at", False), ("known_at", True)}
+    assert c.stats["hits"] == 0
+
+
+def test_a_missing_vector_source_with_substituted_vectors_is_the_same_with_and_without_cache(cat):
+    cat2 = Catalog({"text": cat.get("text"), "mkt": cat.get("mkt")})
+    fp = catalog_fingerprint(cat2)
+    off = predict(cat2, EMB, InputServices(vectors=_random, variant="draw-1"))
+    on = predict(cat2, EMB, InputServices(cache=MeasureCache(fp), vectors=_random, variant="draw-1"))
+    assert results_equal(dict(on.scores), dict(off.scores))

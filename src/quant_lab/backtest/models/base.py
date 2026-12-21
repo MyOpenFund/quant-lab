@@ -46,10 +46,16 @@ __all__ = [
 
 @dataclass(frozen=True)
 class InputServices:
+    """What a model reads beside the view: ``cache`` (a ``MeasureCache`` or None), ``variant`` (the name of the
+    inputs: ``"real"`` for the real ones; substituted ``vectors`` or ``tokens`` with a cache need another name),
+    the substituted lookups, and ``data_fingerprint`` (the data the view serves, set by the engine; a cache is
+    only used when it is known)."""
+
     cache: Any = None
     variant: str = "real"
     vectors: Callable | None = None
     tokens: Callable | None = None
+    data_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
