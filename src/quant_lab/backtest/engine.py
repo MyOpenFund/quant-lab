@@ -61,8 +61,8 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
 
-__all__ = ["DECISION_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
-           "PreparedRun", "RunOptions", "run_backtest"]  # fmt: skip
+__all__ = ["DECISION_STREAM", "DRYRUN_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "RELABEL_STREAM",
+           "BacktestResult", "CloseInstant", "PreparedRun", "RunOptions", "run_backtest"]  # fmt: skip
 
 # Orders below this many units are not placed [OURS: rebalancing a position already at its target leaves float
 # dust of about 1e-17 units, which is no trade].
@@ -71,6 +71,8 @@ DUST_UNITS = 1e-15
 DECISION_STREAM = 0
 LOOKAHEAD_STREAM = 1
 INJECTION_STREAM = 2
+RELABEL_STREAM = 3  # then the null draw's index
+DRYRUN_STREAM = 4  # then the dry run leg's index
 
 
 @dataclass(frozen=True)

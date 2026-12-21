@@ -96,6 +96,17 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
   the journal check with data.
+- **Sheet hypothesis and evaluation blocks.** `hypothesis.quantity` is `excess_return`, `alpha`,
+  `active_return` or `signal_link` (`metric` and `hypothesis.metric` are refused `not_yet_supported`; a
+  `signal_link` with a benchmark is `[benchmark_unused]`). `evaluation.nulls` gains `kind` (`auto`, `relabel`,
+  `time_shift`), `random_text` (`auto`, `off`) and `random_text_draws`; draws are at least 20 when set
+  (`[null_draws_too_few]`, was 1), and `random_text_draws` that no leg can use is
+  `[random_text_draws_unused]`. `evaluation.baselines` takes `equal_weight` and
+  `{encoder_free: {measure, measure_params}}` (was a list of names; a repeat is `[duplicate_baseline]`);
+  `evaluation.predictive_se` (`ols`, `ewc`) and `evaluation.benchmark` (runs without a hypothesis;
+  `[benchmark_misplaced]` beside one) are new. Seed streams `RELABEL_STREAM` (3) and `DRYRUN_STREAM` (4).
+  **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): 0.2.0 is unreleased,
+  so no hash was published.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

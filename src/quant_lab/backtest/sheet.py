@@ -30,10 +30,13 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
+    Tag,
     ValidationError,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from quant_lab.errors import QuantLabError
 from quant_lab.sources.registry import Catalog
@@ -287,21 +290,75 @@ class BenchmarkRef(_Strict):
 
 
 class HypothesisSpec(_Strict):
-    quantity: Literal["excess_return", "alpha", "active_return", "signal_link", "metric"]
+    """What the run must show. ``alpha`` and ``active_return`` name their ``benchmark``; ``signal_link`` takes
+    none (``[benchmark_unused]``); ``metric`` hypotheses come in a later version (``not_yet_supported``)."""
+
+    quantity: Literal["excess_return", "alpha", "active_return", "signal_link"]
     benchmark: BenchmarkRef | None = None
     direction: Literal["greater", "less", "two_sided"]
     threshold: float = 0.0
-    metric: Name | None = None
+
+
+NULL_DRAWS_MIN = 20
+"""The fewest null draws a sheet may ask for: with B draws the smallest empirical p is 1/(1 + B), and
+p < 0.05 needs B >= 20 (1/20 = 0.05 is not below 0.05)."""
+
+
+def _enough_draws(v: int) -> int:
+    if v < NULL_DRAWS_MIN:
+        raise PydanticCustomError(
+            "null_draws_too_few",
+            "{draws} draws cannot give a null p below 0.05 (the smallest p is 1/(1 + draws))",
+            {"draws": v},
+        )
+    return v
+
+
+Draws = Annotated[int, AfterValidator(_enough_draws)]
 
 
 class NullsSpec(_Strict):
-    draws: int | None = Field(default=None, ge=1)
+    """The null legs. ``draws`` unset runs no null (``nulls: not_run``, disclosed). ``kind: auto`` picks the
+    relabelling null or the time shift from the universe; ``random_text`` adds the random-text leg for models
+    that read text (``off`` skips it), with ``random_text_draws`` draws (default ``draws``)."""
+
+    draws: Draws | None = None
+    kind: Literal["auto", "relabel", "time_shift"] = "auto"
+    random_text: Annotated[Literal["auto", "off"], BeforeValidator(_bool_to_on_off)] = "auto"
+    random_text_draws: Draws | None = None
+
+
+class EncoderFreeSpec(_Strict):
+    measure: Name
+    measure_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class EncoderFreeBaseline(_Strict):
+    """The encoder-free sibling of a text or graph signal: the same strategy scored by ``measure``."""
+
+    encoder_free: EncoderFreeSpec
+
+
+def _baseline_kind(v: Any) -> str:
+    return "encoder free" if isinstance(v, Mapping) else "baseline name"  # tags with a space: never a path
+
+
+Baseline = Annotated[
+    Annotated[Literal["equal_weight"], Tag("baseline name")] | Annotated[EncoderFreeBaseline, Tag("encoder free")],
+    Discriminator(_baseline_kind),
+]  # fmt: skip
 
 
 class EvaluationSpec(_Strict):
+    """What a run reports beside its metrics. ``predictive_se`` is the SE(beta) part of the one-entity
+    Amihud-Hurvich slope (``ols``, the paper's; or ``ewc``); ``benchmark`` is for runs without a hypothesis
+    (alpha, active return and correlation reported); a hypothesis names its own."""
+
     metrics: list[Name] | None = None
-    baselines: list[Name] = Field(default_factory=list)
+    baselines: list[Baseline] = Field(default_factory=list)
     nulls: NullsSpec = Field(default_factory=NullsSpec)
+    predictive_se: Literal["ols", "ewc"] = "ols"
+    benchmark: BenchmarkRef | None = None
     lookahead_check: OnOff = "on"
     lookahead_cuts: int = Field(default=3, ge=1)
 
@@ -361,6 +418,12 @@ def _later_features(raw: Mapping[str, Any]) -> list[SheetProblem]:
         b = raw.get(block)
         if isinstance(b, Mapping) and key in b:
             add(f"{block}.{key}", what)
+    hyp = raw.get("hypothesis")
+    if isinstance(hyp, Mapping):
+        if hyp.get("quantity") == "metric":
+            add("hypothesis.quantity", "quantity: metric")
+        if "metric" in hyp:
+            add("hypothesis.metric", "hypothesis.metric")
     if raw.get("target") is not None:
         add("target", "a training target (labels)")
     sig = raw.get("signal")
@@ -387,6 +450,10 @@ _FIXES = {
     "greater_than_equal": "use a larger value",
     "less_than_equal": "use a smaller value",
     "too_short": "add at least one item",
+    "int_parsing": "use a whole number",
+    "int_from_float": "use a whole number",
+    "string_too_short": "use a non-empty name",
+    "null_draws_too_few": f"use at least {NULL_DRAWS_MIN} draws (200 for a confirmatory run), or remove the key",
 }
 
 
@@ -424,18 +491,19 @@ def _problem(path: str, code: str, message: str, fix: str) -> SheetProblem:
     return SheetProblem(path, code, message, fix)
 
 
-def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
+def _benchmark_checks(s: StrategySheet) -> list[SheetProblem]:
     out = []
-    h = s.hypothesis
-    if h is not None and h.benchmark is not None and h.benchmark.instrument not in s.instruments:
-        out.append(
-            _problem(
-                "hypothesis.benchmark.instrument",
-                "unknown_instrument",
-                f"{h.benchmark.instrument!r} is not a declared instrument class",
-                f"use one of {sorted(s.instruments)}",
+    h, ev = s.hypothesis, s.evaluation
+    for path, b in (("hypothesis.benchmark", h and h.benchmark), ("evaluation.benchmark", ev.benchmark)):
+        if b is not None and b.instrument not in s.instruments:
+            out.append(
+                _problem(
+                    f"{path}.instrument",
+                    "unknown_instrument",
+                    f"{b.instrument!r} is not a declared instrument class",
+                    f"use one of {sorted(s.instruments)}",
+                )
             )
-        )
     if h is not None and h.quantity in ("alpha", "active_return") and h.benchmark is None:
         out.append(
             _problem(
@@ -445,6 +513,69 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
                 "add benchmark: {instrument: <a declared class>, entity: <its id>}",
             )
         )
+    if h is not None and h.quantity == "signal_link" and h.benchmark is not None:
+        out.append(
+            _problem(
+                "hypothesis.benchmark",
+                "benchmark_unused",
+                "signal_link tests the scores against the next-period returns; no benchmark enters it",
+                "remove hypothesis.benchmark, or test alpha or active_return against it",
+            )
+        )
+    if h is not None and ev.benchmark is not None:
+        out.append(
+            _problem(
+                "evaluation.benchmark",
+                "benchmark_misplaced",
+                "evaluation.benchmark is for runs without a hypothesis; a hypothesis names its own benchmark",
+                "move it to hypothesis.benchmark (signal_link takes none), or remove it",
+            )
+        )
+    return out
+
+
+def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
+    out = []
+    n = s.evaluation.nulls
+    if n.random_text_draws is not None and (n.draws is None or n.random_text == "off"):
+        why = "random_text is off" if n.random_text == "off" else "no null runs without nulls.draws"
+        out.append(
+            _problem(
+                "evaluation.nulls.random_text_draws",
+                "random_text_draws_unused",
+                f"random_text_draws is set but {why}",
+                "remove random_text_draws, or set nulls.draws (and random_text: auto)",
+            )
+        )
+    seen = []
+    for i, b in enumerate(s.evaluation.baselines):
+        if b in seen:
+            out.append(
+                _problem(
+                    f"evaluation.baselines.{i}",
+                    "duplicate_baseline",
+                    "this baseline is listed twice",
+                    "remove the repeated entry",
+                )
+            )
+        seen.append(b)
+        if isinstance(b, EncoderFreeBaseline):
+            try:
+                json.dumps(b.encoder_free.measure_params, allow_nan=False)
+            except ValueError:
+                out.append(
+                    _problem(
+                        f"evaluation.baselines.{i}.encoder_free.measure_params",
+                        "finite_number",
+                        "a measure parameter is not finite",
+                        _FIXES["finite_number"],
+                    )
+                )
+    return out
+
+
+def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
+    out = _benchmark_checks(s) + _evaluation_checks(s)
     refs = [(f"instruments.{name}.source", c.source) for name, c in s.instruments.items()]
     if s.cash.rate is not None:
         refs.append(("cash.rate.source", s.cash.rate.source))

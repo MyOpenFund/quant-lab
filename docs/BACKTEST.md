@@ -23,12 +23,17 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `"16:00"`, `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`) |
-| `hypothesis` | `quantity`, `benchmark`, `direction`, `threshold`, `metric` (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines`, `nulls`, `lookahead_check` (`on`), `lookahead_cuts` (3) |
+| `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3) |
+
+`random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
+or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
+`random_text_draws` on a model that reads no text parses; `backtest validate` warns about it.
 
 `sheet_hash` identifies the variant: the canonical JSON of the sheet with its defaults filled, without `label`,
 `description` and the sources' `config` (a host path never identifies a variant; the data fingerprint
-identifies the data). `booking_hash` covers the blocks that decide the booked event stream (period, sources,
+identifies the data). It covers `hypothesis` and `evaluation`, so an edit of the null draws or the baselines
+alone is a new variant. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
 
 ## Clocks
@@ -544,7 +549,16 @@ used by the backtest commands.
 | market reader calendar span | `k * 1.6 + 10` calendar days to find the last `k` sessions | `market.CALENDAR_DAYS_PER_SESSION`, `market.CALENDAR_MARGIN_DAYS` | [OURS] |
 | `momentum` defaults | `lookback` 252, `skip` 21 sessions | `models.builtin.MomentumParams` | [OURS] |
 | `moving_average` defaults | `fast` 50, `slow` 200 sessions | `models.builtin.MAParams` | [OURS] |
-| seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2 | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM` | [OURS] |
+| seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2, relabelling 3 (then the draw), dry run 4 (then the leg) | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM`, `RELABEL_STREAM`, `DRYRUN_STREAM` | [OURS] |
+| null draws | none by default (`nulls: not_run`); at least 20 when set (`[null_draws_too_few]`: p < 0.05 needs 1/(1 + B) < 0.05) | `NullsSpec.draws`, `sheet.NULL_DRAWS_MIN` | the minimum from the empirical p; off by default [OURS] |
+| null kind | `auto` (relabelling, or the time shift on small universes), or forced `relabel` / `time_shift` | `NullsSpec.kind` | [OURS] |
+| random-text leg | `auto` for models that read text, `off`; `random_text_draws` defaults to `draws` | `NullsSpec.random_text`, `NullsSpec.random_text_draws` | [OURS] |
+| random-text draws that cannot run | refused (`[random_text_draws_unused]`) with `random_text: off` or no `draws`; on a model that reads no text, a `validate` warning | `sheet._evaluation_checks` | [OURS] |
+| encoder-free baseline | declared in the sheet: `{encoder_free: {measure, measure_params}}` | `EvaluationSpec.baselines` | [OURS] |
+| one-entity slope SE part | the augmented regression's OLS SE (the paper's iid assumption), or `ewc` | `EvaluationSpec.predictive_se` | Amihud and Hurvich 2004; the option from the spec |
+| benchmark without a hypothesis | `evaluation.benchmark`; beside a hypothesis refused (`[benchmark_misplaced]`), the hypothesis names its own | `EvaluationSpec.benchmark` | [OURS] |
+| signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
+| evaluation edits | enter the sheet hash: a new variant | `canonical_sheet` | [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
 | look-ahead vacuous status | no failure and no informative tested decision | `LookaheadReport` | [OURS] |
