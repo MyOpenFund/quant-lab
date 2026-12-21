@@ -1,0 +1,568 @@
+"""The exploratory result of a backtest, schema ``quant-lab/backtest-result/v1``.
+
+A ``StrategyResult`` is JSON-safe (missing numbers are ``None``, never NaN; ``extra="forbid"`` everywhere)
+and names no host and no absolute path (sources by their catalog names, data inputs by their snapshot names).
+Every run of this version is ``exploratory``: it reports each quantity with its inference and no verdict,
+and the plain box answers "indication, not a test". Fields:
+
+- ``run_id`` (random) and ``created_at`` (UTC ISO): the only fields that differ between two runs of the same
+  sheet on the same data; ``label`` (``exploratory``);
+- ``sheet`` (id, label, question, schema, sheet hash, family) and ``data_fingerprint`` (snapshot id and
+  inputs: names, sha256, rows, latest known-at);
+- ``model`` (name, version, params, code version, card), ``environment`` (Python and package versions),
+  ``seeds`` (the sheet's seed and the streams), ``encoders`` (each vector source's card, card hash,
+  effective cutoff and its basis), ``period`` (the sheet's period, the root view's instant, decisions and
+  sessions);
+- ``metrics`` (``metrics.performance_metrics`` on the attribution curve) and ``inference``: the EWC t of the
+  mean excess return per session (``hac_mean``: mean, t, p, the estimator, nu, n) and both Sharpe ratios,
+  an indication only;
+- ``card_split``: the same inference on the sessions on or before the model card's ``training_cutoff`` and on
+  those after it; for a model without one whose params name a ``measure_params.vector_source``, the encoder's
+  effective cutoff (``encoder_training_cutoff`` or ``encoder_release_date``). A side without a session has
+  ``n = 0``, no numbers and a note, and the run discloses ``card_split_one_sided``; no cutoff gives ``None``
+  and ``no_card_cutoff``;
+- ``curves``: the final booking and attribution equity, their gap (final and largest absolute) and the
+  first-release gap (``first_release_curve``);
+- ``lookahead_test`` (the report and its box), ``journal`` (last hash, line count, the check without data);
+- ``diagnostics``: the run's counters, the measure cache's hits and misses, the age of the newest price the
+  model read at each decision (min, median, max hours), the exits from the tradable universe,
+  ``corrections_booked`` (corrections of an entity's current mark, held or not, that the tracker applied) and
+  ``delistings`` (positions closed at the delisting return: an entity with a non-zero position when its prices
+  went stale; a stale entity not held is not counted);
+- ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
+  when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
+- ``plain``: the question, the answer, the look-ahead box and what the run does not show.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import uuid
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from quant_lab.backtest.journal import check_journal_lines, journal_genesis
+from quant_lab.backtest.metrics import excess_returns, performance_metrics
+from quant_lab.errors import QuantLabError
+from quant_lab.stats._common import json_safe
+from quant_lab.stats.hac import hac_mean
+
+__all__ = [
+    "CANCELLED_WARN_SHARE",
+    "EXPLORATORY_ANSWER",
+    "STRATEGY_RESULT_SCHEMA",
+    "CardSplit",
+    "PlainBox",
+    "SplitSide",
+    "StrategyResult",
+    "build_strategy_result",
+    "first_release_curve",
+    "load_strategy_result",
+]
+
+STRATEGY_RESULT_SCHEMA = "quant-lab/backtest-result/v1"
+EXPLORATORY_ANSWER = "indication, not a test"
+# most_orders_cancelled: more than this share of the orders placed were cancelled unfilled [OURS].
+CANCELLED_WARN_SHARE = 0.5
+# What an exploratory run does not show, always [OURS: wording].
+DOES_NOT_SHOW = (
+    "a verdict: an exploratory run reports quantities with their inference, not a test",
+    "the variants tried: nothing corrects for how many sheets were run",
+    "baselines, nulls and the minimum detectable effect",
+    "risk against a benchmark (beta, correlation)",
+)
+
+
+class _M(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, populate_by_name=True)
+
+
+class SheetRecord(_M):
+    id: str
+    label: str
+    question: str
+    schema_: str = Field(alias="schema")
+    sheet_hash: str
+    family: str | None
+
+
+class DataRecord(_M):
+    snapshot_id: str
+    inputs: list[dict[str, Any]]
+
+
+class ModelRecord(_M):
+    name: str
+    version: str
+    params: dict[str, Any]
+    code_version: dict[str, Any]
+    card: dict[str, Any] | None
+
+
+class Seeds(_M):
+    root: int
+    streams: dict[str, int]
+
+
+class PeriodRecord(_M):
+    start: str
+    end: str
+    as_of: str
+    root_as_of: str
+    decisions: int
+    first_decision: str | None
+    last_decision: str | None
+    sessions: int
+    first_session: str | None
+    last_session: str | None
+
+
+class MeanInference(_M):
+    mean: float | None
+    t: float | None
+    p: float | None
+    lrv: str
+    nu: int | None
+    n: int
+
+
+class Inference(_M):
+    excess_return: MeanInference | None
+    sharpe_naive: float | None
+    sharpe_lo: float | None
+    note: str
+
+
+class SplitSide(_M):
+    n: int
+    mean: float | None
+    t: float | None
+    p: float | None
+    note: str | None = None
+
+
+class CardSplit(_M):
+    cutoff: str
+    basis: Literal["model_training_cutoff", "encoder_training_cutoff", "encoder_release_date"]
+    source: str | None
+    before: SplitSide
+    after: SplitSide
+
+
+class Gap(_M):
+    final: float | None
+    max_abs: float | None
+
+
+class Curves(_M):
+    booking_final: float | None
+    attribution_final: float | None
+    gap: Gap
+    first_release_gap: Gap | None
+
+
+class JournalRecord(_M):
+    last_hash: str
+    lines: int
+    check: dict[str, Any]
+
+
+class AgeSummary(_M):
+    min: float | None
+    median: float | None
+    max: float | None
+
+
+class Diagnostics(_M):
+    counters: dict[str, int]
+    cache: dict[str, Any]
+    newest_price_age_hours: AgeSummary
+    universe_exits: int
+    corrections_booked: int
+    delistings: int
+
+
+class Notice(_M):
+    code: str
+    message: str
+    count: int = 0
+
+
+class PlainBox(_M):
+    question: str
+    answer: Literal["indication, not a test"]
+    lookahead: str
+    what_it_does_not_show: list[str]
+
+
+class StrategyResult(_M):
+    schema_: Literal["quant-lab/backtest-result/v1"] = Field(default=STRATEGY_RESULT_SCHEMA, alias="schema")
+    run_id: str
+    created_at: str
+    label: Literal["exploratory"]
+    sheet: SheetRecord
+    data_fingerprint: DataRecord
+    model: ModelRecord
+    environment: dict[str, Any]
+    seeds: Seeds
+    encoders: list[dict[str, Any]]
+    period: PeriodRecord
+    metrics: dict[str, float | None]
+    inference: Inference
+    card_split: CardSplit | None
+    curves: Curves
+    lookahead_test: dict[str, Any]
+    journal: JournalRecord
+    diagnostics: Diagnostics
+    disclosures: list[Notice]
+    ex_post_metadata: list[str]
+    warnings: list[Notice]
+    licences: dict[str, str | None]
+    plain: PlainBox
+
+
+def load_strategy_result(path: str | Path) -> StrategyResult:
+    """Read a ``result.json``: ``[bad_result]`` when it cannot be read or is not a v1 backtest result."""
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise QuantLabError("bad_result", f"cannot read result {p.name!r}: {type(e).__name__}") from None
+    try:
+        return StrategyResult.model_validate_json(text)
+    except ValidationError as e:
+        lines = [f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()[:5]]
+        raise QuantLabError("bad_result", f"result {p.name!r}: " + "; ".join(lines)) from None
+
+
+# --- pieces -------------------------------------------------------------------------------------------------
+
+
+def _f(x) -> float | None:
+    if x is None:
+        return None
+    v = float(x)
+    return v if math.isfinite(v) else None
+
+
+def _mean_record(x: np.ndarray) -> MeanInference | None:
+    if not x.size:
+        return None
+    m = hac_mean(x)
+    return MeanInference(mean=_f(m.mean), t=_f(m.t), p=_f(m.p), lrv=m.lrv, nu=m.nu, n=m.n)
+
+
+def _side(x: np.ndarray, what: str) -> SplitSide:
+    if not x.size:
+        return SplitSide(n=0, mean=None, t=None, p=None, note=f"no session {what} the cutoff")
+    m = hac_mean(x)
+    note = None if m.reason is None else f"no inference: {m.reason.replace('_', ' ')}"
+    return SplitSide(n=m.n, mean=_f(m.mean), t=_f(m.t), p=_f(m.p), note=note)
+
+
+def _card_cutoff(mdl, catalog) -> tuple[date, str, str | None] | None:
+    """``(cutoff, basis, vector source)``: the model card's training cutoff, else the effective cutoff of the
+    encoder of the ``measure_params.vector_source`` the model's params name, else ``None``."""
+    card = getattr(getattr(mdl, "info", None), "card", None)
+    if card is not None and card.training_cutoff is not None:
+        return card.training_cutoff, "model_training_cutoff", None
+    mp = getattr(getattr(mdl, "params", None), "measure_params", None)
+    vs = mp.get("vector_source") if isinstance(mp, Mapping) else None
+    if isinstance(vs, str) and vs in catalog.names():
+        enc = getattr(catalog.get(vs), "encoder", None)
+        if enc is not None:
+            basis = "encoder_training_cutoff" if enc.training_cutoff is not None else "encoder_release_date"
+            return enc.effective_cutoff, basis, vs
+    return None
+
+
+def first_release_curve(res) -> np.ndarray | None:
+    """The equity of the run's booked positions with the latest returns [OURS diagnostic]: from the initial
+    equity, each session adds ``sum_e V_e(s-1) R_e(s) + cash(s-1) cash_return(s)``, ``V`` and ``cash`` as booked
+    at the previous close and ``R`` the total returns of ``MarketReader(root view).returns`` (0 where an entity
+    has none). Its gap to the attribution curve is what first releases, costs, the financing spread, borrow,
+    delistings and late entries changed; ``None`` without sessions."""
+    ri = res.result_inputs
+    eq = res.equity
+    if eq is None or not len(eq):
+        return None
+    sessions = list(eq["session"])
+    T = len(sessions)
+    held = sorted({int(i) for idx, _ in ri["close_values"] for i in idx})
+    names = ri["names"]
+    col = {c: j for j, c in enumerate(held)}
+    V = np.zeros((T, len(held)))
+    for s, (idx, vals) in enumerate(ri["close_values"][:T]):
+        if len(idx):
+            V[s, [col[int(i)] for i in idx]] = vals
+    booked = np.asarray(ri["close_equity"][:T], dtype=float)
+    cash = booked - V.sum(axis=1)
+    R = np.zeros((T, len(held)))
+    if held:
+        from quant_lab.backtest.market import MarketReader
+
+        cal, root = ri["calendar"], ri["root"]
+        last = min(root.as_of.date(), cal._cal.last_session.date())  # the reader clamps to the calendar too
+        n = len(cal.sessions_in_range(sessions[0], last)) + 1
+        ents = [names[i] for i in held]
+        got = MarketReader(root, ri["book"], cal).returns(ents, n)
+        R = got.reindex(pd.Index(sessions, dtype=object)).to_numpy(dtype=float, copy=True)
+        R[~np.isfinite(R)] = 0.0
+    cr = np.array(eq["cash_return"], dtype=float)
+    cr[~np.isfinite(cr)] = 0.0
+    step = np.zeros(T)
+    step[1:] = (V[:-1] * R[1:]).sum(axis=1) + cash[:-1] * cr[1:]
+    step[0] = ri["initial_equity"] * cr[0]
+    return ri["initial_equity"] + np.cumsum(step)
+
+
+def _gap(a: np.ndarray, b: np.ndarray) -> Gap:
+    d = a - b
+    d = d[np.isfinite(d)]
+    if not d.size:
+        return Gap(final=None, max_abs=None)
+    return Gap(final=_f(d[-1]), max_abs=_f(np.abs(d).max()))
+
+
+def _environment() -> dict[str, Any]:
+    from quant_lab.study.runner import _environment as env
+
+    return env()
+
+
+def _card_dict(card) -> dict[str, Any] | None:
+    if card is None:
+        return None
+    return json_safe(
+        {k: (v.isoformat() if isinstance(v, date) else v) for k, v in dataclasses.asdict(card).items()}
+    )
+
+
+def _encoders(catalog) -> list[dict[str, Any]]:
+    out = []
+    for name in sorted(catalog.names()):
+        enc = getattr(catalog.get(name), "encoder", None)
+        if enc is None or not hasattr(enc, "effective_cutoff"):
+            continue
+        out.append({"source": name, "card": enc.to_dict(), "card_hash": enc.card_hash,
+                    "effective_cutoff": enc.effective_cutoff.isoformat(),
+                    "cutoff_basis": "training_cutoff" if enc.training_cutoff is not None else "release_date"})  # fmt: skip
+    return out
+
+
+def _licences(catalog) -> dict[str, str | None]:
+    out = {}
+    for name in sorted(catalog.names()):
+        lic = getattr(catalog.get(name), "licence", None)
+        out[name] = None if lic is None else str(lic)
+    return out
+
+
+def _exits(decision_lines) -> int:
+    n, prev = 0, None
+    for dl in decision_lines:
+        cur = set(dl["universe"])
+        if prev is not None:
+            n += len(prev - cur)
+        prev = cur
+    return n
+
+
+def _ages(lines) -> AgeSummary:
+    a = np.array(
+        [x.newest_price_age_hours for x in lines if x.newest_price_age_hours is not None], dtype=float
+    )
+    if not a.size:
+        return AgeSummary(min=None, median=None, max=None)
+    return AgeSummary(min=_f(a.min()), median=_f(np.median(a)), max=_f(a.max()))
+
+
+# --- the result ---------------------------------------------------------------------------------------------
+
+
+def build_strategy_result(res) -> StrategyResult:
+    """The ``StrategyResult`` of a ``BacktestResult`` (``res.result`` calls it once, on first access)."""
+    from quant_lab.backtest.engine import DECISION_STREAM, INJECTION_STREAM, LOOKAHEAD_STREAM
+    from quant_lab.data.snapshot import _input_dict
+
+    ri = res.result_inputs
+    sheet, catalog, mdl = ri["sheet"], ri["catalog"], ri["model"]
+    initial = float(ri["initial_equity"])
+    eq = res.equity
+    lines = res.journal
+    genesis = journal_genesis(res.sheet_hash, res.data_fingerprint)
+    last_hash = lines[-1].hash if lines else genesis
+    check = check_journal_lines(lines, last_hash=last_hash, genesis=genesis)
+    legs: dict[str, float] = {}
+    for rec in res.intervals:
+        for k, v in rec.cash_legs.items():
+            legs[k] = legs.get(k, 0.0) + float(v)
+    metrics = performance_metrics(
+        eq, initial_equity=initial, turnover=[x.turnover for x in lines], cash_legs=legs
+    )
+    disclosures = [Notice(code=d.code, message=d.message, count=d.count) for d in res.disclosures]
+    warnings: list[Notice] = []
+
+    x_all = excess_returns(eq) if len(eq) else np.zeros(0)
+    ok = np.isfinite(x_all)
+    x = x_all[ok]
+    if sheet.cash.rate is None:
+        disclosures.append(Notice(code="excess_is_raw", message="no cash rate: the excess returns are the raw "
+                                  "returns (a cash return of zero)"))  # fmt: skip
+    lv = np.asarray(eq["attribution"], dtype=float) if len(eq) else np.zeros(0)
+    if (lv <= 0).any():
+        disclosures.append(Notice(code="equity_not_positive", message="the attribution equity reached zero or "
+                                  "below: CAGR and Calmar are not defined", count=int((lv <= 0).sum())))  # fmt: skip
+
+    cut = _card_cutoff(mdl, catalog)
+    split = None
+    if cut is None:
+        disclosures.append(Notice(code="no_card_cutoff", message="the model card states no training cutoff and "
+                                  "the model names no encoder: no split before and after a cutoff"))  # fmt: skip
+    else:
+        c, basis, src = cut
+        days = (
+            np.array([s <= c for s in eq["session"]], dtype=bool)[ok] if len(eq) else np.zeros(0, dtype=bool)
+        )
+        split = CardSplit(cutoff=c.isoformat(), basis=basis, source=src,
+                          before=_side(x[days], "on or before"), after=_side(x[~days], "after"))  # fmt: skip
+        if split.before.n == 0 or split.after.n == 0:
+            empty = "before" if split.before.n == 0 else "after"
+            disclosures.append(Notice(code="card_split_one_sided", message=f"the cutoff {c.isoformat()} ({basis}) "
+                                      f"leaves no session {empty} it: one side of the split is empty"))  # fmt: skip
+
+    first = None
+    try:
+        fr = first_release_curve(res)
+    except QuantLabError as e:
+        fr = None
+        disclosures.append(Notice(code="first_release_gap_unavailable", message=f"[{e.code}] {e}"))
+    if fr is not None:
+        first = _gap(lv, fr)
+    booking = np.asarray(eq["booking"], dtype=float) if len(eq) else np.zeros(0)
+    curves = Curves(
+        booking_final=_f(booking[-1]) if booking.size else None,
+        attribution_final=_f(lv[-1]) if lv.size else None,
+        gap=_gap(booking, lv),
+        first_release_gap=first,
+    )
+
+    n = len(res.decision_lines)
+    if n and all(dl["skipped"] for dl in res.decision_lines):
+        warnings.append(Notice(code="all_decisions_skipped", message=f"every one of the {n} decisions was "
+                               "skipped: the run never traded on its model", count=n))  # fmt: skip
+    placed = res.counters.get("orders_placed", 0)
+    unfilled = res.counters.get("unfilled_orders", 0)
+    if placed and unfilled / placed > CANCELLED_WARN_SHARE:
+        warnings.append(Notice(code="most_orders_cancelled", message=f"{unfilled} of {placed} orders were cancelled "
+                               f"unfilled (more than {CANCELLED_WARN_SHARE:.0%}): prices arrive later than the "
+                               "schedule trades", count=unfilled))  # fmt: skip
+
+    codes = {d.code for d in disclosures}
+    does_not_show = list(DOES_NOT_SHOW)
+    if "no_costs" in codes:
+        does_not_show.append("results after transaction costs: none were declared")
+    if res.lookahead.status == "not_run":
+        does_not_show.append("whether the model reads ahead: the look-ahead test was not run")
+    params = getattr(mdl, "params", None)
+    params = (
+        params.model_dump(mode="json") if isinstance(params, BaseModel) else dict(sheet.signal.model.params)
+    )
+    from quant_lab.backtest.models import model_code_version
+
+    sessions = list(eq["session"]) if len(eq) else []
+    body = {
+        "run_id": uuid.uuid4().hex,
+        "created_at": datetime.now(UTC).isoformat(),
+        "label": "exploratory",
+        "sheet": {
+            "id": sheet.id,
+            "label": sheet.label,
+            "question": sheet.question,
+            "schema": sheet.schema_,
+            "sheet_hash": res.sheet_hash,
+            "family": sheet.family,
+        },
+        "data_fingerprint": {
+            "snapshot_id": res.data_fingerprint,
+            "inputs": [_input_dict(i) for i in ri["snapshot_inputs"]],
+        },
+        "model": {
+            "name": sheet.signal.model.name,
+            "version": str(sheet.signal.model.version),
+            "params": params,
+            "code_version": model_code_version(mdl),
+            "card": _card_dict(getattr(mdl.info, "card", None)),
+        },
+        "environment": _environment(),
+        "seeds": {
+            "root": sheet.seed,
+            "streams": {
+                "decision": DECISION_STREAM,
+                "lookahead": LOOKAHEAD_STREAM,
+                "injection": INJECTION_STREAM,
+            },
+        },
+        "encoders": _encoders(catalog),
+        "period": {
+            "start": sheet.period.start.isoformat(),
+            "end": sheet.period.end.isoformat(),
+            "as_of": sheet.period.as_of.isoformat(),
+            "root_as_of": res.root_as_of.isoformat(),
+            "decisions": n,
+            "first_decision": res.decisions[0].at.isoformat() if res.decisions else None,
+            "last_decision": res.decisions[-1].at.isoformat() if res.decisions else None,
+            "sessions": len(sessions),
+            "first_session": sessions[0].isoformat() if sessions else None,
+            "last_session": sessions[-1].isoformat() if sessions else None,
+        },
+        "metrics": metrics,
+        "inference": {
+            "excess_return": _mean_record(x),
+            "sharpe_naive": metrics["sharpe_naive"],
+            "sharpe_lo": metrics["sharpe_lo"],
+            "note": "the EWC t of the mean excess return per session and both Sharpe ratios: an indication, "
+            "not a test (no multiplicity correction, no null)",
+        },
+        "card_split": split,
+        "curves": curves,
+        "lookahead_test": {**res.lookahead.to_dict(), "box": res.lookahead.box_text()},
+        "journal": {"last_hash": last_hash, "lines": len(lines), "check": check.model_dump(mode="json")},
+        "diagnostics": {
+            "counters": dict(sorted(res.counters.items())),
+            "cache": dict(res.cache_stats),
+            "newest_price_age_hours": _ages(lines),
+            "universe_exits": _exits(res.decision_lines),
+            "corrections_booked": res.counters.get("corrections_booked", 0),
+            "delistings": res.counters.get("delistings", 0),
+        },
+        "disclosures": disclosures,
+        "ex_post_metadata": list(res.ex_post_metadata),
+        "warnings": warnings,
+        "licences": _licences(catalog),
+        "plain": {
+            "question": sheet.question,
+            "answer": EXPLORATORY_ANSWER,
+            "lookahead": res.lookahead.box_text(),
+            "what_it_does_not_show": does_not_show,
+        },
+    }
+    return StrategyResult.model_validate(_safe(body))
+
+
+def _safe(obj: Any) -> Any:
+    """``json_safe`` through nested pydantic records (kept as records)."""
+    if isinstance(obj, BaseModel):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _safe(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_safe(v) for v in obj]
+    return json_safe(obj)

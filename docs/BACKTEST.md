@@ -101,7 +101,7 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
   decision; a breach is `[ledger_identity]`, a ledger bug.
 - A sheet without a cash rate discloses `no_cash_rate` (cash earns nothing, negative cash pays the spread
   only); a declared rate with no value known on a day discloses `cash_rate_missing` with the day count.
-- `RunOptions.out_dir` is accepted and not used yet: it discloses `out_dir_ignored`.
+- `RunOptions.out_dir` writes the run directory (see [the result and the run directory](#the-result-and-the-run-directory)).
 
 ## `measure_score` and the measure cache
 
@@ -235,6 +235,63 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
   entities x weekly decisions, the default test (cuts 171, 440, 781 of 992) takes about 200 s, after
   a run of about 45 s.
 
+## The result and the run directory
+
+Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
+(`quant-lab/backtest-result/v1`) that reports each quantity with its inference and no verdict; its plain box
+answers "indication, not a test". It is built on first access (a look-ahead rerun never pays for it), from the
+run's fields and the positions booked at each close, and it builds the journal whose last hash it binds.
+
+- **Metrics** (`performance_metrics`) are computed on the attribution curve, whose return at session `s` is
+  `attribution_pnl[s] / E_attr(s - 1)` with `E_attr` before the first session the initial equity. The excess
+  return is the attribution return minus the cash return; without a cash rate it is the raw return, and the
+  result discloses `excess_is_raw`. CAGR `(E_T/E_0)^(P/T) - 1` with `P` = 252; volatility `sd sqrt(P)`; Sharpe
+  naive `mean(x)/sd(x) sqrt(P)` and Lo `mean(x)/sqrt(ewc_lrv(x - mean, ewc_nu(T))) sqrt(P)`; Sortino against 0;
+  max drawdown from a running peak that starts at `E_0`; Calmar; hit rate; one-way turnover per decision and
+  annualised (half the journal's `sum |target - held|`); mean gross and net exposure over the booking equity;
+  costs, financing and borrow paid and interest earned over the initial equity (the cash legs of the run's
+  intervals, from decision 0). A quantity that is undefined is `None`: a ratio of a flat curve (a standard
+  deviation at or below `ZERO_SD_TOL`), a dispersion of one session, CAGR and Calmar once the attribution equity
+  has reached zero or below (disclosed `equity_not_positive`).
+- **Inference** is the EWC t of the mean excess return per session (`hac_mean`: mean, t, p, estimator, nu, n)
+  and both Sharpe ratios, an indication only.
+- **Card split.** The same inference on the sessions on or before a cutoff and on those after it. The cutoff is
+  the model card's `training_cutoff`; for a model without one whose params name a
+  `measure_params.vector_source` (`measure_score` on an encoder), the encoder's effective cutoff (its training
+  cutoff, else its release date). A side without a session has `n = 0`, no numbers and a note, and the result
+  discloses `card_split_one_sided`; without a cutoff `card_split` is `None` and the result discloses
+  `no_card_cutoff`. Built-in rule models state no cutoff.
+- **Curves.** The final booking and attribution equity and their gap (final and largest absolute), and the
+  **first-release gap** [OURS diagnostic]: the attribution equity minus the equity of the same positions (as
+  booked at each close) earning the latest total returns (`MarketReader(root view).returns`) and the cash return.
+  It is near zero when nothing was revised; first releases later corrected, costs, the financing spread, borrow,
+  delistings and late entries show in it. `equity.parquet` carries the curve (`first_release`).
+- **Diagnostics.** The run's counters, the measure cache's hits and misses, the age of the newest price the model
+  read at each decision (min, median, max hours), the exits from the tradable universe, `corrections_booked`
+  (corrections of an entity's current mark that the tracker applied, held or not; a correction of an older
+  session is `older_corrections` and books nothing) and `delistings` (positions closed at the delisting return:
+  an entity with a non-zero position when its prices went stale; a stale entity not held is not counted).
+- **Warnings.** `all_decisions_skipped` when every decision was skipped; `most_orders_cancelled` when more than
+  `CANCELLED_WARN_SHARE` of the orders placed were cancelled unfilled.
+- **Plain box.** The question, the answer "indication, not a test", the look-ahead box, and what the run does not
+  show (a verdict, the variants tried, baselines, nulls and the minimum detectable effect, benchmark risk; costs
+  when none were declared; look-ahead when the test did not run).
+
+`RunOptions(out_dir=DIR)` writes `RUN_FILES` into `DIR`: `journal.jsonl` first, then `equity.parquet`,
+`sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
+written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
+(`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead`, `writing`
+(one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
+(absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
+total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then
+`os.replace`, so a crash while writing leaves the previous status and no temporary file. No file names a host or
+an absolute path.
+
+**Cost.** On 20 years x 500 entities x weekly momentum (992 decisions), the run takes about 50 s; with `out_dir`
+it takes 77-102 s over two measurements: the journal build 16-20 s, its check without data 10 s, the
+first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
+format is unchanged.
+
 ## Parameters register
 
 | Parameter | Value | Where | Source |
@@ -276,3 +333,17 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
 | substituted inputs | need a variant other than `"real"` when a cache is used | `engine._run_inputs`, `MeasureScore` | the spec's key by draw; the refusal [OURS] |
 | measure cache lifetime | a fresh cache per run, on by default; a given cache must carry the run's fingerprint | `engine._run_inputs`, `RunOptions.measure_cache` | per run from the spec |
 | text-path benchmark bound | 120 s for 100 entities, monthly documents over 10 years, weekly decisions, `novelty.terms` | `tests/perf/test_text_speed.py` `BOUND_S` | [OURS] |
+| periods per year | 252 | `metrics.PERIODS_PER_YEAR` | [OURS] |
+| flat-curve threshold | a standard deviation (or the square root of the EWC long-run variance) at or below 1e-12 gives no ratio | `metrics.ZERO_SD_TOL` | [OURS] |
+| volatility and Sharpe dispersion | `ddof=1`; Sortino's downside deviation `sqrt(mean(min(x, 0)^2))` against 0 | `metrics.performance_metrics` | [OURS] |
+| turnover | one-way: half the journal's `sum |target - held|`, mean per decision and total per year of sessions | `metrics.performance_metrics` | [OURS] |
+| exposure | mean over sessions of gross and net exposure over the booking equity, sessions with booking equity at or below zero left out | `metrics.performance_metrics` | [OURS] |
+| costs, financing, borrow, interest | the cash legs of the run's intervals (from decision 0) over the initial equity; paid legs positive | `metrics.performance_metrics` | [OURS] |
+| most orders cancelled | warned when `unfilled_orders / orders_placed > 0.5` | `result.CANCELLED_WARN_SHARE` | [OURS] |
+| card split sides | before: sessions on or before the cutoff; after: sessions after it (as phase 1's encoder split) | `result.build_strategy_result` | [OURS] |
+| card split cutoff for a model without one | the encoder of `measure_params.vector_source`, its training cutoff else its release date | `result._card_cutoff` | spec (the encoder's effective cutoff); the lookup [OURS] |
+| first-release gap | the booked positions at each close earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
+| plain box wording | "indication, not a test" and the list of what the run does not show | `result.EXPLORATORY_ANSWER`, `result.DOES_NOT_SHOW` | the answer from the spec; the list [OURS] |
+| status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
+| status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
+| `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |

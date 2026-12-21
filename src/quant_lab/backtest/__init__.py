@@ -8,6 +8,7 @@ from __future__ import annotations
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
+from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
 from quant_lab.backtest.journal import (
     JOURNAL_SCHEMA,
     CheckItem,
@@ -21,6 +22,7 @@ from quant_lab.backtest.journal import (
 )
 from quant_lab.backtest.lookahead import LookaheadFailure, LookaheadReport, lookahead_test, stratified_cuts
 from quant_lab.backtest.market import MarketReader
+from quant_lab.backtest.metrics import performance_metrics
 from quant_lab.backtest.models import (
     DecisionContext,
     InputServices,
@@ -37,6 +39,7 @@ from quant_lab.backtest.models import (
     validate_prediction,
 )
 from quant_lab.backtest.models.contract import check_model
+from quant_lab.backtest.result import STRATEGY_RESULT_SCHEMA, StrategyResult, load_strategy_result
 from quant_lab.backtest.sheet import (
     STRATEGY_SCHEMA,
     SheetError,
@@ -52,6 +55,9 @@ from quant_lab.backtest.sheet import (
 
 __all__ = [
     "JOURNAL_SCHEMA",
+    "RUN_FILES",
+    "STATUS_SCHEMA",
+    "STRATEGY_RESULT_SCHEMA",
     "STRATEGY_SCHEMA",
     "BacktestResult",
     "CheckItem",
@@ -74,6 +80,7 @@ __all__ = [
     "RunOptions",
     "SheetError",
     "SheetProblem",
+    "StrategyResult",
     "StrategySheet",
     "booking_hash",
     "build_model",
@@ -85,15 +92,19 @@ __all__ = [
     "line_hash",
     "list_models",
     "load_sheet",
+    "load_strategy_result",
     "lookahead_test",
     "make_context",
     "model",
     "model_code_version",
     "parse_sheet",
+    "performance_metrics",
     "read_journal",
+    "read_status",
     "run_backtest",
     "sheet_hash",
     "stratified_cuts",
     "validate_prediction",
     "write_journal",
+    "write_status",
 ]

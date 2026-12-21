@@ -59,10 +59,22 @@ Phase 2b-1: the backtest engine (in progress).
   its fingerprint digests the injected rows on top of the source's own fingerprint; both views are faster on
   large tables.
 - **Disclosures.** A sheet without a cash rate discloses `no_cash_rate` (a data gap stays
-  `cash_rate_missing`); `RunOptions.out_dir` and `measure_cache` are accepted but not used yet and are
-  disclosed. The ledger identity is
+  `cash_rate_missing`); `RunOptions.measure_cache=False` is disclosed (`out_dir_ignored` is gone: `out_dir`
+  writes the run directory). The ledger identity is
   checked at every session close; the market reader gives a name with no mark the class whose price series has a row for it,
   refusing a name priced in two classes (`[ambiguous_class]`).
+- **Exploratory result and run directory.** `BacktestResult.result` is a `StrategyResult`
+  (`quant-lab/backtest-result/v1`, `load_strategy_result`): metrics on the attribution curve
+  (`performance_metrics`: CAGR, volatility, Sharpe naive and Lo with the EWC long-run variance, Sortino, max
+  drawdown, Calmar, hit rate, turnover, exposures, costs, financing, borrow, interest; `None` where undefined),
+  the EWC t of the mean excess return, the split before and after the model card's or the encoder's cutoff, the
+  booking, attribution and first-release gaps, the look-ahead report, the journal's last hash and check,
+  diagnostics (with the new `corrections_booked` counter and `delistings`), disclosures (`excess_is_raw`, `no_card_cutoff`, `card_split_one_sided`, `equity_not_positive`),
+  warnings (`all_decisions_skipped`, `most_orders_cancelled`) and a plain box answering "indication, not a
+  test". `RunOptions.out_dir` writes `RUN_FILES` (`status.json`, `journal.jsonl`, `result.json`,
+  `equity.parquet`, `sheet.yaml`) with no host or absolute path; `write_status` / `read_status` keep an atomic,
+  progress-only status (`quant-lab/backtest-status/v1`) through the phases, `failed` with the error when a run
+  raises.
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
   by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
   of 20 years x 500 entities takes about 5 s (was 24 s).

@@ -101,6 +101,12 @@ BACKTEST = [
     "check_journal_lines",
     "MeasureCache",
     "MeasureKey",
+    "StrategyResult",
+    "load_strategy_result",
+    "performance_metrics",
+    "RUN_FILES",
+    "read_status",
+    "write_status",
 ]
 GRAPH = [
     "mutual_knn",

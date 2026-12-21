@@ -1,0 +1,142 @@
+"""The run directory of a backtest and its status file.
+
+``run_backtest(..., options=RunOptions(out_dir=DIR))`` writes ``RUN_FILES`` into ``DIR``:
+
+- ``status.json`` (``quant-lab/backtest-status/v1``): progress only, never interim P&L. ``state`` is
+  ``running``, ``completed`` or ``failed``; ``phase`` is ``decisions``, ``lookahead``, ``writing`` or
+  ``done``; ``done`` and ``total`` count the phase's steps; ``error`` names the exception of a failed run,
+  with absolute paths replaced by ``<path>``. It is rewritten atomically (a temporary file in the
+  directory, then ``os.replace``), so a reader never sees a half-written file and a crash while writing
+  leaves the previous status;
+- ``journal.jsonl``: the run's journal, whose last hash ``result.json`` binds;
+- ``result.json``: the ``StrategyResult``;
+- ``equity.parquet``: the equity frame and the first-release curve;
+- ``sheet.yaml``: the sheet as hashed (defaults filled, source configs left out, so no host path), with its
+  label and description; ``load_sheet`` reads it back to the same sheet hash.
+
+No file names a host or an absolute path. A client (the CLI, an MCP) launches the run and polls the status.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from quant_lab.errors import QuantLabError
+
+__all__ = [
+    "PHASES",
+    "RUN_FILES",
+    "STATES",
+    "STATUS_FILE",
+    "STATUS_MODE",
+    "STATUS_SCHEMA",
+    "read_status",
+    "scrub_paths",
+    "sheet_document",
+    "write_run_files",
+    "write_status",
+]
+
+STATUS_SCHEMA = "quant-lab/backtest-status/v1"
+STATUS_FILE = "status.json"
+RUN_FILES = ("status.json", "journal.jsonl", "result.json", "equity.parquet", "sheet.yaml")
+STATES = ("running", "completed", "failed")
+PHASES = ("decisions", "lookahead", "writing", "done")
+# The status file's mode (a temporary file is created 0600) [OURS: readable by the client that polls it].
+STATUS_MODE = 0o644
+# An error message is cut to this many characters in the status [OURS].
+ERROR_MAX = 500
+# A token that starts like an absolute path (POSIX, home, Windows drive or UNC) [OURS].
+_ABS_PATH = re.compile(r"(?:(?<![\w.])/|~/|\b[A-Za-z]:[\\/]|\\\\)[^\s'\"(),:;]*")
+
+
+def scrub_paths(text: str) -> str:
+    """``text`` with every absolute path replaced by ``<path>``."""
+    return _ABS_PATH.sub("<path>", text)
+
+
+def write_status(
+    directory: str | Path, state: str, phase: str, done: int, total: int, error: str | None = None
+) -> dict[str, Any]:
+    """Write ``status.json`` atomically and return what was written (``[bad_status]`` on an unknown state or
+    phase, or counts that are not ``0 <= done <= total``)."""
+    if state not in STATES or phase not in PHASES:
+        raise QuantLabError("bad_status", f"state must be one of {STATES} and phase one of {PHASES}")
+    if not (isinstance(done, int) and isinstance(total, int) and 0 <= done <= total):
+        raise QuantLabError(
+            "bad_status", f"done and total must be counts with done <= total, got {done}, {total}"
+        )
+    body = {
+        "schema": STATUS_SCHEMA,
+        "state": state,
+        "phase": phase,
+        "done": done,
+        "total": total,
+        "error": None if error is None else scrub_paths(error)[:ERROR_MAX],
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    d = Path(directory)
+    d.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".status-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(body, sort_keys=True, indent=2) + "\n")
+        os.chmod(tmp, STATUS_MODE)
+        os.replace(tmp, d / STATUS_FILE)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return body
+
+
+def read_status(directory: str | Path) -> dict[str, Any]:
+    """The status of a run directory (``[bad_status]`` when it is missing, unreadable or of another schema)."""
+    p = Path(directory) / STATUS_FILE
+    try:
+        body = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise QuantLabError("bad_status", f"cannot read {STATUS_FILE}: {type(e).__name__}") from None
+    if not isinstance(body, dict) or body.get("schema") != STATUS_SCHEMA:
+        raise QuantLabError("bad_status", f"{STATUS_FILE} is not a {STATUS_SCHEMA} status")
+    return body
+
+
+def sheet_document(sheet) -> dict[str, Any]:
+    """The sheet as ``sheet.yaml`` holds it: defaults filled, source configs left out."""
+    d = sheet.model_dump(mode="json", by_alias=True, exclude_none=True)
+    d["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "config"} for k, v in d["sources"].items()}
+    return d
+
+
+def write_run_files(directory: str | Path, res, sheet, on_file=None) -> None:
+    """Write ``journal.jsonl``, ``equity.parquet``, ``sheet.yaml`` and ``result.json`` (last: it binds the
+    journal written first) for the ``BacktestResult`` ``res``; ``on_file(k)`` is called after the k-th file."""
+    from quant_lab.backtest.journal import write_journal
+
+    d = Path(directory)
+    d.mkdir(parents=True, exist_ok=True)
+    result = res.result  # builds the journal it binds
+    write_journal(res.journal, d / "journal.jsonl")
+    _report(on_file, 1)
+    res.result_equity().to_parquet(d / "equity.parquet", index=False)
+    _report(on_file, 2)
+    text = yaml.safe_dump(sheet_document(sheet), sort_keys=False, allow_unicode=True)
+    (d / "sheet.yaml").write_text(text, encoding="utf-8", newline="\n")
+    _report(on_file, 3)
+    (d / "result.json").write_text(
+        result.model_dump_json(by_alias=True, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    _report(on_file, 4)
+
+
+def _report(on_file, k: int) -> None:
+    if on_file is not None:
+        on_file(k)

@@ -116,3 +116,31 @@ def test_lookahead_test_timing(world):
     print(f"\nlook-ahead test: {took:.1f} s, cuts {rep.tested} of {rep.total}, {rep.status}")
     assert rep.status == "passed", rep.failures
     assert took < 300.0  # measured about 200 s (3 reruns per cut, each booked from the start)
+
+
+def test_run_directory_timing(world, tmp_path):
+    """The run directory on the target sheet: the result builds the journal (and checks it) and the run writes it.
+    The spec sets no budget for writing; the bound guards against a regression (measured: run about 50 s, journal
+    build 20 s, its check 10 s, first-release curve 0.5 s, journal write 8.5 s for 197 MB; about 100 s in all)."""
+    from quant_lab.backtest.journal import check_journal_lines, write_journal
+
+    sheet, cat = world
+    t0 = time.perf_counter()
+    res = run_backtest(sheet, cat)
+    t_run = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    lines = res.journal
+    t_build = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    check_journal_lines(lines)
+    t_check = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    write_journal(lines, tmp_path / "journal.jsonl")
+    t_write = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    run_backtest(sheet, cat, options=RunOptions(out_dir=tmp_path / "run"))
+    t_all = time.perf_counter() - t0
+    size = (tmp_path / "run" / "journal.jsonl").stat().st_size / 1e6
+    print(f"\nrun {t_run:.1f} s; journal build {t_build:.1f} s, check {t_check:.1f} s, write {t_write:.1f} s "
+          f"({size:.0f} MB); run with out_dir {t_all:.1f} s")  # fmt: skip
+    assert t_all < 240.0

@@ -1,0 +1,391 @@
+"""The exploratory result ``quant-lab/backtest-result/v1``, its card split, and the run directory."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from datetime import date, timedelta
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from backtest_world import World, close_at
+from quant_lab.backtest import jobs
+from quant_lab.backtest.engine import RunOptions, run_backtest
+from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
+from quant_lab.backtest.journal import read_journal
+from quant_lab.backtest.models import ModelCard, ModelInfo, Prediction, model
+from quant_lab.backtest.result import (
+    CANCELLED_WARN_SHARE,
+    STRATEGY_RESULT_SCHEMA,
+    StrategyResult,
+    load_strategy_result,
+)
+from quant_lab.backtest.sheet import load_sheet, sheet_hash
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.calendar import TradingCalendar
+from text_world import CARD, TERMS, panel_catalog, panel_data
+from text_world import sheet as text_sheet
+
+CAL = TradingCalendar("XNYS")
+DAYS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 3, 29))
+
+
+class _NoParams(BaseModel):
+    pass
+
+
+def flat_world(entities=("A", "B"), days=DAYS) -> World:
+    w = World(entities, start=days[0], end=days[-1])
+    for i, e in enumerate(entities):
+        p = 100.0
+        for k, d in enumerate(days):
+            p *= (1.001 + 0.002 * i * (-1) ** k) if k else 1.0
+            w.price(e, d, p)
+    return w
+
+
+def constant_sheet(w: World, **over):
+    d = {
+        "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+        "portfolio": {"score": {}, "long_only": True},
+        "schedule": {"weekly": "tue"},
+        "evaluation": {"lookahead_check": "off"},
+    }
+    d.update(over)
+    return w.sheet(**d)
+
+
+def codes(xs):
+    return {x.code for x in xs}
+
+
+def strip(r: StrategyResult, *names: str) -> dict:
+    d = r.model_dump(mode="json", by_alias=True)
+    for n in names:
+        d.pop(n)
+    return d
+
+
+def _cutoff_model(name: str, cutoff: date):
+    @model
+    class _Dated:
+        info = ModelInfo(name, "1", _NoParams, 0, 0, (),
+                         ModelCard(name, "a dated test model", cutoff, "test", "trained up to its cutoff"))  # fmt: skip
+
+        def __init__(self, params):
+            pass
+
+        def fit(self, ctx, labels):
+            return ""
+
+        def predict(self, ctx):
+            return Prediction({e: 1.0 for e in ctx.universe})
+
+    return _Dated
+
+
+_cutoff_model("test_dated_mid", date(2024, 2, 15))
+_cutoff_model("test_dated_early", date(2023, 6, 1))
+_cutoff_model("test_dated_late", date(2025, 6, 1))
+
+
+def dated(w, name):
+    return constant_sheet(w, signal={"model": {"name": name, "version": "1", "params": {}}})
+
+
+@pytest.fixture(scope="module")
+def base():
+    w = flat_world()
+    return w, run_backtest(constant_sheet(w), w.catalog())
+
+
+# --- the result -------------------------------------------------------------------------------------------
+
+
+def test_exploratory_answer_is_an_indication(base):
+    _, res = base
+    r = res.result
+    assert r.plain.answer == "indication, not a test" and "verdict" not in r.model_dump()
+    assert r.label == "exploratory" and r.schema_ == STRATEGY_RESULT_SCHEMA
+    assert (
+        r.plain.question == "Do past winners keep winning?" and r.plain.lookahead == "look-ahead test not run"
+    )
+    assert r.plain.what_it_does_not_show
+
+
+def test_result_metrics_match_the_metrics_of_its_equity(base):
+    from quant_lab.backtest.metrics import performance_metrics
+
+    _, res = base
+    m = performance_metrics(res.equity, initial_equity=1.0)
+    assert res.result.metrics["cagr"] == pytest.approx(m["cagr"])
+    assert res.result.metrics["turnover_per_decision"] is not None
+    ex = res.result.inference.excess_return
+    assert ex is not None and ex.n == len(res.equity) and ex.lrv == "ewc"
+
+
+def test_card_split_on_encoder_cutoff(
+    tmp_path_factory,
+):  # measure_score with an encoder cutoff inside the period
+    data = panel_data(tmp_path_factory.mktemp("panel"))
+    cat = panel_catalog(data)
+    vec = cat.get("vec")
+    vec.encoder = dataclasses.replace(CARD, release_date=date(2023, 5, 1))
+    vec._set = dataclasses.replace(vec._set, card=vec.encoder)
+    params = {
+        **TERMS,
+        "measure": "novelty.embedding",
+        "measure_params": {"part": "text", "vector_source": "vec"},
+    }
+    r = run_backtest(text_sheet(params), cat).result
+    assert r.card_split.before.n > 0 and r.card_split.after.n > 0
+    assert r.card_split.cutoff == "2023-05-01" and r.card_split.basis == "encoder_release_date"
+    assert r.card_split.source == "vec"
+    assert r.encoders and r.encoders[0]["effective_cutoff"] == "2023-05-01"
+
+
+def test_card_split_on_a_model_card_cutoff():
+    w = flat_world()
+    r = run_backtest(dated(w, "test_dated_mid"), w.catalog()).result
+    s = r.card_split
+    assert s.basis == "model_training_cutoff" and s.cutoff == "2024-02-15"
+    assert s.before.n + s.after.n == len(DAYS) and s.before.n > 0 and s.after.n > 0
+    assert "card_split_one_sided" not in codes(r.disclosures)
+
+
+@pytest.mark.parametrize(("name", "empty"), [("test_dated_early", "before"), ("test_dated_late", "after")])
+def test_a_cutoff_outside_the_period_leaves_one_side_empty_and_says_so(name, empty):
+    w = flat_world()
+    r = run_backtest(dated(w, name), w.catalog()).result
+    side = getattr(r.card_split, empty)
+    other = getattr(r.card_split, "after" if empty == "before" else "before")
+    assert side.n == 0 and side.mean is None and side.t is None and side.p is None and side.note
+    assert other.n == len(DAYS)
+    assert "card_split_one_sided" in codes(r.disclosures)
+
+
+def test_no_cutoff_gives_no_card_split_and_discloses_it(base):
+    _, res = base
+    assert res.result.card_split is None and "no_card_cutoff" in codes(res.result.disclosures)
+
+
+def test_disclosures():
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
+    r = run_backtest(constant_sheet(w), w.catalog()).result
+    assert {"no_costs", "no_cash_rate", "delisting_return_used"} <= codes(r.disclosures)
+
+
+def test_excess_is_raw_without_a_cash_rate_and_disclosed(base):
+    _, res = base
+    r = res.result
+    assert "excess_is_raw" in codes(r.disclosures)
+    w = flat_world()
+    for d in DAYS:
+        w.rate(d, 5.0)
+    rated = run_backtest(
+        constant_sheet(w, cash={"rate": {"source": "mkt", "series_id": "rate"}}), w.catalog()
+    )
+    assert "excess_is_raw" not in codes(rated.result.disclosures)
+    assert rated.result.inference.excess_return.mean < res.result.inference.excess_return.mean
+
+
+def test_warnings_on_skipped_and_cancelled():
+    w = flat_world()
+    r_all_skipped = run_backtest(constant_sheet(w, universe={"static": {"entities": ["A", "B"]}, "min_size": 5}),
+                                 w.catalog()).result  # fmt: skip
+    late = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for d in CAL.sessions_in_range(date(2023, 11, 1), DAYS[-1]):  # every close known ten days late
+        for e in ("A", "B"):
+            late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
+    s = constant_sheet(
+        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+    )
+    res = run_backtest(s, late.catalog())
+    r_cancelled = res.result
+    assert res.counters["unfilled_orders"] / res.counters["orders_placed"] > CANCELLED_WARN_SHARE
+    assert "all_decisions_skipped" in codes(r_all_skipped.warnings) and "most_orders_cancelled" in codes(
+        r_cancelled.warnings
+    )
+    assert "all_decisions_skipped" not in codes(r_cancelled.warnings)
+
+
+def test_result_json_round_trip_with_none_for_nan(base, tmp_path):
+    _, res = base
+    r = res.result
+    w = flat_world()
+    flat = run_backtest(constant_sheet(w, universe={"static": {"entities": ["A", "B"]}, "min_size": 5}),
+                        w.catalog()).result  # fmt: skip
+    assert flat.metrics["sharpe_naive"] is None  # all cash: a flat curve
+    for x in (r, flat):
+        text = x.model_dump_json(by_alias=True)
+        assert "NaN" not in text and "Infinity" not in text
+        (tmp_path / "r.json").write_text(text, encoding="utf-8")
+        assert load_strategy_result(tmp_path / "r.json") == x
+
+
+def test_result_refuses_an_unknown_key_and_nan(base):
+    _, res = base
+    d = res.result.model_dump(mode="json", by_alias=True)
+    with pytest.raises(ValidationError):
+        StrategyResult.model_validate({**d, "verdict": "yes"})
+    with pytest.raises(ValidationError):
+        StrategyResult.model_validate({**d, "metrics": {**d["metrics"], "cagr": float("nan")}})
+
+
+def test_load_refuses_another_file(tmp_path):
+    (tmp_path / "x.json").write_text('{"schema": "quant-lab/result/v1"}', encoding="utf-8")
+    with pytest.raises(QuantLabError, match="bad_result"):
+        load_strategy_result(tmp_path / "x.json")
+
+
+def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
+    w = flat_world()
+    clean = run_backtest(constant_sheet(w), w.catalog()).result.curves
+    # only the financing spread on the float-small negative cash a fill at a later price leaves
+    assert clean.first_release_gap.max_abs == pytest.approx(0.0, abs=1e-8)
+    d = date(2024, 2, 7)
+    old = next(r for r in w.rows if r["entity"] == "A" and r["valid_date"] == d)
+    w.price("A", d, old["value"] * 1.05, known=close_at(d) + timedelta(days=2))  # corrected two days later
+    fixed = run_backtest(constant_sheet(w), w.catalog()).result.curves
+    assert fixed.first_release_gap.max_abs > 1e-4
+    assert fixed.booking_final == pytest.approx(fixed.attribution_final)
+
+
+# --- the run directory ------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def run_dir(tmp_path_factory):
+    w = flat_world()
+    root = tmp_path_factory.mktemp("rd")
+    res = run_backtest(
+        constant_sheet(w, evaluation={}), w.catalog(), options=RunOptions(out_dir=root / "run")
+    )
+    return root, root / "run", res
+
+
+def test_run_dir_files_and_status_has_no_pnl(run_dir):
+    _, run, res = run_dir
+    st = read_status(run)
+    assert all((run / f).exists() for f in RUN_FILES) and not {"equity", "pnl", "return"} & set(
+        read_status(run)
+    )
+    assert st["schema"] == STATUS_SCHEMA and st["state"] == "completed" and st["error"] is None
+    assert st["done"] == st["total"]
+    assert "out_dir_ignored" not in codes(res.disclosures)
+    assert sorted(p.name for p in run.iterdir()) == sorted(RUN_FILES)
+
+
+def test_result_has_no_absolute_paths(run_dir):
+    tmp_path, _, _ = run_dir
+    files = ("result.json", "journal.jsonl", "status.json", "sheet.yaml")
+    assert all(str(tmp_path) not in (tmp_path / "run" / f).read_text() for f in files)
+    assert all(os.uname().nodename not in (tmp_path / "run" / f).read_text() for f in files)
+
+
+def test_result_binds_journal_last_hash(run_dir):
+    _, run, res = run_dir
+    r = load_strategy_result(run / "result.json")
+    assert r.journal.last_hash == read_journal(run / "journal.jsonl")[-1].hash
+    assert r.journal.lines == len(res.journal) and r.journal.check["ok"]
+    assert r == res.result and r.lookahead_test["status"] == "passed"
+    assert r.plain.lookahead.startswith("look-ahead test passed")
+
+
+def test_equity_parquet_and_sheet_yaml(run_dir):
+    import pandas as pd
+
+    _, run, res = run_dir
+    eq = pd.read_parquet(run / "equity.parquet")
+    assert list(eq["attribution"]) == pytest.approx(list(res.equity["attribution"]))
+    assert "first_release" in eq.columns
+    again = load_sheet(run / "sheet.yaml")
+    assert sheet_hash(again) == res.sheet_hash
+
+
+def test_double_run_results_differ_only_in_run_id_and_created_at():
+    w = flat_world()
+    a = run_backtest(constant_sheet(w), w.catalog()).result
+    b = run_backtest(constant_sheet(w), w.catalog()).result
+    assert a.run_id != b.run_id
+    assert strip(a, "run_id", "created_at") == strip(b, "run_id", "created_at")
+
+
+def test_a_failed_run_writes_a_failed_status(tmp_path):
+    w = flat_world()
+    s = constant_sheet(w, signal={"model": {"name": "test_raises", "version": "1", "params": {}}})
+    with pytest.raises(RuntimeError):
+        run_backtest(s, w.catalog(), options=RunOptions(out_dir=tmp_path / "run"))
+    st = read_status(tmp_path / "run")
+    assert st["state"] == "failed" and st["phase"] == "decisions" and "boom" in st["error"]
+    assert str(tmp_path) not in (tmp_path / "run" / "status.json").read_text()
+
+
+@model
+class _Raises:
+    info = ModelInfo("test_raises", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return ""
+
+    def predict(self, ctx):
+        raise RuntimeError("boom in /some/abs/path/model.py")
+
+
+# --- status -----------------------------------------------------------------------------------------------
+
+
+def test_write_status_is_atomic(tmp_path, monkeypatch):
+    write_status(tmp_path, "running", "decisions", 1, 10, None)
+    assert read_status(tmp_path)["done"] == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["status.json"]  # the temp file is gone
+
+    def crash(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(jobs.os, "replace", crash)
+    with pytest.raises(OSError):
+        write_status(tmp_path, "running", "decisions", 2, 10, None)
+    assert read_status(tmp_path)["done"] == 1  # the old status stands
+    assert [p.name for p in tmp_path.iterdir()] == ["status.json"]
+
+
+def test_status_refuses_a_bad_state(tmp_path):
+    with pytest.raises(QuantLabError, match="bad_status"):
+        write_status(tmp_path, "paused", "decisions", 0, 1, None)
+
+
+def test_status_keys_are_progress_only(tmp_path):
+    write_status(tmp_path, "running", "decisions", 0, 3, None)
+    assert set(json.loads((tmp_path / "status.json").read_text())) == {
+        "schema", "state", "phase", "done", "total", "error", "updated_at"
+    }  # fmt: skip
+
+
+def test_corrections_of_the_current_mark_are_counted_held_or_not():
+    """A close corrected before the next close is a correction of the current mark: counted for a held name
+    (A) and for a name never held (C, priced but outside the universe)."""
+    w = flat_world(("A", "B", "C"))
+    for e, d in (("A", date(2024, 2, 7)), ("C", date(2024, 2, 13))):
+        old = next(r for r in w.rows if r["entity"] == e and r["valid_date"] == d)
+        w.price(e, d, old["value"] * 1.01, known=close_at(d) + timedelta(hours=2))  # before the next close
+    res = run_backtest(constant_sheet(w, universe={"static": {"entities": ["A", "B"]}}), w.catalog())
+    assert res.counters["corrections_booked"] == 2 and res.counters.get("older_corrections", 0) == 0
+    assert res.result.diagnostics.corrections_booked == 2
+
+
+def test_delistings_count_held_positions_only():
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
+    held = run_backtest(constant_sheet(w), w.catalog()).result.diagnostics
+    assert held.delistings == 1
+    w2 = flat_world(("A", "B"))
+    w2.rows = [r for r in w2.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
+    s = constant_sheet(w2, universe={"static": {"entities": ["A"]}})  # B priced, never held
+    assert run_backtest(s, w2.catalog()).result.diagnostics.delistings == 0
