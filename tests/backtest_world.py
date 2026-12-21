@@ -163,7 +163,7 @@ class World:
                 "close": "close",
                 "dividends": "dividends",
                 "splits": "splits",
-            }  # fmt: skip
+            }
         }
         d.update(over)
         return parse_sheet(d)

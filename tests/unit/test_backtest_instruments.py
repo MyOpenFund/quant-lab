@@ -35,7 +35,7 @@ def run(world: World, *, kinds=None, as_of=END, **cls):
 
 
 def events(world: World, **kw):
-    book, tr, view = run(world, **kw)
+    _book, tr, view = run(world, **kw)
     return tr.advance(view, None)
 
 
@@ -193,7 +193,7 @@ def test_entity_in_two_classes_refused_when_seen():
         "b": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
     }
     w = World(("A",)).price("A", D[0], 100).level("A", D[1], 10)
-    book, tr, view = run(w, kinds=two)
+    _book, tr, view = run(w, kinds=two)
     with pytest.raises(QuantLabError, match="entity_in_two_classes"):
         tr.advance(view, None)
 
@@ -219,7 +219,7 @@ def test_advance_reads_only_through_the_view():
 def test_incremental_advance_equals_one_shot():
     w = World(("A",)).price("A", D[0], 100).price("A", D[1], 101).dividend("A", D[1], 1, known=close_at(D[3]))
     w.price("A", D[2], 102).price("A", D[1], 101.5, known=close_at(D[4]))
-    book, tr, view = run(w)
+    _book, tr, view = run(w)
     one = tr.advance(view, None)
     book2 = InstrumentBook.from_sheet(w.sheet())
     tr2, out, prev = MarkTracker(book2), [], None
