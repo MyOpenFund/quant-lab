@@ -11,7 +11,13 @@ import pytest
 from backtest_world import World, close_at
 from quant_lab.backtest.engine import LOOKAHEAD_STREAM, RunOptions, run_backtest
 from quant_lab.backtest.instruments import MarkTracker
-from quant_lab.backtest.lookahead import LookaheadFailure, LookaheadReport, lookahead_test, stratified_cuts
+from quant_lab.backtest.lookahead import (
+    STATE_HINT,
+    LookaheadFailure,
+    LookaheadReport,
+    lookahead_test,
+    stratified_cuts,
+)
 from quant_lab.backtest.models import ModelInfo, Prediction, model
 from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import QuantLabError
@@ -245,7 +251,9 @@ def test_tested_prediction_is_recomputed(full):
     fake = replace(real, predictions={**real.predictions, j: poisoned})
     rep = lookahead_test(s, cat, fake, k=1)
     assert rep.tested == (j,)
-    assert pairs(rep) == {("truncated", "prediction"), ("future", "prediction")}
+    # the booking cut replays the (poisoned) real prediction j, so its curve may differ too
+    assert {("truncated", "prediction"), ("future", "prediction")} <= pairs(rep)
+    assert {f for v, f in pairs(rep) if v == "future"} == {"prediction"}
 
 
 def test_accounting_leak_is_detected(monkeypatch):
@@ -314,10 +322,12 @@ def test_run_with_the_check_on_carries_the_report(monkeypatch):
     res = real_run(s, w.catalog())
     assert res.lookahead.status == "passed" and len(res.lookahead.tested) == 3
     assert "lookahead_not_run" not in {d.code for d in res.disclosures}
-    assert len(seen) == 6 and all(o.lookahead is False and o.stop_after is not None for o in seen)
+    assert len(seen) == 9 and all(o.lookahead is False for o in seen)
+    assert sum(o.stop_after is not None for o in seen) == 6 and sum(o.stop_at is not None for o in seen) == 3
     assert all(o.out_dir is None and o.progress is None for o in seen)
     d = res.lookahead.to_dict()
     assert d["status"] == "passed" and d["total"] == len(res.decisions) and d["failures"] == []
+    assert d["informative"] == 3
 
 
 def test_option_overrides_the_sheet():
@@ -338,7 +348,7 @@ def test_the_real_result_is_left_untouched(full):
 
 def test_report_to_dict_lists_failures():
     rep = LookaheadReport("failed", (2,), 10, (LookaheadFailure(2, "future", "prediction", "x"),))
-    assert rep.to_dict() == {"status": "failed", "tested": [2], "total": 10,
+    assert rep.to_dict() == {"status": "failed", "tested": [2], "informative": 0, "total": 10,
                              "failures": [{"decision": 2, "variant": "future", "field": "prediction", "detail": "x"}]}  # fmt: skip
     assert rep.box_text() == "look-ahead test failed on 1 of 1 tested decisions (10 decisions)"
 
@@ -457,3 +467,439 @@ def test_a_refusal_hidden_past_the_cut_does_not_fail(full):
         run_backtest(s, cat.with_future_rows(t, np.random.default_rng(0), 20))
     rep = lookahead_test(s, cat, real, k=len(real.decisions))
     assert rep.status == "passed", rep.failures
+
+
+# --- review fixes: execution, anchored injection, informative cuts, more fields, vectors, state ----------------
+
+
+class _RunCatalog:
+    """The catalog of the run in progress, for test components that leak on purpose."""
+
+    cat = None
+
+
+@pytest.fixture
+def track_catalog(monkeypatch):
+    from quant_lab.backtest import engine
+
+    real_run = engine.run_backtest
+
+    def tracking(sheet, catalog, *, options=None):
+        prev, _RunCatalog.cat = _RunCatalog.cat, catalog
+        try:
+            return real_run(sheet, catalog, options=options)
+        finally:
+            _RunCatalog.cat = prev
+
+    monkeypatch.setattr(engine, "run_backtest", tracking)
+    return tracking
+
+
+def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_catalog):
+    """An executor that holds an order when the next session's close (read four days ahead) is better: the
+    fills of the tested decision are rerun on data truncated inside its interval."""
+    from quant_lab.backtest import execution
+
+    def next_close(e, s, known):
+        v = PointInTimeView(_RunCatalog.cat, known + timedelta(days=4))
+        for sid in ("close", "level"):
+            p = v.panel("mkt", sid, entities=[e])
+            if e in p.columns:
+                col = p[e].dropna()
+                cur, nxt = col[col.index == s], col[col.index > s]
+                if len(cur) and len(nxt):
+                    return float(cur.iloc[-1]), float(nxt.iloc[0])
+        return None
+
+    orig = execution.DefaultExecutor.on_marks
+
+    def cherry(self, batch, ledger):
+        held = {}
+        for e, o in list(self._pending.items()):
+            if e in batch.index:
+                j = batch.index[e]
+                pc = next_close(e, batch.sessions[j], batch.known[j])
+                if pc and ((o.units > 0 and pc[1] < pc[0]) or (o.units < 0 and pc[1] > pc[0])):
+                    held[e] = self._pending.pop(e)
+        out = orig(self, batch, ledger)
+        self._pending.update(held)
+        return out
+
+    monkeypatch.setattr(execution.DefaultExecutor, "on_marks", cherry)
+    w = _full_world()
+    s = _sheet(w)
+    cat = w.catalog()
+    real = track_catalog(s, cat)
+    rep = lookahead_test(s, cat, real)
+    # the rerun cut at u still sees the closes up to u, so the fills part where the peek crosses u: a fill at
+    # the mark leaves equity unchanged at that close, so the trades differ first (the curve after it)
+    assert ("truncated", "trades") in pairs(rep)
+
+
+def test_the_booking_cut_options():
+    w = _full_world()
+    s = _sheet(w)
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    u = real.decisions[3].at + timedelta(days=1, hours=2)
+    cut = run_backtest(
+        s, cat, options=RunOptions(replay={i: real.predictions[i] for i in range(4)}, stop_at=u)
+    )
+    assert len(cut.decisions) == 4 and cut.root_as_of == u
+    assert cut.booking_curve == [p for p in real.booking_curve if p[0] <= u]
+    fills = [t for rec in cut.intervals for t in rec.trades]
+    assert fills and fills == [t for rec in real.intervals for t in rec.trades if t.fill_at <= u]
+    with pytest.raises(QuantLabError, match="bad_option"):
+        run_backtest(s, cat, options=RunOptions(stop_at=u, stop_after=3))
+    with pytest.raises(QuantLabError, match="bad_option"):
+        run_backtest(s, cat, options=RunOptions(stop_at=real.decisions[0].at - timedelta(hours=1)))
+
+
+@model
+class _ValidDateMom:
+    """Five-session momentum from the raw table filtered on valid_date (not on known_at)."""
+
+    info = ModelInfo("la_validdate", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        df = ctx.view._catalog.get("mkt").series("close").df
+        df = df[df["valid_date"] <= ctx.at.date()].sort_values("known_at", kind="stable")
+        last = df.groupby(["entity", "valid_date"])["value"].last().unstack("entity").sort_index()
+        out = {}
+        for e in ctx.universe:
+            c = last[e].dropna() if e in last else []
+            out[e] = float(c.iloc[-1] / c.iloc[-6] - 1.0) if len(c) >= 6 else float("nan")
+        return Prediction(out)
+
+
+def test_injection_lands_near_the_cut():
+    """30 names, no late print: a model that filters on valid_date only reads re-versions of the last dates
+    before the cut, which the injection now places at every cut."""
+    rng = np.random.default_rng(3)
+    hist = CAL.sessions_in_range(date(2023, 6, 1), date(2024, 4, 30))
+    ents = tuple(f"S{i:02d}" for i in range(30))
+    w = World(ents, start=DAYS[0], end=DAYS[-1])
+    for e in ents:
+        p = 100.0
+        for d in hist:
+            p *= float(np.exp(rng.normal(0.0005, 0.02)))
+            w.price(e, d, p)
+    s = w.sheet(signal={"model": {"name": "la_validdate", "version": "1", "params": {}}},
+                evaluation={"lookahead_check": "off"})  # fmt: skip
+    cat = w.catalog()
+    rep = lookahead_test(s, cat, run_backtest(s, cat))
+    assert {f.decision for f in rep.failures if (f.variant, f.field) == ("future", "prediction")} == set(
+        rep.tested
+    )
+
+
+def test_cuts_are_drawn_among_informative_decisions():
+    w = _full_world()
+    s = _sheet(w, "la_peek", universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 3})
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    skipped = {dl["decision"] for dl in real.decision_lines if dl["skipped"]}
+    assert skipped
+    for seed in range(5):
+        rep = lookahead_test(s.model_copy(update={"seed": seed}), cat, real)
+        assert not skipped & set(rep.tested) and rep.informative == len(rep.tested) == 3
+
+
+def test_no_informative_cut_is_vacuous_not_passed():
+    """Momentum still warming up: every score is NaN, every target empty, so nothing can differ."""
+    w = _full_world()
+    s = _sheet(w, "momentum", {"lookback": 200, "skip": 21}, evaluation={})
+    res = run_backtest(s, w.catalog())
+    rep = res.lookahead
+    assert rep.status == "vacuous" and rep.informative == 0 and len(rep.tested) == 3
+    assert rep.box_text() == (
+        f"look-ahead test vacuous: none of the 3 tested of {rep.total} decisions had a finite score"
+    )
+    assert rep.to_dict()["informative"] == 0
+    assert "lookahead_vacuous" in {d.code for d in res.disclosures}
+
+
+def test_some_uninformative_cuts_are_counted_in_the_box():
+    """Momentum over 50 sessions: the first two decisions have no finite score yet."""
+    w = _full_world()
+    s = _sheet(w, "momentum", {"lookback": 50, "skip": 0})
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    assert not np.isfinite(list(real.predictions[0].scores.values())).any()
+    rep = lookahead_test(s, cat, real, k=1, extra=(0,))
+    assert rep.status == "passed" and len(rep.tested) == 2 and rep.informative == 1
+    assert rep.box_text() == f"look-ahead test passed on 2 of {rep.total} decisions (1 informative)"
+
+
+class _Leaky:
+    """A tracker view that books each row at its latest version known up to ``peek`` after the view."""
+
+    def __init__(self, view, peek):
+        self._v, self._peek = view, peek
+
+    def __getattr__(self, name):
+        return getattr(self._v, name)
+
+    def series_since(self, source, series_id, after):
+        import pandas as pd
+
+        f = self._v.series_since(source, series_id, after)
+        if f.df.empty:
+            return f
+        raw = self._v._catalog.get(source).series(series_id).df
+        raw = raw[raw["known_at"] <= pd.Timestamp(self._v.as_of + self._peek)]
+        last = raw.sort_values("known_at", kind="stable").groupby(["entity", "valid_date"])["value"].last()
+        df = f.df.copy()
+        df["value"] = [float(last[(e, d)]) for e, d in zip(df["entity"], df["valid_date"], strict=True)]
+        return SeriesFrame.from_frame(df, meta=f.meta)
+
+
+def test_a_leak_seen_only_by_the_decision_equity_fails(monkeypatch):
+    """Decisions on Mondays at 10:00. Friday's close of A is printed late, on Monday at 09:00, and revised at
+    11:00. A tracker peeking three days books the revision at 09:00: no curve point sits between the print and
+    the decision, but the decision's equity differs."""
+    orig = MarkTracker.advance
+    monkeypatch.setattr(MarkTracker, "advance", lambda self, view, after, until=None: orig(self, _Leaky(view, timedelta(days=3)), after, until))  # fmt: skip
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    fri, mon = date(2024, 2, 9), date(2024, 2, 12)
+    rng = np.random.default_rng(4)
+    for e in ("A", "B"):
+        p = 100.0
+        for d in HIST:
+            p *= float(np.exp(rng.normal(0.0005, 0.02)))
+            if e == "A" and d == fri:
+                at9 = close_at(mon) - timedelta(hours=7)
+                w.price(e, d, p, known=at9, observed=close_at(d))
+                w.price(e, d, p * 1.05, known=at9 + timedelta(hours=2), observed=close_at(d))
+            else:
+                w.price(e, d, p)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, schedule={"weekly": "mon", "time": "10:00"},
+                evaluation={"lookahead_check": "off"})  # fmt: skip
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    j = next(d.index for d in real.decisions if d.session == mon)
+    rep = lookahead_test(s, cat, real, k=1, extra=(j,))
+    assert (j, "truncated", "equity") in {(f.decision, f.variant, f.field) for f in rep.failures}
+    assert (j, "truncated", "booking_curve") not in {(f.decision, f.variant, f.field) for f in rep.failures}
+
+
+def test_a_universe_known_early_fails_on_the_universe(monkeypatch):
+    from quant_lab.backtest import universe as uni
+
+    orig = uni.UniverseRule.members
+    monkeypatch.setattr(uni.UniverseRule, "members", lambda self, view, session: orig(
+        self, PointInTimeView(view._catalog, view.as_of + timedelta(days=20)), session))  # fmt: skip
+    w = _full_world()
+    w.member("A", date(2024, 2, 5), 0.0, known=close_at(date(2024, 2, 12)))  # A leaves, known a week late
+    s = _sheet(w, signal={"model": {"name": "constant", "version": "1", "params": {}}},
+               portfolio={"score": {}, "long_only": True})  # fmt: skip
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    rep = lookahead_test(s, cat, real, k=len(real.decisions))
+    assert {("truncated", "universe"), ("future", "universe")} <= pairs(rep)
+
+
+class _Vectors:
+    """A vector source with one vector per session and no text source: no chunk is served at any instant."""
+
+    name, licence = "vec", "CC0-1.0 (synthetic)"
+
+    class _Card:
+        model_id, dim, effective_cutoff = "m", 2, date(2000, 1, 1)
+
+    encoder = _Card()
+
+    def __init__(self, n):
+        self.n = n
+
+    def load(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(chunk_ids=[f"c{i}" for i in range(self.n)],
+                               vectors=np.arange(2 * self.n, dtype=np.float32).reshape(-1, 2))  # fmt: skip
+
+    def fingerprint(self):
+        from quant_lab.sources.base import SnapshotInput
+
+        return [SnapshotInput("vec.mem", "0" * 64, self.n, None)]
+
+
+@model
+class _WholeSet:
+    info = ModelInfo("la_wholeset", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        v = ctx.view._catalog.get("vec").load().vectors  # every vector, also of chunks not served yet
+        return Prediction({e: float(v.mean()) + i for i, e in enumerate(ctx.universe)})
+
+
+def _vector_catalog(w):
+    from quant_lab.sources.registry import Catalog
+
+    return Catalog({"mkt": w.catalog().get("mkt"), "vec": _Vectors(len(HIST))})
+
+
+def test_a_model_reading_the_whole_vector_source_fails():
+    w = _full_world()
+    s = _sheet(w, "la_wholeset")
+    cat = _vector_catalog(w)
+    rep = lookahead_test(s, cat, run_backtest(s, cat))
+    assert {("truncated", "prediction"), ("future", "prediction")} <= pairs(rep)
+
+
+def test_a_clean_model_passes_beside_a_vector_source():
+    w = _full_world()
+    s = _sheet(w)
+    cat = _vector_catalog(w)
+    assert lookahead_test(s, cat, run_backtest(s, cat)).status == "passed"
+
+
+def test_variant_vectors_serve_only_known_chunks():
+    from quant_lab.backtest.lookahead import _variant_catalog
+
+    w = _full_world()
+    cat = _vector_catalog(w)
+    t = close_at(date(2024, 2, 1))
+    tr = _variant_catalog(cat, "truncated", t, np.random.default_rng(0), 5).get("vec").load()
+    fu = _variant_catalog(cat, "future", t, np.random.default_rng(0), 5).get("vec").load()
+    assert tr.chunk_ids == [] and tr.vectors.shape == (0, 2)
+    assert fu.chunk_ids[: len(HIST)] == cat.get("vec").load().chunk_ids and len(fu.chunk_ids) == len(HIST) + 5
+
+
+_MEMO: dict = {}
+
+
+@model
+class _PeekMemo:
+    """Peeks 30 days ahead, memoised by (instant, universe) in a module global."""
+
+    info = ModelInfo("la_peek_memo", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        key = (ctx.at, ctx.universe)
+        if key not in _MEMO:
+            later = PointInTimeView(ctx.view._catalog, ctx.at + timedelta(days=30))
+            _MEMO[key] = _last_closes(later.series("mkt", "close").df, ctx.universe)
+        return Prediction(dict(_MEMO[key]))
+
+
+def test_documented_limit_state_outside_the_run_is_not_caught():
+    """A documented limit: a model that memoises a peek in module state replays it in the reruns. The test
+    pins the current behaviour; process isolation would close it."""
+    _MEMO.clear()
+    w = _full_world()
+    s = _sheet(w, "la_peek_memo")
+    cat = w.catalog()
+    assert lookahead_test(s, cat, run_backtest(s, cat)).status == "passed"
+
+
+@model
+class _CleanStateful:
+    """Reads only the past, but keeps state across predicts (a running mean of its own inputs)."""
+
+    info = ModelInfo("la_stateful", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        self.hist = {}
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        p = ctx.view.panel("mkt", "close")
+        out = {}
+        for e in ctx.universe:
+            x = float(p[e].dropna().iloc[-1]) if e in p else 0.0
+            self.hist.setdefault(e, []).append(x)
+            out[e] = x - float(np.mean(self.hist[e]))
+        return Prediction(out)
+
+
+def test_a_stateful_predict_fails_with_a_hint():
+    w = _full_world()
+    s = _sheet(w, "la_stateful")
+    cat = w.catalog()
+    rep = lookahead_test(s, cat, run_backtest(s, cat))
+    pred = [f for f in rep.failures if f.field == "prediction"]
+    assert rep.status == "failed" and pred and all(f.detail.endswith(STATE_HINT) for f in pred)
+
+
+_INSTANCES: list = []
+
+
+@model
+class _Counted:
+    info = ModelInfo("la_counted", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        _INSTANCES.append(self)
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        return Prediction({e: 1.0 for e in ctx.universe})
+
+
+def test_each_rerun_builds_its_own_model():
+    _INSTANCES.clear()
+    w = _full_world()
+    run_backtest(_sheet(w, "la_counted", evaluation={}), w.catalog())
+    assert len(_INSTANCES) == 1 + 9 and len({id(x) for x in _INSTANCES}) == 10
+
+
+@model
+class _MetaList:
+    info = ModelInfo("la_metalist", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        return Prediction({e: 1.0 for e in ctx.universe}, meta=[1])
+
+
+def test_a_meta_that_is_not_a_mapping_is_refused():
+    w = _full_world()
+    with pytest.raises(QuantLabError, match="bad_prediction"):
+        run_backtest(_sheet(w, "la_metalist"), w.catalog())
+
+
+def test_a_comparison_that_raises_is_a_failure_not_a_lost_result(full):
+    s, cat, real = full
+    (j,) = stratified_cuts(len(real.decisions), 1, np.random.default_rng([s.seed, LOOKAHEAD_STREAM]))
+    forged = replace(real.predictions[j], meta=[1])  # bypasses validate_prediction
+    rep = lookahead_test(s, cat, replace(real, predictions={**real.predictions, j: forged}), k=1)
+    assert rep.status == "failed" and any(
+        f.field == "error" and "comparison" in f.detail for f in rep.failures
+    )
+
+
+def test_a_failed_test_is_disclosed():
+    w = _full_world()
+    res = run_backtest(_sheet(w, "la_peek", evaluation={}), w.catalog())
+    assert res.lookahead.status == "failed"
+    msg = {d.code: d.message for d in res.disclosures}
+    assert msg["lookahead_failed"].startswith("look-ahead test failed on")

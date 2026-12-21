@@ -45,6 +45,13 @@ ENTRY_POINT_GROUP = "quant_lab.sources"
 FUTURE_BASIS = "adversarial_future_row"
 # Future rows land between 1 second and about 400 days after t.
 _MAX_FUTURE_SECONDS = 400 * 86400
+# Rows anchored on t [OURS]: for up to FUTURE_ANCHOR_ENTITIES entities visible at t (a sample when more), new
+# versions of their last FUTURE_ANCHOR_DATES valid dates on or before t's date and one backfill of a free date
+# in the FUTURE_BACKFILL_DAYS before it, known within FUTURE_ANCHOR_SECONDS after t.
+FUTURE_ANCHOR_ENTITIES = 50
+FUTURE_ANCHOR_DATES = 3
+FUTURE_BACKFILL_DAYS = 10
+FUTURE_ANCHOR_SECONDS = 7 * 86400
 
 _REGISTRY: dict[str, Callable[..., Any]] = {}
 
@@ -206,9 +213,12 @@ class _TruncatedEvents(_View):
         return [*self._inner.fingerprint(), view]
 
 
-def _future_times(t: datetime, rng: np.random.Generator, n: int) -> list[datetime]:
-    """``n`` distinct times strictly after ``t``; the random microseconds keep them off round instants."""
-    seconds = np.sort(rng.choice(_MAX_FUTURE_SECONDS - 1, size=n, replace=False) + 1)
+def _future_times(
+    t: datetime, rng: np.random.Generator, n: int, horizon: int = _MAX_FUTURE_SECONDS
+) -> list[datetime]:
+    """``n`` distinct times strictly after ``t``, within ``horizon`` seconds; the random microseconds keep them
+    off round instants."""
+    seconds = np.sort(rng.choice(horizon - 1, size=n, replace=False) + 1)
     micros = rng.integers(1, 1_000_000, size=n)
     return [t + timedelta(seconds=int(s), microseconds=int(m)) for s, m in zip(seconds, micros, strict=True)]
 
@@ -295,6 +305,36 @@ def _future_keys(
     return [k[0] for k in out], [k[1] for k in out]
 
 
+def _anchored_keys(df: pd.DataFrame, t: datetime, rng: np.random.Generator) -> tuple[list[str], list[Any]]:
+    """Keys of the rows anchored on ``t`` (see ``FUTURE_ANCHOR_ENTITIES``): re-versions of the last valid dates
+    on or before ``t``'s date of each sampled entity visible at ``t``, and one recent backfill each."""
+    day = t.date()
+    vd = df["valid_date"]
+    before = (vd <= day).to_numpy(dtype=bool)
+    vis = df.loc[(df["known_at"] <= pd.Timestamp(t)).to_numpy(dtype=bool) & before, ["entity", "valid_date"]]
+    if vis.empty:
+        return [], []
+    ents = sorted(set(vis["entity"]))
+    if len(ents) > FUTURE_ANCHOR_ENTITIES:
+        ents = sorted(str(x) for x in rng.choice(ents, size=FUTURE_ANCHOR_ENTITIES, replace=False))
+    vis = vis[vis["entity"].isin(ents)].drop_duplicates().sort_values(["entity", "valid_date"], kind="stable")
+    last = vis.groupby("entity", sort=True).tail(FUTURE_ANCHOR_DATES)
+    out_e, out_d = [str(e) for e in last["entity"]], list(last["valid_date"])
+    lo = day - timedelta(days=FUTURE_BACKFILL_DAYS)
+    near = df.loc[before & (vd >= lo).to_numpy(dtype=bool), ["entity", "valid_date"]]
+    taken = set(zip(near["entity"], near["valid_date"], strict=True))
+    for e in ents:
+        free = [
+            x
+            for x in (day - timedelta(days=i) for i in range(FUTURE_BACKFILL_DAYS + 1))
+            if (e, x) not in taken
+        ]
+        if free:
+            out_e.append(e)
+            out_d.append(free[int(rng.integers(len(free)))])
+    return out_e, out_d
+
+
 class _FutureMarket(_View):
     def __init__(self, inner: MarketSource, t: datetime, rng: np.random.Generator, n: int) -> None:
         super().__init__(inner)
@@ -309,6 +349,10 @@ class _FutureMarket(_View):
             df = frame.df
             entities, dates = _future_keys(df, t, rng, n)
             times = _future_times(t, rng, n)
+            near_e, near_d = _anchored_keys(df, t, rng)
+            if near_e:
+                entities, dates = entities + near_e, dates + near_d
+                times = times + _future_times(t, rng, len(near_e), FUTURE_ANCHOR_SECONDS)
             rows = pd.DataFrame(
                 {
                     "series_id": sid,
@@ -318,7 +362,7 @@ class _FutureMarket(_View):
                     "known_at": times,
                     "known_at_kind": "published",
                     "known_at_basis": FUTURE_BASIS,
-                    "value": rng.normal(0.0, 1e6, size=n),
+                    "value": rng.normal(0.0, 1e6, size=len(entities)),
                 }
             )
             self._rows[sid] = rows
@@ -460,7 +504,11 @@ class Catalog:
 
         Each text source gets ``n`` new documents. Each observation table gets ``n`` rows with extreme
         values: half new versions of existing (entity, valid_date) keys, the rest new valid dates
-        (backfills and later dates) for existing entities, the last one for a new entity. Each event type
+        (backfills and later dates) for existing entities, the last one for a new entity. It also gets rows
+        anchored on ``t``, with extreme values too: for each entity visible at ``t`` (at most
+        ``FUTURE_ANCHOR_ENTITIES``, a sample when more), new versions of its last ``FUTURE_ANCHOR_DATES``
+        valid dates on or before ``t``'s date and one backfill of a free date in the
+        ``FUTURE_BACKFILL_DAYS`` before it, known within ``FUTURE_ANCHOR_SECONDS`` after ``t``. Each event type
         gets ``n`` new events, the first with ``event_time = t`` but ``attrs["known_at"]`` after ``t``.
         System-knowledge tables and vector sources (a lookup keyed by ``chunk_id``, filtered through the
         chunk ids the text sources serve) are untouched.

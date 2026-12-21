@@ -31,15 +31,22 @@ Phase 2b-1: the backtest engine (in progress).
   weights, exposure and turnover, and positions, cash and equity recomputed from the lines; the journal does
   not depend on the hash seed.
 - **Look-ahead test** (`lookahead_test`, `stratified_cuts`, `LookaheadReport`, `LookaheadFailure`): on by
-  default (`evaluation.lookahead_check`, `RunOptions.lookahead`), at `k` stratified cuts (3) plus any extra
-  ones, the engine reruns up to the cut on the catalog truncated there and with future rows injected,
-  replaying earlier predictions and recomputing the tested one with a cold cache, and requires the same
-  prediction, target, fit states and booking curve; `BacktestResult.lookahead` carries the report ("look-ahead
-  test passed on k of D decisions"), and a run with it off discloses `lookahead_not_run`. A `replay` may
-  leave out its `stop_after` decision, which is then predicted.
+  default (`evaluation.lookahead_check`, `RunOptions.lookahead`), at `k` cuts (3) stratified over the
+  informative decisions plus any extra ones, the engine reruns up to the cut on the catalog truncated there
+  and with future rows injected (vector sources wrapped alike), replaying earlier predictions and recomputing
+  the tested one with a fresh model and a cold cache, and once more through the cut to an instant inside its
+  interval (`RunOptions.stop_at`) to rebook its fills; it requires the same prediction, target, fit states,
+  decision equities, universes, held weights, booking curve and trades. `BacktestResult.lookahead` carries
+  the report ("look-ahead test passed on k of D decisions", with the informative count; `vacuous` when no
+  tested decision was informative); a run discloses `lookahead_not_run`, `lookahead_failed` or
+  `lookahead_vacuous`. A `replay` maps a decision to `None` to recompute it; a missing decision is refused.
+  The model protocol states its contract (state only through `fit`), and `validate_prediction` refuses a
+  `meta` that is not a mapping.
 - **Injected and truncated catalogs.** `Catalog.with_future_rows` injects into a table its source does not
-  list in `table_roles` (read as observations, as the view does; it used to be skipped); its fingerprint
-  digests the injected rows on top of the source's own fingerprint; both views are faster on large tables.
+  list in `table_roles` (read as observations, as the view does; it used to be skipped) and adds rows
+  anchored on `t` (re-versions of each visible entity's last valid dates before `t` and a recent backfill);
+  its fingerprint digests the injected rows on top of the source's own fingerprint; both views are faster on
+  large tables.
 - **Disclosures.** A sheet without a cash rate discloses `no_cash_rate` (a data gap stays
   `cash_rate_missing`); `RunOptions.out_dir` and `measure_cache` are accepted but not used yet and are
   disclosed. The ledger identity is

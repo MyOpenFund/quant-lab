@@ -57,6 +57,7 @@ from quant_lab.data.snapshot import catalog_fingerprint
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
 
 __all__ = ["DECISION_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
@@ -113,18 +114,21 @@ class PreparedRun:
 @dataclass(frozen=True)
 class RunOptions:
     """``lookahead`` runs the look-ahead test after the run (``None``: the sheet's
-    ``evaluation.lookahead_check``). ``replay`` replaces ``predict`` at the decisions it holds; a decision it
-    lacks is refused, except the ``stop_after`` decision, which is predicted (a look-ahead rerun recomputes
-    the decision it tests). ``out_dir`` and ``measure_cache`` are accepted and not used yet: a run discloses
-    them (``out_dir_ignored``, ``measure_cache_ignored``)."""
+    ``evaluation.lookahead_check``). ``replay`` maps every decision the run reaches to the prediction that
+    replaces ``predict`` there, or to ``None`` to call ``predict`` (a look-ahead rerun recomputes the decision
+    it tests); a missing decision is refused (``[bad_replay]``). ``stop_after=j`` ends the run at decision
+    ``j`` (its root view at ``t_j``); ``stop_at=u`` instead decides at every decision up to ``u`` and books
+    until ``u`` (its root view at ``u``, no curve point added at ``u``). ``out_dir`` and ``measure_cache`` are
+    accepted and not used yet: a run discloses them (``out_dir_ignored``, ``measure_cache_ignored``)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
     inputs: InputServices | None = None
     measure_cache: bool = True
-    replay: Mapping[int, Prediction] | None = None
+    replay: Mapping[int, Prediction | None] | None = None
     prepared: PreparedRun | None = None
     stop_after: int | None = None
+    stop_at: datetime | None = None
     progress: Callable[[int, int], None] | None = None
 
 
@@ -240,7 +244,18 @@ def _stream(
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     opts = options or RunOptions()
     decisions = decision_schedule(sheet)
-    if opts.stop_after is not None:
+    if opts.stop_at is not None:
+        stop_at = ensure_utc(opts.stop_at, "stop_at")
+        if opts.stop_after is not None:
+            raise QuantLabError("bad_option", "give stop_after or stop_at, not both")
+        if not decisions[0].at <= stop_at <= sheet.period.as_of:
+            raise QuantLabError(
+                "bad_option", f"stop_at must lie between the first decision ({decisions[0].at.isoformat()}) "
+                f"and period.as_of ({sheet.period.as_of.isoformat()})",
+            )  # fmt: skip
+        decisions_run = tuple(d for d in decisions if d.at <= stop_at)
+        root_at = stop_at
+    elif opts.stop_after is not None:
         if not 0 <= opts.stop_after < len(decisions):
             raise QuantLabError("bad_option", f"stop_after must be a decision index below {len(decisions)}")
         decisions_run = decisions[: opts.stop_after + 1]
@@ -259,7 +274,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             "universe, schedule, execution): rerun without prepared",
         )  # fmt: skip
     if prepared is not None and (
-        len(prepared.intervals) < len(decisions_run) or (opts.stop_after is None and not prepared.complete)
+        len(prepared.intervals) < len(decisions_run)
+        or (opts.stop_after is None and not prepared.complete)
+        or (opts.stop_at is not None and prepared.root_at != root_at)
     ):
         raise QuantLabError(
             "prepared_mismatch", f"the prepared run stops after decision {len(prepared.intervals) - 1}: it cannot "
@@ -425,16 +442,17 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         elif len(universe) < sheet.universe.min_size:
             skipped, target, pred = "universe_too_small", None, Prediction({})
         else:
-            if opts.replay is not None and (d.index in opts.replay or d.index != opts.stop_after):
-                if d.index not in opts.replay:
-                    raise QuantLabError(
-                        "bad_replay",
-                        f"the replay has no prediction for decision {d.index} ({d.at.isoformat()})",
-                    )
-                pred = opts.replay[d.index]
-                replayed = True
-            else:
+            if opts.replay is not None and d.index not in opts.replay:
+                raise QuantLabError(
+                    "bad_replay",
+                    f"the replay has no entry for decision {d.index} ({d.at.isoformat()}): give its prediction, "
+                    "or None to predict",
+                )  # fmt: skip
+            pred = opts.replay[d.index] if opts.replay is not None else None
+            if pred is None:
                 pred = mdl.predict(ctx)
+            else:
+                replayed = True
             pred = validate_prediction(pred, universe)
             target = constructor.construct(ctx, pred)
         res.predictions[d.index] = pred
@@ -488,7 +506,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         items = read_window(len(decisions_run), prev_t, root_at)
         book_stream(items)
         final_items = items
-        if not ledger.booking_curve or ledger.booking_curve[-1][0] < root_at:
+        if opts.stop_at is None and (not ledger.booking_curve or ledger.booking_curve[-1][0] < root_at):
             ledger.sample(root_at)  # what became known after the last close (late entries for the period)
     else:
         final_items = ()
@@ -539,7 +557,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     res.journal_inputs = _journal_inputs(res, sheet, system_tables, price_tables)
     res.prepared = prepared or PreparedRun(
         fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items), tuple(window_classes),
-        tuple(window_counts), complete=opts.stop_after is None, root_at=root_at,
+        tuple(window_counts), complete=opts.stop_after is None and opts.stop_at is None, root_at=root_at,
         input_disclosures=tuple(book.disclosures), universe_disclosures=rule_disclosures,
         booking_ex_post=tuple(booking_ex_post),
     )  # fmt: skip
@@ -547,6 +565,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         from quant_lab.backtest.lookahead import lookahead_test
 
         res.lookahead = lookahead_test(sheet, catalog, res, inputs=opts.inputs)
+        if res.lookahead.status in ("failed", "vacuous"):
+            res.disclosures.append(Disclosure(f"lookahead_{res.lookahead.status}", res.lookahead.box_text(),
+                                              len(res.lookahead.tested)))  # fmt: skip
     else:
         from quant_lab.backtest.lookahead import LookaheadReport
 

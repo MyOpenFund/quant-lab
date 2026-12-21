@@ -455,15 +455,18 @@ def test_ignored_options_and_the_lookahead_test_are_disclosed(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_replay_may_leave_out_only_the_stop_after_decision():
+def test_a_replay_says_which_decisions_to_recompute():
+    """``None`` in a replay asks for ``predict`` at that decision; a missing decision is refused, even the last."""
     w = flat_world()
     s = constant_sheet(w)
     base = run_backtest(s, w.catalog())
-    cut = run_backtest(s, w.catalog(), options=RunOptions(replay={i: base.predictions[i] for i in range(3)},
-                                                          stop_after=3))  # fmt: skip
+    replay = {**{i: base.predictions[i] for i in range(3)}, 3: None}
+    cut = run_backtest(s, w.catalog(), options=RunOptions(replay=replay, stop_after=3))
     assert cut.predictions[3] == base.predictions[3] and not cut.decision_lines[3]["replayed"]
+    assert cut.decision_lines[2]["replayed"]
     with pytest.raises(QuantLabError, match="bad_replay"):
-        run_backtest(s, w.catalog(), options=RunOptions(replay={0: base.predictions[0]}, stop_after=3))
+        run_backtest(s, w.catalog(), options=RunOptions(replay={i: base.predictions[i] for i in range(3)},
+                                                        stop_after=3))  # fmt: skip
 
 
 def test_no_cash_rate_declared_is_not_a_data_gap():

@@ -104,7 +104,7 @@ def test_replay_rerun_budget(world):
 
 
 def test_lookahead_test_timing(world):
-    """The default look-ahead test (3 cuts x truncated and injected reruns, replayed predictions) on the target
+    """The default look-ahead test (3 cuts x truncated, injected and booking-cut reruns, replayed predictions) on the target
     sheet. The spec sets no budget beyond the run's own; the bound guards against a regression."""
     from quant_lab.backtest.lookahead import lookahead_test
 
@@ -115,4 +115,4 @@ def test_lookahead_test_timing(world):
     took = time.perf_counter() - t0
     print(f"\nlook-ahead test: {took:.1f} s, cuts {rep.tested} of {rep.total}, {rep.status}")
     assert rep.status == "passed", rep.failures
-    assert took < 180.0
+    assert took < 300.0  # measured about 200 s (3 reruns per cut, each booked from the start)
