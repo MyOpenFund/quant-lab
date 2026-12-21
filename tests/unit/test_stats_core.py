@@ -586,3 +586,14 @@ def test_fama_macbeth_and_sorts_refuse_nw_lags_without_nw_legacy():
         fama_macbeth(_panel(months=6), "y", ["x"], [], "month", nw_lags=6)
     with pytest.raises(QuantLabError, match=r"^\[invalid_parameter\]"):
         quantile_sorts(_sort_panel(months=6), "s", "fwd6", "month", overlapping=False, p_dist="normal")
+
+
+def test_fama_macbeth_and_sorts_carry_p_bound():
+    df = _panel(months=40, beta=3.0)
+    r = fama_macbeth(df, "y", ["x"], [], "month", lrv="nw")
+    assert r.p == 0.001 and r.p_bound == {"x": True} and r.to_dict()["p_bound"] == {"x": True}
+    assert fama_macbeth(df, "y", ["x"], [], "month").p_bound == {"x": False}
+    sp = _sort_panel(months=40)
+    sp["fwd6"] = sp["s"] * 5 + 0.01 * np.random.default_rng(3).normal(size=len(sp))
+    s = quantile_sorts(sp, "s", "fwd6", "month", overlapping=False, lrv="nw")
+    assert s.p == 0.001 and s.p_bound is True and s.to_dict()["p_bound"] is True

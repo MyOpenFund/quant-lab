@@ -52,9 +52,12 @@ per cell for means, 40,000 for slopes):
 | 120 | 5.1 % | 5.1 % | 4.8 % | 5.9 % | 5.1 % | 5.6 % |
 
 The t of a mean — Fama–MacBeth slopes, sort spreads, and later the backtest's returns — keeps its size
-from 12 periods on. An OLS slope with the unrestricted estimator is mildly oversized in short samples,
-mostly from the estimated residuals (about 7.6 % at T = 12 even with independent x and u); the
-calibration replicates the paper's own Table 1 anchor (6.2 % at T = 200 with ρ_x = ρ_u = √0.3) exactly. The
+from 12 periods on. An OLS slope with the unrestricted estimator is oversized in short samples, mostly
+from the estimated residuals (about 7.6 % at T = 12 even with independent x and u), and more with
+controls: with two AR(1) 0.3 controls, 8.0 % at T = 24, 6.7 % at 60, 6.0 % at 120 (the final review measured
+10.3 % at T = 12 with two controls and 13.1 % with four). Every `ols_hac` test below 60 rows is therefore
+flagged `analytic_p_oversized`, whatever its `lrv`. The calibration replicates the paper's own Table 1
+anchor (6.2 % at T = 200 with ρ_x = ρ_u = √0.3) exactly. The
 paper recommends the unrestricted estimator; the null-imposed (restricted) estimator would size better
 (about 5 %) and is not implemented. Newey–West with the paper's rule is more distorted than EWC under
 persistence, as in the paper.
@@ -63,7 +66,8 @@ persistence, as in the paper.
 values. `quant_lab/stats/data/fixed_b_bartlett.json` tabulates them by simulation (`tools/fixed_b_bartlett.py`:
 the t of a mean on 200,000 i.i.d. N(0, 1) series of length 2,000, Bartlett weights 1 − j/S, S = round(b·n),
 b = 0.005 … 0.5, seed 20261221). p is interpolated from the table (quantile rows in b, then log α in |t|);
-beyond its smallest level, 0.001, p is clipped and `p_bound` is True. An independent check in the review
+beyond its smallest level, 0.001, p is clipped and `p_bound` is True (carried by Fama–MacBeth, sorts and
+test results; reports print "≤ 0.001"). An independent check in the review
 (exact tail probabilities of the limiting quadratic form) gives 4.99–5.07 % at the table's 5 % quantiles.
 
 ### The Newey–West size problem (phase 1 method, `lrv: nw_legacy`)
@@ -238,7 +242,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | Freedman–Lane | 500 permutations |
 | Fama–MacBeth | rank regressions, at least 10 entities per period |
 | long-run variance (`lrv`) | EWC, ν = ⌊0.4·T^(2/3)⌋, Student's t(ν); `nw`: S = ⌈1.3·T^(1/2)⌉, fixed-b, at least 8 observations; `nw_legacy`: 6 lags |
-| analytic p flagged as oversized | `nw_legacy` only, below 60 periods |
+| analytic p flagged as oversized | `nw_legacy` below 60 periods; `ols_hac` below 60 rows under every `lrv` |
 | date-shift placebo | ±6 … ±60 sessions, excluding days within 1 session of a same-type event |
 | encoder split: minimum after the cutoff | 20 events or 12 periods |
 | power floor | 0.5 (warning, and "not enough data" for a primary test); 0.8 for "high" confidence |

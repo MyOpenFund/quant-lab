@@ -115,6 +115,7 @@ class TestRecord(_Model):
     p_dist: str | None
     lrv: str | None = None
     df: int | None = None
+    p_bound: bool | None = None
     p_null: float | None
     null_draws: int
     null_mc_se: float | None

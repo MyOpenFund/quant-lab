@@ -85,6 +85,7 @@ class FMResult:
     lags_used: int = 0
     lrv: str = "ewc"
     nu: int | None = None
+    p_bound: dict[str, bool] = field(default_factory=dict)
 
     @property
     def analytic_p_oversized(self) -> bool:
@@ -131,6 +132,7 @@ class FMResult:
                 "analytic_p_oversized": self.analytic_p_oversized,
                 "lrv": self.lrv,
                 "nu": self.nu,
+                "p_bound": self.p_bound,
                 "period_slopes": series_records(ps.index, {c: ps[c].to_numpy() for c in ps.columns}),
             }
         )
@@ -208,15 +210,16 @@ def fama_macbeth(
             lags_used,
             lrv,
             nu,
+            dict.fromkeys(x, False),
         )
-    slopes, ts, ps, reason = {}, {}, {}, None
+    slopes, ts, ps, bounds, reason = {}, {}, {}, {}, None
     for c in x:
         if lrv == "nw_legacy":
             r = hac_mean(per[c].to_numpy(), lrv=lrv, lags=nw_lags, p_dist=p_dist)
         else:
             r = hac_mean(per[c].to_numpy(), lrv=lrv)
-        slopes[c], ts[c], ps[c] = r.mean, r.t, r.p
+        slopes[c], ts[c], ps[c], bounds[c] = r.mean, r.t, r.p, bool(r.p_bound)
         reason = reason or r.reason  # zero_variance: identical slopes in every period, t is NaN
     return FMResult(
-        slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used, lrv, nu
+        slopes, ts, len(per), obs, dict(skipped), per, dropped, reason, ps, p_dist, lags_used, lrv, nu, bounds
     )

@@ -72,6 +72,7 @@ class SortResult:
     lags_used: int = 0
     lrv: str = "ewc"
     nu: int | None = None
+    p_bound: bool = False
 
     @property
     def analytic_p_oversized(self) -> bool:
@@ -102,6 +103,7 @@ class SortResult:
                 "analytic_p_oversized": self.analytic_p_oversized,
                 "lrv": self.lrv,
                 "nu": self.nu,
+                "p_bound": self.p_bound,
                 "period_spreads": series_records(s.index, {"spread": s.to_numpy()}),
             }
         )
@@ -194,4 +196,5 @@ def quantile_sorts(
         lags_used,
         lrv,
         nu,
+        bool(r.p_bound),
     )

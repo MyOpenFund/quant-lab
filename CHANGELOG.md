@@ -10,8 +10,8 @@ Phase 1: the generic, point-in-time core, tested on synthetic data only.
   periods (it was 19.6 % at 12 periods with Newey–West 6 lags). New `lrv` option and study key: `ewc`, `nw`
   (S = ⌈1.3·T^(1/2)⌉ with simulated fixed-b p-values, `tools/fixed_b_bartlett.py`) and `nw_legacy` (the
   earlier method). `nw_lags` and `p_dist` now require `lrv: nw_legacy`; a study that sets them otherwise is
-  refused with the fix. Results record `lrv`, `nu` and `df`; `analytic_p_oversized` is raised only for
-  `nw_legacy`; a short time-symmetric series returns `degenerate_lrv`. Analysis hashes of studies change
+  refused with the fix. Results record `lrv`, `nu`, `df` and `p_bound`; `analytic_p_oversized` is raised
+  for `nw_legacy` below 60 periods and for every `ols_hac` test below 60 rows; a short time-symmetric series returns `degenerate_lrv`. Analysis hashes of studies change
   (the new key is part of every test). No result had been published.
 
 - **Data and point in time.** Records with two clocks (`Document`, `Chunk`, `Event`, `KnownAt`),

@@ -225,6 +225,7 @@ class Analytic:
     p_dist: str | None = None
     lrv: str | None = None
     df: int | None = None
+    p_bound: bool | None = None
 
 
 def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Analytic:
@@ -237,8 +238,8 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
         return Analytic(r.rho, r.p, r.n, r.to_dict())
     if test.method == "ols_hac":
         X = np.column_stack([np.ones(len(df)), df[m].to_numpy(float), *(df[c].to_numpy(float) for c in cs)])
+        lrv = test.lrv or "ewc"
         try:
-            lrv = test.lrv or "ewc"
             if lrv == "nw_legacy":
                 r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, lrv=lrv, p_dist=test.p_dist or "t")
             else:
@@ -246,11 +247,23 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
         except QuantLabError as e:
             if e.code not in ("too_few_observations", "singular_design", "invalid_lags"):
                 raise
-            return Analytic(nan, nan, 0, {"reason": e.code})
-        oversized = r.lrv == "nw_legacy" and r.n < OVERSIZED_BELOW_PERIODS
+            return Analytic(nan, nan, 0, {"reason": e.code}, lrv=lrv)
+        # An OLS slope's HAC t stays oversized on short samples under every estimator (EWC: about 8 % at 12
+        # rows, 10 % with two controls; docs/INFERENCE.md), so it is flagged below 60 rows whatever the lrv.
+        oversized = r.n < OVERSIZED_BELOW_PERIODS
         df_ = r.nu if r.lrv == "ewc" else (r.n - X.shape[1] if r.p_dist == "t" else None)
+        bound = bool(np.atleast_1d(r.p_bound)[1]) if np.ndim(r.p_bound) else bool(r.p_bound)
         return Analytic(
-            float(r.params[1]), float(r.p[1]), r.n, r.to_dict(), oversized, r.lags, r.p_dist, r.lrv, df_
+            float(r.params[1]),
+            float(r.p[1]),
+            r.n,
+            r.to_dict(),
+            oversized,
+            r.lags,
+            r.p_dist,
+            r.lrv,
+            df_,
+            bound,
         )
     if test.method == "pesaran_timmermann":
         r = pesaran_timmermann(df[y].to_numpy(float), df[m].to_numpy(float))
@@ -262,7 +275,16 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
     if test.method == "fama_macbeth":
         r = fama_macbeth(df, y, [m], cs, "period", min_entities=min_entities or 10, **hac)
         return Analytic(
-            r.slope, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist, r.lrv, r.df
+            r.slope,
+            r.p,
+            r.periods,
+            r.to_dict(),
+            r.analytic_p_oversized,
+            r.lags_used,
+            r.p_dist,
+            r.lrv,
+            r.df,
+            r.p_bound.get(m, False),
         )
     r = quantile_sorts(
         df,
@@ -274,7 +296,16 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
         **hac,
     )
     return Analytic(
-        r.spread, r.p, r.periods, r.to_dict(), r.analytic_p_oversized, r.lags_used, r.p_dist, r.lrv, r.df
+        r.spread,
+        r.p,
+        r.periods,
+        r.to_dict(),
+        r.analytic_p_oversized,
+        r.lags_used,
+        r.p_dist,
+        r.lrv,
+        r.df,
+        r.p_bound,
     )
 
 
@@ -741,6 +772,7 @@ class _Run:
             p_dist=a.p_dist,
             lrv=a.lrv,
             df=a.df,
+            p_bound=a.p_bound,
             p_null=p_null,
             null_draws=null_info["n_draws"],
             null_mc_se=null_info.get("mc_se"),

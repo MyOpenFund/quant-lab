@@ -1300,7 +1300,9 @@ def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path
     tests[1]["primary"] = True  # the plain box speaks of primary tests
     r = run_study(study_with(tests=tests), CAT, tmp_path / "ewc", label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")
-    assert t.n < 60 and t.lrv == "ewc" and t.analytic_p_oversized is False and t.p_dist == "t"
+    assert (
+        t.n < 60 and t.lrv == "ewc" and t.analytic_p_oversized is True and t.p_dist == "t"
+    )  # OLS slopes: flagged
     tests[1]["lrv"] = "nw_legacy"  # the phase 1 method keeps its oversized flag
     r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")
@@ -1353,3 +1355,44 @@ def test_report_names_the_long_run_variance_and_its_references(tmp_path):
     assert "EWC" in method and "t(ν)" in method and "Lazarus" in md and "Müller" in md
     assert "Newey, W. K. and West" not in md  # no Newey–West test in this study
     assert "analytic_p_oversized" not in md
+
+
+def test_ewc_ols_slope_is_flagged_on_short_samples(tmp_path):
+    from quant_lab.report import render_report
+
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[1]["method"] = "ols_hac"
+    tests[1]["primary"] = True
+    r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.lrv == "ewc" and t.n < 60 and t.analytic_p_oversized is True
+    md = render_report(r)
+    assert "OLS slope" in md.split("## Limitations", 1)[1].split("## Disclosure", 1)[0]
+
+
+def test_failed_ols_hac_still_records_its_lrv(tmp_path, monkeypatch):
+    from quant_lab.report import render_report
+    from quant_lab.study import runner as runner_module
+
+    def singular(*a, **k):
+        raise QuantLabError("singular_design", "forced")
+
+    monkeypatch.setattr(runner_module, "ols_hac", singular)
+    tests = copy.deepcopy(event_study()["tests"])
+    tests[1]["method"] = "ols_hac"
+    r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
+    t = next(x for x in r.tests if x.test_id == "t_terms")
+    assert t.lrv == "ewc"
+    assert "Newey–West (phase 1)" not in render_report(r)
+
+
+def test_report_marks_a_clipped_p(tmp_path):
+    from quant_lab.report import render_report
+
+    r = run_study(panel_study(), panel_catalog(), tmp_path, label="exploratory", null_draws=10)
+    tests = [
+        t.model_copy(update={"p_bound": True, "p_analytic": 0.001}) if t.test_id == "t_emb" else t
+        for t in r.tests
+    ]
+    md = render_report(r.model_copy(update={"tests": tests}))
+    assert "≤ 0.001" in md.split("## Results", 1)[1].split("## Robustness", 1)[0]

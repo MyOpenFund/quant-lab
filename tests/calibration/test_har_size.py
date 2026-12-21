@@ -82,6 +82,28 @@ def test_ewc_slope_size_within_the_papers_distortion():
     assert sizes[120] < sizes[12]  # the distortion shrinks with T
 
 
+CONTROLS_BAND = {24: 0.10, 60: 0.085, 120: 0.075}
+
+
+def _size_slope_with_controls(T: int, draws: int, controls: int) -> float:
+    rng = np.random.default_rng([SEED, T, 11, controls])
+    rej = 0
+    for _ in range(draws):
+        x, e = _ar1(0.3, T, rng), _ar1(0.3, T, rng)
+        C = [_ar1(0.3, T, rng) for _ in range(controls)]
+        rej += ols_hac(e, np.column_stack([np.ones(T), x, *C])).p[1] < 0.05
+    return rej / draws
+
+
+def test_ewc_slope_with_controls_oversized_but_shrinking():
+    """The study design is y ~ 1 + measure + controls: controls add distortion on short samples, which is
+    why ols_hac tests are flagged below 60 rows whatever the lrv (final review I1)."""
+    sizes = {T: _size_slope_with_controls(T, 20_000, 2) for T in CONTROLS_BAND}
+    print("\nEWC OLS slope, 2 controls, AR(1) 0.3: " + ", ".join(f"T={T}: {s:.3f}" for T, s in sizes.items()))
+    assert all(BAND[0] <= s <= CONTROLS_BAND[T] for T, s in sizes.items()), sizes
+    assert sizes[120] < sizes[24]
+
+
 def test_ewc_slope_replicates_llsw_table_1():
     size = _size_slope(200, 20_000, rho=0.3**0.5)
     print(f"\nEWC OLS slope, T=200, rho_x = rho_u = 0.3 ** 0.5: {size:.3f} (LLSW Table 1 row 3: 0.062)")
