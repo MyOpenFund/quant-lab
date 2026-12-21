@@ -148,6 +148,51 @@ and a quarter of the worlds cannot be tested; at T = 520 it is within about 1.5 
 Stambaugh correlation (corr = 0, T = 260) the two-sided rate on tested worlds is 4.9 % for an AR(0.99) score
 and 5.0 % for a random walk (with 26 % and 48 % of worlds "not enough data").
 
+## The registered statistic of a backtest
+
+A backtest's `hypothesis` registers one quantity; `statistic_series(sheet, real, *, benchmark)`
+gives the series whose mean is that quantity, and `registered_inference(sheet, real, series, *, benchmark=None)`
+its analytic leg. A run without a hypothesis registers the excess return, `greater`, threshold 0
+(`NO_HYPOTHESIS`, [OURS]). How the run's returns are read (first-release booked returns, the next-period
+window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-statistic).
+
+| Quantity | Series | Inference (`method`) |
+|---|---|---|
+| `excess_return` | x_s = attribution return − cash return, per session (raw returns without a cash rate, `meta["no_cash_rate"]`) | EWC t of the mean (`ewc_mean`) |
+| `alpha` | u_s = y_s − β̂₀·x_s − β̂₁·x_{s−1}, intercept kept, so mean(u) = α̂ | `ols_hac(y, [1, x, x_lag], lrv="ewc")`, t of α̂ (`dimson_ewc`) |
+| `active_return` | strategy minus benchmark attribution return | EWC t of the mean (`ewc_mean`) |
+| `signal_link`, several entities | IC_d = Spearman(scores_d, next-period returns_d), average ranks for ties, over the names with both finite | EWC t of the mean IC (`ewc_mean`) |
+| `signal_link`, one entity | z_t = x̃_{t−1}·y_t / mean(x̃²) (`ah_statistic_series`), mean(z) = β̂ᶜ | Amihud–Hurvich (`amihud_hurvich`) |
+
+- **Dimson alpha.** Dimson (1979), "Risk measurement when shares are subject to infrequent trading", *Journal
+  of Financial Economics* 7(2), 197–226, sums the slopes on leads and lags of the market return. quant-lab uses
+  the spec's restricted form, the current and one lagged benchmark return: y_t = α + β₀·x_t + β₁·x_{t−1} + ε_t,
+  y and x the strategy's and the benchmark's excess returns, beta = β₀ + β₁. The first observation has no lag
+  and is dropped (`alpha_first_lag`). `extra`: `beta0`, `beta1`, `beta_sum`, `raw_active_mean` (the mean of the
+  strategy's minus the benchmark's return).
+- **Threshold and direction.** t = (estimate − threshold)/SE. `p_one_sided` is 1 − F(t) for `greater`, F(t) for
+  `less`, the two-sided p for `two_sided`; F is Student's t(ν), ν = ⌊0.4·T^(2/3)⌋ (EWC), or N(0, 1) for
+  Amihud–Hurvich (ν is `None`).
+- **Not enough data.** Fewer than `INFERENCE_MIN_N` = 20 observations (pairs for Amihud–Hurvich) give
+  `reason: not_enough_data`: the estimate is kept, SE, t and p are NaN [OURS]. The deflated Sharpe ratio's
+  caller uses the same gate. Other reasons: `zero_variance`, `degenerate_lrv` (EWC), `singular_design` (Dimson),
+  `series_hole` (one entity).
+- **One entity.** `signal_link` on a universe that only ever holds one entity routes to `amihud_hurvich` with
+  `se` = `evaluation.predictive_se`. x is the score at decisions t₀..t₀+n, y_t the next-period return of decision
+  t − 1, so the last decision's return (no next score) is unused. Leading and trailing unscored decisions are
+  trimmed (`score_missing`); an unscored decision inside the stretch is `series_hole`: a time series is never
+  compacted [OURS]. `extra`: `rho_c`, `phi`, `beta_ols`, `rho_hat`, `se_method`, `assumptions`, `ah_reason`
+  (Amihud–Hurvich's own reason; its `too_few_observations` reads `not_enough_data`). A one-sided test discloses
+  `ah_one_sided_oversized_near_unit_root` (on Stambaugh's fixture the bias-direction
+  tail rejects about 8 % of tested worlds at 5 % with 260 decisions, and a quarter of worlds are not tested).
+- **Holes.** The rank IC drops decisions with fewer than `IC_MIN_NAMES` = 3 usable names (`ic_too_few_names`),
+  with every score or return tied (`ic_constant`), and skipped decisions (`decision_skipped`); names with a NaN
+  score or return leave that decision's IC (`meta["score_missing_names"]`, `meta["return_missing_names"]`).
+  Nothing is filled with zero.
+- **Risk.** `benchmark_risk(real, benchmark)`: the Pearson correlation of the strategy's and the benchmark's
+  attribution returns, the plain OLS beta of the excess returns and the Dimson beta β₀ + β₁, on the paired
+  observations, with their count.
+
 ## The random-text null
 
 The question "does this text tell the market something?" has a natural null: the same pipeline on text
@@ -367,6 +412,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | Šidák | p* = 1 − (1 − p)^N_eff; level α* = 1 − (1 − α)^(1/N_eff) |
 | deflated Sharpe | non-annualised inputs; γ̂₄ < 1 + γ̂₃² is `degenerate_moments` within `KURT_BOUND_TOL` 1e-9 [OURS]; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
 | minimum detectable effect | 5 % at the Šidák level, 80 % power (`mde_t`); Sharpe units at SR₀ for DSR-governed hypotheses (`mde_sharpe`, level 0.95) [OURS] |
+| registered statistic | at least `INFERENCE_MIN_N` = 20 observations [OURS]; rank IC over at least `IC_MIN_NAMES` = 3 names [OURS]; Dimson alpha with one lag (the spec's restricted form); no hypothesis: excess return, `greater`, 0 [OURS] |
 | Amihud–Hurvich | standard-normal reference for t [OURS]; at least `AH_MIN_N` = 20 pairs [OURS]; ρ̂ᶜ outside (−1, 1) is "not enough data" (ρ̂ᶜ ≤ −1 [OURS]); `se`: `ols` (default) or `ewc`; a NaN refused [OURS] |
 
 ## Reports and narratives

@@ -125,7 +125,10 @@ class RunOptions:
     gives the run a fresh ``MeasureCache`` on its data fingerprint, unless ``inputs.cache`` holds one (it must
     carry that fingerprint); off, no cache is used and the run discloses ``measure_cache_off``. ``out_dir`` writes
     the run directory (``jobs.RUN_FILES``) and its status through the run's phases (see ``quant_lab.backtest.jobs``);
-    ``progress(done, total)`` is called after each decision."""
+    ``progress(done, total)`` is called after each decision. ``statistic`` (on by default) gives a complete run
+    its registered statistic series (``BacktestResult.statistic``) and, when the sheet declares a benchmark, the
+    benchmark run (``BacktestResult.benchmark``), after the look-ahead test; internal reruns (benchmark, nulls,
+    baselines) pass ``False``, and a run cut by ``stop_after`` or ``stop_at`` has neither."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -136,6 +139,7 @@ class RunOptions:
     stop_after: int | None = None
     stop_at: datetime | None = None
     progress: Callable[[int, int], None] | None = None
+    statistic: bool = True
 
 
 @dataclass
@@ -160,6 +164,8 @@ class BacktestResult:
     journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     lookahead: Any = None  # a LookaheadReport
     result_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
+    statistic: Any = None  # a StatisticSeries (inference.statistic_series), on complete top-level runs
+    benchmark: BacktestResult | None = field(default=None, repr=False)  # the benchmark run, when declared
 
     @cached_property
     def journal(self) -> list[JournalLine]:
@@ -666,6 +672,13 @@ def _run(
         from quant_lab.backtest.lookahead import LookaheadReport
 
         res.lookahead = LookaheadReport.not_run(len(decisions_run))
+    if opts.statistic and opts.stop_after is None and opts.stop_at is None:
+        from quant_lab.backtest.inference import benchmark_run, statistic_series
+
+        h = sheet.hypothesis
+        if (h is not None and h.benchmark is not None) or sheet.evaluation.benchmark is not None:
+            res.benchmark = benchmark_run(sheet, catalog, real=res)
+        res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
     return res
 
 

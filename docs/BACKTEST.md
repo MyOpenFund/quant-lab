@@ -470,6 +470,38 @@ With `real` (the strategy run it serves), a run of another sheet or a partial ru
 runs. The benchmark run is an internal rerun: it writes nothing and runs no look-ahead test. On the performance
 world (20 years, weekly, a 500-name price series holding the benchmark) it takes about 7 s.
 
+## The registered statistic
+
+A complete top-level run (no `stop_after`, no `stop_at`) carries, after its look-ahead test, the series whose
+mean is its registered quantity (`BacktestResult.statistic`, a `StatisticSeries`) and, when the sheet declares a
+benchmark, the benchmark run (`BacktestResult.benchmark`). `RunOptions(statistic=False)` skips both; the
+benchmark run and every other internal rerun pass it. The series and its analytic inference
+(`registered_inference`) are described in [INFERENCE.md](INFERENCE.md#the-registered-statistic-of-a-backtest);
+what follows is how they read the run.
+
+- **Dates** are aware UTC instants: a session's close for session series (excess return, alpha, active
+  return), a decision's instant for decision series (rank IC, the one-entity series).
+- **Booked entity returns** (`booked_entity_returns(real, calendar=None)`): for each session of the run and
+  each entity of its event stream, the product of the growths the run booked for the entity and placed on that
+  session, minus 1, NaN where nothing is booked. They are the run's first-release growths, placed as the
+  attribution curve places their P&L: a mark's growth on its session, a mark correction on the corrected mark's
+  session, a late action or a late return on its own session as the factor `1 + delta / (L(b) / L(a))` of its
+  segment (the ledger's level adjustment). A revision of an older session or a late first print is never
+  booked, so never used. The factors are booked whether or not the run held the entity [OURS]; a delisting
+  return is a position's exit, not the entity's return, and is not included.
+- **Next-period returns** (`next_period_returns(real, calendar=None)`): decision d's orders fill at the close of
+  its first tradable session `f_d`, after that session's growth, so its holding earns the sessions in
+  `(f_d, f_{d+1}]`; the last decision runs to the run's last session. Compounded booked entity returns, NaN when
+  nothing is booked in the window.
+- **Benchmark pairing.** Alpha, active return and `benchmark_risk` read the strategy and the benchmark run on
+  their common sessions. The benchmark's uninvested sessions (up to and including its first fill) are dropped
+  (`benchmark_uninvested`). Its stale sessions (no booked print: it earned 0) are not observations of their
+  own (`benchmark_missing`): they are merged into the catch-up session after them, whose growth carries their
+  move, and the strategy's return is compounded over the same sessions, so both sides cover the same stretch
+  [OURS; dropping the stale sessions alone would pair a multi-session benchmark move with a one-session
+  strategy return]. Stale sessions at the end, with no catch-up, are dropped. `meta["benchmark_merged_sessions"]`
+  counts the merged sessions.
+
 ## The result and the run directory
 
 Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
@@ -619,6 +651,14 @@ used by the backtest commands.
 | return-class benchmark gap | a session without a return (none arrives late) refused (`[benchmark_return_gap]`) | `inference.benchmark_run` | [OURS] |
 | benchmark stale and catch-up sessions | stale: sessions of the period after its first booked print never booked as a print (or a late return); catch-up: the booked session after them (price and index) | `inference.benchmark_session_flags` | [OURS] |
 | benchmark held late | disclosed when the sessions up to the first fill run past the first session decision 0's order can fill at | `inference.benchmark_run` | [OURS] |
+| rank IC names | at least 3 names with a finite score and a finite next-period return per decision, else the decision is dropped (`ic_too_few_names`); ties take average ranks, all tied is `ic_constant` | `inference.IC_MIN_NAMES` | [OURS] |
+| registered statistic minimum | fewer than 20 observations (pairs for Amihud-Hurvich) give `not_enough_data` | `inference.INFERENCE_MIN_N` | [OURS], as `AH_MIN_N` |
+| run without a hypothesis | registers the excess return, `greater`, threshold 0 | `inference.NO_HYPOTHESIS` | [OURS] |
+| benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
+| booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
+| next-period window | `(f_d, f_{d+1}]`, `f_d` decision d's first tradable session; the last decision to the run's last session | `inference.next_period_returns` | [OURS] |
+| one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
+| statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | evaluation edits | enter the sheet hash: a new variant | `canonical_sheet` | [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |

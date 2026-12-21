@@ -113,6 +113,14 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   the stale check would book the delisting return), `[benchmark_never_held]`, `[benchmark_return_gap]`; the
   stale, catch-up and uninvested sessions and the first fill given per session, counted and disclosed
   (`benchmark_stale_sessions`, `benchmark_held_late`).
+- **Registered statistic series and inference** (`statistic_series`, `registered_inference`, `benchmark_risk`,
+  `booked_entity_returns`, `next_period_returns`, `StatisticSeries`, `RegisteredInference`): the series whose
+  mean is the registered quantity (excess return; Dimson alpha residual with one lag; active return; rank IC
+  per decision on first-release booked returns; the Amihud-Hurvich z series on one entity), dated at aware
+  UTC instants, with what was dropped counted; its EWC, Dimson or Amihud-Hurvich t in the registered direction
+  and threshold, `not_enough_data` below 20 observations; beta and correlation to the benchmark. A complete
+  top-level run carries `BacktestResult.statistic` and, when a benchmark is declared, `BacktestResult.benchmark`
+  (`RunOptions.statistic`, on by default; internal reruns pass `False`).
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

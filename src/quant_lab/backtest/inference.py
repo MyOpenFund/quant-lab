@@ -1,4 +1,4 @@
-"""Inference on a run: the benchmark run.
+"""Inference on a run: the benchmark run, the registered statistic series and its analytic inference.
 
 ``benchmark_sheet(sheet, catalog=None)`` derives the sheet that holds the benchmark (``hypothesis.benchmark``,
 else ``evaluation.benchmark``): its instrument class alone, restricted to the benchmark entity (``entities``) at
@@ -27,15 +27,36 @@ including the first fill). ``counters["benchmark_stale_sessions"]`` and ``counte
 count them; stale sessions are disclosed (``benchmark_stale_sessions``), and uninvested sessions beyond the
 unavoidable stretch (to the first session an order of decision 0 can fill) are disclosed
 (``benchmark_held_late``). The benchmark run is an internal rerun: no look-ahead test, nothing written.
+
+``statistic_series(sheet, real, *, benchmark)`` gives the series whose mean is the registered quantity (excess
+return, Dimson alpha residual, active return, per-decision rank IC, or on one entity the Amihud-Hurvich z
+series), read from ``booked_entity_returns`` and ``next_period_returns`` (the run's first-release booked
+growths) and, for the benchmark quantities, from the paired observations of ``_benchmark_pairs``.
+``registered_inference`` gives its analytic leg and ``benchmark_risk`` the beta and correlation to the
+benchmark. See docs/INFERENCE.md (the registered statistic of a backtest) and docs/BACKTEST.md.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm, rankdata
+from scipy.stats import t as student_t
 
 from quant_lab.backtest.engine import BacktestResult, CloseEnd, PreparedRun, RunOptions, run_backtest
-from quant_lab.backtest.instruments import Disclosure, FirstMark, MarkBatch, NewMark, SegmentDelta
+from quant_lab.backtest.instruments import (
+    Disclosure,
+    FirstMark,
+    MarkBatch,
+    MarkCorrection,
+    NewMark,
+    SegmentDelta,
+)
 from quant_lab.backtest.sheet import (
     BenchmarkRef,
     EvaluationSpec,
@@ -53,13 +74,25 @@ from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
+from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean, ols_hac
+from quant_lab.stats.predictive import ah_statistic_series, amihud_hurvich
 
 __all__ = [
     "BENCHMARK_MODEL",
+    "IC_MIN_NAMES",
+    "INFERENCE_MIN_N",
+    "NO_HYPOTHESIS",
     "BenchmarkSessions",
+    "RegisteredInference",
+    "StatisticSeries",
+    "benchmark_risk",
     "benchmark_run",
     "benchmark_session_flags",
     "benchmark_sheet",
+    "booked_entity_returns",
+    "next_period_returns",
+    "registered_inference",
+    "statistic_series",
 ]
 
 BENCHMARK_MODEL = ("constant", "1")
@@ -225,7 +258,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
         if real.data_fingerprint != catalog_fingerprint(catalog):
             raise QuantLabError("data_mismatch", "the real run was booked on other data than this catalog's")
     bs = benchmark_sheet(sheet, catalog)
-    res = run_backtest(bs, catalog, options=RunOptions(lookahead=False))
+    res = run_backtest(bs, catalog, options=RunOptions(lookahead=False, statistic=False))
     policy = sheet.universe.delisting
     if res.counters.get("delistings"):
         raise QuantLabError(
@@ -275,3 +308,577 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
             )
         )
     return res
+
+
+# --- the registered statistic series --------------------------------------------------------------------------
+
+IC_MIN_NAMES = 3
+"""A decision whose rank IC has fewer names with a finite score and a finite next-period return is dropped
+(``ic_too_few_names``) [OURS]."""
+
+INFERENCE_MIN_N = 20
+"""A registered statistic series with fewer observations gives ``not_enough_data`` (no t, no p) [OURS: as
+``stats.predictive.AH_MIN_N``]; the deflated Sharpe ratio's caller reads the same gate."""
+
+NO_HYPOTHESIS = ("excess_return", "greater", 0.0)
+"""The quantity, direction and threshold of a run without a hypothesis [OURS: the excess return, as the
+deflated Sharpe ratio reads it]."""
+
+AH_ONE_SIDED_TEXT = (
+    "one-sided Amihud-Hurvich test: near a unit root its rate in the direction of the bias is above its level "
+    "(about 8 % of tested worlds at 5 % with 260 decisions, 6.4 % with 520, on Stambaugh's fixture rho 0.99, "
+    "innovation correlation -0.9), and about a quarter of such worlds give not enough data at 260"
+)
+
+
+@dataclass(frozen=True, eq=False)
+class StatisticSeries:
+    """The series whose mean is the registered quantity. ``dates`` are aware UTC instants: a session's close
+    (``frequency="session"``) or a decision's instant (``"decision"``). ``dropped`` counts what was left out
+    (never filled), only the nonzero counts; ``meta`` holds the context (``one_entity`` for ``signal_link``,
+    ``no_cash_rate``, Dimson betas)."""
+
+    quantity: str
+    frequency: Literal["session", "decision"]
+    dates: tuple[datetime, ...]
+    values: np.ndarray
+    benchmark: str | None = None
+    dropped: dict[str, int] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_frame(self) -> pd.DataFrame:
+        return pd.DataFrame({"date": list(self.dates), "value": np.asarray(self.values, dtype=float)})
+
+
+@dataclass(frozen=True)
+class RegisteredInference:
+    """The analytic leg of the registered quantity. ``p_one_sided`` is in the registered direction
+    (``greater``: ``1 - F(t)``, ``less``: ``F(t)``, ``two_sided``: the two-sided p); ``F`` is Student's t with
+    ``nu`` degrees of freedom (EWC), or the standard normal when ``nu`` is ``None`` (Amihud-Hurvich).
+    ``t`` is on ``estimate - threshold``. ``reason`` is ``None`` or why there is no t (``not_enough_data``,
+    ``zero_variance``, ``degenerate_lrv``, ``series_hole``, ``singular_design``)."""
+
+    quantity: str
+    direction: str
+    threshold: float
+    estimate: float
+    se: float
+    t: float
+    nu: int | None
+    p_one_sided: float
+    p_two_sided: float
+    n: int
+    method: Literal["ewc_mean", "dimson_ewc", "amihud_hurvich"]
+    reason: str | None
+    extra: dict[str, Any] = field(default_factory=dict)
+    disclosures: tuple[Disclosure, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        from quant_lab.stats._common import json_safe
+
+        d = {f: getattr(self, f) for f in (
+            "quantity", "direction", "threshold", "estimate", "se", "t", "nu", "p_one_sided", "p_two_sided", "n",
+            "method", "reason", "extra")}  # fmt: skip
+        d["disclosures"] = [
+            {"code": x.code, "message": x.message, "count": x.count} for x in self.disclosures
+        ]
+        return json_safe(d)
+
+
+def _run_sheet(real: BacktestResult) -> StrategySheet:
+    return real.result_inputs["sheet"]
+
+
+def _calendar(real: BacktestResult, calendar) -> TradingCalendar:
+    if calendar is not None:
+        return calendar
+    cal = real.result_inputs.get("calendar")
+    return cal if cal is not None else TradingCalendar(_run_sheet(real).schedule.calendar)
+
+
+def _hypothesis(sheet: StrategySheet) -> tuple[str, str, float]:
+    h = sheet.hypothesis
+    if h is None:
+        return NO_HYPOTHESIS
+    return h.quantity, h.direction, float(h.threshold)
+
+
+def _factor_rows(prepared: PreparedRun):
+    """Per booked event, in stream order: entity, the session it is placed on (as the attribution curve places
+    its P&L), the session from which it scales the entity's level, and its growth factor; a ``SegmentDelta``
+    carries its segment and delta instead, resolved by ``_resolve_deltas``."""
+    ents: list[str] = []
+    place: list[date] = []
+    eff: list[date] = []
+    fac: list[float] = []
+    deltas: list[tuple[int, SegmentDelta]] = []
+    for items in (*prepared.intervals, prepared.final):
+        for it in items:
+            t = type(it)
+            if t is MarkBatch:
+                ents.extend(it.entities)
+                place.extend(it.sessions)
+                eff.extend(it.sessions)
+                fac.extend(it.growth.tolist())
+            elif t is NewMark:
+                ents.append(it.entity)
+                place.append(it.session)
+                eff.append(it.session)
+                fac.append(it.growth)
+            elif t is MarkCorrection:
+                ents.append(it.entity)
+                place.append(it.session)
+                eff.append(it.session)
+                fac.append(it.ratio)
+            elif t is SegmentDelta:
+                deltas.append((len(fac), it))
+                ents.append(it.entity)
+                place.append(it.session)
+                eff.append(it.end_session)
+                fac.append(math.nan)  # resolved below
+    return ents, place, eff, fac, deltas
+
+
+def _resolve_deltas(ents, eff, fac, deltas) -> None:
+    """A late action or a late return scales the entity's level from its segment's end by
+    ``k = 1 + delta / (L(b) / L(a))``, as the ledger does, with ``L(b) / L(a)`` the product of the factors
+    booked before it whose level session lies in ``(a, b]``."""
+    if not deltas:
+        return
+    by_entity: dict[str, list[int]] = {}
+    for i, e in enumerate(ents):
+        by_entity.setdefault(e, []).append(i)
+    for j, ev in deltas:
+        g = 1.0
+        for i in by_entity[ev.entity]:
+            if i >= j:
+                break
+            if ev.start_session < eff[i] <= ev.end_session:
+                g *= fac[i]
+        fac[j] = 1.0 + ev.delta / g
+
+
+def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
+    """Sessions (the run's equity sessions) x entities: the product of every growth booked for the entity and
+    placed on that session, minus 1. Growths are the run's first-release ones: ``NewMark`` and ``MarkBatch``
+    growths on their session, mark corrections on the corrected mark's session, late actions and late returns
+    (``SegmentDelta``) on their own session as the factor ``1 + delta / (L(b) / L(a))`` of their segment, as
+    the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) and a late
+    first print (``LatePrint``) are never booked, so never here. NaN where nothing is booked. An entity's
+    factors are booked whether or not the run held it; a delisting return is a position's exit, not the
+    entity's return, and is not here. The sessions are the run's own: ``calendar`` is accepted beside
+    ``next_period_returns`` and not read."""
+    sessions = list(real.equity["session"]) if real.equity is not None else []
+    ents, place, eff, fac, deltas = _factor_rows(real.prepared)
+    _resolve_deltas(ents, eff, fac, deltas)
+    names = sorted(set(ents))
+    col = {e: j for j, e in enumerate(names)}
+    row = {s: i for i, s in enumerate(sessions)}
+    out = np.ones((len(sessions), len(names)))
+    hit = np.zeros(out.shape, dtype=bool)
+    ri = np.fromiter((row.get(s, -1) for s in place), dtype=np.intp, count=len(place))
+    ci = np.fromiter((col[e] for e in ents), dtype=np.intp, count=len(ents))
+    ok = ri >= 0
+    if ok.any():
+        np.multiply.at(out, (ri[ok], ci[ok]), np.asarray(fac, dtype=float)[ok])
+        hit[ri[ok], ci[ok]] = True
+    out -= 1.0
+    out[~hit] = np.nan
+    return pd.DataFrame(out, index=pd.Index(sessions, dtype=object, name="session"), columns=names)
+
+
+def _fill_sessions(real: BacktestResult, calendar: TradingCalendar) -> list[date]:
+    sheet = _run_sheet(real)
+    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
+    avail = AvailabilityRule(calendar.name, time(hh, mm), sheet.execution.availability.lag_sessions)
+    return [avail.first_tradable_session(d.at) for d in real.decisions]
+
+
+def next_period_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
+    """Decisions (their index) x entities: the compounded booked return (``booked_entity_returns``) over the
+    sessions after decision d's first tradable session ``f_d`` (where its orders fill, at the close) up to and
+    including ``f_{d+1}``; the last decision runs to the run's last session. NaN where nothing is booked in the
+    window."""
+    cal = _calendar(real, calendar)
+    B = booked_entity_returns(real, cal)
+    sessions = np.array(list(B.index), dtype=object)
+    f = _fill_sessions(real, cal)
+    growth = 1.0 + B.to_numpy()
+    out = np.full((len(f), B.shape[1]), np.nan)
+    for k, fd in enumerate(f):
+        lo = np.searchsorted(sessions, fd, side="right")
+        hi = np.searchsorted(sessions, f[k + 1], side="right") if k + 1 < len(f) else len(sessions)
+        if hi <= lo:
+            continue
+        g = growth[lo:hi]
+        seen = ~np.isnan(g).all(axis=0)
+        out[k, seen] = np.nanprod(g[:, seen], axis=0) - 1.0
+    idx = pd.Index([d.index for d in real.decisions], name="decision")
+    return pd.DataFrame(out, index=idx, columns=list(B.columns))
+
+
+def _benchmark_name(sheet: StrategySheet) -> str | None:
+    h = sheet.hypothesis
+    b = (h.benchmark if h is not None else None) or sheet.evaluation.benchmark
+    return None if b is None else f"{b.instrument}:{b.entity}"
+
+
+def _need_benchmark(benchmark: BacktestResult | None, quantity: str) -> BacktestResult:
+    if benchmark is None:
+        raise QuantLabError(
+            "benchmark_missing",
+            f"{quantity} needs the benchmark run (benchmark_run(sheet, catalog, real=...), or the run's own "
+            "BacktestResult.benchmark)",
+        )
+    return benchmark
+
+
+@dataclass(frozen=True)
+class _Pairs:
+    """Strategy and benchmark returns on common observations (see ``_benchmark_pairs``)."""
+
+    sessions: list[date]
+    y: np.ndarray  # strategy attribution return
+    y_cash: np.ndarray
+    x: np.ndarray  # benchmark attribution return
+    x_cash: np.ndarray
+    dropped: dict[str, int]
+    merged: int
+
+
+def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
+    """The strategy's and the benchmark's returns on common sessions. The benchmark's uninvested sessions (up
+    to and including its first fill) are dropped (``benchmark_uninvested``); its stale sessions (no booked
+    print: it earned 0 there) are merged into the catch-up session after them, whose growth carries their
+    move, with the strategy's return compounded over the same sessions [OURS], so both sides of an observation
+    cover the same stretch (``benchmark_missing`` counts the sessions without an observation of their own;
+    stale sessions at the end, with no catch-up, are dropped). Sessions of one run missing in the other are
+    dropped (``benchmark_session_absent``)."""
+    flags = benchmark_session_flags(benchmark)
+    a = real.equity.set_index("session")
+    b = benchmark.equity.set_index("session")
+    common = [s for s in a.index if s in b.index]
+    dropped: dict[str, int] = {}
+    absent = len(a) + len(b) - 2 * len(common)
+    if absent:
+        dropped["benchmark_session_absent"] = absent
+    uninvested = set(flags.uninvested)
+    stale = set(flags.stale)
+    cols = ("attribution_return", "cash_return")
+    r = np.column_stack([a.loc[common, list(cols)].to_numpy(dtype=float),
+                         b.loc[common, list(cols)].to_numpy(dtype=float)])  # fmt: skip
+    out_s: list[date] = []
+    rows: list[np.ndarray] = []
+    start: int | None = None  # the first stale session waiting for its catch-up
+    n_uninv = n_missing = merged = 0
+    for i, s in enumerate(common):
+        if s in uninvested:
+            n_uninv += 1
+            continue
+        if s in stale:
+            start = i if start is None else start
+            continue
+        lo = i if start is None else start
+        n_missing += i - lo
+        merged += i - lo
+        start = None
+        out_s.append(s)
+        rows.append((1.0 + r[lo : i + 1]).prod(axis=0) - 1.0 if i > lo else r[i])
+    if start is not None:
+        n_missing += len(common) - start
+    if n_missing:
+        dropped["benchmark_missing"] = n_missing
+    if n_uninv:
+        dropped["benchmark_uninvested"] = n_uninv
+    m = np.vstack(rows) if rows else np.zeros((0, 4))
+    return _Pairs(out_s, m[:, 0], m[:, 1], m[:, 2], m[:, 3], dropped, merged)
+
+
+def _alpha_design(real: BacktestResult, benchmark: BacktestResult) -> tuple[np.ndarray, np.ndarray]:
+    """The strategy's and the benchmark's excess returns on the paired observations (``_benchmark_pairs``)."""
+    p = _benchmark_pairs(real, benchmark)
+    return p.y - p.y_cash, p.x - p.x_cash
+
+
+def _dimson(y: np.ndarray, x: np.ndarray) -> np.ndarray | None:
+    """OLS of ``y_t`` on ``(1, x_t, x_{t-1})`` (rows from the second observation): ``[alpha, beta0, beta1]``,
+    or ``None`` with fewer than 4 rows or a singular design."""
+    if y.size < 5:
+        return None
+    X = np.column_stack([np.ones(y.size - 1), x[1:], x[:-1]])
+    if np.linalg.matrix_rank(X) < 3:
+        return None
+    return np.linalg.lstsq(X, y[1:], rcond=None)[0]
+
+
+def _closes(cal: TradingCalendar, sessions) -> tuple[datetime, ...]:
+    return tuple(cal.close_utc(s) for s in sessions)
+
+
+def _universe_entities(real: BacktestResult) -> set[str]:
+    return {e for dl in real.decision_lines for e in dl["universe"]}
+
+
+def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
+    """The one entity's scores ``x_0..x_n`` and returns ``y_1..y_n`` (``y_t`` the return over the period after
+    decision ``t - 1``) on the contiguous stretch of scored decisions; the last decision's return has no next
+    score and is not used. Returns ``(x, y, first decision, dropped, reason)``; a hole inside the stretch is
+    ``series_hole`` (a time series is never compacted)."""
+    (entity,) = _universe_entities(real)
+    R = next_period_returns(real, cal)[entity].to_numpy(dtype=float)
+    D = len(real.decisions)
+    x = np.full(D, np.nan)
+    for d in range(D):
+        p = real.predictions.get(d)
+        if p is not None and entity in p.scores:
+            x[d] = float(p.scores[entity])
+    scored = np.flatnonzero(np.isfinite(x))
+    dropped: dict[str, int] = {}
+    if scored.size < 2:
+        if D - scored.size:
+            dropped["score_missing"] = int(D - scored.size)
+        return np.zeros(0), np.zeros(0), 0, dropped, "not_enough_data"
+    k0, k1 = int(scored[0]), int(scored[-1])
+    if D - (k1 - k0 + 1):
+        dropped["score_missing"] = int(D - (k1 - k0 + 1))
+    xs, ys = x[k0 : k1 + 1], R[k0:k1]
+    if np.isnan(xs).any() or np.isnan(ys).any():
+        return xs, ys, k0, dropped, "series_hole"
+    return xs, ys, k0, dropped, None
+
+
+def _spearman(a: np.ndarray, b: np.ndarray) -> float:
+    ra, rb = rankdata(a, method="average"), rankdata(b, method="average")
+    ra, rb = ra - ra.mean(), rb - rb.mean()
+    den = math.sqrt(float(ra @ ra) * float(rb @ rb))
+    return float(ra @ rb) / den if den > 0.0 else math.nan
+
+
+def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar) -> StatisticSeries:
+    R = next_period_returns(real, cal)
+    cols = {e: j for j, e in enumerate(R.columns)}
+    Rv = R.to_numpy(dtype=float)
+    dates, values = [], []
+    dropped: dict[str, int] = {}
+    score_missing = return_missing = 0
+    skipped = {dl["decision"] for dl in real.decision_lines if dl["skipped"]}
+
+    def drop(code: str) -> None:
+        dropped[code] = dropped.get(code, 0) + 1
+
+    for k, d in enumerate(real.decisions):
+        if d.index in skipped:
+            drop("decision_skipped")
+            continue
+        p = real.predictions.get(d.index)
+        sc, rt = [], []
+        for e, v in p.scores.items() if p is not None else ():
+            if not math.isfinite(v):
+                score_missing += 1
+                continue
+            j = cols.get(e)
+            r = Rv[k, j] if j is not None else math.nan
+            if not math.isfinite(r):
+                return_missing += 1
+                continue
+            sc.append(v)
+            rt.append(r)
+        if len(sc) < IC_MIN_NAMES:
+            drop("ic_too_few_names")
+            continue
+        ic = _spearman(np.asarray(sc), np.asarray(rt))
+        if math.isnan(ic):
+            drop("ic_constant")
+            continue
+        dates.append(d.at)
+        values.append(ic)
+    meta = {"one_entity": False, "score_missing_names": score_missing, "return_missing_names": return_missing}
+    return StatisticSeries("signal_link", "decision", tuple(dates), np.asarray(values, dtype=float), None,
+                           dropped, meta)  # fmt: skip
+
+
+def statistic_series(
+    sheet: StrategySheet, real: BacktestResult, *, benchmark: BacktestResult | None
+) -> StatisticSeries:
+    """The registered quantity's series (see docs/INFERENCE.md):
+
+    - ``excess_return`` (and a run without a hypothesis): ``attribution_return - cash_return`` per session
+      (raw returns without a cash rate: ``meta["no_cash_rate"]``);
+    - ``alpha``: the Dimson residual ``u = y - b0 x - b1 x_lag`` with the intercept kept, so ``mean(u)`` is the
+      Dimson alpha, on the paired observations (``_benchmark_pairs``) from the second one
+      (``alpha_first_lag``);
+    - ``active_return``: the strategy's minus the benchmark's attribution return on the paired observations;
+    - ``signal_link`` on several entities: the per-decision rank IC (Spearman, average ranks for ties) of the
+      scores and ``next_period_returns`` over the names with both finite; fewer than ``IC_MIN_NAMES`` names
+      (``ic_too_few_names``), all scores or returns tied (``ic_constant``) and skipped decisions
+      (``decision_skipped``) are dropped;
+    - ``signal_link`` on one entity: ``stats.predictive.ah_statistic_series`` on the scores and the
+      next-period returns (mean = the Amihud-Hurvich slope), dated at the decision that scored.
+
+    ``alpha`` and ``active_return`` need ``benchmark`` (``[benchmark_missing]``)."""
+    quantity, _, _ = _hypothesis(sheet)
+    cal = _calendar(real, None)
+    bname = _benchmark_name(sheet)
+    if quantity == "excess_return":
+        eq = real.equity
+        values = eq["attribution_return"].to_numpy(dtype=float) - eq["cash_return"].to_numpy(dtype=float)
+        return StatisticSeries(quantity, "session", _closes(cal, eq["session"]), values, bname, {},
+                               {"no_cash_rate": sheet.cash.rate is None})  # fmt: skip
+    if quantity in ("alpha", "active_return"):
+        p = _benchmark_pairs(real, _need_benchmark(benchmark, quantity))
+        meta: dict[str, Any] = {"benchmark_merged_sessions": p.merged}
+        dropped = dict(p.dropped)
+        if quantity == "active_return":
+            return StatisticSeries(
+                quantity, "session", _closes(cal, p.sessions), p.y - p.x, bname, dropped, meta
+            )
+        y, x = p.y - p.y_cash, p.x - p.x_cash
+        b = _dimson(y, x)
+        if y.size:
+            dropped["alpha_first_lag"] = 1
+        if b is None:
+            meta["reason"] = "not_enough_data"
+            return StatisticSeries(quantity, "session", (), np.zeros(0), bname, dropped, meta)
+        u = y[1:] - b[1] * x[1:] - b[2] * x[:-1]
+        meta.update(beta0=float(b[1]), beta1=float(b[2]))
+        return StatisticSeries(quantity, "session", _closes(cal, p.sessions[1:]), u, bname, dropped, meta)
+    if len(_universe_entities(real)) == 1:
+        x, y, k0, dropped, reason = _one_entity_xy(real, cal)
+        meta = {"one_entity": True}
+        if reason is not None:
+            meta["reason"] = reason
+            return StatisticSeries(quantity, "decision", (), np.zeros(0), None, dropped, meta)
+        z = ah_statistic_series(y, x)
+        if np.isnan(z).all():
+            meta["reason"] = "zero_variance"
+            return StatisticSeries(quantity, "decision", (), np.zeros(0), None, dropped, meta)
+        dates = tuple(d.at for d in real.decisions[k0 : k0 + y.size])
+        return StatisticSeries(quantity, "decision", dates, z, None, dropped, meta)
+    return _ic_series(sheet, real, cal)
+
+
+def _p_values(t: float, nu: int | None, direction: str) -> tuple[float, float]:
+    if math.isnan(t):
+        return math.nan, math.nan
+    dist = norm if nu is None else student_t(nu)
+    two = float(2.0 * dist.sf(abs(t)))
+    if direction == "greater":
+        return float(dist.sf(t)), two
+    if direction == "less":
+        return float(dist.cdf(t)), two
+    return two, two
+
+
+def _inference(quantity, direction, threshold, estimate, se, nu, n, method, reason, extra, disclosures=()):
+    t = (estimate - threshold) / se if reason is None and se > 0.0 else math.nan
+    if reason is None and math.isnan(t):
+        reason = "zero_variance"
+    p1, p2 = _p_values(t, nu, direction)
+    return RegisteredInference(quantity, direction, threshold, float(estimate), float(se) if reason is None
+                               else math.nan, t, nu, p1, p2, int(n), method, reason, extra,
+                               tuple(disclosures))  # fmt: skip
+
+
+def registered_inference(
+    sheet: StrategySheet,
+    real: BacktestResult,
+    series: StatisticSeries,
+    *,
+    benchmark: BacktestResult | None = None,
+) -> RegisteredInference:
+    """The analytic leg of the registered quantity (see docs/INFERENCE.md):
+
+    - ``excess_return``, ``active_return`` and the multi-entity ``signal_link``: the EWC t of the series' mean
+      (``hac_mean``), on ``values - threshold``, referred to t(nu) (``ewc_mean``);
+    - ``alpha``: ``ols_hac(y, [1, x, x_lag], lrv="ewc")`` on the strategy's and the benchmark's excess returns
+      (the spec's restricted Dimson form, one lag), t on ``alpha - threshold`` (``dimson_ewc``); ``extra``
+      ``beta0``, ``beta1``, ``beta_sum``, ``raw_active_mean``; ``benchmark`` defaults to ``real.benchmark``;
+    - the one-entity ``signal_link``: ``amihud_hurvich(y, x, se=evaluation.predictive_se)`` with t on
+      ``beta_c - threshold`` referred to N(0, 1) (``amihud_hurvich``); ``extra`` ``rho_c``, ``phi``,
+      ``beta_ols``, ``rho_hat``, ``se_method``, ``assumptions``, ``ah_reason``. A one-sided test discloses
+      ``ah_one_sided_oversized_near_unit_root``.
+
+    Fewer than ``INFERENCE_MIN_N`` observations (pairs for Amihud-Hurvich) give ``not_enough_data``: the
+    estimate is kept, ``se``, ``t`` and the p values are NaN."""
+    quantity, direction, threshold = _hypothesis(sheet)
+    if series.quantity != quantity:
+        raise QuantLabError(
+            "bad_option", f"the series is of {series.quantity!r}, the sheet registers {quantity!r}"
+        )
+    if quantity == "alpha":
+        bench = _need_benchmark(
+            benchmark if benchmark is not None else getattr(real, "benchmark", None), quantity
+        )
+        p = _benchmark_pairs(real, bench)
+        y, x = p.y - p.y_cash, p.x - p.x_cash
+        n = max(y.size - 1, 0)
+        extra: dict[str, Any] = {"raw_active_mean": float(np.mean(p.y - p.x)) if p.y.size else math.nan}
+        b = _dimson(y, x)
+        if b is None:
+            return _inference(quantity, direction, threshold, math.nan, math.nan, None, n, "dimson_ewc",
+                              "not_enough_data" if n < INFERENCE_MIN_N else "singular_design", extra)  # fmt: skip
+        extra.update(beta0=float(b[1]), beta1=float(b[2]), beta_sum=float(b[1] + b[2]))
+        if n < INFERENCE_MIN_N:
+            return _inference(quantity, direction, threshold, b[0], math.nan, None, n, "dimson_ewc",
+                              "not_enough_data", extra)  # fmt: skip
+        r = ols_hac(y[1:], np.column_stack([np.ones(n), x[1:], x[:-1]]), lrv="ewc")
+        se = float(r.bse[0])
+        reason = None if math.isfinite(se) else "degenerate_lrv"
+        return _inference(quantity, direction, threshold, float(r.params[0]), se, r.nu, n, "dimson_ewc", reason,
+                          extra)  # fmt: skip
+    if quantity == "signal_link" and series.meta.get("one_entity"):
+        cal = _calendar(real, None)
+        x, y, _, _, hole = _one_entity_xy(real, cal)
+        disc = []
+        if direction != "two_sided":
+            disc.append(Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT))
+        se_method = sheet.evaluation.predictive_se
+        extra = {"se_method": se_method}
+        if hole is not None:
+            return _inference(quantity, direction, threshold, math.nan, math.nan, None, y.size, "amihud_hurvich",
+                              hole, extra, disc)  # fmt: skip
+        ah = amihud_hurvich(y, x, se=se_method)
+        extra.update(rho_c=ah.rho_c, phi=ah.phi, beta_ols=ah.beta_ols, rho_hat=ah.rho_hat,
+                     assumptions=list(ah.assumptions), ah_reason=ah.reason)  # fmt: skip
+        reason = {"too_few_observations": "not_enough_data"}.get(ah.reason, ah.reason)
+        if ah.n < INFERENCE_MIN_N:
+            reason = "not_enough_data"
+        return _inference(quantity, direction, threshold, ah.beta_c, ah.se, None, ah.n, "amihud_hurvich", reason,
+                          extra, disc)  # fmt: skip
+    v = np.asarray(series.values, dtype=float)
+    n = int(v.size)
+    estimate = float(v.mean()) if n else math.nan
+    if n < INFERENCE_MIN_N:
+        return _inference(quantity, direction, threshold, estimate, math.nan, ewc_nu(n) if n else None, n,
+                          "ewc_mean", "not_enough_data", {})  # fmt: skip
+    m = hac_mean(v - threshold)
+    if m.reason is not None:
+        return _inference(
+            quantity, direction, threshold, estimate, math.nan, m.nu, n, "ewc_mean", m.reason, {}
+        )
+    se = math.sqrt(ewc_lrv(v - v.mean(), m.nu) / n)
+    return _inference(quantity, direction, threshold, estimate, se, m.nu, n, "ewc_mean", None, {})
+
+
+def benchmark_risk(real: BacktestResult, benchmark: BacktestResult) -> dict[str, Any]:
+    """Beta and correlation to the benchmark on the paired observations
+    (``_benchmark_pairs``): ``correlation`` the Pearson correlation of the strategy's and the benchmark's
+    attribution returns, ``beta_plain`` the OLS slope of the strategy's excess return on the benchmark's,
+    ``beta_dimson`` the Dimson sum ``b0 + b1``, ``n`` the observations; NaN where undefined."""
+    p = _benchmark_pairs(real, benchmark)
+    y, x = p.y - p.y_cash, p.x - p.x_cash
+    n = int(p.y.size)
+    corr = beta = math.nan
+    if n >= 3:
+        dy, dx = p.y - p.y.mean(), p.x - p.x.mean()
+        den = math.sqrt(float(dy @ dy) * float(dx @ dx))
+        corr = float(dy @ dx) / den if den > 0.0 else math.nan
+        ex = x - x.mean()
+        beta = float(ex @ (y - y.mean())) / float(ex @ ex) if float(ex @ ex) > 0.0 else math.nan
+    b = _dimson(y, x)
+    return {
+        "beta_dimson": float(b[1] + b[2]) if b is not None else math.nan,
+        "beta_plain": beta,
+        "correlation": corr,
+        "n": n,
+    }

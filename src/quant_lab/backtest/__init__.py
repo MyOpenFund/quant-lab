@@ -9,10 +9,20 @@ from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
 from quant_lab.backtest.inference import (
+    IC_MIN_NAMES,
+    INFERENCE_MIN_N,
+    NO_HYPOTHESIS,
     BenchmarkSessions,
+    RegisteredInference,
+    StatisticSeries,
+    benchmark_risk,
     benchmark_run,
     benchmark_session_flags,
     benchmark_sheet,
+    booked_entity_returns,
+    next_period_returns,
+    registered_inference,
+    statistic_series,
 )
 from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
 from quant_lab.backtest.journal import (
@@ -62,7 +72,10 @@ from quant_lab.backtest.sheet import (
 )
 
 __all__ = [
+    "IC_MIN_NAMES",
+    "INFERENCE_MIN_N",
     "JOURNAL_SCHEMA",
+    "NO_HYPOTHESIS",
     "RUN_FILES",
     "STATUS_SCHEMA",
     "STRATEGY_RESULT_SCHEMA",
@@ -87,14 +100,18 @@ __all__ = [
     "Prediction",
     "PreparedRun",
     "ReferenceFill",
+    "RegisteredInference",
     "RunOptions",
     "SheetError",
     "SheetProblem",
+    "StatisticSeries",
     "StrategyResult",
     "StrategySheet",
+    "benchmark_risk",
     "benchmark_run",
     "benchmark_session_flags",
     "benchmark_sheet",
+    "booked_entity_returns",
     "booking_hash",
     "build_model",
     "build_sheet_catalog",
@@ -111,14 +128,17 @@ __all__ = [
     "make_context",
     "model",
     "model_code_version",
+    "next_period_returns",
     "parse_sheet",
     "performance_metrics",
     "read_journal",
     "read_status",
     "reference_fill",
     "reference_growths",
+    "registered_inference",
     "run_backtest",
     "sheet_hash",
+    "statistic_series",
     "stratified_cuts",
     "validate_prediction",
     "write_journal",
