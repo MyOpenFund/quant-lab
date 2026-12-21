@@ -44,6 +44,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from quant_lab.backtest.jobs import scrub_paths
 from quant_lab.backtest.models import InputServices
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
@@ -52,9 +53,11 @@ from quant_lab.pit.invariance import results_equal
 from quant_lab.sources.base import SnapshotInput, TextSource, VectorSource
 from quant_lab.sources.registry import Catalog
 
-__all__ = ["BOOKING_CUT_SESSIONS", "DETAIL_MAX", "JUNK_VECTOR_SCALE", "STATE_HINT", "LookaheadFailure", "LookaheadReport",
-           "lookahead_test", "stratified_cuts"]  # fmt: skip
+__all__ = ["BOOKING_CUT_SESSIONS", "DETAIL_MAX", "JUNK_VECTOR_SCALE", "RERUNS_PER_CUT", "STATE_HINT", "LookaheadFailure",
+           "LookaheadReport", "lookahead_test", "stratified_cuts"]  # fmt: skip
 
+# Reruns per tested decision: truncated, with future rows injected, and the booking cut (progress steps).
+RERUNS_PER_CUT = 3
 # A failure's detail is cut to this many characters, before the hint [OURS: a report line, not a dump].
 DETAIL_MAX = 200
 # The booking cut ends at the close of this session counted from the decision's first tradable session (1: the
@@ -144,6 +147,7 @@ def stratified_cuts(n: int, k: int, rng: np.random.Generator) -> tuple[int, ...]
 
 
 def _cut(text: str) -> str:
+    text = scrub_paths(text)  # a report line names no host path
     return text if len(text) <= DETAIL_MAX else text[: DETAIL_MAX - 3] + "..."
 
 
@@ -377,13 +381,16 @@ def lookahead_test(
     n_inject: int = 20,
     inputs: InputServices | Callable[[], InputServices] | None = None,
     measure_cache: bool = True,
+    progress: Callable[[int, int], None] | None = None,
 ) -> LookaheadReport:
     """Test ``real`` (the ``BacktestResult`` of ``sheet`` on ``catalog``) for look-ahead (see the module
     docstring). ``k`` defaults to the sheet's ``evaluation.lookahead_cuts``; ``extra`` adds decisions to test
     (refused when out of range); ``n_inject`` rows are injected per observation table (and junk vectors per
     vector source); ``inputs`` are the run's input services or a factory of fresh ones (each rerun gets them
     without their cache, and so a cold one); ``measure_cache`` is the run's option, passed to every rerun so
-    a run valid with the cache off is rerun the same way."""
+    a run valid with the cache off is rerun the same way. ``progress(done, total)`` is called before the
+    first rerun and after each, ``total`` being ``RERUNS_PER_CUT`` per tested decision (a booking cut that
+    does not apply counts as done)."""
     from quant_lab.backtest.engine import INJECTION_STREAM, LOOKAHEAD_STREAM, RunOptions, run_backtest
 
     n = len(real.decisions)
@@ -402,6 +409,15 @@ def lookahead_test(
     hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
     avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
     failures: list[LookaheadFailure] = []
+    total = RERUNS_PER_CUT * len(tested)
+    done = [0]
+
+    def step() -> None:
+        if progress is not None:
+            progress(done[0], total)
+        done[0] += 1
+
+    step()
 
     def rerun(j: int, variant: Variant, cat: Callable[[], Catalog], opts) -> Any:
         try:
@@ -425,14 +441,17 @@ def lookahead_test(
             r = rerun(j, variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject), opts)
             if r is not None:
                 record(j, variant, _compare(_cut_checks(real, r, j, t)))
+            step()
         u = _booking_cut(real, j, cal, avail)
         if u is None:
+            step()
             continue
         opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
                           inputs=_fresh_inputs(inputs), lookahead=False, measure_cache=measure_cache)  # fmt: skip
         r = rerun(j, "truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject), opts)
         if r is not None:
             record(j, "truncated", _compare(_booking_checks(real, r, u)))
+        step()
     informative = sum(_informative(real, j) for j in tested)
     status = "failed" if failures else ("passed" if informative else "vacuous")
     return LookaheadReport(status, tested, n, tuple(failures), informative)

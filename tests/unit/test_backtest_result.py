@@ -272,6 +272,20 @@ def test_first_release_gap_is_zero_when_closes_are_known_after_the_close(lag):
     assert gap.max_abs == pytest.approx(abs(financing), rel=1e-6, abs=1e-14)
 
 
+def test_first_release_gap_unavailable_names_no_absolute_path(monkeypatch):
+    from quant_lab.backtest import result as result_mod
+
+    def broken(res):
+        raise QuantLabError("no_returns", "cannot read /home/someone/data/close.csv")
+
+    monkeypatch.setattr(result_mod, "first_release_curve", broken)
+    w = flat_world()
+    r = run_backtest(constant_sheet(w), w.catalog()).result
+    note = next(d for d in r.disclosures if d.code == "first_release_gap_unavailable")
+    assert note.message == "[no_returns] cannot read <path>"
+    assert r.curves.first_release_gap is None
+
+
 # --- the run directory ------------------------------------------------------------------------------------
 
 

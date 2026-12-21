@@ -24,7 +24,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,7 @@ from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.schedule import decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
-from quant_lab.data.snapshot import _collect, _snapshot_id
+from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
@@ -342,8 +342,8 @@ def _run(
         root_at = sheet.period.as_of
     root = PointInTimeView(catalog, root_at)
     book = InstrumentBook.from_sheet(sheet)
-    snapshot_inputs = _collect(catalog)
-    fingerprint = _snapshot_id(snapshot_inputs)
+    snapshot_inputs = collect_inputs(catalog)
+    fingerprint = inputs_snapshot_id(snapshot_inputs)
     bhash = booking_hash(sheet)
     prepared = opts.prepared
     if prepared is not None and (prepared.data_fingerprint != fingerprint or prepared.booking_hash != bhash):
@@ -671,13 +671,10 @@ def _run(
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it
         from quant_lab.backtest.lookahead import lookahead_test
 
-        if on_phase is not None:
-            on_phase("lookahead", 0, 1)
+        on_step = None if on_phase is None else partial(on_phase, "lookahead")
         res.lookahead = lookahead_test(
-            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache
+            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache, progress=on_step
         )
-        if on_phase is not None:
-            on_phase("lookahead", 1, 1)
         if res.lookahead.status in ("failed", "vacuous"):
             res.disclosures.append(Disclosure(f"lookahead_{res.lookahead.status}", res.lookahead.box_text(),
                                               len(res.lookahead.tested)))  # fmt: skip

@@ -32,7 +32,7 @@ datetime is refused with `[naive_datetime]`.
 | `Catalog` | Named sources; `truncated(t)` and `with_future_rows(t, rng)` give the views used by the look-ahead tests. |
 | `register_source` | Registers a source factory under `"<kind>.<name>"` (plugins can also use the `quant_lab.sources` entry point group). Built in: `files.documents`, `files.series`, `files.events`, `files.vectors`. |
 | `build_catalog` | Builds the catalog a study's `sources` block describes; relative paths in source configs are resolved from a base folder (the study file's). |
-| `DataSnapshot`, `create_snapshot`, `read_snapshot`, `verify_snapshot` | A manifest of every input a catalog reads (names, sha256, rows, latest known-at), to pin a run and re-check the data. No host path is ever written. `quant_lab.data.snapshot.catalog_fingerprint` gives the same snapshot id without writing a manifest (a backtest records it). |
+| `DataSnapshot`, `create_snapshot`, `read_snapshot`, `verify_snapshot` | A manifest of every input a catalog reads (names, sha256, rows, latest known-at), to pin a run and re-check the data. No host path is ever written. `quant_lab.data.snapshot.catalog_fingerprint` gives the same snapshot id without writing a manifest (a backtest records it); `collect_inputs`, `inputs_snapshot_id` and `input_dict` are its pieces (the inputs, their id, one input as the manifest writes it). |
 
 ### Encoders
 

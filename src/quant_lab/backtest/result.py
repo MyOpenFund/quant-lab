@@ -48,6 +48,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from quant_lab.backtest.jobs import scrub_paths
 from quant_lab.backtest.journal import check_journal_lines, journal_genesis
 from quant_lab.backtest.metrics import excess_returns, performance_metrics
 from quant_lab.errors import QuantLabError
@@ -327,9 +328,7 @@ def first_release_curve(res) -> np.ndarray | None:
         from quant_lab.backtest.market import MarketReader
 
         cal, root = ri["calendar"], ri["root"]
-        last_day = min(
-            root.as_of.date(), cal._cal.last_session.date()
-        )  # the reader clamps to the calendar too
+        last_day = min(root.as_of.date(), cal.last_session)  # the reader clamps to the calendar too
         n = len(cal.sessions_in_range(sessions[0], last_day)) + 1
         ents = [names[i] for i in held]
         got = MarketReader(root, ri["book"], cal).returns(ents, n)
@@ -348,12 +347,6 @@ def _gap(a: np.ndarray, b: np.ndarray) -> Gap:
     if not d.size:
         return Gap(final=None, max_abs=None)
     return Gap(final=_f(d[-1]), max_abs=_f(np.abs(d).max()))
-
-
-def _environment() -> dict[str, Any]:
-    from quant_lab.study.runner import _environment as env
-
-    return env()
 
 
 def _card_dict(card) -> dict[str, Any] | None:
@@ -409,7 +402,8 @@ def _ages(lines) -> AgeSummary:
 def build_strategy_result(res) -> StrategyResult:
     """The ``StrategyResult`` of a ``BacktestResult`` (``res.result`` calls it once, on first access)."""
     from quant_lab.backtest.engine import DECISION_STREAM, INJECTION_STREAM, LOOKAHEAD_STREAM
-    from quant_lab.data.snapshot import _input_dict
+    from quant_lab.data.snapshot import input_dict
+    from quant_lab.study.runner import run_environment
 
     ri = res.result_inputs
     sheet, catalog, mdl = ri["sheet"], ri["catalog"], ri["model"]
@@ -462,7 +456,7 @@ def build_strategy_result(res) -> StrategyResult:
         fr = first_release_curve(res)
     except QuantLabError as e:
         fr = None
-        disclosures.append(Notice(code="first_release_gap_unavailable", message=f"[{e.code}] {e}"))
+        disclosures.append(Notice(code="first_release_gap_unavailable", message=scrub_paths(str(e))))
     if fr is not None:
         first = _gap(lv, fr)
     booking = np.asarray(eq["booking"], dtype=float) if len(eq) else np.zeros(0)
@@ -511,7 +505,7 @@ def build_strategy_result(res) -> StrategyResult:
         },
         "data_fingerprint": {
             "snapshot_id": res.data_fingerprint,
-            "inputs": [_input_dict(i) for i in ri["snapshot_inputs"]],
+            "inputs": [input_dict(i) for i in ri["snapshot_inputs"]],
         },
         "model": {
             "name": sheet.signal.model.name,
@@ -520,7 +514,7 @@ def build_strategy_result(res) -> StrategyResult:
             "code_version": model_code_version(mdl),
             "card": _card_dict(getattr(mdl.info, "card", None)),
         },
-        "environment": _environment(),
+        "environment": run_environment(),
         "seeds": {
             "root": sheet.seed,
             "streams": {

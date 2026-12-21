@@ -38,7 +38,7 @@ from pydantic import (
 from quant_lab.errors import QuantLabError
 from quant_lab.sources.registry import Catalog
 from quant_lab.study.catalog import build_sources
-from quant_lab.study.spec import SourceSpec, _resolve_env
+from quant_lab.study.spec import SourceSpec, resolve_env
 
 __all__ = [
     "STRATEGY_SCHEMA",
@@ -491,7 +491,7 @@ def _resolve_sources(raw: Mapping[str, Any]) -> dict:
     sources = raw.get("sources")
     if isinstance(sources, Mapping):
         raw["sources"] = {
-            k: ({**v, "config": _resolve_env(v["config"], f"source {k!r}")} if isinstance(v, Mapping) and "config" in v else v)
+            k: ({**v, "config": resolve_env(v["config"], f"source {k!r}")} if isinstance(v, Mapping) and "config" in v else v)
             for k, v in sources.items()
         }  # fmt: skip
     return raw

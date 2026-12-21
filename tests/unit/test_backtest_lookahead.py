@@ -915,3 +915,51 @@ def test_a_failed_test_is_disclosed():
     assert res.lookahead.status == "failed"
     msg = {d.code: d.message for d in res.disclosures}
     assert msg["lookahead_failed"].startswith("look-ahead test failed on")
+
+
+@model
+class _RaisesWithAPath:
+    """Raises naming an absolute path, in the truncated reruns only."""
+
+    info = ModelInfo("la_raises_path", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        if len(ctx.view._catalog.get("mkt").series("close").df) < _FULL_ROWS[0]:
+            raise RuntimeError("cannot open /home/someone/cache/scores.parquet")
+        return Prediction({e: 1.0 for e in ctx.universe})
+
+
+def test_lookahead_failure_details_name_no_absolute_path(tmp_path):
+    w = _full_world()
+    cat = w.catalog()
+    _FULL_ROWS[:] = [len(cat.get("mkt").series("close").df)]
+    s = _sheet(w, "la_raises_path", evaluation={})
+    res = run_backtest(s, cat, options=RunOptions(out_dir=tmp_path / "run"))
+    errs = [f for f in res.lookahead.failures if f.field == "error"]
+    assert errs and all("<path>" in f.detail for f in errs)
+    text = (tmp_path / "run" / "result.json").read_text(encoding="utf-8")
+    assert "/home/" not in text and "<path>" in text
+
+
+def test_lookahead_progress_is_reported_per_rerun(monkeypatch, tmp_path):
+    from quant_lab.backtest import jobs
+
+    seen = []
+    real = jobs.write_status
+
+    def spy(directory, state, phase, done, total, error=None):
+        seen.append((phase, done, total))
+        return real(directory, state, phase, done, total, error)
+
+    monkeypatch.setattr(jobs, "write_status", spy)
+    w = _full_world()
+    res = run_backtest(_sheet(w, evaluation={}), w.catalog(), options=RunOptions(out_dir=tmp_path / "run"))
+    steps = [(d, t) for p, d, t in seen if p == "lookahead"]
+    total = 3 * len(res.lookahead.tested)  # truncated, future and the booking cut per tested decision
+    assert steps == [(i, total) for i in range(total + 1)]

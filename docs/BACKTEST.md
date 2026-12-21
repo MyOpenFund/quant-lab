@@ -463,7 +463,8 @@ run's fields and the positions booked at each close, and it builds the journal w
 `RunOptions(out_dir=DIR)` writes `RUN_FILES` into `DIR`: `journal.jsonl` first, then `equity.parquet`,
 `sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
 written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
-(`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead`, `writing`
+(`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead` (one step per rerun: three per tested
+decision, `lookahead.RERUNS_PER_CUT`), `writing`
 (one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
 (absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
 total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then

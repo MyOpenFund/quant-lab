@@ -23,7 +23,10 @@ __all__ = [
     "MANIFEST_FILE",
     "DataSnapshot",
     "catalog_fingerprint",
+    "collect_inputs",
     "create_snapshot",
+    "input_dict",
+    "inputs_snapshot_id",
     "read_snapshot",
     "verify_snapshot",
 ]
@@ -43,7 +46,8 @@ class DataSnapshot:
         object.__setattr__(self, "inputs", list(self.inputs))
 
 
-def _input_dict(i: SnapshotInput) -> dict[str, Any]:
+def input_dict(i: SnapshotInput) -> dict[str, Any]:
+    """One input as the manifest writes it (name, sha256, rows, latest known-at in UTC)."""
     return {
         "name": i.name,
         "sha256": i.sha256,
@@ -66,7 +70,7 @@ def _is_absolute(name: str) -> bool:
     return PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute() or name.startswith("~")
 
 
-def _collect(catalog: Any) -> list[SnapshotInput]:
+def collect_inputs(catalog: Any) -> list[SnapshotInput]:
     """Every input of every catalog source, qualified by source name and sorted by name."""
     out: dict[str, SnapshotInput] = {}
     for source_name in catalog.names():
@@ -83,27 +87,28 @@ def _collect(catalog: Any) -> list[SnapshotInput]:
     return [out[n] for n in sorted(out)]
 
 
-def _snapshot_id(inputs: list[SnapshotInput]) -> str:
-    text = json.dumps([_input_dict(i) for i in inputs], sort_keys=True, separators=(",", ":"))
+def inputs_snapshot_id(inputs: list[SnapshotInput]) -> str:
+    """The snapshot id of ``inputs`` (as ``collect_inputs`` returns them): the sha256 of their canonical JSON."""
+    text = json.dumps([input_dict(i) for i in inputs], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def catalog_fingerprint(catalog: Any) -> str:
     """The snapshot id of the catalog's inputs, without writing a manifest (a run records it)."""
-    return _snapshot_id(_collect(catalog))
+    return inputs_snapshot_id(collect_inputs(catalog))
 
 
 def create_snapshot(catalog: Any, out_dir: str | Path) -> DataSnapshot:
     """Fingerprint every source of ``catalog`` and write ``out_dir/manifest.json``."""
-    inputs = _collect(catalog)
-    snap = DataSnapshot(_snapshot_id(inputs), datetime.now(UTC), inputs)
+    inputs = collect_inputs(catalog)
+    snap = DataSnapshot(inputs_snapshot_id(inputs), datetime.now(UTC), inputs)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     body = {
         "format": FORMAT,
         "snapshot_id": snap.snapshot_id,
         "created_at": snap.created_at.isoformat(),
-        "inputs": [_input_dict(i) for i in snap.inputs],
+        "inputs": [input_dict(i) for i in snap.inputs],
     }
     (out / MANIFEST_FILE).write_text(
         json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
@@ -131,7 +136,7 @@ def read_snapshot(out_dir: str | Path) -> DataSnapshot:
         raise
     except Exception as e:
         raise QuantLabError("bad_snapshot", f"cannot read {MANIFEST_FILE} ({type(e).__name__})") from e
-    if _snapshot_id(snap.inputs) != snap.snapshot_id:
+    if inputs_snapshot_id(snap.inputs) != snap.snapshot_id:
         raise QuantLabError("snapshot_mismatch", "manifest inputs do not match its snapshot_id")
     return snap
 
@@ -142,7 +147,7 @@ def verify_snapshot(snapshot: DataSnapshot, catalog: Any) -> None:
     The message names the changed, missing (in the snapshot, not the catalog) and added inputs.
     """
     then = {i.name: i for i in snapshot.inputs}
-    now = {i.name: i for i in _collect(catalog)}
+    now = {i.name: i for i in collect_inputs(catalog)}
     changed = sorted(n for n in then.keys() & now.keys() if then[n] != now[n])
     missing = sorted(then.keys() - now.keys())
     added = sorted(now.keys() - then.keys())
