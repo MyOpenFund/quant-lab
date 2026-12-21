@@ -54,14 +54,18 @@ def _sessions(sheet) -> list[date]:
     if sch.daily:
         return all_sessions
     if sch.monthly is not None:
+        # first / last session of each whole calendar month, then keep those inside the period
+        lo = per.start.replace(day=1)
+        nxt = (per.end.replace(day=28) + timedelta(days=4)).replace(day=1)
+        whole = cal.sessions_in_range(lo, nxt - timedelta(days=1))
         by_month: dict[tuple[int, int], list[date]] = {}
-        for d in all_sessions:
+        for d in whole:
             by_month.setdefault((d.year, d.month), []).append(d)
         pick = 0 if sch.monthly == "first" else -1
-        return [v[pick] for _, v in sorted(by_month.items())]
+        return [v[pick] for _, v in sorted(by_month.items()) if per.start <= v[pick] <= per.end]
     wd = _WEEKDAY[sch.weekly]
-    first = per.start - timedelta(days=per.start.weekday()) + timedelta(days=wd)
-    out: list[date] = []
+    first = per.start - timedelta(days=per.start.weekday()) + timedelta(days=wd) - timedelta(days=7)
+    out: list[date] = []  # one week before start too: a day rolled forward may land inside the period
     d = first
     while d <= per.end + timedelta(days=7):
         s = _roll(cal, d, sch.roll)

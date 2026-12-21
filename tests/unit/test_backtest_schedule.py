@@ -70,3 +70,15 @@ def test_empty_schedule_refused():
 
 def test_calendar_reaches_1986():
     assert TradingCalendar("XNYS").is_session(date(1986, 1, 2))
+
+
+# ---------------------------------------------------------------- Task 2-3 review fixes
+
+
+def test_monthly_picks_from_whole_months():
+    assert _sessions(start=date(2024, 1, 16), end=date(2024, 2, 29), monthly="first") == [date(2024, 2, 1)]
+    assert _sessions(start=date(2024, 2, 1), end=date(2024, 3, 15), monthly="last") == [date(2024, 2, 29)]
+
+
+def test_weekly_roll_at_the_lower_edge():  # Good Friday 2024-03-29 rolls to Monday 04-01
+    assert date(2024, 4, 1) in _sessions(start=date(2024, 4, 1), end=date(2024, 4, 3), weekly="fri")

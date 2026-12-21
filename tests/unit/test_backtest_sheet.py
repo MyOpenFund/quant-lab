@@ -135,3 +135,57 @@ def test_build_sheet_catalog_resolves_relative_paths(tmp_path):
         "close,A,2020-01-02,2020-01-02T21:00:00Z,2020-01-02T21:00:00Z,published,test,10\n"
     )
     assert build_sheet_catalog(parse_sheet(sheet_dict(mkt_path="data/p.csv")), tmp_path).names() == ["mkt"]
+
+
+# ---------------------------------------------------------------- Task 2-3 review fixes
+
+
+def test_paths_through_the_instruments_union_and_user_names():
+    d = sheet_dict(instruments={"index": {"kind": "index", "source": "mkt", "currency": "USD"}})
+    assert raises_sheet(d).problems[0].path == "instruments.index.level"
+    e = raises_sheet(sheet_dict(signal={"model": {"name": "m", "version": "1"}, "refit": {"every": 0}}))
+    assert e.problems[0].path == "signal.refit.every"
+
+
+def test_natural_yaml_spellings(tmp_path):
+    import yaml
+
+    d = sheet_dict(evaluation={"lookahead_check": False}, signal={"model": {"name": "m", "version": 1}})
+    s = parse_sheet(d)
+    assert s.evaluation.lookahead_check == "off" and s.signal.model.version == "1"
+    p = raises_sheet(sheet_dict(schedule={"weekly": "tue", "time": 960})).problems[0]
+    assert p.path == "schedule.time" and "quote" in p.fix
+    p = raises_sheet(
+        sheet_dict(period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31"})
+    ).problems[0]
+    assert p.path == "period.as_of" and "Z" in p.fix
+    assert yaml  # the YAML forms map to these values
+
+
+def test_hash_is_offset_independent():
+    a = sheet_dict(period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"})
+    b = sheet_dict(period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T01:00:00+01:00"})
+    assert sheet_hash(parse_sheet(a)) == sheet_hash(parse_sheet(b))
+    assert parse_sheet(b).period.as_of.utcoffset().total_seconds() == 0
+
+
+def test_non_finite_numbers_and_bad_times_refused():
+    assert raises_sheet(sheet_dict(portfolio={"rank": {}, "gross": float("inf")})).code == "bad_sheet"
+    assert raises_sheet(sheet_dict(model_params={"x": float("nan")})).code == "bad_sheet"
+    assert (
+        raises_sheet(sheet_dict(schedule={"weekly": "tue", "time": "99:99"})).problems[0].path
+        == "schedule.time"
+    )
+
+
+def test_every_source_reference_is_checked():
+    e = raises_sheet(sheet_dict(cash={"rate": {"source": "nope", "series_id": "r"}}))
+    assert e.problems[0].path == "cash.rate.source"
+    e = raises_sheet(sheet_dict(universe={"members": {"source": "nope", "series_id": "m"}}))
+    assert e.problems[0].path == "universe.members.source"
+    hyp = {
+        "quantity": "excess_return",
+        "direction": "greater",
+        "benchmark": {"instrument": "nope", "entity": "X"},
+    }
+    assert raises_sheet(sheet_dict(hypothesis=hyp)).problems[0].path == "hypothesis.benchmark.instrument"

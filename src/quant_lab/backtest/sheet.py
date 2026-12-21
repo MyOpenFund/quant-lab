@@ -19,12 +19,21 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 
 from quant_lab.errors import QuantLabError
 from quant_lab.sources.registry import Catalog
@@ -46,7 +55,21 @@ __all__ = [
 
 STRATEGY_SCHEMA = "quant-lab/strategy/v1"
 Name = Annotated[str, Field(min_length=1)]
-HHMM = Annotated[str, Field(pattern=r"^\d{2}:\d{2}$")]
+HHMM = Annotated[str, Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
+UTCDatetime = Annotated[AwareDatetime, AfterValidator(lambda d: d.astimezone(UTC))]
+"""Aware datetimes are normalised to UTC, so the hash does not depend on the offset written."""
+
+
+def _number_to_str(v: Any) -> Any:
+    return str(v) if isinstance(v, int | float) and not isinstance(v, bool) else v
+
+
+def _bool_to_on_off(v: Any) -> Any:
+    return ("on" if v else "off") if isinstance(v, bool) else v  # YAML reads a bare on / off as a bool
+
+
+Version = Annotated[str, BeforeValidator(_number_to_str), Field(min_length=1)]
+OnOff = Annotated[Literal["on", "off"], BeforeValidator(_bool_to_on_off)]
 
 
 @dataclass(frozen=True)
@@ -72,7 +95,7 @@ class SheetError(QuantLabError):
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True, allow_inf_nan=False)
 
 
 # --- blocks -------------------------------------------------------------------------------------------------
@@ -81,7 +104,7 @@ class _Strict(BaseModel):
 class PeriodSpec(_Strict):
     start: date
     end: date
-    as_of: AwareDatetime
+    as_of: UTCDatetime
 
     @model_validator(mode="after")
     def _order(self) -> PeriodSpec:
@@ -137,7 +160,7 @@ class CashSpec(_Strict):
 
 class StaticUniverse(_Strict):
     entities: list[Name] = Field(min_length=1)
-    selected_at: AwareDatetime | None = None
+    selected_at: UTCDatetime | None = None
 
 
 class MembersUniverse(_Strict):
@@ -185,7 +208,7 @@ class ScheduleSpec(_Strict):
 
 class ModelRef(_Strict):
     name: Name
-    version: Name
+    version: Version
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -279,7 +302,7 @@ class EvaluationSpec(_Strict):
     metrics: list[Name] | None = None
     baselines: list[Name] = Field(default_factory=list)
     nulls: NullsSpec = Field(default_factory=NullsSpec)
-    lookahead_check: Literal["on", "off"] = "on"
+    lookahead_check: OnOff = "on"
     lookahead_cuts: int = Field(default=3, ge=1)
 
 
@@ -353,46 +376,101 @@ _FIXES = {
     "extra_forbidden": "remove this key or check its spelling (unknown keys are refused)",
     "missing": "add this key",
     "literal_error": "use one of the allowed values",
+    "string_type": 'write it as a quoted string (YAML reads 16:00 as a number: quote it, "16:00")',
+    "string_pattern_mismatch": 'use the format shown, e.g. "16:00" for a time (HH:MM, 00:00 to 23:59)',
+    "timezone_aware": "add a UTC offset, e.g. 2021-01-31T00:00:00Z",
+    "finite_number": "use a finite number (no .inf or .nan)",
+    "union_tag_invalid": "set kind to one of the allowed kinds",
+    "union_tag_not_found": "add a kind key",
+    "value_error": "see the message",
+    "greater_than": "use a larger value",
+    "greater_than_equal": "use a larger value",
+    "less_than_equal": "use a smaller value",
+    "too_short": "add at least one item",
 }
 
 
-def _problems(e: ValidationError) -> list[SheetProblem]:
-    out = []
-    for err in e.errors():
-        loc = [str(x) for x in err["loc"] if not str(x).startswith("function-")]
-        loc = [
-            x for x in loc if x not in ("PriceClass", "IndexClass", "ReturnClass", "price", "index", "return")
-        ]
-        path = ".".join("schema" if x == "schema_" else x for x in loc)
-        out.append(SheetProblem(path, err["type"], err["msg"], _FIXES.get(err["type"])))
+def _real_path(raw: Any, loc: tuple) -> str:
+    """The dotted path of an error, following the raw mapping: pydantic's union branch names and tags are
+    dropped, user keys are kept even when they look like a tag (a class named ``index``)."""
+    parts: list[str] = []
+    cur = raw
+    for i, x in enumerate(loc):
+        key = "schema" if x == "schema_" else x
+        if (
+            isinstance(cur, Mapping)
+            and key in cur
+            or isinstance(cur, list)
+            and isinstance(key, int)
+            and key < len(cur)
+        ):
+            parts.append(str(key))
+            cur = cur[key]
+        elif i == len(loc) - 1 and isinstance(key, str) and key.isidentifier():
+            parts.append(key)  # a missing or unknown key at the end of the path
+    return ".".join(parts)
+
+
+def _problems(e: ValidationError, raw: Any) -> list[SheetProblem]:
+    out = [
+        SheetProblem(_real_path(raw, err["loc"]), err["type"], err["msg"], _FIXES.get(err["type"]))
+        for err in e.errors()
+    ]
+    out.sort(key=lambda p: -p.path.count("."))  # a union failure: the most specific branch first
     return out
+
+
+def _problem(path: str, code: str, message: str, fix: str) -> SheetProblem:
+    return SheetProblem(path, code, message, fix)
 
 
 def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
     out = []
     h = s.hypothesis
-    if h is not None and h.quantity in ("alpha", "active_return"):
-        if h.benchmark is None:
+    if h is not None and h.benchmark is not None and h.benchmark.instrument not in s.instruments:
+        out.append(
+            _problem(
+                "hypothesis.benchmark.instrument",
+                "unknown_instrument",
+                f"{h.benchmark.instrument!r} is not a declared instrument class",
+                f"use one of {sorted(s.instruments)}",
+            )
+        )
+    if h is not None and h.quantity in ("alpha", "active_return") and h.benchmark is None:
+        out.append(
+            _problem(
+                "hypothesis.benchmark",
+                "missing",
+                f"{h.quantity} is measured against a benchmark",
+                "add benchmark: {instrument: <a declared class>, entity: <its id>}",
+            )
+        )
+    refs = [(f"instruments.{name}.source", c.source) for name, c in s.instruments.items()]
+    if s.cash.rate is not None:
+        refs.append(("cash.rate.source", s.cash.rate.source))
+    if s.universe.members is not None:
+        refs.append(("universe.members.source", s.universe.members.source))
+    for path, src in refs:
+        if src not in s.sources:
             out.append(
-                SheetProblem(
-                    "hypothesis.benchmark", "missing", f"{h.quantity} is measured against a benchmark",
-                    "add benchmark: {instrument: <a declared class>, entity: <its id>}",
+                _problem(
+                    path,
+                    "unknown_source",
+                    f"no source {src!r}",
+                    f"declare it under sources or use one of {sorted(s.sources)}",
                 )
-            )  # fmt: skip
-        elif h.benchmark.instrument not in s.instruments:
-            out.append(
-                SheetProblem(
-                    "hypothesis.benchmark.instrument", "unknown_instrument",
-                    f"{h.benchmark.instrument!r} is not a declared instrument class",
-                    f"use one of {sorted(s.instruments)}",
-                )
-            )  # fmt: skip
-    for name, c in s.instruments.items():
-        if c.source not in s.sources:
-            out.append(
-                SheetProblem(f"instruments.{name}.source", "unknown_source", f"no source {c.source!r}",
-                             f"declare it under sources or use one of {sorted(s.sources)}")
-            )  # fmt: skip
+            )
+    try:
+        json.dumps(s.signal.model.params, allow_nan=False)
+    except ValueError:
+        out.append(
+            _problem(
+                "signal.model.params",
+                "finite_number",
+                "a model parameter is not finite",
+                _FIXES["finite_number"],
+            )
+        )
     return out
 
 
@@ -418,7 +496,7 @@ def parse_sheet(raw: Mapping[str, Any], *, where: str = "sheet") -> StrategyShee
     try:
         sheet = StrategySheet.model_validate(raw)
     except ValidationError as e:
-        raise SheetError(_problems(e), where) from None
+        raise SheetError(_problems(e, raw), where) from None
     cross = _cross_checks(sheet)
     if cross:
         raise SheetError(cross, where)
@@ -450,7 +528,7 @@ def canonical_sheet(sheet: StrategySheet) -> dict:
 
 
 def _sha(obj: Any) -> str:
-    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
