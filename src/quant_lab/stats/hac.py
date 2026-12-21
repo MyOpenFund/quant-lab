@@ -160,6 +160,7 @@ class OLSResult:
     p_dist: str = "normal"
     lrv: str = "nw_legacy"
     nu: int | None = None
+    p_bound: bool = False
 
     @property
     def lags_used(self) -> int:
@@ -186,8 +187,28 @@ class OLSResult:
                 "p_dist": self.p_dist,
                 "lrv": self.lrv,
                 "nu": self.nu,
+                "p_bound": self.p_bound,
             }
         )
+
+
+def _bartlett_lrv_llsw(u: np.ndarray, S: int) -> np.ndarray:
+    """LLSW (2018) eq. (6) times T: ``sum_t u_t u_t' + sum_{j=1..S-1} (1 - j/S) (G_j + G_j')``."""
+    out = u.T @ u
+    for j in range(1, S):
+        G = u[j:].T @ u[:-j]
+        out += (1.0 - j / S) * (G + G.T)
+    return out
+
+
+def _fixed_b_p(t, S: int, n: int):
+    from quant_lab.stats.fixed_b import B_MAX, nw_fixed_b_p
+
+    b = S / n
+    if b > B_MAX:
+        p, _ = nw_fixed_b_p(t, B_MAX)
+        return p, (np.ones(np.shape(p), dtype=bool) if np.ndim(p) else True)
+    return nw_fixed_b_p(t, b)
 
 
 def _bartlett_long_run(u: np.ndarray, lags: int) -> np.ndarray:
@@ -259,14 +280,19 @@ def ols_hac(
 
 
 def _ols_nw_fixed_b(params, XtX_inv, u, n, dropped) -> OLSResult:
-    raise QuantLabError("lrv_not_ready", "lrv='nw' (fixed-b Newey-West) is not implemented yet")
+    S = nw_truncation(n)
+    cov = XtX_inv @ _bartlett_lrv_llsw(u, S) @ XtX_inv
+    bse = np.sqrt(np.diag(cov))
+    t = params / bse
+    p, bound = _fixed_b_p(t, S, n)
+    return OLSResult(params, bse, t, p, n, S, False, dropped, "fixed_b", "nw", None, bool(np.any(bound)))
 
 
 class MeanT(tuple):
     """``(mean, t)`` that also carries ``p``, ``df``, ``p_dist``, ``n``, ``dropped``, ``lags_used``,
     ``analytic_p_oversized`` and ``reason`` as attributes. ``to_dict()`` is JSON-safe (NaN -> None)."""
 
-    _FIELDS = ("p", "df", "p_dist", "n", "dropped", "lags_used", "reason", "lrv", "nu")
+    _FIELDS = ("p", "df", "p_dist", "n", "dropped", "lags_used", "reason", "lrv", "nu", "p_bound")
 
     def __new__(
         cls,
@@ -282,11 +308,12 @@ class MeanT(tuple):
         reason: str | None,
         lrv: str = "nw_legacy",
         nu: int | None = None,
+        p_bound: bool = False,
     ):
         obj = super().__new__(cls, (mean, t))
         obj.p, obj.df, obj.p_dist, obj.n = p, df, p_dist, n
         obj.dropped, obj.lags_used, obj.reason = dropped, lags_used, reason
-        obj.lrv, obj.nu = lrv, nu
+        obj.lrv, obj.nu, obj.p_bound = lrv, nu, p_bound
         return obj
 
     @property
@@ -320,7 +347,9 @@ class MeanT(tuple):
         return (_mean_t, (self[0], self[1], *(getattr(self, f) for f in self._FIELDS)))
 
 
-def _mean_t(mean, t, p, df, p_dist, n, dropped, lags_used, reason, lrv="nw_legacy", nu=None) -> MeanT:
+def _mean_t(
+    mean, t, p, df, p_dist, n, dropped, lags_used, reason, lrv="nw_legacy", nu=None, p_bound=False
+) -> MeanT:
     return MeanT(
         mean,
         t,
@@ -333,6 +362,7 @@ def _mean_t(mean, t, p, df, p_dist, n, dropped, lags_used, reason, lrv="nw_legac
         reason=reason,
         lrv=lrv,
         nu=nu,
+        p_bound=p_bound,
     )
 
 
@@ -375,7 +405,32 @@ def hac_mean(s, *, lrv: str = "ewc", lags: int | None = None, p_dist: str = "t")
 
 
 def _mean_nw_fixed_b(v, n, dropped) -> MeanT:
-    raise QuantLabError("lrv_not_ready", "lrv='nw' (fixed-b Newey-West) is not implemented yet")
+    S = nw_truncation(n)
+
+    def out(mean: float, t: float, reason: str | None) -> MeanT:
+        p, bound = (math.nan, False) if math.isnan(t) else _fixed_b_p(t, S, n)
+        return MeanT(
+            mean,
+            t,
+            p=p,
+            df=None,
+            p_dist="fixed_b",
+            n=n,
+            dropped=dropped,
+            lags_used=S,
+            reason=reason,
+            lrv="nw",
+            p_bound=bool(bound),
+        )
+
+    if n < 2:
+        return out(float(v[0]) if n == 1 else math.nan, math.nan, "too_few_observations")
+    mean = float(v.mean())
+    d = (v - mean)[:, None]
+    lrv_value = float(_bartlett_lrv_llsw(d, S)[0, 0]) / n
+    if lrv_value <= 1e-24 * max(1.0, mean * mean):
+        return out(mean, math.nan, "zero_variance")
+    return out(mean, mean / math.sqrt(lrv_value / n), None)
 
 
 def newey_west_mean(s, lags: int = 6, *, p_dist: str = "t") -> MeanT:

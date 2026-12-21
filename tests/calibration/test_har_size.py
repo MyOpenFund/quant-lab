@@ -21,6 +21,7 @@ BAND = (0.035, 0.065)
 # rho_x = rho_u = 0.3 ** 0.5. The band for slopes follows the paper, not the location-model band.
 SLOPE_BAND = {12: 0.085, 24: 0.08, 36: 0.075, 60: 0.07, 120: 0.07}
 BURN = 100
+NW_AR_BAND = {24: 0.085, 60: 0.07, 120: 0.065}
 KIND_SEED = {"iid": 1, "ar1_0.3": 2, "garch": 3}
 
 
@@ -79,3 +80,21 @@ def test_nw_legacy_lags_6_is_oversized_at_12_periods():
     size = _size_mean("iid", 12, 20_000, lrv="nw_legacy", lags=6)
     print(f"\nNW legacy lags 6, iid, T=12: {size:.3f}")
     assert size > 0.15
+
+
+@pytest.mark.parametrize("kind", ["iid", "ar1_0.3"])
+def test_nw_fixed_b_mean_size_in_band(kind):
+    sizes = {T: _size_mean(kind, T, 20_000, lrv="nw") for T in (24, 60, 120)}
+    print(f"\nNW S = 1.3 T^(1/2), fixed-b, {kind}: " + ", ".join(f"T={T}: {s:.3f}" for T, s in sizes.items()))
+    if kind == "iid":  # validates the simulated fixed-b table itself
+        assert all(BAND[0] <= s <= BAND[1] for s in sizes.values()), sizes
+    else:  # NW is more distorted than EWC under persistence (LLSW 2018 Table 1, rows 2 and 3)
+        assert all(BAND[0] <= s <= NW_AR_BAND[T] for T, s in sizes.items()), sizes
+        assert sizes[120] < sizes[24]
+
+
+def test_nw_fixed_b_beats_nw_legacy_at_12_periods():
+    nw = _size_mean("iid", 12, 20_000, lrv="nw")
+    legacy = _size_mean("iid", 12, 20_000, lrv="nw_legacy", lags=6)
+    print(f"\nT=12 iid: NW fixed-b {nw:.3f}, NW legacy lags 6 {legacy:.3f}")
+    assert nw < legacy
