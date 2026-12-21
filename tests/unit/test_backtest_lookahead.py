@@ -495,13 +495,15 @@ def track_catalog(monkeypatch):
     return tracking
 
 
-def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_catalog):
-    """An executor that holds an order when the next session's close (read four days ahead) is better: the
-    fills of the tested decision are rerun on data truncated inside its interval."""
+@pytest.mark.parametrize(("peek_days", "lag"), [(4, 0), (1, 0), (3, 2)])
+def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_catalog, peek_days, lag):
+    """An executor that holds an order when the next session's close (read ``peek_days`` ahead) is better: the
+    fills of the tested decision are rerun on data truncated at its first tradable close, so a one-session
+    peek and a lagged fill are caught too."""
     from quant_lab.backtest import execution
 
     def next_close(e, s, known):
-        v = PointInTimeView(_RunCatalog.cat, known + timedelta(days=4))
+        v = PointInTimeView(_RunCatalog.cat, known + timedelta(days=peek_days))
         for sid in ("close", "level"):
             p = v.panel("mkt", sid, entities=[e])
             if e in p.columns:
@@ -527,13 +529,23 @@ def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_cata
 
     monkeypatch.setattr(execution.DefaultExecutor, "on_marks", cherry)
     w = _full_world()
-    s = _sheet(w)
+    s = _sheet(w, execution={"availability": {"lag_sessions": lag}})
     cat = w.catalog()
     real = track_catalog(s, cat)
-    rep = lookahead_test(s, cat, real)
+    rep = lookahead_test(s, cat, real, k=len(real.decisions))
     # the rerun cut at u still sees the closes up to u, so the fills part where the peek crosses u: a fill at
     # the mark leaves equity unchanged at that close, so the trades differ first (the curve after it)
     assert ("truncated", "trades") in pairs(rep)
+
+
+@pytest.mark.parametrize("lag", [0, 2])
+def test_a_clean_run_passes_the_booking_cut_at_any_lag(lag):
+    w = _full_world()
+    s = _sheet(w, execution={"availability": {"lag_sessions": lag}})
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    rep = lookahead_test(s, cat, real, k=len(real.decisions))
+    assert rep.status == "passed", rep.failures[:3]
 
 
 def test_the_booking_cut_options():

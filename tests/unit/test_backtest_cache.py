@@ -451,3 +451,10 @@ def test_a_missing_vector_source_with_substituted_vectors_is_the_same_with_and_w
     off = predict(cat2, EMB, InputServices(vectors=_random, variant="draw-1"))
     on = predict(cat2, EMB, InputServices(cache=MeasureCache(fp), vectors=_random, variant="draw-1"))
     assert results_equal(dict(on.scores), dict(off.scores))
+
+
+def test_a_run_with_the_cache_off_and_substituted_tokens_passes_the_lookahead_test(cat):
+    """Valid with the cache off under the default variant: the reruns keep the run's option, so they are not
+    refused for a cache the run never had."""
+    res = run(cat, InputServices(tokens=_tokens), measure_cache=False, lookahead=True)
+    assert res.lookahead.status == "passed", res.lookahead.failures[:3]

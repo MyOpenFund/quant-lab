@@ -652,7 +652,9 @@ def _run(
 
         if on_phase is not None:
             on_phase("lookahead", 0, 1)
-        res.lookahead = lookahead_test(sheet, catalog, res, inputs=opts.inputs)
+        res.lookahead = lookahead_test(
+            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache
+        )
         if on_phase is not None:
             on_phase("lookahead", 1, 1)
         if res.lookahead.status in ("failed", "vacuous"):

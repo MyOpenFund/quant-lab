@@ -10,8 +10,9 @@ rng ``default_rng([seed, LOOKAHEAD_STREAM])``, and adds the ``extra`` ones. At e
 - ``future``, up to ``j`` on ``catalog.with_future_rows(t_j, default_rng([seed, INJECTION_STREAM, j]),
   n_inject)``, adversarial rows known after ``t_j`` added;
 - the booking cut (variant ``truncated``): through ``j`` and on to an instant ``u`` inside the decision's
-  interval (the close of the ``BOOKING_CUT_SESSIONS``-th session after ``t_j``, earlier when the next
-  decision or the run's root comes first), on ``catalog.truncated(u)`` (``stop_at=u``), so the fills of
+  interval (the close of the ``BOOKING_CUT_SESSIONS``-th session counted from
+  ``AvailabilityRule.first_tradable_session(t_j)``, the first session an order of ``j`` can fill at; earlier
+  when the next decision or the run's root comes first), on ``catalog.truncated(u)`` (``stop_at=u``), so the fills of
   decision ``j`` are booked without what is known after them.
 
 Vector sources are wrapped in each rerun: truncated, ``load()`` serves only the chunks of the documents the
@@ -36,7 +37,7 @@ import dataclasses
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -45,6 +46,7 @@ import numpy as np
 
 from quant_lab.backtest.models import InputServices
 from quant_lab.errors import QuantLabError
+from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.invariance import results_equal
 from quant_lab.sources.base import SnapshotInput, TextSource, VectorSource
@@ -55,9 +57,10 @@ __all__ = ["BOOKING_CUT_SESSIONS", "DETAIL_MAX", "JUNK_VECTOR_SCALE", "STATE_HIN
 
 # A failure's detail is cut to this many characters, before the hint [OURS: a report line, not a dump].
 DETAIL_MAX = 200
-# The booking cut ends at the close of this session after the decision [OURS: the fill session, then one more
-# so the fill's first growth is booked], or earlier (the next decision, the run's root).
-BOOKING_CUT_SESSIONS = 2
+# The booking cut ends at the close of this session counted from the decision's first tradable session (1: the
+# close an order of the decision can first fill at, so a peek past the fill instant meets truncated data)
+# [OURS], or earlier (the next decision, the run's root).
+BOOKING_CUT_SESSIONS = 1
 # Junk vectors added in the injected reruns are drawn N(0, JUNK_VECTOR_SCALE) per coordinate [OURS: far from
 # unit-normalised vectors, like the extreme injected values].
 JUNK_VECTOR_SCALE = 1e3
@@ -275,12 +278,14 @@ def _informative(real, j: int) -> bool:
     return line.get("skipped") is None and bool(np.isfinite(np.asarray(scores, dtype=float)).any())
 
 
-def _booking_cut(real, j: int, cal: TradingCalendar) -> datetime | None:
+def _booking_cut(real, j: int, cal: TradingCalendar, avail: AvailabilityRule) -> datetime | None:
     """The instant the booking cut of decision ``j`` ends at, or ``None`` when the interval is empty."""
     d = real.decisions[j]
-    after = cal.sessions_in_range(
-        d.session + timedelta(days=1), d.session + timedelta(days=14 * BOOKING_CUT_SESSIONS)
-    )
+    fs = avail.first_tradable_session(d.at)
+    after = [
+        fs,
+        *cal.sessions_in_range(fs + timedelta(days=1), fs + timedelta(days=14 * BOOKING_CUT_SESSIONS)),
+    ]
     ends = [real.root_as_of - timedelta(microseconds=1)]
     if len(after) >= BOOKING_CUT_SESSIONS:
         ends.append(cal.close_utc(after[BOOKING_CUT_SESSIONS - 1]))
@@ -371,12 +376,14 @@ def lookahead_test(
     extra: Sequence[int] = (),
     n_inject: int = 20,
     inputs: InputServices | Callable[[], InputServices] | None = None,
+    measure_cache: bool = True,
 ) -> LookaheadReport:
     """Test ``real`` (the ``BacktestResult`` of ``sheet`` on ``catalog``) for look-ahead (see the module
     docstring). ``k`` defaults to the sheet's ``evaluation.lookahead_cuts``; ``extra`` adds decisions to test
     (refused when out of range); ``n_inject`` rows are injected per observation table (and junk vectors per
     vector source); ``inputs`` are the run's input services or a factory of fresh ones (each rerun gets them
-    without their cache, and so a cold one)."""
+    without their cache, and so a cold one); ``measure_cache`` is the run's option, passed to every rerun so
+    a run valid with the cache off is rerun the same way."""
     from quant_lab.backtest.engine import INJECTION_STREAM, LOOKAHEAD_STREAM, RunOptions, run_backtest
 
     n = len(real.decisions)
@@ -392,6 +399,8 @@ def lookahead_test(
     if not tested:
         return LookaheadReport.not_run(n)
     cal = TradingCalendar(sheet.schedule.calendar)
+    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
+    avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
     failures: list[LookaheadFailure] = []
 
     def rerun(j: int, variant: Variant, cat: Callable[[], Catalog], opts) -> Any:
@@ -411,15 +420,16 @@ def lookahead_test(
         replay = {**{i: real.predictions[i] for i in range(j)}, j: None}  # None: recompute decision j
         for variant in ("truncated", "future"):
             rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
-            opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(inputs), lookahead=False)
+            opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(inputs), lookahead=False,
+                              measure_cache=measure_cache)  # fmt: skip
             r = rerun(j, variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject), opts)
             if r is not None:
                 record(j, variant, _compare(_cut_checks(real, r, j, t)))
-        u = _booking_cut(real, j, cal)
+        u = _booking_cut(real, j, cal, avail)
         if u is None:
             continue
         opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
-                          inputs=_fresh_inputs(inputs), lookahead=False)  # fmt: skip
+                          inputs=_fresh_inputs(inputs), lookahead=False, measure_cache=measure_cache)  # fmt: skip
         r = rerun(j, "truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject), opts)
         if r is not None:
             record(j, "truncated", _compare(_booking_checks(real, r, u)))

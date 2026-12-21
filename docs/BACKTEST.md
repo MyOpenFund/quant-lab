@@ -184,8 +184,9 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
     `t_j`; rows anchored on `t_j` re-version the last valid dates before it of up to 50 entities visible
     then and backfill one recent free date each, known within a week;
   - the booking cut (variant `truncated`), with `stop_at=u` on `catalog.truncated(u)`: `u` is the close of
-    the second session after `t_j`, or just before the next decision (or the run's root) when that comes
-    first. It replays the predictions through `j`, so the fills of decision `j` are booked without what is
+    the first tradable session of decision `j` (`AvailabilityRule.first_tradable_session(t_j)`, where its
+    orders can first fill, whatever the lag), or just before the next decision (or the run's root) when that
+    comes first. It replays the predictions through `j`, so the fills of decision `j` are booked without what is
     known after them. No injected variant: it would double the cost for the same reads.
 - **Vector sources.** In each rerun a vector source's `load()` serves only the chunks of documents the
   truncated text sources serve (`truncated`), or every vector plus 20 junk vectors (`future`).
@@ -227,7 +228,9 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
   - state kept outside the run: module or class attributes (a model that memoises a peek in a global
     replays it in the reruns and passes);
   - files or services read outside the catalog;
-  - lookups the caller passes in `inputs` (`vectors`, `tokens`): they are passed to the reruns as they are.
+  - lookups the caller passes in `inputs` (`vectors`, `tokens`): they are passed to the reruns as they are;
+  - an executor peek made by an order still pending after its first tradable close (the booking cut ends
+    there).
 
   Running each rerun in a fresh process would close the first gap; it is deferred.
 - **Cost.** A rerun cannot reuse the real run's prepared stream (its data differ by construction), so it
@@ -315,7 +318,7 @@ format is unchanged.
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
 | look-ahead vacuous status | no failure and no informative tested decision | `LookaheadReport` | [OURS] |
-| look-ahead booking cut | the close of the 2nd session after the decision, or 1 µs before the next decision or the root; truncated only | `lookahead.BOOKING_CUT_SESSIONS` | [OURS] |
+| look-ahead booking cut | the close of the decision's first tradable session (where its orders can first fill, any lag), or 1 µs before the next decision or the root; truncated only; reruns keep the run's `measure_cache` option | `lookahead.BOOKING_CUT_SESSIONS` | [OURS] |
 | look-ahead injected rows | 20 per observation table (`n_inject`), and 20 junk vectors per vector source | `lookahead_test(n_inject=20)` | the phase 1 `with_future_rows` default |
 | injected rows anchored on t | up to 50 visible entities (a sample when more), their last 3 valid dates re-versioned and 1 backfill in the 10 days before, known within 7 days | `registry.FUTURE_ANCHOR_ENTITIES`, `FUTURE_ANCHOR_DATES`, `FUTURE_BACKFILL_DAYS`, `FUTURE_ANCHOR_SECONDS` | [OURS] |
 | junk vectors | N(0, 1000) per coordinate | `lookahead.JUNK_VECTOR_SCALE` | [OURS] |
