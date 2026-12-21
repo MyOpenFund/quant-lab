@@ -138,3 +138,21 @@ def test_stale_counts_on_session_ordinals_fast():
         p.is_stale(cal, date(2008, 1, 2), date(2024, 6, 3))
     assert time.perf_counter() - t0 < 0.5
     assert p.is_stale(cal, date(2008, 1, 2), date(2024, 6, 3))
+
+
+def test_stale_mask_matches_is_stale():
+    from datetime import timedelta
+
+    import numpy as np
+
+    from quant_lab.backtest.universe import DelistingPolicy
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    marks = [date(2024, 1, 2) + timedelta(days=k) for k in range(60)]  # sessions and non-sessions
+    arr = np.array(marks + [None], dtype="datetime64[D]")
+    for stale in (0, 1, 5, 30):
+        pol = DelistingPolicy(stale_sessions=stale)
+        for s in (date(2024, 1, 2), date(2024, 1, 15), date(2024, 2, 20), date(2024, 3, 1)):
+            want = [m < s and pol.is_stale(cal, m, s) for m in marks] + [False]
+            assert pol.stale_mask(cal, arr, s).tolist() == want

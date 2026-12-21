@@ -71,11 +71,18 @@ class TradingCalendar:
             )
         return sessions[pos].date()
 
-    def sessions_strictly_between(self, a: date, b: date) -> int:
-        """How many sessions lie strictly between ``a`` and ``b`` (fast: binary search on the session index)."""
+    def session_days(self) -> np.ndarray:
+        """Every session of the calendar range as a sorted ``datetime64[D]`` array (cached)."""
         days = self.__dict__.get("_days")
         if days is None:
-            days = self.__dict__["_days"] = self._cal.sessions.values.astype("datetime64[D]")
+            days = self._cal.sessions.values.astype("datetime64[D]")
+            days.flags.writeable = False
+            self.__dict__["_days"] = days
+        return days
+
+    def sessions_strictly_between(self, a: date, b: date) -> int:
+        """How many sessions lie strictly between ``a`` and ``b`` (fast: binary search on the session index)."""
+        days = self.session_days()
         lo = np.searchsorted(days, np.datetime64(a, "D"), side="right")
         hi = np.searchsorted(days, np.datetime64(b, "D"), side="left")
         return max(0, int(hi - lo))

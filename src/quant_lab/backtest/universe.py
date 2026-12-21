@@ -54,6 +54,18 @@ class DelistingPolicy:
     def is_stale(self, calendar: TradingCalendar, mark: date, session: date) -> bool:
         return calendar.sessions_strictly_between(mark, session) >= self.stale_sessions
 
+    def stale_mask(self, calendar: TradingCalendar, marks: np.ndarray, session: date) -> np.ndarray:
+        """``is_stale`` for an array of ``datetime64[D]`` marks before ``session`` (NaT, or a mark on or after
+        the session, is never stale)."""
+        days = calendar.session_days()
+        s = np.datetime64(session, "D")
+        # sessions strictly between m and s = hi - #(days <= m), with hi = #(days < s); at least n of them
+        # iff #(days <= m) <= hi - n iff m < days[hi - n]: one threshold for every mark
+        k = int(np.searchsorted(days, s, side="left")) - self.stale_sessions
+        if k < 0:
+            return np.zeros(marks.shape, dtype=bool)
+        return marks < (min(days[k], s) if k < len(days) else s)
+
 
 class UniverseRule:
     def __init__(self, kind: str, static: tuple[str, ...], source: str | None, series_id: str | None,
