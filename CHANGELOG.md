@@ -16,6 +16,9 @@ Phase 2b-1: the backtest engine (in progress).
   booked to cash and grown) with an identity check, the `next_close` executor, the model protocol and
   registry (`quant_lab.models` entry points) with `constant`, `momentum` and `moving_average`, portfolio
   construction rules, and `run_backtest` (decision-date loop, replay and prepared reruns).
+- **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
+  by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
+  of 20 years x 500 entities takes about 4 s (was 22 s).
 
 ## 0.1.0 (unreleased)
 

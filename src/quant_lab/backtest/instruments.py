@@ -52,6 +52,7 @@ __all__ = [
     "FirstMark",
     "InstrumentBook",
     "LatePrint",
+    "MarkBatch",
     "MarkCorrection",
     "MarkTracker",
     "NewMark",
@@ -117,6 +118,75 @@ class OlderCorrection:
 
 
 DataEvent = FirstMark | NewMark | MarkCorrection | SegmentDelta | LatePrint | OlderCorrection
+
+
+class MarkBatch:
+    """Consecutive ``NewMark`` events, at most one per entity, booked at once (``Ledger.apply_marks``). The
+    engine groups the marks of one instant, in stream order, and starts a new batch when an entity repeats.
+    A batch keeps its marks as arrays and tuples, built once (a prepared rerun reuses them, and they add
+    nothing for the garbage collector to scan); ``event(j)`` and ``events`` rebuild the ``NewMark`` objects."""
+
+    __slots__ = ("_index", "entities", "growth", "known", "observed", "prev_inverse", "prev_sessions",
+                 "session_inverse", "sessions", "unique_sessions", "values")  # fmt: skip
+
+    def __init__(self, events) -> None:
+        events = tuple(events)
+        if not events or not all(type(ev) is NewMark for ev in events):
+            raise QuantLabError("bad_event", "a mark batch holds one or more NewMark events")
+        self.entities = tuple(ev.entity for ev in events)
+        if len(set(self.entities)) != len(events):
+            raise QuantLabError("bad_event", "a mark batch holds at most one mark per entity")
+        n = len(events)
+        self.growth = np.fromiter((ev.growth for ev in events), dtype=float, count=n)
+        self.values = np.fromiter((ev.value for ev in events), dtype=float, count=n)
+        self.sessions = tuple(ev.session for ev in events)
+        self.known = tuple(ev.known_at for ev in events)
+        self.observed = tuple(ev.observed_at for ev in events)
+        self.unique_sessions, self.session_inverse = _uniques(self.sessions)
+        self.prev_sessions, self.prev_inverse = _uniques(tuple(ev.prev_session for ev in events))
+        self._index: dict[str, int] | None = None
+
+    def __len__(self) -> int:
+        return len(self.entities)
+
+    def event(self, j: int) -> NewMark:
+        return NewMark(self.entities[j], self.known[j], self.sessions[j],
+                       self.prev_sessions[int(self.prev_inverse[j])], float(self.growth[j]),
+                       float(self.values[j]), self.observed[j])  # fmt: skip
+
+    @property
+    def events(self) -> tuple[NewMark, ...]:
+        return tuple(self.event(j) for j in range(len(self)))
+
+    @property
+    def index(self) -> dict[str, int]:
+        """Each entity's position in the batch."""
+        if self._index is None:
+            self._index = {e: j for j, e in enumerate(self.entities)}
+        return self._index
+
+    @classmethod
+    def split(cls, events) -> list[MarkBatch]:
+        """Consecutive marks cut into batches wherever an entity repeats."""
+        out, cur, seen = [], [], set()
+        for ev in events:
+            if ev.entity in seen:
+                out.append(cls(cur))
+                cur, seen = [], set()
+            cur.append(ev)
+            seen.add(ev.entity)
+        if cur:
+            out.append(cls(cur))
+        return out
+
+
+def _uniques(values: tuple) -> tuple[tuple, np.ndarray]:
+    first = values[0]
+    if all(v == first for v in values):  # the common case: one session for the whole batch
+        return (first,), np.zeros(len(values), dtype=np.intp)
+    uniq = tuple(dict.fromkeys(values))
+    pos = {v: k for k, v in enumerate(uniq)}
+    return uniq, np.fromiter((pos[v] for v in values), dtype=np.intp, count=len(values))
 
 
 @dataclass(frozen=True)

@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Protocol
 
-from quant_lab.backtest.instruments import NewMark
+import numpy as np
+
+from quant_lab.backtest.instruments import MarkBatch, NewMark
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 
@@ -68,6 +70,7 @@ class DefaultExecutor:
     def __init__(self, rule: AvailabilityRule, book=None) -> None:
         self.rule, self.book = rule, book
         self._pending: dict[str, Order] = {}
+        self._costs: dict[str, float] = {}
         self.counters: dict[str, int] = defaultdict(int, dict.fromkeys(COUNTERS, 0))
 
     def place(self, orders: list[Order], at: datetime) -> int:
@@ -117,9 +120,7 @@ class DefaultExecutor:
                 f"apply the {ev.session} mark of {ev.entity!r} to the ledger before on_mark",
             )
         o = self._pending.get(ev.entity)
-        if o is None:
-            return None
-        if not (ev.known_at > o.placed_at and ev.observed_at > o.placed_at and ev.session >= o.first_session):
+        if o is None or not _fills(ev.known_at, ev.observed_at, ev.session, o):
             return None
         cost_bp = self.book.cost_bp(ev.entity) if self.book is not None else None
         booking = ledger.trade(ev.entity, o.units, ev.known_at, ev.session, cost_bp)
@@ -128,6 +129,52 @@ class DefaultExecutor:
             o.decision, o.entity, o.units, booking.value, ev.value, booking.cost, ev.session, o.placed_at,
             ev.known_at, ev.observed_at,
         )  # fmt: skip
+
+    def on_marks(self, batch: MarkBatch, ledger) -> list[TradeRecord]:
+        """``on_mark`` for every mark of a batch already booked, in batch order, with one ledger call: the
+        fills equal calling ``on_mark`` on each mark in order."""
+        pend = self._pending
+        if not pend:
+            return []
+        where, mark = batch.index, ledger.mark
+        ents, sessions, known, observed = batch.entities, batch.sessions, batch.known, batch.observed
+        fills: list[tuple[int, Order]] = []
+        for j in sorted(where[e] for e in pend if e in where):
+            e, s = ents[j], sessions[j]
+            if mark(e) != s:
+                raise QuantLabError(
+                    "mark_not_applied", f"apply the {s} mark of {e!r} to the ledger before on_mark"
+                )
+            o = pend[e]
+            if _fills(known[j], observed[j], s, o):
+                fills.append((j, o))
+        if not fills:
+            return []
+        for _, o in fills:
+            del pend[o.entity]
+        cost_bp = np.array([self._cost_bp(o.entity) for _, o in fills])
+        units = np.array([o.units for _, o in fills])
+        tau, cost = ledger.trades(
+            [o.entity for _, o in fills], units, [sessions[j] for j, _ in fills], cost_bp
+        )
+        price = batch.values.tolist()
+        return [
+            TradeRecord(
+                o.decision, o.entity, o.units, v, price[j], c, sessions[j], o.placed_at, known[j], observed[j]
+            )
+            for (j, o), v, c in zip(fills, tau.tolist(), cost.tolist(), strict=True)
+        ]
+
+    def _cost_bp(self, entity: str) -> float:
+        c = self._costs.get(entity)
+        if c is None:  # the class of an entity never changes once known (a mark comes after it)
+            c = self._costs[entity] = (self.book.cost_bp(entity) if self.book is not None else None) or 0.0
+        return c
+
+
+def _fills(known_at: datetime, observed_at: datetime, session: date, o: Order) -> bool:
+    """The fill rule: known and observed after the decision, on or after its first tradable session."""
+    return known_at > o.placed_at and observed_at > o.placed_at and session >= o.first_session
 
 
 def get_executor(name: str, rule: AvailabilityRule, book=None) -> Executor:

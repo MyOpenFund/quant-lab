@@ -27,7 +27,7 @@ import pandas as pd
 
 from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.execution import Order, get_executor
-from quant_lab.backtest.instruments import Disclosure, InstrumentBook, MarkTracker, NewMark
+from quant_lab.backtest.instruments import Disclosure, InstrumentBook, MarkBatch, MarkTracker, NewMark
 from quant_lab.backtest.models import (
     InputServices,
     LabelSet,
@@ -60,10 +60,12 @@ INJECTION_STREAM = 2
 
 @dataclass(frozen=True)
 class CloseInstant:
-    """A session close inside a booking interval (accrual, stale check and curve sample happen there)."""
+    """A session close inside a booking interval (accrual, stale check and curve sample happen there), with
+    the cash rate known then (read once, so a prepared rerun reuses it)."""
 
     session: date
     at: datetime
+    rate: float | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,10 @@ class PreparedRun:
     classes: tuple[tuple[tuple[str, str], ...], ...] = ()
     counts: tuple[tuple[tuple[str, int], ...], ...] = ()
     complete: bool = True
+    root_at: datetime | None = None
+    input_disclosures: tuple[Disclosure, ...] = ()
+    universe_disclosures: tuple[Disclosure, ...] = ()
+    booking_ex_post: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,8 +159,10 @@ def _stream(
     hi: datetime,
     start: date,
     end: date,
+    rate: Callable[[datetime, date], float | None],
 ) -> tuple:
-    """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order."""
+    """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order.
+    Consecutive marks known at one instant form a ``MarkBatch`` (a new batch starts when an entity repeats)."""
     events = tracker.advance(root.at(hi), lo, until=end)
     begin = max(lo.date(), start) if lo is not None else start
     stop = min(hi.date(), end)  # closes only inside the period (and the calendar)
@@ -163,12 +171,29 @@ def _stream(
     for s in first:
         c = cal.close_utc(s)
         if (lo is None or c > lo) and c <= hi:
-            closes.append(CloseInstant(s, c))
+            closes.append(CloseInstant(s, c, rate(c, s)))
     items: list[tuple[datetime, int, Any]] = [(c.at, 0, c) for c in closes]
     items += [(c.at, 2, CloseEnd(c.session, c.at)) for c in closes]
     items += [(ev.known_at, 1, ev) for ev in events]
     items.sort(key=lambda x: (x[0], x[1]))
-    return tuple(x[2] for x in items)
+    out: list = []
+    run: list[NewMark] = []
+    seen: set[str] = set()
+    for _, _, x in items:
+        if type(x) is NewMark:
+            if run and (x.known_at != run[0].known_at or x.entity in seen):
+                out.append(MarkBatch(run))
+                run, seen = [], set()
+            run.append(x)
+            seen.add(x.entity)
+            continue
+        if run:
+            out.append(MarkBatch(run))
+            run, seen = [], set()
+        out.append(x)
+    if run:
+        out.append(MarkBatch(run))
+    return tuple(out)
 
 
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
@@ -184,8 +209,6 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         root_at = sheet.period.as_of
     root = PointInTimeView(catalog, root_at)
     book = InstrumentBook.from_sheet(sheet)
-    book.check_inputs(root)
-    rule = UniverseRule.from_sheet(sheet, book, root)
     fingerprint = catalog_fingerprint(catalog)
     bhash = booking_hash(sheet)
     prepared = opts.prepared
@@ -201,6 +224,27 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             "prepared_mismatch", f"the prepared run stops after decision {len(prepared.intervals) - 1}: it cannot "
             "book a longer run; rerun without prepared",
         )  # fmt: skip
+    # a prepared run on the same data, booking and root instant has passed the input checks and built the
+    # universe rule already: its refusals and disclosures are the same
+    checked = prepared is not None and prepared.root_at == root_at
+    booking_ex_post: list[str] = []  # ex-post disclosures of the booking's own reads (checks, rule, stream)
+
+    def booking_read(fn, *args):
+        before = root.ex_post_metadata
+        out = fn(*args)
+        booking_ex_post.extend(
+            x for x in root.ex_post_metadata if x not in before and x not in booking_ex_post
+        )
+        return out
+
+    if checked:
+        book.disclosures = list(prepared.input_disclosures)
+        rule = None
+        rule_disclosures = tuple(prepared.universe_disclosures)
+    else:
+        booking_read(book.check_inputs, root)
+        rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
+        rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
     hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
     avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
@@ -222,35 +266,51 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     universes: list[tuple[str, ...]] = []
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
+    on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
+
+    def fill(ev: NewMark) -> None:
+        tr = executor.on_mark(ev, ledger)
+        if tr is not None:
+            interval_trades.append(tr)
+
     def book_stream(items) -> None:
         for it in items:
-            if isinstance(it, CloseInstant):
+            kind = type(it)
+            if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
+                ledger.apply_marks(it)
+                if on_marks is not None:
+                    interval_trades.extend(on_marks(it, ledger))
+                else:
+                    pend = executor.pending()
+                    if pend:
+                        where = it.index
+                        for j in sorted(where[e] for e in pend if e in where):
+                            fill(it.event(j))
+            elif kind is CloseInstant:
                 prev = last_accrued[0]
                 days = (it.session - prev).days if prev is not None else 0
-                r = rate(it.at, it.session)
+                r = it.rate
                 ledger.accrue(it.session, it.at, days, r)
                 last_accrued[0] = it.session
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
                 cash_returns.append(per_year * days / 365.0)
-                continue
-            if isinstance(it, CloseEnd):
-                for e in ledger.entities:
-                    m = ledger.mark(e)
-                    if m is not None and m < it.session and policy.is_stale(cal, m, it.session):
-                        if ledger.value(e) != 0.0:
-                            ledger.delist(e, it.at, it.session, policy)
-                        if e in executor.pending():
+            elif kind is CloseEnd:
+                stale = policy.stale_mask(cal, ledger.mark_days(), it.session)
+                if stale.any():
+                    names = ledger.entities
+                    for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
+                        ledger.delist(names[i], it.at, it.session, policy)
+                    pend = executor.pending()
+                    for e in [e for e in names if e in pend] if pend else ():
+                        if stale[ledger.code(e)]:
                             executor.cancel(e, "stale", it.at)
                 ledger.sample(it.at)
-                gross = sum(abs(v) for v in ledger.state(it.at).values.values())
-                net = sum(ledger.state(it.at).values.values())
+                gross, net = ledger.exposures()
                 exposures.append((it.session, gross, net))
-                continue
-            ledger.apply(it)
-            if isinstance(it, NewMark):
-                tr = executor.on_mark(it, ledger)
-                if tr is not None:
-                    interval_trades.append(tr)
+            else:
+                ledger.apply(it)
+                if kind is NewMark:
+                    fill(it)
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []
@@ -265,7 +325,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             tracker_counts.update(dict(prepared.counts[k]))
             return items
         n_known, before = len(book.assignments()), Counter(tracker.counts)
-        items = _stream(tracker, root, cal, lo, hi, sheet.period.start, end_session)
+        items = booking_read(_stream, tracker, root, cal, lo, hi, sheet.period.start, end_session, rate)
         window_classes.append(book.assignments()[n_known:])
         delta = Counter(tracker.counts)
         delta.subtract(before)
@@ -290,15 +350,15 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         if prepared is not None:
             members = prepared.universes[d.index]
         else:
-            members = rule.members(v, d.session)
+            members = booking_read(rule.members, v, d.session)
             universes.append(members)
 
-        def tradable(e: str, s: date = d.session) -> bool:  # a mark, not delisted, not stale at s
-            m = ledger.mark(e)
-            return m is not None and not ledger.is_delisted(e) and not policy.is_stale(cal, m, s)
-
-        priced = [e for e in members if tradable(e)]
-        counters["never_priced"] += sum(1 for e in members if ledger.mark(e) is None)
+        # tradable: a mark, not delisted, not stale at the decision session
+        ok = (~policy.stale_mask(cal, ledger.mark_days(), d.session) & ~ledger.delisted_mask()).tolist()
+        code = ledger.codes().get
+        member_codes = [code(e) for e in members]
+        priced = [e for e, i in zip(members, member_codes, strict=True) if i is not None and ok[i]]
+        counters["never_priced"] += member_codes.count(None)
         universe = tuple(sorted(priced))
         equity = ledger.equity
         res.decision_equity[d.index] = equity
@@ -330,14 +390,20 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         orders: list[Order] = []
         if target is not None:
             res.targets[d.index] = target
-            names = set(target.weights) | {e for e in ledger.entities if ledger.value(e) != 0.0}
+            ents = ledger.entities
+            names = set(target.weights) | {ents[i] for i in np.flatnonzero(ledger.values()).tolist()}
+            sized, idx_list = [], []
             for e in sorted(names):
-                if not tradable(e):
-                    continue
-                want = target.weights.get(e, 0.0) * max(equity, 0.0) / ledger.level(e)
-                units = want - ledger.units(e)
-                if abs(units) > DUST_UNITS:
-                    orders.append(Order(d.index, e, units, d.at, fs))
+                i = code(e)
+                if i is not None and ok[i]:
+                    sized.append(e)
+                    idx_list.append(i)
+            idx = np.array(idx_list, dtype=np.intp)
+            lv = ledger.levels()[idx]
+            w = np.array([target.weights.get(e, 0.0) for e in sized], dtype=float)
+            units = w * max(equity, 0.0) / lv - ledger.values()[idx] / lv
+            orders = [Order(d.index, e, u, d.at, fs) for e, u in zip(sized, units.tolist(), strict=True)
+                      if abs(u) > DUST_UNITS]  # fmt: skip
         executor.place(orders, d.at)  # a skipped decision places nothing and cancels what is pending
         if skipped:
             counters[f"skipped_{skipped}"] += 1
@@ -376,7 +442,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     res.counters = dict(counters)
-    disc = list(book.disclosures) + list(rule.disclosures)
+    disc = list(book.disclosures) + list(rule_disclosures)
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
@@ -394,10 +460,13 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
                                counters["skipped_universe_too_small"]))  # fmt: skip
     res.disclosures = disc
-    res.ex_post_metadata = root.ex_post_metadata
+    ex_post = list(prepared.booking_ex_post) if prepared is not None else []
+    res.ex_post_metadata = ex_post + [x for x in root.ex_post_metadata if x not in ex_post]
     res.prepared = prepared or PreparedRun(
         fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items), tuple(window_classes),
-        tuple(window_counts), complete=opts.stop_after is None,
+        tuple(window_counts), complete=opts.stop_after is None, root_at=root_at,
+        input_disclosures=tuple(book.disclosures), universe_disclosures=rule_disclosures,
+        booking_ex_post=tuple(booking_ex_post),
     )  # fmt: skip
     return res
 
