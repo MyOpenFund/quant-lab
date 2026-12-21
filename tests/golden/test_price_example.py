@@ -2,10 +2,7 @@
 drift with the look-ahead test passed, books the delisting, the late print and the correction, and writes a
 journal that checks.
 
-TODO (Task 16, once the CLI and the run dir land): ``check_journal(run_dir, sheet_path=..., with_data=True)``
-on the written run, and the CLI path (``backtest run`` / ``status`` / ``journal check``) on this example. The
-mean excess return then comes from ``result.inference.excess_return`` (Task 14); here it is the mean of the
-equity frame's daily ``attribution_return - cash_return``.
+The CLI path (``backtest run`` / ``status`` / ``journal check``) on this example is in the CLI tests.
 """
 
 from __future__ import annotations
@@ -20,6 +17,7 @@ from examples_util import EXAMPLES, materialise
 from quant_lab.backtest import (
     RunOptions,
     build_sheet_catalog,
+    check_journal,
     check_journal_lines,
     journal_genesis,
     load_sheet,
@@ -53,29 +51,30 @@ def run(tmp_path_factory):
     folder = materialise(EXAMPLE, tmp_path_factory.mktemp("price"))
     sheet = load_sheet(folder / "strategy.yaml")
     catalog = build_sheet_catalog(sheet, folder)
-    return run_backtest(sheet, catalog, options=RunOptions(lookahead=True))
-
-
-def _corrections_booked(r) -> int:
-    """Corrections of a held mark booked to the ledger: the ``c`` steps of the intervals' positions (the run
-    keeps no counter of them)."""
-    return sum(
-        1 for rec in r.intervals for pos in rec.positions.values() for step in pos["steps"] if step[0] == "c"
-    )
+    out = folder / "runs" / "price_momentum"
+    res = run_backtest(sheet, catalog, options=RunOptions(lookahead=True, out_dir=out))
+    return res, folder, out
 
 
 @pytest.mark.slow
 def test_price_example_end_to_end(run):
-    r = run
+    r, folder, out = run
     assert r.lookahead.status == "passed"
     excess = r.equity["attribution_return"] - r.equity["cash_return"]
     assert excess.mean() > 0
     assert r.counters["delistings"] == 1
     assert r.counters["late_prints"] >= 1
-    assert _corrections_booked(r) >= 1
+    assert r.counters["corrections_booked"] >= 1
     assert "delisting_return_used" in {d.code for d in r.disclosures}
     lines = r.journal
     check = check_journal_lines(
         lines, last_hash=lines[-1].hash, genesis=journal_genesis(r.sheet_hash, r.data_fingerprint)
     )
     assert check.ok
+    result = r.result
+    assert result.inference.excess_return is not None and result.inference.excess_return.mean > 0
+    assert result.diagnostics.corrections_booked >= 1 and result.lookahead_test["status"] == "passed"
+    assert check_journal(out).ok
+    with_data = check_journal(out, sheet_path=folder / "strategy.yaml", with_data=True)
+    assert with_data.ok, {k: v.detail for k, v in with_data.checks.items() if not v.ok}
+    assert {"growths_rederived", "fills_rederived", "max_known_at_le_decision"} <= set(with_data.checks)
