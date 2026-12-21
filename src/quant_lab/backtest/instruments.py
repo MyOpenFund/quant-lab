@@ -1,6 +1,6 @@
 """Instruments, input refusals and the mark tracker.
 
-Price inputs are never re-based (spec §4.2): ``price`` classes read raw closes plus corporate actions
+Price inputs are never re-based: ``price`` classes read raw closes plus corporate actions
 (dividends with their ex-date, split factors), ``index`` classes a level never re-based, ``return`` classes
 producer returns. ``InstrumentBook.check_inputs(view)`` refuses, on what the run's root view can see:
 

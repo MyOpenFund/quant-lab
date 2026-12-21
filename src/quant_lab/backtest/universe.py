@@ -10,7 +10,7 @@
   earlier than an entity's first visible close is refused (``[selected_at_before_first_price]``): the list
   could not have named it then.
 
-``DelistingPolicy`` (spec §4.3): an entity whose prices stop is closed at its mark times
+``DelistingPolicy``: an entity whose prices stop is closed at its mark times
 ``1 + exit_return``, adverse to the position (long ``return_long``, default -30 %, Shumway 1997; short
 ``return_short``, default 0 %, no windfall). It is stale when at least ``stale_sessions`` sessions lie strictly
 between its mark and the session [OURS: the open interval leaves one session of grace for publication].

@@ -1,4 +1,4 @@
-"""Orders and the ``next_close`` executor (spec §4.6).
+"""Orders and the ``next_close`` executor.
 
 An order is pending from its decision instant ``t_d``. It fills at the first price that **becomes known**
 after ``t_d``, for a session newer than the entity's mark, on or after

@@ -1,4 +1,4 @@
-"""The model protocol, its context, and the registry (spec §4.4).
+"""The model protocol, its context, and the registry.
 
 A model sees only a ``DecisionContext``: the view at the decision instant, the universe, the portfolio state,
 a seeded generator, a ``MarketReader`` (total returns in the sheet's conventions) and ``InputServices`` (the
