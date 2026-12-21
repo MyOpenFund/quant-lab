@@ -368,3 +368,13 @@ def test_a_replay_missing_a_decision_is_refused():
     s = constant_sheet(w)
     with pytest.raises(QuantLabError, match="bad_replay"):
         run_backtest(s, w.catalog(), options=RunOptions(replay={0: Prediction({"A": 1.0, "B": 1.0})}))
+
+
+def test_rebalancing_dust_threshold_is_a_named_constant(monkeypatch):
+    from quant_lab.backtest import engine
+
+    w = flat_world(growth={"A": 1.002, "B": 0.999})
+    base = run_backtest(constant_sheet(w), w.catalog())
+    monkeypatch.setattr(engine, "DUST_UNITS", 1e9)  # every trade is dust: nothing is placed
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert base.counters["orders_placed"] > 0 and res.counters["orders_placed"] == 0

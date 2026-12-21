@@ -46,8 +46,12 @@ from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 
-__all__ = ["DECISION_STREAM", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
+__all__ = ["DECISION_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
            "PreparedRun", "RunOptions", "run_backtest"]  # fmt: skip
+
+# Orders below this many units are not placed [OURS: rebalancing a position already at its target leaves float
+# dust of about 1e-17 units, which is no trade].
+DUST_UNITS = 1e-15
 
 DECISION_STREAM = 0
 LOOKAHEAD_STREAM = 1
@@ -332,7 +336,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                     continue
                 want = target.weights.get(e, 0.0) * max(equity, 0.0) / ledger.level(e)
                 units = want - ledger.units(e)
-                if abs(units) > 1e-15:
+                if abs(units) > DUST_UNITS:
                     orders.append(Order(d.index, e, units, d.at, fs))
         executor.place(orders, d.at)  # a skipped decision places nothing and cancels what is pending
         if skipped:

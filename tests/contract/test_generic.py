@@ -89,6 +89,10 @@ BACKTEST = [
     "sheet_hash",
     "booking_hash",
     "SheetError",
+    "run_backtest",
+    "RunOptions",
+    "PreparedRun",
+    "BacktestResult",
 ]
 GRAPH = [
     "mutual_knn",
