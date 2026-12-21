@@ -254,6 +254,24 @@ def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
     assert fixed.booking_final == pytest.approx(fixed.attribution_final)
 
 
+@pytest.mark.parametrize("lag", [0, 1])
+def test_first_release_gap_is_zero_when_closes_are_known_after_the_close(lag):
+    # closes known an hour after the close instant: the positions are those at each session's mark, not
+    # those at the close instant (which still hold the previous session's fills)
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, e in enumerate(("A", "B")):
+        p = 100.0
+        for k, d in enumerate(DAYS):
+            p *= (1.001 + 0.002 * i * (-1) ** k) if k else 1.0
+            w.price(e, d, p, known=close_at(d) + timedelta(hours=lag))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    gap = res.result.curves.first_release_gap
+    # what remains is the financing spread on the negative cash of fills at a later price than sized
+    financing = sum(rec.cash_legs["financing"] for rec in res.intervals)
+    assert gap.final == pytest.approx(financing, rel=1e-6, abs=1e-14)
+    assert gap.max_abs == pytest.approx(abs(financing), rel=1e-6, abs=1e-14)
+
+
 # --- the run directory ------------------------------------------------------------------------------------
 
 

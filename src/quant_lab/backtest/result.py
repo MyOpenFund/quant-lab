@@ -285,41 +285,60 @@ def _card_cutoff(mdl, catalog) -> tuple[date, str, str | None] | None:
 
 def first_release_curve(res) -> np.ndarray | None:
     """The equity of the run's booked positions with the latest returns [OURS diagnostic]: from the initial
-    equity, each session adds ``sum_e V_e(s-1) R_e(s) + cash(s-1) cash_return(s)``, ``V`` and ``cash`` as booked
-    at the previous close and ``R`` the total returns of ``MarketReader(root view).returns`` (0 where an entity
-    has none). Its gap to the attribution curve is what first releases, costs, the financing spread, borrow,
-    delistings and late entries changed; ``None`` without sessions."""
+    equity, each session ``s`` adds ``sum_e V_e(s-1) R_e(s) + C(s) cash_return(s)``. ``V_e(s)`` is the value at
+    the mark of session ``s``, after the fills priced at ``s`` (and a correction of that mark, or a delisting
+    at ``s``), carried to later sessions until the entity's next booking; ``C(s)`` is the cash the close of
+    ``s`` accrued on; ``R`` the total returns of ``MarketReader(root view).returns`` (0 where an entity has
+    none). Keying the positions by mark session, not by close instant, keeps the curve aligned when closes are
+    known after their close. Its gap to the attribution curve is what first releases, costs, the financing
+    spread, borrow, delistings and late entries changed; ``None`` without sessions."""
     ri = res.result_inputs
     eq = res.equity
     if eq is None or not len(eq):
         return None
     sessions = list(eq["session"])
     T = len(sessions)
-    held = sorted({int(i) for idx, _ in ri["close_values"] for i in idx})
+    grid = np.array(sessions, dtype="datetime64[D]")
+    recs = ri["mark_values"]
+    if recs:
+        days = np.concatenate([d for d, _, _ in recs])
+        codes = np.concatenate([c for _, c, _ in recs]).astype(np.intp)
+        vals = np.concatenate([v for _, _, v in recs]).astype(float)
+    else:
+        days, codes, vals = np.zeros(0, dtype="datetime64[D]"), np.zeros(0, dtype=np.intp), np.zeros(0)
+    keep = days <= grid[-1]  # bookings after the period's last session are not on the curve
+    days, codes, vals = days[keep], codes[keep], vals[keep]
+    held = sorted(set(codes[vals != 0.0].tolist()))
     names = ri["names"]
-    col = {c: j for j, c in enumerate(held)}
     V = np.zeros((T, len(held)))
-    for s, (idx, vals) in enumerate(ri["close_values"][:T]):
-        if len(idx):
-            V[s, [col[int(i)] for i in idx]] = vals
-    booked = np.asarray(ri["close_equity"][:T], dtype=float)
-    cash = booked - V.sum(axis=1)
+    if held:
+        sel = np.isin(codes, held)
+        rows = np.maximum(np.searchsorted(grid, days[sel], side="right") - 1, 0)
+        col = {c: j for j, c in enumerate(held)}
+        cols = np.fromiter((col[c] for c in codes[sel].tolist()), dtype=np.intp, count=int(sel.sum()))
+        # the last booking of an entity at a session wins; sessions without one carry the previous value
+        last = pd.DataFrame({"r": rows, "c": cols, "v": vals[sel]}).drop_duplicates(["r", "c"], keep="last")
+        M = np.full((T, len(held)), np.nan)
+        M[last["r"].to_numpy(), last["c"].to_numpy()] = last["v"].to_numpy()
+        V = pd.DataFrame(M).ffill().fillna(0.0).to_numpy()
+    C = np.asarray(ri["accrual_cash"][:T], dtype=float)
     R = np.zeros((T, len(held)))
     if held:
         from quant_lab.backtest.market import MarketReader
 
         cal, root = ri["calendar"], ri["root"]
-        last = min(root.as_of.date(), cal._cal.last_session.date())  # the reader clamps to the calendar too
-        n = len(cal.sessions_in_range(sessions[0], last)) + 1
+        last_day = min(
+            root.as_of.date(), cal._cal.last_session.date()
+        )  # the reader clamps to the calendar too
+        n = len(cal.sessions_in_range(sessions[0], last_day)) + 1
         ents = [names[i] for i in held]
         got = MarketReader(root, ri["book"], cal).returns(ents, n)
         R = got.reindex(pd.Index(sessions, dtype=object)).to_numpy(dtype=float, copy=True)
         R[~np.isfinite(R)] = 0.0
     cr = np.array(eq["cash_return"], dtype=float)
     cr[~np.isfinite(cr)] = 0.0
-    step = np.zeros(T)
-    step[1:] = (V[:-1] * R[1:]).sum(axis=1) + cash[:-1] * cr[1:]
-    step[0] = ri["initial_equity"] * cr[0]
+    step = C * cr
+    step[1:] += (V[:-1] * R[1:]).sum(axis=1)
     return ri["initial_equity"] + np.cumsum(step)
 
 

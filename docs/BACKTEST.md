@@ -442,8 +442,11 @@ run's fields and the positions booked at each close, and it builds the journal w
   discloses `card_split_one_sided`; without a cutoff `card_split` is `None` and the result discloses
   `no_card_cutoff`. Built-in rule models state no cutoff.
 - **Curves.** The final booking and attribution equity and their gap (final and largest absolute), and the
-  **first-release gap** [OURS diagnostic]: the attribution equity minus the equity of the same positions (as
-  booked at each close) earning the latest total returns (`MarketReader(root view).returns`) and the cash return.
+  **first-release gap** [OURS diagnostic]: the attribution equity minus the equity of the same positions earning
+  the latest total returns (`MarketReader(root view).returns`) and the cash return. The positions are keyed by
+  mark session: an entity's value at the mark of session s, after the fills priced at s (a correction of that
+  mark or a delisting at s updates it), held until its next booking; the cash is the cash each close accrued on.
+  So closes known after their close instant (a lag in the price `known_at`) do not shift the positions.
   It is near zero when nothing was revised; first releases later corrected, costs, the financing spread, borrow,
   delistings and late entries show in it. `equity.parquet` carries the curve (`first_release`).
 - **Diagnostics.** The run's counters, the measure cache's hits and misses, the age of the newest price the model
@@ -580,7 +583,7 @@ used by the backtest commands.
 | most orders cancelled | warned when `unfilled_orders / orders_placed > 0.5` | `result.CANCELLED_WARN_SHARE` | [OURS] |
 | card split sides | before: sessions on or before the cutoff; after: sessions after it (as phase 1's encoder split) | `result.build_strategy_result` | [OURS] |
 | card split cutoff for a model without one | the encoder of `measure_params.vector_source`, its training cutoff else its release date | `result._card_cutoff` | spec (the encoder's effective cutoff); the lookup [OURS] |
-| first-release gap | the booked positions at each close earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
+| first-release gap | the booked positions at each mark session earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
 | plain box wording | "indication, not a test" and the list of what the run does not show | `result.EXPLORATORY_ANSWER`, `result.DOES_NOT_SHOW` | the answer from the spec; the list [OURS] |
 | status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
 | status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |

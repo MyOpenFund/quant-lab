@@ -38,6 +38,7 @@ from quant_lab.backtest.instruments import (
     FirstMark,
     InstrumentBook,
     MarkBatch,
+    MarkCorrection,
     MarkTracker,
     NewMark,
 )
@@ -170,8 +171,8 @@ class BacktestResult:
     @cached_property
     def result(self):
         """The exploratory ``StrategyResult`` (``quant-lab/backtest-result/v1``), built on first access from the
-        run's fields and ``result_inputs`` (the sheet, catalog, root view, model and booked positions per
-        close), so a rerun that never reads it does not build the journal it binds. Its ``journal.last_hash``
+        run's fields and ``result_inputs`` (the sheet, catalog, root view, model and booked positions per mark
+        session), so a rerun that never reads it does not build the journal it binds. Its ``journal.last_hash``
         is the last hash of ``journal``."""
         from quant_lab.backtest.result import build_strategy_result
 
@@ -390,8 +391,10 @@ def _run(
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
     system_tables, price_tables = _table_sets(sheet, catalog)
     exposures: list[tuple[date, float, float]] = []
-    close_values: list[tuple[np.ndarray, np.ndarray]] = []  # per close, the codes held and their values
-    close_equity: list[float] = []
+    # positions by mark session: (sessions, codes, values) after each booking that set an entity's value at a
+    # session (its mark and the fills priced at it, a correction of it, a delisting), in booking order
+    mark_values: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    accrual_cash: list[float] = []  # per close, the cash the close's accrual earned on
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
     interval_trades: list = []
@@ -408,6 +411,10 @@ def _run(
         if tr is not None:
             interval_trades.append(tr)
 
+    def record(entity: str, session: date) -> None:
+        i = ledger.code(entity)
+        mark_values.append((np.array([session], dtype="datetime64[D]"), np.array([i]), ledger.values()[[i]]))
+
     def book_stream(items) -> None:
         for it in items:
             kind = type(it)
@@ -422,10 +429,17 @@ def _run(
                         where = it.index
                         for j in sorted(where[e] for e in pend if e in where):
                             fill(it.event(j))
+                codes_ = np.fromiter(
+                    map(ledger.codes().__getitem__, it.entities), dtype=np.intp, count=len(it)
+                )
+                mark_values.append(
+                    (np.array(it.sessions, dtype="datetime64[D]"), codes_, ledger.values()[codes_])
+                )
             elif kind is CloseInstant:
                 prev = last_accrued[0]
                 days = (it.session - prev).days if prev is not None else 0
                 r = it.rate
+                accrual_cash.append(ledger.cash)
                 ledger.accrue(it.session, it.at, days, r)
                 last_accrued[0] = it.session
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
@@ -436,6 +450,7 @@ def _run(
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
                         ledger.delist(names[i], it.at, it.session, policy)
+                        record(names[i], it.session)
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
                         if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
@@ -444,16 +459,15 @@ def _run(
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()
                 exposures.append((it.session, gross, net))
-                vals = ledger.values()
-                held = np.flatnonzero(vals)
-                close_values.append((held, vals[held]))
-                close_equity.append(ledger.equity)
             else:
                 ledger.apply(it)
                 if kind is NewMark or kind is FirstMark:
                     newest_mark[0] = it.known_at
                 if kind is NewMark:
                     fill(it)
+                    record(it.entity, it.session)
+                elif kind is MarkCorrection:
+                    record(it.entity, it.session)
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []
@@ -644,7 +658,7 @@ def _run(
     )  # fmt: skip
     res.result_inputs = {
         "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
-        "snapshot_inputs": tuple(snapshot_inputs), "close_values": close_values, "close_equity": close_equity,
+        "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
         "names": ledger.entities, "initial_equity": sheet.cash.initial_equity,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it
