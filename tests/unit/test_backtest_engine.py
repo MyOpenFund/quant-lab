@@ -276,3 +276,41 @@ def test_a_skipped_decision_cancels_pending_orders():
     assert res.decision_lines[1]["skipped"] == "universe_too_small"
     assert not [t for rec in res.intervals[1:] for t in rec.trades if t.decision == 0]
     assert res.counters["unfilled_orders"] == 1
+
+
+END = date(2024, 3, 28)  # a Thursday; Mar 29 is Good Friday, the next sessions are Apr 1, Apr 2, ...
+AFTER = CAL.sessions_in_range(date(2024, 4, 1), date(2024, 4, 10))
+
+
+def _end_world():
+    """One name, flat at 100, held at 100 % from the first fill; prices go on after the period's end."""
+    w = World(("A",), start=DAYS[0], end=END)
+    for d in [x for x in DAYS if x <= END] + AFTER:
+        w.price("A", d, 100.0)
+    return w
+
+
+def test_a_correction_of_the_end_close_known_after_the_next_print_is_booked():
+    w = _end_world()
+    w.price("A", END, 110.0, known=close_at(date(2024, 4, 2)), observed=close_at(END))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert res.equity["attribution"].iloc[-1] == pytest.approx(1.1)
+    assert "older_corrections" not in res.counters or res.counters["older_corrections"] == 0
+
+
+def test_a_late_print_of_the_end_session_is_booked():
+    w = _end_world()
+    w.rows = [r for r in w.rows if r["valid_date"] != END]
+    w.price("A", END, 110.0, known=close_at(date(2024, 4, 3)), observed=close_at(END))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert res.equity["attribution"].iloc[-1] == pytest.approx(1.1)
+    assert res.counters.get("late_prints", 0) == 0
+
+
+def test_rows_after_the_period_are_not_counted():
+    w = _end_world()
+    w.rows = [r for r in w.rows if r["valid_date"] != date(2024, 4, 2)]
+    w.price("A", date(2024, 4, 2), 100.0, known=close_at(date(2024, 4, 5)))
+    w.dividend("A", date(2024, 4, 4), 1.0, known=close_at(date(2024, 4, 9)))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert res.counters.get("late_prints", 0) == 0 and res.counters.get("late_actions", 0) == 0

@@ -358,7 +358,9 @@ class MarkTracker:
 
     # --- reading ----------------------------------------------------------------------------------------
 
-    def advance(self, view, after: datetime | None) -> list:
+    def advance(self, view, after: datetime | None, until: date | None = None) -> list:
+        """The events of the rows known in ``(after, view.as_of]``; with ``until``, only rows dated on or before
+        it are read (a run's period ends there: later sessions never move a mark)."""
         if self._high is not None and (after is None or after < self._high):
             raise QuantLabError(
                 "backward_advance",
@@ -374,6 +376,8 @@ class MarkTracker:
             spec = self.book.classes[s.cls]
             if spec.entities is not None:
                 df = df[df["entity"].isin(spec.entities)]
+            if until is not None and len(df):
+                df = df[(df["valid_date"] <= until).to_numpy(dtype=bool)]
             if spec.non_session_rows == "drop" and len(df):
                 df = df[self.book._session_mask(df["valid_date"])]
             rank = 0 if s.role in _ACTION_ROLES else 1

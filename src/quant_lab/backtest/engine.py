@@ -7,7 +7,9 @@ the executor fill pending orders on new marks, then runs the stale check (delist
 samples the booking curve. At ``t_d`` it opens a tracked view, cancels unfilled orders, forms the universe
 (members with a mark, not delisted), fits when due, predicts (or replays a prediction), builds the target and
 places orders sized ``w E(t_d) / L_e - u_e``. After the last decision, booking continues to ``period.as_of`` for
-the sessions of the period. Every per-run structure is built from rows the root view can see.
+the sessions of the period: rows dated after its last session are never read, so a correction or a late print
+of the period's sessions known after ``period.end`` is classified against in-period marks and booked. Every
+per-run structure is built from rows the root view can see.
 """
 
 from __future__ import annotations
@@ -148,7 +150,7 @@ def _stream(
     end: date,
 ) -> tuple:
     """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order."""
-    events = tracker.advance(root.at(hi), lo)
+    events = tracker.advance(root.at(hi), lo, until=end)
     begin = max(lo.date(), start) if lo is not None else start
     stop = min(hi.date(), end)  # closes only inside the period (and the calendar)
     first = cal.sessions_in_range(begin, stop) if begin <= stop else []
@@ -208,11 +210,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     universes: list[tuple[str, ...]] = []
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
-    def book_stream(items, *, until_session: date | None = None) -> None:
+    def book_stream(items) -> None:
         for it in items:
             if isinstance(it, CloseInstant):
-                if until_session is not None and it.session > until_session:
-                    continue
                 prev = last_accrued[0]
                 days = (it.session - prev).days if prev is not None else 0
                 r = rate(it.at, it.session)
@@ -222,8 +222,6 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 cash_returns.append(per_year * days / 365.0)
                 continue
             if isinstance(it, CloseEnd):
-                if until_session is not None and it.session > until_session:
-                    continue
                 for e in ledger.entities:
                     m = ledger.mark(e)
                     if m is not None and m < it.session and policy.is_stale(cal, m, it.session):
@@ -235,8 +233,6 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 gross = sum(abs(v) for v in ledger.state(it.at).values.values())
                 net = sum(ledger.state(it.at).values.values())
                 exposures.append((it.session, gross, net))
-                continue
-            if until_session is not None and getattr(it, "session", None) and it.session > until_session:
                 continue
             ledger.apply(it)
             if isinstance(it, NewMark):
@@ -344,7 +340,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     # booking after the last decision, for the sessions of the period
     if opts.stop_after is None:
         items = read_window(len(decisions_run), prev_t, root_at)
-        book_stream(items, until_session=end_session)
+        book_stream(items)
         final_items = items
     else:
         final_items = ()
