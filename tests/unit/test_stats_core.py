@@ -136,7 +136,7 @@ def ar_reg():
 @pytest.mark.parametrize("small_sample", [False, True])
 def test_ols_hac_matches_statsmodels(ar_reg, small_sample):
     y, X = ar_reg
-    r = ols_hac(y, X, lags=5, small_sample=small_sample)
+    r = ols_hac(y, X, lags=5, lrv="nw_legacy", small_sample=small_sample)
     ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 5, "use_correction": small_sample})
     np.testing.assert_allclose(r.params, ref.params, rtol=1e-10)
     np.testing.assert_allclose(r.bse, ref.bse, rtol=1e-10)
@@ -147,7 +147,7 @@ def test_ols_hac_matches_statsmodels(ar_reg, small_sample):
 
 def test_ols_hac_default_lags_newey_west_1994(ar_reg):
     y, X = ar_reg
-    r = ols_hac(y, X)
+    r = ols_hac(y, X, lrv="nw_legacy")
     assert r.lags == math.floor(4 * (200 / 100) ** (2 / 9)) == 4
     ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 4})
     np.testing.assert_allclose(r.bse, ref.bse, rtol=1e-10)
@@ -157,12 +157,12 @@ def test_ols_hac_drops_nan_rows_and_refuses_singular(ar_reg):
     y, X = ar_reg
     y = y.copy()
     y[3] = np.nan
-    r = ols_hac(y, X, lags=2)
+    r = ols_hac(y, X, lags=2, lrv="nw_legacy")
     assert r.n == 199 and r.dropped == 1
     with pytest.raises(QuantLabError, match=r"^\[singular_design\]"):
-        ols_hac(y, np.column_stack([X, X[:, 1] * 2]), lags=2)
+        ols_hac(y, np.column_stack([X, X[:, 1] * 2]), lags=2, lrv="nw_legacy")
     with pytest.raises(QuantLabError, match=r"^\[invalid_lags\]"):
-        ols_hac(y, X, lags=-1)
+        ols_hac(y, X, lags=-1, lrv="nw_legacy")
 
 
 # ---------------------------------------------------------------- Newey-West mean
@@ -441,10 +441,10 @@ def test_newey_west_mean_p_uses_t_by_default_and_flags_size():
 
 def test_ols_hac_t_distribution_matches_statsmodels_use_t(ar_reg):
     y, X = ar_reg
-    r = ols_hac(y, X, lags=5, p_dist="t")
+    r = ols_hac(y, X, lags=5, lrv="nw_legacy", p_dist="t")
     ref = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 5}, use_t=True)
     np.testing.assert_allclose(r.p, ref.pvalues, rtol=1e-8)
-    assert r.lags_used == 5 and ols_hac(y, X, lags=5).p_dist == "normal"
+    assert r.lags_used == 5 and ols_hac(y, X, lags=5, lrv="nw_legacy").p_dist == "normal"
 
 
 def test_ols_hac_refuses_non_numeric_x():
@@ -481,12 +481,12 @@ def test_results_compare_equal_and_serialise_to_json():
     sa = quantile_sorts(sp, "s", "fwd6", "month", overlapping=True)
     assert sa == quantile_sorts(sp, "s", "fwd6", "month", overlapping=True)
     y, X = np.arange(10.0) + np.sin(np.arange(10.0)), sm.add_constant(np.arange(10.0))
-    assert ols_hac(y, X, lags=1) == ols_hac(y, X, lags=1)
+    assert ols_hac(y, X, lags=1, lrv="nw_legacy") == ols_hac(y, X, lags=1, lrv="nw_legacy")
     nan_fm = fama_macbeth(df.assign(x=0.0), "y", ["x"], [], "month")
     for res in (
         a,
         sa,
-        ols_hac(y, X, lags=1),
+        ols_hac(y, X, lags=1, lrv="nw_legacy"),
         newey_west_mean(np.arange(5.0)),
         nan_fm,
         partial_spearman(np.ones(5), np.arange(5.0), []),

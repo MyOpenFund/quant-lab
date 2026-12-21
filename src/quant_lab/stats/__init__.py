@@ -12,7 +12,17 @@ rows or periods) gives NaN with a ``reason`` instead of an exception. Result obj
 from quant_lab.stats.decision import DecisionRule, TestOutcome, Verdict, decide
 from quant_lab.stats.direction import PTResult, pesaran_timmermann
 from quant_lab.stats.fama_macbeth import FMResult, fama_macbeth
-from quant_lab.stats.hac import MeanT, OLSResult, default_lags, newey_west_mean, ols_hac
+from quant_lab.stats.hac import (
+    MeanT,
+    OLSResult,
+    default_lags,
+    ewc_lrv,
+    ewc_nu,
+    hac_mean,
+    newey_west_mean,
+    nw_truncation,
+    ols_hac,
+)
 from quant_lab.stats.multiple import benjamini_hochberg, holm
 from quant_lab.stats.partial import PartialResult, partial_spearman
 from quant_lab.stats.permutation import PermResult, freedman_lane, naive_permutation
@@ -39,13 +49,17 @@ __all__ = [
     "benjamini_hochberg",
     "decide",
     "default_lags",
+    "ewc_lrv",
+    "ewc_nu",
     "exclusion_mask",
     "fama_macbeth",
     "freedman_lane",
+    "hac_mean",
     "holm",
     "n_required",
     "naive_permutation",
     "newey_west_mean",
+    "nw_truncation",
     "ols_hac",
     "partial_spearman",
     "pesaran_timmermann",

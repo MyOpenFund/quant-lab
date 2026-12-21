@@ -237,7 +237,7 @@ def _analytic(test: TestSpec, df: pd.DataFrame, min_entities: int | None) -> Ana
     if test.method == "ols_hac":
         X = np.column_stack([np.ones(len(df)), df[m].to_numpy(float), *(df[c].to_numpy(float) for c in cs)])
         try:
-            r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, p_dist=test.p_dist or "t")
+            r = ols_hac(df[y].to_numpy(float), X, test.nw_lags, lrv="nw_legacy", p_dist=test.p_dist or "t")
         except QuantLabError as e:
             if e.code not in ("too_few_observations", "singular_design", "invalid_lags"):
                 raise

@@ -1,4 +1,22 @@
-"""OLS with Newey-West (HAC) standard errors, and the Newey-West t of a mean.
+"""Long-run variance (HAC) inference: OLS with HAC standard errors, and the HAC t of a mean.
+
+**Default: EWC** (Lazarus, Lewis, Stock and Watson 2018, "HAR Inference: Recommendations for Practice",
+Journal of Business & Economic Statistics 36(4); Müller 2004). The long-run variance of ``z_t`` is
+``Omega = (1/nu) sum_{j=1..nu} L_j L_j'`` with ``L_j = sqrt(2/T) sum_{t=1..T} z_t cos(pi j (t - 1/2) / T)``
+(the Type II discrete cosine transform, their eq. (10)), ``nu = max(1, floor(0.4 T^(2/3)))`` cosine terms
+(eq. (4); footnote 3: rounded down), and the t-ratio is referred to Student's t with ``nu`` degrees of freedom
+(fixed-b exact). ``z_t = y_t - mean`` for a mean, ``z_t = x_t e_t`` for OLS. For m restrictions the paper's
+eq. (14) gives ``F* = (nu - m + 1) / nu * W / m ~ F(m, nu - m + 1)``; no multi-restriction test uses it yet.
+
+``lrv`` selects the estimator everywhere: ``"ewc"`` (default), ``"nw"`` (Newey-West with ``S = ceil(1.3
+T^(1/2))``, the paper's eq. (3), and fixed-b p-values from ``quant_lab.stats.fixed_b``), ``"nw_legacy"``
+(phase 1: Newey-West with a fixed or rule-of-thumb lag and a normal or t(n - k) p, oversized on short
+series; kept for reproducing earlier results). ``lags`` is accepted only with ``"nw_legacy"``.
+
+``hac_mean(s, *, lrv="ewc", lags=None, p_dist="t")`` returns a ``MeanT``; ``newey_west_mean(s, lags=6)`` is
+``hac_mean(s, lrv="nw_legacy", lags=lags)``.
+
+Legacy (``lrv="nw_legacy"``), as in phase 1:
 
 References: Newey and West (1987), "A simple, positive semi-definite, heteroskedasticity and autocorrelation
 consistent covariance matrix", Econometrica 55(3); Newey and West (1994), "Automatic lag selection in
@@ -62,12 +80,61 @@ from quant_lab.stats._common import (
     OVERSIZED_BELOW_PERIODS,
     as_vector,
     check_lags,
+    check_lrv,
     check_p_dist,
     json_safe,
     two_sided_p,
 )
 
-__all__ = ["MeanT", "OLSResult", "default_lags", "newey_west_mean", "ols_hac"]
+__all__ = [
+    "MeanT",
+    "OLSResult",
+    "default_lags",
+    "ewc_lrv",
+    "ewc_nu",
+    "hac_mean",
+    "newey_west_mean",
+    "nw_truncation",
+    "ols_hac",
+]
+
+
+def ewc_nu(T: int) -> int:
+    """LLSW (2018) eq. (4): ``max(1, floor(0.4 T^(2/3)))`` cosine terms (the 1e-9 guards 0.4 * 1000^(2/3))."""
+    return max(1, math.floor(0.4 * T ** (2.0 / 3.0) + 1e-9))
+
+
+def nw_truncation(T: int) -> int:
+    """LLSW (2018) eq. (3): ``S = ceil(1.3 T^(1/2))``, capped at ``T - 1`` (and at least 0)."""
+    return max(0, min(math.ceil(1.3 * math.sqrt(T) - 1e-9), T - 1))
+
+
+def ewc_lrv(z, nu: int):
+    """EWC long-run variance of the rows of ``z`` (T x k, or a 1-D series): a k x k matrix, or a float.
+
+    No demeaning is done here: pass ``y - mean`` or ``x * e``."""
+    zz = np.asarray(z, dtype=float)
+    one_d = zz.ndim == 1
+    if one_d:
+        zz = zz[:, None]
+    T = zz.shape[0]
+    if nu < 1:
+        raise QuantLabError("invalid_parameter", f"nu must be at least 1, got {nu}")
+    basis = math.sqrt(2.0 / T) * np.cos(np.pi * np.outer(np.arange(1, nu + 1), np.arange(T) + 0.5) / T)
+    lam = basis @ zz
+    out = lam.T @ lam / nu
+    return float(out[0, 0]) if one_d else out
+
+
+def check_lrv_args(lrv: str, lags) -> str:
+    lrv = check_lrv(lrv)
+    if lags is not None and lrv != "nw_legacy":
+        raise QuantLabError(
+            "invalid_parameter",
+            f"lags applies only to lrv='nw_legacy' (got lrv={lrv!r}); EWC chooses its cosine terms and NW its "
+            "truncation from the sample size",
+        )
+    return lrv
 
 
 def default_lags(n: int) -> int:
@@ -91,6 +158,8 @@ class OLSResult:
     small_sample: bool
     dropped: int = 0
     p_dist: str = "normal"
+    lrv: str = "nw_legacy"
+    nu: int | None = None
 
     @property
     def lags_used(self) -> int:
@@ -115,6 +184,8 @@ class OLSResult:
                 "small_sample": self.small_sample,
                 "dropped": self.dropped,
                 "p_dist": self.p_dist,
+                "lrv": self.lrv,
+                "nu": self.nu,
             }
         )
 
@@ -129,10 +200,21 @@ def _bartlett_long_run(u: np.ndarray, lags: int) -> np.ndarray:
 
 
 def ols_hac(
-    y, X, lags: int | None = None, *, small_sample: bool = False, p_dist: str = "normal"
+    y,
+    X,
+    lags: int | None = None,
+    *,
+    lrv: str = "ewc",
+    small_sample: bool = False,
+    p_dist: str | None = None,
 ) -> OLSResult:
+    lrv = check_lrv_args(lrv, lags)
+    if lrv != "nw_legacy" and (p_dist is not None or small_sample):
+        raise QuantLabError(
+            "invalid_parameter", f"p_dist and small_sample apply only to lrv='nw_legacy' (got lrv={lrv!r})"
+        )
     yv = as_vector(y, "y")
-    p_dist = check_p_dist(p_dist)
+    p_dist = check_p_dist("normal" if p_dist is None else p_dist)
     try:
         Xm = np.asarray(X, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -152,26 +234,39 @@ def ols_hac(
         raise QuantLabError("too_few_observations", f"{n} complete rows for {k} regressors")
     if np.linalg.matrix_rank(Xm) < k:
         raise QuantLabError("singular_design", "the columns of X are linearly dependent")
-    L = default_lags(n) if lags is None else check_lags(lags)
-    if L >= n:
-        raise QuantLabError("invalid_lags", f"lags={L} must be below the number of rows {n}")
     XtX_inv = np.linalg.inv(Xm.T @ Xm)
     params = XtX_inv @ Xm.T @ yv
     u = Xm * (yv - Xm @ params)[:, None]
+    if lrv == "ewc":
+        nu = ewc_nu(n)
+        cov = n * XtX_inv @ ewc_lrv(u, nu) @ XtX_inv
+        bse = np.sqrt(np.diag(cov))
+        t = params / bse
+        p = two_sided_p(t, "t", nu)
+        return OLSResult(params, bse, t, p, n, 0, False, int((~keep).sum()), "t", "ewc", nu)
+    if lrv == "nw":
+        return _ols_nw_fixed_b(params, XtX_inv, u, n, int((~keep).sum()))
+    L = default_lags(n) if lags is None else check_lags(lags)
+    if L >= n:
+        raise QuantLabError("invalid_lags", f"lags={L} must be below the number of rows {n}")
     cov = XtX_inv @ _bartlett_long_run(u, L) @ XtX_inv
     if small_sample:
         cov *= n / (n - k)
     bse = np.sqrt(np.diag(cov))
     t = params / bse
     p = two_sided_p(t, p_dist, n - k)
-    return OLSResult(params, bse, t, p, n, L, bool(small_sample), int((~keep).sum()), p_dist)
+    return OLSResult(params, bse, t, p, n, L, bool(small_sample), int((~keep).sum()), p_dist, "nw_legacy")
+
+
+def _ols_nw_fixed_b(params, XtX_inv, u, n, dropped) -> OLSResult:
+    raise QuantLabError("lrv_not_ready", "lrv='nw' (fixed-b Newey-West) is not implemented yet")
 
 
 class MeanT(tuple):
     """``(mean, t)`` that also carries ``p``, ``df``, ``p_dist``, ``n``, ``dropped``, ``lags_used``,
     ``analytic_p_oversized`` and ``reason`` as attributes. ``to_dict()`` is JSON-safe (NaN -> None)."""
 
-    _FIELDS = ("p", "df", "p_dist", "n", "dropped", "lags_used", "reason")
+    _FIELDS = ("p", "df", "p_dist", "n", "dropped", "lags_used", "reason", "lrv", "nu")
 
     def __new__(
         cls,
@@ -185,10 +280,13 @@ class MeanT(tuple):
         dropped: int,
         lags_used: int,
         reason: str | None,
+        lrv: str = "nw_legacy",
+        nu: int | None = None,
     ):
         obj = super().__new__(cls, (mean, t))
         obj.p, obj.df, obj.p_dist, obj.n = p, df, p_dist, n
         obj.dropped, obj.lags_used, obj.reason = dropped, lags_used, reason
+        obj.lrv, obj.nu = lrv, nu
         return obj
 
     @property
@@ -205,7 +303,8 @@ class MeanT(tuple):
 
     @property
     def analytic_p_oversized(self) -> bool:
-        return self.n < OVERSIZED_BELOW_PERIODS
+        """Only the legacy Newey-West t is oversized on short series; EWC and fixed-b NW are not."""
+        return self.lrv == "nw_legacy" and self.n < OVERSIZED_BELOW_PERIODS
 
     def to_dict(self) -> dict:
         return json_safe(
@@ -221,8 +320,62 @@ class MeanT(tuple):
         return (_mean_t, (self[0], self[1], *(getattr(self, f) for f in self._FIELDS)))
 
 
-def _mean_t(mean, t, p, df, p_dist, n, dropped, lags_used, reason) -> MeanT:
-    return MeanT(mean, t, p=p, df=df, p_dist=p_dist, n=n, dropped=dropped, lags_used=lags_used, reason=reason)
+def _mean_t(mean, t, p, df, p_dist, n, dropped, lags_used, reason, lrv="nw_legacy", nu=None) -> MeanT:
+    return MeanT(
+        mean,
+        t,
+        p=p,
+        df=df,
+        p_dist=p_dist,
+        n=n,
+        dropped=dropped,
+        lags_used=lags_used,
+        reason=reason,
+        lrv=lrv,
+        nu=nu,
+    )
+
+
+def hac_mean(s, *, lrv: str = "ewc", lags: int | None = None, p_dist: str = "t") -> MeanT:
+    """The HAC t of the mean of ``s`` (NaN dropped first); see the module docstring for ``lrv``."""
+    lrv = check_lrv_args(lrv, lags)
+    if lrv == "nw_legacy":
+        return newey_west_mean(s, 6 if lags is None else lags, p_dist=p_dist)
+    v = as_vector(s, "s")
+    ok = ~np.isnan(v)
+    v = v[ok]
+    n, dropped = int(v.size), int((~ok).sum())
+    if lrv == "nw":
+        return _mean_nw_fixed_b(v, n, dropped)
+    nu = ewc_nu(n) if n >= 1 else None
+
+    def out(mean: float, t: float, reason: str | None) -> MeanT:
+        p = math.nan if math.isnan(t) else float(two_sided_p(t, "t", nu))
+        return MeanT(
+            mean,
+            t,
+            p=p,
+            df=nu,
+            p_dist="t",
+            n=n,
+            dropped=dropped,
+            lags_used=0,
+            reason=reason,
+            lrv="ewc",
+            nu=nu,
+        )
+
+    if n < 2:
+        return out(float(v[0]) if n == 1 else math.nan, math.nan, "too_few_observations")
+    mean = float(v.mean())
+    lrv_value = ewc_lrv(v - mean, nu)
+    if lrv_value <= 1e-24 * max(1.0, mean * mean):
+        return out(mean, math.nan, "zero_variance")
+    return out(mean, mean / math.sqrt(lrv_value / n), None)
+
+
+def _mean_nw_fixed_b(v, n, dropped) -> MeanT:
+    raise QuantLabError("lrv_not_ready", "lrv='nw' (fixed-b Newey-West) is not implemented yet")
 
 
 def newey_west_mean(s, lags: int = 6, *, p_dist: str = "t") -> MeanT:
