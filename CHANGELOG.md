@@ -117,7 +117,7 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   `booked_entity_returns`, `next_period_returns`, `StatisticSeries`, `RegisteredInference`): the series whose
   mean is the registered quantity (excess return; Dimson alpha residual with one lag; active return; rank IC
   per decision on first-release booked returns, a name's window starting at its first print after the fill and
-  ending at the delisting return when it is delisted; the Amihud-Hurvich z series on one entity), dated at aware
+  taking the delisting return once, in the window of the delisting; the Amihud-Hurvich z series on one entity), dated at aware
   UTC instants, with what was dropped counted; its EWC, Dimson or Amihud-Hurvich t in the registered direction
   and threshold, `not_enough_data` below 20 observations; beta and correlation to the benchmark. A complete
   top-level run carries `BacktestResult.statistic` and, when a benchmark is declared, `BacktestResult.benchmark`

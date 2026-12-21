@@ -585,7 +585,8 @@ class _Windows:
     names: list[str]
     spans_fill: np.ndarray  # bool: a growth from before f_d left out of the window
     delisted: np.ndarray  # bool: the window ends in the policy's delisting return
-    partial: np.ndarray  # bool: prints stop inside the window, no delisting: NaN
+    partial: np.ndarray  # bool: prints stop inside the window, no delisting in the run: NaN
+    after: np.ndarray  # bool: the name was delisted at or before f_d: NaN
 
 
 def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
@@ -595,7 +596,7 @@ def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
     f = _fill_sessions(real, calendar)
     shape = (len(f), len(bk.names))
     out = np.full(shape, np.nan)
-    spans, dl, partial = np.zeros(shape, bool), np.zeros(shape, bool), np.zeros(shape, bool)
+    spans, dl, partial, after = (np.zeros(shape, bool) for _ in range(4))
     for k, fd in enumerate(f):
         lo = int(np.searchsorted(sessions, fd, side="right"))
         last_day = _day(sessions[-1]) if len(sessions) else _day(fd)
@@ -615,15 +616,16 @@ def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
         base[seen] = np.nanprod(g[:, seen], axis=0)
         out[k, seen] = base[seen] - 1.0
         start = _day(fd)
+        # the exit is booked once, in the window whose interval holds the delisting close; an earlier window in
+        # which prints stop keeps its booked growths; a later one has no return
         gone_here = (bk.delisted > start) & (bk.delisted <= end)
-        stops = (bk.last_print < end) & ~gone_here
-        gone_later = stops & (bk.delisted != _NO_PREV) & (bk.delisted > end)
-        use = gone_here | gone_later
-        out[k, use] = base[use] * xr - 1.0
-        dl[k] = use
-        partial[k] = stops & (bk.delisted == _NO_PREV)
+        out[k, gone_here] = base[gone_here] * xr - 1.0
+        dl[k] = gone_here
+        after[k] = bk.delisted <= start
+        out[k, after[k]] = np.nan
+        partial[k] = (bk.last_print < end) & (bk.delisted == _NO_PREV)
         out[k, partial[k]] = np.nan
-    return _Windows(out, bk.names, spans, dl, partial)
+    return _Windows(out, bk.names, spans, dl, partial, after)
 
 
 def next_period_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
@@ -631,15 +633,16 @@ def next_period_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     sessions after decision d's first tradable session ``f_d`` (where its orders fill, at the close) up to and
     including ``f_{d+1}``; the last decision runs to the run's last session. A name's window starts at its first
     print on or after ``f_d``, as a fill does: a mark's growth from a session before ``f_d`` (a name stale at
-    the fill) is left out (``attrs["return_spans_fill"]``). A name the delisting policy delists for good in the
-    window, or whose prints stop in it and which is delisted later in the run, ends the window at the policy's
-    long delisting return compounded with what was booked before (``attrs["delisted"]``); one whose prints stop
-    with no delisting in the run is NaN (``attrs["partial_window"]``). NaN where nothing is booked."""
+    the fill) is left out (``attrs["return_spans_fill"]``). The policy's long delisting return is booked once
+    per name, as the strategy books it: in the window whose interval holds the delisting close, compounded with
+    what was booked there (``attrs["delisted"]``). An earlier window in which the prints stop keeps its booked
+    growths; a later window is NaN (``attrs["after_delisting"]``). A name whose prints stop with no delisting in
+    the run is NaN (``attrs["partial_window"]``). NaN where nothing is booked."""
     w = _windows(real, _calendar(real, calendar))
     idx = pd.Index([d.index for d in real.decisions], name="decision")
     df = pd.DataFrame(w.returns, index=idx, columns=list(w.names))
     df.attrs.update(return_spans_fill=int(w.spans_fill.sum()), delisted=int(w.delisted.sum()),
-                    partial_window=int(w.partial.sum()))  # fmt: skip
+                    partial_window=int(w.partial.sum()), after_delisting=int(w.after.sum()))  # fmt: skip
     return df
 
 
@@ -773,7 +776,8 @@ def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
         dropped["score_missing"] = int(D - (k1 - k0 + 1))
     xs, ys = x[k0 : k1 + 1], R[k0:k1]
     if j is not None:
-        for code, mask in (("return_spans_fill", w.spans_fill), ("ic_partial_window", w.partial)):
+        for code, mask in (("return_spans_fill", w.spans_fill), ("ic_partial_window", w.partial),
+                           ("ic_after_delisting", w.after)):  # fmt: skip
             n = int(mask[k0:k1, j].sum())
             if n:
                 dropped[code] = n
@@ -819,6 +823,9 @@ def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar)
             j = cols.get(e)
             if j is not None and w.spans_fill[k, j]:
                 drop("return_spans_fill")
+            if j is not None and w.after[k, j]:
+                drop("ic_after_delisting")
+                continue
             if j is not None and w.partial[k, j]:
                 drop("ic_partial_window")
                 continue

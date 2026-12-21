@@ -191,7 +191,7 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   last decision's window ends with the run, not at a next fill, and is dropped (`ic_last_window`). A name stale at
   the fill, delisted, or whose prints stop in the window is read as in
   [BACKTEST.md](BACKTEST.md#the-registered-statistic) (`return_spans_fill`, `meta["ic_delisted_names"]`,
-  `ic_partial_window`). Nothing is filled with zero.
+  `ic_after_delisting`, `ic_partial_window`). Nothing is filled with zero.
 - **Compaction before EWC.** The EWC t runs on the series as kept: the dropped dates are removed, not filled, so
   neighbouring observations of the kept series may be further apart in time than one period. The long-run
   variance treats them as consecutive [OURS]; a series with many holes is better read with its `dropped` counts.

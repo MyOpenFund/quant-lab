@@ -497,11 +497,12 @@ what follows is how they read the run.
   - a name's window starts at its first print on or after `f_d`, as a fill does: a mark's growth from a session
     before `f_d` (a name stale at the fill, whose catch-up print carries a move from before it) is left out
     (`return_spans_fill`);
-  - a name the delisting policy delists for good in the window (its `stale_sessions` rule, whether held or
-    not, with prints never resuming), or whose prints stop in the window and which is delisted later in the run,
-    ends the window at the policy's long delisting return (−30 % by default) compounded with what was booked
-    before, the number the strategy books on a long; each decision that scored it gets that exit
-    (`ic_delisted_names`, disclosed as `ic_delisting_return`);
+  - a name the delisting policy delists for good (its `stale_sessions` rule, whether held or not, with prints
+    never resuming) takes the policy's long delisting return (−30 % by default) once, as the strategy books it:
+    in the window whose interval holds the delisting close, compounded with what was booked there
+    (`ic_delisted_names`, disclosed as `ic_delisting_return`). An earlier window in which its prints stop keeps
+    its booked growths (a full window, not partial); a later decision that still scores it has no return
+    (`ic_after_delisting`);
   - a name whose prints stop in the window with no delisting in the run has no return there
     (`ic_partial_window`).
   - a halt that resumes is not a delisting: the window keeps what was booked before the halt, and the catch-up
@@ -671,7 +672,7 @@ used by the backtest commands.
 | benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
 | booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
 | next-period window | `(f_d, f_{d+1}]`, `f_d` decision d's first tradable session; the last decision to the run's last session (dropped from the rank IC, `ic_last_window`); a growth from before `f_d` left out (`return_spans_fill`) | `inference.next_period_returns` | [OURS] |
-| delisted names in the next-period window | the policy's long delisting return compounded with what was booked, when delisted in the window or when prints stop there and it is delisted later; prints stopping with no delisting: no return (`ic_partial_window`) | `inference.next_period_returns` | [OURS] |
+| delisted names in the next-period window | the policy's long delisting return once per name, in the window holding the delisting close, compounded with what was booked there; an earlier window where prints stop keeps its growths; later windows no return (`ic_after_delisting`); prints stopping with no delisting in the run: no return (`ic_partial_window`) | `inference.next_period_returns` | [OURS] |
 | alpha series check | `registered_inference` refuses (`[bad_option]`) an alpha series whose benchmark, length or mean (beyond `1e-10 * max(1, |alpha|)`) differs from the recomputed Dimson regression | `inference.ALPHA_MATCH_TOL` | [OURS] |
 | one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
 | statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |

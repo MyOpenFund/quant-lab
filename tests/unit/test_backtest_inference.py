@@ -612,19 +612,26 @@ def _stopping_world(last_print: date, end: date = date(2024, 2, 9), resume: date
 
 def test_delisted_name_ends_at_the_delisting_return():
     """D's prints stop after Jan 11; the policy delists it at the Jan 22 close (5 sessions strictly between).
-    Decision 1's window (Jan 10, Jan 17] stops early and D is delisted later: what was booked, then -30 %;
-    decision 2's window holds the delisting: -30 %; from decision 3 D is out of the universe."""
+    The exit is booked once, as the strategy books it: in decision 2's window (Jan 17, Jan 24], which holds the
+    delisting close. Decision 1's window (Jan 10, Jan 17], where the prints stop, keeps its booked growth (a full
+    window for a name delisted later); later windows have no return for D."""
     s, res = _stopping_world(date(2024, 1, 11))
     R = next_period_returns(res, CAL)
     B = booked_entity_returns(res, CAL)
-    assert R.loc[1, "D"] == pytest.approx((1.0 + B.loc[date(2024, 1, 11), "D"]) * 0.7 - 1.0, rel=1e-12)
-    assert R.loc[2, "D"] == pytest.approx(-0.3, rel=1e-12) and np.isnan(R.loc[3, "D"])
-    assert R.attrs["delisted"] == 2
+    assert R.loc[1, "D"] == pytest.approx(B.loc[date(2024, 1, 11), "D"], rel=1e-12)
+    assert R.loc[2, "D"] == pytest.approx(-0.3, rel=1e-12)
+    assert np.isnan(R.loc[3:, "D"]).all()
+    assert (R.drop(columns="D") > -0.1).all().all()  # the exit appears in exactly one window
+    assert R.attrs["delisted"] == 1 and R.attrs["partial_window"] == 0
+    assert R.attrs["after_delisting"] == len(res.decisions) - 3
     st = res.statistic
-    assert st.meta["ic_delisted_names"] == 2
+    assert st.meta["ic_delisted_names"] == 1
+    assert (
+        "ic_after_delisting" not in st.dropped and "ic_partial_window" not in st.dropped
+    )  # D unscored later
     assert "ic_delisting_return" in [d.code for d in res.disclosures]
     assert "ic_delisting_return" in [d.code for d in registered_inference(s, res, st).disclosures]
-    assert st.values[1] == pytest.approx(spearmanr([1, 2, 3, 4], R.loc[1].to_numpy())[0], abs=1e-12)
+    assert st.values[2] == pytest.approx(spearmanr([1, 2, 3, 4], R.loc[2].to_numpy())[0], abs=1e-12)
 
 
 def test_prints_stopping_without_delisting_is_a_partial_window():
