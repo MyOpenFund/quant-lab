@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 import numpy as np
 import pytest
 
 from backtest_world import World, close_at
-from quant_lab.backtest import benchmark_run, benchmark_sheet, lookahead_test, run_backtest, sheet_hash
+from quant_lab.backtest import (
+    benchmark_run,
+    benchmark_session_flags,
+    benchmark_sheet,
+    lookahead_test,
+    run_backtest,
+    sheet_hash,
+)
+from quant_lab.backtest.engine import RunOptions
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 
@@ -32,25 +40,29 @@ def _growth(d: date) -> float:
     return 1.0 if d.weekday() == 2 else G
 
 
-def world(*, bench="SPX", others=(), history=True, skip=(), kind="index") -> World:
-    """Strategy names A and B (flat closes); the benchmark ``bench`` with history from December (unless
-    ``history`` is off), growing ``G`` a session except on Wednesdays; ``others`` share its series; the
-    sessions in ``skip`` have no benchmark print."""
-    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
-    days = (list(HIST) if history else []) + list(DAYS)
-    for d in days:
+def world(
+    *, bench="SPX", others=(), history=True, skip=(), kind="index", days=DAYS, lag=None, since=None
+) -> World:
+    """Strategy names A and B (flat closes) over ``days``; the benchmark ``bench`` with history from December
+    (unless ``history`` is off), growing ``G`` a session except on Wednesdays; ``others`` share its series; the
+    sessions in ``skip``, and before ``since``, have no benchmark print; ``lag`` delays every benchmark
+    ``known_at`` after its close."""
+    w = World(("A", "B"), start=days[0], end=days[-1])
+    sessions = (list(HIST) if history else []) + list(days)
+    for d in sessions:
         for e in ("A", "B"):
             w.price(e, d, 100.0)
     for e in (bench, *others):
         lv = 100.0
-        for d in days:
-            lv *= _growth(d) if d >= DAYS[0] else 1.0
-            if e == bench and d in skip:
+        for d in sessions:
+            lv *= _growth(d) if d >= days[0] else 1.0
+            if e == bench and (d in skip or (since is not None and d < since)):
                 continue
+            k = close_at(d) + lag if lag is not None else None
             if kind == "index":
-                w.level(e, d, lv)
+                w.level(e, d, lv, known=k, observed=close_at(d))
             else:
-                w.ret(e, d, (_growth(d) - 1.0) if d >= DAYS[0] else 0.0)
+                w.ret(e, d, (_growth(d) - 1.0) if d >= days[0] else 0.0, known=k, observed=close_at(d))
     return w
 
 
@@ -82,7 +94,7 @@ def ret_on(res, d: date) -> float:
 # --- the derived sheet ---------------------------------------------------------------------------------------
 
 
-def test_benchmark_sheet_is_the_decision_10_sheet():
+def test_benchmark_sheet_is_the_derived_sheet():
     w = world()
     s = sheet(w)
     b = benchmark_sheet(s)
@@ -274,7 +286,7 @@ def test_benchmark_run_is_point_in_time():
     )
     s = sheet(w)
     b = benchmark_run(s, w.catalog())
-    rep = lookahead_test(benchmark_sheet(s), w.catalog(), b, k=len(b.decisions))
+    rep = lookahead_test(b.result_inputs["sheet"], w.catalog(), b, k=len(b.decisions))
     assert rep.status == "passed", rep.failures
     assert len(rep.tested) == len(b.decisions)
 
@@ -300,3 +312,166 @@ def test_benchmark_run_records_nothing(tmp_path, monkeypatch):
     s = sheet(w, evaluation={"lookahead_check": "on"})
     b = benchmark_run(s, w.catalog())
     assert b.lookahead.status == "not_run" and list(tmp_path.iterdir()) == []
+
+
+# --- review fixes: never held, held late, the session flags, return gaps, timing ----------------------------
+
+LONG = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 6, 28))
+MONTHLY = {"monthly": "last"}
+
+
+def _sessions_to(d: date) -> int:
+    return len(CAL.sessions_in_range(LONG[0], d))
+
+
+def test_benchmark_never_held_refused():
+    """Benchmark rows dated only after period.end: visible, never booked, never held."""
+    w = world()
+    w.rows = [r for r in w.rows if r["series_id"] != "level"]
+    for d in CAL.sessions_in_range(date(2024, 4, 1), date(2024, 4, 30)):
+        w.level("SPX", d, 100.0)
+    with pytest.raises(QuantLabError, match="benchmark_never_held"):
+        benchmark_run(sheet(w), w.catalog())
+
+
+def test_benchmark_late_start_counts_uninvested_sessions():
+    """First known 2024-04-15, monthly decisions: first held at the fill after the April decision."""
+    w = world(days=LONG, history=False, since=date(2024, 4, 15))
+    b = benchmark_run(sheet(w, schedule=MONTHLY), w.catalog())
+    f = benchmark_session_flags(b)
+    assert f.first_fill == date(2024, 5, 1)
+    assert b.counters["benchmark_uninvested_sessions"] == _sessions_to(date(2024, 5, 1)) == len(f.uninvested)
+    held_late = next(x for x in b.disclosures if x.code == "benchmark_held_late")
+    assert held_late.count == _sessions_to(date(2024, 5, 1))
+    assert f.stale == () and f.catch_up == ()
+
+
+def test_benchmark_order_cancelled_stale_after_decision_0():
+    """A six-session gap right after decision 0 (Jan 31): its order is cancelled stale (nothing held, so no
+    delisting); the benchmark is first held after the February decision."""
+    i = LONG.index(date(2024, 1, 31))
+    gap = tuple(LONG[i + 1 : i + 7])
+    w = world(days=LONG, skip=gap)
+    b = benchmark_run(sheet(w, schedule=MONTHLY), w.catalog())
+    f = benchmark_session_flags(b)
+    assert b.counters.get("cancelled_stale") == 1 and b.counters.get("delistings", 0) == 0
+    assert f.first_fill == date(2024, 3, 1)
+    assert b.counters["benchmark_uninvested_sessions"] == _sessions_to(date(2024, 3, 1))
+    assert "benchmark_held_late" in codes(b.disclosures)
+    assert f.stale == gap and f.catch_up == (LONG[i + 7],)
+
+
+def test_benchmark_on_time_start_is_not_held_late():
+    w = world()
+    b = benchmark_run(sheet(w), w.catalog())
+    f = benchmark_session_flags(b)
+    assert f.first_fill == date(2024, 1, 3)  # the first Tuesday is Jan 2: its order fills on Jan 3
+    assert b.counters["benchmark_uninvested_sessions"] == 2
+    assert "benchmark_held_late" not in codes(b.disclosures)
+
+
+def test_benchmark_session_flags_name_the_gap_and_its_catch_up():
+    gap = _gap(3)
+    w = world(skip=gap)
+    b = benchmark_run(sheet(w), w.catalog())
+    f = benchmark_session_flags(b)
+    assert f.stale == gap == (date(2024, 2, 7), date(2024, 2, 8), date(2024, 2, 9))
+    assert f.catch_up == (date(2024, 2, 12),)
+    carried = float(np.prod([_growth(d) for d in (*gap, date(2024, 2, 12))]))
+    assert ret_on(b, date(2024, 2, 12)) == pytest.approx(carried - 1.0, rel=1e-9)
+    assert b.counters["benchmark_stale_sessions"] == len(f.stale)
+
+
+def _return_sheet(w):
+    kinds = {
+        "stock": KINDS["stock"],
+        "tr": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"},
+    }
+    return sheet(w, kinds=kinds, bench={"instrument": "tr", "entity": "SPX"})
+
+
+def test_benchmark_return_gap_refused():
+    """A return never received is a move lost: the total return would be wrong."""
+    w = world(kind="return", skip=_gap(2))
+    with pytest.raises(QuantLabError, match=r"benchmark_return_gap.*2 session"):
+        benchmark_run(_return_sheet(w), w.catalog())
+
+
+def test_benchmark_late_return_counts_as_booked():
+    gap = _gap(2)
+    w = world(kind="return", skip=gap)
+    w.ret("SPX", gap[1], _growth(gap[1]) - 1.0, known=close_at(date(2024, 2, 20)), observed=close_at(gap[1]))
+    with pytest.raises(QuantLabError, match=r"benchmark_return_gap.*1 session"):  # one session filled late
+        benchmark_run(_return_sheet(w), w.catalog())
+    w.ret("SPX", gap[0], _growth(gap[0]) - 1.0, known=close_at(date(2024, 2, 20)), observed=close_at(gap[0]))
+    b = benchmark_run(_return_sheet(w), w.catalog())
+    assert b.counters["late_returns"] == 2 and b.counters["benchmark_stale_sessions"] == 0
+    ff = first_fill(b)
+    want = float(np.prod([_growth(d) for d in DAYS if d > ff]))
+    # the late returns are booked when known, through cash until the next rebalance: close, not exact
+    assert b.equity["attribution"].iloc[-1] == pytest.approx(want, rel=1e-6)
+
+
+@pytest.mark.parametrize(("missing", "refused"), [(4, False), (5, True)])
+def test_benchmark_delisting_threshold_follows_publication_time(missing, refused):
+    """Prints known two hours after their close: at a close the newest booked mark is the previous session's,
+    so stale_sessions (5) missing prints already reach the stale check."""
+    w = world(skip=_gap(missing), lag=timedelta(hours=2))
+    if refused:
+        with pytest.raises(QuantLabError, match="benchmark_delisted"):
+            benchmark_run(sheet(w), w.catalog())
+    else:
+        b = benchmark_run(sheet(w), w.catalog())
+        assert b.counters["benchmark_stale_sessions"] == missing
+
+
+def test_benchmark_close_to_buy_and_hold_on_a_random_path():
+    """Default cash terms (financing spread 50 bp, no rate), 1 % daily volatility, weekly decisions: the order
+    sized at the decision's level fills at the next close, so the weight drifts from 1 by that session's move and
+    the run rebalances; [OURS] tolerance: within 10 bp a session and 20 bp over the run of the index after the
+    first fill (measured at most 5.1 and 7.1 bp over ten seeds)."""
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+        lv, g = 100.0, {}
+        for d in list(HIST) + list(DAYS):
+            for e in ("A", "B"):
+                w.price(e, d, 100.0)
+            g[d] = float(np.exp(rng.normal(0.0, 0.01))) if d >= DAYS[0] else 1.0
+            lv *= g[d]
+            w.level("SPX", d, lv)
+        b = benchmark_run(sheet(w, cash={}), w.catalog())
+        assert sum(rec.cash_legs["costs"] for rec in b.intervals) == 0.0
+        ff = first_fill(b)
+        eq = b.equity[b.equity["session"] > ff]
+        r = eq["attribution_return"].to_numpy()
+        ix = np.array([g[d] - 1.0 for d in eq["session"]])
+        assert np.abs(r - ix).max() < 10e-4
+        assert abs(np.prod(1 + r) / np.prod(1 + ix) - 1.0) < 20e-4
+
+
+def test_benchmark_gap_after_the_last_decision():
+    """The last two sessions (after the last decision, booked in the final window) without a print."""
+    w = world(skip=tuple(DAYS[-2:]))
+    b = benchmark_run(sheet(w), w.catalog())
+    f = benchmark_session_flags(b)
+    assert f.stale == tuple(DAYS[-2:]) and f.catch_up == ()
+
+
+def test_benchmark_first_known_is_read_at_as_of():
+    """A row known after period.as_of does not move the selection earlier."""
+    w = world(history=False)
+    w.level("SPX", HIST[0], 100.0, known=datetime(2030, 6, 1, tzinfo=CAL.tz), observed=close_at(HIST[0]))
+    s = sheet(w)
+    b = benchmark_run(s, w.catalog())
+    assert b.result_inputs["sheet"].universe.static.selected_at == close_at(DAYS[0])
+    assert benchmark_sheet(s, w.catalog()).universe.static.selected_at == close_at(DAYS[0])
+    assert "survivorship_static" in codes(b.disclosures)
+
+
+def test_benchmark_refuses_a_partial_real_run():
+    w = world()
+    s = sheet(w)
+    cut = run_backtest(s, w.catalog(), options=RunOptions(stop_after=3))
+    with pytest.raises(QuantLabError, match="bad_option"):
+        benchmark_run(s, w.catalog(), real=cut)

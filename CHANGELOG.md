@@ -107,11 +107,12 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   `[benchmark_misplaced]` beside one) are new. Seed streams `RELABEL_STREAM` (3) and `DRYRUN_STREAM` (4).
   **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): 0.2.0 is unreleased,
   so no hash was published.
-- **Benchmark run** (`benchmark_run`, `benchmark_sheet`): the sheet's benchmark run through the engine alone
-  in its class at zero cost, held long at gross 1, so it is booked first release as the strategy is;
-  `[benchmark_missing]`, `[benchmark_absent]`, `[benchmark_delisted]` (a print gap reaching the stale check
-  would book the delisting return), and the sessions without a booked print counted and disclosed
-  (`benchmark_stale_sessions`).
+- **Benchmark run** (`benchmark_run`, `benchmark_sheet`, `benchmark_session_flags`): the sheet's benchmark
+  run through the engine alone in its class at zero cost, held long at gross 1, so it is booked first release
+  as the strategy is; `[benchmark_missing]`, `[benchmark_absent]`, `[benchmark_delisted]` (a print gap reaching
+  the stale check would book the delisting return), `[benchmark_never_held]`, `[benchmark_return_gap]`; the
+  stale, catch-up and uninvested sessions and the first fill given per session, counted and disclosed
+  (`benchmark_stale_sessions`, `benchmark_held_late`).
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

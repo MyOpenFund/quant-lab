@@ -8,7 +8,12 @@ from __future__ import annotations
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
-from quant_lab.backtest.inference import benchmark_run, benchmark_sheet
+from quant_lab.backtest.inference import (
+    BenchmarkSessions,
+    benchmark_run,
+    benchmark_session_flags,
+    benchmark_sheet,
+)
 from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
 from quant_lab.backtest.journal import (
     JOURNAL_SCHEMA,
@@ -63,6 +68,7 @@ __all__ = [
     "STRATEGY_RESULT_SCHEMA",
     "STRATEGY_SCHEMA",
     "BacktestResult",
+    "BenchmarkSessions",
     "CheckItem",
     "DecisionContext",
     "InputServices",
@@ -87,6 +93,7 @@ __all__ = [
     "StrategyResult",
     "StrategySheet",
     "benchmark_run",
+    "benchmark_session_flags",
     "benchmark_sheet",
     "booking_hash",
     "build_model",

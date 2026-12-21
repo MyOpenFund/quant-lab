@@ -421,33 +421,54 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
 of the benchmark itself (`benchmark_run(sheet, catalog, real=None)`), so the benchmark is booked as the
 strategy is: first release (a late print or a correction is booked when it becomes known, never back-filled),
 the sheet's cash and the same fills. The benchmark is `hypothesis.benchmark`, else `evaluation.benchmark`
-(`[benchmark_missing]` without either). `benchmark_sheet(sheet)` derives the run's sheet:
+(`[benchmark_missing]` without either). `benchmark_sheet(sheet, catalog=None)` derives the run's sheet:
 
 - its instrument class alone, restricted to the benchmark entity (`entities: [<benchmark>]`), at `cost_bp: 0`;
   the strategy's other classes and names are not read, and the benchmark need not be in the strategy's universe;
 - a static universe of that entity, `selected_at` midnight of `period.start` on the schedule's calendar, and
-  `min_size` 1;
-- the `constant` model, the `score` rule, long only at gross 1: fully invested from the first fill;
+  `min_size` 1. With `catalog`, a benchmark whose first price known at `period.as_of` is later is selected at
+  that price instead, and the engine discloses `survivorship_static`; `benchmark_run` runs this sheet, which is
+  its `result_inputs["sheet"]`;
+- the `constant` model and the `score` rule, long only at gross 1, so each decision sizes a weight of 1 at the
+  decision's level. The order fills at the next close, so between decisions the weight drifts from 1 by the
+  move from the decision to the fill, and a negative cash balance pays the financing spread: the series is close
+  to buy-and-hold, not equal (within 10 bp a session and 20 bp over a run at 1 % daily volatility in the tests);
 - no hypothesis and no look-ahead test; period, sources, schedule, cash, execution, seed and the delisting
   policy are the sheet's own.
 
-Refusals and disclosures:
+Refusals:
 
 - `[benchmark_absent]`: the benchmark entity has no price row (close, level or return) known at `period.as_of`,
   or its class lists `entities` without it.
-- `[benchmark_delisted]`: the run booked a delisting. A print gap long enough for the stale check (at least
-  `stale_sessions` sessions strictly between the last print and a close: with the default 5, six missing
-  prints in a row while held) would book the delisting return as a benchmark loss.
-- `benchmark_stale_sessions`: the sessions of the period after the benchmark's first booked print that were
-  never booked as a print of their own (a shorter gap, or a print first released after the next one), counted
-  in `counters["benchmark_stale_sessions"]` and disclosed when there are any. There the benchmark earns 0 and
-  the next print carries the move.
-- A benchmark with no price known before `period.start` is selected at its first known price instead, and the
-  engine discloses `survivorship_static`.
+- `[benchmark_delisted]`: the run booked a delisting. The stale check runs at each close on the marks booked by
+  then, so the length of gap that delists depends on when prints become known: at least `stale_sessions`
+  sessions strictly between the newest booked print and a close. With prints known at their close and the
+  default 5, six missing prints in a row while held; with prints known after their close (before the next
+  one), five.
+- `[benchmark_never_held]`: no order filled in the period (for example, every benchmark row is dated after
+  `period.end`).
+- `[benchmark_return_gap]`: a `return` class benchmark with a stale session (below). The next return carries only
+  its own session, so a return never received is a move lost and the total return would be wrong. A late
+  return booked for that session counts as received.
 
-With `real` (the strategy run it serves), a run of another sheet is `[bad_option]` and a run on other data
-`[data_mismatch]`. The benchmark run is an internal rerun: it writes nothing and runs no look-ahead test. On
-the performance world (20 years, weekly, a 500-name price series holding the benchmark) it takes about 7 s.
+`benchmark_session_flags(res)` gives the sessions behind the counters (`BenchmarkSessions`):
+
+- `stale`: the sessions of the period after the benchmark's first booked print never booked as a print of
+  their own (a gap, or a print first released after the next one), or for a `return` class by a late return.
+  Counted in `counters["benchmark_stale_sessions"]` and disclosed (`benchmark_stale_sessions`) when there are
+  any: there the benchmark earns 0;
+- `catch_up`: for a `price` or `index` class, the booked session right after stale sessions, whose growth
+  carries their move;
+- `first_fill`: the session of the first fill;
+- `uninvested`: the period's sessions up to and including the first fill, counted in
+  `counters["benchmark_uninvested_sessions"]`. When they run past the first session an order of decision 0 can
+  fill at (a benchmark first priced later, or an order cancelled stale), the run discloses
+  `benchmark_held_late`.
+
+With `real` (the strategy run it serves), a run of another sheet or a partial run (cut before
+`period.as_of`) is `[bad_option]` and a run on other data `[data_mismatch]`, both checked before the benchmark
+runs. The benchmark run is an internal rerun: it writes nothing and runs no look-ahead test. On the performance
+world (20 years, weekly, a 500-name price series holding the benchmark) it takes about 7 s.
 
 ## The result and the run directory
 
@@ -591,11 +612,13 @@ used by the backtest commands.
 | random-text draws that cannot run | refused (`[random_text_draws_unused]`) with `random_text: off` or no `draws`; on a model that reads no text, a `validate` warning | `sheet._evaluation_checks` | [OURS] |
 | encoder-free baseline | declared in the sheet: `{encoder_free: {measure, measure_params}}` | `EvaluationSpec.baselines` | [OURS] |
 | one-entity slope SE part | the augmented regression's OLS SE (the paper's iid assumption), or `ewc` | `EvaluationSpec.predictive_se` | Amihud and Hurvich 2004; the option from the spec |
-| benchmark without a hypothesis | `evaluation.benchmark`; beside a hypothesis refused (`[benchmark_misplaced]`), the hypothesis names its own | `EvaluationSpec.benchmark` | [OURS] |
 | benchmark run | the benchmark's class alone, restricted to it at zero cost; static universe selected at midnight of `period.start`; `constant` model, `score` rule, long only, gross 1; the sheet's period, cash, schedule, execution and delisting policy | `inference.benchmark_sheet`, `inference.BENCHMARK_MODEL` | [OURS] |
-| benchmark without history before the period | selected at its first known price (`survivorship_static` disclosed), not refused | `inference.benchmark_run` | [OURS] |
-| benchmark delisting | refused (`[benchmark_delisted]`): the sheet's `stale_sessions` and open interval apply | `inference.benchmark_run` | [OURS] |
-| benchmark stale sessions | sessions of the period after its first booked print never booked as a print, counted and disclosed | `inference.benchmark_run` | [OURS] |
+| benchmark without history before the period | selected at its first price known at `period.as_of` (`survivorship_static` disclosed), not refused | `inference.benchmark_sheet(sheet, catalog)` | [OURS] |
+| benchmark delisting | refused (`[benchmark_delisted]`): the sheet's `stale_sessions` and open interval apply, on the marks booked at each close | `inference.benchmark_run` | [OURS] |
+| benchmark never held | refused (`[benchmark_never_held]`) | `inference.benchmark_run` | [OURS] |
+| return-class benchmark gap | a session without a return (none arrives late) refused (`[benchmark_return_gap]`) | `inference.benchmark_run` | [OURS] |
+| benchmark stale and catch-up sessions | stale: sessions of the period after its first booked print never booked as a print (or a late return); catch-up: the booked session after them (price and index) | `inference.benchmark_session_flags` | [OURS] |
+| benchmark held late | disclosed when the sessions up to the first fill run past the first session decision 0's order can fill at | `inference.benchmark_run` | [OURS] |
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | evaluation edits | enter the sheet hash: a new variant | `canonical_sheet` | [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
