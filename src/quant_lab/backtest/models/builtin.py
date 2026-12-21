@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from quant_lab.backtest.models.base import ModelCard, ModelInfo, Prediction, model
@@ -74,32 +76,38 @@ class Constant(_Base):
 class Momentum(_Base):
     info = ModelInfo("momentum", "1", MomentumParams, 252, 0, ("prices",), _card("momentum"))
 
+    def __init__(self, params) -> None:
+        super().__init__(params)
+        self.info = replace(type(self).info, lookback=params.lookback)  # momentum(504) reports 504
+
     def predict(self, ctx) -> Prediction:
         p = self.params
         tr = ctx.market.total_return(ctx.universe, p.lookback + 1)
-        out = {}
-        for e in ctx.universe:
-            col = tr[e] if e in tr.columns else None
-            if col is None or len(col) < p.lookback + 1:
-                out[e] = math.nan
-                continue
-            a, b = col.iloc[-1 - p.lookback], col.iloc[-1 - p.skip]
-            out[e] = float(b / a - 1.0) if math.isfinite(a) and math.isfinite(b) and a else math.nan
-        return Prediction(out)
+        v = tr.to_numpy(dtype=float)
+        if len(v) < p.lookback + 1:
+            return Prediction(dict.fromkeys(ctx.universe, math.nan))
+        a, b = v[-1 - p.lookback], v[-1 - p.skip]
+        ok = np.isfinite(a) & np.isfinite(b) & (a != 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = np.where(ok, b / np.where(ok, a, 1.0) - 1.0, np.nan)
+        return Prediction(dict(zip(tr.columns, s.tolist(), strict=True)))
 
 
 @model
 class MovingAverage(_Base):
     info = ModelInfo("moving_average", "1", MAParams, 200, 0, ("prices",), _card("moving_average"))
 
+    def __init__(self, params) -> None:
+        super().__init__(params)
+        self.info = replace(type(self).info, lookback=params.slow)
+
     def predict(self, ctx) -> Prediction:
         p = self.params
         tr = ctx.market.total_return(ctx.universe, p.slow)
-        out = {}
-        for e in ctx.universe:
-            col = tr[e] if e in tr.columns else None
-            if col is None or len(col) < p.slow or col.isna().any():
-                out[e] = math.nan
-                continue
-            out[e] = float(col.iloc[-p.fast :].mean() / col.iloc[-p.slow :].mean() - 1.0)
-        return Prediction(out)
+        v = tr.to_numpy(dtype=float)
+        if len(v) < p.slow:
+            return Prediction(dict.fromkeys(ctx.universe, math.nan))
+        v = v[-p.slow :]
+        s = v[-p.fast :].mean(axis=0) / v.mean(axis=0) - 1.0  # a NaN anywhere in the window gives NaN
+        s = np.where(np.isfinite(s), s, np.nan)
+        return Prediction(dict(zip(tr.columns, s.tolist(), strict=True)))

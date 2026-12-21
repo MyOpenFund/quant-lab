@@ -135,3 +135,32 @@ def test_dates_before_the_calendar_start_are_clamped():
     early = reader(w, datetime(1979, 6, 1, tzinfo=UTC))[0].total_return(["A"], 5)
     assert early.empty and list(early.columns) == ["A"]
     assert math.isnan(score(w, close_at(first[3]), "momentum", {"lookback": 252, "skip": 21}))
+
+
+def test_total_return_equals_the_mark_chain_on_a_random_world():
+    rng = np.random.default_rng(11)
+    w = World(("A", "B", "C"))
+    for e in w.entities:
+        for i, d in enumerate(DAYS[:80]):
+            if rng.random() < 0.8 or i == 0:
+                w.price(e, d, 50 * float(np.exp(rng.normal(0, 0.05))))
+            if rng.random() < 0.05:
+                w.split(e, d, float(rng.choice([2.0, 0.5, 3.0])), known=close_at(DAYS[0]))
+            if rng.random() < 0.08:
+                w.dividend(e, d, float(rng.uniform(0.1, 1.0)), known=close_at(DAYS[0]))
+    t = close_at(DAYS[79])
+    mr, book, view = reader(w, t)
+    tr = mr.total_return(list(w.entities), 50)
+    level = {e: {} for e in w.entities}
+    for ev in MarkTracker(book).advance(view, None):
+        if isinstance(ev, NewMark):
+            prev = level[ev.entity][ev.prev_session]
+            level[ev.entity][ev.session] = prev * ev.growth
+        elif type(ev).__name__ == "FirstMark":
+            level[ev.entity][ev.session] = 1.0
+    for e in w.entities:
+        marks = sorted(level[e])
+        carried = [level[e][max(m for m in marks if m <= s)] for s in tr.index]
+        np.testing.assert_allclose(
+            tr[e].to_numpy() / tr[e].iloc[0], np.array(carried) / carried[0], rtol=1e-12
+        )

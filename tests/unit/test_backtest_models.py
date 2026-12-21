@@ -122,3 +122,11 @@ def test_model_code_version_of_a_non_installed_model():
 
     v = model_code_version(LocalModel(P()))
     assert v["distribution"] is None and len(v["source_sha256"]) == 64
+
+
+def test_info_lookback_follows_the_params():
+    assert build_model("momentum", "1", {"lookback": 504, "skip": 21}).info.lookback == 504
+    assert build_model("moving_average", "1", {"fast": 10, "slow": 120}).info.lookback == 120
+    from quant_lab.backtest.models.builtin import Momentum
+
+    assert Momentum.info.lookback == 252  # the class declaration keeps the defaults

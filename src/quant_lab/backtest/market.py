@@ -58,11 +58,24 @@ class MarketReader:
         return sessions[-k:]
 
     def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float) -> np.ndarray:
+        """sessions x ents values of one series (``fill`` where a cell has no visible row)."""
+        out = np.full((len(idx), len(ents)), fill)
         if sid is None:
-            return np.full((len(idx), len(ents)), fill)
+            return out
         p = self.view.panel(source, sid, entities=ents, start=idx[0], end=idx[-1])
-        a = p.reindex(index=idx, columns=ents).to_numpy(dtype=float)
-        return a if np.isnan(fill) else np.where(np.isnan(a), fill, a)
+        if p.size == 0:
+            return out
+        v = p.to_numpy(dtype=float)
+        ri = idx.get_indexer(p.index)
+        ci = np.arange(len(ents)) if list(p.columns) == ents else pd.Index(ents).get_indexer(p.columns)
+        if v.shape == out.shape and (ri == np.arange(len(idx))).all() and (ci == np.arange(len(ents))).all():
+            out = v.copy()
+        else:
+            rk, ck = ri >= 0, ci >= 0
+            out[np.ix_(ri[rk], ci[ck])] = v[np.ix_(rk, ck)]
+        if not np.isnan(fill):
+            out[np.isnan(out)] = fill
+        return out
 
     def _class_growth(self, spec, ents: list[str], idx: pd.Index) -> tuple[np.ndarray, np.ndarray]:
         """Per-session growth (1.0 where no print, or at the first print) and the has-a-print mask."""
@@ -79,22 +92,29 @@ class MarketReader:
         prev = np.full_like(last, -1)
         prev[1:] = last[:-1]  # the previous print strictly before each session
         ok = has & (prev >= 0)
-        m = np.where(prev >= 0, prev, 0)
-        pm = np.take_along_axis(p, m, axis=0)
+        flat = np.where(prev >= 0, prev, 0) * p.shape[1] + np.arange(p.shape[1])
+
+        def at_m(a: np.ndarray) -> np.ndarray:  # a at the previous print of each cell
+            return a.ravel()[flat]
+
+        pm = at_m(p)
         if spec.kind == "index":
             g = p / pm
         else:
             k = self._grid(spec.source, spec.splits, ents, idx, 1.0)
             d = self._grid(spec.source, spec.dividends, ents, idx, 0.0)
-            c = np.cumprod(k, axis=0)  # F(m, x) = c[x] / c[m]
-            cm = np.take_along_axis(c, m, axis=0)
-            if spec.dividend_basis == "post_split":
-                cd = np.cumsum(d * c, axis=0)
-                div = (cd - np.take_along_axis(cd, m, axis=0)) / cm
-            else:
-                sd = np.cumsum(d, axis=0)
-                div = sd - np.take_along_axis(sd, m, axis=0)
-            g = (p * (c / cm) + div) / pm
+            splits = bool((k != 1.0).any())
+            c = np.cumprod(k, axis=0) if splits else None  # F(m, x) = c[x] / c[m]
+            cm = at_m(c) if splits else None
+            g = p * (c / cm) if splits else p.copy()
+            if (d != 0.0).any():
+                if spec.dividend_basis == "post_split" and splits:
+                    cd = np.cumsum(d * c, axis=0)
+                    g += (cd - at_m(cd)) / cm
+                else:
+                    sd = np.cumsum(d, axis=0)
+                    g += sd - at_m(sd)
+            g /= pm
         return np.where(ok, g, 1.0), has
 
     def total_return(self, entities, n_sessions: int) -> pd.DataFrame:
@@ -118,11 +138,12 @@ class MarketReader:
             g, has = self._class_growth(self.book.classes[c], ents, idx)
             tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
             values[:, [pos[e] for e in ents]] = tr
+        out = values[-n:]
         b = len(read) - n - 1
         if b >= 0:
             base = values[b]
-            values = np.where(np.isfinite(base), values / np.where(np.isfinite(base), base, 1.0), values)
-        out = values[-n:][:, [pos[e] for e in entities]]
+            out = out / np.where(np.isfinite(base), base, 1.0)
+        out = out[:, [pos[e] for e in entities]]
         return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
 
     def _guess_class(self, e: str) -> str | None:
