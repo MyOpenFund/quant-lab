@@ -46,7 +46,8 @@ the standard normal [OURS]. ``p`` is two-sided, ``p_one_sided["greater"] = 1 - P
 ``rho_c >= 1`` [OURS].
 
 ``ah_statistic_series(y, x)`` is the per-period series ``z_t = xt_{t-1} y_t / mean(xt^2)``, ``xt`` the lagged
-score residualised on ``(1, v_c_t)``; by Frisch-Waugh ``mean(z) = beta_c``. All NaN when ``zero_variance``.
+score residualised on ``(1, v_c_t)``; by Frisch-Waugh ``mean(z) = beta_c``. All NaN when ``zero_variance``
+or with fewer than 3 pairs.
 """
 
 from __future__ import annotations
@@ -140,6 +141,8 @@ def _ar_steps(xv: np.ndarray) -> _Steps | None:
     """Steps 1-3 on demeaned columns, so the result does not depend on the score's level; ``None`` when the
     lagged score is constant."""
     n = xv.size - 1
+    if n <= 2:  # Var(rho_hat) has n - 2 degrees of freedom
+        return None
     x_lag, x_cur = xv[:-1], xv[1:]
     if is_constant(x_lag, float(np.max(np.abs(x_lag)))):
         return None

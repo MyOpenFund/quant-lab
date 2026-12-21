@@ -22,6 +22,7 @@ from quant_lab.backtest.inference import (
     booked_entity_returns,
     next_period_returns,
     registered_inference,
+    series_disclosures,
     statistic_series,
 )
 from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
@@ -137,6 +138,7 @@ __all__ = [
     "reference_growths",
     "registered_inference",
     "run_backtest",
+    "series_disclosures",
     "sheet_hash",
     "statistic_series",
     "stratified_cuts",

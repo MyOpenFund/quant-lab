@@ -673,12 +673,13 @@ def _run(
 
         res.lookahead = LookaheadReport.not_run(len(decisions_run))
     if opts.statistic and opts.stop_after is None and opts.stop_at is None:
-        from quant_lab.backtest.inference import benchmark_run, statistic_series
+        from quant_lab.backtest.inference import benchmark_run, series_disclosures, statistic_series
 
         h = sheet.hypothesis
         if (h is not None and h.benchmark is not None) or sheet.evaluation.benchmark is not None:
             res.benchmark = benchmark_run(sheet, catalog, real=res)
         res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
+        res.disclosures.extend(series_disclosures(res.statistic))
     return res
 
 

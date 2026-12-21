@@ -480,19 +480,32 @@ benchmark run and every other internal rerun pass it. The series and its analyti
 what follows is how they read the run.
 
 - **Dates** are aware UTC instants: a session's close for session series (excess return, alpha, active
-  return), a decision's instant for decision series (rank IC, the one-entity series).
+  return), a decision's instant for decision series (rank IC, the one-entity series). A date labels the
+  observation; it is not when the value became known (an IC dated t_d needs the returns up to the next fill).
 - **Booked entity returns** (`booked_entity_returns(real, calendar=None)`): for each session of the run and
   each entity of its event stream, the product of the growths the run booked for the entity and placed on that
   session, minus 1, NaN where nothing is booked. They are the run's first-release growths, placed as the
   attribution curve places their P&L: a mark's growth on its session, a mark correction on the corrected mark's
   session, a late action or a late return on its own session as the factor `1 + delta / (L(b) / L(a))` of its
   segment (the ledger's level adjustment). A revision of an older session or a late first print is never
-  booked, so never used. The factors are booked whether or not the run held the entity [OURS]; a delisting
-  return is a position's exit, not the entity's return, and is not included.
+  booked, so never used. The factors are booked whether or not the run held the entity [OURS]; the delisting
+  return is not a growth and is applied by the next-period returns.
 - **Next-period returns** (`next_period_returns(real, calendar=None)`): decision d's orders fill at the close of
   its first tradable session `f_d`, after that session's growth, so its holding earns the sessions in
   `(f_d, f_{d+1}]`; the last decision runs to the run's last session. Compounded booked entity returns, NaN when
-  nothing is booked in the window.
+  nothing is booked in the window. [OURS] rules:
+  - a name's window starts at its first print on or after `f_d`, as a fill does: a mark's growth from a session
+    before `f_d` (a name stale at the fill, whose catch-up print carries a move from before it) is left out
+    (`return_spans_fill`);
+  - a name the delisting policy delists for good in the window (its `stale_sessions` rule, whether held or
+    not, with prints never resuming), or whose prints stop in the window and which is delisted later in the run,
+    ends the window at the policy's long delisting return (−30 % by default) compounded with what was booked
+    before, the number the strategy books on a long; each decision that scored it gets that exit
+    (`ic_delisted_names`, disclosed as `ic_delisting_return`);
+  - a name whose prints stop in the window with no delisting in the run has no return there
+    (`ic_partial_window`).
+  - a halt that resumes is not a delisting: the window keeps what was booked before the halt, and the catch-up
+    growth, which spans the next fill, is left out of the next window.
 - **Benchmark pairing.** Alpha, active return and `benchmark_risk` read the strategy and the benchmark run on
   their common sessions. The benchmark's uninvested sessions (up to and including its first fill) are dropped
   (`benchmark_uninvested`). Its stale sessions (no booked print: it earned 0) are not observations of their
@@ -500,7 +513,8 @@ what follows is how they read the run.
   move, and the strategy's return is compounded over the same sessions, so both sides cover the same stretch
   [OURS; dropping the stale sessions alone would pair a multi-session benchmark move with a one-session
   strategy return]. Stale sessions at the end, with no catch-up, are dropped. `meta["benchmark_merged_sessions"]`
-  counts the merged sessions.
+  counts the merged sessions. A merged observation covers several sessions: the series has fewer observations
+  than sessions, and they are not of equal length, which the EWC t treats as ordinary observations.
 
 ## The result and the run directory
 
@@ -656,7 +670,9 @@ used by the backtest commands.
 | run without a hypothesis | registers the excess return, `greater`, threshold 0 | `inference.NO_HYPOTHESIS` | [OURS] |
 | benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
 | booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
-| next-period window | `(f_d, f_{d+1}]`, `f_d` decision d's first tradable session; the last decision to the run's last session | `inference.next_period_returns` | [OURS] |
+| next-period window | `(f_d, f_{d+1}]`, `f_d` decision d's first tradable session; the last decision to the run's last session (dropped from the rank IC, `ic_last_window`); a growth from before `f_d` left out (`return_spans_fill`) | `inference.next_period_returns` | [OURS] |
+| delisted names in the next-period window | the policy's long delisting return compounded with what was booked, when delisted in the window or when prints stop there and it is delisted later; prints stopping with no delisting: no return (`ic_partial_window`) | `inference.next_period_returns` | [OURS] |
+| alpha series check | `registered_inference` refuses (`[bad_option]`) an alpha series whose benchmark, length or mean (beyond `1e-10 * max(1, |alpha|)`) differs from the recomputed Dimson regression | `inference.ALPHA_MATCH_TOL` | [OURS] |
 | one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
 | statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |

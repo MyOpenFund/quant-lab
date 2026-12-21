@@ -92,6 +92,7 @@ __all__ = [
     "booked_entity_returns",
     "next_period_returns",
     "registered_inference",
+    "series_disclosures",
     "statistic_series",
 ]
 
@@ -316,6 +317,10 @@ IC_MIN_NAMES = 3
 """A decision whose rank IC has fewer names with a finite score and a finite next-period return is dropped
 (``ic_too_few_names``) [OURS]."""
 
+ALPHA_MATCH_TOL = 1e-10
+"""``registered_inference`` refuses an alpha series whose mean is further from the recomputed Dimson alpha than
+this (relative to ``max(1, |alpha|)``) [OURS: rounding only]."""
+
 INFERENCE_MIN_N = 20
 """A registered statistic series with fewer observations gives ``not_enough_data`` (no t, no p) [OURS: as
 ``stats.predictive.AH_MIN_N``]; the deflated Sharpe ratio's caller reads the same gate."""
@@ -334,7 +339,9 @@ AH_ONE_SIDED_TEXT = (
 @dataclass(frozen=True, eq=False)
 class StatisticSeries:
     """The series whose mean is the registered quantity. ``dates`` are aware UTC instants: a session's close
-    (``frequency="session"``) or a decision's instant (``"decision"``). ``dropped`` counts what was left out
+    (``frequency="session"``) or a decision's instant (``"decision"``). A date labels the observation; it is not
+    when the value became known (a decision's IC needs the returns up to the next fill, and a session's return
+    may include entries booked later). ``dropped`` counts what was left out
     (never filled), only the nonzero counts; ``meta`` holds the context (``one_entity`` for ``signal_link``,
     ``no_cash_rate``, Dimson betas)."""
 
@@ -403,14 +410,25 @@ def _hypothesis(sheet: StrategySheet) -> tuple[str, str, float]:
     return h.quantity, h.direction, float(h.threshold)
 
 
+_NO_PREV = np.iinfo(np.int64).max
+
+
+def _day(d: date) -> int:
+    return int(np.datetime64(d, "D").astype(np.int64))
+
+
 def _factor_rows(prepared: PreparedRun):
     """Per booked event, in stream order: entity, the session it is placed on (as the attribution curve places
-    its P&L), the session from which it scales the entity's level, and its growth factor; a ``SegmentDelta``
-    carries its segment and delta instead, resolved by ``_resolve_deltas``."""
+    its P&L), the session from which it scales the entity's level, its growth factor and, for a mark's growth,
+    the day number of the session it grows from (``_NO_PREV`` otherwise); a ``SegmentDelta`` carries its segment and delta instead,
+    resolved by ``_resolve_deltas``."""
     ents: list[str] = []
     place: list[date] = []
     eff: list[date] = []
     fac: list[float] = []
+    prev: list[int] = []  # day numbers, _NO_PREV for a factor that is not a mark's growth
+    known: list[datetime | None] = []  # a mark's known_at, None for other factors
+    firsts: dict[str, tuple[date, datetime]] = {}  # the first marks (no growth): session and known_at
     deltas: list[tuple[int, SegmentDelta]] = []
     for items in (*prepared.intervals, prepared.final):
         for it in items:
@@ -420,23 +438,34 @@ def _factor_rows(prepared: PreparedRun):
                 place.extend(it.sessions)
                 eff.extend(it.sessions)
                 fac.extend(it.growth.tolist())
+                ud = np.array([_day(q) for q in it.prev_sessions], dtype=np.int64)
+                prev.extend(ud[it.prev_inverse].tolist())
+                known.extend(it.known)
             elif t is NewMark:
                 ents.append(it.entity)
                 place.append(it.session)
                 eff.append(it.session)
                 fac.append(it.growth)
+                prev.append(_day(it.prev_session))
+                known.append(it.known_at)
             elif t is MarkCorrection:
                 ents.append(it.entity)
                 place.append(it.session)
                 eff.append(it.session)
                 fac.append(it.ratio)
+                prev.append(_NO_PREV)
+                known.append(None)
             elif t is SegmentDelta:
                 deltas.append((len(fac), it))
                 ents.append(it.entity)
                 place.append(it.session)
                 eff.append(it.end_session)
                 fac.append(math.nan)  # resolved below
-    return ents, place, eff, fac, deltas
+                prev.append(_NO_PREV)
+                known.append(None)
+            elif t is FirstMark:
+                firsts.setdefault(it.entity, (it.session, it.known_at))
+    return ents, place, eff, fac, prev, known, firsts, deltas
 
 
 def _resolve_deltas(ents, eff, fac, deltas) -> None:
@@ -458,6 +487,77 @@ def _resolve_deltas(ents, eff, fac, deltas) -> None:
         fac[j] = 1.0 + ev.delta / g
 
 
+@dataclass(frozen=True)
+class _Booked:
+    sessions: list[date]
+    names: list[str]
+    growth: np.ndarray  # sessions x names, the product of the factors placed there (NaN where none)
+    prev: np.ndarray  # sessions x names, the earliest session a mark's growth placed there grows from (day)
+    last_print: np.ndarray  # per name, the last session a mark was booked for (day; _NO_PREV when none)
+    delisted: (
+        np.ndarray
+    )  # per name, the close at which the policy delists it for good (day; _NO_PREV when not)
+
+
+def _final_delistings(last_print, last_known, sessions, sheet: StrategySheet, cal: TradingCalendar):
+    """Per name, the close at which the delisting policy flags its final mark stale (prints never resume after
+    it; held or not), as a day number; ``_NO_PREV`` when that never happens in the run. The engine's stale check
+    runs at each close of the period on the marks booked by then: the final mark is stale at the first such
+    close at or after its ``known_at`` with at least ``stale_sessions`` sessions strictly between."""
+    from quant_lab.backtest.universe import DelistingPolicy
+
+    out = np.full(last_print.shape, _NO_PREV, dtype=np.int64)
+    if not len(sessions):
+        return out
+    n = DelistingPolicy.from_sheet(sheet).stale_sessions
+    cal_days = cal.session_days().astype("datetime64[D]").astype(np.int64)
+    p_days = np.array([_day(x) for x in sessions], dtype=np.int64)
+    p_close = np.array([cal.close_utc(x).timestamp() for x in sessions], dtype=float)
+    for j in np.flatnonzero(last_print != _NO_PREV).tolist():
+        k = int(np.searchsorted(cal_days, last_print[j], side="left")) + n + 1
+        if k >= len(cal_days):
+            continue
+        i = max(int(np.searchsorted(p_days, cal_days[k], side="left")),
+                int(np.searchsorted(p_close, last_known[j], side="left")))  # fmt: skip
+        if i < len(p_days):
+            out[j] = p_days[i]
+    return out
+
+
+def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
+    sessions = list(real.equity["session"]) if real.equity is not None else []
+    ents, place, eff, fac, prev, known, firsts, deltas = _factor_rows(real.prepared)
+    _resolve_deltas(ents, eff, fac, deltas)
+    names = sorted(set(ents) | set(firsts))
+    col = {e: j for j, e in enumerate(names)}
+    row = {s: i for i, s in enumerate(sessions)}
+    out = np.ones((len(sessions), len(names)))
+    hit = np.zeros(out.shape, dtype=bool)
+    pv = np.full(out.shape, _NO_PREV, dtype=np.int64)
+    ri = np.fromiter((row.get(s, -1) for s in place), dtype=np.intp, count=len(place))
+    ci = np.fromiter((col[e] for e in ents), dtype=np.intp, count=len(ents))
+    pdays = np.asarray(prev, dtype=np.int64)
+    ok = ri >= 0
+    if ok.any():
+        np.multiply.at(out, (ri[ok], ci[ok]), np.asarray(fac, dtype=float)[ok])
+        hit[ri[ok], ci[ok]] = True
+        np.minimum.at(pv, (ri[ok], ci[ok]), pdays[ok])
+    out[~hit] = np.nan
+    # each name's final mark: its last mark row in stream order (marks come in session order), else its first mark
+    last = np.full(len(names), _NO_PREV, dtype=np.int64)
+    last_known = np.full(len(names), np.inf)
+    for e, (d, k) in firsts.items():
+        last[col[e]], last_known[col[e]] = _day(d), k.timestamp()
+    rows = np.flatnonzero(pdays != _NO_PREV)
+    if rows.size:
+        rev = rows[::-1]
+        codes, at = np.unique(ci[rev], return_index=True)
+        for c, r in zip(codes.tolist(), rev[at].tolist(), strict=True):
+            last[c], last_known[c] = _day(place[r]), known[r].timestamp()
+    delisted = _final_delistings(last, last_known, sessions, _run_sheet(real), calendar)
+    return _Booked(sessions, names, out, pv, last, delisted)
+
+
 def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     """Sessions (the run's equity sessions) x entities: the product of every growth booked for the entity and
     placed on that session, minus 1. Growths are the run's first-release ones: ``NewMark`` and ``MarkBatch``
@@ -465,26 +565,11 @@ def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     (``SegmentDelta``) on their own session as the factor ``1 + delta / (L(b) / L(a))`` of their segment, as
     the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) and a late
     first print (``LatePrint``) are never booked, so never here. NaN where nothing is booked. An entity's
-    factors are booked whether or not the run held it; a delisting return is a position's exit, not the
-    entity's return, and is not here. The sessions are the run's own: ``calendar`` is accepted beside
-    ``next_period_returns`` and not read."""
-    sessions = list(real.equity["session"]) if real.equity is not None else []
-    ents, place, eff, fac, deltas = _factor_rows(real.prepared)
-    _resolve_deltas(ents, eff, fac, deltas)
-    names = sorted(set(ents))
-    col = {e: j for j, e in enumerate(names)}
-    row = {s: i for i, s in enumerate(sessions)}
-    out = np.ones((len(sessions), len(names)))
-    hit = np.zeros(out.shape, dtype=bool)
-    ri = np.fromiter((row.get(s, -1) for s in place), dtype=np.intp, count=len(place))
-    ci = np.fromiter((col[e] for e in ents), dtype=np.intp, count=len(ents))
-    ok = ri >= 0
-    if ok.any():
-        np.multiply.at(out, (ri[ok], ci[ok]), np.asarray(fac, dtype=float)[ok])
-        hit[ri[ok], ci[ok]] = True
-    out -= 1.0
-    out[~hit] = np.nan
-    return pd.DataFrame(out, index=pd.Index(sessions, dtype=object, name="session"), columns=names)
+    factors are booked whether or not the run held it; a delisting return is a position's exit, not a growth,
+    and is not here (``next_period_returns`` applies it). The sessions are the run's own."""
+    bk = _booked(real, _calendar(real, calendar))
+    return pd.DataFrame(bk.growth - 1.0, index=pd.Index(bk.sessions, dtype=object, name="session"),
+                        columns=bk.names)  # fmt: skip
 
 
 def _fill_sessions(real: BacktestResult, calendar: TradingCalendar) -> list[date]:
@@ -494,27 +579,68 @@ def _fill_sessions(real: BacktestResult, calendar: TradingCalendar) -> list[date
     return [avail.first_tradable_session(d.at) for d in real.decisions]
 
 
+@dataclass(frozen=True)
+class _Windows:
+    returns: np.ndarray  # decisions x names
+    names: list[str]
+    spans_fill: np.ndarray  # bool: a growth from before f_d left out of the window
+    delisted: np.ndarray  # bool: the window ends in the policy's delisting return
+    partial: np.ndarray  # bool: prints stop inside the window, no delisting: NaN
+
+
+def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
+    bk = _booked(real, calendar)
+    xr = 1.0 + float(_run_sheet(real).universe.delisting.delisting_return.long)
+    sessions = np.array(bk.sessions, dtype=object)
+    f = _fill_sessions(real, calendar)
+    shape = (len(f), len(bk.names))
+    out = np.full(shape, np.nan)
+    spans, dl, partial = np.zeros(shape, bool), np.zeros(shape, bool), np.zeros(shape, bool)
+    for k, fd in enumerate(f):
+        lo = int(np.searchsorted(sessions, fd, side="right"))
+        last_day = _day(sessions[-1]) if len(sessions) else _day(fd)
+        if k + 1 < len(f):
+            hi = int(np.searchsorted(sessions, f[k + 1], side="right"))
+            end = min(_day(f[k + 1]), last_day)  # a next fill after the period: the window ends with it
+        else:
+            hi = len(sessions)
+            end = last_day
+        g = bk.growth[lo:hi].copy() if hi > lo else np.full((0, shape[1]), np.nan)
+        # a mark's growth from before the fill: the holding never earned it
+        across = bk.prev[lo:hi] < _day(fd)
+        spans[k] = across.any(axis=0)
+        g[across] = np.nan
+        seen = ~np.isnan(g).all(axis=0)
+        base = np.ones(shape[1])
+        base[seen] = np.nanprod(g[:, seen], axis=0)
+        out[k, seen] = base[seen] - 1.0
+        start = _day(fd)
+        gone_here = (bk.delisted > start) & (bk.delisted <= end)
+        stops = (bk.last_print < end) & ~gone_here
+        gone_later = stops & (bk.delisted != _NO_PREV) & (bk.delisted > end)
+        use = gone_here | gone_later
+        out[k, use] = base[use] * xr - 1.0
+        dl[k] = use
+        partial[k] = stops & (bk.delisted == _NO_PREV)
+        out[k, partial[k]] = np.nan
+    return _Windows(out, bk.names, spans, dl, partial)
+
+
 def next_period_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     """Decisions (their index) x entities: the compounded booked return (``booked_entity_returns``) over the
     sessions after decision d's first tradable session ``f_d`` (where its orders fill, at the close) up to and
-    including ``f_{d+1}``; the last decision runs to the run's last session. NaN where nothing is booked in the
-    window."""
-    cal = _calendar(real, calendar)
-    B = booked_entity_returns(real, cal)
-    sessions = np.array(list(B.index), dtype=object)
-    f = _fill_sessions(real, cal)
-    growth = 1.0 + B.to_numpy()
-    out = np.full((len(f), B.shape[1]), np.nan)
-    for k, fd in enumerate(f):
-        lo = np.searchsorted(sessions, fd, side="right")
-        hi = np.searchsorted(sessions, f[k + 1], side="right") if k + 1 < len(f) else len(sessions)
-        if hi <= lo:
-            continue
-        g = growth[lo:hi]
-        seen = ~np.isnan(g).all(axis=0)
-        out[k, seen] = np.nanprod(g[:, seen], axis=0) - 1.0
+    including ``f_{d+1}``; the last decision runs to the run's last session. A name's window starts at its first
+    print on or after ``f_d``, as a fill does: a mark's growth from a session before ``f_d`` (a name stale at
+    the fill) is left out (``attrs["return_spans_fill"]``). A name the delisting policy delists for good in the
+    window, or whose prints stop in it and which is delisted later in the run, ends the window at the policy's
+    long delisting return compounded with what was booked before (``attrs["delisted"]``); one whose prints stop
+    with no delisting in the run is NaN (``attrs["partial_window"]``). NaN where nothing is booked."""
+    w = _windows(real, _calendar(real, calendar))
     idx = pd.Index([d.index for d in real.decisions], name="decision")
-    return pd.DataFrame(out, index=idx, columns=list(B.columns))
+    df = pd.DataFrame(w.returns, index=idx, columns=list(w.names))
+    df.attrs.update(return_spans_fill=int(w.spans_fill.sum()), delisted=int(w.delisted.sum()),
+                    partial_window=int(w.partial.sum()))  # fmt: skip
+    return df
 
 
 def _benchmark_name(sheet: StrategySheet) -> str | None:
@@ -621,12 +747,15 @@ def _universe_entities(real: BacktestResult) -> set[str]:
 
 def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
     """The one entity's scores ``x_0..x_n`` and returns ``y_1..y_n`` (``y_t`` the return over the period after
-    decision ``t - 1``) on the contiguous stretch of scored decisions; the last decision's return has no next
-    score and is not used. Returns ``(x, y, first decision, dropped, reason)``; a hole inside the stretch is
+    decision ``t - 1``, as ``next_period_returns`` gives it) on the contiguous stretch of scored decisions; the
+    last decision's return has no next score and is not used. Returns ``(x, y, first decision, dropped, meta,
+    reason)``; a hole inside the stretch (an unscored decision, or a window without a return) is
     ``series_hole`` (a time series is never compacted)."""
     (entity,) = _universe_entities(real)
-    R = next_period_returns(real, cal)[entity].to_numpy(dtype=float)
+    w = _windows(real, cal)
+    j = w.names.index(entity) if entity in w.names else None
     D = len(real.decisions)
+    R = w.returns[:, j] if j is not None else np.full(D, np.nan)
     x = np.full(D, np.nan)
     for d in range(D):
         p = real.predictions.get(d)
@@ -634,17 +763,24 @@ def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
             x[d] = float(p.scores[entity])
     scored = np.flatnonzero(np.isfinite(x))
     dropped: dict[str, int] = {}
+    meta: dict[str, Any] = {}
     if scored.size < 2:
         if D - scored.size:
             dropped["score_missing"] = int(D - scored.size)
-        return np.zeros(0), np.zeros(0), 0, dropped, "not_enough_data"
+        return np.zeros(0), np.zeros(0), 0, dropped, meta, "not_enough_data"
     k0, k1 = int(scored[0]), int(scored[-1])
     if D - (k1 - k0 + 1):
         dropped["score_missing"] = int(D - (k1 - k0 + 1))
     xs, ys = x[k0 : k1 + 1], R[k0:k1]
+    if j is not None:
+        for code, mask in (("return_spans_fill", w.spans_fill), ("ic_partial_window", w.partial)):
+            n = int(mask[k0:k1, j].sum())
+            if n:
+                dropped[code] = n
+        meta["ic_delisted_names"] = int(w.delisted[k0:k1, j].sum())
     if np.isnan(xs).any() or np.isnan(ys).any():
-        return xs, ys, k0, dropped, "series_hole"
-    return xs, ys, k0, dropped, None
+        return xs, ys, k0, dropped, meta, "series_hole"
+    return xs, ys, k0, dropped, meta, None
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -655,18 +791,22 @@ def _spearman(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar) -> StatisticSeries:
-    R = next_period_returns(real, cal)
-    cols = {e: j for j, e in enumerate(R.columns)}
-    Rv = R.to_numpy(dtype=float)
+    w = _windows(real, cal)
+    cols = {e: j for j, e in enumerate(w.names)}
+    Rv = w.returns
     dates, values = [], []
     dropped: dict[str, int] = {}
-    score_missing = return_missing = 0
+    score_missing = return_missing = delisted = 0
     skipped = {dl["decision"] for dl in real.decision_lines if dl["skipped"]}
 
     def drop(code: str) -> None:
         dropped[code] = dropped.get(code, 0) + 1
 
+    last = len(real.decisions) - 1
     for k, d in enumerate(real.decisions):
+        if k == last:  # its window ends with the run, not at a next fill: a truncated period
+            drop("ic_last_window")
+            continue
         if d.index in skipped:
             drop("decision_skipped")
             continue
@@ -677,10 +817,16 @@ def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar)
                 score_missing += 1
                 continue
             j = cols.get(e)
+            if j is not None and w.spans_fill[k, j]:
+                drop("return_spans_fill")
+            if j is not None and w.partial[k, j]:
+                drop("ic_partial_window")
+                continue
             r = Rv[k, j] if j is not None else math.nan
             if not math.isfinite(r):
                 return_missing += 1
                 continue
+            delisted += int(w.delisted[k, j])
             sc.append(v)
             rt.append(r)
         if len(sc) < IC_MIN_NAMES:
@@ -692,7 +838,8 @@ def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar)
             continue
         dates.append(d.at)
         values.append(ic)
-    meta = {"one_entity": False, "score_missing_names": score_missing, "return_missing_names": return_missing}
+    meta = {"one_entity": False, "score_missing_names": score_missing, "return_missing_names": return_missing,
+            "ic_delisted_names": delisted}  # fmt: skip
     return StatisticSeries("signal_link", "decision", tuple(dates), np.asarray(values, dtype=float), None,
                            dropped, meta)  # fmt: skip
 
@@ -743,8 +890,10 @@ def statistic_series(
         meta.update(beta0=float(b[1]), beta1=float(b[2]))
         return StatisticSeries(quantity, "session", _closes(cal, p.sessions[1:]), u, bname, dropped, meta)
     if len(_universe_entities(real)) == 1:
-        x, y, k0, dropped, reason = _one_entity_xy(real, cal)
-        meta = {"one_entity": True}
+        x, y, k0, dropped, extra_meta, reason = _one_entity_xy(real, cal)
+        meta = {"one_entity": True, **extra_meta}
+        if reason is None and y.size < INFERENCE_MIN_N:
+            reason = "not_enough_data"
         if reason is not None:
             meta["reason"] = reason
             return StatisticSeries(quantity, "decision", (), np.zeros(0), None, dropped, meta)
@@ -755,6 +904,22 @@ def statistic_series(
         dates = tuple(d.at for d in real.decisions[k0 : k0 + y.size])
         return StatisticSeries(quantity, "decision", dates, z, None, dropped, meta)
     return _ic_series(sheet, real, cal)
+
+
+def series_disclosures(series: StatisticSeries) -> tuple[Disclosure, ...]:
+    """What a statistic series discloses: ``ic_delisting_return`` when a scored name's next-period return ends
+    in the delisting policy's return."""
+    n = int(series.meta.get("ic_delisted_names", 0) or 0)
+    if not n:
+        return ()
+    return (
+        Disclosure(
+            "ic_delisting_return",
+            f"{n} scored name-period(s) of the signal link end in the delisting policy's long return (the name "
+            "stopped printing and was delisted): the return is that exit, compounded with what was booked before",
+            n,
+        ),
+    )
 
 
 def _p_values(t: float, nu: int | None, direction: str) -> tuple[float, float]:
@@ -818,6 +983,14 @@ def registered_inference(
             return _inference(quantity, direction, threshold, math.nan, math.nan, None, n, "dimson_ewc",
                               "not_enough_data" if n < INFERENCE_MIN_N else "singular_design", extra)  # fmt: skip
         extra.update(beta0=float(b[1]), beta1=float(b[2]), beta_sum=float(b[1] + b[2]))
+        v = np.asarray(series.values, dtype=float)
+        if (series.benchmark != _benchmark_name(sheet) or v.size != n
+                or not abs(float(v.mean()) - float(b[0])) <= ALPHA_MATCH_TOL * max(1.0, abs(float(b[0])))):  # fmt: skip
+            raise QuantLabError(
+                "bad_option",
+                "the alpha series does not match this run and benchmark (its benchmark, length or mean differs "
+                "from the recomputed Dimson regression): pass the series statistic_series gave for them",
+            )
         if n < INFERENCE_MIN_N:
             return _inference(quantity, direction, threshold, b[0], math.nan, None, n, "dimson_ewc",
                               "not_enough_data", extra)  # fmt: skip
@@ -828,8 +1001,8 @@ def registered_inference(
                           extra)  # fmt: skip
     if quantity == "signal_link" and series.meta.get("one_entity"):
         cal = _calendar(real, None)
-        x, y, _, _, hole = _one_entity_xy(real, cal)
-        disc = []
+        x, y, _, _, _, hole = _one_entity_xy(real, cal)
+        disc = list(series_disclosures(series))
         if direction != "two_sided":
             disc.append(Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT))
         se_method = sheet.evaluation.predictive_se
@@ -848,16 +1021,16 @@ def registered_inference(
     v = np.asarray(series.values, dtype=float)
     n = int(v.size)
     estimate = float(v.mean()) if n else math.nan
+    disc = series_disclosures(series)
     if n < INFERENCE_MIN_N:
         return _inference(quantity, direction, threshold, estimate, math.nan, ewc_nu(n) if n else None, n,
-                          "ewc_mean", "not_enough_data", {})  # fmt: skip
+                          "ewc_mean", "not_enough_data", {}, disc)  # fmt: skip
     m = hac_mean(v - threshold)
     if m.reason is not None:
-        return _inference(
-            quantity, direction, threshold, estimate, math.nan, m.nu, n, "ewc_mean", m.reason, {}
-        )
+        return _inference(quantity, direction, threshold, estimate, math.nan, m.nu, n, "ewc_mean", m.reason, {},
+                          disc)  # fmt: skip
     se = math.sqrt(ewc_lrv(v - v.mean(), m.nu) / n)
-    return _inference(quantity, direction, threshold, estimate, se, m.nu, n, "ewc_mean", None, {})
+    return _inference(quantity, direction, threshold, estimate, se, m.nu, n, "ewc_mean", None, {}, disc)
 
 
 def benchmark_risk(real: BacktestResult, benchmark: BacktestResult) -> dict[str, Any]:

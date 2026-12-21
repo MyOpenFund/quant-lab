@@ -187,8 +187,15 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   tail rejects about 8 % of tested worlds at 5 % with 260 decisions, and a quarter of worlds are not tested).
 - **Holes.** The rank IC drops decisions with fewer than `IC_MIN_NAMES` = 3 usable names (`ic_too_few_names`),
   with every score or return tied (`ic_constant`), and skipped decisions (`decision_skipped`); names with a NaN
-  score or return leave that decision's IC (`meta["score_missing_names"]`, `meta["return_missing_names"]`).
-  Nothing is filled with zero.
+  score or return leave that decision's IC (`meta["score_missing_names"]`, `meta["return_missing_names"]`). The
+  last decision's window ends with the run, not at a next fill, and is dropped (`ic_last_window`). A name stale at
+  the fill, delisted, or whose prints stop in the window is read as in
+  [BACKTEST.md](BACKTEST.md#the-registered-statistic) (`return_spans_fill`, `meta["ic_delisted_names"]`,
+  `ic_partial_window`). Nothing is filled with zero.
+- **Compaction before EWC.** The EWC t runs on the series as kept: the dropped dates are removed, not filled, so
+  neighbouring observations of the kept series may be further apart in time than one period. The long-run
+  variance treats them as consecutive [OURS]; a series with many holes is better read with its `dropped` counts.
+  A one-entity series is never compacted (a hole inside is `series_hole`).
 - **Risk.** `benchmark_risk(real, benchmark)`: the Pearson correlation of the strategy's and the benchmark's
   attribution returns, the plain OLS beta of the excess returns and the Dimson beta β₀ + β₁, on the paired
   observations, with their count.

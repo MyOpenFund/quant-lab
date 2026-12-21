@@ -218,7 +218,8 @@ def test_statistic_series_drops_and_counts_holes():
 
 # --- rank IC ----------------------------------------------------------------------------------------------------
 
-IC_DAYS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 1, 19))  # decisions Jan 2, 9, 16
+IC_DAYS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 1, 26))  # decisions Jan 2, 9, 16, 23 (the last
+# decision's window is truncated by the run's end: dropped from the IC)
 NAMES = ("A", "B", "C", "D")
 # return ranks per window: window 0 as the scores (IC 1), window 1 sum d^2 = 14 (IC -0.4), window 2 sum d^2 = 2
 RANKS = {0: (1, 2, 3, 4), 1: (4, 1, 3, 2), 2: (2, 1, 3, 4)}
@@ -253,7 +254,7 @@ def _replay(scores_by_decision):
     return {d: Prediction(dict(s)) for d, s in scores_by_decision.items()}
 
 
-SCORES = {d: dict(zip(NAMES, (1.0, 2.0, 3.0, 4.0), strict=True)) for d in range(3)}
+SCORES = {d: dict(zip(NAMES, (1.0, 2.0, 3.0, 4.0), strict=True)) for d in range(4)}
 
 
 def test_ic_series_closed_form():
@@ -263,8 +264,8 @@ def test_ic_series_closed_form():
     st = statistic_series(s, res, benchmark=None)
     assert st.quantity == "signal_link" and st.frequency == "decision"
     assert st.values == pytest.approx([1.0, -0.4, 0.8], abs=1e-12)
-    assert st.dates == tuple(d.at for d in res.decisions)
-    assert st.meta["one_entity"] is False and st.dropped == {}
+    assert st.dates == tuple(d.at for d in res.decisions[:3])
+    assert st.meta["one_entity"] is False and st.dropped == {"ic_last_window": 1}
     assert res.statistic.values == pytest.approx(st.values)
 
 
@@ -274,10 +275,11 @@ def test_next_period_returns_window():
     s = _ic_sheet(w)
     res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
     R = next_period_returns(res, CAL)
-    assert list(R.index) == [0, 1, 2] and list(R.columns) == list(NAMES)
+    assert list(R.index) == [0, 1, 2, 3] and list(R.columns) == list(NAMES)
     for k in range(3):
         for j, e in enumerate(NAMES):
             assert R.loc[k, e] == pytest.approx(0.01 * RANKS[k][j] + 0.0001 * j, rel=1e-12)
+    assert (R.loc[3] == 0.0).all()  # the last window (Jan 24 to the run's end) is flat, not empty
     B = booked_entity_returns(res, CAL)
     assert list(B.index) == list(res.equity["session"])
     assert B.loc[date(2024, 1, 3), "A"] == 0.0 and B.loc[JUMP[0], "A"] == pytest.approx(0.01)
@@ -292,7 +294,7 @@ def test_fill_session_growth_belongs_to_the_window_before():
             w.price(e, d, 105.0 if (e == "A" and d >= date(2024, 1, 10)) else 100.0)
     s = _ic_sheet(w)
     res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay({d: {"A": 1.0, "B": 2.0, "C": 3.0}
-                                                                          for d in range(3)})))  # fmt: skip
+                                                                          for d in range(4)})))  # fmt: skip
     R = next_period_returns(res, CAL)
     assert R.loc[0, "A"] == pytest.approx(0.05, rel=1e-12)
     assert R.loc[1, "A"] == 0.0 and R.loc[2, "A"] == 0.0
@@ -314,7 +316,7 @@ def test_late_action_and_mark_correction_are_placed_as_attribution():
     kinds = {"stock": {**KINDS["stock"], "dividends": "dividends"}}
     s = _ic_sheet(w, kinds=kinds)
     res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay({d: {"A": 1.0, "B": 2.0, "C": 3.0}
-                                                                          for d in range(3)})))  # fmt: skip
+                                                                          for d in range(4)})))  # fmt: skip
     assert res.counters.get("late_actions") == 1 and res.counters.get("corrections_booked") == 1
     B = booked_entity_returns(res, CAL)
     assert B.loc[date(2024, 1, 5), "A"] == pytest.approx(0.11, rel=1e-12)
@@ -360,13 +362,14 @@ def test_ic_with_nan_scores_and_too_few_names():
         0: {"A": 1.0, "B": float("nan"), "C": 3.0, "D": 4.0},  # three finite names: IC over A, C, D
         1: {"A": 1.0, "B": float("nan"), "C": float("nan"), "D": 4.0},  # two: dropped
         2: dict(SCORES[2]),
+        3: dict(SCORES[3]),
     }
     w = _ic_world()
     s = _ic_sheet(w)
     res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(scores)))
     st = statistic_series(s, res, benchmark=None)
     assert IC_MIN_NAMES == 3
-    assert st.dropped == {"ic_too_few_names": 1}
+    assert st.dropped == {"ic_too_few_names": 1, "ic_last_window": 1}
     assert st.dates == (res.decisions[0].at, res.decisions[2].at)
     ret0 = [0.01 * RANKS[0][j] + 0.0001 * j for j in (0, 2, 3)]
     assert st.values[0] == pytest.approx(spearmanr([1.0, 3.0, 4.0], ret0)[0], abs=1e-12)
@@ -375,14 +378,15 @@ def test_ic_with_nan_scores_and_too_few_names():
 
 
 def test_ic_with_ties_uses_average_ranks():
-    scores = {0: {"A": 1.0, "B": 1.0, "C": 2.0, "D": 3.0}, 1: dict(SCORES[1]), 2: dict.fromkeys(NAMES, 5.0)}
+    scores = {0: {"A": 1.0, "B": 1.0, "C": 2.0, "D": 3.0}, 1: dict(SCORES[1]), 2: dict.fromkeys(NAMES, 5.0),
+              3: dict(SCORES[3])}  # fmt: skip
     w = _ic_world()
     s = _ic_sheet(w)
     res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(scores)))
     st = statistic_series(s, res, benchmark=None)
     ret0 = [0.01 * RANKS[0][j] + 0.0001 * j for j in range(4)]
     assert st.values[0] == pytest.approx(spearmanr([1.0, 1.0, 2.0, 3.0], ret0)[0], abs=1e-12)
-    assert st.dropped == {"ic_constant": 1}  # decision 2: every score tied, no rank correlation
+    assert st.dropped == {"ic_constant": 1, "ic_last_window": 1}  # decision 2: every score tied
 
 
 # --- one entity: Amihud-Hurvich ---------------------------------------------------------------------------------
@@ -486,6 +490,10 @@ def test_threshold_shifts_the_t():
     inf_thr = registered_inference(s, res, st)
     assert inf_thr.threshold == 0.0001 and inf_thr.estimate == pytest.approx(st.values.mean())
     assert inf_thr.t == pytest.approx((st.values.mean() - 0.0001) / inf_thr.se)
+    from quant_lab.stats import hac_mean
+
+    ref = hac_mean(st.values)  # the SE does not depend on the threshold
+    assert inf_thr.se == pytest.approx(ref.mean / ref.t, rel=1e-12)
 
 
 def test_series_shorter_than_the_minimum_is_not_enough_data():
@@ -514,6 +522,7 @@ def test_correlation_to_the_benchmark():
     s = _sheet(w, evaluation={"benchmark": BENCH})
     res = run_backtest(s, w.catalog())
     assert res.statistic.quantity == "excess_return" and res.benchmark is not None
+    assert res.statistic.benchmark == "idx:SPX"
     risk = benchmark_risk(res, res.benchmark)
     assert risk["correlation"] == pytest.approx(0.5 / math.sqrt(0.25 + 1), abs=0.03)
     assert risk["beta_plain"] == pytest.approx(0.5, abs=0.05)
@@ -552,3 +561,306 @@ def test_statistic_dates_are_aware_utc_instants():
     s = _ic_sheet(w)
     res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
     assert all(isinstance(d, datetime) and d.tzinfo == UTC for d in res.statistic.dates)
+
+
+# --- review fixes ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("end", "n_decisions"), [(date(2024, 1, 12), 2), (date(2024, 1, 19), 3),
+                                                  (date(2024, 1, 26), 4), (date(2024, 2, 2), 5)])  # fmt: skip
+def test_one_entity_with_few_decisions_is_not_enough_data(end, n_decisions):
+    s, res, _ = _one_entity_run(end=end)
+    assert len(res.decisions) == n_decisions
+    st = res.statistic
+    assert st.meta["reason"] == "not_enough_data" and len(st.values) == 0
+    assert registered_inference(s, res, st).reason == "not_enough_data"
+
+
+def test_stale_name_at_the_fill_session_starts_at_its_first_print():
+    """A has no print on Jan 8-10 and its +20 % (Jan 8) is first booked on Jan 11, from Jan 5: that growth spans
+    decision 1's fill session (Jan 10), so decision 1's window leaves it out, as the fill (on Jan 11) does."""
+    w = World(NAMES, start=IC_DAYS[0], end=IC_DAYS[-1])
+    gap = {date(2024, 1, 8), date(2024, 1, 9), date(2024, 1, 10)}
+    for d in list(HIST) + list(IC_DAYS):
+        for e in NAMES:
+            if e == "A" and d in gap:
+                continue
+            w.price(e, d, 120.0 if (e == "A" and d >= date(2024, 1, 8)) else 100.0)
+    s = _ic_sheet(w)
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
+    R = next_period_returns(res, CAL)
+    assert R.loc[1, "A"] == 0.0 and R.loc[0, "A"] == 0.0
+    assert R.attrs["return_spans_fill"] == 1
+    assert res.statistic.dropped["return_spans_fill"] == 1
+
+
+def _stopping_world(last_print: date, end: date = date(2024, 2, 9), resume: date | None = None):
+    days = CAL.sessions_in_range(date(2024, 1, 2), end)
+    w = World(NAMES, start=days[0], end=days[-1])
+    for d in list(HIST) + list(days):
+        for j, e in enumerate(NAMES):
+            if e == "D" and d > last_print and (resume is None or d < resume):
+                continue
+            w.price(e, d, 100.0 * (1 + 0.001 * (j + 1) * (days.index(d) if d in days else 0)))
+    s = _ic_sheet(w)
+    first = run_backtest(s, w.catalog(), options=RunOptions(statistic=False))
+    scores = {
+        dl["decision"]: {e: float(NAMES.index(e) + 1) for e in dl["universe"]} for dl in first.decision_lines
+    }
+    return s, run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(scores)))
+
+
+def test_delisted_name_ends_at_the_delisting_return():
+    """D's prints stop after Jan 11; the policy delists it at the Jan 22 close (5 sessions strictly between).
+    Decision 1's window (Jan 10, Jan 17] stops early and D is delisted later: what was booked, then -30 %;
+    decision 2's window holds the delisting: -30 %; from decision 3 D is out of the universe."""
+    s, res = _stopping_world(date(2024, 1, 11))
+    R = next_period_returns(res, CAL)
+    B = booked_entity_returns(res, CAL)
+    assert R.loc[1, "D"] == pytest.approx((1.0 + B.loc[date(2024, 1, 11), "D"]) * 0.7 - 1.0, rel=1e-12)
+    assert R.loc[2, "D"] == pytest.approx(-0.3, rel=1e-12) and np.isnan(R.loc[3, "D"])
+    assert R.attrs["delisted"] == 2
+    st = res.statistic
+    assert st.meta["ic_delisted_names"] == 2
+    assert "ic_delisting_return" in [d.code for d in res.disclosures]
+    assert "ic_delisting_return" in [d.code for d in registered_inference(s, res, st).disclosures]
+    assert st.values[1] == pytest.approx(spearmanr([1, 2, 3, 4], R.loc[1].to_numpy())[0], abs=1e-12)
+
+
+def test_prints_stopping_without_delisting_is_a_partial_window():
+    """D's prints stop after Feb 2 and the run ends before the policy delists it: decision 4's window
+    (Jan 31, Feb 7] is only partly covered, so D has no return there."""
+    _s, res = _stopping_world(date(2024, 2, 2))
+    R = next_period_returns(res, CAL)
+    assert np.isnan(R.loc[4, "D"]) and R.attrs["partial_window"] >= 1 and R.attrs["delisted"] == 0
+    st = res.statistic
+    assert st.dropped["ic_partial_window"] == 1
+    assert st.values[-1] == pytest.approx(1.0, abs=1e-12)  # A, B, C only
+
+
+def test_benchmark_quantities_with_a_cash_rate_against_hand_built_series():
+    days = CAL.sessions_in_range(date(2024, 1, 2), date(2025, 6, 30))[:120]
+    rng = np.random.default_rng(12)
+    rb = rng.normal(0.0005, 0.01, len(days))
+    w = _paired_world(0.3 * rb + rng.normal(0.0, 0.005, len(days)), rb, days, rate=2.0)
+    cash = {"rate": {"source": "mkt", "series_id": "rate"}, "financing_spread_bp": 0.0}
+    sa = _sheet(w, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"}, cash=cash)
+    res = run_backtest(sa, w.catalog())
+    bench = res.benchmark
+    ff = benchmark_session_flags(bench).first_fill
+    a, b = res.equity.set_index("session"), bench.equity.set_index("session")
+    kept = [d for d in res.equity["session"] if d > ff]
+    assert a.loc[kept, "cash_return"].abs().min() > 0.0
+    y = (a.loc[kept, "attribution_return"] - a.loc[kept, "cash_return"]).to_numpy()
+    x = (b.loc[kept, "attribution_return"] - b.loc[kept, "cash_return"]).to_numpy()
+    X = np.c_[np.ones(len(y) - 1), x[1:], x[:-1]]
+    coef = np.linalg.lstsq(X, y[1:], rcond=None)[0]
+    st = res.statistic
+    assert st.values == pytest.approx(y[1:] - coef[1] * x[1:] - coef[2] * x[:-1], abs=1e-15)
+    assert st.dates == tuple(CAL.close_utc(d) for d in kept[1:])
+    inf = registered_inference(sa, res, st)
+    assert inf.estimate == pytest.approx(coef[0], abs=1e-15) and inf.n == len(y) - 1
+    risk = benchmark_risk(res, bench)
+    ex = x - x.mean()
+    assert risk["beta_plain"] == pytest.approx(ex @ (y - y.mean()) / (ex @ ex), rel=1e-12)
+    ra, rb_ = a.loc[kept, "attribution_return"].to_numpy(), b.loc[kept, "attribution_return"].to_numpy()
+    assert risk["correlation"] == pytest.approx(np.corrcoef(ra, rb_)[0, 1], rel=1e-12)
+    assert risk["beta_dimson"] == pytest.approx(coef[1] + coef[2], rel=1e-12)
+    sv = _sheet(
+        w, hypothesis={"quantity": "active_return", "benchmark": BENCH, "direction": "greater"}, cash=cash
+    )
+    act = run_backtest(sv, w.catalog()).statistic
+    assert act.values == pytest.approx(ra - rb_, abs=1e-15)
+
+
+def test_inference_minimum_is_twenty():
+    assert INFERENCE_MIN_N == 20
+    s19, r19 = _excess_run(n_days=19)
+    s20, r20 = _excess_run(n_days=20)
+    assert registered_inference(s19, r19, r19.statistic).reason == "not_enough_data"
+    inf = registered_inference(s20, r20, r20.statistic)
+    assert inf.n == 20 and inf.reason is None and math.isfinite(inf.t)
+
+
+def test_alpha_with_fifteen_pairs_and_a_threshold():
+    w, _ = _lagged_world(18)
+    s = _sheet(w, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    res = run_backtest(s, w.catalog())
+    inf = registered_inference(s, res, res.statistic)
+    y, x = _alpha_design(res, res.benchmark)
+    coef = np.linalg.lstsq(np.c_[np.ones(len(y) - 1), x[1:], x[:-1]], y[1:], rcond=None)[0]
+    assert inf.n == 15 and inf.reason == "not_enough_data" and math.isnan(inf.t)
+    assert inf.estimate == pytest.approx(coef[0], abs=1e-15)
+    w, _ = _lagged_world()
+    s = _sheet(
+        w, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater", "threshold": 1e-4}
+    )
+    res = run_backtest(s, w.catalog())
+    inf = registered_inference(s, res, res.statistic)
+    assert inf.threshold == 1e-4 and inf.t == pytest.approx((inf.estimate - 1e-4) / inf.se, rel=1e-12)
+
+
+def test_alpha_series_must_match_the_run():
+    w, _ = _lagged_world(60)
+    s = _sheet(w, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    res = run_backtest(s, w.catalog())
+    st = res.statistic
+    shifted = StatisticSeries(
+        "alpha", "session", st.dates, st.values + 1e-3, st.benchmark, st.dropped, st.meta
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):
+        registered_inference(s, res, shifted)
+    short = StatisticSeries(
+        "alpha", "session", st.dates[1:], st.values[1:], st.benchmark, st.dropped, st.meta
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):
+        registered_inference(s, res, short)
+    other = StatisticSeries("alpha", "session", st.dates, st.values, "idx:OTHER", st.dropped, st.meta)
+    with pytest.raises(QuantLabError, match="bad_option"):
+        registered_inference(s, res, other)
+
+
+def test_ah_threshold_shifts_the_t():
+    s, res, _ = _one_entity_run()
+    s_thr = s.model_copy(update={"hypothesis": s.hypothesis.model_copy(update={"threshold": 0.001})})
+    base = registered_inference(s, res, res.statistic)
+    inf = registered_inference(s_thr, res, res.statistic)
+    assert inf.estimate == base.estimate and inf.se == base.se
+    assert inf.t == pytest.approx((inf.estimate - 0.001) / inf.se, rel=1e-12)
+    assert inf.p_one_sided == pytest.approx(norm.sf(inf.t), rel=1e-12)
+
+
+def _one_entity_scores(x_override):
+    s, res, x = _one_entity_run()
+    x = x.astype(float).copy()
+    for i, v in x_override.items():
+        x[i] = v
+    replay = {i: Prediction({"A": float(x[i])}) for i in range(len(x))}
+    w_cat = res.result_inputs["catalog"]
+    return s, run_backtest(s, w_cat, options=RunOptions(replay=replay)), x
+
+
+def test_one_entity_hole_inside_the_stretch():
+    s, res, _ = _one_entity_scores({10: float("nan")})
+    st = res.statistic
+    assert st.meta["reason"] == "series_hole" and len(st.values) == 0 and st.dates == ()
+    assert registered_inference(s, res, st).reason == "series_hole"
+
+
+def test_one_entity_leading_unscored_decisions_are_trimmed():
+    _s, res, x = _one_entity_scores({0: float("nan"), 1: float("nan"), 2: float("nan")})
+    st = res.statistic
+    assert st.dropped == {"score_missing": 3}
+    assert st.dates[0] == res.decisions[3].at and st.dates == tuple(d.at for d in res.decisions[3:-1])
+    R = next_period_returns(res, CAL)["A"].to_numpy()
+    ah = amihud_hurvich(R[3:-1], x[3:])
+    assert st.values.mean() == pytest.approx(ah.beta_c, rel=1e-10)
+
+
+def test_late_dividend_inside_a_multi_session_gap():
+    """A has no print on Jan 8-9; Jan 10 books 110/100 from Jan 5. A dividend of 1 ex Jan 9 known Jan 11 turns
+    that segment into 111/100: the factor 1 + 0.01 / 1.1 is placed on Jan 9, a session without a print."""
+    w = World(("A", "B", "C"), start=IC_DAYS[0], end=IC_DAYS[-1])
+    for d in list(HIST) + list(IC_DAYS):
+        for e in ("A", "B", "C"):
+            if e == "A" and d in (date(2024, 1, 8), date(2024, 1, 9)):
+                continue
+            w.price(e, d, 110.0 if (e == "A" and d >= date(2024, 1, 10)) else 100.0)
+    w.dividend("A", date(2024, 1, 9), 1.0, known=close_at(date(2024, 1, 11)))
+    s = _ic_sheet(w, kinds={"stock": {**KINDS["stock"], "dividends": "dividends"}})
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay({d: {"A": 1.0, "B": 2.0, "C": 3.0}
+                                                                          for d in range(4)})))  # fmt: skip
+    B = booked_entity_returns(res, CAL)
+    assert B.loc[date(2024, 1, 9), "A"] == pytest.approx(0.01 / 1.1, rel=1e-12)
+    assert B.loc[date(2024, 1, 10), "A"] == pytest.approx(0.1, rel=1e-12)
+    assert next_period_returns(res, CAL).loc[0, "A"] == pytest.approx(0.11, rel=1e-12)
+
+
+def test_late_action_after_a_correction_on_the_segment_start():
+    """Jan 5's close is corrected 100 -> 102 before the next print; Jan 8 books 112.2/102 = 1.1. A dividend of
+    1.02 ex Jan 8 known Jan 9 makes the segment (Jan 5, Jan 8] 113.22/102 = 1.11: the factor is 1 + 0.01 / 1.1,
+    the correction at the segment's start not counted in L(b) / L(a)."""
+    w = World(("A", "B", "C"), start=IC_DAYS[0], end=IC_DAYS[-1])
+    for d in list(HIST) + list(IC_DAYS):
+        for e in ("A", "B", "C"):
+            w.price(e, d, 112.2 if (e == "A" and d >= date(2024, 1, 8)) else 100.0)
+    w.price("A", date(2024, 1, 5), 102.0, known=datetime(2024, 1, 6, 1, 0, tzinfo=UTC))
+    w.dividend("A", date(2024, 1, 8), 1.02, known=close_at(date(2024, 1, 9)))
+    s = _ic_sheet(w, kinds={"stock": {**KINDS["stock"], "dividends": "dividends"}})
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay({d: {"A": 1.0, "B": 2.0, "C": 3.0}
+                                                                          for d in range(4)})))  # fmt: skip
+    assert res.counters.get("corrections_booked") == 1 and res.counters.get("late_actions") == 1
+    B = booked_entity_returns(res, CAL)
+    assert B.loc[date(2024, 1, 5), "A"] == pytest.approx(0.02, rel=1e-12)
+    assert B.loc[date(2024, 1, 8), "A"] == pytest.approx(1.1 * (1.0 + 0.01 / 1.1) - 1.0, rel=1e-12)
+
+
+def test_ic_with_tied_returns():
+    w = World(NAMES, start=IC_DAYS[0], end=IC_DAYS[-1])
+    jump = dict(zip(NAMES, (0.01, 0.01, 0.02, 0.03), strict=True))
+    for d in list(HIST) + list(IC_DAYS):
+        for e in NAMES:
+            w.price(e, d, 100.0 * (1.0 + jump[e]) if d >= JUMP[0] else 100.0)
+    s = _ic_sheet(w)
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
+    st = res.statistic
+    assert st.values[0] == pytest.approx(spearmanr([1, 2, 3, 4], list(jump.values()))[0], abs=1e-12)
+    assert st.values[0] != pytest.approx(1.0)
+
+
+def test_skipped_decisions_are_dropped():
+    """D is first priced on Jan 10 and the universe needs 4 names: decisions 0 and 1 are skipped."""
+    w = World(NAMES, start=IC_DAYS[0], end=IC_DAYS[-1])
+    for d in list(HIST) + list(IC_DAYS):
+        for e in NAMES:
+            if e == "D" and d < date(2024, 1, 10):
+                continue
+            w.price(e, d, 100.0 * (1.0 + 0.01 * NAMES.index(e)) if d >= JUMP[2] else 100.0)
+    s = _ic_sheet(w, universe={"static": {"entities": list(NAMES)}, "min_size": 4})
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
+    assert res.counters["skipped_universe_too_small"] == 2
+    st = res.statistic
+    assert st.dropped == {"decision_skipped": 2, "ic_last_window": 1}
+    assert st.dates == (res.decisions[2].at,)
+
+
+def test_trailing_stale_benchmark_sessions_are_dropped():
+    days = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 4, 30))
+    rng = np.random.default_rng(6)
+    w = _paired_world(rng.normal(0.0, 0.01, len(days)), rng.normal(0.0, 0.01, len(days)), days,
+                      skip=(days[-1], days[-2]))  # fmt: skip
+    s = _sheet(w, hypothesis={"quantity": "active_return", "benchmark": BENCH, "direction": "greater"})
+    res = run_backtest(s, w.catalog())
+    st = res.statistic
+    assert st.dropped["benchmark_missing"] == 2 and st.meta["benchmark_merged_sessions"] == 0
+    assert st.dates[-1] == CAL.close_utc(days[-3])
+
+
+def test_a_halt_that_resumes_is_not_a_delisting():
+    """D has no print from Jan 12 to Jan 22 (stale under the policy from the Jan 22 close) and resumes on Jan 23:
+    it is not delisted for good, so no window takes the delisting return; Jan 23's catch-up growth (from Jan 11)
+    spans decision 2's fill and is left out."""
+    _s, res = _stopping_world(date(2024, 1, 11), resume=date(2024, 1, 23))
+    R = next_period_returns(res, CAL)
+    assert R.attrs["delisted"] == 0
+    B = booked_entity_returns(res, CAL)
+    assert R.loc[2, "D"] == pytest.approx(B.loc[date(2024, 1, 24), "D"], rel=1e-12)
+    assert R.loc[1, "D"] == pytest.approx(B.loc[date(2024, 1, 11), "D"], rel=1e-12)
+
+
+def test_a_next_fill_after_the_period_caps_the_window():
+    """The last decision is on the period's last session (Jan 23), so decision 2's next fill (Jan 24) lies after
+    the period: its window ends with the period, and names printing to the end are not partial."""
+    days = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 1, 23))
+    w = World(NAMES, start=days[0], end=days[-1])
+    for d in list(HIST) + list(days):
+        for j, e in enumerate(NAMES):
+            w.price(e, d, 100.0 * (1.0 + 0.01 * (j + 1)) if d >= JUMP[2] else 100.0)
+    s = _ic_sheet(w)
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
+    assert res.decisions[-1].session == days[-1]
+    R = next_period_returns(res, CAL)
+    assert R.attrs["partial_window"] == 0 and R.attrs["delisted"] == 0
+    assert R.loc[2].to_numpy() == pytest.approx([0.01, 0.02, 0.03, 0.04], rel=1e-12)
+    assert res.statistic.dropped == {"ic_constant": 2, "ic_last_window": 1}  # windows 0 and 1 are flat
+    assert res.statistic.values[-1] == pytest.approx(1.0)
