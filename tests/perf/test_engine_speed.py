@@ -101,3 +101,18 @@ def test_replay_rerun_budget(world):
         times.append(time.perf_counter() - t0)
     print(f"\nreplay rerun: median {statistics.median(times):.2f} s")
     assert statistics.median(times) < 10.0  # budget relaxed from 3 s; measured 3.5-4.9 s
+
+
+def test_lookahead_test_timing(world):
+    """The default look-ahead test (3 cuts x truncated and injected reruns, replayed predictions) on the target
+    sheet. The spec sets no budget beyond the run's own; the bound guards against a regression."""
+    from quant_lab.backtest.lookahead import lookahead_test
+
+    sheet, cat = world
+    real = run_backtest(sheet, cat)
+    t0 = time.perf_counter()
+    rep = lookahead_test(sheet, cat, real)
+    took = time.perf_counter() - t0
+    print(f"\nlook-ahead test: {took:.1f} s, cuts {rep.tested} of {rep.total}, {rep.status}")
+    assert rep.status == "passed", rep.failures
+    assert took < 180.0

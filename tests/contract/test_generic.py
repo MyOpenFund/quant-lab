@@ -93,6 +93,10 @@ BACKTEST = [
     "RunOptions",
     "PreparedRun",
     "BacktestResult",
+    "lookahead_test",
+    "stratified_cuts",
+    "LookaheadReport",
+    "LookaheadFailure",
     "JournalLine",
     "check_journal_lines",
 ]

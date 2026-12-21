@@ -30,9 +30,19 @@ Phase 2b-1: the backtest engine (in progress).
   the decision, the universe and prediction summaries, fills and cancellations inside their interval,
   weights, exposure and turnover, and positions, cash and equity recomputed from the lines; the journal does
   not depend on the hash seed.
+- **Look-ahead test** (`lookahead_test`, `stratified_cuts`, `LookaheadReport`, `LookaheadFailure`): on by
+  default (`evaluation.lookahead_check`, `RunOptions.lookahead`), at `k` stratified cuts (3) plus any extra
+  ones, the engine reruns up to the cut on the catalog truncated there and with future rows injected,
+  replaying earlier predictions and recomputing the tested one with a cold cache, and requires the same
+  prediction, target, fit states and booking curve; `BacktestResult.lookahead` carries the report ("look-ahead
+  test passed on k of D decisions"), and a run with it off discloses `lookahead_not_run`. A `replay` may
+  leave out its `stop_after` decision, which is then predicted.
+- **Injected and truncated catalogs.** `Catalog.with_future_rows` injects into a table its source does not
+  list in `table_roles` (read as observations, as the view does; it used to be skipped); its fingerprint
+  digests the injected rows on top of the source's own fingerprint; both views are faster on large tables.
 - **Disclosures.** A sheet without a cash rate discloses `no_cash_rate` (a data gap stays
-  `cash_rate_missing`); `RunOptions.out_dir`, `lookahead` and `measure_cache` are accepted but not used yet
-  and are disclosed (`lookahead_not_run`: look-ahead test not run in this version). The ledger identity is
+  `cash_rate_missing`); `RunOptions.out_dir` and `measure_cache` are accepted but not used yet and are
+  disclosed. The ledger identity is
   checked at every session close; the market reader gives a name with no mark the class whose price series has a row for it,
   refusing a name priced in two classes (`[ambiguous_class]`).
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one

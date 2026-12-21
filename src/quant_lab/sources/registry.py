@@ -152,9 +152,9 @@ class _TruncatedMarket(_View):
         cached = memo.get(series_id)
         if cached is not None and cached[0] is frame:
             return cached[1]  # the same object each time, so a view family keeps its series index
-        df = frame.df
-        out = SeriesFrame.from_frame(
-            df[df["known_at"] <= pd.Timestamp(self._t)].reset_index(drop=True), meta=frame.meta
+        df = frame._df  # a subset of a normalised frame is normalised: no copy, no second pass
+        out = SeriesFrame._trusted(
+            df[df["known_at"] <= pd.Timestamp(self._t)].reset_index(drop=True), frame.meta
         )
         memo[series_id] = (frame, out)
         return out
@@ -300,9 +300,10 @@ class _FutureMarket(_View):
         super().__init__(inner)
         self._t = t
         self._frames: dict[str, SeriesFrame] = {}
+        self._rows: dict[str, pd.DataFrame] = {}
         roles = inner.table_roles()
         for sid in inner.series_ids():
-            if roles.get(sid) != "observations":
+            if roles.get(sid, "observations") != "observations":
                 continue
             frame = inner.series(sid)
             df = frame.df
@@ -320,9 +321,12 @@ class _FutureMarket(_View):
                     "value": rng.normal(0.0, 1e6, size=n),
                 }
             )
-            self._frames[sid] = SeriesFrame.from_frame(
-                pd.concat([df, rows], ignore_index=True), meta=frame.meta
-            )
+            self._rows[sid] = rows
+            # string columns go through object and back, so each is one contiguous array again: a column
+            # concatenated in pieces makes every later row take much slower
+            strings = {c: df[c].dtype for c in df.columns if isinstance(df[c].dtype, pd.StringDtype)}
+            both = pd.concat([df.astype(dict.fromkeys(strings, object)), rows], ignore_index=True)
+            self._frames[sid] = SeriesFrame.from_frame(both.astype(strings), meta=frame.meta)
 
     def series_ids(self) -> list[str]:
         return self._inner.series_ids()
@@ -339,7 +343,8 @@ class _FutureMarket(_View):
         return self._inner.series(series_id)
 
     def fingerprint(self) -> list[SnapshotInput]:
-        digest = _future_digest([(sid, f.df.to_csv(index=False)) for sid, f in sorted(self._frames.items())])
+        # the inner fingerprint identifies the base rows: the digest covers the injected ones
+        digest = _future_digest([(sid, r.to_csv(index=False)) for sid, r in sorted(self._rows.items())])
         times = [m for f in self._frames.values() if (m := f.max_known_at()) is not None]
         view = _view_input(
             "future_rows",

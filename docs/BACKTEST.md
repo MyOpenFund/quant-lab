@@ -1,7 +1,7 @@
 # Backtest engine
 
 The decision-date engine of `quant_lab.backtest`. This page grows with the engine; the sheet reference,
-clocks, marks and fills, the ledger, the look-ahead test and the input services are added with the CLI.
+clocks, marks and fills, the ledger and the input services are added with the CLI.
 
 ## The journal
 
@@ -101,10 +101,44 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
   decision; a breach is `[ledger_identity]`, a ledger bug.
 - A sheet without a cash rate discloses `no_cash_rate` (cash earns nothing, negative cash pays the spread
   only); a declared rate with no value known on a day discloses `cash_rate_missing` with the day count.
-- `RunOptions.out_dir`, `lookahead` and `measure_cache` are accepted and not used yet. A run with the
-  look-ahead test on (the sheet's `evaluation.lookahead_check`, or `lookahead=True`) discloses
-  `lookahead_not_run` ("look-ahead test not run in this version"); `out_dir` discloses `out_dir_ignored`
-  and `measure_cache=False` discloses `measure_cache_ignored`.
+- `RunOptions.out_dir` and `measure_cache` are accepted and not used yet: `out_dir` discloses
+  `out_dir_ignored` and `measure_cache=False` discloses `measure_cache_ignored`.
+
+## The look-ahead test
+
+A run with the test on (`RunOptions.lookahead`, else the sheet's `evaluation.lookahead_check`, on by
+default) ends with `lookahead_test(sheet, catalog, result)`; its `LookaheadReport` is `result.lookahead`.
+A run with it off carries a `not_run` report and discloses `lookahead_not_run`.
+
+- **Cuts.** `stratified_cuts(D, k, rng)` draws one decision uniformly in each block of
+  `np.array_split(range(D), k)`, every decision when `k >= D`; `k` is `evaluation.lookahead_cuts` (3), the
+  rng `default_rng([seed, LOOKAHEAD_STREAM])`. `extra` adds decisions (the dry run's refit and
+  universe-change instants); one out of range is `[bad_option]`.
+- **Two reruns per cut `j`**, each with `stop_after=j`, so its root view is at `t_j` and the entity codes,
+  classes and input refusals are built from what is known then:
+  - `truncated`: on `catalog.truncated(t_j)`;
+  - `future`: on `catalog.with_future_rows(t_j, default_rng([seed, INJECTION_STREAM, j]), 20)`: extreme
+    values, new versions, backfills, later dates and a new entity, all known after `t_j`.
+- **What a rerun does.** It replays the real run's predictions of the decisions before `j` and recomputes
+  prediction `j` (`replay` may leave out the `stop_after` decision, which is then predicted), so a
+  prediction is never read back from the run it tests. Its input services are the run's with a cold cache
+  (`cache=None`), or new ones from a factory passed as `inputs`. It does not run the look-ahead test itself,
+  and it never writes to the real result.
+- **What must be equal**, exactly (NaN equals NaN): prediction `j` (scores, expected returns,
+  uncertainties, meta), target `j` (or its absence on a skipped decision), the fit states of decisions
+  `0..j`, and every point of the booking curve up to `t_j`. A difference is a `LookaheadFailure` with field
+  `prediction`, `target`, `fit` or `booking_curve` and a detail naming the first difference; a rerun that
+  raises (the real run did not) is field `error`.
+- **What it catches.** A model or a fit that reads past `t_d` (a later view built on the view's catalog, the
+  raw source) changes under truncation or injection; a booking step that reads past its instant changes the
+  booking curve; a model drawing from an unseeded generator differs between the run and the rerun. A model
+  drawing from the context's `rng` passes: its seed depends only on the sheet seed and the decision.
+- **What it is not.** It is evidence on the tested decisions, not a proof: the box says "look-ahead test
+  passed on k of D decisions" (failed: "look-ahead test failed on m of k tested decisions (D decisions)").
+- **Cost.** A rerun cannot reuse the real run's prepared stream (its data differ by construction), so it
+  books from the start to its cut: the test costs about `2 x sum(j) / D` full runs. On 20 years x 500
+  entities x weekly decisions, the default test (cuts 171, 440, 781 of 992) takes about 130 s, after a run
+  of about 45 s.
 
 ## Parameters register
 
@@ -126,3 +160,8 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
 | `momentum` defaults | `lookback` 252, `skip` 21 sessions | `models.builtin.MomentumParams` | [OURS] |
 | `moving_average` defaults | `fast` 50, `slow` 200 sessions | `models.builtin.MAParams` | [OURS] |
 | seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2 | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM` | [OURS] |
+| look-ahead failure detail | cut to 200 characters | `lookahead.DETAIL_MAX` | [OURS] |
+| look-ahead injected rows | 20 per observation table (`n_inject`) | `lookahead_test(n_inject=20)` | the phase 1 `with_future_rows` default |
+| look-ahead cold cache | the rerun's input services with `cache=None`, unless `inputs` is a factory | `lookahead._fresh_inputs` | cold cache from the spec; `None` [OURS] |
+| look-ahead failed box | "look-ahead test failed on m of k tested decisions (D decisions)" | `LookaheadReport.box_text` | passed text from the spec; failed and not-run texts [OURS] |
+| replay without the cut | a replay may leave out the `stop_after` decision, which is predicted; any other missing decision is `[bad_replay]` | `engine.run_backtest` | [OURS] |

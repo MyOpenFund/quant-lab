@@ -18,6 +18,7 @@ from quant_lab.backtest.journal import (
     read_journal,
     write_journal,
 )
+from quant_lab.backtest.lookahead import LookaheadFailure, LookaheadReport, lookahead_test, stratified_cuts
 from quant_lab.backtest.market import MarketReader
 from quant_lab.backtest.models import (
     DecisionContext,
@@ -58,6 +59,8 @@ __all__ = [
     "JournalCheck",
     "JournalLine",
     "LabelSet",
+    "LookaheadFailure",
+    "LookaheadReport",
     "MarketReader",
     "Model",
     "ModelCard",
@@ -79,6 +82,7 @@ __all__ = [
     "line_hash",
     "list_models",
     "load_sheet",
+    "lookahead_test",
     "make_context",
     "model",
     "model_code_version",
@@ -86,6 +90,7 @@ __all__ = [
     "read_journal",
     "run_backtest",
     "sheet_hash",
+    "stratified_cuts",
     "validate_prediction",
     "write_journal",
 ]

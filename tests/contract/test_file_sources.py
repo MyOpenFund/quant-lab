@@ -3,7 +3,7 @@
 import filecmp
 import json
 import shutil
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -373,6 +373,24 @@ def test_future_rows_are_injected_after_t_and_truncation_removes_them():
     assert tf.get("e").events("meeting") == tc.get("e").events("meeting")
     for name in ("d", "m", "e"):
         assert check_source(f.get(name)) == []
+
+
+def test_future_rows_reach_a_table_its_source_does_not_list():
+    """A source that lists only its system-knowledge tables in ``table_roles`` still gets future rows in the
+    others (the view reads an unlisted table as observations), with the base dtypes and fingerprints that tell
+    two injections apart."""
+    from backtest_world import MemSeries, row
+    from quant_lab.data.snapshot import catalog_fingerprint
+
+    base = Catalog({"m": MemSeries([row("close", "A", date(2024, 1, 2), 100.0)], name="m")})
+    f = base.with_future_rows(T0, np.random.default_rng(1), n=4)
+    df, bdf = f.get("m").series("close").df, base.get("m").series("close").df
+    assert len(df) == 5 and df.dtypes.to_dict() == bdf.dtypes.to_dict()
+    other = base.with_future_rows(T0, np.random.default_rng(2), n=4)
+    fps = {catalog_fingerprint(x) for x in (base, f, other)}
+    assert len(fps) == 3
+    # the truncated view of the injected catalog is the base again
+    pd.testing.assert_frame_equal(f.truncated(T0).get("m").series("close").df, bdf)
 
 
 def test_future_rows_deterministic_for_a_seed():

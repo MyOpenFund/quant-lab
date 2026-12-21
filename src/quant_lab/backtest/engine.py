@@ -112,8 +112,11 @@ class PreparedRun:
 
 @dataclass(frozen=True)
 class RunOptions:
-    """``out_dir``, ``lookahead`` and ``measure_cache`` are accepted and not used yet: a run discloses them
-    (``out_dir_ignored``, ``lookahead_not_run``, ``measure_cache_ignored``)."""
+    """``lookahead`` runs the look-ahead test after the run (``None``: the sheet's
+    ``evaluation.lookahead_check``). ``replay`` replaces ``predict`` at the decisions it holds; a decision it
+    lacks is refused, except the ``stop_after`` decision, which is predicted (a look-ahead rerun recomputes
+    the decision it tests). ``out_dir`` and ``measure_cache`` are accepted and not used yet: a run discloses
+    them (``out_dir_ignored``, ``measure_cache_ignored``)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -145,7 +148,7 @@ class BacktestResult:
     cache_stats: dict[str, Any] = field(default_factory=dict)
     prepared: PreparedRun | None = None
     journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
-    lookahead: Any = None
+    lookahead: Any = None  # a LookaheadReport
     result: Any = None
 
     @cached_property
@@ -422,7 +425,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         elif len(universe) < sheet.universe.min_size:
             skipped, target, pred = "universe_too_small", None, Prediction({})
         else:
-            if opts.replay is not None:
+            if opts.replay is not None and (d.index in opts.replay or d.index != opts.stop_after):
                 if d.index not in opts.replay:
                     raise QuantLabError(
                         "bad_replay",
@@ -522,8 +525,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
                                counters["skipped_universe_too_small"]))  # fmt: skip
     lookahead = opts.lookahead if opts.lookahead is not None else sheet.evaluation.lookahead_check == "on"
-    if lookahead:
-        disc.append(Disclosure("lookahead_not_run", "look-ahead test not run in this version"))
+    if not lookahead:
+        disc.append(Disclosure("lookahead_not_run", "look-ahead test not run (evaluation.lookahead_check off, "
+                               "or RunOptions.lookahead=False)"))  # fmt: skip
     if opts.out_dir is not None:
         disc.append(Disclosure("out_dir_ignored", "out_dir is not used in this version: nothing was written"))
     if not opts.measure_cache:
@@ -539,6 +543,14 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         input_disclosures=tuple(book.disclosures), universe_disclosures=rule_disclosures,
         booking_ex_post=tuple(booking_ex_post),
     )  # fmt: skip
+    if lookahead:  # reruns on derived catalogs: they read the result, never write to it
+        from quant_lab.backtest.lookahead import lookahead_test
+
+        res.lookahead = lookahead_test(sheet, catalog, res, inputs=opts.inputs)
+    else:
+        from quant_lab.backtest.lookahead import LookaheadReport
+
+        res.lookahead = LookaheadReport.not_run(len(decisions_run))
     return res
 
 
