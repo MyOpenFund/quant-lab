@@ -171,10 +171,17 @@ See [METHODS.md](METHODS.md).
 | `snapshot/manifest.json` | `quant-lab/snapshot/v1` | `create_snapshot`, `quant-lab snapshot create` |
 | `result.json` | `quant-lab/result/v1` | `run_study`, `quant-lab run` |
 | `report.md` | | `write_report`, `quant-lab report` |
+| `strategy.yaml` | `quant-lab/strategy/v1` | you (`load_sheet`) |
+| `journal.jsonl` | `quant-lab/journal/v1` | `run_backtest` with `out_dir`, `quant-lab backtest run` |
+| `result.json` (run directory) | `quant-lab/backtest-result/v1` | `run_backtest` with `out_dir`, `quant-lab backtest run` |
+| `status.json` | `quant-lab/backtest-status/v1` | `run_backtest` with `out_dir` (`write_status`), read by `quant-lab backtest status` |
+| `equity.parquet` | | `run_backtest` with `out_dir`: per session the booking and attribution equity, attribution and cash returns, exposures and the first-release curve |
+| `sheet.yaml` (run directory) | `quant-lab/strategy/v1` | `run_backtest` with `out_dir`: the sheet as hashed |
 
 `quant-lab schema` prints the JSON schemas of the study, pre-registration and result files, each with its
-schema id as `$id` (`quant-lab/study/v1`, `quant-lab/prereg/v1`, `quant-lab/result/v1`). The schema id
-`quant-lab/strategy/v1` is reserved for a later version.
+schema id as `$id` (`quant-lab/study/v1`, `quant-lab/prereg/v1`, `quant-lab/result/v1`). A backtest run
+directory (`runs/backtest/<sheet id>/` by default) holds `status.json`, `journal.jsonl`, `result.json`,
+`equity.parquet` and `sheet.yaml`; see [BACKTEST.md](BACKTEST.md#the-result-and-the-run-directory).
 
 Source configs in a study take host paths through `${ENV}` placeholders or paths relative to the study
 file; neither reaches the analysis hash or the result. Results name sources by their catalog names and
@@ -198,6 +205,9 @@ folder (its `prereg.yaml`, else its `study.yaml`).
 | `report RESULT [--narrative FILE]` / `report lint FILE [--plain]` | The academic report / the numbers-in-prose lint. |
 | `power` | `--effect R --n N` (power), `--effect R --target P` (sample size), or `--prereg PREREG`. |
 | `schema [study\|prereg\|result]` | JSON schemas. |
+| `backtest run SHEET [--out DIR] [--no-lookahead]` | Runs a strategy sheet into a run directory (default `runs/backtest/<sheet id>/` next to the sheet), checks the written journal and prints a JSON summary (run directory, files, state, run id, sheet id and hash, data fingerprint, decisions, look-ahead status and box, journal check, answer, final curves, warning and disclosure codes). Exit 1 after writing on `[lookahead_failed]` or `[journal_check_failed]`; a vacuous look-ahead test exits 0 with a warning. |
+| `backtest status DIR` | Prints the run directory's `status.json`. |
+| `backtest journal check DIR [--with-data --sheet SHEET]` | `check_journal` on the run directory; prints `ok`, `with_data`, `n_lines`, `last_hash`, `checks` and `failed`; exit 1 with `[journal_check_failed]` when a check fails (an unreadable line fails `readable`). |
 | `graph-rule compare VECTORS... --rule JSON ...` | `compare_rules` on each vector set (an embedding-set folder or a `.npy` array) and, per rule, the aggregation over the sets: median, minimum and maximum `edge_jaccard` (sets where it is undefined are counted in `jaccard_nan_sets`, not averaged), mean `giant_share`, `isolates_share` and `components_per_100`, and the number of sets whose rule fell back. |
 
 **Exit codes.**
@@ -212,3 +222,8 @@ folder (its `prereg.yaml`, else its `study.yaml`).
   cutoff for inference, power below the floor (0.5) at its declared effect, or more than the allowed
   share of skipped periods. Power that was not computed (panel methods have no closed-form power) is not
   degraded data on its own: the report lists it under limitations.
+
+The `backtest` commands always print JSON (`--json` is accepted for clients), name no absolute path, and on an
+error add a JSON object `{code, message, problems}` on stderr after the coded line (`problems`: a sheet
+error's `{path, code, message, fix}`). They do not use code `3`. See
+[BACKTEST.md](BACKTEST.md#command-line).

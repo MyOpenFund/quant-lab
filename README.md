@@ -75,7 +75,7 @@ Until the first release, install from source:
 git clone https://github.com/MyOpenFund/quant-lab && cd quant-lab
 pip install -c constraints.txt -e ".[dev]"   # the library, the quant-lab command and the test tools
 pip install -e ".[embed]"                    # optional: sentence-transformers, to embed text
-pytest -q -m "slow or not slow"              # the whole suite, about 4 minutes
+pytest -q -m "slow or not slow"              # the whole suite, about 12 minutes
 ```
 
 Once released: `pip install myopenfund-quant-lab` (and `myopenfund-quant-lab[embed]`).
@@ -104,6 +104,14 @@ quant-lab report runs/confirmatory/result.json --narrative narrative.md
 monthly rank regressions). Exit codes: 0 ok, 1 error or refusal, 3 degraded data (see
 [docs/PUBLIC_API.md](docs/PUBLIC_API.md)).
 
+Backtests (phase 2, in progress) start from one strategy sheet. `examples/price_momentum` holds a weekly
+momentum sheet on 30 synthetic stocks: `python generate.py`, then `quant-lab backtest run strategy.yaml`
+books prices through marks and corrections in one cash ledger, fills each decision at the next close,
+reruns it on data cut at sampled decisions (the look-ahead test) and writes `runs/backtest/price-momentum/`
+(a hash-chained journal, the result, the equity curves, the status); `quant-lab backtest journal check
+runs/backtest/price-momentum --with-data --sheet strategy.yaml` re-derives every growth and fill from the data.
+Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs/BACKTEST.md)).
+
 ## Documentation
 
 - [docs/PUBLIC_API.md](docs/PUBLIC_API.md): the Python API, the study, pre-registration and result files,
@@ -112,6 +120,8 @@ monthly rank regressions). Exit codes: 0 ok, 1 error or refusal, 3 degraded data
   look-ahead is tested.
 - [docs/METHODS.md](docs/METHODS.md): each measure's algebra and stability, graph rules, stability and
   reference selectors.
+- [docs/BACKTEST.md](docs/BACKTEST.md): the backtest engine, its sheet, journal, look-ahead test and
+  parameters.
 - [docs/INFERENCE.md](docs/INFERENCE.md): the decision rule, the random-text null, permutations, placebos,
   the dry run and the pre-registration gate, with their limits.
 - [CHANGELOG.md](CHANGELOG.md).

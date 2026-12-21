@@ -2,7 +2,7 @@
 
 ## 0.2.0 (unreleased)
 
-Phase 2b-1: the backtest engine (in progress).
+Phase 2b-1: the backtest engine, its command line and a price example.
 
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
@@ -82,6 +82,20 @@ Phase 2b-1: the backtest engine (in progress).
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
   by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
   of 20 years x 500 entities takes about 5 s (was 24 s).
+- **Command line.** `quant-lab backtest run SHEET [--out DIR] [--no-lookahead]` writes the run directory
+  (default `runs/backtest/<sheet id>/` next to the sheet), checks the written journal and prints a JSON summary;
+  `backtest status DIR` prints the status file; `backtest journal check DIR [--with-data --sheet SHEET]`
+  prints the checks. Output is always JSON with no absolute path (`--json` is accepted). Exit 1 on an error
+  (with `{code, message, problems}` as JSON on stderr, a sheet error's problems included), and after writing
+  the outputs on a failed look-ahead test (`[lookahead_failed]`) or a journal that does not check
+  (`[journal_check_failed]`, an unreadable line included); a vacuous look-ahead test exits 0 with a warning.
+- **Price momentum example** (`examples/price_momentum`): 30 synthetic entities on XNYS from 2015 to 2019 with
+  a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
+  late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
+  the journal check with data.
+- **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
+  input services, the journal and its checks, the look-ahead test, the result, the command line and the
+  parameters register.
 
 ## 0.1.0 (unreleased)
 
