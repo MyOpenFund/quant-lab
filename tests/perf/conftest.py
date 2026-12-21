@@ -11,5 +11,7 @@ def pytest_collection_modifyitems(config, items):
     if os.environ.get("QUANT_LAB_PERF") == "1":
         return
     skip = pytest.mark.skip(reason="timing test: set QUANT_LAB_PERF=1")
+    here = __file__.rsplit("/", 1)[0]
     for item in items:
-        item.add_marker(skip)
+        if str(item.path).startswith(here):
+            item.add_marker(skip)
