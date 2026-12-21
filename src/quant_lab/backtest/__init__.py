@@ -14,6 +14,7 @@ from quant_lab.backtest.journal import (
     CheckItem,
     JournalCheck,
     JournalLine,
+    check_journal,
     check_journal_lines,
     journal_genesis,
     line_hash,
@@ -39,6 +40,7 @@ from quant_lab.backtest.models import (
     validate_prediction,
 )
 from quant_lab.backtest.models.contract import check_model
+from quant_lab.backtest.reference import ReferenceFill, reference_fill, reference_growths
 from quant_lab.backtest.result import STRATEGY_RESULT_SCHEMA, StrategyResult, load_strategy_result
 from quant_lab.backtest.sheet import (
     STRATEGY_SCHEMA,
@@ -77,6 +79,7 @@ __all__ = [
     "PortfolioState",
     "Prediction",
     "PreparedRun",
+    "ReferenceFill",
     "RunOptions",
     "SheetError",
     "SheetProblem",
@@ -86,6 +89,7 @@ __all__ = [
     "build_model",
     "build_sheet_catalog",
     "canonical_sheet",
+    "check_journal",
     "check_journal_lines",
     "check_model",
     "journal_genesis",
@@ -101,6 +105,8 @@ __all__ = [
     "performance_metrics",
     "read_journal",
     "read_status",
+    "reference_fill",
+    "reference_growths",
     "run_backtest",
     "sheet_hash",
     "stratified_cuts",

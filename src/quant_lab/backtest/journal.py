@@ -20,6 +20,11 @@ reconcile (with exposure and turnover), positions, cash and equity that recomput
 into the result. It reads no data, so it certifies bookkeeping, not the absence of look-ahead; the cash legs
 (interest, borrow, financing, late entries), a correction's P&L and a trade's ``units x price`` need the data
 and are not re-derived.
+
+``check_journal(run_dir, sheet_path=, with_data=)`` checks a run directory (``journal.jsonl`` and the hashes
+bound in ``result.json``); with the data it rebuilds the sheet's catalog and re-derives every growth and fill
+through the independent reference path (``quant_lab.backtest.reference``), and checks every decision's
+observation clocks.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ __all__ = [
     "JournalCheck",
     "JournalLine",
     "build_journal",
+    "check_journal",
     "check_journal_lines",
     "journal_genesis",
     "line_hash",
@@ -669,3 +675,132 @@ def check_journal_lines(
     return JournalCheck(
         ok=all(c.ok for c in checks.values()), checks=checks, n_lines=len(lines), last_hash=last
     )
+
+
+# --- the check of a run directory, with or without the data -------------------------------------------------
+
+RUN_JOURNAL = "journal.jsonl"
+RUN_RESULT = "result.json"
+DATA_CHECKS = ("growths_rederived", "fills_rederived", "max_known_at_le_decision")
+
+
+class _RunFiles(BaseModel):
+    lines: list[JournalLine]
+    sheet_hash: str
+    data_fingerprint: str
+    last_hash: str | None
+
+
+def _read_run_dir(run_dir: str | Path) -> _RunFiles:
+    """The journal and, from ``result.json``, the sheet hash (``sheet.sheet_hash``), the data fingerprint
+    (``data_fingerprint``, a snapshot id or ``{snapshot_id, ...}``) and the bound last hash
+    (``journal.last_hash``). A missing or unreadable file is ``[bad_run_dir]``."""
+    d = Path(run_dir)
+    journal, result = d / RUN_JOURNAL, d / RUN_RESULT
+    if not journal.is_file() or not result.is_file():
+        raise QuantLabError("bad_run_dir", f"{d.name!r} holds no {RUN_JOURNAL} and {RUN_RESULT}")
+    try:
+        r = json.loads(result.read_text(encoding="utf-8"))
+        fp = r["data_fingerprint"]
+        fp = fp["snapshot_id"] if isinstance(fp, Mapping) else fp
+        files = _RunFiles(
+            lines=[],
+            sheet_hash=r["sheet"]["sheet_hash"],
+            data_fingerprint=fp,
+            last_hash=r["journal"]["last_hash"],
+        )
+    except (ValueError, KeyError, TypeError, ValidationError) as e:
+        raise QuantLabError("bad_run_dir", f"{RUN_RESULT}: {type(e).__name__} {e}") from None
+    files.lines = read_journal(journal)
+    return files
+
+
+def check_journal(
+    run_dir: str | Path, *, sheet_path: str | Path | None = None, with_data: bool = False
+) -> JournalCheck:
+    """Check a run directory's journal: ``check_journal_lines`` with the genesis and the last hash bound in
+    ``result.json``; ``with_data`` also re-derives the growths and the fills from the catalog through the
+    reference path (``quant_lab.backtest.reference``) and checks every decision's observation clocks.
+
+    With data, ``sheet_path`` is required (``[sheet_required]``), its hash must be the run's
+    (``[sheet_mismatch]``), and the catalog it builds (relative paths against its folder) must have the run's
+    data fingerprint (``[data_mismatch]``)."""
+    run = _read_run_dir(run_dir)
+    genesis = journal_genesis(run.sheet_hash, run.data_fingerprint)
+    base = check_journal_lines(run.lines, last_hash=run.last_hash, genesis=genesis)
+    if not with_data:
+        return base
+    if sheet_path is None:
+        raise QuantLabError("sheet_required", "the check with data needs the run's sheet: give sheet_path")
+    from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet, sheet_hash
+    from quant_lab.data.snapshot import catalog_fingerprint
+
+    sheet = load_sheet(sheet_path)
+    got = sheet_hash(sheet)
+    if got != run.sheet_hash:
+        raise QuantLabError(
+            "sheet_mismatch",
+            f"the sheet's hash {got[:12]} is not the run's {run.sheet_hash[:12]}: give the run's sheet",
+        )
+    catalog = build_sheet_catalog(sheet, Path(sheet_path).parent)
+    fp = catalog_fingerprint(catalog)
+    if fp != run.data_fingerprint:
+        raise QuantLabError(
+            "data_mismatch", f"the sheet's data has fingerprint {fp[:12]}, the run's is {run.data_fingerprint[:12]}: "
+            "the check re-derives the run on its own data",
+        )  # fmt: skip
+    checks = dict(base.checks) | _data_checks(run.lines, catalog, sheet)
+    return JournalCheck(
+        ok=all(c.ok for c in checks.values()), checks=checks, n_lines=base.n_lines, last_hash=base.last_hash
+    )
+
+
+def _data_checks(lines: Sequence[JournalLine], catalog, sheet) -> dict[str, CheckItem]:
+    """The checks with data (``DATA_CHECKS``) of journal lines, against the reference path."""
+    from quant_lab.backtest.reference import ReferencePath, growths_close
+
+    ref = ReferencePath(catalog, sheet)
+    f = {n: _Fails() for n in DATA_CHECKS}
+    sources = set(sheet.sources)
+    for i, x in enumerate(lines):
+        until = lines[i + 1].t_d if i + 1 < len(lines) else sheet.period.as_of
+        # growths
+        want = ref.growths(x.t_d, until)
+        for e in sorted(set(want) | set(x.growths)):
+            got, exp = x.growths.get(e, []), want.get(e, [])
+            if [s for s, _ in got] != [s for s, _ in exp]:
+                f["growths_rederived"].add(
+                    i,
+                    f"{e!r} books marks {[str(s) for s, _ in got]}, the reference {[str(s) for s, _ in exp]}",
+                )
+                continue
+            for (s, g), (_, r) in zip(got, exp, strict=True):
+                if not growths_close(g, r):
+                    f["growths_rederived"].add(i, f"{e!r} at {s}: growth {g!r}, the reference {r!r}")
+        # fills
+        for t in x.trades:
+            fill = ref.fill(t.entity, t.decision_at)
+            booked = (t.session, t.fill_at, t.observed_at, t.price)
+            if fill is None or tuple(fill) != booked:
+                f["fills_rederived"].add(
+                    i, f"trade on {t.entity!r} fills at {t.session} ({t.fill_at.isoformat()}, price {t.price!r}), the "
+                    + ("reference finds no fill" if fill is None else
+                       f"reference at {fill.session} ({fill.fill_at.isoformat()}, price {fill.price!r})"),
+                )  # fmt: skip
+        for c in x.cancelled:
+            if c.reason in ("unfilled", "end_of_run"):
+                fill = ref.fill(c.entity, x.t_d)
+                if fill is not None and fill.fill_at <= c.at:
+                    f["fills_rederived"].add(
+                        i, f"order on {c.entity!r} cancelled ({c.reason}) at {c.at.isoformat()}, the reference fills "
+                        f"it at {fill.session} ({fill.fill_at.isoformat()})",
+                    )  # fmt: skip
+        # observation clocks
+        for src, t in sorted(x.max_known_at.items()):
+            if src not in sources:
+                f["max_known_at_le_decision"].add(i, f"source {src!r} is not a source of the sheet")
+            elif t is not None and t > x.t_d:
+                f["max_known_at_le_decision"].add(
+                    i, f"source {src!r} read {t.isoformat()}, after the decision"
+                )
+    return {n: f[n].item() for n in DATA_CHECKS}

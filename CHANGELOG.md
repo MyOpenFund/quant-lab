@@ -30,6 +30,10 @@ Phase 2b-1: the backtest engine (in progress).
   the decision, the universe and prediction summaries, fills and cancellations inside their interval,
   weights, exposure and turnover, and positions, cash and equity recomputed from the lines; the journal does
   not depend on the hash seed.
+- **Journal check with data** (`check_journal`, `reference_growths`, `reference_fill`): a run directory's
+  journal checked with its genesis and bound last hash and, with the run's sheet and data, every growth and
+  fill re-derived through an independent reference path (`growths_rederived` within 1e-10,
+  `fills_rederived` exact, `max_known_at_le_decision`).
 - **Look-ahead test** (`lookahead_test`, `stratified_cuts`, `LookaheadReport`, `LookaheadFailure`): on by
   default (`evaluation.lookahead_check`, `RunOptions.lookahead`), at `k` cuts (3) stratified over the
   informative decisions plus any extra ones, the engine reruns up to the cut on the catalog truncated there
