@@ -315,9 +315,12 @@ def test_lookahead_uses_a_cold_cache(cat, monkeypatch):
     res = run(cat, InputServices(cache=real_cache), lookahead=True)
     assert res.lookahead.status == "passed" and real_cache.stats["hits"] > 0
     reruns = [c for c in made if c is not real_cache]
-    assert len(reruns) == 2 * len(res.lookahead.tested)  # one per cut and variant, none shared
+    # three reruns per cut (truncated, future, booking cut), none shared
+    assert len(reruns) == 3 * len(res.lookahead.tested)
     assert len({id(c) for c in reruns}) == len(reruns)
-    assert all(c.stats["hits"] == 0 and c.stats["misses"] > 0 for c in reruns)  # cold: computed afresh
+    assert all(c.stats["hits"] == 0 for c in reruns)  # cold: nothing served from the real run
+    # the two reruns that recompute decision j compute its measures afresh; the booking cut replays it
+    assert sum(c.stats["misses"] > 0 for c in reruns) >= 2 * len(res.lookahead.tested)
     assert all(c.data_fingerprint != real_cache.data_fingerprint for c in reruns)
 
 
