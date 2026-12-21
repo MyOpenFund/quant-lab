@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import multiprocessing as mp
@@ -10,7 +11,7 @@ import socket
 import sys
 import time
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import ClassVar
 
 import numpy as np
@@ -24,9 +25,12 @@ from quant_lab.backtest.search import (
     COMMON_DATES_MIN,
     LEDGER_SCHEMA,
     SearchLedger,
+    _dumps,
     _locked,
     check_ledger,
     effective_trials,
+    entry_hash,
+    ledger_genesis,
     ledger_prefix,
     resolve_ledger,
     rho_bar_matrix,
@@ -89,10 +93,12 @@ DATES = tuple(pd.bdate_range("2010-01-01", periods=600).date)
 
 
 def record(led: SearchLedger, s, values, *, dates=DATES, quantity=None, frequency="session", kind="run",
-           returns=None) -> str:  # fmt: skip
+           returns=None, fp="fp", **start) -> str:  # fmt: skip
     """A start and a completion with a synthetic statistic series; returns the run id."""
     q = quantity or (s.hypothesis.quantity if s.hypothesis is not None else "excess_return")
-    rid = led.start(s, data_fingerprint="fp", model_code_version={"source_sha256": "x"}, kind_of_run=kind)
+    rid = led.start(
+        s, data_fingerprint=fp, model_code_version={"source_sha256": "x"}, kind_of_run=kind, **start
+    )
     vals = np.asarray(values, dtype=float)
     r = returns if returns is not None else pd.Series(vals, index=list(dates[: vals.size]))
     led.complete(rid, returns=r, statistic=Stat(q, frequency, tuple(dates[: vals.size]), vals))
@@ -329,7 +335,7 @@ class _FakeMsvcrt:
         ino = os.fstat(fd).st_ino
         if mode == self.LK_NBLCK:
             if ino in self.held:
-                raise OSError("locked")
+                raise OSError(errno.EACCES, "locked")
             self.held.add(ino)
         else:
             self.held.discard(ino)
@@ -395,7 +401,8 @@ def test_tampered_series_detected(tmp_path):
     assert chk.chain and not chk.series_hashes and not chk.ok
     # the run's own series no longer checks: it is not comparable, so every variant counts as independent
     t = effective_trials(led.entries(), sheet(), current_run_id=rid, path=tmp_path)
-    assert t.n_comparable == 0 and t.not_comparable == {"series_hash": 1} and t.n_eff == 1.0
+    assert t.n_comparable == 1 and t.not_comparable == {"series_hash": 1} and t.n_eff == 1.0
+    assert t.n_measured == 0
 
 
 def test_crash_mid_append_leaves_a_readable_ledger(tmp_path):
@@ -408,9 +415,12 @@ def test_crash_mid_append_leaves_a_readable_ledger(tmp_path):
     chk = check_ledger(tmp_path)
     assert not chk.ok and chk.chain and chk.n_entries == 2 and "partial last line" in chk.detail
     assert effective_trials(led.entries(), sheet(), current_run_id=rid, path=tmp_path).n == 1
-    led.start(sheet(seed=1), data_fingerprint="fp", model_code_version={})  # the next write removes it
+    led.start(sheet(seed=1), data_fingerprint="fp", model_code_version={})  # the next write moves it aside
     chk = check_ledger(tmp_path)
     assert chk.ok and chk.n_entries == 3 and p.read_bytes().endswith(b"\n")
+    aside = list(tmp_path.glob("entries.partial-*"))
+    assert len(aside) == 1 and aside[0].read_bytes() == b'{"kind":"start","run_id":"half'
+    assert "kept aside" in chk.detail
 
 
 def test_unreadable_middle_line_is_refused(tmp_path):
@@ -464,6 +474,7 @@ def test_explicit_ledger_option(tmp_path):
     res = run_backtest(run_sheet(w), w.catalog(), options=RunOptions(ledger=tmp_path / "mine"))
     assert [e.run_id for e in SearchLedger(tmp_path / "mine").entries()] == [res.ledger["run_id"]] * 2
     assert SearchLedger().entries() == []
+    assert "private_ledger" in codes(res.disclosures)
 
 
 def test_not_recorded_is_disclosed():
@@ -471,7 +482,8 @@ def test_not_recorded_is_disclosed():
     res = run_backtest(run_sheet(w), w.catalog(), options=RunOptions(ledger=False))
     assert "not_recorded" in codes(res.disclosures) and not res.ledger["recorded"]
     assert SearchLedger().entries() == []
-    assert "not_recorded" not in codes(run_backtest(run_sheet(w), w.catalog()).disclosures)
+    plain = codes(run_backtest(run_sheet(w), w.catalog()).disclosures)
+    assert not {"not_recorded", "private_ledger", "replayed_run_recorded"} & set(plain)
 
 
 def test_out_dir_run_is_recorded(tmp_path):
@@ -506,7 +518,7 @@ def test_series_frame_joins_sessions_and_statistic_dates(tmp_path):
     led.complete(rid, returns=rets, statistic=Stat("signal_link", "decision", (DATES[1], DATES[5]),
                                                    np.array([0.5, -0.5])))  # fmt: skip
     df = pd.read_parquet(tmp_path / "series" / f"{rid}.parquet")
-    assert list(df["date"]) == [DATES[0], DATES[1], DATES[2], DATES[5]]
+    assert list(df["date"]) == [DATES[k].isoformat() for k in (0, 1, 2, 5)]
     assert (
         np.isnan(df["statistic"][0]) and df["statistic"][1] == 0.5 and np.isnan(df["attribution_return"][3])
     )
@@ -563,7 +575,7 @@ def test_rho_matrix_equals_pairwise_oracle():
 def test_rho_matrix_skips_constant_series():
     x = np.random.default_rng(10).normal(size=(300, 3))
     x[:, 2] = 1.0
-    rho, pairs, _ = rho_bar_matrix(pd.DataFrame(x))
+    rho, pairs, _, _ = rho_bar_matrix(pd.DataFrame(x))
     assert pairs == 1 and rho == pytest.approx(max(0.0, np.corrcoef(x[:, 0], x[:, 1])[0, 1]), abs=1e-12)
 
 
@@ -574,7 +586,7 @@ def test_rho_matrix_5000_variants_is_fast():
     x = rng.normal(size=(1260, 5000)) + rng.normal(size=(1260, 1))
     x[rng.random(x.shape) < 0.1] = np.nan
     t0 = time.perf_counter()
-    rho, pairs, _ = rho_bar_matrix(pd.DataFrame(x))
+    rho, pairs, _, _ = rho_bar_matrix(pd.DataFrame(x))
     elapsed = time.perf_counter() - t0
     assert pairs == 5000 * 4999 // 2 and rho == pytest.approx(0.5, abs=0.03)
     assert elapsed < 60, elapsed
@@ -617,3 +629,400 @@ def test_near_identical_variants_do_not_pass_dsr():
     m = sharpe_moments(near)
     r = deflated_sharpe(m, trial_var=t.trial_sharpe_var, n_eff=t.n_eff)
     assert r.floor_applied and r.sr0 >= 0.0 and r.dsr <= psr(m, 0.0) and math.isfinite(r.dsr)
+
+
+# --- review fixes: variants, chain, series, lock ------------------------------------------------------------
+
+
+def rechain(p, entries) -> list:
+    """Rewrite ``entries.jsonl`` with ``entries`` re-chained (a forger who recomputes every hash)."""
+    prev, out = ledger_genesis(), []
+    for e in entries:
+        e = e.model_copy(update={"prev_hash": prev, "hash": ""})
+        e = e.model_copy(update={"hash": entry_hash(e)})
+        prev = e.hash
+        out.append(e)
+    (p / "entries.jsonl").write_text("".join(_dumps(e.dump()) + "\n" for e in out))
+    return out
+
+
+def test_replays_are_variants_and_disclosed():
+    """C1: a recorded replay of other predictions is another trial, not the sheet's own variant."""
+    w = world()
+    s = run_sheet(w)
+    r0 = run_backtest(s, w.catalog())
+    for k in range(3):
+        rep = {i: Prediction({"A": float(k), "B": float(2 - k)}) for i in range(len(r0.decisions))}
+        r = run_backtest(s, w.catalog(), options=RunOptions(replay=rep))
+        assert "replayed_run_recorded" in codes(r.disclosures)
+    entries = SearchLedger().entries()
+    c = search_counts(entries, s)
+    assert (c.ledger_runs, c.ledger_variants) == (4, 4)
+    starts = [e for e in entries if e.kind == "start"]
+    assert starts[0].replay_sha256 is None and len({e.replay_sha256 for e in starts[1:]}) == 3
+    t = effective_trials(entries, s, current_run_id=r0.ledger["run_id"], path=SearchLedger().path)
+    assert t.n == 1  # its prefix ends before the replays
+
+
+def test_same_sheet_on_two_catalogs_is_two_variants():
+    w1, w2 = world(), world(("A", "B", "C"))
+    s = run_sheet(w1)
+    run_backtest(s, w1.catalog())
+    run_backtest(s, w2.catalog())
+    entries = SearchLedger().entries()
+    assert len({e.data_fingerprint for e in entries if e.kind == "start"}) == 2
+    assert search_counts(entries, s).ledger_variants == 2
+
+
+def test_cut_and_prepared_runs_are_marked():
+    w = world()
+    s = run_sheet(w)
+    full = run_backtest(s, w.catalog())
+    run_backtest(s, w.catalog(), options=RunOptions(stop_after=2))
+    run_backtest(s, w.catalog(), options=RunOptions(prepared=full.prepared))
+    starts = [e for e in SearchLedger().entries() if e.kind == "start"]
+    assert [(e.stop_after, e.cut, e.prepared) for e in starts] == [(None, False, False), (2, True, False),
+                                                                    (None, False, True)]  # fmt: skip
+
+
+def test_cut_run_does_not_replace_the_full_series():
+    rng = np.random.default_rng(20)
+    x = rng.normal(size=600)
+    led = SearchLedger()
+    s0, s1 = sheet(seed=0), sheet(seed=1)
+    record(led, s0, x)
+    record(led, s0, rng.normal(size=20), stop_after=3)  # a later cut run of the same variant
+    rid = record(led, s1, x + 0.1 * rng.normal(size=600))
+    t = effective_trials(led.entries(), s1, current_run_id=rid, path=led.path)
+    assert t.pairs_used == 1 and t.rho_bar > 0.9
+    # a cut run alone stands for its variant
+    led2 = SearchLedger(led.path.parent / "only-cut")
+    record(led2, s0, x, stop_at=datetime(2024, 1, 5, tzinfo=UTC))
+    rid = record(led2, s1, x)
+    assert effective_trials(led2.entries(), s1, current_run_id=rid, path=led2.path).pairs_used == 1
+
+
+def test_latest_completed_run_stands_for_its_variant():
+    rng = np.random.default_rng(21)
+    x = rng.normal(size=600)
+    led = SearchLedger()
+    s0, s1 = sheet(seed=0), sheet(seed=1)
+    record(led, s0, rng.normal(size=600))  # uncorrelated, then replaced by a rerun
+    record(led, s0, x + 0.5)
+    rid = record(led, s1, x)
+    t = effective_trials(led.entries(), s1, current_run_id=rid, path=led.path)
+    assert t.n == 2 and t.rho_bar > 0.99
+    later = [e for e in led.entries() if e.kind == "complete"]
+    assert t.trial_sharpe_var == pytest.approx(np.var([later[1].sharpe, later[2].sharpe], ddof=1))
+
+
+def test_unmeasured_variant_does_not_inherit_rho():
+    """I1: A and B almost identical, C never overlaps 252 dates with either: N_eff about 2, not 1."""
+    rng = np.random.default_rng(22)
+    x = rng.normal(size=600)
+    led = SearchLedger()
+    record(led, sheet(seed=0), x)
+    record(led, sheet(seed=1), x + 1e-9 * rng.normal(size=600))
+    rid = record(led, sheet(seed=2), rng.normal(size=100), dates=DATES[500:])
+    t = effective_trials(led.entries(), sheet(seed=2), current_run_id=rid, path=led.path)
+    assert t.n_measured == 2 and t.pairs_used == 1 and t.n_eff == pytest.approx(2.0, abs=1e-6)
+
+
+def test_rho_with_non_comparable_variants():
+    rng = np.random.default_rng(23)
+    f = rng.normal(size=600)
+    led = SearchLedger()
+    record(led, sheet(seed=0), f + rng.normal(size=600))
+    record(led, sheet(seed=1), rng.normal(size=600), frequency="decision")  # not comparable
+    s = sheet(seed=2)
+    rid = record(led, s, f + rng.normal(size=600))
+    t = effective_trials(led.entries(), s, current_run_id=rid, path=led.path)
+    assert 0.3 < t.rho_bar < 0.7 and t.n == 3 and t.n_comparable == 2 and t.trial_var_n == 2
+    assert t.n_eff == pytest.approx(t.rho_bar + (1 - t.rho_bar) * 2 + 1)
+
+
+def test_trial_sharpe_variance_is_ddof_one():
+    rng = np.random.default_rng(24)
+    led = SearchLedger()
+    for k in range(3):
+        rid = record(led, sheet(seed=k), rng.normal(size=300) + 0.1 * k)
+    t = effective_trials(led.entries(), sheet(seed=2), current_run_id=rid, path=led.path)
+    sh = [e.sharpe for e in led.entries() if e.kind == "complete"]
+    assert t.trial_sharpe_var == pytest.approx(np.var(sh, ddof=1), rel=1e-12)
+    assert t.trial_sharpe_var != pytest.approx(np.var(sh, ddof=0), rel=1e-3)
+
+
+def test_reruns_of_a_variant_are_one_trial():
+    led = SearchLedger()
+    s = sheet()
+    for _ in range(3):
+        rid = record(led, s, np.random.default_rng(25).normal(size=50))
+    assert effective_trials(led.entries(), s, current_run_id=rid, path=led.path).n == 1
+
+
+def test_evaluation_checks_the_chain():
+    """I2: an edited entry (a family moved) breaks the chain; effective_trials refuses to count on it."""
+    led = SearchLedger()
+    record(led, sheet(seed=0), np.ones(10))
+    rid = record(led, sheet(seed=1), np.ones(10))
+    entries = led.entries()
+    entries[0] = entries[0].model_copy(update={"family": "elsewhere"})
+    with pytest.raises(QuantLabError, match="ledger_chain_broken"):
+        effective_trials(entries, sheet(seed=1), current_run_id=rid, path=led.path)
+
+
+def test_deleting_series_files_keeps_the_trial_variance():
+    """I3: V comes from the chained completion entries; only rho_bar needs the files."""
+    rng = np.random.default_rng(26)
+    led = SearchLedger()
+    for k in range(5):
+        record(led, sheet(seed=k), rng.normal(size=600) + 0.2 * (k - 2))
+    s = sheet(seed=5)
+    rid = record(led, s, rng.normal(size=600))
+    before = effective_trials(led.entries(), s, current_run_id=rid, path=led.path)
+    first = next(e for e in led.entries() if e.kind == "complete")
+    (led.path / first.series_file).unlink()
+    after = effective_trials(led.entries(), s, current_run_id=rid, path=led.path)
+    assert after.trial_sharpe_var == before.trial_sharpe_var and after.trial_var_n == 6
+    assert after.not_comparable == {"series_missing": 1} and after.n_comparable == 6
+    assert after.n_measured < before.n_measured and after.n == 6
+    chk = check_ledger(led.path)
+    assert not chk.series_hashes and not chk.ok and "series file missing" in chk.detail
+
+
+def test_truncated_ledger_leaves_orphan_series(tmp_path):
+    """I4: removing the last run's lines passes the chain, but its series file is an orphan."""
+    led = SearchLedger(tmp_path)
+    record(led, sheet(seed=0), np.ones(5))
+    record(led, sheet(seed=1), np.ones(5))
+    p = tmp_path / "entries.jsonl"
+    p.write_text("".join(x + "\n" for x in p.read_text().splitlines()[:2]))
+    chk = check_ledger(tmp_path)
+    assert chk.chain and chk.series_hashes and chk.orphan_series == 1 and not chk.ok
+    assert "orphan series" in chk.detail
+
+
+def test_killed_run_series_is_not_an_orphan(tmp_path):
+    led = SearchLedger(tmp_path)
+    rid = led.start(sheet(), data_fingerprint="fp", model_code_version={})
+    (tmp_path / "series").mkdir()
+    (tmp_path / "series" / f"{rid}.parquet").write_bytes(b"x")  # written, then killed before completion
+    assert check_ledger(tmp_path).orphan_series == 0
+
+
+def test_stripped_newline_is_not_laundered(tmp_path):
+    """I4: a whole last entry without its newline is refused, never deleted as a partial line."""
+    led = SearchLedger(tmp_path)
+    record(led, sheet(), np.ones(5))
+    p = tmp_path / "entries.jsonl"
+    p.write_bytes(p.read_bytes()[:-1])
+    assert len(led.entries()) == 1
+    chk = check_ledger(tmp_path)
+    assert not chk.ok and "whole entry" in chk.detail
+    with pytest.raises(QuantLabError, match="ledger_partial_line_valid"):
+        led.start(sheet(seed=1), data_fingerprint="fp", model_code_version={})
+    p.write_bytes(p.read_bytes() + b"\n")
+    assert check_ledger(tmp_path).ok and len(led.entries()) == 2
+
+
+def test_lock_unsupported_is_not_locked(tmp_path, monkeypatch):
+    """I5: a lock error other than "held elsewhere" (NFS without locks: ENOLCK) is raised at once."""
+    import fcntl
+
+    def no_locks(fd, op):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    led = SearchLedger(tmp_path, lock_timeout=5.0)
+    t0 = time.monotonic()
+    with pytest.raises(QuantLabError, match="ledger_lock_unsupported"):
+        led.start(sheet(), data_fingerprint="fp", model_code_version={})
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_lock_held_errnos_wait(tmp_path, monkeypatch):
+    import fcntl
+
+    calls = []
+
+    def busy_then_free(fd, op):
+        calls.append(op)
+        if len(calls) == 1:
+            raise OSError(errno.EAGAIN, "busy")
+
+    monkeypatch.setattr(fcntl, "flock", busy_then_free)
+    SearchLedger(tmp_path, lock_timeout=5.0).start(sheet(), data_fingerprint="fp", model_code_version={})
+    assert len(calls) >= 3  # busy, taken, released
+
+
+def test_check_hashes_series_outside_the_lock(tmp_path, monkeypatch):
+    """I6: the series files are hashed after the lock is released, so a long check never blocks writers."""
+    from quant_lab.backtest import search
+
+    led = SearchLedger(tmp_path)
+    record(led, sheet(), np.ones(5))
+    real, seen = search._sha, []
+
+    def probe(x):
+        if isinstance(x, bytes) and x[:4] == b"PAR1":
+            with _locked(tmp_path, 0.0):  # [ledger_locked] if the check still held it
+                seen.append(len(x))
+        return real(x)
+
+    monkeypatch.setattr(search, "_sha", probe)
+    assert check_ledger(tmp_path).ok and seen
+
+
+def test_expect_hash_catches_a_full_rewrite(tmp_path):
+    rng = np.random.default_rng(27)
+    led = SearchLedger(tmp_path)
+    record(led, sheet(seed=0), rng.normal(size=50))
+    b = record(led, sheet(seed=1), rng.normal(size=50))
+    record(led, sheet(seed=2), rng.normal(size=50))
+    kept = led.entries()[-1].hash
+    rechain(tmp_path, [e for e in led.entries() if e.run_id != b])
+    (tmp_path / "series" / f"{b}.parquet").unlink()
+    assert check_ledger(tmp_path).ok  # a full rewrite is invisible without a hash kept elsewhere
+    chk = check_ledger(tmp_path, expect_hash=kept)
+    assert not chk.ok and chk.expect_found is False and "expected hash" in chk.detail
+    assert check_ledger(tmp_path, expect_hash=led.entries()[-1].hash).expect_found
+
+
+def test_close_without_an_open_start_breaks_the_chain(tmp_path):
+    led = SearchLedger(tmp_path)
+    rid = record(led, sheet(), np.ones(5))
+    e = led.entries()
+    rechain(tmp_path, [*e, e[1].model_copy(update={"kind": "fail", "error_code": "x"})])
+    chk = check_ledger(tmp_path)
+    assert not chk.chain and f"run {rid}: a fail entry without an open start" in chk.detail
+    rechain(tmp_path, [e[1], e[0]])  # a completion before its start
+    assert "a complete entry without an open start" in check_ledger(tmp_path).detail
+
+
+def test_two_starts_for_one_run_break_the_chain(tmp_path):
+    led = SearchLedger(tmp_path)
+    record(led, sheet(), np.ones(5))
+    e = led.entries()
+    rechain(tmp_path, [e[0], e[0], e[1]])
+    chk = check_ledger(tmp_path)
+    assert not chk.chain and "two start entries" in chk.detail
+
+
+def test_series_file_is_fixed(tmp_path):
+    """A forged entry pointing outside the ledger is unreadable."""
+    led = SearchLedger(tmp_path)
+    record(led, sheet(), np.ones(5))
+    e = led.entries()
+    with pytest.raises(ValueError, match="series_file must be"):
+        type(e[1])(**{**e[1].model_dump(), "series_file": "../outside.bin"})
+    lines = (tmp_path / "entries.jsonl").read_text().splitlines()
+    d = json.loads(lines[1])
+    d["series_file"] = "../outside.bin"
+    (tmp_path / "entries.jsonl").write_text(lines[0] + "\n" + json.dumps(d) + "\n")
+    chk = check_ledger(tmp_path)
+    assert not chk.chain and "line 2 unreadable" in chk.detail
+
+
+def test_open_run_matches_the_parsed_run_id(tmp_path):
+    led = SearchLedger(tmp_path)
+    a = led.start(sheet(seed=0), data_fingerprint="fp", model_code_version={})
+    b = led.start(sheet(seed=1), data_fingerprint="fp", model_code_version={})
+    led.fail(a, b)  # b's id appears inside a's entry, as a value
+    led.fail(b, "x")
+    assert check_ledger(tmp_path).ok
+
+
+def test_killed_or_failed_counts_within_the_family():
+    led = SearchLedger()
+    led.start(sheet(seed=0), data_fingerprint="fp", model_code_version={})  # killed, outside family x
+    sx = sheet(seed=1, family="x")
+    record(led, sx, np.ones(5))
+    c = search_counts(led.entries(), sx)
+    assert c.killed_or_failed == 0 and c.family_runs == 1 and c.ledger_runs == 2
+    assert search_counts(led.entries(), sheet(seed=0)).killed_or_failed == 1
+
+
+@pytest.mark.parametrize(("variants", "unreliable"), [(3, False), (4, True)])
+def test_n_eff_unreliable_boundary(variants, unreliable):
+    rng = np.random.default_rng(28)
+    led = SearchLedger()
+    for k in range(variants):
+        rid = record(led, sheet(seed=k), rng.normal(size=3))
+    t = effective_trials(led.entries(), sheet(seed=variants - 1), current_run_id=rid, path=led.path)
+    assert led.entries()[-1].n == 3 and t.n_eff_unreliable is unreliable
+
+
+@pytest.mark.parametrize(("common", "pairs"), [(251, 0), (252, 1)])
+def test_common_dates_boundary(common, pairs):
+    rng = np.random.default_rng(29)
+    a, b = rng.normal(size=300), rng.normal(size=300)
+    x = np.full((600, 2), np.nan)
+    x[:300, 0] = a
+    x[300 - common : 600 - common, 1] = b
+    assert rho_bar_matrix(pd.DataFrame(x)).pairs_used == pairs
+
+
+def test_rho_matrix_random_partial_overlaps_match_the_oracle():
+    rng = np.random.default_rng(30)
+    worst = 0.0
+    for _ in range(60):
+        k, n = int(rng.integers(2, 7)), 700
+        f = rng.normal(size=n)
+        x = np.full((n, k), np.nan)
+        for j in range(k):
+            lo = int(rng.integers(0, 300))
+            hi = int(rng.integers(lo + 200, n))
+            x[lo:hi, j] = rng.normal() * f[lo:hi] + rng.normal(size=hi - lo) + rng.normal() * 100
+            x[rng.random(n) < 0.1, j] = np.nan
+        df = pd.DataFrame(x)
+        cols = [df[c].dropna() for c in df.columns]
+        rs = []
+        for i in range(k):
+            for j in range(i + 1, k):
+                both = pd.concat([cols[i], cols[j]], axis=1).dropna()
+                if len(both) >= COMMON_DATES_MIN:
+                    rs.append(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1])
+        got = rho_bar_matrix(df)
+        assert got.pairs_used == len(rs)
+        want = min(1.0, max(0.0, float(np.mean(rs)))) if rs else 0.0
+        worst = max(worst, abs(got.rho_bar - want))
+    assert worst < 1e-9
+
+
+def test_rho_is_clipped_after_the_mean_not_per_pair():
+    rng = np.random.default_rng(31)
+    f, g = rng.normal(size=600), rng.normal(size=600)
+    x = np.c_[f, f + g, -f + 3 * g]  # pairs: about +0.7, -0.7, +0.4: mean about 0.15
+    got = rho_bar_matrix(pd.DataFrame(x))
+    r = np.corrcoef(x.T)
+    assert got.rho_bar == pytest.approx((r[0, 1] + r[0, 2] + r[1, 2]) / 3, abs=1e-12)
+    assert got.n_measured == 3 and not got.clipped
+
+
+def test_intraday_statistic_instants(tmp_path):
+    """Two decisions on one day are two keys: aware instants are stored as UTC ISO instants."""
+    led = SearchLedger(tmp_path)
+    rid = led.start(sheet(), data_fingerprint="fp", model_code_version={})
+    ts = tuple(pd.date_range("2024-01-02 14:00", periods=4, freq="6h", tz="UTC").to_pydatetime())
+    rets = pd.Series([0.1, 0.2], index=[ts[0].date(), ts[2].date()])
+    led.complete(rid, returns=rets, statistic=Stat("signal_link", "decision", ts, np.arange(4.0)))
+    df = pd.read_parquet(tmp_path / "series" / f"{rid}.parquet")
+    assert list(df["date"]) == sorted([ts[0].date().isoformat(), ts[2].date().isoformat(),
+                                       *(t.isoformat() for t in ts)])  # fmt: skip
+    assert led.entries()[-1].n == 4
+    rid2 = led.start(sheet(seed=1), data_fingerprint="fp", model_code_version={})
+    naive = (datetime(2024, 1, 2, 14, 0),)
+    with pytest.raises(QuantLabError, match="ledger_bad_series"):
+        led.complete(rid2, returns=pd.Series(dtype=float), statistic=Stat("x", "decision", naive, np.ones(1)))
+
+
+def test_evaluation_checks_the_links_too():
+    """An edit with its own hash recomputed still breaks the next entry's prev_hash."""
+    led = SearchLedger()
+    record(led, sheet(seed=0), np.ones(10))
+    rid = record(led, sheet(seed=1), np.ones(10))
+    entries = led.entries()
+    e = entries[0].model_copy(update={"family": "elsewhere"})
+    entries[0] = e.model_copy(update={"hash": entry_hash(e)})
+    with pytest.raises(QuantLabError, match="ledger_chain_broken.*prev_hash"):
+        effective_trials(entries, sheet(seed=1), current_run_id=rid, path=led.path)

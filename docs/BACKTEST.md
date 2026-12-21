@@ -533,58 +533,84 @@ Every top-level run is counted, so a correction knows how many variants were tri
 schema `quant-lab/ledger/v1`).
 
 **Where.** `RunOptions.ledger` names the ledger directory; unset, `resolve_ledger` takes `QUANT_LAB_LEDGER`, then
-`~/.quant-lab/ledger/`. It is created on the first write. `RunOptions(ledger=False)` records nothing and the run
-discloses `not_recorded`; the look-ahead reruns pass it, and so must every internal rerun (nulls, baselines,
-the benchmark run), since they read no new real result. The tests point `QUANT_LAB_LEDGER` at a fresh
-directory per test (`tests/conftest.py`), so no test writes to the home directory and no test's runs change
-another's counts.
+`~/.quant-lab/ledger/`. It is created on the first write. A run recorded in another directory than that shared
+one discloses `private_ledger`: the shared counts do not include it. `RunOptions(ledger=False)` records nothing
+and the run discloses `not_recorded`; the look-ahead reruns pass it, and so must every internal rerun (nulls,
+baselines, the benchmark run), since they read no new real result. The tests point `QUANT_LAB_LEDGER` at a
+fresh directory per test (`tests/conftest.py`; module- and session-scoped fixtures use one per session), so no
+test writes to the home directory and no test's runs change another's counts.
 
 **What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet` and `ledger.lock`.
 - A `start` entry is written before the run's first booking window: run id, sheet id and hash, `family`, the
   hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
-  version and `kind_of_run` (`run`, or `dryrun` for the dry run's real run).
-- At the end, a `complete` entry: the series file (relative path) and its sha256, and the statistic's count
-  `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean (`estimate`).
-  The series file holds `date`, `attribution_return` (on sessions) and `statistic` (on its own dates), NaN
-  where the other has none. The statistic is the run's registered statistic series (`res.statistic`); a run
-  without one stores its per-session excess return, the series of a run without a hypothesis, under quantity
-  `excess_return`.
+  version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
+  `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
+  `stop_at` (a cut run) and `prepared`.
+- At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
+  statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
+  (`estimate`). The series file holds `date`, `attribution_return` (on sessions) and `statistic`, NaN where the
+  other has none; `date` is an ISO date, or an aware instant in UTC ISO form, so two decisions on one day are
+  two keys (a naive instant other than midnight is `[ledger_bad_series]`). The file and its directory are
+  synced before the entry is written. The statistic is the run's registered statistic series
+  (`res.statistic`); a run without one stores its per-session excess return, the series of a run without a
+  hypothesis, under quantity `excess_return`.
 - A run that raises writes a `fail` entry with the error's code (or its type name). A run killed between its
   start and its end keeps its start alone; it still counts as a run and as an independent variant.
 - No entry names an absolute path or a host.
 
-**Integrity.** Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking`
-on Windows), waiting at most 30 s (`[ledger_locked]`). Entries are hash-chained as the journal is: `hash` is the
-sha256 of the entry's canonical JSON without `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first).
-Deleting the ledger cannot be prevented; editing an entry breaks the chain. A crash inside a write leaves a
-partial last line: readers ignore it, `check_ledger` reports it, and the next write removes it before appending
-(the entry never completed, so its run counts as killed). An unreadable line before the last is
-`[ledger_corrupt]`. `check_ledger(path)` returns `ok`, `chain`, `series_hashes` (every completed run's file
-present with its sha256), `n_entries`, `first_at` and `detail`.
+**Integrity.**
+- Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
+  waiting at most 30 s while another process holds it (`[ledger_locked]`). Any other lock failure is
+  `[ledger_lock_unsupported]` at once. The ledger needs a filesystem whose locks work across every process
+  that writes to it: a local disk. On NFS mounted with `nolock`, locks are local to each client, so two hosts
+  writing to one ledger are not serialised and can break the chain; give each host its own ledger, or use a
+  mount with working locks.
+- Entries are hash-chained as the journal is: `hash` is the sha256 of the entry's canonical JSON without
+  `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first). Deleting the ledger cannot be
+  prevented; editing an entry breaks the chain. A full rewrite (entries removed and every hash recomputed) is
+  caught only against a hash kept elsewhere: `check_ledger(path, expect_hash=<a result's prefix_hash>)`.
+- A crash inside a write leaves a partial last line: readers ignore it, `check_ledger` reports it, and the next
+  write moves it aside to `entries.partial-<instant>` before appending (the entry never completed, so its run
+  counts as killed). A last line that is a whole entry continuing the chain but lacks its newline is not a
+  crash; the next write refuses it (`[ledger_partial_line_valid]`) rather than delete it. An unreadable line
+  before the last is `[ledger_corrupt]`.
+- `check_ledger(path, expect_hash=None)` returns `ok`, `chain` (readable lines, hashes, links, completions and
+  failures after an open start, one start per run), `series_hashes` (every completed run's file present with
+  its sha256), `orphan_series` (series files that no entry accounts for: neither completed nor of a run still
+  open, the trace of removed entries), `expect_found`, `n_entries`, `first_at` and `detail`. It reads the lines
+  under the lock and hashes the series files after releasing it.
 
-**Counts.** A run is a start entry; a variant is a distinct sheet hash, so a rerun of a hash adds a run, not a
-variant. The sheet hash covers `hypothesis` and `evaluation`, so an edit of the evaluation alone (null draws,
-baselines) makes a new variant: N can only grow. `search_counts` gives the runs and variants of the whole ledger
-and of the sheet's `family` (the whole ledger when the sheet names none; both counts are printed, so renaming
-hides nothing), the family's runs killed or failed, and the first entry's date.
+**Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: sheet hash, data fingerprint,
+model code version and replay hash. A rerun of the same sheet on the same data and code adds a run, not a
+variant; the same sheet on other data, with changed model code, or replaying other predictions is another trial
+(a recorded replay also discloses `replayed_run_recorded`). The sheet hash covers `hypothesis` and
+`evaluation`, so an edit of the evaluation alone (null draws, baselines) makes a new variant: N can only grow.
+`search_counts` gives the runs and variants of the whole ledger and of the sheet's `family` (the whole ledger
+when the sheet names none; both counts are printed, so renaming hides nothing), the family's runs killed or
+failed (runs still in flight when the entries were read count there too), and the first entry's date.
 
 **The run's prefix.** `ledger_prefix(entries, run_id)` is the ledger up to and including the run's completion
 entry; every count and trial set of a run is computed on it, so its numbers do not move when later runs are
 recorded. A run started earlier and still running at that point counts there as killed. The completion entry's
 hash is `BacktestResult.ledger["prefix_hash"]`.
 
-**Effective trials.** `effective_trials(entries, sheet, current_run_id=, path=)` takes, within the family, the
-latest completed run of each sheet hash in the prefix. A variant is comparable when the quantity of its stored
-series (no hypothesis: `excess_return`), its benchmark, currency and frequency equal the run's and its series
-file checks against its sha256; otherwise it counts as independent, by reason (`not_comparable`). On the
-comparable statistic series:
-- ρ̄ is the mean pairwise-complete Pearson correlation over pairs with at least `COMMON_DATES_MIN` (252) common
-  dates, 0 when no pair qualifies, clipped to [0, 1] (`rho_clipped`). It is one set of masked matrix products on
-  the dates × variants grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates on 4 cores the products take
-  about 9 s and `effective_trials` about 16 s, reading and checking the 5,000 series files included.
-- N_eff = ρ̄ + (1 − ρ̄)·N_C + (N − N_C), N the variants of the family and N_C the comparable ones;
-  `n_eff_unreliable` when N_C exceeds the run's observation count.
-- `trial_sharpe_var` is the ddof = 1 variance of the comparable non-annualised statistic Sharpes (None below 2).
+**Effective trials.** `effective_trials(entries, sheet, current_run_id=, path=)` first verifies the prefix's hash
+chain (`[ledger_chain_broken]`). Within the family it takes, for each variant, its latest completed uncut run in
+the prefix (a cut run stands for its variant only when the variant has no uncut one); a variant without a
+completion counts as independent (`no_series`). A variant is comparable when the quantity of its stored series
+(no hypothesis: `excess_return`), its benchmark, currency and frequency, read from its chained completion entry,
+equal the run's; otherwise it counts as independent, by reason (`not_comparable`).
+- `trial_sharpe_var` is the ddof = 1 variance of every comparable variant's non-annualised statistic Sharpe,
+  read from its chained entry (None below 2): deleting series files does not shrink it.
+- ρ̄ is the mean pairwise-complete Pearson correlation of the comparable statistic series whose file checks
+  against its sha256 (else `series_missing` or `series_hash`), over pairs with at least `COMMON_DATES_MIN` (252)
+  common dates, 0 when no pair qualifies, clipped to [0, 1] after the mean (`rho_clipped`). It is one set of
+  masked matrix products on the dates × variants grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates on
+  4 cores the products take about 9 s and `effective_trials` about 19 s (chain check included), reading and checking the 5,000
+  series files included.
+- N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N the variants of the family and N_M (`n_measured`) those in at least
+  one qualifying pair: a variant no pair measured counts as independent and does not inherit ρ̄.
+  `n_eff_unreliable` when the comparable variants exceed the run's observation count.
 
 The correlation uses the statistic series, not the returns: two alpha variants that share a beta have
 correlated returns but uncorrelated residuals, and count as two. **ρ̄ is usually 0 for per-decision series.** An
@@ -726,5 +752,11 @@ used by the backtest commands.
 | ρ̄ pairs | at least 252 common dates, clipped to [0, 1]; 0 without a pair | `search.COMMON_DATES_MIN` | spec |
 | quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
 | stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
-| a variant | a distinct sheet hash, evaluation edits included | `search.search_counts` | spec + [OURS] |
+| a variant | a distinct sheet hash, data fingerprint, model code version and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
+| a variant's series | its latest completed uncut run; a cut run only when it has no uncut one | `search.effective_trials` | [OURS] |
+| N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
+| trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |
+| lock failure other than held | `[ledger_lock_unsupported]` at once (a local disk is needed; NFS `nolock` locks per client) | `search._try_lock` | [OURS] |
+| interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
+| private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
 | `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |

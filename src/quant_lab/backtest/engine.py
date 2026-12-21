@@ -333,15 +333,18 @@ def _recorded_run(
                        "the search counts do not include it")
         )  # fmt: skip
         return res
-    from quant_lab.backtest.search import SearchLedger, ledger_statistic
+    from quant_lab.backtest.search import SearchLedger, ledger_statistic, replay_hash, resolve_ledger
 
     book = SearchLedger(opts.ledger)
     run_id: list[str] = []
+    replayed = replay_hash(opts.replay)
 
     def on_start(fingerprint: str, mdl) -> None:
         run_id.append(
-            book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl))
-        )
+            book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl),
+                       replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
+                       prepared=opts.prepared is not None)
+        )  # fmt: skip
 
     try:
         res = _run(sheet, catalog, opts, on_phase, on_start=on_start)
@@ -356,6 +359,17 @@ def _recorded_run(
                 book.fail(run_id[0], getattr(e, "code", None) or type(e).__name__)
         raise
     res.ledger = {"run_id": run_id[0], "recorded": True, "prefix_hash": done.hash}
+    if replayed is not None:
+        res.disclosures.append(
+            Disclosure("replayed_run_recorded", "a replayed run was recorded in the search ledger: replaying "
+                       "other predictions is another trial (a variant of its own); internal reruns pass "
+                       "RunOptions(ledger=False)")
+        )  # fmt: skip
+    if opts.ledger is not None and book.path.resolve() != resolve_ledger().resolve():
+        res.disclosures.append(
+            Disclosure("private_ledger", "the run was recorded in a ledger of its own (RunOptions.ledger), not "
+                       "the shared one: the shared counts do not include it")
+        )  # fmt: skip
     return res
 
 

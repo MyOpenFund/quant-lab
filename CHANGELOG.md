@@ -121,7 +121,8 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
   `ledger_prefix` and `effective_trials` (N, comparable variants, ρ̄ of the statistic series over pairs with at
   least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
-  Look-ahead reruns record nothing. Tests record in a ledger of their own.
+  A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
+  discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
