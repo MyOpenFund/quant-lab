@@ -118,6 +118,10 @@ The backtest engine of phase 2 (see [BACKTEST.md](BACKTEST.md)); `quant_lab` doe
 | `SheetError`, `SheetProblem` | `[bad_sheet]` with one problem per field: dotted path, code, message, fix. |
 | `canonical_sheet`, `sheet_hash`, `booking_hash` | The hashed content (no label, description or source configs) and the variant hash; the hash of the blocks that decide the booked event stream. |
 | `build_sheet_catalog` | Build the sheet's sources, relative paths against a base directory. |
+| `Model`, `ModelInfo`, `ModelCard`, `model` | The model protocol (`fit(ctx, labels)`, `predict(ctx)`), its declaration (name, version, params model, look-back and horizon in sessions, inputs, card) and the registering decorator. |
+| `build_model`, `list_models`, `model_code_version` | Build a model by name, pinned version and params (registry, then `quant_lab.models` entry points); list them; the code version a result records. |
+| `DecisionContext`, `InputServices`, `Prediction`, `PortfolioState` | What a model sees at a decision (view, universe, state, generator, market reader, input services) and returns (scores, optional expected returns and uncertainty). |
+| `check_model` | The public contract suite: truncation invariance and a valid prediction at given instants. |
 
 ## `quant_lab.graph`
 

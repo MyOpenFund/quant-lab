@@ -5,6 +5,20 @@ Public names live here; ``quant_lab`` does not re-export them. See docs/BACKTEST
 
 from __future__ import annotations
 
+from quant_lab.backtest.accounting import PortfolioState
+from quant_lab.backtest.models import (
+    DecisionContext,
+    InputServices,
+    Model,
+    ModelCard,
+    ModelInfo,
+    Prediction,
+    build_model,
+    list_models,
+    model,
+    model_code_version,
+)
+from quant_lab.backtest.models.contract import check_model
 from quant_lab.backtest.sheet import (
     STRATEGY_SCHEMA,
     SheetError,
@@ -20,13 +34,25 @@ from quant_lab.backtest.sheet import (
 
 __all__ = [
     "STRATEGY_SCHEMA",
+    "DecisionContext",
+    "InputServices",
+    "Model",
+    "ModelCard",
+    "ModelInfo",
+    "PortfolioState",
+    "Prediction",
     "SheetError",
     "SheetProblem",
     "StrategySheet",
     "booking_hash",
+    "build_model",
     "build_sheet_catalog",
     "canonical_sheet",
+    "check_model",
+    "list_models",
     "load_sheet",
+    "model",
+    "model_code_version",
     "parse_sheet",
     "sheet_hash",
 ]
