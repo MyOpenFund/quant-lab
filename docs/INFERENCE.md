@@ -182,14 +182,19 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   multivariate normal distributions", *JASA* 62(318), 626–633: the corrected p of the best of N_eff
   trials is p* = 1 − (1 − p)^N_eff, and the per-trial level is α* = 1 − (1 − α)^(1/N_eff).
 - **Probabilistic Sharpe ratio** (`sharpe_moments`, `psr`, `sharpe_se`). Bailey and López de Prado
-  (2012), "The Sharpe ratio efficient frontier", *J. of Risk* 15(2), eq. (8):
+  (2012), "The Sharpe ratio efficient frontier", *J. of Risk* 15(2), eq. (11), built on the asymptotic distribution of ŜR in eq. (8):
   PSR(SR*) = Φ((ŜR − SR*)·√(T − 1) / √(1 − γ̂₃·ŜR + ((γ̂₄ − 1)/4)·ŜR²)). ŜR is non-annualised
   (mean / sd, ddof = 1), γ̂₃ the sample skewness and γ̂₄ the sample **non-excess** kurtosis (moment
-  estimators). A non-positive radicand gives NaN with `degenerate_moments`; it is never clipped.
+  estimators). A non-positive radicand gives NaN with `degenerate_moments`; it is never clipped. So do
+  moments no distribution has, γ̂₄ < 1 + γ̂₃² (Pearson 1916; typically an excess kurtosis passed as γ̂₄),
+  within a relative tolerance `KURT_BOUND_TOL` = 1e-9 [OURS], since the paper's example sits exactly on the
+  bound. The PSR is asymptotic: these functions set no minimum T beyond 2, and the caller gates short
+  series.
 - **Deflated Sharpe ratio** (`expected_max_sharpe`, `deflated_sharpe`). Bailey and López de Prado (2014),
-  eqs. (1) and (2): DSR = PSR(SR₀), with the expected maximum Sharpe of N_eff trials
+  eq. (2): DSR = PSR(SR₀), with the expected maximum Sharpe of N_eff trials, eq. (1),
   SR₀ = √V·((1 − γ)·Φ⁻¹(1 − 1/N_eff) + γ·Φ⁻¹(1 − 1/(N_eff·e))), γ = 0.5772156649 (Euler–Mascheroni) and
-  V the variance of the trials' non-annualised Sharpes. Two guards:
+  V the variance of the trials' non-annualised Sharpes. The quantiles are taken from the upper tail
+  (Φ⁻¹(1 − p) as `norm.isf(p)`), which keeps their digits at large N_eff. Two guards:
   - **trial-variance floor**: V is max(V, 1/T), and 1/T with fewer than two comparable trials
     (`floor_applied`); 1/T is the variance of a Sharpe estimate under the null;
   - **SR₀ ≥ 0**: the bracket turns negative below N_eff ≈ 1.28 (N_eff = 1.05 gives SR₀ ≈ −0.48·√V),
@@ -302,7 +307,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | availability | 16:00 local cutoff, then the next session |
 | effective number of trials | N_eff = ρ̄ + (1 − ρ̄)·M, ρ̄ clipped to [0, 1]; `[n_eff_unreliable]` when M > T (B&LdP 2014, App. A.3) |
 | Šidák | p* = 1 − (1 − p)^N_eff; level α* = 1 − (1 − α)^(1/N_eff) |
-| deflated Sharpe | non-annualised inputs; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
+| deflated Sharpe | non-annualised inputs; γ̂₄ < 1 + γ̂₃² is `degenerate_moments` within `KURT_BOUND_TOL` 1e-9 [OURS]; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
 | minimum detectable effect | 5 % at the Šidák level, 80 % power (`mde_t`); Sharpe units at SR₀ for DSR-governed hypotheses (`mde_sharpe`, level 0.95) [OURS] |
 
 ## Reports and narratives

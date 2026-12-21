@@ -93,7 +93,7 @@ def mde_t(
         s = float(se)
     except (TypeError, ValueError):
         raise QuantLabError("invalid_parameter", f"se must be a number, got {se!r}") from None
-    if s < 0.0 or math.isinf(s):
+    if isinstance(se, bool) or s < 0.0 or math.isinf(s):
         raise QuantLabError("invalid_parameter", f"se must be a finite number >= 0, got {se!r}")
     alpha_star = check_open_unit(alpha_star, "alpha_star")
     power = check_open_unit(power, "power")

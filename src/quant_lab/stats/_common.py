@@ -36,6 +36,23 @@ def check_lags(value) -> int:
     return int(value)
 
 
+def check_real(value, name: str, *, minimum: float | None = None) -> float:
+    """A finite real number (not a bool), ``>= minimum`` when given."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise QuantLabError("invalid_parameter", f"{name} must be a number, got {value!r}") from None
+    if isinstance(value, bool) or not math.isfinite(v) or (minimum is not None and v < minimum):
+        bound = f" >= {minimum}" if minimum is not None else ""
+        raise QuantLabError("invalid_parameter", f"{name} must be a finite number{bound}, got {value!r}")
+    return v
+
+
+def check_n_eff(value) -> float:
+    """An effective number of trials: a finite real ``>= 1``."""
+    return check_real(value, "n_eff", minimum=1.0)
+
+
 def check_open_unit(value, name: str) -> float:
     """A float strictly inside (0, 1)."""
     try:

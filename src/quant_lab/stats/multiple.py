@@ -35,7 +35,7 @@ import warnings
 import numpy as np
 
 from quant_lab.errors import QuantLabError, QuantLabWarning
-from quant_lab.stats._common import check_int, check_open_unit, check_p_values
+from quant_lab.stats._common import check_int, check_n_eff, check_open_unit, check_p_values
 
 __all__ = ["benjamini_hochberg", "effective_n", "holm", "sidak", "sidak_level"]
 
@@ -67,19 +67,15 @@ def holm(p, alpha: float = 0.05) -> np.ndarray:
     return out
 
 
-def _n_eff(value) -> float:
-    from quant_lab.stats.sharpe import check_n_eff
-
-    return check_n_eff(value)
-
-
 def sidak(p: float, n_eff: float) -> float:
     """``1 - (1 - p)^n_eff`` (Sidak 1967); NaN for a NaN ``p``."""
-    n = _n_eff(n_eff)
+    n = check_n_eff(n_eff)
     try:
         pv = float(p)
     except (TypeError, ValueError):
         raise QuantLabError("invalid_parameter", f"p must be a number in [0, 1], got {p!r}") from None
+    if isinstance(p, bool):
+        raise QuantLabError("invalid_parameter", f"p must be a number in [0, 1], got {p!r}")
     if math.isnan(pv):
         return math.nan
     if not 0.0 <= pv <= 1.0:
@@ -92,7 +88,7 @@ def sidak(p: float, n_eff: float) -> float:
 def sidak_level(alpha: float, n_eff: float) -> float:
     """``1 - (1 - alpha)^(1 / n_eff)``: the per-trial level whose Sidak-corrected level is ``alpha``."""
     a = check_open_unit(alpha, "alpha")
-    n = _n_eff(n_eff)
+    n = check_n_eff(n_eff)
     return float(-math.expm1(math.log1p(-a) / n))
 
 

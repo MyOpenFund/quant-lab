@@ -125,6 +125,48 @@ def test_degenerate_moments_give_nan_with_a_reason():
     assert math.isnan(r.dsr) and r.reason == "degenerate_moments"
 
 
+def test_impossible_raw_moments_are_degenerate():
+    # kurt < 1 + skew^2 has no distribution: here an excess kurtosis of 0 passed as kurt.
+    m = SharpeMoments(0.1, 250, 0.0, 0.0)
+    assert m.degenerate_reason == "degenerate_moments"
+    assert math.isnan(psr(m)) and math.isnan(sharpe_se(m, 0.1)) and math.isnan(mde_sharpe(m, 0.0))
+    r = deflated_sharpe(m, trial_var=0.01, n_eff=10)
+    assert math.isnan(r.dsr) and r.reason == "degenerate_moments"
+    # The paper's example sits exactly on the bound (10 = 1 + 9) and stays valid.
+    assert PAPER.degenerate_reason is None and math.isfinite(psr(PAPER))
+    just_below = SharpeMoments(PAPER.sr, PAPER.T, -3.0, 10.0 * (1 - 1e-6))
+    assert just_below.degenerate_reason == "degenerate_moments"
+
+
+def test_sharpe_moments_built_with_one_observation():
+    m = SharpeMoments(0.1, 1, 0.0, 3.0)
+    assert m.degenerate_reason == "too_few_observations" and math.isnan(psr(m))
+    assert deflated_sharpe(m, trial_var=0.01, n_eff=3).reason == "too_few_observations"
+
+
+def test_mde_sharpe_with_a_non_finite_sharpe():
+    m = SharpeMoments(math.nan, 100, 0.0, 3.0)
+    assert math.isnan(mde_sharpe(m, 0.05)) and m.degenerate_reason == "degenerate_moments"
+    assert deflated_sharpe(m, trial_var=0.01, n_eff=3).reason == "degenerate_moments"
+
+
+def test_sr0_factor_keeps_its_digits_at_large_n():
+    # Phi^-1 of the upper tail: 1 - 1/N in floating point would lose the digits (and be 1.0 at 1e18).
+    got = raw_sr0_factor(1e15)
+    assert got == pytest.approx(8.012394087828731, rel=1e-12)
+    for p in (1e-15, 1 / (1e15 * math.e)):
+        assert norm.sf(norm.isf(p)) == pytest.approx(p, rel=1e-12)
+    assert expected_max_sharpe(1.0, 1e15) == pytest.approx(got, rel=1e-12)
+    assert math.isfinite(raw_sr0_factor(1e18)) and raw_sr0_factor(1e18) > got
+
+
+def test_clipped_sr0_is_a_plain_zero():
+    v = expected_max_sharpe(0.0, 1.05)
+    assert v == 0.0 and math.copysign(1.0, v) == 1.0
+    r = deflated_sharpe(M, trial_var=0.0, n_eff=1.05)
+    assert r.sr0_clipped and math.copysign(1.0, r.sr0) == 1.0
+
+
 def test_sharpe_moments_estimators():
     x = np.random.default_rng(3).standard_t(5, size=400) * 0.01 + 0.001
     m = sharpe_moments(x)
@@ -198,7 +240,9 @@ def test_sidak_round_trip_and_endpoints():
     assert math.isnan(sidak(math.nan, 3))
 
 
-@pytest.mark.parametrize("args", [(-0.1, 3), (1.1, 3), (0.01, 0.9), (0.01, math.nan), (0.01, math.inf)])
+@pytest.mark.parametrize(
+    "args", [(-0.1, 3), (1.1, 3), (0.01, 0.9), (0.01, math.nan), (0.01, math.inf), (True, 3)]
+)
 def test_sidak_refusals(args):
     with pytest.raises(QuantLabError, match="invalid_parameter"):
         sidak(*args)
@@ -274,6 +318,7 @@ def test_mde_degenerate_se():
     "args, kwargs",
     [
         ((-1.0, 60, 0.05), {}),
+        ((True, 60, 0.05), {}),
         ((1.0, 0, 0.05), {}),
         ((1.0, 60, 0.0), {}),
         ((1.0, 60, 0.05), {"power": 1.0}),

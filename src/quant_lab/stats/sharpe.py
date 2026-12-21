@@ -7,22 +7,27 @@ Every Sharpe here is **non-annualised**: mean over standard deviation of the per
   **non-excess** kurtosis ``kurt`` (moment estimators, ``scipy.stats.skew(bias=True)`` and
   ``kurtosis(fisher=False, bias=True)``). NaN values are dropped and counted.
 - ``psr(m, sr_star)``: Bailey and Lopez de Prado (2012), "The Sharpe ratio efficient frontier",
-  J. of Risk 15(2), eq. (8)::
+  J. of Risk 15(2), eq. (11), built on the asymptotic distribution of the Sharpe estimate in eq. (8)::
 
       PSR(SR*) = Phi( (SR - SR*) sqrt(T - 1) / sqrt(1 - skew SR + (kurt - 1) / 4 SR^2) )
 
   ``sharpe_se(m, sr)`` is ``sqrt((1 - skew sr + (kurt - 1) / 4 sr^2) / (T - 1))``. A non-positive radicand
   (possible with a kurtosis close to 1 and a large ``|sr|``) gives NaN; it is reported, never clipped.
+  Moments that no distribution has, ``kurt < 1 + skew^2`` (Pearson 1916, "Mathematical contributions to
+  the theory of evolution XIX", Phil. Trans. R. Soc. A 216; typically an excess kurtosis passed as
+  ``kurt``), also give NaN with ``degenerate_moments``, within ``KURT_BOUND_TOL`` (the paper's example sits
+  exactly on the bound).
 - ``expected_max_sharpe(V, N)``: Bailey and Lopez de Prado (2014), "The deflated Sharpe ratio",
-  J. of Portfolio Management 40(5), 94-107, eq. (2)::
+  J. of Portfolio Management 40(5), 94-107, eq. (1)::
 
       SR0 = sqrt(V) ((1 - g) Phi^-1(1 - 1/N) + g Phi^-1(1 - 1/(N e))),  g = 0.5772156649 (Euler-Mascheroni)
 
   with ``V`` the variance of the trial Sharpes and ``N`` the number of independent trials, a real number
   ``>= 1`` (an effective N). The bracket is negative below N of about 1.28 (N = 1.05 gives about
   -0.48 sqrt(V)), which would make the deflated ratio larger than PSR(0); SR0 is therefore
-  ``max(0, formula)``, and N = 1 gives 0.
-- ``deflated_sharpe(m, trial_var=, n_eff=)``: the same paper, eq. (1): ``DSR = PSR(SR0)``. The trial
+  ``max(0, formula)``, and N = 1 gives 0. The quantiles are computed as ``Phi^-1`` of the upper tail
+  (``norm.isf(1/N)``), which keeps their digits at large N.
+- ``deflated_sharpe(m, trial_var=, n_eff=)``: the same paper, eq. (2): ``DSR = PSR(SR0)``. The trial
   variance used is ``max(trial_var, 1 / T)`` (``1 / T`` when ``trial_var`` is None: fewer than two
   comparable trials), the floor being the variance of a Sharpe estimate under the null. With ``n_eff == 1``
   the result is PSR(0) and is labelled ``"psr"``. The paper's numerical example (pp. 9-10: N = 100,
@@ -46,10 +51,18 @@ import numpy as np
 from scipy import stats as sps
 
 from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import as_vector, check_open_unit, is_constant, json_safe
+from quant_lab.stats._common import (
+    as_vector,
+    check_n_eff,
+    check_open_unit,
+    check_real,
+    is_constant,
+    json_safe,
+)
 
 __all__ = [
     "EULER_GAMMA",
+    "KURT_BOUND_TOL",
     "DSRResult",
     "SharpeMoments",
     "deflated_sharpe",
@@ -63,6 +76,10 @@ __all__ = [
 
 EULER_GAMMA = 0.5772156649015329
 """The Euler-Mascheroni constant of the expected-maximum formula."""
+
+KURT_BOUND_TOL = 1e-9
+"""Relative tolerance of the moment bound ``kurt >= 1 + skew^2``: moments below
+``(1 + skew^2) (1 - KURT_BOUND_TOL)`` are degenerate."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +95,21 @@ class SharpeMoments:
     kurt: float
     reason: str | None = None
     dropped: int = 0
+
+    @property
+    def degenerate_reason(self) -> str | None:
+        """Why the moments cannot give a PSR: ``reason`` when set, ``too_few_observations`` for ``T < 2``,
+        ``degenerate_moments`` for a non-finite moment or ``kurt < 1 + skew^2``; None otherwise."""
+        if self.reason is not None:
+            return self.reason
+        if self.T < 2:
+            return "too_few_observations"
+        if not all(math.isfinite(v) for v in (self.sr, self.skew, self.kurt)):
+            return "degenerate_moments"
+        bound = 1.0 + self.skew * self.skew
+        if self.kurt < bound * (1.0 - KURT_BOUND_TOL):
+            return "degenerate_moments"
+        return None
 
     def to_dict(self) -> dict:
         return json_safe(
@@ -123,22 +155,6 @@ class DSRResult:
         )
 
 
-def _real(value, name: str, *, minimum: float | None = None) -> float:
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        raise QuantLabError("invalid_parameter", f"{name} must be a number, got {value!r}") from None
-    if isinstance(value, bool) or not math.isfinite(v) or (minimum is not None and v < minimum):
-        bound = f" >= {minimum}" if minimum is not None else ""
-        raise QuantLabError("invalid_parameter", f"{name} must be a finite number{bound}, got {value!r}")
-    return v
-
-
-def check_n_eff(value) -> float:
-    """An effective number of trials: a finite real ``>= 1``."""
-    return _real(value, "n_eff", minimum=1.0)
-
-
 def sharpe_moments(x) -> SharpeMoments:
     a = as_vector(x, "x")
     nan = np.isnan(a)
@@ -155,9 +171,10 @@ def sharpe_moments(x) -> SharpeMoments:
 
 
 def sharpe_se(m: SharpeMoments, sr: float) -> float:
-    """``sqrt((1 - skew sr + (kurt - 1) / 4 sr^2) / (T - 1))``; NaN for a non-positive radicand or ``T < 2``."""
+    """``sqrt((1 - skew sr + (kurt - 1) / 4 sr^2) / (T - 1))``; NaN for a non-positive radicand or when
+    ``m.degenerate_reason`` is set."""
     sr = float(sr)
-    if m.T < 2 or not all(math.isfinite(v) for v in (sr, m.skew, m.kurt)):
+    if m.degenerate_reason is not None or not math.isfinite(sr):
         return math.nan
     radicand = 1.0 - m.skew * sr + (m.kurt - 1.0) / 4.0 * sr * sr
     if radicand <= 0.0:
@@ -166,8 +183,8 @@ def sharpe_se(m: SharpeMoments, sr: float) -> float:
 
 
 def psr(m: SharpeMoments, sr_star: float = 0.0) -> float:
-    """PSR(SR*) of Bailey and Lopez de Prado (2012), eq. (8); NaN on degenerate moments."""
-    sr_star = _real(sr_star, "sr_star")
+    """PSR(SR*) of Bailey and Lopez de Prado (2012), eq. (11); NaN on degenerate moments."""
+    sr_star = check_real(sr_star, "sr_star")
     if not math.isfinite(m.sr):
         return math.nan
     se = sharpe_se(m, m.sr)
@@ -177,38 +194,42 @@ def psr(m: SharpeMoments, sr_star: float = 0.0) -> float:
 
 
 def raw_sr0_factor(n_eff: float) -> float:
-    """The unclipped bracket of eq. (2), ``(1 - g) Phi^-1(1 - 1/N) + g Phi^-1(1 - 1/(N e))``; negative
-    below N of about 1.28, ``-inf`` at N = 1."""
+    """The unclipped bracket of Bailey and Lopez de Prado (2014), eq. (1),
+    ``(1 - g) Phi^-1(1 - 1/N) + g Phi^-1(1 - 1/(N e))``, through the upper-tail inverse ``norm.isf``;
+    negative below N of about 1.28, ``-inf`` at N = 1."""
     n = check_n_eff(n_eff)
-    return float(
-        (1.0 - EULER_GAMMA) * sps.norm.ppf(1.0 - 1.0 / n)
-        + EULER_GAMMA * sps.norm.ppf(1.0 - 1.0 / (n * math.e))
-    )
+    return float((1.0 - EULER_GAMMA) * sps.norm.isf(1.0 / n) + EULER_GAMMA * sps.norm.isf(1.0 / (n * math.e)))
 
 
 def _sr0(trial_var: float, n: float) -> tuple[float, bool]:
     if n == 1.0:
         return 0.0, False
-    raw = math.sqrt(trial_var) * raw_sr0_factor(n)
-    return (0.0, True) if raw < 0.0 else (raw, False)
+    factor = raw_sr0_factor(n)
+    if factor < 0.0:
+        return 0.0, True
+    return math.sqrt(trial_var) * factor, False
 
 
 def expected_max_sharpe(trial_var: float, n_eff: float) -> float:
-    """SR0 of Bailey and Lopez de Prado (2014), eq. (2), clipped at 0; 0 at ``n_eff == 1``."""
-    v = _real(trial_var, "trial_var", minimum=0.0)
+    """SR0 of Bailey and Lopez de Prado (2014), eq. (1), clipped at 0 (a plain ``0.0``, never ``-0.0``);
+    0 at ``n_eff == 1``."""
+    v = check_real(trial_var, "trial_var", minimum=0.0)
     return _sr0(v, check_n_eff(n_eff))[0]
 
 
 def deflated_sharpe(
     m: SharpeMoments, *, trial_var: float | None, n_eff: float, T_floor: int | None = None
 ) -> DSRResult:
-    """DSR = PSR(SR0), Bailey and Lopez de Prado (2014), eq. (1).
+    """DSR = PSR(SR0), Bailey and Lopez de Prado (2014), eq. (2).
 
     ``trial_var`` is the variance of the comparable trials' (non-annualised) Sharpes, None with fewer than
-    two; the floor ``1 / T`` uses ``T_floor`` when given, else ``m.T``."""
+    two; the floor ``1 / T`` uses ``T_floor`` when given, else ``m.T``.
+
+    The PSR is asymptotic (the paper's eq. (8) rests on the central limit theorem): this function sets no
+    minimum ``T`` beyond 2, and the caller gates short series."""
     n = check_n_eff(n_eff)
     if trial_var is not None:
-        trial_var = _real(trial_var, "trial_var", minimum=0.0)
+        trial_var = check_real(trial_var, "trial_var", minimum=0.0)
     if T_floor is not None:
         if isinstance(T_floor, bool) or not isinstance(T_floor, (int, np.integer)) or T_floor < 1:
             raise QuantLabError("invalid_parameter", f"T_floor must be an integer >= 1, got {T_floor!r}")
@@ -222,8 +243,8 @@ def deflated_sharpe(
     else:
         floor_applied = bool(trial_var < floor)
         used = floor if floor_applied else trial_var
-    if m.reason is not None or math.isnan(used):
-        reason = m.reason or "too_few_observations"
+    reason = m.degenerate_reason or (None if math.isfinite(used) else "too_few_observations")
+    if reason is not None:
         return DSRResult(math.nan, math.nan, used, floor_applied, label, n, False, reason)
     sr0, clipped = _sr0(used, n)
     dsr = psr(m, sr0)
@@ -233,8 +254,8 @@ def deflated_sharpe(
 
 def mde_sharpe(m: SharpeMoments, sr0: float, *, level: float = 0.95, power: float = 0.80) -> float:
     """``SR0 + (z_level + z_power) sharpe_se(m, SR0)``: the Sharpe a one-sided PSR(SR0) test at ``level``
-    detects with probability ``power``. NaN on degenerate moments."""
-    sr0 = _real(sr0, "sr0")
+    detects with probability ``power``. NaN on degenerate moments; ``m.degenerate_reason`` names why."""
+    sr0 = check_real(sr0, "sr0")
     level = check_open_unit(level, "level")
     power = check_open_unit(power, "power")
     se = sharpe_se(m, sr0)
