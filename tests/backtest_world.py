@@ -98,3 +98,72 @@ def sheet_dict(**over) -> dict:
     }
     d.update(over)
     return d
+
+
+class World:
+    """A synthetic market for engine tests: raw closes, actions, levels, returns, members and a cash rate, all
+    in one in-memory source ``mkt``. ``known`` defaults to the session close, ``observed`` to ``known``
+    (a close observed at the close)."""
+
+    def __init__(
+        self, entities=("A", "B", "C"), start: date = date(2024, 1, 2), end: date = date(2024, 12, 31)
+    ):
+        self.entities, self.start, self.end = tuple(entities), start, end
+        self.rows: list[dict] = []
+
+    def _add(self, sid, e, d, v, known=None, observed=None):
+        k = known or close_at(d)
+        self.rows.append(row(sid, e, d, v, known=k, observed=observed or min(k, close_at(d))))
+        return self
+
+    def price(self, e, d, v, known=None, observed=None):
+        return self._add("close", e, d, v, known, observed)
+
+    def dividend(self, e, ex, amount, known=None):
+        return self._add("dividends", e, ex, amount, known)
+
+    def split(self, e, ex, f, known=None):
+        return self._add("splits", e, ex, f, known)
+
+    def level(self, e, d, v, known=None, observed=None):
+        return self._add("level", e, d, v, known, observed)
+
+    def ret(self, e, d, r, known=None, observed=None):
+        return self._add("returns", e, d, r, known, observed)
+
+    def member(self, e, d, v=1.0, known=None):
+        return self._add("members", e, d, v, known)
+
+    def rate(self, d, pct, known=None):
+        return self._add("rate", "cash", d, pct, known)
+
+    def catalog(self):
+        from quant_lab.sources.registry import Catalog
+
+        return Catalog({"mkt": MemSeries(self.rows, name="mkt")})
+
+    def sheet(self, **over):
+        from quant_lab.backtest import parse_sheet
+
+        kinds = over.pop("kinds", None)
+        d = sheet_dict(
+            period={
+                "start": self.start.isoformat(),
+                "end": self.end.isoformat(),
+                "as_of": "2030-01-01T00:00:00Z",
+            },
+            universe={"static": {"entities": list(self.entities)}},
+        )
+        d["sources"] = {"mkt": {"kind": "mem", "name": "mem", "config": {}}}
+        d["instruments"] = kinds or {
+            "stock": {
+                "kind": "price",
+                "source": "mkt",
+                "currency": "USD",
+                "close": "close",
+                "dividends": "dividends",
+                "splits": "splits",
+            }  # fmt: skip
+        }
+        d.update(over)
+        return parse_sheet(d)
