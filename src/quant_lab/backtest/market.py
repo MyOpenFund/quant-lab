@@ -1,85 +1,129 @@
 """Total returns in the sheet's instrument conventions, as known at a view's instant (for models).
 
-``MarketReader.total_return(entities, n)`` is a sessions x entities table ending at the last session whose
-close is at or before ``view.as_of``: the cumulative product of the per-session growth of the instrument
-(price: raw close with split factors and dividends, as the mark formula; index: level ratio; return: 1 + r),
-built on the latest known values. A session with no print carries the last close (zero return [OURS]); cells
-before an entity's first print are NaN. A split is therefore never read as momentum.
+``MarketReader.total_return(entities, n)`` is a sessions x entities table of the last ``n`` sessions whose
+close is at or before ``view.as_of``. Its values are the cumulative product of the instrument's growth from
+print to print, the growth the mark tracker books (``instruments.MarkTracker``): from the previous print
+``m`` to the next print ``s'``,
+
+- price: ``(raw(s') F(m, s') + sum_x D_x F(m, x)) / raw(m)``, ``F`` the product of the split factors with
+  ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']`` (``pre_split`` dividends unscaled);
+- index: ``level(s') / level(m)``; return: ``1 + r(s')``.
+
+Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
+return [OURS]), so a split or a dividend on a session with no print, or known before a close that is known
+late, never shows as a jump. Cells before an entity's first print are NaN. The values are 1.0 at the session
+before the window (the base) for an entity priced by then, else 1.0 at its first print in the window.
+
+The reader reads ``BASE_MARGIN_SESSIONS`` sessions before the base, so a base inside a gap of up to that
+many sessions keeps the carried close; an entity whose last print is older than the margin reads NaN at the
+base (its close is too stale to carry). Dates before the calendar's first session are clamped to it.
 """
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
-__all__ = ["MarketReader"]
+__all__ = ["BASE_MARGIN_SESSIONS", "MarketReader"]
+
+# Sessions read before the window's base so a base inside a gap keeps the carried close [OURS: about one
+# trading month; a longer gap at the base reads NaN].
+BASE_MARGIN_SESSIONS = 21
+
+
+def _first_session(cal) -> date:
+    return cal._cal.first_session.date()
 
 
 class MarketReader:
+    """Total returns and returns at ``view.as_of`` in the sheet's conventions (see the module docstring)."""
+
     def __init__(self, view, book, calendar) -> None:
         self.view, self.book, self.calendar = view, book, calendar
 
-    def _sessions(self, n: int) -> list[date]:
+    def _sessions(self, k: int) -> list[date]:
+        """The last ``k`` sessions whose close is at or before ``as_of`` (fewer at the calendar start)."""
         t = self.view.as_of
-        last = t.date()
         cal = self.calendar
-        while not cal.is_session(last) or cal.close_utc(last) > t:
-            last = last - pd.Timedelta(days=1).to_pytimedelta()
-        lo = last - pd.Timedelta(days=int(n * 1.6) + 10).to_pytimedelta()
-        sessions = cal.sessions_in_range(lo, last)
-        return sessions[-n:]
+        first = _first_session(cal)
+        hi = min(t.date() + timedelta(days=1), cal._cal.last_session.date())
+        if hi < first:
+            return []
+        lo = max(first, hi - timedelta(days=int(k * 1.6) + 10))
+        sessions = cal.sessions_in_range(lo, hi)
+        while sessions and cal.close_utc(sessions[-1]) > t:
+            sessions.pop()
+        return sessions[-k:]
 
-    def _panel(self, source: str, sid: str, entities, start: date, end: date) -> pd.DataFrame:
-        return self.view.panel(source, sid, entities=list(entities), start=start, end=end)
+    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float) -> np.ndarray:
+        if sid is None:
+            return np.full((len(idx), len(ents)), fill)
+        p = self.view.panel(source, sid, entities=ents, start=idx[0], end=idx[-1])
+        a = p.reindex(index=idx, columns=ents).to_numpy(dtype=float)
+        return a if np.isnan(fill) else np.where(np.isnan(a), fill, a)
+
+    def _class_growth(self, spec, ents: list[str], idx: pd.Index) -> tuple[np.ndarray, np.ndarray]:
+        """Per-session growth (1.0 where no print, or at the first print) and the has-a-print mask."""
+        if spec.kind == "return":
+            r = self._grid(spec.source, spec.returns, ents, idx, np.nan)
+            has = ~np.isnan(r)
+            seen_before = np.zeros_like(has)
+            seen_before[1:] = np.logical_or.accumulate(has, axis=0)[:-1]
+            return np.where(has & seen_before, 1.0 + r, 1.0), has
+        p = self._grid(spec.source, spec.close if spec.kind == "price" else spec.level, ents, idx, np.nan)
+        has = ~np.isnan(p)
+        rows = np.arange(len(idx))[:, None]
+        last = np.maximum.accumulate(np.where(has, rows, -1), axis=0)
+        prev = np.full_like(last, -1)
+        prev[1:] = last[:-1]  # the previous print strictly before each session
+        ok = has & (prev >= 0)
+        m = np.where(prev >= 0, prev, 0)
+        pm = np.take_along_axis(p, m, axis=0)
+        if spec.kind == "index":
+            g = p / pm
+        else:
+            k = self._grid(spec.source, spec.splits, ents, idx, 1.0)
+            d = self._grid(spec.source, spec.dividends, ents, idx, 0.0)
+            c = np.cumprod(k, axis=0)  # F(m, x) = c[x] / c[m]
+            cm = np.take_along_axis(c, m, axis=0)
+            if spec.dividend_basis == "post_split":
+                cd = np.cumsum(d * c, axis=0)
+                div = (cd - np.take_along_axis(cd, m, axis=0)) / cm
+            else:
+                sd = np.cumsum(d, axis=0)
+                div = sd - np.take_along_axis(sd, m, axis=0)
+            g = (p * (c / cm) + div) / pm
+        return np.where(ok, g, 1.0), has
 
     def total_return(self, entities, n_sessions: int) -> pd.DataFrame:
         entities = list(entities)
         n = max(int(n_sessions), 1)
-        sessions = self._sessions(n + 1)
-        idx = pd.Index(sessions, dtype=object, name="valid_date")
-        out = pd.DataFrame(np.nan, index=idx, columns=pd.Index(entities, name="entity"))
-        if not sessions:
-            return out
-        start, end = sessions[0], sessions[-1]
+        read = self._sessions(n + 1 + BASE_MARGIN_SESSIONS)
+        cols = pd.Index(entities, name="entity")
+        if not read:
+            return pd.DataFrame(np.empty((0, len(entities))), index=pd.Index([], dtype=object, name="valid_date"),
+                                columns=cols)  # fmt: skip
+        idx = pd.Index(read, dtype=object, name="valid_date")
+        uniq = list(dict.fromkeys(entities))
+        values = np.full((len(read), len(uniq)), np.nan)
+        pos = {e: j for j, e in enumerate(uniq)}
         by_class: dict[str, list[str]] = {}
-        for e in entities:
+        for e in uniq:
             c = self.book.class_of(e) or self._guess_class(e)
             if c is not None:
                 by_class.setdefault(c, []).append(e)
         for c, ents in by_class.items():
-            spec = self.book.classes[c]
-            if spec.kind == "return":
-                r = self._panel(spec.source, spec.returns, ents, start, end).reindex(index=idx, columns=ents)
-                growth = (1.0 + r).where(r.notna(), 1.0)
-                first = r.notna().cummax()
-            else:
-                col = spec.close if spec.kind == "price" else spec.level
-                p = self._panel(spec.source, col, ents, start, end).reindex(index=idx, columns=ents)
-                first = p.notna().cummax()
-                p = p.ffill()
-                k = pd.DataFrame(1.0, index=idx, columns=ents)
-                d = pd.DataFrame(0.0, index=idx, columns=ents)
-                if spec.kind == "price" and spec.splits:
-                    k = (
-                        self._panel(spec.source, spec.splits, ents, start, end)
-                        .reindex(index=idx, columns=ents)
-                        .fillna(1.0)
-                    )
-                if spec.kind == "price" and spec.dividends:
-                    d = (
-                        self._panel(spec.source, spec.dividends, ents, start, end)
-                        .reindex(index=idx, columns=ents)
-                        .fillna(0.0)
-                    )
-                scale = k if spec.kind == "price" and spec.dividend_basis == "post_split" else 1.0
-                growth = (p * k + d * scale) / p.shift(1)
-                growth = growth.where(growth.notna(), 1.0)
-            tr = growth.where(first, np.nan)
-            tr.iloc[0] = tr.iloc[0].where(tr.iloc[0].isna(), 1.0)
-            out[ents] = tr.where(first).cumprod()
-        return out.iloc[1:]
+            g, has = self._class_growth(self.book.classes[c], ents, idx)
+            tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
+            values[:, [pos[e] for e in ents]] = tr
+        b = len(read) - n - 1
+        if b >= 0:
+            base = values[b]
+            values = np.where(np.isfinite(base), values / np.where(np.isfinite(base), base, 1.0), values)
+        out = values[-n:][:, [pos[e] for e in entities]]
+        return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
 
     def _guess_class(self, e: str) -> str | None:
         for name, spec in self.book.classes.items():
