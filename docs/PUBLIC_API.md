@@ -88,8 +88,11 @@ and counted; degenerate data gives NaN with a `reason`. Result objects have `to_
 |---|---|
 | `rank_scaled` | Ranks scaled to [0, 1]. |
 | `partial_spearman`, `PartialResult` | Spearman correlation after partialling out controls (on ranks). |
-| `ols_hac`, `OLSResult`, `default_lags` | OLS with Newey–West standard errors; the rule-of-thumb lag count. |
-| `newey_west_mean`, `MeanT` | The Newey–West t of a mean, with `analytic_p_oversized`. |
+| `ols_hac`, `OLSResult` | OLS with HAC standard errors; `lrv="ewc"` by default (EWC long-run variance, Student's t(ν) p), `"nw"` or `"nw_legacy"`. |
+| `hac_mean`, `MeanT` | The HAC t of a mean, `lrv="ewc"` by default; results record `lrv` and `nu`. |
+| `ewc_lrv`, `ewc_nu` | The EWC long-run variance (Lazarus, Lewis, Stock and Watson 2018, eq. (10)) and its number of cosine terms, ν = ⌊0.4·T^(2/3)⌋. |
+| `nw_truncation` | The Newey–West truncation rule S = ⌈1.3·T^(1/2)⌉ (LLSW 2018, eq. (3)). |
+| `newey_west_mean`, `default_lags` | The phase 1 Newey–West t of a mean (`lrv="nw_legacy"`), with `analytic_p_oversized`; the Newey–West (1994) rule-of-thumb lag count. |
 | `fama_macbeth`, `FMResult` | Per-period rank regressions, mean slope with a Newey–West t over the periods (6 lags, at least 10 entities per period by default). |
 | `quantile_sorts`, `SortResult` | Top-minus-bottom quantile spread per period, overlapping windows flagged. |
 | `pesaran_timmermann`, `PTResult` | Direction-of-change test. |
