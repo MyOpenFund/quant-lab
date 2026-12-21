@@ -248,3 +248,31 @@ def test_a_stale_entity_never_held_leaves_the_universe():
     assert all(line["universe_n"] == 1 for line in res.decision_lines)
     assert all(t.weights == {"A": 1.0} for t in res.targets.values())
     assert res.counters["cancelled_stale"] == 0
+
+
+def _skip_world():
+    """A and B members; B out from Jan 8 to Jan 15, so decision 1 (Jan 9) has one name under min_size 2. A's
+    prints for Jan 3 to Jan 9 are known only on Jan 10: decision 0's order on A is still pending at decision 1."""
+    w = flat_world()
+    for e in ("A", "B"):
+        w.member(e, date(2024, 1, 2), 1.0, known=close_at(date(2023, 12, 29)))
+    w.member("B", date(2024, 1, 8), 0.0)
+    w.member("B", date(2024, 1, 15), 1.0)
+    late = [d for d in DAYS if date(2024, 1, 3) <= d <= date(2024, 1, 9)]
+    w.rows = [
+        r
+        for r in w.rows
+        if not (r["series_id"] == "close" and r["entity"] == "A" and r["valid_date"] in late)
+    ]
+    for d in late:
+        w.price("A", d, 100.0, known=close_at(date(2024, 1, 10)), observed=close_at(d))
+    return w
+
+
+def test_a_skipped_decision_cancels_pending_orders():
+    w = _skip_world()
+    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
+    res = run_backtest(s, w.catalog())
+    assert res.decision_lines[1]["skipped"] == "universe_too_small"
+    assert not [t for rec in res.intervals[1:] for t in rec.trades if t.decision == 0]
+    assert res.counters["unfilled_orders"] == 1

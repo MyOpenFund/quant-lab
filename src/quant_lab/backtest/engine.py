@@ -322,7 +322,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 units = want - ledger.units(e)
                 if abs(units) > 1e-15:
                     orders.append(Order(d.index, e, units, d.at, fs))
-            executor.place(orders, d.at)
+        executor.place(orders, d.at)  # a skipped decision places nothing and cancels what is pending
         if skipped:
             counters[f"skipped_{skipped}"] += 1
         res.decision_lines.append(
