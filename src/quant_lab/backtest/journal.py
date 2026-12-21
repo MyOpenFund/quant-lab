@@ -761,6 +761,8 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
             last_hash=r["journal"]["last_hash"],
             root_as_of=datetime.fromisoformat(root) if root is not None else None,
         )
+        if files.root_as_of is not None and files.root_as_of.tzinfo is None:
+            raise ValueError(f"period.root_as_of {root!r} is not an aware instant")
     except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as e:
         raise QuantLabError("bad_run_dir", f"{RUN_RESULT}: {type(e).__name__} {e}") from None
     try:
@@ -818,6 +820,14 @@ def check_journal(
                 f"{run.data_fingerprint[:12]}: the check re-derives the run on its own data",
             )  # fmt: skip
         root = run.root_as_of if run.root_as_of is not None else sheet.period.as_of
+        from quant_lab.backtest.schedule import decision_schedule
+
+        first = decision_schedule(sheet)[0].at
+        if not first <= root <= sheet.period.as_of:
+            raise QuantLabError(
+                "bad_run_dir", f"{RUN_RESULT}: period.root_as_of {root.isoformat()} is outside the run, from its first "
+                f"decision {first.isoformat()} to period.as_of {sheet.period.as_of.isoformat()}",
+            )  # fmt: skip
         checks |= _data_checks(run.lines, catalog, sheet, root)
     return JournalCheck(
         ok=all(c.ok for c in checks.values()), checks=checks, n_lines=base.n_lines, last_hash=base.last_hash
@@ -921,6 +931,10 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     c = _first_close(closes, cursor, hi, inclusive=True)
                     if c is None:
                         dl.add(i, f"{e!r} is delisted while it is not stale")
+                        break
+                    skipped = [str(m.session) for m in ref.marks_in(e, cursor, c)]
+                    if skipped:  # a mark known before the stale close is a growth the position held
+                        dl.add(i, f"{e!r} is delisted at {c.isoformat()} before its mark(s) {skipped}")
                         break
                     xr = long_r if val > 0 else short_r
                     exit_leg += val * xr

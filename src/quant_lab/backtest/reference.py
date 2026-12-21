@@ -58,7 +58,8 @@ __all__ = ["GROWTH_TOL", "ReferenceFill", "ReferencePath", "growths_close", "int
 # a journal growth re-derives within GROWTH_TOL x max(1, |growth|) [OURS: 1e-10, the value recompute tolerance;
 # the reference sums in its own order, so it is not bit-equal to the engine]
 GROWTH_TOL = 1e-10
-# sessions listed past the period's end, so a late decision's lagged first tradable session exists [OURS]
+# sessions listed past the period's end, so a late decision's lagged first tradable session exists, up to the
+# calendar's last session (a session still missing is [calendar_out_of_range]) [OURS]
 SESSION_MARGIN_DAYS = 60
 
 _ACTIONS = ("dividends", "splits")
@@ -113,10 +114,8 @@ class ReferencePath:
                 self._read(view, cls, role, sid)
         first = min([period.start, *(r[2] for e in self.entities.values() for r in e.rows)])
         end = period.end + timedelta(days=SESSION_MARGIN_DAYS + 2 * self.lag)
-        try:
-            self.sessions = self.calendar.sessions_in_range(first - timedelta(days=10), end)
-        except QuantLabError:  # the calendar ends before the margin
-            self.sessions = self.calendar.sessions_in_range(first - timedelta(days=10), period.end)
+        last = self.calendar.session_days()[-1].astype(date)  # the calendar may end inside the margin
+        self.sessions = self.calendar.sessions_in_range(first - timedelta(days=10), min(end, last))
         self._index = {s: i for i, s in enumerate(self.sessions)}
         for e in self.entities.values():
             self._walk(e)
@@ -267,12 +266,18 @@ class ReferencePath:
         """The first session whose close and cutoff are after ``t``, then ``lag_sessions`` sessions later."""
         tz = self.calendar.tz
         i = bisect.bisect_left(self.sessions, t.astimezone(tz).date())
-        while True:
+        while i < len(self.sessions):
             s = self.sessions[i]
             cutoff = datetime.combine(s, self.cutoff, tz).astimezone(UTC)
             if t < self.close(s) and t < cutoff:
                 break
             i += 1
+        if i + self.lag >= len(self.sessions):
+            raise QuantLabError(
+                "calendar_out_of_range",
+                f"the {self.calendar.name} calendar ends on {self.sessions[-1]}, before the first tradable session "
+                f"of {t.isoformat()}",
+            )
         return self.sessions[i + self.lag]
 
     def fill(self, entity: str, t_d: datetime) -> ReferenceFill | None:

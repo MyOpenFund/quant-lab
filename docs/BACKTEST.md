@@ -225,7 +225,7 @@ checks:
 | `decisions_on_schedule` | the lines are the sheet's schedule up to the run's root: as many lines as decisions at or before it, each with its decision's index and instant |
 | `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
 | `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it |
-| `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
+| `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then, with no mark of the entity known between its last booked step and that close; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
 | `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
 
 **The reference path** (`quant_lab.backtest.reference`) is a second, deliberately naive reading of the
@@ -258,11 +258,16 @@ the root view can see through `PointInTimeView.series`:
 `reference_fill(catalog, sheet, trade)` take a prebuilt one as `path=`.
 
 The reference shares semantics with the engine, not code: the calendar's sessions and closes
-(`TradingCalendar`), the view's visibility (`known_at <= as_of`), the sheet's defaults and the decision
-schedule. A bug there reaches both. What stays unverified with the data: the cash legs other than delisting
-and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order sizing (units,
-the target, `equity_at_decision`), a trade's value against its units and price, and the cancellation of an
-order that the journal does not list (orders are not journaled).
+(`TradingCalendar`), the view's visibility (`known_at <= as_of`) and the sheet's defaults. It shares one piece
+of code: `decisions_on_schedule` and the intervals read the decision schedule from `decision_schedule`, the
+engine's own function, so a bug there reaches both. What stays unverified with the data: the cash legs other
+than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order
+sizing (units, the target, `equity_at_decision`), a trade's value against its units and price, the
+cancellation of an order that the journal does not list (orders are not journaled), and which close inside
+an interval a delisting happened at: a `d` step carries no instant, so the check requires a stale close
+after the position's last booked step with no mark of the entity in between, not the instant itself.
+The run's root (`period.root_as_of`) must be an aware instant from the first decision to `period.as_of`,
+else `[bad_run_dir]`.
 
 ## Booking notes
 
@@ -529,7 +534,7 @@ used by the backtest commands.
 | check with data on other data | refused (`[data_mismatch]`): the catalog the sheet builds must carry the run's data fingerprint | `journal.check_journal` | [OURS] |
 | unfilled orders re-derived | an `unfilled` or `end_of_run` cancellation fails when the reference fills the order at or before it | `journal.check_journal` | [OURS] |
 | reference staleness | at least `stale_sessions` sessions strictly between the mark known at a close and that close's session | `reference.ReferencePath.stale_closes` | `stale_sessions` from the sheet; the open interval [OURS], as the engine's register row |
-| reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, for a late decision's first tradable session | `reference.SESSION_MARGIN_DAYS` | [OURS] |
+| reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, up to the calendar's last session, for a late decision's first tradable session (still missing: `[calendar_out_of_range]`) | `reference.SESSION_MARGIN_DAYS` | [OURS] |
 | delisting legs re-derived | within `1e-10` times the sum of the absolute exit, correction and reversal terms | `journal.check_journal` | [OURS] |
 | null last hash | binds an empty journal only (the genesis) | `journal.check_journal` | [OURS] |
 | reference re-base detection | the median of one instant's ratios; at least `rebase_min_sessions` ratios within `rebase_tolerance` of it, the median off 1 by more | `reference.ReferencePath` | thresholds from the spec; the median rule [OURS] |
