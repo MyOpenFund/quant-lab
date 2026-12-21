@@ -53,7 +53,7 @@ and a prepared rerun alike, so the decision's reads are the model's and the two 
 optional non-finite float (a price age, a NaN score) as null, datetimes as aware UTC ISO strings, dates as ISO
 dates. Clocks are Python datetimes: a nanosecond clock in the data is truncated to the microsecond in the
 journal. Required floats (values, weights, steps, growths) are finite: a non-finite one is refused when the
-journal is built, with `[journal_not_finite]`. Lines validate strictly on construction, on assignment and on
+journal is built, with `[journal_not_finite]` (any other invalid value is `[journal_invalid]`). Lines validate strictly on construction, on assignment and on
 read: a numeric string or a float where an integer is due is refused (`[bad_journal]` on read). The first line's
 `prev_hash` is `journal_genesis(sheet_hash, data_fingerprint)` = sha256 of
 `quant-lab/journal/v1|<sheet_hash>|<data_fingerprint>`, so a journal is bound to its variant and its data;
@@ -77,10 +77,10 @@ alone and returns a `JournalCheck` with one `CheckItem` per check; a detail name
 | `chain` | every hash matches its line; every `prev_hash` is the previous hash (the genesis, when given, for line 0) |
 | `monotone_decisions` | decision ids follow each other, instants strictly increase, the view is at the decision instant; the first line is decision 0 when the genesis is given |
 | `reads_before_decision` | no source's newest clock is after `t_d`; system-knowledge reads are a sorted list of distinct `source:series` names; the price and mark ages are not negative |
-| `universe_and_prediction` | a listed universe has `count` names and the hash of those names; a universe of up to 500 names is listed; `0 <= nan_count <= count`; no more top or bottom names than finite scores |
-| `fills_after_decisions` | each trade belongs to its line's decision and fills, and is observed, strictly after it and no later than the next decision; its session is between the decision date and the fill date; an `unfilled` cancellation is at the next decision, a `stale` one inside the interval, an `end_of_run` one on the last line |
+| `universe_and_prediction` | a listed universe has `count` names and the hash of those names; a universe of up to 500 names is listed; `0 <= nan_count <= count`; no more top or bottom names than finite scores; no more scores or target names than the universe has; top and bottom names are in the listed universe, sorted (score down, score up, ties by entity), and no bottom score is above the top one |
+| `fills_after_decisions` | each trade belongs to its line's decision and fills, and is observed, strictly after it and no later than the next decision; its session is not before the decision date (no upper bound: a print may be known before its session's UTC date); a decision without a target has no trade; no name is both filled and cancelled; an `unfilled` cancellation is at the next decision, a `stale` one inside the interval, an `end_of_run` one on the last line |
 | `weights_reconcile` | target weights plus cash sum to 1 within 1e-12; only a skipped decision has no target; target names are in the listed universe; exposure and turnover recompute from the target and the positions' starts over `equity_at_decision` |
-| `positions_recompute` | each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed |
+| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity) |
 | `cash_recomputes` | `end = start + legs - trade values + delisted values`; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs the costs leg, and no cost is negative |
 | `equity_recomputes` | positions plus cash equal `equity_end` and, at the start, `equity_at_decision`; the next line's `equity_at_decision` equals `equity_end` |
 | `last_hash_bound` | the last hash (the genesis for an empty journal) equals `last_hash`, when given |
@@ -90,7 +90,7 @@ sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash
 book with little cash left checks as well as a small one. The check certifies bookkeeping, not the absence of
 look-ahead. Without the data it cannot re-derive the cash legs (interest, financing, borrow, late entries,
 delisting and reversals), a correction's P&L, a growth's value or a trade's `units x price`: it checks that
-they add up, not that they are right.
+they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`.
 
 ## Booking notes
 
@@ -115,7 +115,7 @@ they add up, not that they are right.
 | weights reconcile (journal check and `Target`) | 1e-12 | `portfolio.WEIGHTS_TOL` (also `journal.WEIGHTS_TOL`) | [OURS] |
 | positions, cash and equity recompute | 1e-10 times a scale: `max(1, |V|)` for positions, `max(1, |start|, sum |legs|, sum |moves|)` for cash, the gross book for equity | `journal.VALUE_TOL` | 1e-10 from the spec; the scales [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
-| ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|)`, at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
+| ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
 | rebalancing dust | orders below 1e-15 units are not placed | `engine.DUST_UNITS` | [OURS] |
 | max-weight cap noise | a name is over `max_weight` above `cap + 1e-15` | `portfolio.CAP_EPS` | [OURS] |

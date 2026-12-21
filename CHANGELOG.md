@@ -33,8 +33,8 @@ Phase 2b-1: the backtest engine (in progress).
 - **Disclosures.** A sheet without a cash rate discloses `no_cash_rate` (a data gap stays
   `cash_rate_missing`); `RunOptions.out_dir`, `lookahead` and `measure_cache` are accepted but not used yet
   and are disclosed (`lookahead_not_run`: look-ahead test not run in this version). The ledger identity is
-  checked at every session close; the market reader refuses a name with no mark that two classes admit
-  (`[ambiguous_class]`).
+  checked at every session close; the market reader gives a name with no mark the class whose price series has a row for it,
+  refusing a name priced in two classes (`[ambiguous_class]`).
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
   by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
   of 20 years x 500 entities takes about 5 s (was 24 s).
