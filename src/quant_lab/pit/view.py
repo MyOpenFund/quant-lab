@@ -59,9 +59,16 @@ class AccessRecord:
     max_known_at: datetime | None
 
 
+_EMPTY: SeriesFrame | None = None
+
+
 def _empty_series() -> SeriesFrame:
-    """The one empty table every unknown or not-yet-visible series reads as."""
-    return SeriesFrame.from_frame(pd.DataFrame({c: [] for c in SERIES_COLUMNS}))
+    """The one empty table every unknown or not-yet-visible series reads as (built once; frames are
+    immutable and ``df`` returns a copy)."""
+    global _EMPTY
+    if _EMPTY is None:
+        _EMPTY = SeriesFrame.from_frame(pd.DataFrame({c: [] for c in SERIES_COLUMNS}))
+    return _EMPTY
 
 
 def _ids(value: Any, what: str) -> tuple[str, ...]:

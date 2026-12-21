@@ -193,7 +193,9 @@ class InstrumentBook:
             )
 
     def _session_mask(self, dates) -> np.ndarray:
-        return np.array([self.calendar.is_session(d) for d in dates], dtype=bool)
+        values = list(dates)
+        ok = {d: self.calendar.is_session(d) for d in set(values)}
+        return np.fromiter((ok[d] for d in values), dtype=bool, count=len(values))
 
     # --- refusals ---------------------------------------------------------------------------------------
 
@@ -209,8 +211,9 @@ class InstrumentBook:
                 df = df[df["entity"].isin(spec.entities)]
                 if df.empty:
                     continue
+            # value series only: an action is announced before its ex-date and observed at it
             late = df["observed_at"] > df["known_at"]
-            if late.any():
+            if s.role not in _ACTION_ROLES and late.any():
                 r = df[late].iloc[0]
                 raise QuantLabError(
                     "observed_after_known",
@@ -249,27 +252,30 @@ class InstrumentBook:
                 self._check_rebase(s, spec, df)
 
     def _check_rebase(self, s: _Series, spec, df: pd.DataFrame) -> None:
-        df = df.sort_values("known_at", kind="stable")
-        prev: dict[tuple[str, date], float] = {}
-        for (entity, known), g in df.groupby(["entity", "known_at"], sort=False):
-            ratios = []
-            for d, v in zip(g["valid_date"], g["value"], strict=True):
-                old = prev.get((entity, d))
-                if old is not None and old > 0:
-                    ratios.append(v / old)
-            for d, v in zip(g["valid_date"], g["value"], strict=True):
-                prev[(entity, d)] = v
-            if len(ratios) >= spec.rebase_min_sessions:
-                r = np.asarray(ratios)
-                med = float(np.median(r))
-                tol = spec.rebase_tolerance
-                if abs(med - 1) > tol and np.all(np.abs(r / med - 1) <= tol):
-                    raise QuantLabError(
-                        "rebased_series",
-                        f"{s.source}:{s.series_id}: entity {entity!r} had {len(ratios)} past sessions rewritten by "
-                        f"a common factor {med:.6g} at {pd.Timestamp(known).isoformat()}: use raw closes plus "
-                        "corporate actions (kind: price), or kind: index only if the producer never re-bases",
-                    )
+        df = df.sort_values(["known_at"], kind="stable")
+        old = df.groupby(["entity", "valid_date"], sort=False)["value"].shift(1)
+        rev = df.assign(old=old)
+        rev = rev[rev["old"].notna() & (rev["old"] > 0)]
+        if rev.empty:
+            return
+        sizes = rev.groupby(["entity", "known_at"], sort=False)["value"].transform("size")
+        rev = rev[sizes >= spec.rebase_min_sessions]
+        tol = spec.rebase_tolerance
+        for (entity, known), g in rev.groupby(["entity", "known_at"], sort=False):
+            r = np.sort((g["value"] / g["old"]).to_numpy(dtype=float))
+            # the largest cluster of ratios within the tolerance of each other (a re-base may come with a
+            # genuine correction at the same instant)
+            hi = np.searchsorted(r, r * (1 + 2 * tol), side="right")
+            best = int(np.argmax(hi - np.arange(r.size)))
+            cluster = r[best : hi[best]]
+            med = float(np.median(cluster)) if cluster.size else 1.0
+            if cluster.size >= spec.rebase_min_sessions and abs(med - 1) > tol:
+                raise QuantLabError(
+                    "rebased_series",
+                    f"{s.source}:{s.series_id}: entity {entity!r} had {cluster.size} past sessions rewritten by "
+                    f"a common factor {med:.6g} at {pd.Timestamp(known).isoformat()}: use raw closes plus "
+                    "corporate actions (kind: price), or kind: index only if the producer never re-bases",
+                )
 
 
 # --- the tracker --------------------------------------------------------------------------------------------
@@ -280,6 +286,7 @@ class _State:
     cls: str
     kind: str
     mark: date | None = None
+    first: date | None = None
     mark_value: float = math.nan  # raw close / level, or the synthetic level for returns
     level: float = 1.0
     prices: dict[date, float] = field(default_factory=dict)
@@ -296,6 +303,7 @@ class MarkTracker:
         self.book = book
         self._st: dict[str, _State] = {}
         self.counts: dict[str, int] = defaultdict(int)
+        self._high: datetime | None = None
 
     def mark(self, entity: str) -> date | None:
         st = self._st.get(entity)
@@ -332,6 +340,13 @@ class MarkTracker:
     # --- reading ----------------------------------------------------------------------------------------
 
     def advance(self, view, after: datetime | None) -> list:
+        if self._high is not None and (after is None or after < self._high):
+            raise QuantLabError(
+                "backward_advance",
+                f"advance after {after} would re-read rows already read up to {self._high.isoformat()}: windows must "
+                "follow each other",
+            )
+        self._high = view.as_of
         rows = []
         for s in self.book.series:
             df = view.series_since(s.source, s.series_id, after).df
@@ -370,13 +385,15 @@ class MarkTracker:
         revised = x in store
         if revised and store[x] == v:
             return []
-        store[x] = v
         seg = self._segment_of(st, x) if st.mark is not None else None
+        before = self._growth(st, seg[0], seg[1]) if seg is not None else math.nan
+        store[x] = v
         if seg is None:
             return []  # ex-date after the mark (enters the next growth) or before the first mark
-        new = self._growth(st, seg[0], seg[1])
-        delta = new - seg[2]
-        seg[2] = new
+        # the delta isolates the action: both growths use the prices known now, so a price correction on the
+        # segment (booked on its own) never leaks into it
+        delta = self._growth(st, seg[0], seg[1]) - before
+        seg[2] += delta
         self.counts["late_actions"] += 1
         return [SegmentDelta(e, k, seg[0], seg[1], x, delta, "action_revision" if revised else "late_action")]
 
@@ -385,7 +402,7 @@ class MarkTracker:
             return self._on_return(st, e, s, v, k, o)
         if st.mark is None:
             st.prices[s] = v
-            st.mark, st.mark_value = s, v
+            st.mark, st.first, st.mark_value = s, s, v
             return [FirstMark(e, k, s, v, o)]
         if s == st.mark:
             old = st.prices[s]
@@ -415,7 +432,7 @@ class MarkTracker:
     def _on_return(self, st: _State, e: str, s: date, r: float, k: datetime, o: datetime) -> list:
         if st.mark is None:
             st.returns[s] = r
-            st.mark, st.level, st.mark_value = s, 1.0, 1.0
+            st.mark, st.first, st.level, st.mark_value = s, s, 1.0, 1.0
             return [FirstMark(e, k, s, 1.0, o)]
         if s > st.mark:
             st.returns[s] = r
@@ -429,9 +446,11 @@ class MarkTracker:
         st.returns[s] = r
         if old is not None and old == r:
             return []
-        prior = [seg[1] for seg in st.segments if seg[1] < s]
-        a = max(prior) if prior else (st.segments[0][0] if st.segments else s)
+        seg = self._segment_of(st, s)
+        if seg is None:  # at or before the first mark: no position could hold it
+            self.counts["late_prints" if old is None else "older_corrections"] += 1
+            return [LatePrint(e, k, s)] if old is None else [OlderCorrection(e, k, s)]
         if old is None:
             self.counts["late_returns"] += 1
-            return [SegmentDelta(e, k, a, s, s, r, "late_return")]
-        return [SegmentDelta(e, k, a, s, s, r - old, "return_correction")]
+            return [SegmentDelta(e, k, seg[0], seg[1], s, r, "late_return")]
+        return [SegmentDelta(e, k, seg[0], seg[1], s, r - old, "return_correction")]

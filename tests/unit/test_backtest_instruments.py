@@ -234,3 +234,85 @@ def test_incremental_advance_equals_one_shot():
 def test_back_adjusted_series_rewritten_after_split():  # spec §8: a vendor re-bases the past after a 2:1 split
     with pytest.raises(QuantLabError, match="rebased_series"):
         _check(_rebase_world(30))
+
+
+# ---------------------------------------------------------------- Task 4 review fixes
+
+
+def _late_div_delta(w: World) -> float:
+    return [e for e in events(w) if type(e).__name__ == "SegmentDelta"][-1].delta
+
+
+def test_late_action_delta_isolates_the_action_after_a_mark_correction():  # C1
+    w = World(("A",)).price("A", D[0], 100).price("A", D[2], 110).price("A", D[2], 121, known=close_at(D[3]))
+    w.dividend("A", D[1], 1, known=close_at(D[4]))
+    assert _late_div_delta(w) == pytest.approx(0.01)
+
+
+def test_late_action_delta_after_older_corrections_of_either_end():  # C1
+    w = World(("A",)).price("A", D[0], 100).price("A", D[2], 110).price("A", D[3], 112)
+    w.price("A", D[2], 115, known=close_at(D[3]) + timedelta(hours=1)).dividend(
+        "A", D[1], 1, known=close_at(D[4])
+    )
+    assert _late_div_delta(w) == pytest.approx(0.01)
+    w2 = World(("A",)).price("A", D[0], 100).price("A", D[2], 110).price("A", D[3], 112)
+    w2.price("A", D[0], 115, known=close_at(D[3]) + timedelta(hours=1)).dividend(
+        "A", D[1], 1, known=close_at(D[4])
+    )
+    assert _late_div_delta(w2) == pytest.approx(1 / 115)
+
+
+def test_action_revision_after_a_mark_correction():  # C1
+    w = World(("A",)).price("A", D[0], 100).price("A", D[2], 110).dividend("A", D[1], 1, known=close_at(D[3]))
+    w.price("A", D[2], 121, known=close_at(D[3]) + timedelta(hours=1)).dividend(
+        "A", D[1], 2, known=close_at(D[4])
+    )
+    assert _late_div_delta(w) == pytest.approx(0.01)
+
+
+RET = {"r": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"}}
+
+
+def test_return_rows_at_or_before_the_first_mark_book_nothing():  # C2
+    w = (
+        World(("A",))
+        .ret("A", D[2], 0.0)
+        .ret("A", D[1], 0.05, known=close_at(D[3]))
+        .ret("A", D[2], 0.03, known=close_at(D[4]))
+    )
+    evs = events(w, kinds=RET)
+    assert not [e for e in evs if type(e).__name__ == "SegmentDelta"]
+    assert kinds(evs) == ["FirstMark", "LatePrint", "OlderCorrection"]
+
+
+def test_late_return_in_a_gap_names_the_booked_segment():  # I2
+    w = World(("A",)).ret("A", D[0], 0.0).ret("A", D[3], 0.02).ret("A", D[1], 0.01, known=close_at(D[4]))
+    seg = next(e for e in events(w, kinds=RET) if type(e).__name__ == "SegmentDelta")
+    assert (seg.start_session, seg.end_session, seg.session) == (D[0], D[3], D[1])
+
+
+def test_rebase_cluster_with_one_genuine_correction_refused():  # I1
+    w = _rebase_world(30)
+    w.price(
+        "A", date(2024, 2, 1), 51.0, known=close_at(date(2024, 3, 14)) + timedelta(days=1)
+    )  # a second ratio
+    with pytest.raises(QuantLabError, match="rebased_series"):
+        _check(w)
+
+
+def test_dividend_announced_before_its_ex_date_is_not_observed_after_known():  # I3
+    w = World(("A",)).price("A", D[0], 100).price("A", D[2], 101)
+    w.rows.append(
+        __import__("backtest_world").row(
+            "dividends", "A", D[2], 1.0, known=close_at(D[0]), observed=close_at(D[2])
+        )
+    )
+    _check(w)
+
+
+def test_advance_refuses_a_backward_window():  # I5
+    w = World(("A",)).price("A", D[0], 100).price("A", D[1], 101)
+    _book, tr, view = run(w)
+    tr.advance(view.at(close_at(D[1])), None)
+    with pytest.raises(QuantLabError, match="backward_advance"):
+        tr.advance(view, close_at(D[0]))
