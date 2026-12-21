@@ -8,8 +8,9 @@ samples the booking curve. At ``t_d`` it opens a tracked view, cancels unfilled 
 (members with a mark, not delisted), fits when due, predicts (or replays a prediction), builds the target and
 places orders sized ``w E(t_d) / L_e - u_e``. After the last decision, booking continues to ``period.as_of`` for
 the sessions of the period: rows dated after its last session are never read, so a correction or a late print
-of the period's sessions known after ``period.end`` is classified against in-period marks and booked. Every
-per-run structure is built from rows the root view can see.
+of the period's sessions known after ``period.end`` is classified against in-period marks and booked. The booking
+curve ends with a point at ``period.as_of`` (the last row of the equity frame books it), so what became known
+after the last close shows in the final equity. Every per-run structure is built from rows the root view can see.
 """
 
 from __future__ import annotations
@@ -342,6 +343,8 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         items = read_window(len(decisions_run), prev_t, root_at)
         book_stream(items)
         final_items = items
+        if not ledger.booking_curve or ledger.booking_curve[-1][0] < root_at:
+            ledger.sample(root_at)  # what became known after the last close (late entries for the period)
     else:
         final_items = ()
     rec = ledger.take_interval()
@@ -378,7 +381,8 @@ def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd
         return pd.DataFrame(columns=["session", "booking", "attribution", "attribution_return", "cash_return",
                                      "gross_exposure", "net_exposure"])  # fmt: skip
     sessions = [s for s, _, _ in exposures]
-    booking = [e for _, e in ledger.booking_curve]
+    booking = np.array([e for _, e in ledger.booking_curve[: len(sessions)]], dtype=float)
+    booking[-1] = ledger.booking_curve[-1][1]  # the last row books what became known up to the root's instant
     keys = sorted(ledger.attribution)
     cum = np.cumsum([ledger.attribution[k] for k in keys]) if keys else np.zeros(0)
     pos = np.searchsorted(np.array(keys, dtype=object), np.array(sessions, dtype=object), side="right")
@@ -390,7 +394,7 @@ def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd
     df = pd.DataFrame(
         {
             "session": sessions,
-            "booking": booking[: len(sessions)],
+            "booking": booking,
             "attribution": lv,
             "attribution_return": lv / prev - 1.0,
             "cash_return": np.asarray(cash_returns[: len(sessions)], dtype=float),

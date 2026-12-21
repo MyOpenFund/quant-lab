@@ -314,3 +314,13 @@ def test_rows_after_the_period_are_not_counted():
     w.dividend("A", date(2024, 4, 4), 1.0, known=close_at(date(2024, 4, 9)))
     res = run_backtest(constant_sheet(w), w.catalog())
     assert res.counters.get("late_prints", 0) == 0 and res.counters.get("late_actions", 0) == 0
+
+
+def test_final_booking_shows_a_late_dividend_known_after_the_end():
+    w = _end_world()
+    w.dividend("A", date(2024, 3, 27), 2.0, known=close_at(date(2024, 4, 3)))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    assert res.booking_curve[-1] == (res.root_as_of, pytest.approx(1.02))
+    assert res.equity["booking"].iloc[-1] == pytest.approx(1.02)
+    assert res.equity["booking"].iloc[-1] == pytest.approx(res.equity["attribution"].iloc[-1])
+    assert res.counters["late_actions"] == 1
