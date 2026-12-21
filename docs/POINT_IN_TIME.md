@@ -46,7 +46,24 @@ an encoder whose effective cutoff is on or after the date of `as_of` (refused in
 `strict_encoder=True`). Every call is recorded in `access_log`.
 
 `view.at(t)` gives a view of the same catalog at an earlier instant `t` (a later one is refused with
-`[after_as_of]`); its disclosures are added to the parent view's.
+`[after_as_of]`); its disclosures are added to the parent view's. `view.at(t, track=True)` also keeps a
+`tree_access_log`: its own records and those of every view derived from it, so a decision's reads through
+child views (a measure computed at a document's own instant, for example) are all accounted for.
+
+**Fast series paths (phase 2).** A view family (a root view and every view derived from it with `at`) shares
+one sorted index per table, built at the first read, so repeated reads at many instants cost no per-row
+Python loop:
+
+- `series(source, id)` keeps the phase 1 contract (every version known at `as_of`, in source order);
+- `series_since(source, id, after)` returns the rows that became known in `(after, as_of]`, sorted by
+  (`known_at`, `valid_date`, `entity`): what a backtest books between two decisions. A system-knowledge table
+  has no stream (`[system_knowledge_stream]`);
+- `panel(source, id, entities=, start=, end=)` returns the latest known version of each (entity, valid date)
+  as a date × entity table (NaN where there is no row), updated incrementally when successive instants
+  increase.
+
+All three are covered by the truncation-invariance tests; a new root view, for example on a truncated
+catalog, starts with an empty index.
 
 ## Availability
 

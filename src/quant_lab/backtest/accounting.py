@@ -1,0 +1,643 @@
+"""One cash ledger: positions, marks and corrections, grown late entries, interest, borrow, financing, costs,
+delisting, and two curves.
+
+Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) and units ``u = V / L``.
+
+- ``NewMark``: ``V <- V R``, ``L <- L R``.
+- ``MarkCorrection``: ``V += V_into(m) (ratio - 1)`` (only the value held into the mark: a fill at the mark
+  stands at its first price, counted as ``fills_on_corrected_prices``), ``L <- L ratio``.
+- ``SegmentDelta`` (a late action or a late return): ``cash += V_after(a) delta L(c) / L(b)``, attributed to its
+  session; ``c`` is the current mark while the position stayed open since ``b``, else the session it closed.
+- A trade of ``units`` at the fill session: ``tau = units L``; ``cash -= tau + |tau| cost_bp / 1e4``.
+- Accrual at a session close on the balances carried into it, over calendar days (actual/365): positive cash
+  earns the rate; negative cash pays the rate plus ``spread_bp``; shorts pay ``borrow_bp`` on ``|V|``.
+- Delisting: ``cash += V (1 + exit_return(V))``, ``V = 0``; the entity is provisional and its next mark books
+  the reversal ``V_exit R - V_exit (1 + exit_return)``.
+
+A separate tally ``E`` adds every P&L entry; ``check_identity`` requires ``|cash + sum V - E| <=
+IDENTITY_TOL max(1, |E|, |cash| + sum |V|)``. A trade that leaves less than ``CLOSE_DUST_REL`` of the larger of the position
+and the trade is a close (the position goes to exactly zero). Entity codes are assigned at their first mark, in the order entities become known.
+
+Storage: values, levels and marks are arrays by entity code; the booked level history and the ``V_after``
+history are session x entity arrays (NaN where nothing is booked) that grow by doubling. ``apply_marks`` books
+a ``MarkBatch`` with array arithmetic and equals applying its marks one by one, to the bit: every element is
+computed by the same floating-point operations, and the P&L tally and attribution add the batch's entries in
+order. A delisted (provisional) entity in a batch goes through the one-by-one path, in its place. Interval
+records keep the raw operations and expand positions, steps and growths on first access; a position is
+listed when it is held at the start or the end of the interval or has a step (the growths list every mark).
+"""
+
+from __future__ import annotations
+
+import operator
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import reduce
+from types import MappingProxyType
+from typing import Literal
+
+import numpy as np
+
+from quant_lab.backtest.instruments import (
+    FirstMark,
+    LatePrint,
+    MarkBatch,
+    MarkCorrection,
+    NewMark,
+    OlderCorrection,
+    SegmentDelta,
+)
+from quant_lab.errors import QuantLabError
+
+__all__ = ["CLOSE_DUST_REL", "IDENTITY_TOL", "CashTerms", "IntervalRecord", "Ledger", "PortfolioState",
+           "TradeBooking"]  # fmt: skip
+
+# |cash + sum V - P&L tally| <= IDENTITY_TOL max(1, |tally|, |cash| + sum |V|) [OURS: 1e-10 as the journal's
+# recompute; the gross book in the scale keeps it relative when a large long-short book's equity nears zero]
+IDENTITY_TOL = 1e-10
+# a trade leaving |V + tau| <= CLOSE_DUST_REL max(|V|, |tau|) closes the position exactly [OURS: float dust of
+# a full close is about 1e-16 relative]
+CLOSE_DUST_REL = 1e-12
+
+LEGS = ("interest", "financing", "borrow", "costs", "segment_deltas", "delisting", "reversals")
+
+
+@dataclass(frozen=True)
+class CashTerms:
+    units: Literal["percent", "decimal"] = "percent"
+    borrow_bp: float = 25.0
+    spread_bp: float = 50.0
+
+    @classmethod
+    def from_sheet(cls, sheet) -> CashTerms:
+        c = sheet.cash
+        return cls(c.rate.units if c.rate else "percent", c.short_borrow_bp, c.financing_spread_bp)
+
+
+@dataclass(frozen=True)
+class TradeBooking:
+    value: float
+    cost: float
+
+
+@dataclass(frozen=True)
+class PortfolioState:
+    at: datetime
+    equity: float
+    cash: float
+    values: dict[str, float]
+    weights: dict[str, float]
+    marks: dict[str, date | None]
+
+
+class IntervalRecord:
+    """The journal's raw material for one interval. ``positions`` (per entity ``{start, steps, end}``) and
+    ``growths`` (per entity ``[[session, R], ...]``) are expanded from the ledger's raw operations on first
+    access."""
+
+    def __init__(self, cash_start: float, names: list[str] | None = None) -> None:
+        self.cash_start = cash_start
+        self.cash_end = 0.0
+        self.cash_legs: dict[str, float] = dict.fromkeys(LEGS, 0.0)
+        self.trades: list = []  # the TradeRecords of the interval (filled by the engine)
+        self.cancelled: list[tuple[str, str, datetime]] = []  # (entity, reason, at), filled by the engine
+        self._names = names if names is not None else []
+        self._ops: list[tuple] = []
+        self._end: np.ndarray | None = None
+        self._expanded: tuple[dict, dict] | None = None
+
+    def _expand(self) -> tuple[dict, dict]:
+        if self._expanded is not None:
+            return self._expanded
+        names = self._names
+        positions: dict[str, dict] = {}
+        growths: dict[str, list] = {}
+
+        def touch(i: int, start: float) -> list:
+            e = names[i]
+            pos = positions.get(e)
+            if pos is None:
+                pos = positions[e] = {"start": start, "steps": []}
+            return pos["steps"]
+
+        for op in self._ops:
+            kind = op[0]
+            if kind == "B":  # a mark batch: codes, values before, the batch
+                _, codes, before, batch = op
+                for i, v, s, r in zip(codes.tolist(), before.tolist(), batch.sessions, batch.growth.tolist(),
+                                      strict=True):  # fmt: skip
+                    steps = touch(i, v)
+                    growths.setdefault(names[i], []).append((s, r))
+                    if v != 0.0:
+                        steps.append(("g", r))
+            elif kind == "m":
+                _, i, v, s, r = op
+                steps = touch(i, v)
+                growths.setdefault(names[i], []).append((s, r))
+                if v != 0.0:
+                    steps.append(("g", r))
+            elif kind == "T":  # fills at one instant: codes, values before, trade values
+                _, codes, before, taus = op
+                for i, v, x in zip(codes.tolist(), before.tolist(), taus.tolist(), strict=True):
+                    steps = touch(i, v)
+                    if x:
+                        steps.append(("t", x))
+            elif kind == "touch":
+                touch(op[1], op[2])
+            else:  # t, c, d: (kind, code, start, x)
+                _, i, start, x = op
+                steps = touch(i, start)
+                if kind == "d" or x:
+                    steps.append((kind, x))
+        end = self._end if self._end is not None else np.zeros(0)
+        for i in np.flatnonzero(end).tolist():  # holdings without a step are listed too
+            e = names[i]
+            if e not in positions:
+                positions[e] = {"start": float(end[i]), "steps": []}
+        code = {e: i for i, e in enumerate(names[: len(end)])}
+        for e, pos in positions.items():
+            i = code.get(e)
+            pos["end"] = float(end[i]) if i is not None else 0.0
+        # touched by a mark only, never held: the growths carry it
+        positions = {e: p for e, p in positions.items() if p["steps"] or p["start"] != 0.0 or p["end"] != 0.0}
+        self._expanded = (positions, growths)
+        return self._expanded
+
+    def snapshot(self) -> IntervalRecord:
+        """A copy whose public fields (legs, trades, cancellations) and expansion are its own, so later edits
+        of this record never reach it (the raw operations are shared: nothing writes them once taken)."""
+        out = IntervalRecord(self.cash_start, self._names)
+        out.cash_end = self.cash_end
+        out.cash_legs = dict(self.cash_legs)
+        out.trades = list(self.trades)
+        out.cancelled = list(self.cancelled)
+        out._ops, out._end = self._ops, self._end
+        return out
+
+    @property
+    def positions(self) -> dict[str, dict]:
+        return self._expand()[0]
+
+    @property
+    def equity_end(self) -> float:
+        """Cash plus every position at the interval's end (the ledger's equity then)."""
+        return self.cash_end + (float(self._end.sum()) if self._end is not None else 0.0)
+
+    @property
+    def growths(self) -> dict[str, list]:
+        return self._expand()[1]
+
+
+class Ledger:
+    def __init__(self, initial_equity: float = 1.0, terms: CashTerms | None = None) -> None:
+        self.terms = terms or CashTerms()
+        self.cash = float(initial_equity)
+        self._tally = float(initial_equity)
+        self._code: dict[str, int] = {}
+        self._names: list[str] = []
+        self._V = np.zeros(0)
+        self._L = np.zeros(0)
+        self._into = np.zeros(0)  # the value held into the mark (after its growth, before fills)
+        self._adj = np.zeros(0)  # growth of booked late entries, per entity
+        self._mark = np.empty(0, dtype=object)  # the mark session (a date) or None
+        self._mark_day = np.empty(0, dtype="datetime64[D]")
+        # booked history: session rows x entity columns, NaN where nothing is booked
+        self._row_of: dict[date, int] = {}
+        self._row_day = np.full(64, np.datetime64("NaT"), dtype="datetime64[D]")
+        self._levels = np.full((64, 16), np.nan)  # true levels at booked sessions
+        self._v_after = np.full((64, 16), np.nan)  # V_after(a) at segment starts where it was non-zero
+        self._closes: dict[str, list[date]] = defaultdict(list)
+        self._trades_at: dict[str, set[date]] = defaultdict(set)
+        self._provisional: dict[str, tuple[float, float]] = {}
+        self.booking_curve: list[tuple[datetime, float]] = []
+        self.attribution: dict[date, float] = defaultdict(float)
+        self.counters: dict[str, int] = defaultdict(int)
+        self._interval = IntervalRecord(self.cash, self._names)
+
+    # --- reads ------------------------------------------------------------------------------------------
+
+    @property
+    def entities(self) -> tuple[str, ...]:
+        return tuple(self._names)
+
+    def _i(self, e: str) -> int:
+        return self._code[e]
+
+    def value(self, e: str) -> float:
+        return float(self._V[self._code[e]]) if e in self._code else 0.0
+
+    def level(self, e: str) -> float:
+        return float(self._L[self._code[e]])
+
+    def units(self, e: str) -> float:
+        return self.value(e) / self.level(e) if e in self._code else 0.0
+
+    def is_delisted(self, e: str) -> bool:
+        """True while the entity is closed by the delisting policy and its prices have not resumed."""
+        return e in self._provisional
+
+    def mark(self, e: str) -> date | None:
+        return self._mark[self._code[e]] if e in self._code else None
+
+    def code(self, e: str) -> int | None:
+        """The entity's code (its position in ``entities``), or None before its first mark."""
+        return self._code.get(e)
+
+    def codes(self) -> Mapping[str, int]:
+        """Every entity's code (a read-only mapping)."""
+        return MappingProxyType(self._code)
+
+    def mark_days(self) -> np.ndarray:
+        """Each entity's mark as ``datetime64[D]`` (NaT before its first mark), by code."""
+        return self._mark_day
+
+    def values(self) -> np.ndarray:
+        """Each entity's value, by code (a read-only view)."""
+        v = self._V.view()
+        v.flags.writeable = False
+        return v
+
+    def levels(self) -> np.ndarray:
+        """Each entity's synthetic level, by code (a read-only view)."""
+        v = self._L.view()
+        v.flags.writeable = False
+        return v
+
+    def delisted_mask(self) -> np.ndarray:
+        """``is_delisted`` by code."""
+        out = np.zeros(len(self._names), dtype=bool)
+        for e in self._provisional:
+            out[self._code[e]] = True
+        return out
+
+    def exposures(self) -> tuple[float, float]:
+        """Gross and net exposure: the sums of ``|V|`` and of ``V``."""
+        return float(np.abs(self._V).sum()), float(self._V.sum())
+
+    @property
+    def equity(self) -> float:
+        return self.cash + float(self._V.sum())
+
+    def state(self, at: datetime) -> PortfolioState:
+        eq = self.equity
+        values = dict(zip(self._names, self._V.tolist(), strict=True))
+        weights = {e: (v / eq if eq else 0.0) for e, v in values.items()}
+        return PortfolioState(
+            at, eq, self.cash, values, weights, dict(zip(self._names, self._mark, strict=True))
+        )
+
+    def check_identity(self) -> None:
+        e = self._tally
+        eq = self.equity
+        scale = max(1.0, abs(e), abs(self.cash) + float(np.abs(self._V).sum()))
+        if not (np.isfinite(e) and np.isfinite(eq)) or abs(eq - e) > IDENTITY_TOL * scale:
+            raise QuantLabError(
+                "ledger_identity",
+                f"cash + positions = {eq!r} but the P&L tally is {e!r}: a ledger bug",
+            )
+
+    # --- internals --------------------------------------------------------------------------------------
+
+    def _pnl(self, amount: float, session: date) -> None:
+        self._tally += amount
+        self.attribution[session] += amount
+
+    def _op(self, *op) -> None:
+        self._interval._ops.append(op)
+
+    def _leg(self, name: str, amount: float) -> None:
+        self._interval.cash_legs[name] += amount
+
+    def _new_entity(self, e: str) -> int:
+        i = len(self._names)
+        self._code[e] = i
+        self._names.append(e)
+        self._V = np.append(self._V, 0.0)
+        self._L = np.append(self._L, 1.0)
+        self._into = np.append(self._into, 0.0)
+        self._adj = np.append(self._adj, 1.0)
+        self._mark = np.append(self._mark, np.array([None], dtype=object))
+        self._mark_day = np.append(self._mark_day, np.datetime64("NaT", "D"))
+        if i >= self._levels.shape[1]:
+            self._levels = self._grow(self._levels, 1)
+            self._v_after = self._grow(self._v_after, 1)
+        return i
+
+    @staticmethod
+    def _grow(a: np.ndarray, axis: int) -> np.ndarray:
+        shape = list(a.shape)
+        shape[axis] *= 2
+        out = np.full(shape, np.nan)
+        out[: a.shape[0], : a.shape[1]] = a
+        return out
+
+    def _row(self, d: date) -> int:
+        r = self._row_of.get(d)
+        if r is None:
+            r = len(self._row_of)
+            if r >= self._levels.shape[0]:
+                self._levels = self._grow(self._levels, 0)
+                self._v_after = self._grow(self._v_after, 0)
+                days = np.full(self._levels.shape[0], np.datetime64("NaT"), dtype="datetime64[D]")
+                days[: len(self._row_day)] = self._row_day
+                self._row_day = days
+            self._row_of[d] = r
+            self._row_day[r] = np.datetime64(d, "D")
+        return r
+
+    def _rows(self, sessions: tuple, inverse: np.ndarray):
+        """Rows of a batch's sessions: a scalar for one session, else an array aligned with the batch."""
+        if len(sessions) == 1:
+            return self._row(sessions[0])
+        return np.fromiter((self._row(d) for d in sessions), dtype=np.intp, count=len(sessions))[inverse]
+
+    def _level_at(self, i: int, d: date) -> float:
+        r = self._row_of.get(d)
+        return float(self._levels[r, i]) if r is not None else np.nan
+
+    def _set_level(self, i: int, d: date) -> None:
+        row = self._row(d)  # first: a new row may grow (replace) the arrays
+        self._levels[row, i] = float(self._L[i]) * float(self._adj[i])
+
+    # --- events -----------------------------------------------------------------------------------------
+
+    def apply(self, ev) -> None:
+        if isinstance(ev, FirstMark):
+            i = self._code.get(ev.entity)
+            if i is None:
+                i = self._new_entity(ev.entity)
+            self._L[i] = 1.0
+            self._mark[i] = ev.session
+            self._mark_day[i] = np.datetime64(ev.session, "D")
+            row = self._row(ev.session)
+            self._levels[row, i] = float(self._adj[i])
+            self._into[i] = 0.0
+        elif isinstance(ev, NewMark):
+            self._on_mark(ev.entity, ev.prev_session, ev.session, ev.growth)
+        elif isinstance(ev, MarkCorrection):
+            self._on_correction(ev)
+        elif isinstance(ev, SegmentDelta):
+            self._on_segment_delta(ev)
+        elif isinstance(ev, LatePrint | OlderCorrection):
+            pass  # counted by the tracker; nothing to book
+        elif isinstance(ev, MarkBatch):
+            self.apply_marks(ev)
+        else:
+            raise QuantLabError("bad_event", f"unknown event {type(ev).__name__}")
+
+    def apply_marks(self, batch: MarkBatch | Sequence[NewMark]) -> None:
+        """The batch path for plain marks: equal to applying each in order (see the module docstring)."""
+        if not isinstance(batch, MarkBatch):
+            for b in MarkBatch.split(batch):
+                self.apply_marks(b)
+            return
+        prov = self._provisional
+        if prov and not prov.keys().isdisjoint(batch.entities):
+            # delisted entities book their reversal one by one, in their place; the rest go by runs
+            run: list[NewMark] = []
+            for ev in batch.events:
+                if ev.entity in prov:
+                    if run:
+                        self._apply_batch(MarkBatch(run))
+                        run = []
+                    self._on_mark(ev.entity, ev.prev_session, ev.session, ev.growth)
+                else:
+                    run.append(ev)
+            if run:
+                self._apply_batch(MarkBatch(run))
+            return
+        self._apply_batch(batch)
+
+    def _apply_batch(self, b: MarkBatch) -> None:
+        codes = np.fromiter(map(self._code.__getitem__, b.entities), dtype=np.intp, count=len(b))
+        r = b.growth
+        v = self._V[codes]
+        nz = v != 0.0
+        if nz.any():
+            prow = self._rows(b.prev_sessions, b.prev_inverse)
+            self._v_after[prow if np.isscalar(prow) else prow[nz], codes[nz]] = v[nz]
+        pnl = v * (r - 1.0)
+        nv = v * r
+        self._V[codes] = nv
+        lv = self._L[codes] * r
+        self._L[codes] = lv
+        srow = self._rows(b.unique_sessions, b.session_inverse)
+        self._levels[srow, codes] = lv * self._adj[codes]
+        self._into[codes] = nv
+        if len(b.unique_sessions) == 1:
+            s = b.unique_sessions[0]
+            self._mark[codes] = s
+            self._mark_day[codes] = np.datetime64(s, "D")
+        else:
+            sess = np.empty(len(b), dtype=object)
+            sess[:] = b.sessions
+            self._mark[codes] = sess
+            self._mark_day[codes] = sess.astype("datetime64[D]")
+        self._interval._ops.append(("B", codes, v, b))
+        amounts = pnl.tolist()
+        self._tally = reduce(operator.add, amounts, self._tally)
+        att = self.attribution
+        if len(b.unique_sessions) == 1:
+            s = b.unique_sessions[0]
+            att[s] = reduce(operator.add, amounts, att[s])
+        else:
+            for x, s in zip(amounts, b.sessions, strict=True):
+                att[s] += x
+
+    def _on_mark(self, e: str, prev: date, s: date, r: float) -> None:
+        i = self._i(e)
+        if e in self._provisional:
+            # prices resumed: book the reversal as if the exit value had been held through this mark
+            v_exit, xr = self._provisional.pop(e)
+            amount = v_exit * r - v_exit * (1.0 + xr)
+            self.cash += amount
+            self._leg("reversals", amount)
+            self._pnl(amount, s)
+            row = self._row(prev)
+            self._v_after[row, i] = v_exit
+            if self._closes[e] and self._closes[e][-1] == prev:
+                self._closes[e][-1] = s  # the holding is now deemed closed at the resumption
+        v = float(self._V[i])
+        if v != 0.0:
+            row = self._row(prev)
+            self._v_after[row, i] = v
+        pnl = v * (r - 1.0)
+        self._V[i] = v * r
+        self._L[i] *= r
+        self._mark[i] = s
+        self._mark_day[i] = np.datetime64(s, "D")
+        self._set_level(i, s)
+        self._into[i] = self._V[i]
+        self._op("m", i, v, s, r)
+        self._pnl(pnl, s)
+
+    def _on_correction(self, ev: MarkCorrection) -> None:
+        e = ev.entity
+        i = self._i(e)
+        start = float(self._V[i])
+        if e in self._provisional:  # the stale mark of a delisted holding is corrected: scale the exit
+            self._op("touch", i, start)
+            v_exit, xr = self._provisional[e]
+            amount = v_exit * (ev.ratio - 1.0) * (1.0 + xr)
+            self._provisional[e] = (v_exit * ev.ratio, xr)
+            self.cash += amount
+            self._leg("delisting", amount)
+            self._pnl(amount, ev.session)
+            self._L[i] *= ev.ratio
+            self._set_level(i, ev.session)
+            return
+        pnl = float(self._into[i]) * (ev.ratio - 1.0)
+        if ev.session in self._trades_at[e]:
+            self.counters["fills_on_corrected_prices"] += 1
+        self._V[i] += pnl
+        self._L[i] *= ev.ratio
+        self._set_level(i, ev.session)
+        self._into[i] = float(self._into[i]) * ev.ratio
+        self._op("c", i, start, pnl)
+        self._pnl(pnl, ev.session)
+
+    def _on_segment_delta(self, ev: SegmentDelta) -> None:
+        e = ev.entity
+        i = self._code.get(e)
+        a, b = ev.start_session, ev.end_session
+        ra = self._row_of.get(a)
+        va = float(self._v_after[ra, i]) if i is not None and ra is not None else np.nan
+        if np.isnan(va) or va == 0.0:
+            return
+        closes = [c for c in self._closes[e] if c >= b]
+        c = closes[0] if closes else self.mark(e)
+        la, lb, lc = self._level_at(i, a), self._level_at(i, b), self._level_at(i, c)
+        if np.isnan(la) or np.isnan(lb) or np.isnan(lc):
+            raise QuantLabError(
+                "ledger_level_missing", f"{e!r}: no booked level at {a}, {b} or {c}: a ledger bug"
+            )
+        # true levels: synthetic levels times the growth of booked late entries
+        at_b = va * ev.delta
+        amount = at_b * lc / lb
+        # the hidden value also grew what was held after b: later segment starts carry it, and the true level
+        # from b on includes the corrected segment (so a second late entry keeps the cross terms)
+        n = len(self._row_of)
+        days = self._row_day[:n]
+        lev = self._levels[:n, i]
+        va_col = self._v_after[:n, i]
+        sel = (days >= np.datetime64(b, "D")) & (days < np.datetime64(c, "D")) & ~np.isnan(va_col)
+        va_col[sel] += at_b * lev[sel] / lb
+        k = 1.0 + ev.delta / (lb / la)
+        later = days >= np.datetime64(b, "D")
+        lev[later] *= k
+        self._adj[i] *= k
+        self.cash += amount
+        self._leg("segment_deltas", amount)
+        self._pnl(amount, ev.session)
+
+    # --- trades, accrual, delisting ----------------------------------------------------------------------
+
+    def trade(self, e: str, units: float, at: datetime, session: date, cost_bp: float | None) -> TradeBooking:
+        i = self._code.get(e)
+        if i is None:
+            raise QuantLabError("trade_before_first_mark", f"no price known yet for {e!r}")
+        tau = float(units) * float(self._L[i])
+        cost = abs(tau) * (cost_bp or 0.0) / 1e4
+        before = float(self._V[i])
+        if before and abs(before + tau) <= CLOSE_DUST_REL * max(abs(before), abs(tau)):
+            tau = -before  # a close through float dust is a close
+            cost = abs(tau) * (cost_bp or 0.0) / 1e4
+        self.cash -= tau + cost
+        self._V[i] = before + tau
+        after = float(self._V[i])
+        self._trades_at[e].add(session)
+        if before != 0.0 and (after == 0.0 or (before > 0) != (after > 0)):
+            self._closes[e].append(session)
+        self._op("t", i, before, tau)
+        self._leg("costs", -cost)
+        self._pnl(-cost, session)
+        return TradeBooking(tau, cost)
+
+    def trades(self, entities: Sequence[str], units: np.ndarray, sessions: Sequence[date],
+               cost_bp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
+        """``trade`` for several entities at once (each at most once, ``cost_bp`` 0 for none): equal to
+        calling ``trade`` on each in order, to the bit. Returns the trade values and costs."""
+        codes = np.fromiter(map(self._code.__getitem__, entities), dtype=np.intp, count=len(entities))
+        tau = np.asarray(units, dtype=float) * self._L[codes]
+        cost = np.abs(tau) * cost_bp / 1e4
+        before = self._V[codes]
+        dust = (before != 0.0) & (
+            np.abs(before + tau) <= CLOSE_DUST_REL * np.maximum(np.abs(before), np.abs(tau))
+        )
+        if dust.any():  # a close through float dust is a close
+            tau = np.where(dust, -before, tau)
+            cost = np.where(dust, np.abs(tau) * cost_bp / 1e4, cost)
+        after = before + tau
+        self.cash = reduce(operator.sub, (tau + cost).tolist(), self.cash)
+        self._V[codes] = after
+        closed = (before != 0.0) & ((after == 0.0) | ((before > 0) != (after > 0)))
+        for e, s, c in zip(entities, sessions, closed.tolist(), strict=True):
+            self._trades_at[e].add(s)
+            if c:
+                self._closes[e].append(s)
+        self._interval._ops.append(("T", codes, before, tau))
+        neg = (-cost).tolist()
+        legs = self._interval.cash_legs
+        legs["costs"] = reduce(operator.add, neg, legs["costs"])
+        self._tally = reduce(operator.add, neg, self._tally)
+        att = self.attribution
+        for x, s in zip(neg, sessions, strict=True):
+            att[s] += x
+        return tau, cost
+
+    def accrue(self, session: date, at: datetime, days: int, rate: float | None) -> None:
+        if days <= 0:
+            return
+        if rate is None:
+            self.counters["cash_rate_missing_days"] += days
+            r = 0.0
+        else:
+            r = rate / 100.0 if self.terms.units == "percent" else rate
+        year = days / 365.0
+        if self.cash > 0:
+            interest = self.cash * r * year
+            self.cash += interest
+            self._leg("interest", interest)
+            self._pnl(interest, session)
+        elif self.cash < 0:
+            fin = self.cash * (r + self.terms.spread_bp / 1e4) * year
+            self.cash += fin
+            self._leg("financing", fin)
+            self._pnl(fin, session)
+        shorts = float(-self._V[self._V < 0].sum())
+        if shorts:
+            borrow = -shorts * self.terms.borrow_bp / 1e4 * year
+            self.cash += borrow
+            self._leg("borrow", borrow)
+            self._pnl(borrow, session)
+
+    def delist(self, e: str, at: datetime, session: date, policy) -> None:
+        i = self._i(e)
+        v = float(self._V[i])
+        if v == 0.0 or e in self._provisional:
+            return
+        xr = policy.exit_return(v)
+        self.cash += v * (1.0 + xr)
+        self._V[i] = 0.0
+        self._into[i] = 0.0
+        self._provisional[e] = (v, xr)
+        self._closes[e].append(self.mark(e))  # closed at its mark: the last session with a level
+        self._op("d", i, v, v)
+        self._leg("delisting", v * xr)
+        self._pnl(v * xr, session)
+        self.counters["delistings"] += 1
+
+    # --- curves and intervals -------------------------------------------------------------------------
+
+    def sample(self, at: datetime) -> None:
+        """Record the booking curve point at ``at`` (a session close)."""
+        self.booking_curve.append((at, self.equity))
+
+    def take_interval(self) -> IntervalRecord:
+        rec = self._interval
+        rec.cash_end = self.cash
+        rec._end = self._V.copy()
+        self._interval = IntervalRecord(self.cash, self._names)
+        return rec

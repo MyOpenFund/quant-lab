@@ -27,12 +27,12 @@ datetime is refused with `[naive_datetime]`.
 
 | Name | What it is |
 |---|---|
-| `PointInTimeView` | The only door to data: documents, chunks, series, events and vectors as known at `as_of`; `at(t)` gives the view at an earlier instant, `table_role` a table's declared role. See [POINT_IN_TIME.md](POINT_IN_TIME.md). |
+| `PointInTimeView` | The only door to data: documents, chunks, series, events and vectors as known at `as_of`; `at(t, track=)` gives the view at an earlier instant (with a `tree_access_log` when tracked), `table_role` a table's declared role; `series_since` and `panel` are the fast incremental series reads. See [POINT_IN_TIME.md](POINT_IN_TIME.md). |
 | `LookAheadError` | Raised when a read would use information not yet known. |
 | `Catalog` | Named sources; `truncated(t)` and `with_future_rows(t, rng)` give the views used by the look-ahead tests. |
 | `register_source` | Registers a source factory under `"<kind>.<name>"` (plugins can also use the `quant_lab.sources` entry point group). Built in: `files.documents`, `files.series`, `files.events`, `files.vectors`. |
 | `build_catalog` | Builds the catalog a study's `sources` block describes; relative paths in source configs are resolved from a base folder (the study file's). |
-| `DataSnapshot`, `create_snapshot`, `read_snapshot`, `verify_snapshot` | A manifest of every input a catalog reads (names, sha256, rows, latest known-at), to pin a run and re-check the data. No host path is ever written. |
+| `DataSnapshot`, `create_snapshot`, `read_snapshot`, `verify_snapshot` | A manifest of every input a catalog reads (names, sha256, rows, latest known-at), to pin a run and re-check the data. No host path is ever written. `quant_lab.data.snapshot.catalog_fingerprint` gives the same snapshot id without writing a manifest (a backtest records it). |
 
 ### Encoders
 
@@ -106,6 +106,30 @@ and counted; degenerate data gives NaN with a `reason`. Result objects have `to_
 | `spec_curve` | Specification-curve summary for exploratory grids. |
 
 See [INFERENCE.md](INFERENCE.md).
+
+## `quant_lab.backtest`
+
+The backtest engine of phase 2 (see [BACKTEST.md](BACKTEST.md)); `quant_lab` does not re-export it.
+
+| Name | What it is |
+|---|---|
+| `STRATEGY_SCHEMA`, `StrategySheet` | The strategy sheet `quant-lab/strategy/v1`: one frozen, strictly validated model per variant. |
+| `parse_sheet`, `load_sheet` | Validate a sheet from a mapping or a YAML file (`${ENV}` resolved in source configs only). |
+| `SheetError`, `SheetProblem` | `[bad_sheet]` with one problem per field: dotted path, code, message, fix. |
+| `canonical_sheet`, `sheet_hash`, `booking_hash` | The hashed content (no label, description or source configs) and the variant hash; the hash of the blocks that decide the booked event stream. |
+| `build_sheet_catalog` | Build the sheet's sources, relative paths against a base directory. |
+| `Model`, `ModelInfo`, `ModelCard`, `model` | The model protocol (`fit(ctx, labels)`, `predict(ctx)`), its declaration (name, version, params model, look-back and horizon in sessions, inputs, card) and the registering decorator. |
+| `build_model`, `list_models`, `model_code_version` | Build a model by name, pinned version and params (registry, then `quant_lab.models` entry points; a plugin colliding with a registered name and version, named otherwise than its model, or broken is refused); list them; the code version a result records (distribution, version and always the source sha256). |
+| `DecisionContext`, `InputServices`, `Prediction`, `PortfolioState` | What a model sees at a decision (view, universe, state, generator, market reader, input services) and returns (scores, optional expected returns and uncertainty). |
+| `make_context`, `validate_prediction`, `LabelSet` | Build the context a model sees at an instant (the view must be at that instant, else `[bad_context]`); check and coerce a prediction to floats (keys outside the universe, non-numbers and infinities refused; NaN allowed); the labels passed to `fit` (empty until labels exist). |
+| `MarketReader` | Total returns and returns as known at the view's instant, in the sheet's instrument conventions: print-to-print growth as the mark (actions wait for the next print, a session with no print carries the close), a margin of `BASE_MARGIN_SESSIONS` sessions read before the window; a name with no mark yet takes the class that admits it or, when several do, the one whose price series has a visible row for it (`[ambiguous_class]` when several have, NaN when none). |
+| `run_backtest`, `RunOptions` | Run a sheet on a catalog: book what became known, decide, fill, at each decision of the schedule. Options: `replay` (predictions replace `predict`; `fit` still runs), `prepared`, `stop_after` (the root view at that decision), `inputs`, `progress`; `out_dir`, `lookahead` and `measure_cache` are accepted and not used yet, and a run discloses them (`out_dir_ignored`, `lookahead_not_run`, `measure_cache_ignored`). |
+| `BacktestResult` | A run: identity (sheet hash, data fingerprint, decisions), per-decision intervals, lines, the journal, predictions, targets and equity, the booking curve (its last point at the root's instant), the equity frame (booking, attribution, cash return, exposures per session), counters, disclosures, ex-post metadata and its `PreparedRun`. Its journal is built on first access from copies taken when the run ended, so editing the result (or `dataclasses.replace`) never changes it. |
+| `JOURNAL_SCHEMA`, `JournalLine` | One line of `journal.jsonl` (`quant-lab/journal/v1`) per decision: the decision (instant, view), its reads (per source the newest observation clock, child views included; system-knowledge tables listed apart; the access-log fingerprint; the age of the newest price read; the age of the newest mark booked), universe (count, hash, names up to 500), refit, model and state fingerprint, `replayed`, prediction (hash, count, NaN count, top and bottom 5), target, equity, exposure, turnover, skip; then its interval: trades, cancelled orders, cash legs, each position held or stepped as start, steps and end, the growths, the end equity; and `prev_hash`, `hash`. Lines validate strictly (construction, assignment, read); required floats are finite (`[journal_not_finite]`; other invalid values `[journal_invalid]`). `BacktestResult.journal` builds the lines on first access. |
+| `journal_genesis`, `line_hash`, `write_journal`, `read_journal` | The chain: the first `prev_hash` binds the sheet hash and the data fingerprint; a line's hash is the sha256 of its canonical JSON without `hash` (sorted keys, no whitespace, an optional NaN as null, UTC ISO datetimes to the microsecond). Write and read JSONL (`[bad_journal]` names an unreadable or loosely typed line). |
+| `check_journal_lines`, `JournalCheck`, `CheckItem` | The check without data: `chain`, `monotone_decisions`, `reads_before_decision`, `universe_and_prediction`, `fills_after_decisions`, `weights_reconcile`, `positions_recompute`, `cash_recomputes`, `equity_recomputes`, `last_hash_bound`; each with `ok` and a detail naming the failing lines. It certifies bookkeeping, not the absence of look-ahead. |
+| `PreparedRun` | The event stream of a run per booking window, with the universes, the entity classes and the tracker counts it produced: a rerun on the same data and booking skips reading and classifying rows (`[prepared_mismatch]` otherwise, or when it stops before the rerun's last decision). |
+| `check_model` | The public contract suite: at each instant, the whole prediction is truncation invariant (fresh model and input services per variant) and valid; a valid predict on random prices; no instant or a prediction with no finite score anywhere is refused. |
 
 ## `quant_lab.graph`
 

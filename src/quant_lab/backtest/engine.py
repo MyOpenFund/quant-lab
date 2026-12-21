@@ -1,0 +1,600 @@
+"""The decision-date engine: book what became known, decide, fill.
+
+For each decision ``d`` (instant ``t_d``) the engine books every instant in ``(t_{d-1}, t_d]`` through the
+root view: at a session close it first accrues cash on the balances carried into the close (the rate read as
+known then), then applies that instant's data events (marks, corrections, late entries) to the ledger and lets
+the executor fill pending orders on new marks, then runs the stale check (delisting and cancelling) and
+samples the booking curve. At ``t_d`` it opens a tracked view, cancels unfilled orders, forms the universe
+(members with a mark, not delisted), fits when due, predicts (or replays a prediction), builds the target and
+places orders sized ``w E(t_d) / L_e - u_e``. After the last decision, booking continues to ``period.as_of`` for
+the sessions of the period: rows dated after its last session are never read, so a correction or a late print
+of the period's sessions known after ``period.end`` is classified against in-period marks and booked. The booking
+curve ends with a point at ``period.as_of`` (the last row of the equity frame books it), so what became known
+after the last close shows in the final equity. Every per-run structure is built from rows the root view can see.
+
+The universe is a booking read: the engine reads members in an untracked view at ``t_d`` (in a fresh run and
+in a prepared rerun alike), so it never shows in the decision's reads, which are the model's. The ledger
+identity is checked at every session close and at every decision.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, time
+from functools import cached_property
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
+from quant_lab.backtest.execution import Order, get_executor
+from quant_lab.backtest.instruments import (
+    Disclosure,
+    FirstMark,
+    InstrumentBook,
+    MarkBatch,
+    MarkTracker,
+    NewMark,
+)
+from quant_lab.backtest.journal import JournalLine, build_journal
+from quant_lab.backtest.models import (
+    InputServices,
+    LabelSet,
+    Prediction,
+    build_model,
+    make_context,
+    validate_prediction,
+)
+from quant_lab.backtest.portfolio import Target, build_constructor
+from quant_lab.backtest.schedule import decision_schedule
+from quant_lab.backtest.sheet import booking_hash, sheet_hash
+from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
+from quant_lab.data.snapshot import catalog_fingerprint
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.availability import AvailabilityRule
+from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.pit.view import PointInTimeView
+
+__all__ = ["DECISION_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
+           "PreparedRun", "RunOptions", "run_backtest"]  # fmt: skip
+
+# Orders below this many units are not placed [OURS: rebalancing a position already at its target leaves float
+# dust of about 1e-17 units, which is no trade].
+DUST_UNITS = 1e-15
+
+DECISION_STREAM = 0
+LOOKAHEAD_STREAM = 1
+INJECTION_STREAM = 2
+
+
+@dataclass(frozen=True)
+class CloseInstant:
+    """A session close inside a booking interval (accrual, stale check and curve sample happen there), with
+    the cash rate known then (read once, so a prepared rerun reuses it)."""
+
+    session: date
+    at: datetime
+    rate: float | None = None
+
+
+@dataclass(frozen=True)
+class CloseEnd:
+    """After a close's own events: the stale check and the curve sample."""
+
+    session: date
+    at: datetime
+
+
+@dataclass(frozen=True)
+class PreparedRun:
+    """The event stream of a run, per booking window, and what reading it left behind: the per-decision
+    universes, the entity classes assigned in each window (in known order) and the tracker counts of each
+    window. Windows ``0..n-1`` end at the decisions; the last entry of ``classes`` and ``counts`` belongs to
+    ``final`` (the booking after the last decision) when ``complete``."""
+
+    data_fingerprint: str
+    booking_hash: str
+    intervals: tuple[tuple, ...]
+    universes: tuple[tuple[str, ...], ...]
+    final: tuple = ()
+    classes: tuple[tuple[tuple[str, str], ...], ...] = ()
+    counts: tuple[tuple[tuple[str, int], ...], ...] = ()
+    complete: bool = True
+    root_at: datetime | None = None
+    input_disclosures: tuple[Disclosure, ...] = ()
+    universe_disclosures: tuple[Disclosure, ...] = ()
+    booking_ex_post: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    """``out_dir``, ``lookahead`` and ``measure_cache`` are accepted and not used yet: a run discloses them
+    (``out_dir_ignored``, ``lookahead_not_run``, ``measure_cache_ignored``)."""
+
+    out_dir: Path | None = None
+    lookahead: bool | None = None
+    inputs: InputServices | None = None
+    measure_cache: bool = True
+    replay: Mapping[int, Prediction] | None = None
+    prepared: PreparedRun | None = None
+    stop_after: int | None = None
+    progress: Callable[[int, int], None] | None = None
+
+
+@dataclass
+class BacktestResult:
+    sheet_hash: str
+    data_fingerprint: str
+    decisions: tuple
+    root_as_of: datetime
+    intervals: list[IntervalRecord] = field(default_factory=list)
+    decision_lines: list[dict] = field(default_factory=list)
+    predictions: dict[int, Prediction] = field(default_factory=dict)
+    targets: dict[int, Target] = field(default_factory=dict)
+    decision_equity: dict[int, float] = field(default_factory=dict)
+    fits: dict[int, str] = field(default_factory=dict)
+    booking_curve: list[tuple[datetime, float]] = field(default_factory=list)
+    equity: pd.DataFrame | None = None
+    counters: dict[str, int] = field(default_factory=dict)
+    disclosures: list[Disclosure] = field(default_factory=list)
+    ex_post_metadata: list[str] = field(default_factory=list)
+    cache_stats: dict[str, Any] = field(default_factory=dict)
+    prepared: PreparedRun | None = None
+    journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
+    lookahead: Any = None
+    result: Any = None
+
+    @cached_property
+    def journal(self) -> list[JournalLine]:
+        """One journal line per decision, built on first access (a rerun that never reads it, such as a replay,
+        does not pay for it) from ``journal_inputs``: copies of the decision lines, intervals, predictions,
+        targets and fits taken when the run ended. Editing the result's fields, or ``dataclasses.replace``,
+        never changes the journal: it is the run's."""
+        return build_journal(**self.journal_inputs)
+
+
+def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
+    """The catalog's system-knowledge tables and the sheet's price tables, as ``(source, series_id)``."""
+    system = set()
+    for name in catalog.names():
+        roles = getattr(catalog.get(name), "table_roles", None)
+        if callable(roles):
+            system.update((name, sid) for sid, role in roles().items() if role == "system_knowledge")
+    prices = set()
+    for c in sheet.instruments.values():
+        sid = getattr(c, "close", None) or getattr(c, "level", None) or getattr(c, "returns", None)
+        prices.add((c.source, sid))
+    return frozenset(system), frozenset(prices)
+
+
+def _rate_reader(sheet, root):
+    spec = sheet.cash.rate
+    if spec is None:
+        return lambda at, session: None
+
+    def read(at: datetime, session: date) -> float | None:
+        p = root.at(at).panel(spec.source, spec.series_id, end=session)
+        if p.empty:
+            return None
+        col = spec.entity if spec.entity is not None else p.columns[0]
+        if col not in p.columns:
+            return None
+        s = p[col].dropna()
+        return float(s.iloc[-1]) if len(s) else None
+
+    return read
+
+
+def _stream(
+    tracker: MarkTracker,
+    root,
+    cal: TradingCalendar,
+    lo: datetime | None,
+    hi: datetime,
+    start: date,
+    end: date,
+    rate: Callable[[datetime, date], float | None],
+) -> tuple:
+    """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order.
+    Consecutive marks known at one instant form a ``MarkBatch`` (a new batch starts when an entity repeats)."""
+    events = tracker.advance(root.at(hi), lo, until=end)
+    begin = max(lo.date(), start) if lo is not None else start
+    stop = min(hi.date(), end)  # closes only inside the period (and the calendar)
+    first = cal.sessions_in_range(begin, stop) if begin <= stop else []
+    closes = []
+    for s in first:
+        c = cal.close_utc(s)
+        if (lo is None or c > lo) and c <= hi:
+            closes.append(CloseInstant(s, c, rate(c, s)))
+    items: list[tuple[datetime, int, Any]] = [(c.at, 0, c) for c in closes]
+    items += [(c.at, 2, CloseEnd(c.session, c.at)) for c in closes]
+    items += [(ev.known_at, 1, ev) for ev in events]
+    items.sort(key=lambda x: (x[0], x[1]))
+    out: list = []
+    run: list[NewMark] = []
+    seen: set[str] = set()
+    for _, _, x in items:
+        if type(x) is NewMark:
+            if run and (x.known_at != run[0].known_at or x.entity in seen):
+                out.append(MarkBatch(run))
+                run, seen = [], set()
+            run.append(x)
+            seen.add(x.entity)
+            continue
+        if run:
+            out.append(MarkBatch(run))
+            run, seen = [], set()
+        out.append(x)
+    if run:
+        out.append(MarkBatch(run))
+    return tuple(out)
+
+
+def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
+    opts = options or RunOptions()
+    decisions = decision_schedule(sheet)
+    if opts.stop_after is not None:
+        if not 0 <= opts.stop_after < len(decisions):
+            raise QuantLabError("bad_option", f"stop_after must be a decision index below {len(decisions)}")
+        decisions_run = decisions[: opts.stop_after + 1]
+        root_at = decisions_run[-1].at
+    else:
+        decisions_run = decisions
+        root_at = sheet.period.as_of
+    root = PointInTimeView(catalog, root_at)
+    book = InstrumentBook.from_sheet(sheet)
+    fingerprint = catalog_fingerprint(catalog)
+    bhash = booking_hash(sheet)
+    prepared = opts.prepared
+    if prepared is not None and (prepared.data_fingerprint != fingerprint or prepared.booking_hash != bhash):
+        raise QuantLabError(
+            "prepared_mismatch", "the prepared run was built on other data or another booking (period, instruments, "
+            "universe, schedule, execution): rerun without prepared",
+        )  # fmt: skip
+    if prepared is not None and (
+        len(prepared.intervals) < len(decisions_run) or (opts.stop_after is None and not prepared.complete)
+    ):
+        raise QuantLabError(
+            "prepared_mismatch", f"the prepared run stops after decision {len(prepared.intervals) - 1}: it cannot "
+            "book a longer run; rerun without prepared",
+        )  # fmt: skip
+    # a prepared run on the same data, booking and root instant has passed the input checks and built the
+    # universe rule already: its refusals and disclosures are the same
+    checked = prepared is not None and prepared.root_at == root_at
+    booking_ex_post: list[str] = []  # ex-post disclosures of the booking's own reads (checks, rule, stream)
+
+    def booking_read(fn, *args):
+        before = root.ex_post_metadata
+        out = fn(*args)
+        booking_ex_post.extend(
+            x for x in root.ex_post_metadata if x not in before and x not in booking_ex_post
+        )
+        return out
+
+    if checked:
+        book.disclosures = list(prepared.input_disclosures)
+        rule = None
+        rule_disclosures = tuple(prepared.universe_disclosures)
+    else:
+        booking_read(book.check_inputs, root)
+        rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
+        rule_disclosures = tuple(rule.disclosures)
+    cal = TradingCalendar(sheet.schedule.calendar)
+    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
+    avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
+    tracker = MarkTracker(book)
+    ledger = Ledger(sheet.cash.initial_equity, CashTerms.from_sheet(sheet))
+    executor = get_executor(sheet.execution.executor, avail, book)
+    policy = DelistingPolicy.from_sheet(sheet)
+    mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
+    constructor = build_constructor(sheet.portfolio)
+    inputs = opts.inputs or InputServices()
+    rate = _rate_reader(sheet, root)
+    counters: Counter = Counter()
+    res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
+    system_tables, price_tables = _table_sets(sheet, catalog)
+    exposures: list[tuple[date, float, float]] = []
+    cash_returns: list[float] = []
+    last_accrued: list[date | None] = [None]
+    interval_trades: list = []
+    interval_cancels: list[tuple[str, str, datetime]] = []
+    stream_out: list[tuple] = []
+    universes: list[tuple[str, ...]] = []
+    newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
+    end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
+
+    on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
+
+    def fill(ev: NewMark) -> None:
+        tr = executor.on_mark(ev, ledger)
+        if tr is not None:
+            interval_trades.append(tr)
+
+    def book_stream(items) -> None:
+        for it in items:
+            kind = type(it)
+            if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
+                newest_mark[0] = it.known[-1]  # one instant per batch
+                ledger.apply_marks(it)
+                if on_marks is not None:
+                    interval_trades.extend(on_marks(it, ledger))
+                else:
+                    pend = executor.pending()
+                    if pend:
+                        where = it.index
+                        for j in sorted(where[e] for e in pend if e in where):
+                            fill(it.event(j))
+            elif kind is CloseInstant:
+                prev = last_accrued[0]
+                days = (it.session - prev).days if prev is not None else 0
+                r = it.rate
+                ledger.accrue(it.session, it.at, days, r)
+                last_accrued[0] = it.session
+                per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
+                cash_returns.append(per_year * days / 365.0)
+            elif kind is CloseEnd:
+                stale = policy.stale_mask(cal, ledger.mark_days(), it.session)
+                if stale.any():
+                    names = ledger.entities
+                    for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
+                        ledger.delist(names[i], it.at, it.session, policy)
+                    pend = executor.pending()
+                    for e in [e for e in names if e in pend] if pend else ():
+                        if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
+                            interval_cancels.append((e, "stale", it.at))
+                ledger.check_identity()
+                ledger.sample(it.at)
+                gross, net = ledger.exposures()
+                exposures.append((it.session, gross, net))
+            else:
+                ledger.apply(it)
+                if kind is NewMark or kind is FirstMark:
+                    newest_mark[0] = it.known_at
+                if kind is NewMark:
+                    fill(it)
+
+    window_classes: list[tuple[tuple[str, str], ...]] = []
+    window_counts: list[tuple[tuple[str, int], ...]] = []
+    tracker_counts: Counter = Counter()
+
+    def read_window(k: int, lo: datetime | None, hi: datetime) -> tuple:
+        """The items of booking window ``k`` (from the prepared run, or read and classified now), with the
+        window's class assignments and tracker counts applied."""
+        if prepared is not None:
+            items = prepared.intervals[k] if k < len(prepared.intervals) else prepared.final
+            book.restore(prepared.classes[k])
+            tracker_counts.update(dict(prepared.counts[k]))
+            return items
+        n_known, before = len(book.assignments()), Counter(tracker.counts)
+        items = booking_read(_stream, tracker, root, cal, lo, hi, sheet.period.start, end_session, rate)
+        window_classes.append(book.assignments()[n_known:])
+        delta = Counter(tracker.counts)
+        delta.subtract(before)
+        window_counts.append(tuple(sorted((c, v) for c, v in delta.items() if v)))
+        tracker_counts.update(dict(window_counts[-1]))
+        return items
+
+    prev_t: datetime | None = None
+    n = len(decisions_run)
+    for d in decisions_run:
+        items = read_window(d.index, prev_t, d.at)
+        if prepared is None:
+            stream_out.append(items)
+        book_stream(items)
+        rec = ledger.take_interval()  # the interval of decision d-1 (before decision 0: history, dropped)
+        if d.index > 0:
+            rec.trades = list(interval_trades)
+            rec.cancelled = list(interval_cancels)
+            res.intervals.append(rec)
+        interval_trades.clear()
+        interval_cancels.clear()
+        ledger.check_identity()
+        v = root.at(d.at, track=True)  # unfilled orders are cancelled and counted when new orders are placed
+        if prepared is not None:
+            members = prepared.universes[d.index]
+        else:  # a booking read, untracked: the decision's reads are the model's
+            members = booking_read(rule.members, root.at(d.at), d.session)
+            universes.append(members)
+
+        # tradable: a mark, not delisted, not stale at the decision session
+        ok = (~policy.stale_mask(cal, ledger.mark_days(), d.session) & ~ledger.delisted_mask()).tolist()
+        code = ledger.codes().get
+        member_codes = [code(e) for e in members]
+        priced = [e for e, i in zip(members, member_codes, strict=True) if i is not None and ok[i]]
+        counters["never_priced"] += member_codes.count(None)
+        universe = tuple(sorted(priced))
+        equity = ledger.equity
+        res.decision_equity[d.index] = equity
+        skipped = None
+        replayed = False
+        rng = np.random.default_rng([sheet.seed, DECISION_STREAM, d.index])
+        ctx = make_context(v, d.at, universe, book, rng, inputs, state=ledger.state(d.at))
+        every = sheet.signal.refit.every if sheet.signal.refit != "never" else None
+        if d.index == 0 or (every is not None and d.index % every == 0):
+            res.fits[d.index] = mdl.fit(ctx, LabelSet.empty(d.at))
+        if equity <= 0:
+            skipped, target = "equity_depleted", Target.all_cash()
+            pred = Prediction({})
+        elif len(universe) < sheet.universe.min_size:
+            skipped, target, pred = "universe_too_small", None, Prediction({})
+        else:
+            if opts.replay is not None:
+                if d.index not in opts.replay:
+                    raise QuantLabError(
+                        "bad_replay",
+                        f"the replay has no prediction for decision {d.index} ({d.at.isoformat()})",
+                    )
+                pred = opts.replay[d.index]
+                replayed = True
+            else:
+                pred = mdl.predict(ctx)
+            pred = validate_prediction(pred, universe)
+            target = constructor.construct(ctx, pred)
+        res.predictions[d.index] = pred
+        fs = avail.first_tradable_session(d.at)
+        orders: list[Order] = []
+        if target is not None:
+            res.targets[d.index] = target
+            ents = ledger.entities
+            names = set(target.weights) | {ents[i] for i in np.flatnonzero(ledger.values()).tolist()}
+            sized, idx_list = [], []
+            for e in sorted(names):
+                i = code(e)
+                if i is not None and ok[i]:
+                    sized.append(e)
+                    idx_list.append(i)
+            idx = np.array(idx_list, dtype=np.intp)
+            lv = ledger.levels()[idx]
+            w = np.array([target.weights.get(e, 0.0) for e in sized], dtype=float)
+            units = w * max(equity, 0.0) / lv - ledger.values()[idx] / lv
+            orders = [Order(d.index, e, u, d.at, fs) for e, u in zip(sized, units.tolist(), strict=True)
+                      if abs(u) > DUST_UNITS]  # fmt: skip
+        if d.index > 0:  # what is still pending is cancelled now: the previous interval's unfilled orders
+            res.intervals[-1].cancelled.extend((e, "unfilled", d.at) for e in sorted(executor.pending()))
+        executor.place(orders, d.at)  # a skipped decision places nothing and cancels what is pending
+        if skipped:
+            counters[f"skipped_{skipped}"] += 1
+        res.decision_lines.append(
+            {
+                "decision": d.index,
+                "at": d.at.isoformat(),
+                "session": d.session.isoformat(),
+                "universe_n": len(universe),
+                "universe_hash": members_hash(universe),
+                "skipped": skipped,
+                "equity": equity,
+                "orders": len(orders),
+                "tree_log": v.tree_access_log,
+                "t_d": d.at,
+                "view_as_of": v.as_of,
+                "universe": universe,
+                "held": ctx.state.weights,
+                "replayed": replayed,
+                "mark_known_at": newest_mark[0],
+            }
+        )
+        if opts.progress is not None:
+            opts.progress(d.index + 1, n)
+        prev_t = d.at
+    # booking after the last decision, for the sessions of the period
+    if opts.stop_after is None:
+        items = read_window(len(decisions_run), prev_t, root_at)
+        book_stream(items)
+        final_items = items
+        if not ledger.booking_curve or ledger.booking_curve[-1][0] < root_at:
+            ledger.sample(root_at)  # what became known after the last close (late entries for the period)
+    else:
+        final_items = ()
+    rec = ledger.take_interval()
+    rec.trades = list(interval_trades)
+    rec.cancelled = list(interval_cancels) + [(e, "end_of_run", root_at) for e in sorted(executor.pending())]
+    res.intervals.append(rec)
+    ledger.check_identity()
+
+    res.booking_curve = list(ledger.booking_curve)
+    res.equity = _equity_frame(ledger, exposures, cash_returns, sheet.cash.initial_equity)
+    for src in (tracker_counts, ledger.counters, executor.counters):
+        counters.update(src)
+    disc = list(book.disclosures) + list(rule_disclosures)
+    if counters.get("delistings"):
+        disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
+                               f"declared exit return (long {policy.return_long}, short {policy.return_short})",
+                               counters["delistings"]))  # fmt: skip
+    if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
+        disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
+    if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design
+        days = counters.pop("cash_rate_missing_days", 0)
+        counters["no_cash_rate_days"] = days
+        disc.append(Disclosure("no_cash_rate", "the sheet declares no cash rate: cash earned nothing and "
+                               "negative cash paid the financing spread only", days))  # fmt: skip
+    elif counters.get("cash_rate_missing_days"):
+        disc.append(Disclosure("cash_rate_missing", f"{counters['cash_rate_missing_days']} day(s) without a known "
+                               "cash rate earned nothing", counters["cash_rate_missing_days"]))  # fmt: skip
+    if counters.get("skipped_equity_depleted"):
+        disc.append(Disclosure("equity_depleted", f"{counters['skipped_equity_depleted']} decision(s) skipped with "
+                               "equity at or below zero: the book was sent to cash", counters["skipped_equity_depleted"]))  # fmt: skip
+    if counters.get("skipped_universe_too_small"):
+        disc.append(Disclosure("universe_too_small", f"{counters['skipped_universe_too_small']} decision(s) skipped "
+                               f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
+                               counters["skipped_universe_too_small"]))  # fmt: skip
+    lookahead = opts.lookahead if opts.lookahead is not None else sheet.evaluation.lookahead_check == "on"
+    if lookahead:
+        disc.append(Disclosure("lookahead_not_run", "look-ahead test not run in this version"))
+    if opts.out_dir is not None:
+        disc.append(Disclosure("out_dir_ignored", "out_dir is not used in this version: nothing was written"))
+    if not opts.measure_cache:
+        disc.append(Disclosure("measure_cache_ignored", "measure_cache is not used in this version"))
+    res.disclosures = disc
+    res.counters = dict(counters)
+    ex_post = list(prepared.booking_ex_post) if prepared is not None else []
+    res.ex_post_metadata = ex_post + [x for x in root.ex_post_metadata if x not in ex_post]
+    res.journal_inputs = _journal_inputs(res, sheet, system_tables, price_tables)
+    res.prepared = prepared or PreparedRun(
+        fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items), tuple(window_classes),
+        tuple(window_counts), complete=opts.stop_after is None, root_at=root_at,
+        input_disclosures=tuple(book.disclosures), universe_disclosures=rule_disclosures,
+        booking_ex_post=tuple(booking_ex_post),
+    )  # fmt: skip
+    return res
+
+
+def _journal_inputs(res: BacktestResult, sheet, system_tables, price_tables) -> dict[str, Any]:
+    """Copies of what the journal is built from, taken when the run ends (see ``BacktestResult.journal``)."""
+
+    def frozen_line(dl: dict) -> dict:
+        return dict(dl, tree_log=tuple(dl["tree_log"]), held=dict(dl["held"]), universe=tuple(dl["universe"]))
+
+    def frozen_pred(p: Prediction) -> Prediction:
+        def c(m):
+            return None if m is None else dict(m)
+
+        return replace(
+            p, scores=dict(p.scores), expected_return=c(p.expected_return), uncertainty=c(p.uncertainty)
+        )
+
+    return {
+        "sheet_hash": res.sheet_hash,
+        "data_fingerprint": res.data_fingerprint,
+        "decision_lines": tuple(frozen_line(dl) for dl in res.decision_lines),
+        "intervals": tuple(rec.snapshot() for rec in res.intervals),
+        "predictions": {k: frozen_pred(p) for k, p in res.predictions.items()},
+        "targets": {k: Target(dict(t.weights), t.cash) for k, t in res.targets.items()},
+        "fits": dict(res.fits),
+        "model_name": sheet.signal.model.name,
+        "model_version": str(sheet.signal.model.version),
+        "system_tables": system_tables,
+        "price_tables": price_tables,
+    }
+
+
+def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd.DataFrame:
+    if not exposures:
+        return pd.DataFrame(columns=["session", "booking", "attribution", "attribution_return", "cash_return",
+                                     "gross_exposure", "net_exposure"])  # fmt: skip
+    sessions = [s for s, _, _ in exposures]
+    booking = np.array([e for _, e in ledger.booking_curve[: len(sessions)]], dtype=float)
+    booking[-1] = ledger.booking_curve[-1][1]  # the last row books what became known up to the root's instant
+    keys = sorted(ledger.attribution)
+    cum = np.cumsum([ledger.attribution[k] for k in keys]) if keys else np.zeros(0)
+    pos = np.searchsorted(np.array(keys, dtype=object), np.array(sessions, dtype=object), side="right")
+    lv = initial + np.where(pos > 0, cum[np.maximum(pos - 1, 0)] if len(cum) else 0.0, 0.0)
+    # entries attributed after the last sampled session (late entries for the last sessions) join the last row
+    if len(cum):
+        lv[-1] = initial + cum[-1]
+    prev = np.concatenate([[initial], lv[:-1]])
+    df = pd.DataFrame(
+        {
+            "session": sessions,
+            "booking": booking,
+            "attribution": lv,
+            "attribution_return": lv / prev - 1.0,
+            "cash_return": np.asarray(cash_returns[: len(sessions)], dtype=float),
+            "gross_exposure": [g for _, g, _ in exposures],
+            "net_exposure": [x for _, _, x in exposures],
+        }
+    )
+    return df

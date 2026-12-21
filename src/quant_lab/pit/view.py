@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 import numpy as np
@@ -37,6 +37,7 @@ from quant_lab.data.records import Chunk, Document, Event
 from quant_lab.data.series import REQUIRED as SERIES_COLUMNS
 from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import LookAheadError, QuantLabError
+from quant_lab.pit._series_index import SeriesIndex, to_ns
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import EventSource, MarketSource, TextSource, VectorSource, event_known_at
 from quant_lab.sources.registry import Catalog
@@ -58,9 +59,16 @@ class AccessRecord:
     max_known_at: datetime | None
 
 
+_EMPTY: SeriesFrame | None = None
+
+
 def _empty_series() -> SeriesFrame:
-    """The one empty table every unknown or not-yet-visible series reads as."""
-    return SeriesFrame.from_frame(pd.DataFrame({c: [] for c in SERIES_COLUMNS}))
+    """The one empty table every unknown or not-yet-visible series reads as (built once; frames are
+    immutable and ``df`` returns a copy)."""
+    global _EMPTY
+    if _EMPTY is None:
+        _EMPTY = SeriesFrame.from_frame(pd.DataFrame({c: [] for c in SERIES_COLUMNS}))
+    return _EMPTY
 
 
 def _ids(value: Any, what: str) -> tuple[str, ...]:
@@ -98,6 +106,12 @@ class PointInTimeView:
         self._ex_post: list[str] = []
         self._served: set[str] = set()
         self._vector_index: dict[str, tuple[Any, dict[str, int]]] = {}
+        self._series_cache: dict[tuple[str, str], tuple[Any, SeriesIndex]] = {}
+        self._tracked = False
+        self._tree: list[AccessRecord] = []  # own tree log when tracked
+        self._sinks: list[
+            list[AccessRecord]
+        ] = []  # tree logs of this view (if tracked) and tracked ancestors
 
     # --- read-only state -------------------------------------------------------------------------
 
@@ -119,11 +133,17 @@ class PointInTimeView:
         return list(self._log)
 
     @property
+    def tree_access_log(self) -> list[AccessRecord]:
+        """For a tracked view (``at(..., track=True)``): its records and those of every view derived from
+        it, in call order. An untracked view keeps no tree log (``[]``)."""
+        return list(self._tree) if self._tracked else []
+
+    @property
     def ex_post_metadata(self) -> list[str]:
         """A copy of the disclosures of information read from after ``as_of`` on purpose."""
         return list(self._ex_post)
 
-    def at(self, t: datetime, basis: Basis | None = None) -> PointInTimeView:
+    def at(self, t: datetime, basis: Basis | None = None, *, track: bool | None = None) -> PointInTimeView:
         """A view of the same catalog at an earlier instant ``t`` (aware; ``t <= as_of``).
 
         It keeps ``strict_encoder`` and, unless ``basis`` is given, the basis. Its disclosures
@@ -131,6 +151,10 @@ class PointInTimeView:
         disclosed here too; its access log and the chunks it serves are its own. A ``t`` after ``as_of``
         is refused with ``LookAheadError`` ``[after_as_of]``: a view cannot see further than the view it
         comes from.
+
+        ``track=True`` gives a child that also keeps a ``tree_access_log`` of its records and those of every
+        view derived from it; ``None`` inherits this view's setting. Records always reach every tracked
+        ancestor. The series index cache is shared by the whole view family.
         """
         t = ensure_utc(t, "t")
         if t > self._as_of:
@@ -143,6 +167,9 @@ class PointInTimeView:
         )
         child._ex_post = self._ex_post
         child._vector_index = self._vector_index  # a cache keyed by source and embedding set
+        child._series_cache = self._series_cache
+        child._tracked = self._tracked if track is None else bool(track)
+        child._sinks = list(self._sinks) + ([child._tree] if child._tracked else [])
         return child
 
     def table_role(self, source: str, series_id: str) -> str:
@@ -179,9 +206,21 @@ class PointInTimeView:
 
     def _record(self, method: str, args: tuple, n: int, clocks: Sequence[datetime]) -> None:
         top = max(clocks) if len(clocks) else None
-        if isinstance(top, pd.Timestamp):
-            top = top.to_pydatetime()
-        self._log.append(AccessRecord(method, args, n, top))
+        self._push(AccessRecord(method, args, n, top))
+
+    def _push(self, rec: AccessRecord) -> None:
+        if isinstance(rec.max_known_at, pd.Timestamp):
+            rec = AccessRecord(rec.method, rec.args, rec.n_items, rec.max_known_at.to_pydatetime())
+        self._log.append(rec)
+        for sink in self._sinks:
+            sink.append(rec)
+
+    def _index(self, source: str, series_id: str, frame: SeriesFrame) -> SeriesIndex:
+        cached = self._series_cache.get((source, series_id))
+        if cached is None or cached[0] is not frame:
+            cached = (frame, SeriesIndex(frame._df, frame.meta))
+            self._series_cache[(source, series_id)] = cached
+        return cached[1]
 
     def _doc_clock(self) -> Callable[[Document], datetime]:
         if self._basis == "released_at":
@@ -271,13 +310,77 @@ class PointInTimeView:
             df = frame.df
             self._record("series", (source, series_id), len(df), list(df["known_at"]))
             return frame
-        df = frame.df
-        mask = np.asarray(self._visible(list(df["known_at"])), dtype=bool)
-        kept = df.loc[mask].reset_index(drop=True)
-        clocks = list(kept["known_at"])
-        self._recheck(clocks, f"{source}: series {series_id!r}")
-        out = SeriesFrame.from_frame(kept, meta=frame.meta) if len(kept) else _empty_series()
-        self._record("series", (source, series_id), len(kept), clocks)
+        kept = self._index(source, series_id, frame).visible(to_ns(self._as_of))
+        top = kept["known_at"].max() if len(kept) else None
+        if top is not None and not top <= self._as_of:
+            self._recheck([top], f"{source}: series {series_id!r}")
+        out = SeriesFrame._trusted(kept, meta=frame.meta) if len(kept) else _empty_series()
+        self._push(AccessRecord("series", (source, series_id), len(kept), top))
+        return out
+
+    def series_since(self, source: str, series_id: str, after: datetime | None) -> SeriesFrame:
+        """Rows of an observation table with ``after < known_at <= as_of`` (all visible rows when ``after`` is
+        None), sorted by (known_at, valid_date, entity): the rows that became known in that window. A
+        system-knowledge table has no stream and is refused (``[system_knowledge_stream]``)."""
+        src = self._source(source, MarketSource, "series_since")
+        if src.table_roles().get(series_id) == "system_knowledge":
+            raise QuantLabError(
+                "system_knowledge_stream",
+                f"{source}:{series_id} is system knowledge (read latest with series()); it has no stream",
+            )
+        lo = None if after is None else ensure_utc(after, "after")
+        args = (source, series_id, None if lo is None else lo.isoformat())
+        try:
+            frame = src.series(series_id)
+        except QuantLabError as e:
+            if e.code != "unknown_series":
+                raise
+            self._push(AccessRecord("series_since", args, 0, None))
+            return _empty_series()
+        kept = self._index(source, series_id, frame).since(
+            None if lo is None else to_ns(lo), to_ns(self._as_of)
+        )
+        top = kept["known_at"].max() if len(kept) else None
+        if top is not None and not top <= self._as_of:
+            self._recheck([top], f"{source}: series_since {series_id!r}")
+        out = SeriesFrame._trusted(kept, meta=frame.meta) if len(kept) else _empty_series()
+        self._push(AccessRecord("series_since", args, len(kept), top))
+        return out
+
+    def panel(
+        self,
+        source: str,
+        series_id: str,
+        *,
+        entities: Sequence[str] | None = None,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        """The latest version known at ``as_of`` of each (entity, valid_date): index ``valid_date`` (sorted
+        dates), columns ``entity`` (sorted), float values, NaN where a cell has no row. Only dates and
+        entities with a visible row inside the filters appear. A system-knowledge table is read latest and
+        disclosed, as in ``series``."""
+        src = self._source(source, MarketSource, "panel")
+        ents = None if entities is None else _ids(entities, "entities")
+        args = (source, series_id, ents, start, end)
+        try:
+            frame = src.series(series_id)
+        except QuantLabError as e:
+            if e.code != "unknown_series":
+                raise
+            self._push(AccessRecord("panel", args, 0, None))
+            return pd.DataFrame(
+                index=pd.Index([], dtype=object, name="valid_date"), columns=pd.Index([], name="entity")
+            )
+        index = self._index(source, series_id, frame)
+        if src.table_roles().get(series_id) == "system_knowledge":
+            self._disclose(f"{source}:{series_id}")
+            limit = int(index.known_sorted[-1]) if len(index.known_sorted) else to_ns(self._as_of)
+        else:
+            limit = to_ns(self._as_of)
+        out, top_ns = index.panel(limit, None if ents is None else list(ents), start, end)
+        top = None if top_ns is None else pd.Timestamp(top_ns, tz="UTC").to_pydatetime()
+        self._push(AccessRecord("panel", args, int(out.notna().to_numpy().sum()), top))
         return out
 
     def events(self, source: str, event_type: str) -> list[Event]:

@@ -379,7 +379,11 @@ def test_unknown_or_not_yet_visible_event_type_reads_empty():
     ids=["documents", "series", "events"],
 )
 def test_row_past_as_of_after_filtering_raises(monkeypatch, call):
+    from quant_lab.pit._series_index import SeriesIndex
+
     monkeypatch.setattr(PointInTimeView, "_visible", lambda self, clocks: [True] * len(clocks))
+    # series reads filter through the sorted index (phase 2): break that filter too
+    monkeypatch.setattr(SeriesIndex, "visible", lambda self, as_of_ns: self.df.reset_index(drop=True))
     v = PointInTimeView(CAT, as_of=T0)
     with pytest.raises(LookAheadError, match=r"^\[lookahead\]"):
         call(v)

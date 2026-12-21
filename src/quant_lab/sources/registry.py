@@ -148,10 +148,16 @@ class _TruncatedMarket(_View):
         frame = self._inner.series(series_id)
         if self._inner.table_roles().get(series_id) == "system_knowledge":
             return frame
+        memo = self.__dict__.setdefault("_memo", {})
+        cached = memo.get(series_id)
+        if cached is not None and cached[0] is frame:
+            return cached[1]  # the same object each time, so a view family keeps its series index
         df = frame.df
-        return SeriesFrame.from_frame(
+        out = SeriesFrame.from_frame(
             df[df["known_at"] <= pd.Timestamp(self._t)].reset_index(drop=True), meta=frame.meta
         )
+        memo[series_id] = (frame, out)
+        return out
 
     def fingerprint(self) -> list[SnapshotInput]:
         rows, times = 0, []

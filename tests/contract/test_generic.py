@@ -82,6 +82,20 @@ STATS = [
     "power_at",
     "n_required",
 ]
+BACKTEST = [
+    "StrategySheet",
+    "parse_sheet",
+    "load_sheet",
+    "sheet_hash",
+    "booking_hash",
+    "SheetError",
+    "run_backtest",
+    "RunOptions",
+    "PreparedRun",
+    "BacktestResult",
+    "JournalLine",
+    "check_journal_lines",
+]
 GRAPH = [
     "mutual_knn",
     "quantile_graph",
@@ -98,7 +112,13 @@ def test_public_surface_importable():
 
 
 @pytest.mark.parametrize(
-    "module, names", [("quant_lab", TOP_LEVEL), ("quant_lab.stats", STATS), ("quant_lab.graph", GRAPH)]
+    "module, names",
+    [
+        ("quant_lab", TOP_LEVEL),
+        ("quant_lab.stats", STATS),
+        ("quant_lab.graph", GRAPH),
+        ("quant_lab.backtest", BACKTEST),
+    ],
 )
 def test_every_documented_name_is_exported(module, names):
     mod = importlib.import_module(module)
@@ -108,7 +128,7 @@ def test_every_documented_name_is_exported(module, names):
 
 def test_public_api_doc_lists_every_exported_name():
     doc = (Path(__file__).resolve().parents[2] / "docs" / "PUBLIC_API.md").read_text(encoding="utf-8")
-    for module in ("quant_lab", "quant_lab.stats", "quant_lab.graph"):
+    for module in ("quant_lab", "quant_lab.stats", "quant_lab.graph", "quant_lab.backtest"):
         for name in importlib.import_module(module).__all__:
             if not name.startswith("_"):
                 assert f"`{name}`" in doc, f"{module}.{name}"
@@ -131,4 +151,27 @@ def test_graph_aliases_build_the_documented_rules():
 
 
 def test_src_names_no_private_document():
-    assert offending_lines(r"spec §|\blesson L\d") == []
+    assert offending_lines(r"spec §|\blesson L\d|\bplan 2b|\bTask \d+|chantier") == []
+
+
+def test_backtest_is_imported_only_by_cli_and_report():
+    import ast
+
+    src = Path(__file__).resolve().parents[2] / "src" / "quant_lab"
+    allowed = {src / "cli.py"}
+    offenders = []
+    for f in src.rglob("*.py"):
+        if (src / "backtest") in f.parents or f in allowed or (src / "report") in f.parents:
+            continue
+        for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+            names = []
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            elif isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            if any(n == "quant_lab.backtest" or n.startswith("quant_lab.backtest.") for n in names):
+                offenders.append(str(f.relative_to(src)))
+    assert offenders == []
+    import quant_lab
+
+    assert not any(n.startswith("backtest") for n in getattr(quant_lab, "__all__", []))

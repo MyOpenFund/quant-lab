@@ -1,0 +1,179 @@
+"""Total returns in the sheet's instrument conventions, as known at a view's instant (for models).
+
+``MarketReader.total_return(entities, n)`` is a sessions x entities table of the last ``n`` sessions whose
+close is at or before ``view.as_of``. Its values are the cumulative product of the instrument's growth from
+print to print, the growth the mark tracker books (``instruments.MarkTracker``): from the previous print
+``m`` to the next print ``s'``,
+
+- price: ``(raw(s') F(m, s') + sum_x D_x F(m, x)) / raw(m)``, ``F`` the product of the split factors with
+  ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']`` (``pre_split`` dividends unscaled);
+- index: ``level(s') / level(m)``; return: ``1 + r(s')``.
+
+Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
+return [OURS]), so a split or a dividend on a session with no print, or known before a close that is known
+late, never shows as a jump. Cells before an entity's first print are NaN. The values are 1.0 at the session
+before the window (the base) for an entity priced by then, else 1.0 at its first print in the window.
+
+The reader reads ``BASE_MARGIN_SESSIONS`` sessions before the base, so a base inside a gap of up to that
+many sessions keeps the carried close; an entity whose last print is older than the margin reads NaN at the
+base (its close is too stale to carry). Dates before the calendar's first session are clamped to it.
+"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+
+from quant_lab.errors import QuantLabError
+
+__all__ = ["BASE_MARGIN_SESSIONS", "CALENDAR_DAYS_PER_SESSION", "CALENDAR_MARGIN_DAYS", "MarketReader"]
+
+# Sessions read before the window's base so a base inside a gap keeps the carried close [OURS: about one
+# trading month; a longer gap at the base reads NaN].
+BASE_MARGIN_SESSIONS = 21
+# The calendar span read to find the last k sessions: k * CALENDAR_DAYS_PER_SESSION + CALENDAR_MARGIN_DAYS days
+# [OURS: 7/5 days per session plus holidays; a span too short would return fewer sessions]
+CALENDAR_DAYS_PER_SESSION = 1.6
+CALENDAR_MARGIN_DAYS = 10
+
+
+def _first_session(cal) -> date:
+    return cal._cal.first_session.date()
+
+
+class MarketReader:
+    """Total returns and returns at ``view.as_of`` in the sheet's conventions (see the module docstring)."""
+
+    def __init__(self, view, book, calendar) -> None:
+        self.view, self.book, self.calendar = view, book, calendar
+
+    def _sessions(self, k: int) -> list[date]:
+        """The last ``k`` sessions whose close is at or before ``as_of`` (fewer at the calendar start)."""
+        t = self.view.as_of
+        cal = self.calendar
+        first = _first_session(cal)
+        hi = min(t.date() + timedelta(days=1), cal._cal.last_session.date())
+        if hi < first:
+            return []
+        lo = max(first, hi - timedelta(days=int(k * CALENDAR_DAYS_PER_SESSION) + CALENDAR_MARGIN_DAYS))
+        sessions = cal.sessions_in_range(lo, hi)
+        while sessions and cal.close_utc(sessions[-1]) > t:
+            sessions.pop()
+        return sessions[-k:]
+
+    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float) -> np.ndarray:
+        """sessions x ents values of one series (``fill`` where a cell has no visible row)."""
+        out = np.full((len(idx), len(ents)), fill)
+        if sid is None:
+            return out
+        p = self.view.panel(source, sid, entities=ents, start=idx[0], end=idx[-1])
+        if p.size == 0:
+            return out
+        v = p.to_numpy(dtype=float)
+        ri = idx.get_indexer(p.index)
+        ci = np.arange(len(ents)) if list(p.columns) == ents else pd.Index(ents).get_indexer(p.columns)
+        if v.shape == out.shape and (ri == np.arange(len(idx))).all() and (ci == np.arange(len(ents))).all():
+            out = v.copy()
+        else:
+            rk, ck = ri >= 0, ci >= 0
+            out[np.ix_(ri[rk], ci[ck])] = v[np.ix_(rk, ck)]
+        if not np.isnan(fill):
+            out[np.isnan(out)] = fill
+        return out
+
+    def _class_growth(self, spec, ents: list[str], idx: pd.Index) -> tuple[np.ndarray, np.ndarray]:
+        """Per-session growth (1.0 where no print, or at the first print) and the has-a-print mask."""
+        if spec.kind == "return":
+            r = self._grid(spec.source, spec.returns, ents, idx, np.nan)
+            has = ~np.isnan(r)
+            seen_before = np.zeros_like(has)
+            seen_before[1:] = np.logical_or.accumulate(has, axis=0)[:-1]
+            return np.where(has & seen_before, 1.0 + r, 1.0), has
+        p = self._grid(spec.source, spec.close if spec.kind == "price" else spec.level, ents, idx, np.nan)
+        has = ~np.isnan(p)
+        rows = np.arange(len(idx))[:, None]
+        last = np.maximum.accumulate(np.where(has, rows, -1), axis=0)
+        prev = np.full_like(last, -1)
+        prev[1:] = last[:-1]  # the previous print strictly before each session
+        ok = has & (prev >= 0)
+        flat = np.where(prev >= 0, prev, 0) * p.shape[1] + np.arange(p.shape[1])
+
+        def at_m(a: np.ndarray) -> np.ndarray:  # a at the previous print of each cell
+            return a.ravel()[flat]
+
+        pm = at_m(p)
+        if spec.kind == "index":
+            g = p / pm
+        else:
+            k = self._grid(spec.source, spec.splits, ents, idx, 1.0)
+            d = self._grid(spec.source, spec.dividends, ents, idx, 0.0)
+            splits = bool((k != 1.0).any())
+            c = np.cumprod(k, axis=0) if splits else None  # F(m, x) = c[x] / c[m]
+            cm = at_m(c) if splits else None
+            g = p * (c / cm) if splits else p.copy()
+            if (d != 0.0).any():
+                if spec.dividend_basis == "post_split" and splits:
+                    cd = np.cumsum(d * c, axis=0)
+                    g += (cd - at_m(cd)) / cm
+                else:
+                    sd = np.cumsum(d, axis=0)
+                    g += sd - at_m(sd)
+            g /= pm
+        return np.where(ok, g, 1.0), has
+
+    def total_return(self, entities, n_sessions: int) -> pd.DataFrame:
+        entities = list(entities)
+        n = max(int(n_sessions), 1)
+        read = self._sessions(n + 1 + BASE_MARGIN_SESSIONS)
+        cols = pd.Index(entities, name="entity")
+        if not read:
+            return pd.DataFrame(np.empty((0, len(entities))), index=pd.Index([], dtype=object, name="valid_date"),
+                                columns=cols)  # fmt: skip
+        idx = pd.Index(read, dtype=object, name="valid_date")
+        uniq = list(dict.fromkeys(entities))
+        values = np.full((len(read), len(uniq)), np.nan)
+        pos = {e: j for j, e in enumerate(uniq)}
+        by_class: dict[str, list[str]] = {}
+        for e in uniq:
+            c = self.book.class_of(e) or self._guess_class(e)
+            if c is not None:
+                by_class.setdefault(c, []).append(e)
+        for c, ents in by_class.items():
+            g, has = self._class_growth(self.book.classes[c], ents, idx)
+            tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
+            values[:, [pos[e] for e in ents]] = tr
+        out = values[-n:]
+        b = len(read) - n - 1
+        if b >= 0:
+            base = values[b]
+            out = out / np.where(np.isfinite(base), base, 1.0)
+        out = out[:, [pos[e] for e in entities]]
+        return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
+
+    def _guess_class(self, e: str) -> str | None:
+        """The class of an entity not assigned yet (no mark booked): the class that admits it; when several
+        do, the one whose price series (close, level or returns) has a row for it visible at the view. Several
+        such classes are refused with ``[ambiguous_class]`` (the mark tracker would refuse it too); none gives
+        no class (NaN returns)."""
+        found = [n for n, spec in self.book.classes.items() if spec.entities is None or e in spec.entities]
+        if len(found) <= 1:
+            return found[0] if found else None
+        priced = [n for n in found if self._has_row(self.book.classes[n], e)]
+        if len(priced) > 1:
+            raise QuantLabError(
+                "ambiguous_class",
+                f"entity {e!r} has prices in classes {priced!r} and no mark yet to decide; "
+                "restrict each class with entities:",
+            )
+        return priced[0] if priced else None
+
+    def _has_row(self, spec, e: str) -> bool:
+        sid = getattr(spec, {"price": "close", "index": "level", "return": "returns"}[spec.kind])
+        p = self.view.panel(spec.source, sid, entities=[e])
+        return bool(p.size) and bool(p.notna().to_numpy().any())
+
+    def returns(self, entities, n_sessions: int) -> pd.DataFrame:
+        tr = self.total_return(entities, n_sessions + 1)
+        return (tr / tr.shift(1) - 1.0).iloc[1:]

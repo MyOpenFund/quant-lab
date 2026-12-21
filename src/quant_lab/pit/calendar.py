@@ -6,11 +6,12 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
+import numpy as np
 import pandas as pd
 
 from quant_lab.errors import QuantLabError
 
-CALENDAR_START = date(1990, 1, 1)
+CALENDAR_START = date(1980, 1, 1)
 _END_MARGIN_DAYS = 2 * 366
 
 _CACHE: dict[str, xcals.ExchangeCalendar] = {}
@@ -36,7 +37,7 @@ def _load(name: str) -> xcals.ExchangeCalendar:
 
 
 class TradingCalendar:
-    """Sessions of one exchange calendar (for example ``"XNYS"``): 1990 to about two years ahead, clamped to the calendar's own bounds."""
+    """Sessions of one exchange calendar (for example ``"XNYS"``): 1980 to about two years ahead, clamped to the calendar's own bounds."""
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -69,6 +70,22 @@ class TradingCalendar:
                 "calendar_out_of_range", f"no {self.name} session after {d} in the calendar range"
             )
         return sessions[pos].date()
+
+    def session_days(self) -> np.ndarray:
+        """Every session of the calendar range as a sorted ``datetime64[D]`` array (cached)."""
+        days = self.__dict__.get("_days")
+        if days is None:
+            days = self._cal.sessions.values.astype("datetime64[D]")
+            days.flags.writeable = False
+            self.__dict__["_days"] = days
+        return days
+
+    def sessions_strictly_between(self, a: date, b: date) -> int:
+        """How many sessions lie strictly between ``a`` and ``b`` (fast: binary search on the session index)."""
+        days = self.session_days()
+        lo = np.searchsorted(days, np.datetime64(a, "D"), side="right")
+        hi = np.searchsorted(days, np.datetime64(b, "D"), side="left")
+        return max(0, int(hi - lo))
 
     def sessions_in_range(self, start: date, end: date) -> list[date]:
         """The sessions from ``start`` to ``end`` inclusive, in order (both inside the calendar range)."""

@@ -1,0 +1,671 @@
+"""The hash-chained journal (``journal.jsonl``, schema ``quant-lab/journal/v1``) and its check without data.
+
+One ``JournalLine`` per decision ``d`` records the decision (instant, view, reads, universe, model, prediction,
+target) and what its interval booked, from ``t_d`` to the next decision (or to the root's instant after the
+last one): trades, cancelled orders, the cash legs, each touched position as ``{start, steps, end}`` and the
+growths of the marks. Steps are applied in order: ``["g", R]`` multiplies the value by the mark's growth,
+``["t", tau]`` adds a trade value, ``["c", x]`` adds a correction's P&L and ``["d", V]`` closes the position at
+a delisting (its value goes to cash).
+
+Each line carries ``prev_hash`` and ``hash``: ``hash`` is the sha256 of the line's canonical JSON without
+``hash`` (sorted keys, no whitespace, UTF-8, an optional non-finite float written as null, datetimes as aware
+UTC ISO strings truncated to the microsecond, dates as ISO dates), and the first line's ``prev_hash`` is
+``journal_genesis(sheet_hash, data_fingerprint)``. Required floats (values, weights, growths, steps) are
+finite: a non-finite one is refused when the journal is built (``[journal_not_finite]``). Lines validate
+strictly, on construction, on assignment and on read (no numeric strings, no float for an integer).
+
+``check_journal_lines`` re-derives the bookkeeping from the lines alone: the chain, monotone decisions, reads
+before the decision, the universe and prediction summaries, fills after their decisions, weights that
+reconcile (with exposure and turnover), positions, cash and equity that recompute, and the last hash bound
+into the result. It reads no data, so it certifies bookkeeping, not the absence of look-ahead; the cash legs
+(interest, borrow, financing, late entries), a correction's P&L and a trade's ``units x price`` need the data
+and are not re-derived.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
+
+from quant_lab.backtest.accounting import LEGS
+from quant_lab.backtest.portfolio import WEIGHTS_TOL
+from quant_lab.backtest.sheet import UTCDatetime
+from quant_lab.backtest.universe import members_hash
+from quant_lab.errors import QuantLabError
+
+__all__ = [
+    "ENTITY_LISTING_MAX",
+    "JOURNAL_SCHEMA",
+    "CheckItem",
+    "JournalCheck",
+    "JournalLine",
+    "build_journal",
+    "check_journal_lines",
+    "journal_genesis",
+    "line_hash",
+    "prediction_summary",
+    "read_journal",
+    "write_journal",
+]
+
+JOURNAL_SCHEMA = "quant-lab/journal/v1"
+ENTITY_LISTING_MAX = 500  # a universe is listed by name up to this many entities
+TOP_N = 5  # the prediction's top and bottom names listed (the v1 field names top5 and bottom5 carry it)
+# WEIGHTS_TOL (from portfolio): |sum of weights + cash - 1| [OURS]
+# positions, cash and equity recompute within VALUE_TOL times a scale [OURS: the scale makes the 1e-10
+# tolerance relative for large books and absolute near zero, as the ledger identity does; a position scales
+# on max(1, |V|), cash on max(1, |start|, sum |legs|, sum |cash moves|), equity on the gross book]
+VALUE_TOL = 1e-10
+MAX_DETAILS = 5  # failing lines named in a check's detail, then a count of the rest
+
+Step = tuple[Literal["g", "t", "c", "d"], FiniteFloat]
+
+
+class _Rec(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True)
+
+
+class UniverseRecord(_Rec):
+    count: int
+    hash: str
+    entities: list[str] | None = None
+
+
+class ModelRef(_Rec):
+    name: str
+    version: str
+
+
+class PredictionRecord(_Rec):
+    hash: str
+    count: int
+    nan_count: int
+    top5: list[tuple[str, FiniteFloat]] = Field(max_length=TOP_N)
+    bottom5: list[tuple[str, FiniteFloat]] = Field(max_length=TOP_N)
+
+
+class TargetRecord(_Rec):
+    weights: dict[str, FiniteFloat]
+    cash: FiniteFloat
+
+
+class Exposure(_Rec):
+    gross: FiniteFloat
+    net: FiniteFloat
+
+
+class TradeLine(_Rec):
+    decision: int
+    entity: str
+    units: FiniteFloat
+    value: FiniteFloat
+    price: FiniteFloat
+    cost: FiniteFloat
+    session: date
+    decision_at: UTCDatetime
+    fill_at: UTCDatetime
+    observed_at: UTCDatetime
+
+
+class CancelLine(_Rec):
+    entity: str
+    reason: Literal["stale", "unfilled", "end_of_run"]
+    at: UTCDatetime
+
+
+class CashRecord(_Rec):
+    start: FiniteFloat
+    legs: dict[str, FiniteFloat]
+    end: FiniteFloat
+
+
+class PositionRecord(_Rec):
+    start: FiniteFloat
+    steps: list[Step]
+    end: FiniteFloat
+
+
+class JournalLine(_Rec):
+    model_config = ConfigDict(populate_by_name=True)  # strict, validated on assignment, as every record
+
+    schema_: Literal[JOURNAL_SCHEMA] = Field(JOURNAL_SCHEMA, alias="schema")  # type: ignore[valid-type]
+    # decision
+    decision_id: int
+    t_d: UTCDatetime
+    view_as_of: UTCDatetime
+    # reads (the decision view's tree log, child views included)
+    max_known_at: dict[str, UTCDatetime | None]
+    system_knowledge_reads: list[str]
+    access_fingerprint: str
+    newest_price_age_hours: float | None
+    mark_age_hours: float | None
+    # universe, model, prediction
+    universe: UniverseRecord
+    refit: bool
+    model: ModelRef
+    state_fingerprint: str | None
+    replayed: bool
+    prediction: PredictionRecord
+    # portfolio
+    target: TargetRecord | None
+    equity_at_decision: FiniteFloat
+    exposure: Exposure
+    turnover: FiniteFloat
+    skipped: str | None
+    # interval
+    trades: list[TradeLine]
+    cancelled: list[CancelLine]
+    cash: CashRecord
+    positions: dict[str, PositionRecord]
+    growths: dict[str, list[tuple[date, FiniteFloat]]]
+    equity_end: FiniteFloat
+    # chain
+    prev_hash: str
+    hash: str = ""
+
+
+class CheckItem(BaseModel):
+    ok: bool
+    detail: str = ""
+
+
+class JournalCheck(BaseModel):
+    ok: bool
+    checks: dict[str, CheckItem]
+    n_lines: int
+    last_hash: str | None
+
+
+# --- hashing ------------------------------------------------------------------------------------------------
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _clean(x: Any) -> Any:
+    """JSON-ready data with non-finite floats as null."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, list | tuple):
+        return [_clean(v) for v in x]
+    return x
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _canonical(obj: Any) -> str:
+    return _dumps(_clean(obj))
+
+
+def _line_json(line: JournalLine, *, with_hash: bool) -> str:
+    # pydantic writes the JSON (non-finite floats as null, datetimes as ISO); the json module sorts the keys
+    raw = line.model_dump_json(by_alias=True, exclude=None if with_hash else {"hash"})
+    return _dumps(json.loads(raw))
+
+
+def journal_genesis(sheet_hash: str, data_fingerprint: str) -> str:
+    """The first line's ``prev_hash``: it binds the journal to the variant and the data."""
+    return _sha(f"{JOURNAL_SCHEMA}|{sheet_hash}|{data_fingerprint}")
+
+
+def line_hash(line: JournalLine) -> str:
+    """The sha256 of the line's canonical JSON without ``hash``."""
+    return _sha(_line_json(line, with_hash=False))
+
+
+# --- files --------------------------------------------------------------------------------------------------
+
+
+def write_journal(lines: Sequence[JournalLine], path: str | Path) -> None:
+    """One canonical JSON line per decision (UTF-8, ``\\n``)."""
+    text = "".join(_line_json(x, with_hash=True) + "\n" for x in lines)
+    Path(path).write_text(text, encoding="utf-8")
+
+
+def read_journal(path: str | Path) -> list[JournalLine]:
+    """The lines of a journal file; an unreadable line is refused with ``[bad_journal]`` naming it."""
+    out: list[JournalLine] = []
+    for i, raw in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
+        if not raw.strip():
+            continue
+        try:
+            out.append(JournalLine.model_validate_json(raw))
+        except ValidationError as e:
+            first = str(e).splitlines()[0]
+            raise QuantLabError("bad_journal", f"line {i}: {first}") from None
+    return out
+
+
+# --- building -----------------------------------------------------------------------------------------------
+
+
+def _pairs(values: Mapping[str, float]) -> list[list]:
+    return [[e, s] for e, s in sorted((str(e), float(s)) for e, s in values.items())]
+
+
+def prediction_summary(pred) -> PredictionRecord:
+    """Hash, count, NaN count, and the top and bottom ``TOP_N`` finite scores (ties by entity). The hash is
+    over the scores sorted by entity (NaN as null) or, when the prediction has expected returns or
+    uncertainties, over ``{"scores", "expected_return", "uncertainty"}`` with each sorted the same way."""
+    pairs = _pairs(pred.scores)
+    items = [(e, s) for e, s in pairs]
+    finite = [(e, s) for e, s in items if math.isfinite(s)]
+    top = sorted(finite, key=lambda x: (-x[1], x[0]))[:TOP_N]
+    bottom = sorted(finite, key=lambda x: (x[1], x[0]))[:TOP_N]
+    nan_count = sum(1 for _, s in items if math.isnan(s))
+    er, unc = getattr(pred, "expected_return", None), getattr(pred, "uncertainty", None)
+    if er is not None or unc is not None:
+        text = _canonical({"scores": pairs, "expected_return": None if er is None else _pairs(er),
+                           "uncertainty": None if unc is None else _pairs(unc)})  # fmt: skip
+    else:
+        text = _canonical(pairs) if nan_count or len(finite) < len(items) else _dumps(pairs)
+    return PredictionRecord(
+        hash=_sha(text),
+        count=len(items),
+        nan_count=nan_count,
+        top5=top,
+        bottom5=bottom,
+    )
+
+
+def _jsonable(x: Any) -> Any:
+    if isinstance(x, date):  # datetimes are dates too: aware views log UTC instants
+        return x.isoformat()
+    if isinstance(x, list | tuple):
+        return [_jsonable(v) for v in x]
+    if x is None or isinstance(x, str | int | float | bool):
+        return x
+    raise QuantLabError(
+        "journal_unhashable_read", f"a read argument of type {type(x).__name__} has no canonical JSON form"
+    )
+
+
+def _hours(t_d: datetime, t: datetime | None) -> float | None:
+    return None if t is None else (t_d - t).total_seconds() / 3600.0
+
+
+def _reads(log, t_d, system_tables, price_tables) -> tuple[dict, list[str], str, float | None]:
+    """Per source the largest observation clock read, the system-knowledge tables read, the log's
+    fingerprint and the age of the newest price read (hours)."""
+    top: dict[str, Any] = {}
+    system: set[str] = set()
+    newest = None
+    for r in log:
+        src = r.args[0] if r.args else ""
+        key = (src, r.args[1]) if len(r.args) > 1 and isinstance(r.args[1], str) else None
+        if key is not None and key in system_tables:
+            system.add(f"{key[0]}:{key[1]}")
+            continue
+        m = r.max_known_at
+        if src not in top or (m is not None and (top[src] is None or m > top[src])):
+            top[src] = m
+        if m is not None and key is not None and key in price_tables and (newest is None or m > newest):
+            newest = m
+    fp = _sha(_canonical([[r.method, _jsonable(r.args), r.n_items, _jsonable(r.max_known_at)] for r in log]))
+    return top, sorted(system), fp, _hours(t_d, newest)
+
+
+def _trade(t) -> TradeLine:
+    return TradeLine(
+        decision=t.decision, entity=t.entity, units=t.units, value=t.value, price=t.price, cost=t.cost,
+        session=t.session, decision_at=t.decision_at, fill_at=t.fill_at, observed_at=t.observed_at,
+    )  # fmt: skip
+
+
+def build_journal(
+    *,
+    sheet_hash: str,
+    data_fingerprint: str,
+    decision_lines: Sequence[Mapping],
+    intervals: Sequence,
+    predictions: Mapping[int, Any],
+    targets: Mapping[int, Any],
+    fits: Mapping[int, str],
+    model_name: str,
+    model_version: str,
+    system_tables: frozenset = frozenset(),
+    price_tables: frozenset = frozenset(),
+) -> list[JournalLine]:
+    """The journal of a run from its decision lines and interval records (one interval per decision). A
+    non-finite value in a required float is refused with ``[journal_not_finite]``, any other invalid value
+    with ``[journal_invalid]``."""
+    lines: list[JournalLine] = []
+    prev = journal_genesis(sheet_hash, data_fingerprint)
+    state = None
+    for dl, rec in zip(decision_lines, intervals, strict=True):
+        k = dl["decision"]
+        t_d = dl["t_d"]
+        if k in fits:
+            state = fits[k]
+        top, system, fp, age = _reads(dl["tree_log"], t_d, system_tables, price_tables)
+        members = dl["universe"]
+        tgt = targets.get(k)
+        held = dl["held"]
+        w = dict(tgt.weights) if tgt is not None else None
+        gross, net, turnover = _exposure_and_turnover(w, held)
+        try:
+            line = JournalLine(
+                decision_id=k,
+                t_d=t_d,
+                view_as_of=dl["view_as_of"],
+                max_known_at=top,
+                system_knowledge_reads=system,
+                access_fingerprint=fp,
+                newest_price_age_hours=age,
+                mark_age_hours=_hours(t_d, dl.get("mark_known_at")),
+                universe=UniverseRecord(
+                    count=len(members),
+                    hash=dl["universe_hash"],
+                    entities=list(members) if len(members) <= ENTITY_LISTING_MAX else None,
+                ),
+                refit=k in fits,
+                model=ModelRef(name=model_name, version=model_version),
+                state_fingerprint=state,
+                replayed=bool(dl.get("replayed", False)),
+                prediction=prediction_summary(predictions[k]),
+                target=None if tgt is None else TargetRecord(weights=w, cash=float(tgt.cash)),
+                equity_at_decision=dl["equity"],
+                exposure=Exposure(gross=gross, net=net),
+                turnover=turnover,
+                skipped=dl["skipped"],
+                trades=[_trade(t) for t in rec.trades],
+                cancelled=[CancelLine(entity=e, reason=r, at=at) for e, r, at in rec.cancelled],
+                cash=CashRecord(start=rec.cash_start, legs=dict(rec.cash_legs), end=rec.cash_end),
+                positions={
+                    e: PositionRecord(start=p["start"], steps=p["steps"], end=p["end"])
+                    for e, p in rec.positions.items()
+                },
+                growths=rec.growths,
+                equity_end=rec.equity_end,
+                prev_hash=prev,
+            )
+        except ValidationError as e:
+            where = " ".join(x.strip() for x in str(e).splitlines()[1:3])
+            finite = all(err["type"] == "finite_number" for err in e.errors())
+            raise QuantLabError(
+                "journal_not_finite" if finite else "journal_invalid", f"decision {k}: {where}"
+            ) from None
+        line.hash = line_hash(line)
+        prev = line.hash
+        lines.append(line)
+    return lines
+
+
+def _exposure_and_turnover(
+    weights: Mapping[str, float] | None, held: Mapping[str, float]
+) -> tuple[float, ...]:
+    """Gross and net exposure of the target (of the holdings when there is none) and the turnover
+    ``sum |target weight - held weight|`` (0 without a target). Exact sums (``math.fsum``), so the result
+    does not depend on the iteration order of the names."""
+    if weights is None:
+        return math.fsum(abs(x) for x in held.values()), math.fsum(held.values()), 0.0
+    turnover = math.fsum(abs(weights.get(e, 0.0) - held.get(e, 0.0)) for e in set(weights) | set(held))
+    return math.fsum(abs(x) for x in weights.values()), math.fsum(weights.values()), turnover
+
+
+# --- the check ----------------------------------------------------------------------------------------------
+
+
+class _Fails:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+
+    def add(self, i: int, what: str) -> None:
+        self.items.append(f"line {i}: {what}")
+
+    def item(self) -> CheckItem:
+        if not self.items:
+            return CheckItem(ok=True)
+        shown = "; ".join(self.items[:MAX_DETAILS])
+        more = len(self.items) - MAX_DETAILS
+        return CheckItem(ok=False, detail=shown + (f" (and {more} more)" if more > 0 else ""))
+
+
+def _close(a: float, b: float, scale: float) -> bool:
+    return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= VALUE_TOL * max(1.0, abs(scale))
+
+
+def _walk(start: float, steps: Sequence[Step]) -> tuple[float, list[tuple[float, float]]]:
+    """The value after the steps, and each ``d`` step's recorded value with the running value it closed."""
+    v = start
+    closed = []
+    for kind, x in steps:
+        if kind == "g":
+            v *= x
+        elif kind == "d":
+            closed.append((x, v))
+            v = 0.0
+        else:
+            v += x
+    return v, closed
+
+
+def _is_subsequence(part: Sequence[float], whole: Sequence[float]) -> bool:
+    it = iter(whole)
+    return all(any(x == y for y in it) for x in part)
+
+
+def check_journal_lines(
+    lines: Sequence[JournalLine], *, last_hash: str | None = None, genesis: str | None = None
+) -> JournalCheck:
+    """Check a journal without the data. ``last_hash`` (from ``result.json``) must equal the last line's
+    hash, or the genesis for an empty journal; ``genesis`` (from the sheet hash and data fingerprint), when
+    given, must be the first line's ``prev_hash`` (and the first line must be decision 0)."""
+    names = ("chain", "monotone_decisions", "reads_before_decision", "universe_and_prediction",
+             "fills_after_decisions", "weights_reconcile", "positions_recompute", "cash_recomputes",
+             "equity_recomputes")  # fmt: skip
+    f = {n: _Fails() for n in names}
+    chain, mono, reads, summary = (
+        f["chain"],
+        f["monotone_decisions"],
+        f["reads_before_decision"],
+        f["universe_and_prediction"],
+    )
+    fills, weights, pos, cash, equity = (f[n] for n in names[4:])
+    prev = genesis
+    for i, x in enumerate(lines):
+        # chain
+        if x.schema_ != JOURNAL_SCHEMA:
+            chain.add(i, f"schema {x.schema_!r}")
+        if line_hash(x) != x.hash:
+            chain.add(i, "hash does not match the line")
+        if prev is not None and x.prev_hash != prev:
+            chain.add(
+                i, "prev_hash does not match " + ("the genesis" if i == 0 else "the previous line's hash")
+            )
+        prev = x.hash
+        before = lines[i - 1] if i else None
+        after = lines[i + 1] if i + 1 < len(lines) else None
+        # monotone decisions
+        if before is not None and not (x.decision_id == before.decision_id + 1 and x.t_d > before.t_d):
+            mono.add(i, f"decision {x.decision_id} at {x.t_d.isoformat()} does not follow decision "
+                        f"{before.decision_id} at {before.t_d.isoformat()}")  # fmt: skip
+        if i == 0 and genesis is not None and x.decision_id != 0:
+            mono.add(i, f"the first line after the genesis is decision {x.decision_id}, not 0")
+        if x.view_as_of != x.t_d:
+            mono.add(i, "the decision view is not at the decision instant")
+        # reads before the decision
+        for src, t in sorted(x.max_known_at.items()):
+            if t is not None and t > x.t_d:
+                reads.add(i, f"source {src!r} read a clock {t.isoformat()} after the decision")
+        sk = x.system_knowledge_reads
+        if sk != sorted(set(sk)) or any(":" not in r for r in sk):
+            reads.add(i, "system-knowledge reads are not a sorted list of distinct source:series names")
+        for what, age in (
+            ("newest_price_age_hours", x.newest_price_age_hours),
+            ("mark_age_hours", x.mark_age_hours),
+        ):
+            if age is not None and math.isfinite(age) and age < 0:
+                reads.add(i, f"{what} {age!r} is negative (a clock after the decision)")
+        # universe and prediction
+        u = x.universe
+        if u.entities is not None:
+            if u.count != len(u.entities) or u.count > ENTITY_LISTING_MAX:
+                summary.add(i, f"universe count {u.count} but {len(u.entities)} name(s) listed")
+            if u.hash != members_hash(u.entities):
+                summary.add(i, "universe hash does not match the names listed")
+        elif u.count <= ENTITY_LISTING_MAX:
+            summary.add(i, f"a universe of {u.count} name(s) is not listed")
+        pr = x.prediction
+        if not 0 <= pr.nan_count <= pr.count:
+            summary.add(i, f"prediction NaN count {pr.nan_count} outside 0..{pr.count}")
+        elif max(len(pr.top5), len(pr.bottom5)) > min(TOP_N, pr.count - pr.nan_count):
+            summary.add(i, "more top or bottom names than finite scores")
+        if pr.count > u.count:
+            summary.add(i, f"prediction of {pr.count} scores, the universe has {u.count} name(s)")
+        if x.target is not None and len(x.target.weights) > u.count:
+            summary.add(i, f"target lists {len(x.target.weights)} names, the universe has {u.count}")
+        top, bottom = pr.top5, pr.bottom5
+        if u.entities is not None and not {e for e, _ in top + bottom} <= set(u.entities):
+            summary.add(i, "top or bottom names outside the universe")
+        if top != sorted(top, key=lambda t: (-t[1], t[0])):
+            summary.add(i, "top names not sorted (score down, then entity)")
+        if bottom != sorted(bottom, key=lambda t: (t[1], t[0])):
+            summary.add(i, "bottom names not sorted (score up, then entity)")
+        if (
+            top
+            and bottom
+            and (max(s for _, s in bottom) > top[0][1] or min(s for _, s in top) < bottom[0][1])
+        ):
+            summary.add(i, "bottom names score above the top or top names below the bottom")
+        # fills after decisions
+        for t in x.trades:
+            if t.decision != x.decision_id or t.decision_at != x.t_d:
+                fills.add(
+                    i,
+                    f"trade on {t.entity!r} belongs to decision {t.decision} at {t.decision_at.isoformat()}",
+                )
+            if not (t.fill_at > x.t_d and t.observed_at > x.t_d):
+                fills.add(i, f"trade on {t.entity!r} filled at {t.fill_at.isoformat()} (observed "
+                             f"{t.observed_at.isoformat()}), not after the decision")  # fmt: skip
+            elif after is not None and t.fill_at > after.t_d:
+                fills.add(i, f"trade on {t.entity!r} filled after the next decision")
+            if t.session < x.t_d.date():  # no upper bound: a print may be known before its session's UTC date
+                fills.add(i, f"trade on {t.entity!r} at session {t.session}, before the decision date")
+            if t.cost < 0:
+                cash.add(i, f"trade on {t.entity!r} has a negative cost {t.cost!r}")
+        if x.target is None and x.trades:
+            fills.add(i, "trades on a decision without a target")
+        filled = {t.entity for t in x.trades}
+        for e in sorted(filled & {c.entity for c in x.cancelled}):
+            fills.add(i, f"{e!r} is both filled and cancelled")
+        for c in x.cancelled:
+            if c.reason == "unfilled":
+                ok = after is not None and c.at == after.t_d
+            elif c.reason == "end_of_run":
+                ok = after is None and c.at >= x.t_d
+            else:
+                ok = c.at > x.t_d and (after is None or c.at <= after.t_d)
+            if not ok:
+                fills.add(
+                    i, f"{c.reason} cancellation of {c.entity!r} at {c.at.isoformat()} outside its interval"
+                )
+        # weights reconcile, exposure and turnover
+        if x.target is None:
+            if x.skipped is None:
+                weights.add(i, "no target on a decision that was not skipped")
+        else:
+            total = sum(x.target.weights.values()) + x.target.cash
+            if not math.isfinite(total) or abs(total - 1.0) > WEIGHTS_TOL:
+                weights.add(i, f"weights and cash sum to {total!r}")
+            if u.entities is not None:
+                outside = sorted(set(x.target.weights) - set(u.entities))
+                if outside:
+                    weights.add(i, f"target weights outside the universe: {outside[:5]}")
+        eq0 = x.equity_at_decision
+        held = {e: (p.start / eq0 if eq0 else 0.0) for e, p in x.positions.items()}
+        gross, net, turnover = _exposure_and_turnover(None if x.target is None else x.target.weights, held)
+        if not (_close(gross, x.exposure.gross, gross) and _close(net, x.exposure.net, gross)):
+            weights.add(i, f"exposure recomputes to gross {gross!r}, net {net!r}; the line says "
+                           f"{x.exposure.gross!r}, {x.exposure.net!r}")  # fmt: skip
+        if not _close(turnover, x.turnover, turnover):
+            weights.add(i, f"turnover recomputes to {turnover!r}, the line says {x.turnover!r}")
+        # positions recompute
+        if i == 0 and genesis is not None:  # nothing is held before the first decision
+            for e, p in sorted(x.positions.items()):
+                if p.start != 0.0:
+                    pos.add(i, f"{e!r} is held before the first decision ({p.start!r})")
+        for e, p in x.positions.items():
+            if not p.steps and p.start == 0.0 and p.end == 0.0:
+                pos.add(i, f"{e!r} is listed but neither held nor stepped")
+            v, closed = _walk(p.start, p.steps)
+            if not _close(v, p.end, p.end):
+                pos.add(i, f"{e!r} recomputes to {v!r}, the line says {p.end!r}")
+            for rec, run in closed:
+                if not _close(rec, run, run):
+                    pos.add(i, f"{e!r} is delisted at {rec!r}, its running value is {run!r}")
+            g = [r for kind, r in p.steps if kind == "g"]
+            if g and not _is_subsequence(g, [r for _, r in x.growths.get(e, ())]):
+                pos.add(i, f"{e!r} has growth steps that are not among its booked growths")
+            if before is not None:
+                was = before.positions.get(e)
+                if not _close(p.start, was.end if was is not None else 0.0, p.start):
+                    pos.add(i, f"{e!r} starts at {p.start!r}, the previous line ended it at "
+                               f"{was.end if was is not None else 0.0!r}")  # fmt: skip
+        if before is not None:
+            for e, was in before.positions.items():
+                if e not in x.positions and not _close(was.end, 0.0, was.end):
+                    pos.add(i, f"{e!r} ended the previous line at {was.end!r} and is not listed")
+        # cash recomputes
+        traded: dict[str, float] = {}
+        moves: list[float] = []
+        for e, p in x.positions.items():
+            for kind, v in p.steps:
+                if kind == "t":
+                    traded[e] = traded.get(e, 0.0) + v
+                    moves.append(-v)
+                elif kind == "d":
+                    moves.append(v)
+        legs = list(x.cash.legs.values())
+        c = x.cash.start + sum(legs) + sum(moves)
+        scale = max(abs(x.cash.start), math.fsum(abs(v) for v in legs), math.fsum(abs(v) for v in moves))
+        if not _close(c, x.cash.end, scale):
+            cash.add(i, f"cash recomputes to {c!r}, the line says {x.cash.end!r}")
+        unknown = sorted(set(x.cash.legs) - set(LEGS))
+        if unknown:
+            cash.add(i, f"unknown cash legs {unknown}")
+        if before is not None and not _close(x.cash.start, before.cash.end, x.cash.start):
+            cash.add(i, "cash start differs from the previous line's end")
+        booked: dict[str, float] = {}
+        for t in x.trades:
+            booked[t.entity] = booked.get(t.entity, 0.0) + t.value
+        for e in sorted(set(booked) | set(traded)):
+            if not _close(booked.get(e, 0.0), traded.get(e, 0.0), booked.get(e, 0.0)):
+                cash.add(i, f"trades on {e!r} book {booked.get(e, 0.0)!r}, its steps {traded.get(e, 0.0)!r}")
+        costs = -sum(t.cost for t in x.trades)
+        if not _close(costs, x.cash.legs.get("costs", 0.0), costs):
+            cash.add(i, f"trade costs {-costs!r} differ from the costs leg {x.cash.legs.get('costs', 0.0)!r}")
+        # equity recomputes, within the gross book
+        end = sum(p.end for p in x.positions.values()) + x.cash.end
+        gross_end = math.fsum(abs(p.end) for p in x.positions.values()) + abs(x.cash.end)
+        if not _close(end, x.equity_end, gross_end):
+            equity.add(i, f"positions and cash sum to {end!r}, equity_end is {x.equity_end!r}")
+        start = sum(p.start for p in x.positions.values()) + x.cash.start
+        gross_start = math.fsum(abs(p.start) for p in x.positions.values()) + abs(x.cash.start)
+        if not _close(start, x.equity_at_decision, gross_start):
+            equity.add(
+                i, f"positions and cash start at {start!r}, equity_at_decision is {x.equity_at_decision!r}"
+            )
+        if after is not None and not _close(after.equity_at_decision, x.equity_end, gross_end):
+            equity.add(i, f"equity_end {x.equity_end!r} but the next decision's equity is "
+                          f"{after.equity_at_decision!r}")  # fmt: skip
+    last = lines[-1].hash if lines else genesis
+    bound = _Fails()
+    if last_hash is not None and last_hash != last:
+        bound.add(len(lines) - 1 if lines else 0, f"last hash {last!r} is not the bound {last_hash!r}")
+    checks = {n: f[n].item() for n in names} | {"last_hash_bound": bound.item()}
+    return JournalCheck(
+        ok=all(c.ok for c in checks.values()), checks=checks, n_lines=len(lines), last_hash=last
+    )

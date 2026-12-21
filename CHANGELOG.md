@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+Phase 2b-1: the backtest engine (in progress).
+
+- **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
+  shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
+- **Strategy sheet** `quant-lab/strategy/v1` (`quant_lab.backtest`): strict validation with one problem per
+  field (path, code, message, fix), variant and booking hashes, decision schedule (daily, weekly with
+  holiday roll, monthly first or last).
+- **Calendars** start in 1980 (was 1990), so a 40-year test from 1986 runs.
+- **Data identity.** `catalog_fingerprint` (in `quant_lab.data.snapshot`) identifies a catalog's data for
+  the journal genesis and prepared reruns; `build_sources` (in `quant_lab.study.catalog`) builds a sheet's
+  or a study's sources against a base directory.
+- **Engine pieces** (`quant_lab.backtest`): instruments with raw closes plus corporate actions and a mark
+  tracker (corrections, late prints, late actions and returns, re-based series refused), the point-in-time
+  universe and delisting policy, one cash ledger (interest, financing, borrow, costs, delisting, late entries
+  booked to cash and grown) with an identity check, the `next_close` executor, the model protocol and
+  registry (`quant_lab.models` entry points) with `constant`, `momentum` and `moving_average`, portfolio
+  construction rules, and `run_backtest` (decision-date loop, replay and prepared reruns).
+- **Journal** `quant-lab/journal/v1` (`quant_lab.backtest`): one hash-chained line per decision (its reads,
+  child views included, with system-knowledge tables apart, the model-side price age and the booking-side
+  mark age; universe; model, and whether the prediction was replayed; prediction, its hash covering expected
+  returns and uncertainties when given; target; and what its interval booked: trades, cancelled orders, cash
+  legs, the steps of each position held or stepped, growths), bound to the sheet hash and the data
+  fingerprint, built on first access from copies taken at the end of the run, strictly validated, with
+  finite required floats. The universe is read as a booking read, so a prepared rerun writes the same
+  journal. `check_journal_lines` checks, without the data, the chain, the order of decisions, reads before
+  the decision, the universe and prediction summaries, fills and cancellations inside their interval,
+  weights, exposure and turnover, and positions, cash and equity recomputed from the lines; the journal does
+  not depend on the hash seed.
+- **Disclosures.** A sheet without a cash rate discloses `no_cash_rate` (a data gap stays
+  `cash_rate_missing`); `RunOptions.out_dir`, `lookahead` and `measure_cache` are accepted but not used yet
+  and are disclosed (`lookahead_not_run`: look-ahead test not run in this version). The ledger identity is
+  checked at every session close; the market reader gives a name with no mark the class whose price series has a row for it,
+  refusing a name priced in two classes (`[ambiguous_class]`).
+- **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
+  by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
+  of 20 years x 500 entities takes about 5 s (was 24 s).
+
 ## 0.1.0 (unreleased)
 
 Phase 1: the generic, point-in-time core, tested on synthetic data only.

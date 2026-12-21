@@ -1,0 +1,147 @@
+"""Per-table sorted arrays behind the fast ``PointInTimeView`` series paths.
+
+A ``_SeriesIndex`` is built once per (source, series id) and shared by a view and every view derived from it
+with ``at``. It answers three questions without a per-row Python loop:
+
+- ``visible(as_of)``: the source-order rows with ``known_at <= as_of`` (``series``);
+- ``since(after, as_of)``: rows with ``after < known_at <= as_of`` sorted by (known_at, valid_date, entity);
+- ``panel(as_of)``: the latest version of each (entity, valid_date) known at ``as_of``, kept incrementally:
+  instants usually increase from one call to the next, so only the newly known rows are applied; an earlier
+  instant resets the state.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+import numpy as np
+import pandas as pd
+
+from quant_lab.errors import LookAheadError
+
+__all__ = ["SeriesIndex", "to_ns"]
+
+
+_NS_MIN, _NS_MAX = np.iinfo("int64").min + 1, np.iinfo("int64").max
+
+
+def to_ns(t: datetime) -> int:
+    """Nanoseconds since the epoch, clamped to the int64 range (an instant in year 1500 or 9000 is valid)."""
+    try:
+        return int(pd.Timestamp(t).as_unit("ns").value)
+    except (OverflowError, pd.errors.OutOfBoundsDatetime):
+        return _NS_MAX if t.year > 2000 else _NS_MIN
+
+
+def _ns(col: pd.Series) -> np.ndarray:
+    return col.dt.as_unit("ns").to_numpy(dtype="datetime64[ns]").view("int64")
+
+
+@dataclass
+class _PanelState:
+    pos: int = 0
+    values: np.ndarray = field(default_factory=lambda: np.empty((0, 0)))
+    known: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype="int64"))
+    seen_dates: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+    seen_entities: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+
+
+class SeriesIndex:
+    """Sorted views of one normalised ``SeriesFrame`` table."""
+
+    def __init__(self, df: pd.DataFrame, meta: dict) -> None:
+        self.df = df.reset_index(drop=True)
+        self.meta = meta
+        self.known_src = _ns(self.df["known_at"])
+        order = np.argsort(self.known_src, kind="stable")
+        self.order = order
+        self.known_sorted = self.known_src[order]
+        ent_values, ent_code = np.unique(self.df["entity"].to_numpy(dtype=str), return_inverse=True)
+        dates = self.df["valid_date"].to_numpy(dtype=object)
+        date_values = np.array(sorted(set(dates)), dtype=object)
+        date_pos = {d: i for i, d in enumerate(date_values)}
+        self.entities = ent_values
+        self.dates = date_values
+        self.ent_code = ent_code.astype("int64")
+        self.date_code = np.fromiter((date_pos[d] for d in dates), dtype="int64", count=len(dates))
+        self.values = self.df["value"].to_numpy(dtype=float)
+        if len(self.known_src) and int(self.known_src.min()) == np.iinfo("int64").min:
+            raise LookAheadError("series index: a row has no known_at (NaT)")
+        self._state = self._fresh()
+
+    def _fresh(self) -> _PanelState:
+        nd, ne = len(self.dates), len(self.entities)
+        return _PanelState(
+            0,
+            np.full((nd, ne), np.nan),
+            np.full((nd, ne), np.iinfo("int64").min, dtype="int64"),
+            np.zeros(nd, dtype=bool),
+            np.zeros(ne, dtype=bool),
+        )
+
+    # --- series -----------------------------------------------------------------------------------
+
+    def visible(self, as_of_ns: int) -> pd.DataFrame:
+        return self.df.loc[self.known_src <= as_of_ns].reset_index(drop=True)
+
+    def since(self, after_ns: int | None, as_of_ns: int) -> pd.DataFrame:
+        lo = 0 if after_ns is None else int(np.searchsorted(self.known_sorted, after_ns, side="right"))
+        hi = int(np.searchsorted(self.known_sorted, as_of_ns, side="right"))
+        idx = self.order[lo:hi]
+        if idx.size:
+            keys = np.lexsort((self.ent_code[idx], self.date_code[idx], self.known_src[idx]))
+            idx = idx[keys]
+        return self.df.iloc[idx].reset_index(drop=True)
+
+    # --- panel ------------------------------------------------------------------------------------
+
+    def panel(
+        self,
+        as_of_ns: int,
+        entities: list[str] | None,
+        start: date | None,
+        end: date | None,
+    ) -> tuple[pd.DataFrame, int | None]:
+        """The latest-version panel at ``as_of`` and the largest ``known_at`` (ns) among its cells."""
+        st = self._state
+        p = int(np.searchsorted(self.known_sorted, as_of_ns, side="right"))
+        if p < st.pos:
+            st = self._state = self._fresh()
+        if p > st.pos:
+            idx = self.order[st.pos : p]
+            d, e = self.date_code[idx], self.ent_code[idx]
+            cell = d * max(len(self.entities), 1) + e
+            # Keep the last row per cell: rows are in known_at order, so the last is the latest version.
+            _, last_rev = np.unique(cell[::-1], return_index=True)
+            keep = idx[::-1][last_rev]
+            st.values[self.date_code[keep], self.ent_code[keep]] = self.values[keep]
+            st.known[self.date_code[keep], self.ent_code[keep]] = self.known_src[keep]
+            st.seen_dates[d] = True
+            st.seen_entities[e] = True
+            st.pos = p
+        if st.pos and int(st.known.max()) > as_of_ns:
+            raise LookAheadError("panel: a cell known after as_of survived the incremental update")
+        dmask = st.seen_dates.copy()
+        if start is not None:
+            dmask &= np.array([x >= start for x in self.dates], dtype=bool)
+        if end is not None:
+            dmask &= np.array([x <= end for x in self.dates], dtype=bool)
+        emask = st.seen_entities.copy()
+        if entities is not None:
+            emask &= np.isin(self.entities, np.asarray(list(entities), dtype=str))
+        missing = np.iinfo("int64").min
+        has = st.known[np.ix_(dmask, emask)] != missing  # a cell has a row (its latest value may be NaN)
+        rows, cols = has.any(axis=1), has.any(axis=0)
+        dmask[np.flatnonzero(dmask)[~rows]] = False
+        emask[np.flatnonzero(emask)[~cols]] = False
+        vals = st.values[np.ix_(dmask, emask)].copy()
+        known = st.known[np.ix_(dmask, emask)]
+        filled = known != missing
+        top = int(known[filled].max()) if filled.any() else None
+        out = pd.DataFrame(
+            vals,
+            index=pd.Index(list(self.dates[dmask]), dtype=object, name="valid_date"),
+            columns=pd.Index([str(x) for x in self.entities[emask]], name="entity"),
+        )
+        return out, top

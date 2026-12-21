@@ -40,6 +40,7 @@ testpaths = ["tests"]
 pythonpath = ["tests"]
 markers = [
   "slow: calibration and end-to-end example tests (seconds to a minute, fixed seeds); run by default and in CI",
+  "perf: opt-in timing tests (QUANT_LAB_PERF=1); never in CI",
 ]
 
 [tool.ruff]
