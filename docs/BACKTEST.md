@@ -188,7 +188,7 @@ alone and returns a `JournalCheck` with one `CheckItem` per check; a detail name
 | `universe_and_prediction` | a listed universe has `count` names and the hash of those names; a universe of up to 500 names is listed; `0 <= nan_count <= count`; no more top or bottom names than finite scores; no more scores or target names than the universe has; top and bottom names are in the listed universe, sorted (score down, score up, ties by entity), and no bottom score is above the top one |
 | `fills_after_decisions` | each trade belongs to its line's decision and fills, and is observed, strictly after it and no later than the next decision; its session is not before the decision date (no upper bound: a print may be known before its session's UTC date); a decision without a target has no trade; no name is both filled and cancelled; an `unfilled` cancellation is at the next decision, a `stale` one inside the interval, an `end_of_run` one on the last line |
 | `weights_reconcile` | target weights plus cash sum to 1 within 1e-12; only a skipped decision has no target; target names are in the listed universe; exposure and turnover recompute from the target and the positions' starts over `equity_at_decision` |
-| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity) |
+| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity); a held position takes every booked growth in order, a `t` step follows the mark of its trade's session, a flat one takes none |
 | `cash_recomputes` | `end = start + legs - trade values + delisted values`; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs the costs leg, and no cost is negative |
 | `equity_recomputes` | positions plus cash equal `equity_end` and, at the start, `equity_at_decision`; the next line's `equity_at_decision` equals `equity_end` |
 | `last_hash_bound` | the last hash (the genesis for an empty journal) equals `last_hash`, when given |
@@ -304,7 +304,7 @@ decision `t_d`, for each member:
   list with `mean_window`), so the look-ahead test compares the selection too.
 - **Info.** The declared look-back is `ceil(max(max_age_days, window_days) * 252 / 365)` sessions, the horizon
   0. It covers the item selection only, not the measure's own reach: `novelty`'s `previous_event` reference
-  or a graph measure's `window_days` read further back. A null that shifts time by the look-back (2b-2) must
+  or a graph measure's `window_days` read further back. A null that shifts time by the look-back (a later version) must
   add that reach. The card names the vector source when the measure reads vectors: the encoder card itself lives in the
   catalog, so it is read in the view (`PointInTimeView.encoder_card`, metadata, not logged) and its hash
   enters the cache key.
