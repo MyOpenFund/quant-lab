@@ -61,6 +61,7 @@ def write_run_dir(folder: Path, res, sheet_path: Path, lines=None) -> Path:
         "sheet": {"sheet_hash": res.sheet_hash},
         "data_fingerprint": {"snapshot_id": res.data_fingerprint},
         "journal": {"last_hash": lines[-1].hash if lines else None},
+        "period": {"root_as_of": res.root_as_of.isoformat()},
     }
     (folder / "result.json").write_text(json.dumps(result), encoding="utf-8")
     shutil.copy(sheet_path, folder / "sheet.yaml")
@@ -257,32 +258,43 @@ def test_sheet_mismatch_refused(rich, tmp_path):
         check_journal(rich["run"], sheet_path=other, with_data=True)
 
 
-def imported_backtest_modules(module: str) -> set[str]:
+def _imports(module: str, source: str) -> list[str]:
+    """The absolute names a module's imports reach (relative imports resolved), submodules included."""
+    package = module.rsplit(".", 1)[0]
+    out = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package.rsplit(".", node.level - 1)[0] if node.level > 1 else package
+                mod = f"{base}.{node.module}" if node.module else base
+            else:
+                mod = node.module or ""
+            out += [mod] + [f"{mod}.{a.name}" for a in node.names]
+        elif isinstance(node, ast.Import):
+            out += [a.name for a in node.names]
+    return out
+
+
+def imported_backtest_modules(module: str, source: str | None = None) -> set[str]:
     """The ``quant_lab.backtest`` modules ``module`` imports, followed through the backtest modules it
-    imports (read from the source, so the package ``__init__`` is never loaded)."""
+    imports (read from the source, so the package ``__init__`` is never loaded; relative imports resolved).
+    ``source`` replaces the module's own text."""
     seen: set[str] = set()
-    todo = [module]
+    todo = [(module, source)]
     while todo:
-        name = todo.pop()
-        path = SRC.parent / Path(*name.split(".")).with_suffix(".py")
-        if not path.exists():
-            path = SRC.parent / Path(*name.split(".")) / "__init__.py"
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            mods = []
-            if isinstance(node, ast.ImportFrom) and node.module:
-                mods = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
-            elif isinstance(node, ast.Import):
-                mods = [a.name for a in node.names]
-            for m in mods:
-                if m.startswith("quant_lab.backtest."):
-                    short = m.split(".")[2]
-                    full = f"quant_lab.backtest.{short}"
-                    exists = (SRC / "backtest" / f"{short}.py").exists() or (
-                        SRC / "backtest" / short
-                    ).is_dir()
-                    if exists and short not in seen:
-                        seen.add(short)
-                        todo.append(full)
+        name, text = todo.pop()
+        if text is None:
+            path = SRC.parent / Path(*name.split(".")).with_suffix(".py")
+            if not path.exists():
+                path = SRC.parent / Path(*name.split(".")) / "__init__.py"
+            text = path.read_text(encoding="utf-8")
+        for m in _imports(name, text):
+            if m.startswith("quant_lab.backtest."):
+                short = m.split(".")[2]
+                exists = (SRC / "backtest" / f"{short}.py").exists() or (SRC / "backtest" / short).is_dir()
+                if exists and short not in seen:
+                    seen.add(short)
+                    todo.append((f"quant_lab.backtest.{short}", None))
     return seen
 
 
@@ -292,6 +304,11 @@ def test_reference_is_independent():
     )
     # the helper sees through a chain: the journal reaches the ledger
     assert "accounting" in imported_backtest_modules("quant_lab.backtest.journal")
+    # and through relative imports
+    rel = "from .instruments import MarkTracker\nfrom . import engine\nfrom ..backtest import execution\n"
+    assert {"instruments", "engine", "execution"} <= imported_backtest_modules(
+        "quant_lab.backtest.reference", rel
+    )
 
 
 # --- adversarial cases ------------------------------------------------------------------------------------------
@@ -556,3 +573,292 @@ def test_with_data_needs_the_sheet_and_the_run_data(rich, tmp_path):
         check_journal(rich["run"], sheet_path=other, with_data=True)
     with pytest.raises(QuantLabError, match="bad_run_dir"):
         check_journal(tmp_path / "nowhere")
+
+
+# --- the bookkeeping ties positions to growths and trades (no data) ---------------------------------------
+
+
+def _plant_trade_before_growth(monkeypatch):
+    """The fill booked before its session's growth (the buyer earns the fill day's return)."""
+    from quant_lab.backtest import accounting
+
+    state = {"ex": None, "stash": []}
+    place0 = execution.DefaultExecutor.place
+    am0 = accounting.Ledger.apply_marks
+    om0 = execution.DefaultExecutor.on_marks
+
+    def place(self, orders, at):
+        state["ex"] = self
+        return place0(self, orders, at)
+
+    def apply_marks(self, batch):
+        ex = state["ex"]
+        if ex is not None and ex._pending:
+            for j, e in enumerate(batch.entities):
+                o = ex._pending.get(e)
+                if o is not None and execution._fills(
+                    batch.known[j], batch.observed[j], batch.sessions[j], o
+                ):
+                    b = self.trade(e, o.units, batch.known[j], batch.sessions[j], None)
+                    del ex._pending[e]
+                    state["stash"].append(execution.TradeRecord(
+                        o.decision, e, o.units, b.value, float(batch.values[j]), b.cost, batch.sessions[j],
+                        o.placed_at, batch.known[j], batch.observed[j]))  # fmt: skip
+        return am0(self, batch)
+
+    def on_marks(self, batch, ledger):
+        out = state["stash"] + om0(self, batch, ledger)
+        state["stash"] = []
+        return out
+
+    monkeypatch.setattr(execution.DefaultExecutor, "place", place)
+    monkeypatch.setattr(accounting.Ledger, "apply_marks", apply_marks)
+    monkeypatch.setattr(execution.DefaultExecutor, "on_marks", on_marks)
+
+
+def test_a_trade_booked_before_its_session_growth_fails(monkeypatch, tmp_path):
+    sheet_path = momentum(rich_world(), tmp_path / "data")
+    _plant_trade_before_growth(monkeypatch)
+    bad = run_sheet(sheet_path)
+    monkeypatch.undo()
+    run = write_run_dir(tmp_path / "run", bad, sheet_path)
+    c = check_journal(run)
+    assert (
+        not c.checks["positions_recompute"].ok
+        and "before the growth" in c.checks["positions_recompute"].detail
+    )
+
+
+def test_a_held_position_skipping_a_growth_fails(rich, tmp_path):
+    """A held position drops a losing growth step; its end and the equity recomputed, the journal rehashed."""
+    lines = [x.model_copy(deep=True) for x in rich["res"].journal]
+    x = lines[-1]
+    e, p = next((e, p) for e, p in sorted(x.positions.items())
+                if p.start > 0 and any(k == "g" and v < 1 for k, v in p.steps))  # fmt: skip
+    j = min((v, j) for j, (k, v) in enumerate(p.steps) if k == "g")[1]
+    steps = p.steps[:j] + p.steps[j + 1 :]
+    v = p.start
+    for k, val in steps:
+        v = v * val if k == "g" else v + val
+    x.positions = {**x.positions, e: p.model_copy(update={"steps": steps, "end": v})}
+    x.equity_end = x.equity_end + (v - p.end)
+    run = write_run_dir(tmp_path / "run", rich["res"], rich["sheet_path"], lines=rehash(lines))
+    c = check_journal(run)
+    assert c.checks["equity_recomputes"].ok and c.checks["chain"].ok
+    assert not c.checks["positions_recompute"].ok and not c.ok
+
+
+# --- the first tradable session, staleness and delisting, re-derived ----------------------------------------
+
+
+def _late_world() -> World:
+    """Every close known and observed one hour after the close."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for e in ("A", "B"):
+        for i, d in enumerate(HIST):
+            k = close_at(d) + timedelta(hours=1)
+            w.price(e, d, 100.0 + (1.0 if e == "A" else 0.5) * i, known=k, observed=k)
+    return w
+
+
+def test_reference_catches_a_same_session_fill_from_a_broken_availability_rule(monkeypatch, tmp_path):
+    """The shared availability rule broken during the run and the check: a cutoff compared with ``>`` (a
+    16:00 decision trades its own session) and an ignored lag. The reference derives the first tradable
+    session itself."""
+    from quant_lab.pit.availability import AvailabilityRule
+
+    def cutoff_gt(self, known_at):
+        cal = TradingCalendar(self.calendar)
+        local = known_at.astimezone(cal.tz)
+        day = local.date()
+        if not cal.is_session(day) or local.time() > self.cutoff_local:
+            day = cal.next_session(day)
+        for _ in range(self.lag_sessions):
+            day = cal.next_session(day)
+        return day
+
+    orig = AvailabilityRule.first_tradable_session
+
+    def no_lag(self, known_at):
+        return orig(AvailabilityRule(self.calendar, self.cutoff_local, 0), known_at)
+
+    lagged = _early_world()
+    for r in lagged.rows:
+        r["observed_at"] = r["known_at"]
+    cases = [
+        ("cutoff", _late_world(), {}),
+        ("lag", lagged, {"execution": {"availability": {"lag_sessions": 2}}}),
+    ]
+    for name, w, over in cases:
+        path = constant(w, tmp_path / name, **over)
+        clean = run_sheet(path)
+        assert check_journal(
+            write_run_dir(tmp_path / f"{name}-ok", clean, path), sheet_path=path, with_data=True
+        ).ok
+        monkeypatch.setattr(
+            AvailabilityRule, "first_tradable_session", cutoff_gt if name == "cutoff" else no_lag
+        )
+        bad = run_sheet(path)
+        assert [t.session for t in bad.journal[0].trades] != [t.session for t in clean.journal[0].trades]
+        c = check_journal(write_run_dir(tmp_path / f"{name}-bad", bad, path), sheet_path=path, with_data=True)
+        monkeypatch.undo()
+        assert not c.checks["fills_rederived"].ok, name
+
+
+def _never_stale(monkeypatch):
+    from quant_lab.backtest.universe import DelistingPolicy
+
+    monkeypatch.setattr(
+        DelistingPolicy, "stale_mask", lambda self, cal, marks, session: np.zeros(marks.shape, bool)
+    )
+
+
+def test_reference_catches_a_missed_delisting(monkeypatch, rich, tmp_path):
+    _never_stale(monkeypatch)
+    bad = run_sheet(rich["sheet_path"])
+    monkeypatch.undo()
+    assert bad.counters.get("delistings", 0) == 0
+    run = write_run_dir(tmp_path / "run", bad, rich["sheet_path"])
+    c = check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+    assert not c.checks["delistings_rederived"].ok and "'D'" in c.checks["delistings_rederived"].detail
+
+
+def test_a_wrong_exit_return_fails(monkeypatch, rich, tmp_path):
+    from quant_lab.backtest.universe import DelistingPolicy
+
+    monkeypatch.setattr(DelistingPolicy, "exit_return", lambda self, value: 0.30)
+    bad = run_sheet(rich["sheet_path"])
+    monkeypatch.undo()
+    run = write_run_dir(tmp_path / "run", bad, rich["sheet_path"])
+    c = check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+    assert not c.checks["delistings_rederived"].ok and "exit" in c.checks["delistings_rederived"].detail
+
+
+def _gap_world():
+    """A misses three sessions after a Tuesday decision: with ``stale_sessions: 2`` its order goes stale."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    tue = next(d for d in DAYS if d.weekday() == 1 and d > date(2024, 1, 8))
+    gap = [CAL.next_session(tue)]
+    gap += [CAL.next_session(gap[-1])]
+    gap += [CAL.next_session(gap[-1])]
+    for e in ("A", "B"):
+        for i, d in enumerate(HIST):
+            if not (e == "A" and d in gap):
+                w.price(e, d, 100.0 + (1.0 if e == "A" else 0.5) * i)
+    return w, tue
+
+
+def test_a_fill_on_an_order_that_went_stale_fails(monkeypatch, tmp_path):
+    """A's order is cancelled as stale in the clean run; with staleness turned off in the engine it fills when
+    A prints again, and the reference refuses that fill."""
+    w, tue = _gap_world()
+    over = {"universe": {"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 2}}}
+    path = constant(w, tmp_path / "data", **over)
+    clean = run_sheet(path)
+    assert check_journal(write_run_dir(tmp_path / "ok", clean, path), sheet_path=path, with_data=True).ok
+    line = next(x for x in clean.journal if x.t_d.date() == tue)
+    _never_stale(monkeypatch)
+    bad = run_sheet(path)
+    monkeypatch.undo()
+    bad_line = next(x for x in bad.journal if x.t_d.date() == tue)
+    assert len(bad_line.trades) > len(line.trades)
+    c = check_journal(write_run_dir(tmp_path / "bad", bad, path), sheet_path=path, with_data=True)
+    assert not c.checks["fills_rederived"].ok and "stale" in c.checks["fills_rederived"].detail
+
+
+def test_a_stale_cancellation_of_a_live_name_fails(rich, tmp_path):
+    lines = [x.model_copy(deep=True) for x in rich["res"].journal]
+    i = next(i for i, x in enumerate(lines[:-1]) if x.trades)
+    t = lines[i].trades[0]
+    lines[i].trades = lines[i].trades[1:]
+    lines[i].cancelled = [*lines[i].cancelled, CancelLine(entity=t.entity, reason="stale", at=t.fill_at)]
+    run = write_run_dir(tmp_path / "run", rich["res"], rich["sheet_path"], lines=rehash(lines))
+    c = check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+    assert not c.checks["fills_rederived"].ok and "not stale" in c.checks["fills_rederived"].detail
+
+
+# --- the schedule, the bound hash, cut runs ------------------------------------------------------------------
+
+
+def test_decisions_off_the_schedule_fail_with_data(monkeypatch, rich, tmp_path):
+    from quant_lab.backtest import engine, schedule
+
+    ds0 = engine.decision_schedule
+
+    def shifted(sheet):
+        out = ds0(sheet)
+        return tuple(schedule.Decision(d.index, CAL.next_session(d.session),
+                                       close_at(CAL.next_session(d.session))) for d in out[:-1])  # fmt: skip
+
+    monkeypatch.setattr(engine, "decision_schedule", shifted)
+    bad = run_sheet(rich["sheet_path"])
+    monkeypatch.undo()
+    run = write_run_dir(tmp_path / "run", bad, rich["sheet_path"])
+    c = check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+    assert not c.checks["decisions_on_schedule"].ok
+    clean = check_journal(rich["run"], sheet_path=rich["sheet_path"], with_data=True)
+    assert clean.checks["decisions_on_schedule"].ok
+
+
+def test_a_null_last_hash_does_not_unbind_the_journal(rich, tmp_path):
+    run = tmp_path / "run"
+    shutil.copytree(rich["run"], run)
+    r = json.loads((run / "result.json").read_text())
+    (run / "result.json").write_text(json.dumps(dict(r, journal={"last_hash": None})))
+    lines = (run / "journal.jsonl").read_text().splitlines()
+    (run / "journal.jsonl").write_text("\n".join(lines[:4]) + "\n")
+    c = check_journal(run)
+    assert not c.checks["last_hash_bound"].ok and not c.ok
+    (run / "journal.jsonl").write_text("")
+    assert check_journal(run).checks["last_hash_bound"].ok
+
+
+@pytest.mark.parametrize("cut", ["stop_after", "stop_at"])
+def test_a_run_cut_by_stop_after_checks_with_data(rich, tmp_path, cut):
+    from quant_lab.backtest.engine import RunOptions
+    from quant_lab.backtest.schedule import decision_schedule
+
+    sheet = rich["sheet"]
+    dec = decision_schedule(sheet)
+    opts = (
+        RunOptions(stop_after=5) if cut == "stop_after" else RunOptions(stop_at=dec[5].at + timedelta(days=2))
+    )
+    res = run_backtest(sheet, rich["catalog"], options=opts)
+    run = write_run_dir(tmp_path / "run", res, rich["sheet_path"])
+    c = check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+    assert c.n_lines == 6
+
+
+# --- run directory reading ------------------------------------------------------------------------------------
+
+
+def test_a_journal_that_is_not_utf8_is_a_bad_run_dir(rich, tmp_path):
+    run = tmp_path / "run"
+    shutil.copytree(rich["run"], run)
+    (run / "journal.jsonl").write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(QuantLabError, match="bad_run_dir"):
+        check_journal(run)
+
+
+def test_a_sheet_copy_checks_with_a_data_dir(rich):
+    """The run directory's copy of the sheet resolves its data against ``data_dir`` (by default its own
+    folder, where the data is not)."""
+    run = rich["run"]
+    with pytest.raises(QuantLabError, match="source_not_found"):
+        check_journal(run, sheet_path=run / "sheet.yaml", with_data=True)
+    c = check_journal(run, sheet_path=run / "sheet.yaml", data_dir=rich["sheet_path"].parent, with_data=True)
+    assert c.ok
+
+
+def test_a_prebuilt_reference_path_is_reused(rich):
+    from quant_lab.backtest.reference import ReferencePath
+
+    path = ReferencePath(rich["catalog"], rich["sheet"])
+    line = rich["res"].journal[2]
+    got = reference_growths(rich["catalog"], rich["sheet"], line, path=path)
+    assert got == reference_growths(rich["catalog"], rich["sheet"], line)
+    t = next(t for x in rich["res"].journal for t in x.trades)
+    assert reference_fill(rich["catalog"], rich["sheet"], t, path=path) == reference_fill(
+        rich["catalog"], rich["sheet"], t
+    )

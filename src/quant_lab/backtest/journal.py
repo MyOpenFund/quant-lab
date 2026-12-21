@@ -16,15 +16,16 @@ strictly, on construction, on assignment and on read (no numeric strings, no flo
 
 ``check_journal_lines`` re-derives the bookkeeping from the lines alone: the chain, monotone decisions, reads
 before the decision, the universe and prediction summaries, fills after their decisions, weights that
-reconcile (with exposure and turnover), positions, cash and equity that recompute, and the last hash bound
+reconcile (with exposure and turnover), positions (tied to the line's growths and trades), cash and equity
+that recompute, and the last hash bound
 into the result. It reads no data, so it certifies bookkeeping, not the absence of look-ahead; the cash legs
 (interest, borrow, financing, late entries), a correction's P&L and a trade's ``units x price`` need the data
 and are not re-derived.
 
-``check_journal(run_dir, sheet_path=, with_data=)`` checks a run directory (``journal.jsonl`` and the hashes
-bound in ``result.json``); with the data it rebuilds the sheet's catalog and re-derives every growth and fill
-through the independent reference path (``quant_lab.backtest.reference``), and checks every decision's
-observation clocks.
+``check_journal(run_dir, sheet_path=, data_dir=, with_data=)`` checks a run directory (``journal.jsonl`` and
+what ``result.json`` binds); with the data it rebuilds the sheet's catalog and re-derives the schedule, every
+growth, fill, stale cancellation and delisting through the independent reference path
+(``quant_lab.backtest.reference``), and checks every decision's observation clocks.
 """
 
 from __future__ import annotations
@@ -463,6 +464,48 @@ def _is_subsequence(part: Sequence[float], whole: Sequence[float]) -> bool:
     return all(any(x == y for y in it) for x in part)
 
 
+def tie_steps(x: JournalLine, e: str) -> tuple[str | None, list[tuple[str, float, Any]]]:
+    """Walk position ``e`` of line ``x`` against the line's own growths and trades: a held position takes every
+    booked growth of the entity, in order; a flat one takes none; a ``t`` step comes right after the mark of its
+    trade's session (the fill books after that session's growth), one per trade. Returns the first failure (or
+    None) and the steps, each with its mark session (``g``), its trade (``t``) or None (``c``, ``d``)."""
+    p = x.positions[e]
+    marks = list(x.growths.get(e, ()))
+    trades = [t for t in x.trades if t.entity == e and t.value != 0.0]
+    ptr, v, out = 0, p.start, []
+    for kind, val in p.steps:
+        if kind == "g":
+            if v == 0.0:
+                return f"{e!r} takes a growth while flat", out
+            if ptr >= len(marks) or marks[ptr][1] != val:
+                return f"{e!r} has a growth step that is not its next booked growth", out
+            out.append((kind, val, marks[ptr][0]))
+            ptr += 1
+            v *= val
+        elif kind == "t":
+            if not trades:
+                return f"{e!r} has a trade step without a trade", out
+            t = trades.pop(0)
+            while ptr < len(marks) and marks[ptr][0] <= t.session:
+                if v != 0.0 and marks[ptr][0] != t.session:
+                    return f"{e!r} is held through {marks[ptr][0]} without its growth", out
+                if v != 0.0:
+                    return f"{e!r} trades at {t.session} before the growth of that session", out
+                ptr += 1
+            if ptr == 0 or marks[ptr - 1][0] != t.session:
+                return f"{e!r} trades at {t.session} with no mark of that session before it", out
+            out.append((kind, val, t))
+            v += val
+        else:
+            out.append((kind, val, None))
+            v = 0.0 if kind == "d" else v + val
+    if trades:
+        return f"{e!r} has a trade without its trade step", out
+    if v != 0.0 and ptr < len(marks):
+        return f"{e!r} is held through {marks[ptr][0]} without its growth", out
+    return None, out
+
+
 def check_journal_lines(
     lines: Sequence[JournalLine], *, last_hash: str | None = None, genesis: str | None = None
 ) -> JournalCheck:
@@ -615,6 +658,10 @@ def check_journal_lines(
             g = [r for kind, r in p.steps if kind == "g"]
             if g and not _is_subsequence(g, [r for _, r in x.growths.get(e, ())]):
                 pos.add(i, f"{e!r} has growth steps that are not among its booked growths")
+            else:
+                problem, _ = tie_steps(x, e)
+                if problem is not None:
+                    pos.add(i, problem)
             if before is not None:
                 was = before.positions.get(e)
                 if not _close(p.start, was.end if was is not None else 0.0, p.start):
@@ -681,7 +728,8 @@ def check_journal_lines(
 
 RUN_JOURNAL = "journal.jsonl"
 RUN_RESULT = "result.json"
-DATA_CHECKS = ("growths_rederived", "fills_rederived", "max_known_at_le_decision")
+DATA_CHECKS = ("decisions_on_schedule", "growths_rederived", "fills_rederived", "delistings_rederived",
+               "max_known_at_le_decision")  # fmt: skip
 
 
 class _RunFiles(BaseModel):
@@ -689,12 +737,14 @@ class _RunFiles(BaseModel):
     sheet_hash: str
     data_fingerprint: str
     last_hash: str | None
+    root_as_of: datetime | None
 
 
 def _read_run_dir(run_dir: str | Path) -> _RunFiles:
     """The journal and, from ``result.json``, the sheet hash (``sheet.sheet_hash``), the data fingerprint
-    (``data_fingerprint``, a snapshot id or ``{snapshot_id, ...}``) and the bound last hash
-    (``journal.last_hash``). A missing or unreadable file is ``[bad_run_dir]``."""
+    (``data_fingerprint``, a snapshot id or ``{snapshot_id, ...}``), the bound last hash (``journal.last_hash``)
+    and the run's root instant (``period.root_as_of``, when given). A missing or unreadable file is
+    ``[bad_run_dir]``."""
     d = Path(run_dir)
     journal, result = d / RUN_JOURNAL, d / RUN_RESULT
     if not journal.is_file() or not result.is_file():
@@ -703,69 +753,106 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
         r = json.loads(result.read_text(encoding="utf-8"))
         fp = r["data_fingerprint"]
         fp = fp["snapshot_id"] if isinstance(fp, Mapping) else fp
+        root = (r.get("period") or {}).get("root_as_of")
         files = _RunFiles(
             lines=[],
             sheet_hash=r["sheet"]["sheet_hash"],
             data_fingerprint=fp,
             last_hash=r["journal"]["last_hash"],
+            root_as_of=datetime.fromisoformat(root) if root is not None else None,
         )
-    except (ValueError, KeyError, TypeError, ValidationError) as e:
+    except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as e:
         raise QuantLabError("bad_run_dir", f"{RUN_RESULT}: {type(e).__name__} {e}") from None
-    files.lines = read_journal(journal)
+    try:
+        files.lines = read_journal(journal)
+    except UnicodeDecodeError as e:
+        raise QuantLabError("bad_run_dir", f"{RUN_JOURNAL} is not UTF-8: {e.reason}") from None
     return files
 
 
 def check_journal(
-    run_dir: str | Path, *, sheet_path: str | Path | None = None, with_data: bool = False
+    run_dir: str | Path,
+    *,
+    sheet_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    with_data: bool = False,
 ) -> JournalCheck:
     """Check a run directory's journal: ``check_journal_lines`` with the genesis and the last hash bound in
-    ``result.json``; ``with_data`` also re-derives the growths and the fills from the catalog through the
-    reference path (``quant_lab.backtest.reference``) and checks every decision's observation clocks.
+    ``result.json`` (a null last hash binds an empty journal only); ``with_data`` also re-derives the schedule,
+    the growths, the fills and the delistings from the catalog through the reference path
+    (``quant_lab.backtest.reference``) and checks every decision's observation clocks.
 
     With data, ``sheet_path`` is required (``[sheet_required]``), its hash must be the run's
-    (``[sheet_mismatch]``), and the catalog it builds (relative paths against its folder) must have the run's
-    data fingerprint (``[data_mismatch]``)."""
+    (``[sheet_mismatch]``), and the catalog it builds must have the run's data fingerprint
+    (``[data_mismatch]``). Relative data paths resolve against ``data_dir``, by default the sheet's folder."""
     run = _read_run_dir(run_dir)
     genesis = journal_genesis(run.sheet_hash, run.data_fingerprint)
-    base = check_journal_lines(run.lines, last_hash=run.last_hash, genesis=genesis)
-    if not with_data:
-        return base
-    if sheet_path is None:
-        raise QuantLabError("sheet_required", "the check with data needs the run's sheet: give sheet_path")
-    from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet, sheet_hash
-    from quant_lab.data.snapshot import catalog_fingerprint
-
-    sheet = load_sheet(sheet_path)
-    got = sheet_hash(sheet)
-    if got != run.sheet_hash:
-        raise QuantLabError(
-            "sheet_mismatch",
-            f"the sheet's hash {got[:12]} is not the run's {run.sheet_hash[:12]}: give the run's sheet",
+    bound = run.last_hash if run.last_hash is not None else genesis
+    base = check_journal_lines(run.lines, last_hash=bound, genesis=genesis)
+    checks = dict(base.checks)
+    if run.last_hash is None and run.lines:
+        checks["last_hash_bound"] = CheckItem(
+            ok=False, detail=f"{RUN_RESULT} binds no last hash, the journal has {len(run.lines)} line(s)"
         )
-    catalog = build_sheet_catalog(sheet, Path(sheet_path).parent)
-    fp = catalog_fingerprint(catalog)
-    if fp != run.data_fingerprint:
-        raise QuantLabError(
-            "data_mismatch", f"the sheet's data has fingerprint {fp[:12]}, the run's is {run.data_fingerprint[:12]}: "
-            "the check re-derives the run on its own data",
-        )  # fmt: skip
-    checks = dict(base.checks) | _data_checks(run.lines, catalog, sheet)
+    if with_data:
+        if sheet_path is None:
+            raise QuantLabError(
+                "sheet_required", "the check with data needs the run's sheet: give sheet_path"
+            )
+        from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet, sheet_hash
+        from quant_lab.data.snapshot import catalog_fingerprint
+
+        sheet = load_sheet(sheet_path)
+        got = sheet_hash(sheet)
+        if got != run.sheet_hash:
+            raise QuantLabError(
+                "sheet_mismatch",
+                f"the sheet's hash {got[:12]} is not the run's {run.sheet_hash[:12]}: give the run's sheet",
+            )
+        base_dir = Path(data_dir) if data_dir is not None else Path(sheet_path).parent
+        catalog = build_sheet_catalog(sheet, base_dir)
+        fp = catalog_fingerprint(catalog)
+        if fp != run.data_fingerprint:
+            raise QuantLabError(
+                "data_mismatch", f"the sheet's data has fingerprint {fp[:12]}, the run's is "
+                f"{run.data_fingerprint[:12]}: the check re-derives the run on its own data",
+            )  # fmt: skip
+        root = run.root_as_of if run.root_as_of is not None else sheet.period.as_of
+        checks |= _data_checks(run.lines, catalog, sheet, root)
     return JournalCheck(
         ok=all(c.ok for c in checks.values()), checks=checks, n_lines=base.n_lines, last_hash=base.last_hash
     )
 
 
-def _data_checks(lines: Sequence[JournalLine], catalog, sheet) -> dict[str, CheckItem]:
-    """The checks with data (``DATA_CHECKS``) of journal lines, against the reference path."""
+def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -> dict[str, CheckItem]:
+    """The checks with data (``DATA_CHECKS``) of journal lines, against the reference path at ``root``."""
     from quant_lab.backtest.reference import ReferencePath, growths_close
+    from quant_lab.backtest.schedule import decision_schedule
 
-    ref = ReferencePath(catalog, sheet)
+    ref = ReferencePath(catalog, sheet, root)
     f = {n: _Fails() for n in DATA_CHECKS}
     sources = set(sheet.sources)
+    # the schedule
+    decisions = [d for d in decision_schedule(sheet) if d.at <= root]
+    if len(lines) != len(decisions):
+        f["decisions_on_schedule"].add(
+            len(lines) - 1 if lines else 0, f"{len(lines)} line(s), the schedule has {len(decisions)} decision(s) "
+            f"up to the run's root {root.isoformat()}",
+        )  # fmt: skip
+    for i, (x, d) in enumerate(zip(lines, decisions, strict=False)):
+        if x.decision_id != d.index or x.t_d != d.at:
+            f["decisions_on_schedule"].add(
+                i,
+                f"decision {x.decision_id} at {x.t_d.isoformat()}, the schedule's {d.index} is at {d.at.isoformat()}",
+            )
+    long_r = sheet.universe.delisting.delisting_return.long
+    short_r = sheet.universe.delisting.delisting_return.short
+    provisional: dict[str, list] = {}  # entity -> [exit value, exit return, delisting close]
     for i, x in enumerate(lines):
-        until = lines[i + 1].t_d if i + 1 < len(lines) else sheet.period.as_of
+        lo = x.t_d
+        hi = lines[i + 1].t_d if i + 1 < len(lines) else root
         # growths
-        want = ref.growths(x.t_d, until)
+        want = ref.growths(lo, hi)
         for e in sorted(set(want) | set(x.growths)):
             got, exp = x.growths.get(e, []), want.get(e, [])
             if [s for s, _ in got] != [s for s, _ in exp]:
@@ -777,24 +864,103 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet) -> dict[str, Chec
             for (s, g), (_, r) in zip(got, exp, strict=True):
                 if not growths_close(g, r):
                     f["growths_rederived"].add(i, f"{e!r} at {s}: growth {g!r}, the reference {r!r}")
-        # fills
+        # fills and cancellations, against the reference fill and staleness
+        fills = f["fills_rederived"]
         for t in x.trades:
             fill = ref.fill(t.entity, t.decision_at)
             booked = (t.session, t.fill_at, t.observed_at, t.price)
             if fill is None or tuple(fill) != booked:
-                f["fills_rederived"].add(
+                fills.add(
                     i, f"trade on {t.entity!r} fills at {t.session} ({t.fill_at.isoformat()}, price {t.price!r}), the "
                     + ("reference finds no fill" if fill is None else
                        f"reference at {fill.session} ({fill.fill_at.isoformat()}, price {fill.price!r})"),
                 )  # fmt: skip
+            stale = [c for c in ref.stale_closes(t.entity, t.decision_at, t.fill_at) if c < t.fill_at]
+            if stale:
+                fills.add(i, f"trade on {t.entity!r} fills at {t.fill_at.isoformat()}, after its order went stale "
+                             f"at {stale[0].isoformat()}")  # fmt: skip
         for c in x.cancelled:
-            if c.reason in ("unfilled", "end_of_run"):
-                fill = ref.fill(c.entity, x.t_d)
-                if fill is not None and fill.fill_at <= c.at:
-                    f["fills_rederived"].add(
-                        i, f"order on {c.entity!r} cancelled ({c.reason}) at {c.at.isoformat()}, the reference fills "
-                        f"it at {fill.session} ({fill.fill_at.isoformat()})",
-                    )  # fmt: skip
+            stale = ref.stale_closes(c.entity, x.t_d, c.at)
+            if c.reason == "stale":
+                if c.at not in stale:
+                    fills.add(i, f"order on {c.entity!r} cancelled stale at {c.at.isoformat()}, the entity is not "
+                                 "stale then")  # fmt: skip
+                continue
+            fill = ref.fill(c.entity, x.t_d)
+            if fill is not None and fill.fill_at <= c.at and not (stale and stale[0] < fill.fill_at):
+                fills.add(
+                    i, f"order on {c.entity!r} cancelled ({c.reason}) at {c.at.isoformat()}, the reference fills "
+                    f"it at {fill.session} ({fill.fill_at.isoformat()})",
+                )  # fmt: skip
+            elif stale:
+                fills.add(i, f"order on {c.entity!r} cancelled ({c.reason}) at {c.at.isoformat()}, it went stale "
+                             f"at {stale[0].isoformat()}")  # fmt: skip
+        # delistings: a held stale entity is closed at its first stale close, at its exit value
+        dl = f["delistings_rederived"]
+        exit_leg, reversal_leg, terms = 0.0, 0.0, []
+        for e in sorted(x.positions):
+            problem, steps = tie_steps(x, e)
+            if problem is not None:
+                continue  # positions_recompute names it
+            v, cursor = x.positions[e].start, lo
+            closes = ref.stale_closes(e, lo, hi)
+
+            for kind, val, what in steps:
+                if kind in ("g", "t"):
+                    at = what.fill_at if kind == "t" else _known_at(ref, e, what, lo, hi)
+                    if (
+                        v != 0.0
+                        and at is not None
+                        and (c := _first_close(closes, cursor, at, inclusive=False)) is not None
+                    ):
+                        dl.add(i, f"{e!r} is held when it goes stale at {c.isoformat()} and is not delisted")
+                        break
+                    v = v * val if kind == "g" else v + val
+                    cursor = at if at is not None else cursor
+                elif kind == "d":
+                    c = _first_close(closes, cursor, hi, inclusive=True)
+                    if c is None:
+                        dl.add(i, f"{e!r} is delisted while it is not stale")
+                        break
+                    xr = long_r if val > 0 else short_r
+                    exit_leg += val * xr
+                    terms.append(val * xr)
+                    provisional[e] = [val, xr, c]
+                    v, cursor = 0.0, c
+                else:
+                    v += val
+            else:
+                if v != 0.0 and (c := _first_close(closes, cursor, hi, inclusive=True)) is not None:
+                    dl.add(i, f"{e!r} is held when it goes stale at {c.isoformat()} and is not delisted")
+        for e in sorted(provisional):
+            v_exit, xr, at = provisional[e]
+            resume = next(iter(ref.marks_in(e, at, root)), None)
+            if ref.kind(e) != "return":  # a correction of the stale mark scales the exit
+                m = ref.mark_at(e, at)
+                last = None
+                for k, val in ref.versions(e, m):
+                    if k <= at:
+                        last = val
+                        continue
+                    if resume is not None and k > resume.known_at:
+                        break
+                    if lo < k <= hi and last is not None and val != last:
+                        amount = v_exit * (val / last - 1.0) * (1.0 + xr)
+                        exit_leg += amount
+                        terms.append(amount)
+                        v_exit *= val / last
+                    last = val
+                provisional[e][0] = v_exit
+            if resume is not None and lo < resume.known_at <= hi:
+                amount = v_exit * resume.growth - v_exit * (1.0 + xr)
+                reversal_leg += amount
+                terms.append(amount)
+                del provisional[e]
+        scale = math.fsum(abs(t) for t in terms)
+        for leg, want_leg in (("delisting", exit_leg), ("reversals", reversal_leg)):
+            have = x.cash.legs.get(leg, 0.0)
+            if not _close(have, want_leg, scale):
+                dl.add(i, f"the {leg} leg is {have!r}, the reference exit values give {want_leg!r}")
         # observation clocks
         for src, t in sorted(x.max_known_at.items()):
             if src not in sources:
@@ -804,3 +970,19 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet) -> dict[str, Chec
                     i, f"source {src!r} read {t.isoformat()}, after the decision"
                 )
     return {n: f[n].item() for n in DATA_CHECKS}
+
+
+def _first_close(closes: Sequence[datetime], cursor: datetime, until: datetime, *, inclusive: bool):
+    """The first close in ``[cursor, until)`` (``[cursor, until]`` when inclusive), or None."""
+    for c in closes:
+        if c >= cursor and (c <= until if inclusive else c < until):
+            return c
+    return None
+
+
+def _known_at(ref, e: str, session, lo: datetime, hi: datetime) -> datetime | None:
+    """The ``known_at`` of the reference mark of ``e`` at ``session`` booked in ``(lo, hi]``."""
+    for m in ref.marks_in(e, lo, hi):
+        if m.session == session:
+            return m.known_at
+    return None

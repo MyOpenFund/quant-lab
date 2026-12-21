@@ -202,24 +202,37 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
 
 ### The check with data
 
-`check_journal(run_dir, *, sheet_path=None, with_data=False)` checks a run directory: it reads
+`check_journal(run_dir, *, sheet_path=None, data_dir=None, with_data=False)` checks a run directory: it reads
 `journal.jsonl` and, from `result.json`, the sheet hash (`sheet.sheet_hash`), the data fingerprint
-(`data_fingerprint`) and the bound last hash (`journal.last_hash`), and runs `check_journal_lines` with the
-genesis and the last hash (`[bad_run_dir]` when a file is missing or unreadable). With `with_data=True` it
-needs the run's sheet (`[sheet_required]`; a sheet whose hash is not the run's is `[sheet_mismatch]`), builds
-its catalog against the sheet's folder (data with another fingerprint is `[data_mismatch]`) and adds three
+(`data_fingerprint`), the bound last hash (`journal.last_hash`) and the run's root instant
+(`period.root_as_of`; `period.as_of` when absent), and runs `check_journal_lines` with the genesis and the last
+hash. A null last hash binds an empty journal only (the genesis); with lines it fails `last_hash_bound`. A
+missing, unreadable or non-UTF-8 file is `[bad_run_dir]`.
+
+`positions_recompute` (without data) also ties each position to its own line: a held position takes every
+growth the line books for its entity, in order, and a flat one takes none; a trade step comes right after the
+mark of its trade's session (the fill books after that session's growth), one step per trade.
+
+With `with_data=True` it needs the run's sheet (`[sheet_required]`; a sheet whose hash is not the run's is
+`[sheet_mismatch]`). It builds the sheet's catalog with relative data paths resolved against `data_dir`, by
+default the sheet's own folder (so a copy of the sheet elsewhere, such as in the run directory, needs
+`data_dir`; the run directory's `sheet.yaml` has no source configs and cannot build a catalog); data with
+another fingerprint is `[data_mismatch]`. It builds one reference path at the run's root and adds five
 checks:
 
 | Check | What it requires |
 |---|---|
-| `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, `period.as_of` after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
-| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly; an order cancelled `unfilled` or `end_of_run` has no reference fill at or before its cancellation |
+| `decisions_on_schedule` | the lines are the sheet's schedule up to the run's root: as many lines as decisions at or before it, each with its decision's index and instant |
+| `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
+| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it |
+| `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
 | `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
 
 **The reference path** (`quant_lab.backtest.reference`) is a second, deliberately naive reading of the
-rules, written from their text and not from the engine's code, so that it can disagree with the engine. It
-imports none of the instruments, ledger, executor or engine modules (a test asserts it) and reads every row
-the root view (`period.as_of`) can see through `PointInTimeView.series`:
+rules, written from their text and not from the engine's code, so that it can disagree with the engine. Of
+the backtest modules it imports only the decision schedule: none of the instruments, ledger, executor or
+engine modules (a test asserts it, relative imports included), nor the availability rule. It reads every row
+the root view can see through `PointInTimeView.series`:
 
 - rows of each class's series for the entities it admits, dated on or before the period's last session; a
   non-session row is dropped (`non_session_rows: drop`) or refused (`[not_a_session]`); a re-based price or
@@ -229,16 +242,27 @@ the root view (`period.as_of`) can see through `PointInTimeView.series`:
   first price is the first mark, a price for a newer session is a new mark whose growth uses the latest
   values known at its `known_at`; a print for the mark's session or an older one moves no mark;
 - `price` growth from `m` to `s`: one share at `m` walked through the ex-dates in `(m, s]` (a split multiplies
-  the shares, a dividend adds cash per share then, or per share at `m` with `dividend_basis: pre_split`, cash
-  reinvested at the ex-date close when that close is known, else held to `s`), `(shares x raw(s) + cash) /
-  raw(m)`; `index` `level(s)/level(m)`; `return` `1 + r(s)`;
-- a fill is the first mark known after `t_d`, on or after `AvailabilityRule.first_tradable_session(t_d)`,
-  observed after `t_d`, at its `known_at`; its price is the raw close, the level or the synthetic level of a
-  `return` instrument (1 at the first mark, times every growth since).
+  the shares, a dividend adds cash per share then, or per share at `m` with `dividend_basis: pre_split`, the
+  cash held to `s`), `(shares x raw(s) + cash) / raw(m)`; reinvesting at an ex-date close inside the gap
+  never applies, since a close known after `m` would itself be the mark; `index` `level(s)/level(m)`;
+  `return` `1 + r(s)`;
+- the first tradable session of `t_d`: the first session whose close and whose cutoff (`cutoff_local` that
+  day) are after `t_d`, then `lag_sessions` sessions later;
+- a fill is the first mark known after `t_d`, on or after that session, observed after `t_d`, at its
+  `known_at`; its price is the raw close, the level or the synthetic level of a `return` instrument (1 at the
+  first mark, times every growth since);
+- at a period session's close (up to the root), an entity is stale when at least `stale_sessions` sessions
+  lie strictly between its mark (the newest known at that close) and the session.
 
-`reference_growths(catalog, sheet, line)` and `reference_fill(catalog, sheet, trade)` expose it for one line
-or one trade. The check re-derives growths and fills, not the cash legs, a correction's P&L or a trade's
-value.
+`ReferencePath(catalog, sheet, root)` builds it once; `reference_growths(catalog, sheet, line)` and
+`reference_fill(catalog, sheet, trade)` take a prebuilt one as `path=`.
+
+The reference shares semantics with the engine, not code: the calendar's sessions and closes
+(`TradingCalendar`), the view's visibility (`known_at <= as_of`), the sheet's defaults and the decision
+schedule. A bug there reaches both. What stays unverified with the data: the cash legs other than delisting
+and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order sizing (units,
+the target, `equity_at_decision`), a trade's value against its units and price, and the cancellation of an
+order that the journal does not list (orders are not journaled).
 
 ## Booking notes
 
@@ -504,6 +528,10 @@ used by the backtest commands.
 | reference fills | session, fill instant, `observed_at` and price equal, exactly | `journal.check_journal` | [OURS] |
 | check with data on other data | refused (`[data_mismatch]`): the catalog the sheet builds must carry the run's data fingerprint | `journal.check_journal` | [OURS] |
 | unfilled orders re-derived | an `unfilled` or `end_of_run` cancellation fails when the reference fills the order at or before it | `journal.check_journal` | [OURS] |
+| reference staleness | at least `stale_sessions` sessions strictly between the mark known at a close and that close's session | `reference.ReferencePath.stale_closes` | `stale_sessions` from the sheet; the open interval [OURS], as the engine's register row |
+| reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, for a late decision's first tradable session | `reference.SESSION_MARGIN_DAYS` | [OURS] |
+| delisting legs re-derived | within `1e-10` times the sum of the absolute exit, correction and reversal terms | `journal.check_journal` | [OURS] |
+| null last hash | binds an empty journal only (the genesis) | `journal.check_journal` | [OURS] |
 | reference re-base detection | the median of one instant's ratios; at least `rebase_min_sessions` ratios within `rebase_tolerance` of it, the median off 1 by more | `reference.ReferencePath` | thresholds from the spec; the median rule [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |

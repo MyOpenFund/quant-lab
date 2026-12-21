@@ -34,6 +34,9 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   journal checked with its genesis and bound last hash and, with the run's sheet and data, every growth and
   fill re-derived through an independent reference path (`growths_rederived` within 1e-10,
   `fills_rederived` exact, `max_known_at_le_decision`).
+- **Journal check with data, stronger.** Positions tied to their growths and trades without data; with data,
+  the schedule, the first tradable session, staleness and delistings re-derived, cut runs checked at their
+  root, a null last hash binding only an empty journal, and `data_dir` for a sheet copy.
 - **Look-ahead test** (`lookahead_test`, `stratified_cuts`, `LookaheadReport`, `LookaheadFailure`): on by
   default (`evaluation.lookahead_check`, `RunOptions.lookahead`), at `k` cuts (3) stratified over the
   informative decisions plus any extra ones, the engine reruns up to the cut on the catalog truncated there
