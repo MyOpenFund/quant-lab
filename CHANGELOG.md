@@ -113,6 +113,15 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   the stale check would book the delisting return), `[benchmark_never_held]`, `[benchmark_return_gap]`; the
   stale, catch-up and uninvested sessions and the first fill given per session, counted and disclosed
   (`benchmark_stale_sessions`, `benchmark_held_late`).
+- **Search ledger** `quant-lab/ledger/v1` (`quant_lab.backtest`): every top-level `run_backtest` is recorded
+  (`RunOptions.ledger`: a path, else `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`; `False` records nothing
+  and discloses `not_recorded`) with a start entry before its first booking window, then a completion with its
+  stored attribution returns and statistic series, or a failure. Entries are hash-chained and written under an
+  exclusive lock (`[ledger_locked]` after 30 s); `check_ledger` finds an edit, a missing or changed series file
+  and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
+  `ledger_prefix` and `effective_trials` (N, comparable variants, ρ̄ of the statistic series over pairs with at
+  least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
+  Look-ahead reruns record nothing. Tests record in a ledger of their own.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

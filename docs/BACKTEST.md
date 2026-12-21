@@ -2,7 +2,7 @@
 
 The decision-date engine of `quant_lab.backtest`: the strategy sheet, the clocks, marks and fills, the ledger,
 the input services, the journal and its checks, the look-ahead test, the benchmark run, the result and the run
-directory, the command line, and the parameters register.
+directory, the search ledger, the command line, and the parameters register.
 
 ## The strategy sheet
 
@@ -527,6 +527,70 @@ it takes 77-102 s over two measurements: the journal build 16-20 s, its check wi
 first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
 format is unchanged.
 
+## The search ledger
+
+Every top-level run is counted, so a correction knows how many variants were tried (`quant_lab.backtest.search`,
+schema `quant-lab/ledger/v1`).
+
+**Where.** `RunOptions.ledger` names the ledger directory; unset, `resolve_ledger` takes `QUANT_LAB_LEDGER`, then
+`~/.quant-lab/ledger/`. It is created on the first write. `RunOptions(ledger=False)` records nothing and the run
+discloses `not_recorded`; the look-ahead reruns pass it, and so must every internal rerun (nulls, baselines,
+the benchmark run), since they read no new real result. The tests point `QUANT_LAB_LEDGER` at a fresh
+directory per test (`tests/conftest.py`), so no test writes to the home directory and no test's runs change
+another's counts.
+
+**What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet` and `ledger.lock`.
+- A `start` entry is written before the run's first booking window: run id, sheet id and hash, `family`, the
+  hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
+  version and `kind_of_run` (`run`, or `dryrun` for the dry run's real run).
+- At the end, a `complete` entry: the series file (relative path) and its sha256, and the statistic's count
+  `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean (`estimate`).
+  The series file holds `date`, `attribution_return` (on sessions) and `statistic` (on its own dates), NaN
+  where the other has none. The statistic is the run's registered statistic series (`res.statistic`); a run
+  without one stores its per-session excess return, the series of a run without a hypothesis, under quantity
+  `excess_return`.
+- A run that raises writes a `fail` entry with the error's code (or its type name). A run killed between its
+  start and its end keeps its start alone; it still counts as a run and as an independent variant.
+- No entry names an absolute path or a host.
+
+**Integrity.** Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking`
+on Windows), waiting at most 30 s (`[ledger_locked]`). Entries are hash-chained as the journal is: `hash` is the
+sha256 of the entry's canonical JSON without `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first).
+Deleting the ledger cannot be prevented; editing an entry breaks the chain. A crash inside a write leaves a
+partial last line: readers ignore it, `check_ledger` reports it, and the next write removes it before appending
+(the entry never completed, so its run counts as killed). An unreadable line before the last is
+`[ledger_corrupt]`. `check_ledger(path)` returns `ok`, `chain`, `series_hashes` (every completed run's file
+present with its sha256), `n_entries`, `first_at` and `detail`.
+
+**Counts.** A run is a start entry; a variant is a distinct sheet hash, so a rerun of a hash adds a run, not a
+variant. The sheet hash covers `hypothesis` and `evaluation`, so an edit of the evaluation alone (null draws,
+baselines) makes a new variant: N can only grow. `search_counts` gives the runs and variants of the whole ledger
+and of the sheet's `family` (the whole ledger when the sheet names none; both counts are printed, so renaming
+hides nothing), the family's runs killed or failed, and the first entry's date.
+
+**The run's prefix.** `ledger_prefix(entries, run_id)` is the ledger up to and including the run's completion
+entry; every count and trial set of a run is computed on it, so its numbers do not move when later runs are
+recorded. A run started earlier and still running at that point counts there as killed. The completion entry's
+hash is `BacktestResult.ledger["prefix_hash"]`.
+
+**Effective trials.** `effective_trials(entries, sheet, current_run_id=, path=)` takes, within the family, the
+latest completed run of each sheet hash in the prefix. A variant is comparable when the quantity of its stored
+series (no hypothesis: `excess_return`), its benchmark, currency and frequency equal the run's and its series
+file checks against its sha256; otherwise it counts as independent, by reason (`not_comparable`). On the
+comparable statistic series:
+- ρ̄ is the mean pairwise-complete Pearson correlation over pairs with at least `COMMON_DATES_MIN` (252) common
+  dates, 0 when no pair qualifies, clipped to [0, 1] (`rho_clipped`). It is one set of masked matrix products on
+  the dates × variants grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates on 4 cores the products take
+  about 9 s and `effective_trials` about 16 s, reading and checking the 5,000 series files included.
+- N_eff = ρ̄ + (1 − ρ̄)·N_C + (N − N_C), N the variants of the family and N_C the comparable ones;
+  `n_eff_unreliable` when N_C exceeds the run's observation count.
+- `trial_sharpe_var` is the ddof = 1 variance of the comparable non-annualised statistic Sharpes (None below 2).
+
+The correlation uses the statistic series, not the returns: two alpha variants that share a beta have
+correlated returns but uncorrelated residuals, and count as two. **ρ̄ is usually 0 for per-decision series.** An
+IC per weekly or monthly decision reaches 252 common dates only after about 5 or 21 years, so most such pairs
+do not qualify and every variant counts as independent. This is conservative: N_eff is then N.
+
 ## Command line
 
 The three backtest commands print JSON on stdout (`--json` is accepted and changes nothing) and name no
@@ -656,3 +720,11 @@ used by the backtest commands.
 | status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
 | status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
 | `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |
+| search ledger | `~/.quant-lab/ledger/`, after `RunOptions.ledger` and `QUANT_LAB_LEDGER`; the family is the whole ledger | `search.resolve_ledger` | spec |
+| ledger lock | exclusive, `fcntl.flock` (POSIX) or `msvcrt.locking` (Windows), 30 s timeout (`[ledger_locked]`), polled every 10 ms | `search.LOCK_TIMEOUT_S`, `search.LOCK_POLL_S` | [OURS] |
+| ledger chain | entries hash-chained as the journal; a partial last line ignored, then removed by the next write | `search` | [OURS] |
+| ρ̄ pairs | at least 252 common dates, clipped to [0, 1]; 0 without a pair | `search.COMMON_DATES_MIN` | spec |
+| quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
+| stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
+| a variant | a distinct sheet hash, evaluation edits included | `search.search_counts` | spec + [OURS] |
+| `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |

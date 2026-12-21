@@ -421,7 +421,7 @@ def lookahead_test(
         for variant in ("truncated", "future"):
             rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
             opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(inputs), lookahead=False,
-                              measure_cache=measure_cache)  # fmt: skip
+                              measure_cache=measure_cache, ledger=False)  # fmt: skip
             r = rerun(j, variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject), opts)
             if r is not None:
                 record(j, variant, _compare(_cut_checks(real, r, j, t)))
@@ -429,7 +429,8 @@ def lookahead_test(
         if u is None:
             continue
         opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
-                          inputs=_fresh_inputs(inputs), lookahead=False, measure_cache=measure_cache)  # fmt: skip
+                          inputs=_fresh_inputs(inputs), lookahead=False, measure_cache=measure_cache,
+                          ledger=False)  # fmt: skip
         r = rerun(j, "truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject), opts)
         if r is not None:
             record(j, "truncated", _compare(_booking_checks(real, r, u)))

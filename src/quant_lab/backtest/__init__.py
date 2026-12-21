@@ -48,6 +48,19 @@ from quant_lab.backtest.models import (
 from quant_lab.backtest.models.contract import check_model
 from quant_lab.backtest.reference import ReferenceFill, reference_fill, reference_growths
 from quant_lab.backtest.result import STRATEGY_RESULT_SCHEMA, StrategyResult, load_strategy_result
+from quant_lab.backtest.search import (
+    LEDGER_SCHEMA,
+    LedgerCheck,
+    LedgerEntry,
+    SearchCounts,
+    SearchLedger,
+    TrialSet,
+    check_ledger,
+    effective_trials,
+    ledger_prefix,
+    resolve_ledger,
+    search_counts,
+)
 from quant_lab.backtest.sheet import (
     STRATEGY_SCHEMA,
     SheetError,
@@ -63,6 +76,7 @@ from quant_lab.backtest.sheet import (
 
 __all__ = [
     "JOURNAL_SCHEMA",
+    "LEDGER_SCHEMA",
     "RUN_FILES",
     "STATUS_SCHEMA",
     "STRATEGY_RESULT_SCHEMA",
@@ -75,6 +89,8 @@ __all__ = [
     "JournalCheck",
     "JournalLine",
     "LabelSet",
+    "LedgerCheck",
+    "LedgerEntry",
     "LookaheadFailure",
     "LookaheadReport",
     "MarketReader",
@@ -88,10 +104,13 @@ __all__ = [
     "PreparedRun",
     "ReferenceFill",
     "RunOptions",
+    "SearchCounts",
+    "SearchLedger",
     "SheetError",
     "SheetProblem",
     "StrategyResult",
     "StrategySheet",
+    "TrialSet",
     "benchmark_run",
     "benchmark_session_flags",
     "benchmark_sheet",
@@ -101,8 +120,11 @@ __all__ = [
     "canonical_sheet",
     "check_journal",
     "check_journal_lines",
+    "check_ledger",
     "check_model",
+    "effective_trials",
     "journal_genesis",
+    "ledger_prefix",
     "line_hash",
     "list_models",
     "load_sheet",
@@ -117,7 +139,9 @@ __all__ = [
     "read_status",
     "reference_fill",
     "reference_growths",
+    "resolve_ledger",
     "run_backtest",
+    "search_counts",
     "sheet_hash",
     "stratified_cuts",
     "validate_prediction",

@@ -19,13 +19,14 @@ identity is checked at every session close and at every decision.
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -48,6 +49,7 @@ from quant_lab.backtest.models import (
     Prediction,
     build_model,
     make_context,
+    model_code_version,
     validate_prediction,
 )
 from quant_lab.backtest.portfolio import Target, build_constructor
@@ -125,7 +127,10 @@ class RunOptions:
     gives the run a fresh ``MeasureCache`` on its data fingerprint, unless ``inputs.cache`` holds one (it must
     carry that fingerprint); off, no cache is used and the run discloses ``measure_cache_off``. ``out_dir`` writes
     the run directory (``jobs.RUN_FILES``) and its status through the run's phases (see ``quant_lab.backtest.jobs``);
-    ``progress(done, total)`` is called after each decision."""
+    ``progress(done, total)`` is called after each decision. ``ledger`` is the search ledger the run is recorded
+    in (see ``quant_lab.backtest.search``): ``None`` resolves it (``QUANT_LAB_LEDGER``, then
+    ``~/.quant-lab/ledger/``), a path names it, ``False`` records nothing and discloses ``not_recorded``.
+    Internal reruns (look-ahead, nulls, baselines) pass ``False``."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -136,6 +141,7 @@ class RunOptions:
     stop_after: int | None = None
     stop_at: datetime | None = None
     progress: Callable[[int, int], None] | None = None
+    ledger: str | Path | None | Literal[False] = None
 
 
 @dataclass
@@ -160,6 +166,9 @@ class BacktestResult:
     journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     lookahead: Any = None  # a LookaheadReport
     result_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
+    ledger: dict[str, Any] = field(
+        default_factory=lambda: {"run_id": None, "recorded": False, "prefix_hash": None}
+    )
 
     @cached_property
     def journal(self) -> list[JournalLine]:
@@ -274,10 +283,12 @@ def _stream(
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
     directory's status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that
-    raises writes ``failed`` with the error, then raises."""
+    raises writes ``failed`` with the error, then raises. The run is recorded in the search ledger
+    (``RunOptions.ledger``): a start entry before its first booking window, then a completion with its
+    stored series, or a failure entry when it raises."""
     opts = options or RunOptions()
     if opts.out_dir is None:
-        return _run(sheet, catalog, opts)
+        return _recorded_run(sheet, catalog, opts)
     from quant_lab.backtest.jobs import write_run_files, write_status
 
     out = Path(opts.out_dir)
@@ -300,7 +311,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
 
     try:
         phase("decisions", 0, total)
-        res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+        res = _recorded_run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
         phase("writing", 0, 4)
         write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
         phase("done", 1, 1)
@@ -311,8 +322,49 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     return res
 
 
-def _run(
+def _recorded_run(
     sheet, catalog, opts: RunOptions, on_phase: Callable[[str, int, int], None] | None = None
+) -> BacktestResult:
+    """``_run`` with its search-ledger entries (see ``RunOptions.ledger``)."""
+    if opts.ledger is False:
+        res = _run(sheet, catalog, opts, on_phase)
+        res.disclosures.append(
+            Disclosure("not_recorded", "the run was not recorded in the search ledger (RunOptions.ledger=False): "
+                       "the search counts do not include it")
+        )  # fmt: skip
+        return res
+    from quant_lab.backtest.search import SearchLedger, ledger_statistic
+
+    book = SearchLedger(opts.ledger)
+    run_id: list[str] = []
+
+    def on_start(fingerprint: str, mdl) -> None:
+        run_id.append(
+            book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl))
+        )
+
+    try:
+        res = _run(sheet, catalog, opts, on_phase, on_start=on_start)
+        returns = pd.Series(
+            res.equity["attribution_return"].to_numpy(dtype=float), index=list(res.equity["session"])
+        )
+        done = book.complete(run_id[0], returns=returns, statistic=ledger_statistic(res))
+    except BaseException as e:
+        if run_id:
+            # never mask the run's error: if the failure entry cannot be written, the start counts as killed
+            with contextlib.suppress(Exception):
+                book.fail(run_id[0], getattr(e, "code", None) or type(e).__name__)
+        raise
+    res.ledger = {"run_id": run_id[0], "recorded": True, "prefix_hash": done.hash}
+    return res
+
+
+def _run(
+    sheet,
+    catalog,
+    opts: RunOptions,
+    on_phase: Callable[[str, int, int], None] | None = None,
+    on_start: Callable[[str, Any], None] | None = None,
 ) -> BacktestResult:
     decisions = decision_schedule(sheet)
     if opts.stop_at is not None:
@@ -478,6 +530,8 @@ def _run(
         tracker_counts.update(dict(window_counts[-1]))
         return items
 
+    if on_start is not None:  # the search ledger's start entry, before the first booking window
+        on_start(fingerprint, mdl)
     prev_t: datetime | None = None
     n = len(decisions_run)
     for d in decisions_run:
