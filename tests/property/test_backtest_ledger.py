@@ -94,3 +94,25 @@ def test_leak_is_caught(monkeypatch):
     led.trade("A", 0.5, AT, DAY0, None)
     with pytest.raises(QuantLabError, match="ledger_identity"):
         led.check_identity()
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    st.lists(
+        st.tuples(st.floats(0.5, 1.2), st.one_of(st.just(0.0), st.floats(-0.05, 0.5))), min_size=1, max_size=8
+    )
+)
+def test_late_entries_known_at_the_end_match_the_reinvested_truth(segments):
+    """An independent oracle: all late entries known after the last mark give 100 * prod(R + delta)."""
+    import math
+
+    led = Ledger(100.0)
+    led.apply(FirstMark("A", AT, DAY0, 1.0, AT))
+    led.trade("A", 100.0, AT, DAY0, None)
+    days = [DAY0 + timedelta(days=i) for i in range(len(segments) + 1)]
+    for j, (r, _) in enumerate(segments):
+        led.apply(NewMark("A", AT, days[j + 1], days[j], r, 1.0, AT))
+    for j, (_, d) in enumerate(segments):
+        if d:
+            led.apply(SegmentDelta("A", AT, days[j], days[j + 1], days[j + 1], d, "late_action"))
+    assert led.equity == pytest.approx(100 * math.prod(r + d for r, d in segments), rel=1e-12)

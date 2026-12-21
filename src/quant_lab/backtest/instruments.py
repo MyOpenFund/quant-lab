@@ -450,7 +450,12 @@ class MarkTracker:
         if seg is None:  # at or before the first mark: no position could hold it
             self.counts["late_prints" if old is None else "older_corrections"] += 1
             return [LatePrint(e, k, s)] if old is None else [OlderCorrection(e, k, s)]
+        # the segment's growth becomes R_seg (1 + r_new) / (1 + r_old): the delta keeps the growth to the
+        # segment end (a late return inside a gap compounds with the booked return)
+        base = 0.0 if old is None else old
+        delta = seg[2] * ((1.0 + r) / (1.0 + base) - 1.0)
+        seg[2] += delta
         if old is None:
             self.counts["late_returns"] += 1
-            return [SegmentDelta(e, k, seg[0], seg[1], s, r, "late_return")]
-        return [SegmentDelta(e, k, seg[0], seg[1], s, r - old, "return_correction")]
+            return [SegmentDelta(e, k, seg[0], seg[1], s, delta, "late_return")]
+        return [SegmentDelta(e, k, seg[0], seg[1], s, delta, "return_correction")]

@@ -179,3 +179,70 @@ def test_interval_records_steps():
     pos = rec.positions["A"]
     assert pos["start"] == pytest.approx(100.0) and pos["end"] == pytest.approx(99.0)
     assert [k for k, _ in pos["steps"]] == ["g", "t"] and rec.growths["A"] == [[S[1], 1.1]]
+
+
+# ---------------------------------------------------------------- Task 6 review fixes
+
+
+def test_correction_of_the_stale_mark_after_delisting():  # C1
+    led = ledger_with(value=100.0)
+    led.apply(mark("A", S[0], S[1], 1.0))
+    led.delist("A", AT, S[3], DelistingPolicy(5, -0.30, 0.0))
+    led.apply(MarkCorrection("A", AT, S[1], 1.02))  # the stale mark's own price is corrected
+    assert led.value("A") == 0.0
+    led.delist("A", AT, S[4], DelistingPolicy(5, -0.30, 0.0))  # a second stale check: no second exit
+    led.apply(mark("A", S[1], S[5], 1.0))  # prices resume flat from the corrected mark
+    assert led.equity == pytest.approx(102.0)
+    led.check_identity()
+
+
+def test_late_action_on_a_pre_delisting_segment():  # C1
+    led = ledger_with(value=100.0)
+    led.apply(mark("A", S[0], S[1], 0.5))  # an unknown 2:1 split
+    led.delist("A", AT, S[3], DelistingPolicy(5, -0.30, 0.0))
+    led.apply(SegmentDelta("A", AT, S[0], S[1], S[1], 0.5, "late_action"))
+    assert led.equity == pytest.approx(50 * 0.7 + 50.0)
+    led.check_identity()
+
+
+def test_late_action_on_the_resumption_segment():  # C1
+    led = ledger_with(value=100.0)
+    led.delist("A", AT, S[3], DelistingPolicy(5, -0.30, 0.0))
+    led.apply(mark("A", S[0], S[4], 0.5))  # resumes after an unknown split
+    led.apply(SegmentDelta("A", AT, S[0], S[4], S[4], 0.5, "late_action"))
+    assert led.equity == pytest.approx(100.0)
+    led.check_identity()
+
+
+def test_close_through_float_dust_is_a_close():  # I1
+    led = ledger_with(value=100.0)
+    led.apply(mark("A", S[0], S[1], 1.1))
+    led.trade("A", -led.units("A") * (1 - 1e-15), AT, S[1], None)
+    assert led.value("A") == 0.0
+    led.apply(mark("A", S[1], S[2], 1.2))
+    led.apply(SegmentDelta("A", AT, S[0], S[1], S[1], 0.1, "late_action"))
+    assert led.cash == pytest.approx(110.0 + 100 * 0.1)
+
+
+def test_two_late_splits_on_one_holding():  # I2: cross terms
+    led = ledger_with(value=100.0)
+    led.apply(mark("A", S[0], S[1], 0.5))
+    led.apply(mark("A", S[1], S[2], 0.5))
+    led.apply(SegmentDelta("A", AT, S[0], S[1], S[1], 0.5, "late_action"))
+    led.apply(SegmentDelta("A", AT, S[1], S[2], S[2], 0.5, "late_action"))
+    assert led.equity == pytest.approx(100.0)
+    led.check_identity()
+
+
+def test_interval_lists_holdings_without_a_step():  # I3
+    led = ledger_with(value=10.0)
+    led.take_interval()
+    rec = led.take_interval()
+    assert rec.positions["A"] == {"start": 10.0, "steps": [], "end": 10.0}
+
+
+def test_identity_fails_on_nan():  # I4
+    led = ledger_with(value=1.0, cash=1.0)
+    led.accrue(S[1], AT, 1, float("nan"))
+    with pytest.raises(Exception, match="ledger_identity"):
+        led.check_identity()

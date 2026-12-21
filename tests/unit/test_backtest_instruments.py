@@ -97,7 +97,8 @@ def test_return_kind_late_and_corrected():
     w = World(("A",)).ret("A", D[0], 0.0).ret("A", D[2], 0.02).ret("A", D[1], 0.01, known=close_at(D[3]))
     w.ret("A", D[1], 0.02, known=close_at(D[4]))
     seg = [e for e in events(w, kinds=ret) if type(e).__name__ == "SegmentDelta"]
-    assert [e.delta for e in seg] == [pytest.approx(0.01), pytest.approx(0.01)]
+    # segment (D0, D2] booked 1.02; late r(D1) 0.01 -> 1.02 * 1.01; revised to 0.02 -> 1.02 * 1.02
+    assert [e.delta for e in seg] == [pytest.approx(1.02 * 0.01), pytest.approx(1.02 * 0.01)]
     assert [e.cause for e in seg] == ["late_return", "return_correction"]
 
 

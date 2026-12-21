@@ -95,6 +95,7 @@ class Ledger:
         self._closes: dict[str, list[date]] = defaultdict(list)
         self._trades_at: dict[str, set[date]] = defaultdict(set)
         self._provisional: dict[str, tuple[float, float]] = {}
+        self._adj: dict[str, float] = defaultdict(lambda: 1.0)  # growth of booked late entries, per entity
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
         self.counters: dict[str, int] = defaultdict(int)
@@ -135,7 +136,9 @@ class Ledger:
 
     def check_identity(self) -> None:
         e = self._tally
-        if abs(self.equity - e) > 1e-10 * max(1.0, abs(e)):
+        if not (np.isfinite(e) and np.isfinite(self.equity)) or abs(self.equity - e) > 1e-10 * max(
+            1.0, abs(e)
+        ):
             raise QuantLabError(
                 "ledger_identity",
                 f"cash + positions = {self.equity!r} but the P&L tally is {e!r}: a ledger bug",
@@ -176,7 +179,7 @@ class Ledger:
                 i = self._new_entity(ev.entity)
             self._L[i] = 1.0
             self._mark[i] = ev.session
-            self._levels[ev.entity][ev.session] = 1.0
+            self._levels[ev.entity][ev.session] = self._adj[ev.entity]
             self._into[ev.entity] = 0.0
         elif isinstance(ev, NewMark):
             self._on_mark(ev.entity, ev.prev_session, ev.session, ev.growth)
@@ -197,11 +200,15 @@ class Ledger:
     def _on_mark(self, e: str, prev: date, s: date, r: float) -> None:
         i = self._i(e)
         if e in self._provisional:
+            # prices resumed: book the reversal as if the exit value had been held through this mark
             v_exit, xr = self._provisional.pop(e)
             amount = v_exit * r - v_exit * (1.0 + xr)
             self.cash += amount
             self._leg("reversals", amount)
             self._pnl(amount, s)
+            self._v_after[e][prev] = v_exit
+            if self._closes[e] and self._closes[e][-1] == prev:
+                self._closes[e][-1] = s  # the holding is now deemed closed at the resumption
         v = float(self._V[i])
         self._touch(e)
         if v != 0.0:
@@ -210,7 +217,7 @@ class Ledger:
         self._V[i] = v * r
         self._L[i] *= r
         self._mark[i] = s
-        self._levels[e][s] = float(self._L[i])
+        self._levels[e][s] = float(self._L[i]) * self._adj[e]
         self._into[e] = float(self._V[i])
         self._interval.growths.setdefault(e, []).append([s, r])
         if v != 0.0:
@@ -221,12 +228,22 @@ class Ledger:
         e = ev.entity
         i = self._i(e)
         self._touch(e)
+        if e in self._provisional:  # the stale mark of a delisted holding is corrected: scale the exit
+            v_exit, xr = self._provisional[e]
+            amount = v_exit * (ev.ratio - 1.0) * (1.0 + xr)
+            self._provisional[e] = (v_exit * ev.ratio, xr)
+            self.cash += amount
+            self._leg("delisting", amount)
+            self._pnl(amount, ev.session)
+            self._L[i] *= ev.ratio
+            self._levels[e][ev.session] = float(self._L[i]) * self._adj[e]
+            return
         pnl = self._into.get(e, 0.0) * (ev.ratio - 1.0)
         if ev.session in self._trades_at[e]:
             self.counters["fills_on_corrected_prices"] += 1
         self._V[i] += pnl
         self._L[i] *= ev.ratio
-        self._levels[e][ev.session] = float(self._L[i])
+        self._levels[e][ev.session] = float(self._L[i]) * self._adj[e]
         self._into[e] = self._into.get(e, 0.0) * ev.ratio
         if pnl:
             self._step(e, "c", pnl)
@@ -237,12 +254,26 @@ class Ledger:
         va = self._v_after[e].get(ev.start_session, 0.0)
         if va == 0.0:
             return
-        levels = self._levels[e]
-        closes = [c for c in self._closes[e] if c >= ev.end_session]
+        tl = self._levels[e]  # true levels: synthetic levels times the growth of booked late entries
+        a, b = ev.start_session, ev.end_session
+        closes = [c for c in self._closes[e] if c >= b]
         c = closes[0] if closes else self.mark(e)
-        lb, lc = levels.get(ev.end_session), levels.get(c)
-        grow = (lc / lb) if (lb and lc) else 1.0
-        amount = va * ev.delta * grow
+        if b not in tl or c not in tl or a not in tl:
+            raise QuantLabError(
+                "ledger_level_missing", f"{e!r}: no booked level at {a}, {b} or {c}: a ledger bug"
+            )
+        at_b = va * ev.delta
+        amount = at_b * tl[c] / tl[b]
+        # the hidden value also grew what was held after b: later segment starts carry it, and the true level
+        # from b on includes the corrected segment (so a second late entry keeps the cross terms)
+        for s in list(self._v_after[e]):
+            if b <= s < c:
+                self._v_after[e][s] += at_b * tl[s] / tl[b]
+        k = 1.0 + ev.delta / (tl[b] / tl[a])
+        for s in tl:
+            if s >= b:
+                tl[s] *= k
+        self._adj[e] *= k
         self.cash += amount
         self._leg("segment_deltas", amount)
         self._pnl(amount, ev.session)
@@ -257,6 +288,9 @@ class Ledger:
         cost = abs(tau) * (cost_bp or 0.0) / 1e4
         self._touch(e)
         before = float(self._V[i])
+        if before and abs(before + tau) <= 1e-12 * max(abs(before), abs(tau)):
+            tau = -before  # a close through float dust is a close
+            cost = abs(tau) * (cost_bp or 0.0) / 1e4
         self.cash -= tau + cost
         self._V[i] = before + tau
         after = float(self._V[i])
@@ -299,14 +333,15 @@ class Ledger:
     def delist(self, e: str, at: datetime, session: date, policy) -> None:
         i = self._i(e)
         v = float(self._V[i])
-        if v == 0.0:
+        if v == 0.0 or e in self._provisional:
             return
         self._touch(e)
         xr = policy.exit_return(v)
         self.cash += v * (1.0 + xr)
         self._V[i] = 0.0
+        self._into[e] = 0.0
         self._provisional[e] = (v, xr)
-        self._closes[e].append(session)
+        self._closes[e].append(self.mark(e))  # closed at its mark: the last session with a level
         self._step(e, "d", v)
         self._leg("delisting", v * xr)
         self._pnl(v * xr, session)
@@ -321,6 +356,9 @@ class Ledger:
     def take_interval(self) -> IntervalRecord:
         rec = self._interval
         rec.cash_end = self.cash
+        for e, i in self._code.items():  # holdings without a step are listed too
+            if e not in rec.positions and self._V[i] != 0.0:
+                rec.positions[e] = {"start": float(self._V[i]), "steps": []}
         for e, pos in rec.positions.items():
             pos["end"] = self.value(e)
         self._interval = IntervalRecord(self.cash)
