@@ -30,7 +30,14 @@ def tables(draw):
                 known = BASE + timedelta(days=k, hours=draw(st.integers(0, 3)))
                 obs = known - timedelta(hours=1)
                 rows.append(
-                    row("x", e, d, draw(st.floats(-1e3, 1e3, allow_nan=False)), known=known, observed=obs)
+                    row(
+                        "x",
+                        e,
+                        d,
+                        draw(st.floats(-1e3, 1e3) | st.just(float("nan"))),
+                        known=known,
+                        observed=obs,
+                    )
                 )
     return rows
 
@@ -39,19 +46,30 @@ def instants():
     return st.integers(-2, 45).map(lambda k: BASE + timedelta(days=k, hours=2))
 
 
-def naive_pivot(frame, entities=None, start=None, end=None) -> pd.DataFrame:
-    df = frame.df
-    if entities is not None:
-        df = df[df["entity"].isin(entities)]
-    if start is not None:
-        df = df[[d >= start for d in df["valid_date"]]]
-    if end is not None:
-        df = df[[d <= end for d in df["valid_date"]]]
+def raw_latest(rows, t) -> pd.DataFrame:
+    """The latest version of each cell known at t, straight from the raw rows (no index involved)."""
+    df = pd.DataFrame([r for r in rows if r["known_at"] <= t])
+    if df.empty:
+        return df
+    return df.sort_values("known_at", kind="stable").groupby(["entity", "valid_date"], sort=False).tail(1)
+
+
+def naive_pivot(df, entities=None, start=None, end=None) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(
             index=pd.Index([], dtype=object, name="valid_date"), columns=pd.Index([], name="entity")
         )
-    p = df.pivot(index="valid_date", columns="entity", values="value").sort_index()
+    if entities is not None:
+        df = df[df["entity"].isin(entities)]
+    if start is not None:
+        df = df.loc[[d >= start for d in df["valid_date"]]]
+    if end is not None:
+        df = df.loc[[d <= end for d in df["valid_date"]]]
+    if df.empty:
+        return pd.DataFrame(
+            index=pd.Index([], dtype=object, name="valid_date"), columns=pd.Index([], name="entity")
+        )
+    p = df.pivot(index="valid_date", columns="entity", values="value").sort_index()  # NaN latest values kept
     p = p.reindex(sorted(p.columns), axis=1).astype(float)
     p.index = pd.Index(list(p.index), dtype=object, name="valid_date")
     p.columns = pd.Index([str(c) for c in p.columns], name="entity")
@@ -61,7 +79,8 @@ def naive_pivot(frame, entities=None, start=None, end=None) -> pd.DataFrame:
 def _filters(draw):
     ents = draw(st.none() | st.lists(st.sampled_from(ENTS), min_size=1, max_size=3, unique=True))
     start = draw(st.none() | st.sampled_from(DATES))
-    return {"entities": ents, "start": start}
+    end = draw(st.none() | st.sampled_from(DATES))
+    return {"entities": ents, "start": start, "end": end}
 
 
 @settings(max_examples=200, deadline=None)
@@ -72,7 +91,7 @@ def test_panel_equals_naive_pivot(rows, ts, data):
     f = _filters(data.draw)
     for t in ts:  # one root view for the whole sequence, which goes backwards too
         got = root.at(t).panel("m", "x", **f)
-        want = naive_pivot(root.at(t).series("m", "x").asof(t), **f)
+        want = naive_pivot(raw_latest(rows, t), **f)
         assert results_equal(got, want), (t, f)
 
 
@@ -86,3 +105,18 @@ def test_panel_and_series_since_are_truncation_invariant(rows, t, seed):
         t,
         rng=np.random.default_rng(seed),
     )
+
+
+@settings(max_examples=200, deadline=None)
+@given(tables(), st.data())
+def test_series_since_equals_raw_filter_and_sort(rows, data):
+    cat = Catalog({"m": MemSeries(rows)})
+    knowns = sorted({r["known_at"] for r in rows})
+    t = data.draw(st.sampled_from(knowns) | instants())  # often exactly a known_at
+    after = data.draw(st.none() | st.sampled_from(knowns))
+    got = PointInTimeView(cat, t).series_since("m", "x", after).df
+    want = [r for r in rows if r["known_at"] <= t and (after is None or r["known_at"] > after)]
+    want.sort(key=lambda r: (r["known_at"], r["valid_date"], r["entity"]))
+    assert [(k, d, e) for k, d, e in zip(got.known_at, got.valid_date, got.entity, strict=True)] == [
+        (r["known_at"], r["valid_date"], r["entity"]) for r in want
+    ]

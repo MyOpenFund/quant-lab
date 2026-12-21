@@ -135,3 +135,60 @@ def test_normalize_refuses_naive_datetime64():
     df["known_at"] = pd.to_datetime(df["known_at"], utc=True).dt.tz_localize(None)
     with pytest.raises(QuantLabError, match="naive_datetime"):
         SeriesFrame.from_frame(df)
+
+
+# ---------------------------------------------------------------- Task 1 review fixes
+
+
+def test_panel_keeps_a_cell_withdrawn_to_nan():
+    d1, d3 = date(2024, 1, 2), date(2024, 1, 4)
+    rows = [
+        row("x", "A", d1, 10.0),
+        row("x", "A", d1, float("nan"), known=close_at(d3)),
+        row("x", "B", d1, 1.0),
+    ]
+    view = PointInTimeView(Catalog({"m": MemSeries(rows)}), close_at(d3))
+    p = view.panel("m", "x")
+    assert "A" in p.columns and np.isnan(p.loc[d1, "A"])
+    assert view.access_log[-1].max_known_at == close_at(d3)
+
+
+def test_extreme_instants_do_not_overflow():
+    view = PointInTimeView(_world(), datetime(9000, 1, 1, tzinfo=UTC))
+    assert (
+        len(view.series("m", "x").df) == 6
+        and len(view.series_since("m", "x", datetime(1500, 1, 1, tzinfo=UTC)).df) == 6
+    )
+    assert len(PointInTimeView(_world(), datetime(1500, 1, 1, tzinfo=UTC)).panel("m", "x").columns) == 0
+
+
+def test_series_since_keeps_rows_known_exactly_at_as_of():
+    t = close_at(date(2024, 1, 4))
+    df = PointInTimeView(_world(), t).series_since("m", "x", close_at(date(2024, 1, 3))).df
+    assert (
+        len(df) == 2 and (df.known_at == t).all()
+    )  # the d1 correction and B on d3, both known at d3's close
+
+
+@pytest.mark.parametrize("call", ["series_since", "panel"])
+def test_fast_paths_recheck_after_filtering(monkeypatch, call):
+    from quant_lab.errors import LookAheadError
+    from quant_lab.pit._series_index import SeriesIndex
+
+    t = close_at(date(2024, 1, 3))
+    if call == "series_since":
+        monkeypatch.setattr(SeriesIndex, "since", lambda self, a, b: self.df.reset_index(drop=True))
+        with pytest.raises(LookAheadError):
+            PointInTimeView(_world(), t).series_since("m", "x", None)
+    else:
+        import numpy as _np
+
+        monkeypatch.setattr(_np, "searchsorted", lambda a, v, side="left": len(a))
+        with pytest.raises(LookAheadError):
+            PointInTimeView(_world(), t).panel("m", "x")
+
+
+def test_truncated_catalog_keeps_its_series_index():
+    cat = _world().truncated(close_at(date(2024, 1, 4)))
+    src = cat.get("m")
+    assert src.series("x") is src.series("x")

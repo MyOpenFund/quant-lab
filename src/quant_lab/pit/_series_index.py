@@ -23,8 +23,15 @@ from quant_lab.errors import LookAheadError
 __all__ = ["SeriesIndex", "to_ns"]
 
 
+_NS_MIN, _NS_MAX = np.iinfo("int64").min + 1, np.iinfo("int64").max
+
+
 def to_ns(t: datetime) -> int:
-    return int(pd.Timestamp(t).as_unit("ns").value)
+    """Nanoseconds since the epoch, clamped to the int64 range (an instant in year 1500 or 9000 is valid)."""
+    try:
+        return int(pd.Timestamp(t).as_unit("ns").value)
+    except (OverflowError, pd.errors.OutOfBoundsDatetime):
+        return _NS_MAX if t.year > 2000 else _NS_MIN
 
 
 def _ns(col: pd.Series) -> np.ndarray:
@@ -59,6 +66,8 @@ class SeriesIndex:
         self.ent_code = ent_code.astype("int64")
         self.date_code = np.fromiter((date_pos[d] for d in dates), dtype="int64", count=len(dates))
         self.values = self.df["value"].to_numpy(dtype=float)
+        if len(self.known_src) and int(self.known_src.min()) == np.iinfo("int64").min:
+            raise LookAheadError("series index: a row has no known_at (NaT)")
         self._state = self._fresh()
 
     def _fresh(self) -> _PanelState:
@@ -121,14 +130,14 @@ class SeriesIndex:
         emask = st.seen_entities.copy()
         if entities is not None:
             emask &= np.isin(self.entities, np.asarray(list(entities), dtype=str))
-        vals = st.values[np.ix_(dmask, emask)]
-        has = ~np.isnan(vals)  # keep only dates and entities with a visible row inside the filters
+        missing = np.iinfo("int64").min
+        has = st.known[np.ix_(dmask, emask)] != missing  # a cell has a row (its latest value may be NaN)
         rows, cols = has.any(axis=1), has.any(axis=0)
         dmask[np.flatnonzero(dmask)[~rows]] = False
         emask[np.flatnonzero(emask)[~cols]] = False
         vals = st.values[np.ix_(dmask, emask)].copy()
         known = st.known[np.ix_(dmask, emask)]
-        filled = ~np.isnan(vals)
+        filled = known != missing
         top = int(known[filled].max()) if filled.any() else None
         out = pd.DataFrame(
             vals,
