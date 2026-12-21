@@ -46,11 +46,12 @@ def test_ah_steps_by_hand():
     assert r.p_one_sided["less"] == pytest.approx(norm.cdf(r.t), rel=1e-12)
 
 
-def test_ah_theta_is_the_papers_form():
-    # v_c = x_t - (1 - rho_c) * xbar - rho_c * x_{t-1}, xbar over all n + 1 scores: the regression of y on
-    # (1, x_{t-1}, v_c) is what amihud_hurvich reports.
+def test_ah_is_the_augmented_regression_on_v_c():
+    # v_c = x_t - theta_c - rho_c * x_{t-1} with the paper's theta_c = (1 - rho_c) * mean(x_1..x_n), (E3.2):
+    # the regression of y on (1, x_{t-1}, v_c) is what amihud_hurvich reports (theta_c is absorbed by the
+    # intercept).
     r = amihud_hurvich(Y6, X6, min_n=6)
-    v = X6[1:] - (1 - r.rho_c) * X6.mean() - r.rho_c * X6[:-1]
+    v = X6[1:] - (1 - r.rho_c) * X6[1:].mean() - r.rho_c * X6[:-1]
     b, *_ = np.linalg.lstsq(np.c_[np.ones(6), X6[:-1], v], Y6, rcond=None)
     assert (r.beta_c, r.phi) == pytest.approx((b[1], b[2]), rel=1e-12)
 
@@ -149,3 +150,46 @@ def test_ah_finds_a_real_slope():
     y, x = _world(T=520, rho=0.95, corr=-0.9, beta=0.1, seed=11)
     r = amihud_hurvich(y, x)
     assert r.reason is None and r.p_one_sided["greater"] < 0.01
+
+
+@pytest.mark.parametrize("L, s", [(1e12, 1e10), (3e7, 1.0), (3.0, 1e-7), (0.0, 1e8)])
+def test_ah_invariant_to_the_scores_level_and_units(L, s):
+    y, x0 = stambaugh_world(260, 0.95, -0.9, rng=np.random.default_rng(0))
+    xm = L + s * x0
+    # the scores the moved series actually holds once rounded (at L = 3, s = 1e-7 rounding alone moves x by
+    # about 1e-8 relative); the comparison is then on the algorithm, not on the inputs' representation
+    x = (xm - L) / s
+    base, moved = amihud_hurvich(y, x), amihud_hurvich(y, xm)
+    assert base.reason is None and moved.reason == base.reason
+    assert moved.t == pytest.approx(base.t, rel=1e-8)
+    assert moved.beta_c * s == pytest.approx(base.beta_c, rel=1e-8)
+    assert moved.rho_c == pytest.approx(base.rho_c, rel=1e-8)
+    ewc, ewc_moved = amihud_hurvich(y, x, se="ewc"), amihud_hurvich(y, xm, se="ewc")
+    assert ewc_moved.t == pytest.approx(ewc.t, rel=1e-8)
+    z, z_moved = ah_statistic_series(y, x), ah_statistic_series(y, xm)
+    assert z_moved * s == pytest.approx(z, rel=1e-6, abs=1e-8 * np.abs(z).max())
+
+
+@pytest.mark.parametrize("x", [np.arange(41.0), 1.05 ** np.arange(41.0)], ids=["trend", "explosive"])
+def test_ah_trend_or_explosive_score_is_not_enough_data(x):
+    y = np.random.default_rng(5).standard_normal(40)
+    r = amihud_hurvich(y, x)
+    assert r.reason == "not_enough_data" and r.rho_c >= 1 and math.isnan(r.p)
+
+
+def test_ah_rho_c_at_or_below_minus_one_is_not_enough_data():
+    rng = np.random.default_rng(9)
+    x = (-1.0) ** np.arange(61) * (1.0 + 0.01 * rng.standard_normal(61))  # alternating: rho_hat about -1
+    r = amihud_hurvich(rng.standard_normal(60), x)
+    assert r.rho_hat < -0.95 and r.rho_c <= -1 and r.reason == "not_enough_data" and math.isnan(r.p)
+
+
+def test_ah_tails_have_the_sign_of_the_slope():
+    # a positive true slope: `greater` is 1 - Phi(t), small; `less` is Phi(t), near 1
+    y, x = _world(T=520, rho=0.5, corr=0.0, beta=0.5, seed=13)
+    r = amihud_hurvich(y, x)
+    assert r.t > 3
+    assert (
+        r.p_one_sided["greater"] == pytest.approx(norm.sf(r.t), rel=1e-12) and r.p_one_sided["greater"] < 0.01
+    )
+    assert r.p_one_sided["less"] > 0.99

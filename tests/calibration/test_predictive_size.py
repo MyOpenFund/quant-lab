@@ -20,6 +20,9 @@ Bounds (asserted on the full calibration; independent 8,000 / 3,000-world simula
 The full calibration (marker ``calibration``, QUANT_LAB_CALIBRATION=1) uses 4,000 worlds per T. The ``slow``
 copy runs the same code on 500 worlds with every rate bound moved outwards by 3 Monte Carlo standard errors
 at that size. Run with ``-s`` to print every rate.
+
+These size tests barely see the O(1/n^2) terms of eqs. (7) and (10): they are pinned by
+``tests/unit/test_predictive.py::test_ah_steps_by_hand`` alone (n = 6), so that fixture must not be relaxed.
 """
 
 from __future__ import annotations

@@ -95,8 +95,8 @@ leg is a null built by simulation.
 On one entity, the question "does the score predict the next period's return?" is a predictive regression
 y_t = α + β·x_{t−1} + u_t, and a persistent score biases its OLS slope. Stambaugh (1999), "Predictive
 regressions", *Journal of Financial Economics* 54(3), 375–421, writes the score as an AR(1),
-x_t = θ + ρ·x_{t−1} + v_t, with u_t = φ·v_t + e_t and φ = σ_uv/σ²_v (as in Amihud and Hurvich 2004, eq. (3)).
-Then E[β̂ − β] = φ·E[ρ̂ − ρ] exactly, and E[ρ̂ − ρ] ≈ −(1 + 3ρ)/n (Kendall 1954). Scores of returns are often
+x_t = θ + ρ·x_{t−1} + v_t, with u_t = φ·v_t + e_t and φ = σ_uv/σ²_v (Amihud and Hurvich 2004, eqs. (1)–(2),
+and y_t = α + β·x_{t−1} + φ·v_t + e_t, their eq. (5)). Then E[β̂ − β] = φ·E[ρ̂ − ρ] exactly (their eq. (3)), and E[ρ̂ − ρ] ≈ −(1 + 3ρ)/n (Kendall 1954). Scores of returns are often
 persistent with innovations negatively correlated with returns, so the OLS t rejects far too often in one
 direction: 22 % of worlds in the `greater` tail at 5 % on the fixture below.
 
@@ -106,8 +106,10 @@ the number of pairs (x_{t−1}, x_t), `y` the n returns and `x` the n + 1 scores
 
 1. ρ̂ is the OLS slope of x_t on (1, x_{t−1}); Var(ρ̂) its OLS variance;
 2. ρ̂ᶜ = ρ̂ + (1 + 3ρ̂)/n + 3(1 + 3ρ̂)/n² (eq. (7));
-3. v̂ᶜ_t = x_t − θ̂ᶜ − ρ̂ᶜ·x_{t−1}, with the paper's θ̂ᶜ = (1 − ρ̂ᶜ)·x̄, x̄ the mean of the n + 1 scores;
-4. OLS of y_t on (1, x_{t−1}, v̂ᶜ_t) gives β̂ᶜ, φ̂ and SE(β̂ᶜ);
+3. v̂ᶜ_t = x_t − θ̂ᶜ − ρ̂ᶜ·x_{t−1}, with the paper's θ̂ᶜ = (1 − ρ̂ᶜ)·(x_1 + … + x_n)/n (its (E3.2)); a
+   constant in v̂ᶜ is absorbed by the intercept of step 4, so θ̂ᶜ changes neither β̂ᶜ nor φ̂ nor their SEs;
+4. OLS of y_t on (1, x_{t−1}, v̂ᶜ_t) gives β̂ᶜ, φ̂ and SE(β̂ᶜ). It is solved on demeaned columns scaled to
+   unit SD (rank test included; df n − 3), so the result does not depend on the score's level or units;
 5. SE² = φ̂²·Var(ρ̂ᶜ) + SE(β̂ᶜ)², Var(ρ̂ᶜ) = (1 + 3/n + 9/n²)²·Var(ρ̂) (eq. (10)); t = β̂ᶜ/SE.
 
 The paper calls this standard error heuristic and gives no reference distribution (its applications compare
@@ -118,8 +120,10 @@ the t to 1.96). quant-lab refers t to the standard normal **[OURS]**, two-sided 
 - **`se`**: `ols` (default) is the augmented regression's OLS standard error, the paper's i.i.d. assumption;
   `ewc` replaces only SE(β̂ᶜ) by the EWC HAC standard error (`ols_hac(lrv="ewc")`). The φ̂²·Var(ρ̂ᶜ) term is
   the same under both.
-- **Not enough data.** ρ̂ᶜ ≥ 1 gives `not_enough_data`: β̂ᶜ, ρ̂ᶜ and φ̂ are returned (bias can be measured on
-  every world) but SE, t and p are not. Fewer than `AH_MIN_N` = 20 pairs gives `too_few_observations`
+- **Not enough data.** |ρ̂ᶜ| ≥ 1 gives `not_enough_data`: β̂ᶜ, ρ̂ᶜ and φ̂ are returned (bias can be measured
+  on every world) but SE, t and p are not. ρ̂ᶜ ≤ −1 is refused like ρ̂ᶜ ≥ 1 **[OURS]**, since the paper
+  assumes |ρ| < 1. The test comes first, so a trend or an explosive score is "not enough data", not
+  `zero_variance`. Fewer than `AH_MIN_N` = 20 pairs gives `too_few_observations`
   [OURS]. A NaN in either series is refused (`[missing_values]`): a hole in a time series is never dropped
   silently [OURS].
 - **The statistic series** `ah_statistic_series(y, x)` is z_t = x̃_{t−1}·y_t / mean(x̃²), x̃ the lagged score
@@ -363,7 +367,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | Šidák | p* = 1 − (1 − p)^N_eff; level α* = 1 − (1 − α)^(1/N_eff) |
 | deflated Sharpe | non-annualised inputs; γ̂₄ < 1 + γ̂₃² is `degenerate_moments` within `KURT_BOUND_TOL` 1e-9 [OURS]; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
 | minimum detectable effect | 5 % at the Šidák level, 80 % power (`mde_t`); Sharpe units at SR₀ for DSR-governed hypotheses (`mde_sharpe`, level 0.95) [OURS] |
-| Amihud–Hurvich | standard-normal reference for t [OURS]; at least `AH_MIN_N` = 20 pairs [OURS]; ρ̂ᶜ ≥ 1 is "not enough data"; `se`: `ols` (default) or `ewc`; a NaN refused [OURS] |
+| Amihud–Hurvich | standard-normal reference for t [OURS]; at least `AH_MIN_N` = 20 pairs [OURS]; ρ̂ᶜ outside (−1, 1) is "not enough data" (ρ̂ᶜ ≤ −1 [OURS]); `se`: `ols` (default) or `ewc`; a NaN refused [OURS] |
 
 ## Reports and narratives
 

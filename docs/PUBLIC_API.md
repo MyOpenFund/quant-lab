@@ -97,7 +97,7 @@ and counted; degenerate data gives NaN with a `reason`. Result objects have `to_
 | `fama_macbeth`, `FMResult` | Per-period rank regressions, mean slope with a HAC t over the periods (`lrv="ewc"` by default; at least 10 entities per period by default). |
 | `quantile_sorts`, `SortResult` | Top-minus-bottom quantile spread per period with a HAC t (`lrv="ewc"` by default), overlapping windows flagged. |
 | `pesaran_timmermann`, `PTResult` | Direction-of-change test. |
-| `amihud_hurvich`, `PredictiveResult`, `AH_MIN_N` | The Amihud–Hurvich (2004) reduced-bias predictive slope of y_t on a persistent x_{t−1}, its SE (eq. (10)) and N(0, 1) p, two-sided and per tail; `se="ols"` (default) or `"ewc"`; `not_enough_data` when ρ̂ᶜ ≥ 1; at least `AH_MIN_N` = 20 pairs. |
+| `amihud_hurvich`, `PredictiveResult`, `AH_MIN_N` | The Amihud–Hurvich (2004) reduced-bias predictive slope of y_t on a persistent x_{t−1}, its SE (eq. (10)) and N(0, 1) p, two-sided and per tail; `se="ols"` (default) or `"ewc"`; `not_enough_data` when ρ̂ᶜ outside (−1, 1); at least `AH_MIN_N` = 20 pairs. |
 | `ah_statistic_series` | The per-period series whose mean is the Amihud–Hurvich slope (Frisch–Waugh). |
 | `shift_placebo`, `PlaceboResult`, `exclusion_mask` | The date-shift placebo for event designs. |
 | `freedman_lane`, `naive_permutation`, `PermResult` | Permutation tests of one coefficient with nuisance regressors; the naive version only as a comparison. |
