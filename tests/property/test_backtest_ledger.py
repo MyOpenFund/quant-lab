@@ -142,7 +142,7 @@ def test_search_chain_mixes_entries_with_and_without_variant_hash(starts):
     prev, lines, entries = ledger_genesis(), [], []
     for i, (new, h) in enumerate(starts):
         e = LedgerEntry(kind="start", run_id=f"r{i}", at=AT + timedelta(seconds=i), prev_hash=prev, sheet_id="s",
-                        sheet_hash=h * 64, variant_hash=("v" + h) * 32 if new else None, data_fingerprint="fp",
+                        sheet_hash=h * 64, variant_hash=("d" + h) * 32 if new else None, data_fingerprint="fp",
                         model_code_version={}, kind_of_run="run", prepared=False)  # fmt: skip
         e = e.model_copy(update={"hash": entry_hash(e)})
         prev = e.hash
@@ -156,7 +156,7 @@ def test_search_chain_mixes_entries_with_and_without_variant_hash(starts):
     for line, e in zip(lines, entries, strict=True):
         assert entry_hash(_parse(line)) == e.hash
     keys = {variant_key(e)[0] for e in entries}
-    assert keys == {(("v" + h) * 32 if new else h * 64) for new, h in starts}
+    assert keys == {(("d" + h) * 32 if new else h * 64) for new, h in starts}
 
     class _Sheet:
         id, family = "s", None

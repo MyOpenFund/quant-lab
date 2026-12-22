@@ -473,7 +473,6 @@ def test_alpha_net_leg_needs_a_benchmark():
         {"lookahead_cuts": 5},
         {"nulls": {"time_shift": {"max_offsets": 300}}},
         {"equal_weight": {"exposure": "declared"}},
-        {"equal_weight": {"cash_below": 0.1}},
         {"ruin_level": 0.9},
         {"metrics": ["sharpe_lo"]},
     ],
@@ -498,6 +497,7 @@ def test_evaluation_only_edits_keep_the_variant_hash(patch):
         {"nulls": {"time_shift": {"margin_sessions": 5}}},
         {"lookahead_check": "off"},
         {"benchmark": {"instrument": "stock", "entity": "SPX"}},
+        {"equal_weight": {"cash_below": 0.1}},  # the matched book of the net leg can be cash
     ],
 )
 def test_edits_that_change_a_test_change_the_variant_hash(patch):
@@ -528,7 +528,7 @@ def test_declared_empty_blocks_are_told_apart():  # rank: {} and score: {} carry
     assert variant_hash(a) != variant_hash(b)
 
 
-def test_hypothesis_threshold_written_at_its_default_counts_inside_the_block():
+def test_hypothesis_threshold_written_at_its_default_is_the_same_variant():
     h = {"quantity": "excess_return", "direction": "greater"}
     a = parse_sheet(sheet_dict(hypothesis=h))
     b = parse_sheet(sheet_dict(hypothesis={**h, "threshold": 0.0}))
@@ -604,3 +604,147 @@ def test_variant_hash_excluded_paths_exist():  # a renamed field cannot silently
 
     c = canonical_sheet(parse_sheet(sheet_dict()))
     assert VARIANT_HASH_EXCLUDED and all(_has_path(c, p) for p in VARIANT_HASH_EXCLUDED)
+
+
+def _later(block_cls, field_owner_cls, owner_field, sheet_field, default):
+    """A sheet model where ``block_cls`` gains a defaulted field ``future_knob``, reached through
+    ``field_owner_cls.owner_field`` and ``StrategySheet.sheet_field``."""
+    from pydantic import Field
+
+    from quant_lab.backtest.sheet import StrategySheet
+
+    later_block = type("Later" + block_cls.__name__, (block_cls,), {
+        "__annotations__": {"future_knob": int},
+        "future_knob": Field(default=default, description="A later knob."),
+    })  # fmt: skip
+    if field_owner_cls is StrategySheet:
+        return type("LaterSheet", (StrategySheet,), {
+            "__annotations__": {sheet_field: later_block | None},
+            sheet_field: Field(default=None, description="Later."),
+        })  # fmt: skip
+    later_owner = type("Later" + field_owner_cls.__name__, (field_owner_cls,), {
+        "__annotations__": {owner_field: later_block | None},
+        owner_field: Field(default=None, description="Later."),
+    })  # fmt: skip
+    return type("LaterSheet", (StrategySheet,), {
+        "__annotations__": {sheet_field: later_owner},
+        sheet_field: Field(description="Later."),
+    })  # fmt: skip
+
+
+def test_a_new_defaulted_field_in_the_hypothesis_keeps_variant_hashes():
+    from quant_lab.backtest.sheet import HypothesisSpec, StrategySheet
+
+    h = {"quantity": "excess_return", "direction": "greater"}
+    before = variant_hash(parse_sheet(sheet_dict(hypothesis=h)))
+    later = _later(HypothesisSpec, StrategySheet, None, "hypothesis", 7)
+    assert variant_hash(later.model_validate(sheet_dict(hypothesis=h))) == before
+    assert variant_hash(later.model_validate(sheet_dict(hypothesis={**h, "future_knob": 8}))) != before
+
+
+def test_a_new_defaulted_field_in_a_portfolio_rule_keeps_variant_hashes():
+    from quant_lab.backtest.sheet import PortfolioSpec, QuantileRule
+
+    before = variant_hash(parse_sheet(sheet_dict()))
+    later = _later(QuantileRule, PortfolioSpec, "quantile", "portfolio", 7)
+    assert variant_hash(later.model_validate(sheet_dict())) == before
+    rule = {"quantile": {"n": 3, "long": "top", "short": "bottom", "future_knob": 8}}
+    assert variant_hash(later.model_validate(sheet_dict(portfolio=rule))) != before
+
+
+def test_declared_all_default_block_is_not_an_absent_block():
+    from quant_lab.backtest.sheet import variant_fields
+
+    a = parse_sheet(sheet_dict(execution={"availability": {}}))
+    assert variant_hash(a) == variant_hash(parse_sheet(sheet_dict()))  # a default block, written or not
+    assert variant_fields(parse_sheet(sheet_dict(portfolio={"rank": {}})))["portfolio.rank"] == {}
+
+
+def test_question_wording_is_not_a_new_variant():
+    a, b = parse_sheet(sheet_dict()), parse_sheet(sheet_dict(question="Do the winners keep winning?"))
+    assert sheet_hash(a) != sheet_hash(b) and variant_hash(a) == variant_hash(b)
+
+
+def test_variant_fields_of_a_small_sheet():
+    from quant_lab.backtest.sheet import variant_fields
+
+    assert variant_fields(parse_sheet(sheet_dict())) == {
+        "schema": "quant-lab/strategy/v1",
+        "id": "momentum-test",
+        "seed": 7,
+        "period.start": "2020-01-02",
+        "period.end": "2020-12-31",
+        "period.as_of": "2021-01-31T00:00:00Z",
+        "sources.mkt.kind": "files",
+        "sources.mkt.name": "series",
+        "instruments.stock.source": "mkt",
+        "instruments.stock.currency": "USD",
+        "instruments.stock.kind": "price",
+        "instruments.stock.close": "close",
+        "universe.static.entities": ["A", "B", "C"],
+        "schedule.weekly": "tue",
+        "signal.model.name": "momentum",
+        "signal.model.version": "1",
+        "signal.model.params": {"lookback": 252},
+        "portfolio.quantile.n": 3,
+    }
+
+
+# The variant hashes of the explain fixtures: a refactor of the variant hash cannot move them silently.
+VARIANT_HASHES = {
+    "price": "cb81624fb090b4e38dd4c428a129f144a32207be60ea2c2f080f19b682ce70f3",
+    "text": "5479e4a5e6e8fd3d183e9ba4675f9382e13cb16b53023645f13a948ebb8cacab",
+    "alpha": "8486c36f84ae0eff582d053e5266bf87c34e838a965cc30a5ba3db5b9baf5eef",
+    "less": "0c7e557624349fa97fad17d47996403e94a9aaa2fdfc806af354b092ddd7091b",
+    "one_entity": "8732fbba28f2fb1a56cf6aa4a3f488566c5ce6870d33a6e863ddda5b98b8b5a8",
+    "active": "8637c4a0e45812320f8588d1ebabda648ea0191898a02ab69cdaabd32b7b9b22",
+    "no_hypothesis": "7f3f05c593b648dfc5afe950c5b3a61cda2a8616d22883394cc6aa3b4a9f81dd",
+}
+
+
+@pytest.mark.parametrize("name", ["price", "text", "alpha", "less", "one_entity", "active", "no_hypothesis"])
+def test_variant_hashes_are_pinned(name):
+    from explain_sheets import example_sheet
+
+    assert variant_hash(example_sheet(name)) == VARIANT_HASHES[name]
+
+
+# --- bounds and bools of the new numbers -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("evaluation", "path", "code"),
+    [
+        ({"equal_weight": {"exposure": "100"}}, "evaluation.equal_weight.exposure", "literal_error"),
+        ({"equal_weight": {"exposure": "0.5"}}, "evaluation.equal_weight.exposure", "literal_error"),
+        ({"equal_weight": {"exposure": "nan"}}, "evaluation.equal_weight.exposure", "literal_error"),
+        ({"equal_weight": {"exposure": float("nan")}}, "evaluation.equal_weight.exposure", "finite_number"),
+        ({"equal_weight": {"exposure": float("inf")}}, "evaluation.equal_weight.exposure", "finite_number"),
+        ({"equal_weight": {"exposure": None}}, "evaluation.equal_weight.exposure", "float_type"),
+        ({"equal_weight": {"exposure": [1]}}, "evaluation.equal_weight.exposure", "float_type"),
+        ({"equal_weight": {"cash_below": True}}, "evaluation.equal_weight.cash_below", "float_type"),
+        ({"net_leg": {"exposure_threshold": True}}, "evaluation.net_leg.exposure_threshold", "float_type"),
+        ({"ruin_level": True}, "evaluation.ruin_level", "float_type"),
+        ({"ruin_level": False}, "evaluation.ruin_level", "float_type"),
+    ],
+)
+def test_one_problem_per_bad_number_at_its_path(evaluation, path, code):
+    e = raises_sheet(with_eval(**evaluation))
+    assert [(p.path, p.code) for p in e.problems] == [(path, code)] and e.problems[0].fix
+
+
+# --- the family -------------------------------------------------------------------------------------------
+
+
+def test_family_is_stripped_and_never_empty():
+    assert parse_sheet(sheet_dict(family="  mom ")).family == "mom"
+    assert parse_sheet(sheet_dict(family="Mom")).family == "Mom"  # case-sensitive
+    for bad in ("", "   "):
+        assert problem(raises_sheet(sheet_dict(family=bad)), "string_too_short").path == "family"
+
+
+def test_family_star_is_the_whole_ledger():
+    from quant_lab.backtest.sheet import FAMILY_WHOLE_LEDGER
+
+    assert FAMILY_WHOLE_LEDGER == "*"
+    assert parse_sheet(sheet_dict(family="*")).family == "*"

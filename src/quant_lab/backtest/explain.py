@@ -213,6 +213,10 @@ def _header(s: StrategySheet, d: _Defaults) -> list[str]:
             + ": the multiple-testing correction counts every "
             "variant in the search ledger."
         )
+    elif effective_family(s) is None:
+        out.append(
+            f"Family {s.family}: the multiple-testing correction counts every variant in the search ledger."
+        )
     else:
         out.append(
             f"Family {s.family}: the multiple-testing correction counts the variants of this family (the whole "
