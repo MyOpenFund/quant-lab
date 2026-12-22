@@ -46,6 +46,7 @@ import io
 import json
 import math
 import os
+import struct
 import time
 import uuid
 import warnings
@@ -67,9 +68,12 @@ from quant_lab.stats.sharpe import sharpe_moments
 __all__ = [
     "COMMON_DATES_MIN",
     "FAMILY_DEFAULT",
+    "INFERENCE_HASH_BLOCKS",
     "LEDGER_ENV",
     "LEDGER_SCHEMA",
     "LOCK_TIMEOUT_S",
+    "MERGE_MIN_DISTINCT",
+    "MERGE_QUANTITIES",
     "NO_HYPOTHESIS_QUANTITY",
     "LedgerCheck",
     "LedgerEntry",
@@ -272,31 +276,27 @@ def variant_key(start: LedgerEntry) -> tuple:
     return (v, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
 
 
-INFERENCE_HASH_BLOCKS = ("hypothesis", "evaluation")
-"""The sheet blocks whose variant fields make the test a series is put to [OURS: every evaluation field the
-variant hash keeps, so a change that could move the p, or the search parameters, is never merge-neutral]."""
+INFERENCE_HASH_BLOCKS = ("hypothesis", "evaluation", "seed")
+"""The sheet fields whose variant leaves make the test a series is put to [OURS]: the hypothesis, every evaluation
+field the variant hash keeps (so a change that could move the p, or the search parameters, is never
+merge-neutral) and the seed, which draws every null (k seeds are k null p values)."""
+
+MERGE_QUANTITIES = ("signal_link",)
+"""The registered quantities whose identical series may merge [OURS]: a rank IC depends on the scores and the
+returns only, so two constructions on one signal are one test of it; a strategy-return series also feeds the
+null legs and the net leg through its construction, so identical return series stay separate trials."""
 
 
 def inference_hash(sheet) -> str:
     """The identity of the test a run's series is put to: the sha256 of ``{"revision": VARIANT_REVISION,
     "fields": <the variant fields (``sheet.variant_fields``) under INFERENCE_HASH_BLOCKS>}``: the hypothesis
-    (quantity, benchmark, direction, threshold) and the evaluation fields in the variant hash (the predictive SE,
-    the null kind, the net leg, the search parameters, ...). Two variants storing one series merge into one
-    trial only when this hash is the same."""
+    (quantity, benchmark, direction, threshold), the evaluation fields in the variant hash (the predictive SE,
+    the null kind, the net leg, the search parameters, ...) and the seed."""
     from quant_lab.backtest.sheet import VARIANT_REVISION, variant_fields
 
     fields = {k: v for k, v in variant_fields(sheet).items()
               if any(k == b or k.startswith(b + ".") for b in INFERENCE_HASH_BLOCKS)}  # fmt: skip
     return _sha(_dumps({"revision": VARIANT_REVISION, "fields": fields}))
-
-
-def _test_of(start: LedgerEntry) -> tuple:
-    """What a merge needs to be the same besides the series: the inference hash, else (an entry written before
-    it) the hypothesis' direction and threshold."""
-    if start.inference_hash is not None:
-        return ("inference_hash", start.inference_hash)
-    h = start.hypothesis
-    return ("hypothesis", None if h is None else h.direction, None if h is None else h.threshold)
 
 
 def effective_family(sheet) -> str | None:
@@ -907,10 +907,11 @@ def ledger_prefix(entries: Sequence[LedgerEntry], run_id: str) -> list[LedgerEnt
 class TrialSet:
     """The trials behind a run's correction, on its ledger prefix and within its family.
 
-    - ``n``: the trials of the family: its variants (``variant_key``), comparable variants that store the same
-      series (``statistic_key`` of a read, hash-checked file with at least ``MERGE_MIN_DISTINCT`` distinct
-      finite values) put to the same test (``inference_hash``; for an entry written before it, the same
-      direction and threshold) counting once; ``merged_identical`` counts the variants merged into another.
+    - ``n``: the trials of the family: its variants (``variant_key``), comparable variants of a
+      ``MERGE_QUANTITIES`` quantity that store the same series (``statistic_key`` of a read, hash-checked file
+      with at least ``MERGE_MIN_DISTINCT`` distinct finite values) put to the same test (the same
+      ``inference_hash``; an entry without one never merges) counting once; ``merged_identical`` counts the
+      variants merged into another.
     - ``n_comparable``: the trials comparable to the run (same quantity, benchmark, currency and frequency,
       from their chained completion entry), the run's own included; ``trial_sharpe_var`` is the ddof = 1
       variance of their ``trial_var_n`` non-annualised statistic Sharpes, one per trial (None below 2).
@@ -988,10 +989,12 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["sess
 
 
 def statistic_key(dates: np.ndarray, values: np.ndarray) -> str:
-    """The identity of a statistic series: the sha256 of its finite pairs in date order, the ISO dates joined
-    by newlines, a NUL, then the values as little-endian float64 bytes. Two series with the same key have the
-    same dates and bit-identical values (exact equality only). A date is a date, an aware instant or the ISO
-    string the series file stores; ``-0.0`` reads as ``0.0``; NaN and infinite values are dropped."""
+    """The identity of a statistic series: the sha256 of its finite pairs sorted by date then value, framed as
+    the pair count (little-endian uint64), the ISO dates joined by newlines, a NUL, then the values as
+    little-endian float64 bytes. Two series with the same key have the same dates and bit-identical values
+    (exact equality only). A date is a date, an aware instant or the ISO string the series file stores (a date
+    holding a newline or a NUL is ``[ledger_bad_series]``); ``-0.0`` reads as ``0.0``; NaN and infinite values
+    are dropped."""
     vals = np.asarray(values, dtype=float)
     if len(dates) != vals.size:
         raise QuantLabError("ledger_bad_series", "the statistic series has as many dates as values")
@@ -1000,10 +1003,13 @@ def statistic_key(dates: np.ndarray, values: np.ndarray) -> str:
     if pd.api.types.infer_dtype(d, skipna=False) not in ("string", "empty"):
         d = np.array([x if isinstance(x, str) else _key(x) for x in d], dtype=object)
     keys = d.astype(str)
-    order = np.argsort(keys, kind="stable")
-    head = "\n".join(keys[order].tolist()).encode("utf-8")
-    body = (vals[ok][order] + 0.0).astype("<f8").tobytes()
-    return _sha(head + b"\0" + body)
+    v = vals[ok] + 0.0
+    order = np.lexsort((v, keys))
+    joined = "\n".join(d[order].tolist())
+    if "\0" in joined or joined.count("\n") != max(keys.size - 1, 0):
+        raise QuantLabError("ledger_bad_series", "a series date holds a newline or a NUL")
+    head = struct.pack("<Q", keys.size) + joined.encode("utf-8")
+    return _sha(head + b"\0" + v[order].astype("<f8").tobytes())
 
 
 def _common_dates_min(sheet, frequency: str | None) -> int:
@@ -1039,8 +1045,8 @@ def effective_trials(
     sheet's family (``effective_family``). The prefix's hash chain is verified first
     (``[ledger_chain_broken]``). Each variant is its latest completed uncut run in the prefix (its latest cut
     run only when it has no uncut one); a variant without a completion counts as independent. Comparable
-    variants whose series files are read, hash-checked and identical (``statistic_key``) are one trial; a
-    variant without a readable series is never merged. ``path`` is the ledger holding the series files."""
+    ``signal_link`` variants whose series files are read, hash-checked and identical (``statistic_key``), put to
+    the same test (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the ledger holding the series files."""
     from quant_lab.backtest.sheet import sheet_hash
 
     root = resolve_ledger(path)
@@ -1106,10 +1112,12 @@ def effective_trials(
         )  # the bytes whose hash was checked
         dates, values = df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float)
         finite = values[np.isfinite(values)]
-        if (
-            finite.size and np.unique(finite + 0.0).size >= MERGE_MIN_DISTINCT
-        ):  # a constant series never merges
-            sk = (_test_of(s), statistic_key(dates, values))
+        if (  # a merge needs a signal_link series that varies, from an entry that records its test
+            c.quantity in MERGE_QUANTITIES
+            and s.inference_hash is not None
+            and np.unique(finite + 0.0).size >= MERGE_MIN_DISTINCT
+        ):
+            sk = (s.inference_hash, statistic_key(dates, values))
             if sk in seen:  # the same series put to the same test as an earlier trial: the same trial
                 merged += 1
                 continue

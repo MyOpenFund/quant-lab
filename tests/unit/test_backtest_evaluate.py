@@ -295,9 +295,8 @@ def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model 
     run_backtest(_sheet(world, seed=11), cat)
     sh = _sheet(world)
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    t = e.search.trials  # the same stored series: one trial, one Sharpe in the trial variance
-    assert (t.n, t.merged_identical, t.trial_var_n, t.n_eff) == (1, 1, 1, 1.0)
-    assert e.search.counts.family_variants == 2
+    t = e.search.trials  # the same excess-return series: never merged, but rho_bar 1 gives N_eff 1
+    assert (t.n, t.merged_identical) == (2, 0) and t.rho_bar == pytest.approx(1.0)
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
 
 

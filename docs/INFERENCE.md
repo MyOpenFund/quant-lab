@@ -413,8 +413,8 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
   four digits.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
-  trials in the run's ledger prefix: its variants, comparable variants that store an identical series put to the
-  same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
+  trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
+  series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
   statistic series over pairs with at least 252 common sessions or 60 common decisions (the sheet's
   `evaluation.search`, at least 30). A trial that no qualifying pair measures counts as independent and does not
   inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the trials in at least one pair [OURS; equal to eq. (9)

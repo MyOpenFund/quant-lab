@@ -266,17 +266,17 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   without a `family` is counted in the family of its sheet id (`search.FAMILY_DEFAULT = "id"`, `"ledger"` for
   the whole ledger; `effective_family`), disclosed `family_defaulted`; both counts are printed. `family: "*"`
   (`FAMILY_WHOLE_LEDGER`) counts the whole ledger; a declared `family` is stripped and never empty.
-- **N_eff per frequency and identical series.** A ρ̄ pair needs the sheet's common dates for the run's
-  frequency: `evaluation.search.common_dates_session` (252) or `common_dates_decision` (60), so monthly and weekly
-  decision series pair; `search.COMMON_DATES_MIN` is now `{"session": 252, "decision": 60}` (was 252), and a
-  non-default `evaluation.search` is disclosed `search_parameters_changed`. Comparable variants whose read,
-  hash-checked statistic series are identical (`statistic_key`, exact equality, at least 2 distinct finite
+- **N_eff per frequency and identical series.** A ρ̄ pair needs the sheet's common dates for the run's frequency:
+  `evaluation.search.common_dates_session` (252) or `common_dates_decision` (60), so monthly and weekly decision
+  series pair; `search.COMMON_DATES_MIN` is now `{"session": 252, "decision": 60}` (was 252), and a non-default
+  `evaluation.search` is disclosed `search_parameters_changed` on a recorded run. Comparable variants whose read,
+  hash-checked `signal_link` series are identical (`statistic_key`, exact equality, at least 2 distinct finite
   values) and that are put to the same test are one trial in N, ρ̄ and the DSR trial-Sharpe variance, disclosed
-  `identical_series_merged` and named on the plain box's N_eff line; a variant without a readable series never
-  merges. A start entry records `inference_hash` (the hypothesis and evaluation fields of the variant hash,
-  `search.inference_hash`), left out of the dump when absent; an older entry merges only on the same direction
-  and threshold. `result.json`'s `search.trials` gains `merged_identical` and `min_common` (the minimum used).
-  `evaluation.search` minimums are at least `COMMON_DATES_FLOOR` (30).
+  `identical_series_merged` and named on the plain box's N_eff line; strategy-return series and a variant without a
+  readable series never merge. A start entry records `inference_hash` (the variant fields of the hypothesis, the
+  evaluation and the seed, `search.inference_hash`), left out of the dump when absent; an older entry never merges.
+  `result.json`'s `search.trials` gains `merged_identical` and `min_common` (the minimum used). `evaluation.search`
+  minimums are at least `COMMON_DATES_FLOOR` (30).
 - **Bankruptcy.** Under `evaluation.on_bankrupt: stop` the engine floors the equity frame at the first session
   whose attribution equity is at or below zero (attribution 0, its return -1 there and 0 after; the null's gross
   return 0 after it), on every run and rerun; `continue` keeps the booked path. `BacktestResult.bankruptcy`
@@ -313,8 +313,10 @@ written against the development tree:
 - A sheet without `family` is now counted in its sheet id's family, not the whole ledger
   (`search.FAMILY_DEFAULT`).
 - `search.COMMON_DATES_MIN` is a dict by frequency (was the int 252); `rho_bar_matrix` keeps 252 as its default.
-  A ledger re-read under this version can give a smaller N (identical series merge) and, for per-decision
-  series, a smaller N_eff (pairs from 60 common decisions) than before.
+  A ledger re-read under this version can give, for per-decision series, a smaller N_eff (pairs from 60 common
+  decisions) than before; its entries never merge (they carry no inference hash).
+- `evaluation.search` minimums are at least `COMMON_DATES_FLOOR` (30): a stored sheet that set one between 2
+  and 29 is refused; raise it to 30 or more.
 - A run whose attribution equity reaches zero now has a floored equity frame by default (`on_bankrupt: stop`):
   its `equity.parquet`, the returns the ledger stores and every figure read from them stop at the bankruptcy
   session. `on_bankrupt: continue` gives the earlier frame.
