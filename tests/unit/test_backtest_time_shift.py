@@ -551,8 +551,24 @@ def test_nominal_plan_within_one_decision(model, schedule):
 
     s = _sheet_of(model, schedule, years=3)
     nominal = time_shift_plan(s, nominal=True)
-    assert abs(nominal.g_decisions - time_shift_plan(s).g_decisions) <= 1
+    exact = time_shift_plan(s)
+    assert abs(nominal.g_decisions - exact.g_decisions) <= 1
     assert nominal.sessions_per_decision in NOMINAL_SESSIONS_PER_DECISION.values()
+    assert abs(nominal.t_d - exact.t_d) <= max(2, 0.02 * exact.t_d)
+
+
+def test_nominal_plan_reads_no_calendar(monkeypatch):
+    from quant_lab.backtest.nulls import time_shift_plan
+
+    s = _sheet_of(MA_20_200)
+
+    def no_calendar(*a, **k):
+        raise AssertionError("a calendar was read")
+
+    monkeypatch.setattr(nulls, "decision_schedule", no_calendar)
+    monkeypatch.setattr("quant_lab.pit.calendar.TradingCalendar.__init__", no_calendar)
+    p = time_shift_plan(s, nominal=True)
+    assert (p.t_d, p.g_decisions, p.n_independent, p.tight) == (240, 12, 20, True)
 
 
 def test_plan_reads_the_sheet_parameters():

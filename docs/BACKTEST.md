@@ -763,15 +763,19 @@ uncertainties move with the scores.
   (`time_shift_offsets_thinned`, its count all the offsets, its message the number used). With n_independent =
   ⌊T_d / g⌋ below `min_independent`, or fewer offsets than that, the leg is `not_enough_data` and runs nothing;
   fewer than `min_independent` offsets with a finite t also give `not_enough_data` (`shift_too_few_finite`), with
-  no p. Below 20 finite offsets (a `min_independent` lowered under 20) the decision reads the leg as
+  no p (the decision's `independent_shifts_below_min` and `finite_shifts_below_min`; the leg's `details` carry
+  its `min_independent`). Below 20 finite offsets (a `min_independent` lowered under 20) the decision reads the leg as
   `null_draws_below_20`: the p cannot go below 0.05.
 - **The plan before a run** (`time_shift_plan(sheet)`, a `ShiftPlan`): the same gap from the decision schedule
   (the calendar's median sessions between scheduled decisions; `nominal=True` reads
-  `NOMINAL_SESSIONS_PER_DECISION`, 1, 5 and 21 for daily, weekly and monthly, no calendar), T_d the scheduled
+  `NOMINAL_SESSIONS_PER_DECISION`, 1, 5 and 21 for daily, weekly and monthly, and a nominal T_d, the period's
+  calendar days over the days of one decision, 365.25 / 252, 7 or 365.25 / 12: no calendar, no schedule check), T_d the scheduled
   decisions **assuming the first is scored**, `n_independent` = ⌊T_d / g⌋, `spare` = n_independent −
   `min_independent`, `reachable` when spare ≥ 0, `tight` when reachable with spare · g · s below the model's
   look-back (s the sessions per decision), the history needed `min_independent` · g · s / 252 years and the
-  history available T_d · s / 252, the offsets and those used (at most `max_offsets`). The run counts only its
+  history available T_d · s / 252, the offsets and those used (at most `max_offsets`). `tight` is an
+  approximation that errs on warning: it ignores the remainder T_d mod g and uses the median sessions per
+  decision. The run counts only its
   scored span, so a tight plan can fail: without data before the period, a model's warm-up leaves early
   decisions unscored. A moving average 20/200 on one entity, monthly over 20 years: g = ⌈220 / 21⌉ + 1 = 12, 240
   decisions, exactly 20 shifts (no spare, tight); without pre-period data about 10 decisions are lost and the run
@@ -1107,12 +1111,13 @@ units; the Sharpe form has `se_sharpe`, the Sharpe's standard error at SR₀, in
 status, p, usable draws), `attainable`, `not_enough_data`, `degraded_reasons`, `bankrupt`, `ruin`,
 `disclosures`, `verdict: null` and `reason`
 ("exploratory: no confirmatory gate yet"). `not_enough_data` names `rho_c_ge_1` (the Amihud–Hurvich ρ̂ᶜ at or above 1),
-`independent_shifts_below_20` (the time shift's ⌊T_d/g⌋ or its offsets below 20), `too_few_observations` (fewer
+`independent_shifts_below_min` (the time shift's ⌊T_d/g⌋ or its offsets below its `min_independent`, carried in
+the leg's `details`), `finite_shifts_below_min` (enough offsets, fewer than `min_independent` with a finite t,
+`shift_too_few_finite`), `too_few_observations` (fewer
 than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing),
 `zero_variance` (a null whose observed t is missing because the registered series does not vary, the
-registered reason `zero_variance`), `null_draws_below_20` (a leg with fewer than 20 usable draws: 1/(1 + 19) =
-0.05 is not below 0.05; a time shift with enough offsets but fewer than 20 with a finite t,
-`shift_too_few_finite`, maps here) and `null_p_floor_above_level` (a relabelling whose smallest attainable p,
+registered reason `zero_variance`), `null_draws_below_20` (a leg that ran with fewer than 20 usable draws:
+1/(1 + 19) = 0.05 is not below 0.05; a time shift whose `min_independent` is lowered under 20 lands here) and `null_p_floor_above_level` (a relabelling whose smallest attainable p,
 `nulls.null_p_floor`, is not below the level: it cannot reject). `attainable` is false when a null leg did not
 run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the null p is NaN, or
 the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR) [OURS: a rule
@@ -1668,7 +1673,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun); 0 after a bankruptcy under `on_bankrupt: stop` | `nulls.gross_returns` | [OURS] |
 | signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
 | random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
-| null comparison | every leg (relabelling, time shift, random text) compares the gross HAR t for a strategy-return quantity, the net p beside it (`p_net`); `signal_link` compares the signal (`compared_on`) | `nulls.NULL_COMPARED_ON` | the ruling on the null's turnover; the time shift for one rule across legs (net 5.0 %, gross 6.0 %: no calibration gain); the random text for one rule (its cost-bearing size on gross unmeasured) |
+| null comparison | every leg (relabelling, time shift, random text) compares the gross HAR t for a strategy-return quantity, the net p beside it (`p_net`); `signal_link` compares the signal (`compared_on`) | `nulls.NULL_COMPARED_ON` | [OURS] (the null's turnover biases the net p); the time shift for one rule across legs (net 5.0 %, gross 6.0 %: no calibration gain); the random text for one rule (its cost-bearing size on gross unmeasured) |
 | combined null p | the larger of the relabelling (or shift) p and the random-text p, each its compared (gross) p; a leg not run is left out; a net-bias disclosure does not block a leg | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
 | null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version, the real predictions' hash, the observed value, and for the relabelling its map), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |

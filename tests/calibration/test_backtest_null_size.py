@@ -81,11 +81,17 @@ def _excess_world(args):
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=DRAWS)
     if rep.status != "done":
         return None
-    scored = [
-        nulls.null_score(d, rep.tail) for d in rep.draws_detail
-    ]  # a draw bankrupt with no t: the worst value
-    return (rep.observed_net, rep.observed, [d.statistic for d in scored],
-            [d.statistic_gross for d in scored], rep.real_turnover, rep.null_turnover_mean, rep.p)  # fmt: skip
+    no_t = [d.bankrupt == "no_t" for d in rep.draws_detail]  # scored per tail when a rate is computed
+    return (rep.observed_net, rep.observed, [d.statistic for d in rep.draws_detail],
+            [d.statistic_gross for d in rep.draws_detail], rep.real_turnover, rep.null_turnover_mean, rep.p,
+            no_t)  # fmt: skip
+
+
+def scored(values, no_t, tail) -> np.ndarray:
+    """The draws as a p in ``tail`` reads them: a draw bankrupt before it has a t is that tail's worst value
+    (``nulls.WORST_VALUE``), whatever tail the run registered."""
+    v = np.asarray(values, dtype=float)
+    return np.where(np.asarray(no_t, dtype=bool), nulls.WORST_VALUE[tail], v)
 
 
 def _pool_map(fn, items):
@@ -174,7 +180,7 @@ def test_relabel_size_on_excess_return():
     rates = {}
     for name, obs_i, null_i in (("net", 0, 2), ("gross", 1, 3)):
         for tail in ("positive", "negative", "abs"):
-            ps = [monte_carlo_p(np.asarray(x[null_i], dtype=float), x[obs_i], tail)[0] for x in tested]
+            ps = [monte_carlo_p(scored(x[null_i], x[7], tail), x[obs_i], tail)[0] for x in tested]
             k = float(np.sum(np.asarray(ps) < ALPHA))
             rates[(name, tail)] = (k / 400, k / max(len(tested), 1))
     for key, (u, c) in rates.items():

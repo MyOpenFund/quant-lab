@@ -445,7 +445,8 @@ def test_time_shift_not_enough_data_is_named(world, cat):
     sh = _sheet(world, NAMES[:4], evaluation={"nulls": {"draws": 20}})  # 52 weekly decisions: few shifts
     e = evaluate(sh, cat, run_backtest(sh, cat))
     assert e.nulls.main.status == "not_enough_data"
-    assert "independent_shifts_below_20" in e.decision["not_enough_data"] and e.degraded
+    assert "independent_shifts_below_min" in e.decision["not_enough_data"] and e.degraded
+    assert e.nulls.main.details["min_independent"] == 20
 
 
 def test_forced_relabel_on_one_entity_is_refused_not_raised(world, cat):
@@ -1051,3 +1052,31 @@ def test_ruin_text_when_the_fall_exceeds_the_peak():
     assert r.ruin.drawdown < -1.0
     msg = {d.code: d for d in r.disclosures}["ruin_level_reached"].message
     assert "more than its running peak" in msg and "%" not in msg.split("(")[0]
+
+
+@pytest.mark.parametrize(
+    ("n_independent", "draws", "too_few_finite", "reason"),
+    [
+        (25, 100, False, "independent_shifts_below_min"),  # 25 shifts against min_independent 30
+        (31, 25, False, "independent_shifts_below_min"),  # enough shifts, 25 offsets
+        (31, 100, True, "finite_shifts_below_min"),  # enough offsets, 25 with a finite t
+    ],
+)
+def test_time_shift_reasons_read_the_legs_min_independent(n_independent, draws, too_few_finite, reason):
+    """The decision names a time shift short of its own min_independent (here 30, not the default 20), whatever
+    the default: 25 shifts or offsets are enough for 20 and too few here."""
+    from quant_lab.backtest.instruments import Disclosure
+
+    disc = (Disclosure("shift_too_few_finite", "x", 25),) if too_few_finite else ()
+    leg = _leg(kind="time_shift", status="not_enough_data", p=math.nan, n_used=25 if too_few_finite else 0,
+               draws=draws, n_independent=n_independent, mc_se=None, disclosures=disc,
+               details={"min_independent": 30})  # fmt: skip
+    d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == [reason] and not d["attainable"]
+
+
+def test_time_shift_below_20_finite_offsets_is_the_p_floor():  # min_independent 10, 15 offsets with a t: done
+    leg = _leg(kind="time_shift", status="done", n_used=15, draws=15, n_independent=12, mc_se=None,
+               details={"min_independent": 10})  # fmt: skip
+    d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["null_draws_below_20"]

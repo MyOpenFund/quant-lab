@@ -396,7 +396,9 @@ def test_early_bankrupt_draw_survives_the_checkpoint(tmp_path):
     first = run_null(s, cat, real, kind="relabel", draws=20, checkpoint=path)
     again = run_null(s, cat, real, kind="relabel", draws=20, checkpoint=path)
     assert [d.statistic for d in again.draws_detail] == [d.statistic for d in first.draws_detail]
-    assert again.p == first.p and again.n_nan == 0
+    assert again.p == first.p and again.p_net == first.p_net and again.n_nan == 0
+    assert len(again.draws_detail) == len(first.draws_detail) == 20
+    assert all(nulls._same_draw(a, b) for a, b in zip(again.draws_detail, first.draws_detail, strict=True))
 
 
 def test_continue_keeps_an_early_bankrupt_draw_out_of_the_p():  # the earlier behaviour, flagged

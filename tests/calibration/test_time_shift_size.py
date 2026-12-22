@@ -188,10 +188,11 @@ def _five_world(i: int) -> tuple[float, float, float]:
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     if rep.status != "done":
         return math.nan, math.nan, math.nan
-    scored = [
-        nulls.null_score(d, rep.tail) for d in rep.draws_detail
-    ]  # a draw bankrupt with no t: the worst value
-    less = monte_carlo_p([d.statistic_gross for d in scored], rep.observed, "negative")[0]
+    # the less tail's own worst value for a draw bankrupt before it has a t (not the registered tail's)
+    gross = [
+        nulls.WORST_VALUE["negative"] if d.bankrupt == "no_t" else d.statistic_gross for d in rep.draws_detail
+    ]
+    less = monte_carlo_p(gross, rep.observed, "negative")[0]
     return rep.p_net, rep.p, less
 
 

@@ -383,20 +383,26 @@ class ShiftPlan:
 
 def time_shift_plan(sheet: StrategySheet, *, nominal: bool = False) -> ShiftPlan:
     """The time shift's ``ShiftPlan`` of ``sheet`` before any run: from ``decision_schedule(sheet)`` (its errors
-    raised as they are) and the sheet's ``evaluation.nulls.time_shift``; ``nominal`` reads no calendar (the
-    sessions per decision of ``NOMINAL_SESSIONS_PER_DECISION``)."""
-    sched = decision_schedule(sheet)
+    raised as they are) and the sheet's ``evaluation.nulls.time_shift``. ``nominal`` reads no calendar: the
+    sessions per decision of ``NOMINAL_SESSIONS_PER_DECISION`` and a nominal ``t_d``, the period's calendar days
+    over the days of one decision (365.25 / 252 daily, 7 weekly, 365.25 / 12 monthly), rounded (at least 1); the
+    schedule's checks (``as_of``) are not made."""
     if nominal:
         sch = sheet.schedule
         freq = "daily" if sch.daily else "monthly" if sch.monthly is not None else "weekly"
         spd = float(NOMINAL_SESSIONS_PER_DECISION[freq])
+        days = (sheet.period.end - sheet.period.start).days + 1
+        per_decision = {"daily": 365.25 / PERIODS_PER_YEAR, "weekly": 7.0, "monthly": 365.25 / 12}[freq]
+        t_d = max(1, round(days / per_decision))
     else:
         from quant_lab.pit.calendar import TradingCalendar
 
+        sched = decision_schedule(sheet)
         spd = _sessions_per_decision(TradingCalendar(sheet.schedule.calendar), [d.session for d in sched])
+        t_d = len(sched)
     gap = _gap(sheet, spd)
     ts = sheet.evaluation.nulls.time_shift
-    t_d, g = len(sched), gap.g_decisions
+    g = gap.g_decisions
     n_ind = t_d // g
     spare = n_ind - int(ts.min_independent)
     lookback = int(_model_info(sheet).lookback)
@@ -721,7 +727,8 @@ class NullDraw:
     and the number of decisions whose skip differs from the real run's. ``same_as_real``: the draw's predictions
     equal the real run's at every decision (a random-text draw that never reached the text). ``bankrupt`` is
     ``None`` for a draw whose rerun never reached zero equity, else ``truncated`` (floored under ``on_bankrupt:
-    stop``, its statistics cut at its own bankruptcy session), ``no_t`` (likewise, with no t left: the report scores
+    stop``, its statistics cut at its own bankruptcy session), ``no_t`` (likewise, with no registered net t left:
+    the report scores
     it as the worst value in the tested direction, ``null_score``) or ``continued`` (``on_bankrupt: continue``:
     the booked path kept). The draw holds what was computed (NaN without a t), as its checkpoint line and the
     report's ``draws_detail`` do: only the p reads a ``no_t`` draw as ``WORST_VALUE[tail]`` (``null_score``), so a
@@ -1166,7 +1173,9 @@ def _rerun_draw(
 
 
 def _bankrupt_kind(res: BacktestResult, t: float) -> str | None:
-    """``NullDraw.bankrupt`` of a draw's rerun ``res`` with registered t ``t``."""
+    """``NullDraw.bankrupt`` of a draw's rerun ``res`` with registered t ``t``: ``no_t`` when the registered net t
+    is NaN (fewer than ``INFERENCE_MIN_N`` observations before the bankruptcy); the gross t of the same cut series
+    is then NaN too."""
     bk = res.bankruptcy
     if bk is None:
         return None
@@ -1176,9 +1185,14 @@ def _bankrupt_kind(res: BacktestResult, t: float) -> str | None:
 
 
 WORST_VALUE = {"positive": -math.inf, "negative": math.inf, "abs": 0.0}
-"""The statistic a draw bankrupt before it has a t takes, by tail [OURS]: the worst value in the tested direction
-(``-inf`` for ``greater``, ``+inf`` for ``less``, 0 for the two-sided |t|), so it never counts as at least as
-extreme as the observed value in favour of the strategy, and it is never dropped as a NaN draw."""
+"""The statistic a draw bankrupt before it has a t takes when the p is computed, by tail [OURS]: the worst value in
+the tested direction (``-inf`` for ``greater``, ``+inf`` for ``less``, 0 for the two-sided |t|). Such a draw never
+counts as at least as extreme as the observed value, and it stays in the denominator rather than being dropped
+as a NaN draw, so the p is lower than with the draw dropped: the rule favours the strategy, it is not the
+conservative side. It is still a valid test: the real run and every draw go through the same path functional
+(floor at the bankruptcy, cut statistic, the worst value without a t), so they stay exchangeable under the null,
+and a real run that goes bankrupt is never attainable (``degraded_reasons`` ``bankrupt``), so the rule never
+rescues a strategy that went bankrupt itself."""
 
 
 def null_score(draw: NullDraw, tail: str) -> NullDraw:
@@ -1598,7 +1612,7 @@ def _run_null(
             n_bk = sum(bk.values())
             disc.append(Disclosure("null_draws_bankrupt", f"{n_bk} null draw(s) went bankrupt: "
                                    + "; ".join(parts), n_bk))  # fmt: skip
-        details: dict[str, Any] = {}
+        details: dict[str, Any] = {"min_independent": need} if kind == "time_shift" else {}
         if kind == "time_shift" and detail:
             moved, lost, cells = _mask_differs(real.predictions, _universes(real), skipped, span,
                                                [d.draw for d in detail])  # fmt: skip

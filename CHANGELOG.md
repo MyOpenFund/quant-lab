@@ -175,16 +175,17 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
   reassigns each date's real scores (a global permutation contracted to each date's scored set; or a circular
   order, `RELABEL_MAP`), replacing the specification's stateful donor map, which drifts toward the identity; the statistic is the registered HAR t,
-  gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
+  compared on gross returns for a strategy-return quantity with the net p beside it, and the null's turnover. Strategy-return quantities replay through the real run's
   `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun
   and is computed in batches. Draws are seeded by index, run in a process pool (`workers`, fork on Linux, spawn
   elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. On factor worlds with
   persistent means and permanent score components, the rank-IC size is in its band (4.0 % at the attainable 4.5 %)
   with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
-  anti-conservative for `greater` (its reassignments add turnover), so that calibration is a strict expected
-  failure and the fallback to gross is pending a ruling. The net bias is disclosed by the registered direction
-  (`null_net_anticonservative`, for which `combined_null_p` gives NaN, or `null_net_conservative`; two-sided by
-  the null's centre; a gap within `NET_TURNOVER_RTOL` is not disclosed). A relabelling
+  anti-conservative for `greater` (its reassignments add turnover: 9.50 %), so every leg compares on gross returns
+  (3.50 % `greater`, 6.00 % `less` on the same worlds) and the calibration accepts on the gross p. The net bias
+  is disclosed on the net p by the registered direction (`null_net_anticonservative` or `null_net_conservative`,
+  information beside the compared p; two-sided by the null's centre; a gap within `NET_TURNOVER_RTOL` is not
+  disclosed). A relabelling
   that is the identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The
   checkpoint head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind, the null's
   revision (`NULL_REVISION`) and numpy's version; a checkpoint is checked whole (UTF-8, every line, no draw
@@ -336,7 +337,9 @@ written against the development tree:
   quantity (`nulls.NULL_COMPARED_ON`), the net p beside it. `NullReport` gains `compared_on`, `observed_net` and
   `p_net`; `observed_gross` and `p_gross` are gone (they are `observed` and `p` now), so `nulls.*.p` and
   `decision["null_p"]` are the compared p. `combined_null_p` no longer gives NaN for a leg disclosing
-  `null_net_anticonservative`, and the decision's disclosures no longer list it. A `no_t` bankrupt draw stays NaN
+  `null_net_anticonservative`, and the decision's disclosures no longer list it. The decision's time-shift reasons are
+  `independent_shifts_below_min` (was `independent_shifts_below_20`) and `finite_shifts_below_min` (was
+  `null_draws_below_20`), against the leg's own `min_independent` (in its `details`). A `no_t` bankrupt draw stays NaN
   in `draws_detail`; the p scores it `nulls.WORST_VALUE[tail]`.
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.

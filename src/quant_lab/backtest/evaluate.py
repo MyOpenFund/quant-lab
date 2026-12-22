@@ -34,11 +34,12 @@ threshold, or, for a DSR-governed hypothesis, the Sharpe ``SR0 + (z_{DSR_LEVEL} 
 ``null_p`` (``nulls.combined_null_p``: the larger p of the legs run, each compared on gross returns for a
 strategy-return quantity, ``nulls.NULL_COMPARED_ON``; a net-bias disclosure bears on the net p beside it only), ``null_legs``, ``attainable`` (false
 without a hypothesis, ``no_hypothesis``, or without a finite corrected p, and for the DSR route a finite DSR,
-``analytic_leg_unavailable``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``,
+``analytic_leg_unavailable``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_min`` (the time
+shift's independent shifts or offsets below its ``min_independent``), ``finite_shifts_below_min`` (enough offsets,
+fewer than ``min_independent`` with a finite t, ``shift_too_few_finite``),
 ``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason, or a null whose
 observed t is missing), ``zero_variance`` (a null whose observed t is missing because the series does not vary),
-``null_draws_below_20`` (also a time shift with enough offsets but fewer than 20 finite ones,
-``shift_too_few_finite``), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level)),
+``null_draws_below_20`` (a leg that ran with fewer than 20 usable draws: its p cannot go below 0.05), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level)),
 ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
 ``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
 ``degraded_reasons`` (the ``not_enough_data`` reasons, then ``bankrupt`` for a run whose attribution equity
@@ -577,10 +578,11 @@ def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
     if r.status == "not_enough_data":
         if math.isnan(r.observed):  # the run's own t is missing: the registered reason says why
             return ["zero_variance" if registered.reason == "zero_variance" else "too_few_observations"]
-        if r.kind == "time_shift" and (
-            r.n_independent is None or r.n_independent < NULL_DRAWS_MIN_P or r.draws < NULL_DRAWS_MIN_P
-        ):
-            return ["independent_shifts_below_20"]
+        if r.kind == "time_shift":  # short of the leg's own min_independent (evaluation.nulls.time_shift)
+            need = int(r.details.get("min_independent", NULL_DRAWS_MIN_P))
+            if r.n_independent is None or r.n_independent < need or r.draws < need:
+                return ["independent_shifts_below_min"]
+            return ["finite_shifts_below_min"]
         return ["null_draws_below_20"]
     if r.status == "done" and 1.0 / (1.0 + r.n_used) >= DECISION_LEVEL:
         return ["null_draws_below_20"]
