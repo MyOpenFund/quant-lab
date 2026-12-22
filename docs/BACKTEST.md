@@ -526,10 +526,11 @@ what follows is how they read the run.
 
 ## Nulls
 
-`run_null(sheet, catalog, real, *, kind, draws, workers=1, progress=None, checkpoint=None)` builds the null
-distribution of the registered statistic from the real run's cached predictions (`quant_lab.backtest.nulls`).
-This version runs the relabelling null (`kind="relabel"`); the time shift and the random-text leg come next
-(`[not_yet_supported]`).
+`run_null(sheet, catalog, real, *, kind, draws=None, workers=1, progress=None, checkpoint=None, out_dir=None)`
+builds the null distribution of the registered statistic (`quant_lab.backtest.nulls`). This version runs the
+relabelling null (`kind="relabel"`, `draws` draws, from the real run's cached predictions), the time shift
+(`kind="time_shift"`, every offset enumerated, `draws` left unset, from the cached predictions) and the random-text
+leg (`kind="random_text"`, predictions recomputed on random text).
 
 **The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
 as a set, and a map drawn once per draw and applied afresh at each decision (stateless) reassigns them. Draw `b`
@@ -567,6 +568,44 @@ decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one e
 `timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
 timing.
 
+**The time shift** (spec §6.3) tests the timing of the scores against the returns: each name's score path is
+shifted circularly by an offset o (in decisions) while the returns stay where they are. The null score of entity
+e at decision d is its real score at decision (d − o) mod T_d, kept for the names of d's universe; a name absent
+or unscored at the source decision gets NaN, so the NaN mask moves with the scores (`shift_mask_differs` counts
+the offsets whose mask is not the real one, and `shift_nan_cells` the cells with a finite real score that get a
+NaN shifted one, over all offsets, with their share in the report's `details`). Expected returns and
+uncertainties move with the scores.
+
+- **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `TIME_SHIFT_MARGIN_SESSIONS` (20,
+  spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
+  g = max(1, ⌈g_sessions / sessions_per_decision⌉) + `TIME_SHIFT_EXTRA_PERIODS` decisions. The extra decision
+  period is [OURS] and conservative: the registered statistic pairs a decision's score with the return of the
+  period after it, from the fill after the decision to the next fill, so the gap also covers that window, fill
+  lag included. Monthly decisions with lookback and horizon 0 show why: ⌈20 / 21⌉ = 1, and with g = 1 the nearest
+  wrapped offset (T_d − 1) gives decision k the score of decision k + 1, made inside k's return window (before
+  the fill that ends it) at every decision; with g = 2 never (a unit test). Momentum with lookback 126 on weekly
+  decisions gives ⌈146 / 5⌉ + 1 = 31.
+- **The offsets**: every o in [g, T_d − g] (`shift_offsets`), each a draw labelled `offset:<o>`. With
+  n_independent = ⌊T_d / g⌋ below `TIME_SHIFT_MIN_INDEPENDENT` (20, spec), or fewer offsets than that, the leg
+  is `not_enough_data` and runs nothing; fewer than 20 offsets with a finite t also give `not_enough_data`
+  (`shift_too_few_finite`), with no p.
+- **The scored span** [OURS]: T_d counts the decisions from the first with a finite score to the last; the
+  decisions outside it (a model's warm-up, or skips at the end) keep their real predictions and are not shifted
+  (`shift_span` counts them). Shifting a warm-up of NaN scores into the middle would break every one-entity
+  score path into two pieces (no Amihud-Hurvich t) and move a block of cash into the middle of a strategy.
+- A decision the real run skipped replays `Prediction({})`; a skipped source decision gives NaN scores.
+- **The p** is the enumeration's (1 + #{s_o at least as extreme}) / (1 + |O|) in the registered tail, with no
+  Monte Carlo SE (`mc_se` None); offsets without a t are left out (`null_draws_nan`). The test assumes the joint
+  process of scores and returns is stationary (`stationarity_assumed`, always disclosed).
+- **Statistic**: `signal_link` needs no rerun, on one entity or many. On one entity each offset recomputes the
+  Amihud–Hurvich t (`registered_inference`'s leg) on the shifted score path and the real run's next-period
+  returns; on several entities, the rank IC t of the shifted scores (a name whose null score is NaN leaves that
+  decision's IC, and the returns' ranks are recomputed on the names left). A strategy-return quantity reruns
+  every offset (replay + prepared, as the relabelling's draws), gross and net.
+
+The `auto` choice between the two nulls (relabelling on a median universe of 10 names or more, the
+time shift below) belongs to the evaluation; `run_null` runs the kind it is given.
+
 **The runner.** The statistic is the registered HAR t (`NULL_STATISTIC = "t"` [OURS]), not the raw estimate:
 null runs have other volatilities and turnovers, and the t is closer to pivotal; each draw stores the estimate
 beside it. The observed value is `registered_inference` on the real run's statistic series.
@@ -601,21 +640,92 @@ beside it. The observed value is `registered_inference` on the real run's statis
   hold during a draw, and spawn (`NULL_START_METHOD`) is the remedy where that cannot be assumed. Draws are seeded
   by their index and returned in order: the report does not depend on `workers` (a
   test). The library default is 1.
-- **Checkpoint.** `checkpoint` (a file) keeps a header (`quant-lab/null-checkpoint/v1`: sheet hash, data
-  fingerprint, the real predictions' hash (`search.replay_hash`), kind, statistic and the observed value) and one
-  line per finished draw; a rerun on the same header reuses its draws. A line cut by a kill reruns its draw (the
-  next line starts on a new line); a cut or other header, a draw line with missing keys or a label that is not
-  its draw's is `[bad_checkpoint]`.
+- **Status.** With `out_dir`, the time shift writes the status phase `time_shift` (`running`, done/total) as
+  offsets finish and writes back the earlier status at the end, as the random-text leg does; an offset that
+  raises writes `failed`. Its checkpoint head carries the model code version, and a torn last line is healed.
+- **Checkpoint.** `checkpoint` (a file) keeps a head (`quant-lab/null-checkpoint/v1`: sheet hash, data
+  fingerprint, model code version, the real predictions' hash (`search.replay_hash`), kind, statistic, the
+  observed value, and for the relabelling its map) and one `quant-lab/null-draw/v1` line per finished draw; a
+  rerun on the same head reuses its draws. A torn last line (a write cut by a kill) is cut off and its draw
+  reruns. For every kind, an unreadable or other head, a draw line without every field, and a label that is not
+  its draw's (`relabel:<b>`, `offset:<o>`, `random-text:<b>`) are `[bad_checkpoint]`.
 - **Tiny universes.** With n names there are at most n! permutations ((n − 1)! circular orders), so at most that
   many distinct null values: the smallest p is `null_p_floor(n, draws)` = 1 / (1 + min(draws, n!)) [OURS], and
   `null_p_floor_above_level` is disclosed when it is not below `NULL_LEVEL` (0.05): three names or fewer (four
   under `circular`), or fewer than 20 draws.
+
+**The random-text leg** (the specification's random-text null) tests whether the text carries the signal: the predictions are recomputed
+with the text replaced by noise, as phase 1's random-text null does (`random_text_lookups`). It applies when the
+model reads text (`ModelInfo.inputs` include `documents` or `vectors`, `needs_random_text`) and
+`evaluation.nulls.random_text` is not `off`; otherwise `run_null(kind="random_text")` returns `status="not_run"`
+with `random_text_not_applicable` (or `random_text_off`). Its draw count is `random_text_draws`, else `draws`
+(the caller passes it).
+
+- **Draw b's inputs** (`random_text_inputs(sheet, catalog, b)`): `random_text_lookups(sheet.seed, b, dim=...,
+  vocabulary=...)`, the random unit vectors of the model's vector source's dimension (`None` without one) and
+  random tokens drawn from the unigram pool of the model's text sources (`text_source`, `vector_source`, at the
+  top of the model's parameters or in `measure_params`) at `period.as_of` (`stats.unigram_pool`, the pool phase
+  1 uses, factored out of the study runner unchanged). Text lengths are kept; the content is noise. The sources
+  are found from those parameter names only (the model's validated parameters; `ModelInfo` names no source): a
+  model that reads text and names neither is refused (`[random_text_no_source]`), a `vector_source` that is not
+  a vector source is `[bad_model_params]`, and text sources that hold no token give `[random_text_empty_pool]`
+  at the first random token a measure asks for.
+- **A void leg is refused.** After each draw the run's scores are compared with the real run's; a draw equal at
+  every decision (a model that reads the view directly, not through the input services) stops the leg with
+  `status="refused"`, p NaN and the disclosure `null_identity`. A leg that passes the check discloses
+  `random_text_draws_differ`.
+- **One variant per draw, a fresh cache.** The inputs carry the variant `random-text:<b>` and no cache, so each
+  draw's run makes a fresh `MeasureCache` and every key it stores names its variant: a draw never reads a real
+  value, and a real run never reads a draw's (a test shares one cache between a real run and two draws, poisons
+  the real values and checks the keys differ and no poisoned value reaches a draw).
+- **Booking reused.** A draw is `run_backtest(options=RunOptions(inputs=..., prepared=real.prepared,
+  lookahead=False, ledger=False, statistic=False))`: an internal run that books through the real run's
+  `PreparedRun` (equal to a fresh booking, a test). The statistic is the registered t, as for the relabelling;
+  a strategy-return quantity also gets the gross t and the turnover. The relabelling's identity refusals do not
+  apply (one entity is tested).
+- **Background job.** One draw costs about one text run, so `out_dir` (the run directory) keeps a checkpoint
+  at `nulls/random_text.jsonl` (the `quant-lab/null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
+  line per draw: draw, label, statistic, estimate, gross t, turnover, skips, `same_as_real`, seconds) and
+  writes the status phase `random_text` (`running`, done/total) as draws finish. The head carries the model's
+  code version (`model_code_version`), so a checkpoint written by other model code is `[bad_checkpoint]`, as is an
+  unreadable head; a torn last line (a write cut by a kill) is cut off before the next line is appended. A
+  resume reruns only the missing draws. When the leg ends (done or refused), the status found before it is
+  written back (`completed`/`done` when there was none) [OURS: the simpler of the two, the caller owns the run's
+  phases]; a draw that raises writes `failed` with the error (paths scrubbed), then the error is raised.
+- **Two legs** [OURS]: a text sheet has two null legs (relabelling or shift, and random text); the null leg
+  of the decision rule is the larger of the two p values, so both must pass (`combined_null_p`; a leg
+  `not_run` is left out, a leg refused or without data gives NaN).
+
+Cost (`tests/perf/test_text_speed.py`, 100 entities, 10 years of monthly documents, 470 weekly decisions,
+measured 2026-12-22 on a loaded 4-core machine): a draw takes 93-95 s against 99 s for the real text run (the
+measures dominate; the reused booking saves little), so 200 draws are about 80 minutes at 4 workers and the leg
+runs as a background job.
+
+Calibration (`tests/calibration/test_random_text_size.py`, opt-in, no reduced copy since a draw is a full text
+run): 150 uninformative text worlds (10 names, monthly documents drawn from one Zipf vocabulary with a permanent
+per-name length, factor returns with heterogeneous betas, weekly decisions over 2 years, the rank IC), 99 draws
+each (the attainable size is 4 %). Measured 2026-12-22 (seed 20261223): 4.7 % rejected at 5 %, every world
+tested, mean p 0.50, under the bound 7.5 % (4 % plus 2 Monte Carlo SE); the test also requires a rate of at least
+1 %, at least 90 % of the worlds tested and a mean p in [0.4, 0.6]. The world draws its text the way the null
+does (i.i.d. words from one vocabulary), so the real run is exchangeable with the draws: the calibration
+validates the leg's machinery, not its robustness to a per-name persistent vocabulary, which the relabelling leg
+covers through the max rule (both legs must pass).
 
 **Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
 weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
 takes 3.9 s serially; 200 draws took 227 s at 4 fork workers (1.14 s a draw), within the budget. The budget is
 stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 8.9 s at 1 worker (no rerun; 52 s
 before the draws were batched).
+
+The time shift reruns every offset for a strategy-return quantity. On a 5-entity copy of the perf world (20 years
+daily, weekly momentum, excess return; `test_time_shift_small_universe_budget`, bound 600 s at 4 workers [OURS],
+the spec's budget applied to the enumerated count), momentum with lookback 126 (measured with g = 30 before the
+extra decision period, 933 offsets on 992 decisions; with it, g = 31 and 931 offsets). Measured: a serial cost of
+about 1 CPU-s an offset (0.98–1.18 s); 860 s at 2 fork workers (0.92 s an offset) on a 4-core Linux machine
+shared with other jobs (load about 6). Extrapolated, about 250–300 s at 4 idle workers. **The 4-worker budget is
+unverified**: the test skips its assertion below 4 workers (`budget stated at 4 workers`), and the relabelling
+budget test does the same. A one-entity `signal_link` offset is one
+Amihud–Hurvich fit (about 0.5 ms): 260 offsets take about 0.13 s.
 
 **Calibration** (`tests/calibration/test_backtest_null_size.py`, 199 draws, size over all worlds with "not
 enough data" counted as no rejection). The worlds (`tests/null_world.py`) carry no effect but the structure a
@@ -648,6 +758,30 @@ and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per
 real run; the mean null net t is −2.08 against −1.44 observed), so on net returns the null is anti-conservative,
 as the specification expects. The test is kept as a strict expected failure; comparing on gross returns with net
 beside it (the planned fallback) waits for a ruling, and nothing switches silently.
+
+**Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
+measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
+scores, monthly decisions with lookback and horizon 0; the test sets g = 1 (`shift_gap` now gives 2 with the
+extra decision period) and every offset in [1, T] is a draw. The statistic is the Amihud–Hurvich t; both tails come from the same draws. "U" is the rate over all worlds (a world
+without an observed t, ρ̂ᶜ ≥ 1, counted as no rejection), "C" over the tested worlds.
+
+| Case (T = 260 unless said) | tested | shift `greater` U / C | shift `less` U / C | conjunction `greater` U / C | conjunction `less` U | bounds |
+|---|---|---|---|---|---|---|
+| no effect, corr 0, AR(0.99) score | 74.6 % | 4.0 / 5.4 % | 3.6 / 4.9 % | 2.4 / 3.2 % | 2.1 % | shift per tail U ≤ 6.5 %, C ≤ 8 % |
+| no effect, corr 0, random-walk score | 54.0 % | 2.6 / 4.8 % | 2.5 / 4.6 % | 1.4 / 2.6 % | 1.4 % | as above |
+| Stambaugh (ρ 0.99, corr −0.9) | 73.7 % | 6.1 / 8.3 % | 0.03 / 0.03 % | 4.7 / 6.3 % | 0.0 % | conjunction `greater` U ≤ 6.5 %, C ≤ 8.5 %; `less` U ≤ 6.5 %; shift `greater` C ≤ 13 % |
+| Stambaugh, T = 520 | 90.7 % | 6.5 / 7.2 % | 0.2 / 0.3 % | 4.8 / 5.3 % | 0.1 % | as above |
+
+On the Stambaugh fixture the Amihud–Hurvich test alone rejects 6.0 / 8.1 % (`greater`, U / C) at T = 260 and
+5.9 / 6.5 % at 520: the shift alone is oversized in the bias direction as much as the analytic test, and the
+conjunction of the two brings the rate back under 5 % over all worlds. Power, one entity, AR(0.9) score,
+corr −0.9, β planted at 2.8 × √((1 − ρ²)/T): the conjunction rejects 85.1 % at T = 260 and 88.9 % at 520 (shift
+alone 88.1 % and 91.0 %; bound > 50 %). The `slow` copy runs the same code on 400 worlds (power 200) with the
+bounds moved out by 3 Monte Carlo SE. The five-name cost-bearing calibration (threshold rule, 10 bp, excess
+return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %,
+`less` tail 5.5 %. These worlds (constant model, weekly) were run with g = 4, before the extra decision period;
+the gap is now 5 (offsets 5 to T_d − 5 instead of 4 to T_d − 4), and the rates have not been rerun. The
+one-entity cases set g = 1 themselves (`GAP` in the test) and are unchanged.
 
 ## The result and the run directory
 
@@ -700,8 +834,8 @@ run's fields and the positions booked at each close, and it builds the journal w
 `sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
 written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
 (`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead` (one step per rerun: three per tested
-decision, `lookahead.RERUNS_PER_CUT`), `writing`
-(one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
+decision, `lookahead.RERUNS_PER_CUT`), `random_text` (one step per random-text null draw, when `run_null`
+is given the run directory), `time_shift` (one step per offset, likewise), `writing` (one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
 (absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
 total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then
 `os.replace`, so a crash while writing leaves the previous status and no temporary file. No file names a host or
@@ -927,8 +1061,15 @@ used by the backtest commands.
 | relabelling donor map | stateless; `permutation` (default): a global permutation where its image is scored, the rest matched in id order to the remaining donors by a second priority; `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (a Decision for Marc) |
 | null p floor | `1 / (1 + min(draws, K))`, K = n! (`permutation`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
+| time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
+| time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
+| time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
+| time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
 | signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
+| random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
+| combined null p | the larger of the relabelling (or shift) p and the random-text p; a leg not run is left out | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
+| null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version, the real predictions' hash, the observed value, and for the relabelling its map), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
 | null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
 | session closes | memoised per calendar name | `pit.calendar.TradingCalendar.close_utc` | [OURS] (speed; same values) |

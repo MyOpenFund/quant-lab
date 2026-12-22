@@ -27,11 +27,29 @@ run's assignment in part, which made it conservative and cost power.]
 ``PreparedRun`` (``RunOptions(replay=..., prepared=real.prepared)``), as internal runs (no look-ahead test, no
 ledger entry, no statistic, a fresh measure cache, nothing written). For a ``signal_link`` quantity there is no
 rerun: the rank IC depends only on the scores and the real run's next-period returns. The null statistic is the
-registered HAR t (``NULL_STATISTIC``); the raw estimate is stored beside it. See docs/BACKTEST.md (Nulls).
+registered HAR t (``NULL_STATISTIC``); the raw estimate is stored beside it.
+
+The time-shift null circularly shifts each name's score path by an offset ``o`` (in decisions) and keeps the
+returns: the null score of entity ``e`` at decision ``d`` is its real score at decision ``(d - o) mod T_d``, kept
+for the names of ``d``'s universe (a name absent at the source decision gets NaN). ``T_d`` counts the decisions
+of the scored span, from the first decision with a finite score to the last [OURS: a warm-up before the first
+score keeps its real, empty predictions, so it is not moved into the middle of the path]. Every offset in
+``[g, T_d - g]`` is a draw, ``g`` the gap in decisions (``shift_gap``); fewer than ``TIME_SHIFT_MIN_INDEPENDENT``
+independent shifts (``T_d // g``) give ``not_enough_data``. ``signal_link`` needs no rerun, on one entity (the
+Amihud-Hurvich t of the shifted score path) or several (the rank IC); a strategy-return quantity replays each
+offset.
+
+The random-text null (phase 1's ``random_text_lookups``) recomputes the predictions with the text
+replaced by noise: draw ``b`` reads random unit vectors (the vector source's dimension) and random tokens drawn
+from the unigram pool of the model's text sources at ``period.as_of`` (``unigram_pool``), seeded by
+``(sheet.seed, b)``. Each draw has its own input variant (``random-text:<b>``) and a fresh measure cache, so it
+never reads a real value, and books through the real run's ``PreparedRun``. Its draws cost about one text run
+each; ``out_dir`` keeps a per-draw checkpoint (``nulls/random_text.jsonl``) and the ``random_text`` status phase. See docs/BACKTEST.md (Nulls).
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import multiprocessing as mp
@@ -48,25 +66,38 @@ from scipy.stats import rankdata
 
 from quant_lab.backtest.engine import RELABEL_STREAM, BacktestResult, RunOptions, run_backtest
 from quant_lab.backtest.instruments import Disclosure
-from quant_lab.backtest.models import Prediction
+from quant_lab.backtest.jobs import PHASES, read_status, write_status
+from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
 from quant_lab.backtest.sheet import StrategySheet, sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
     "NULL_CHECKPOINT_SCHEMA",
+    "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
     "NULL_START_METHOD",
     "NULL_STATISTIC",
+    "RANDOM_TEXT_INPUTS",
     "RELABEL_MAP",
     "RELABEL_MIN_SCORED",
+    "TIME_SHIFT_EXTRA_PERIODS",
+    "TIME_SHIFT_MARGIN_SESSIONS",
+    "TIME_SHIFT_MIN_INDEPENDENT",
     "NullDraw",
     "NullReport",
+    "ShiftGap",
+    "combined_null_p",
     "gross_returns",
+    "needs_random_text",
     "null_p_floor",
+    "random_text_inputs",
     "relabel_predictions",
     "relabel_step",
     "run_null",
+    "shift_gap",
+    "shift_offsets",
+    "shift_predictions",
 ]
 
 NULL_STATISTIC = "t"
@@ -83,6 +114,24 @@ fork there is unsafe with threads); under spawn the worker payload, the ``Prepar
 per worker."""
 
 NULL_CHECKPOINT_SCHEMA = "quant-lab/null-checkpoint/v1"
+NULL_DRAW_SCHEMA = "quant-lab/null-draw/v1"
+"""The schema of a checkpoint's draw line (after the ``NULL_CHECKPOINT_SCHEMA`` head)."""
+
+RANDOM_TEXT_INPUTS = ("documents", "vectors")
+"""A model whose ``ModelInfo.inputs`` include one of these reads text: its sheet gets the random-text leg."""
+
+TIME_SHIFT_MARGIN_SESSIONS = 20
+"""The time shift's gap is ``lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` sessions (the specification's 20)."""
+
+TIME_SHIFT_MIN_INDEPENDENT = 20
+"""Fewer independent shifts (``T_d // g``) than this give ``not_enough_data`` (the specification's 20)."""
+
+TIME_SHIFT_EXTRA_PERIODS = 1
+"""Decision periods added to the time shift's gap [OURS]: the registered statistic pairs a decision's score with
+the return of the period after it (from the fill after the decision to the next fill), so the gap also covers that
+window, fill lag included. Conservative: it removes offsets, never adds one."""
+
+NULL_KINDS = ("relabel", "time_shift", "random_text")
 
 RELABEL_MAP = "permutation"
 """The relabelling map [OURS] (see the module docstring): ``permutation`` (a global permutation, patched where its
@@ -199,6 +248,121 @@ def relabel_predictions(real: BacktestResult, draw: int, seed: int) -> dict[int,
     return _relabel(preds, _skipped(real), _scored_names(preds), int(seed), int(draw))
 
 
+# --- the time shift -------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ShiftGap:
+    """The time shift's gap: ``g_sessions = lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` (the sheet's model
+    ``ModelInfo``), ``sessions_per_decision`` the median count of sessions from one decision session to the next
+    [OURS], and ``g_decisions = max(1, ceil(g_sessions / sessions_per_decision)) + TIME_SHIFT_EXTRA_PERIODS``
+    (the statistic's own return window, one decision period [OURS])."""
+
+    g_sessions: int
+    g_decisions: int
+    sessions_per_decision: float
+
+
+def shift_gap(sheet: StrategySheet, real: BacktestResult) -> ShiftGap:
+    """The time shift's gap of ``real`` (a run of ``sheet``); see ``ShiftGap``."""
+    from quant_lab.backtest.inference import _calendar
+
+    m = sheet.signal.model
+    info = build_model(m.name, m.version, m.params).info
+    g_sessions = int(info.lookback) + int(info.horizon) + TIME_SHIFT_MARGIN_SESSIONS
+    cal = _calendar(real, None)
+    sess = [d.session for d in real.decisions]
+    steps = [cal.sessions_strictly_between(a, b) + 1 for a, b in itertools.pairwise(sess)]
+    spd = max(float(np.median(steps)), 1.0) if steps else 1.0
+    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)) + TIME_SHIFT_EXTRA_PERIODS, spd)
+
+
+def shift_offsets(g: int, t_d: int) -> range:
+    """Every offset of the time shift: ``[g, t_d - g]`` (the specification's range), empty when ``t_d < 2 g``."""
+    return range(int(g), int(t_d) - int(g) + 1)
+
+
+def _shift_span(
+    predictions: Mapping[int, Prediction], skipped: Mapping[int, str | None]
+) -> tuple[int, int] | None:
+    """The first and last decisions with a finite score (``None`` without any)."""
+    scored = [
+        d for d, p in predictions.items() if not skipped.get(d) and any(_finite(v) for v in p.scores.values())
+    ]
+    return (min(scored), max(scored)) if scored else None
+
+
+def _source(d: int, span: tuple[int, int], offset: int) -> int:
+    s0, s1 = span
+    return s0 + (d - s0 - offset) % (s1 - s0 + 1)
+
+
+def _moved(src: Prediction, universe) -> Prediction:
+    def pick(values: Mapping[str, float] | None) -> dict[str, float] | None:
+        return None if values is None else {e: values[e] for e in universe if e in values}
+
+    scores = {e: float(src.scores.get(e, math.nan)) for e in universe}
+    return Prediction(scores, pick(src.expected_return), pick(src.uncertainty), dict(src.meta))
+
+
+def _shift(predictions, universes, skipped, span, offset: int) -> dict[int, Prediction]:
+    out: dict[int, Prediction] = {}
+    for d in sorted(predictions):
+        if skipped.get(d):
+            out[d] = Prediction({})
+        elif span is None or not span[0] <= d <= span[1]:
+            out[d] = predictions[d]
+        else:
+            out[d] = _moved(predictions[_source(d, span, offset)], universes[d])
+    return out
+
+
+def _universes(res: BacktestResult) -> dict[int, tuple]:
+    return {dl["decision"]: tuple(dl["universe"]) for dl in res.decision_lines}
+
+
+def shift_predictions(real: BacktestResult, offset: int) -> dict[int, Prediction]:
+    """The time-shift null's predictions at ``offset`` (the module docstring), keyed by decision index as
+    ``real.predictions``: a replay for ``RunOptions(replay=...)``. A decision the real run skipped maps to
+    ``Prediction({})``; a decision outside the scored span keeps its real prediction. Expected returns and
+    uncertainties move with the scores."""
+    if isinstance(offset, bool) or not isinstance(offset, int | np.integer):
+        raise QuantLabError("bad_option", f"offset must be an integer, got {offset!r}")
+    skipped = _skipped(real)
+    return _shift(
+        real.predictions, _universes(real), skipped, _shift_span(real.predictions, skipped), int(offset)
+    )
+
+
+def _mask_differs(predictions, universes, skipped, span, offsets) -> int:
+    """On the non-skipped decisions of the span: the number of offsets whose shifted finite-score mask differs from
+    the real one, the (decision, name, offset) cells with a finite real score and a NaN shifted one, and the cells
+    with a finite real score times the number of offsets."""
+    s0, s1 = span
+    rows = [d for d in range(s0, s1 + 1) if not skipped.get(d)]
+    names = sorted({e for d in rows for e in universes[d]})
+    if not rows or not names:
+        return 0, 0, 0
+    col = {e: j for j, e in enumerate(names)}
+    L = s1 - s0 + 1
+    U = np.zeros((L, len(names)), bool)
+    F = np.zeros((L, len(names)), bool)
+    for d in range(s0, s1 + 1):
+        for e, v in predictions[d].scores.items():
+            if e in col and _finite(v):
+                F[d - s0, col[e]] = True
+    for d in rows:
+        U[d - s0, [col[e] for e in universes[d]]] = True
+    live = np.array([not skipped.get(d) for d in range(s0, s1 + 1)])
+    real = F & U
+    moved = lost = 0
+    for o in offsets:
+        null = np.roll(F, o, axis=0) & U
+        moved += bool((null != real)[live].any())
+        lost += int((real & ~null)[live].sum())
+    return moved, lost, int(real[live].sum()) * len(offsets)
+
+
 # --- gross returns and turnover -------------------------------------------------------------------------------
 
 
@@ -240,14 +404,126 @@ def _turnover(res: BacktestResult) -> float | None:
     return float(np.mean(t)) if t else None
 
 
+# --- the random text ------------------------------------------------------------------------------------------
+
+
+def _model_info(sheet: StrategySheet):
+    m = sheet.signal.model
+    return build_model(m.name, m.version, m.params).info
+
+
+def _model_params(sheet: StrategySheet) -> dict[str, Any]:
+    """The model's parameters as validated (defaults filled), as a mapping."""
+    m = sheet.signal.model
+    p = build_model(m.name, m.version, m.params).params
+    return p.model_dump() if hasattr(p, "model_dump") else dict(m.params)
+
+
+def _named_sources(params: Mapping[str, Any], key: str) -> list[str]:
+    """The sources the model's parameters name under ``key``, at the top level or in ``measure_params``."""
+    out = []
+    for where in (params, params.get("measure_params") or {}):
+        v = where.get(key) if isinstance(where, Mapping) else None
+        if isinstance(v, str) and v:
+            out.append(v)
+    return sorted(set(out))
+
+
+def needs_random_text(sheet: StrategySheet) -> bool:
+    """Whether the sheet gets the random-text leg: its model reads text (``ModelInfo.inputs`` include one of
+    ``RANDOM_TEXT_INPUTS``) and ``evaluation.nulls.random_text`` is not ``off``."""
+    if sheet.evaluation.nulls.random_text == "off":
+        return False
+    return any(i in RANDOM_TEXT_INPUTS for i in _model_info(sheet).inputs)
+
+
+def _random_text_spec(
+    sheet: StrategySheet, catalog
+) -> tuple[int | None, dict[str, int] | None, tuple[str, ...]]:
+    """The draws' vector dimension (the model's vector source's encoder, ``None`` without one), unigram pool (the
+    model's text sources at ``period.as_of``, ``None`` without a token) and text sources. The sources are found
+    under the parameter names ``text_source`` and ``vector_source`` (``_named_sources``): a model that reads text
+    and names neither is refused (``[random_text_no_source]``: its leg would be void), a named vector source that
+    is not one is ``[bad_model_params]``."""
+    from quant_lab.pit.view import PointInTimeView
+    from quant_lab.stats.random_null import unigram_pool
+
+    params = _model_params(sheet)
+    vector_sources = _named_sources(params, "vector_source")
+    text_sources = _named_sources(params, "text_source")
+    if not vector_sources and not text_sources:
+        raise QuantLabError(
+            "random_text_no_source", f"the model {sheet.signal.model.name!r} reads text but names no "
+            "text_source or vector_source parameter: the random-text null cannot replace its text",
+        )  # fmt: skip
+    dims = set()
+    for v in vector_sources:
+        try:
+            dims.add(int(catalog.get(v).encoder.dim))
+        except (AttributeError, KeyError, TypeError, QuantLabError):
+            raise QuantLabError(
+                "bad_model_params", f"vector_source {v!r} is not a vector source of the catalog (no encoder)"
+            ) from None
+    if len(dims) > 1:
+        raise QuantLabError(
+            "bad_model_params", f"the model reads vector sources of different dimensions: {dims}"
+        )
+    pool = unigram_pool(PointInTimeView(catalog, sheet.period.as_of), text_sources) if text_sources else None
+    return (dims.pop() if dims else None), pool, tuple(text_sources)
+
+
+def _random_text_services(
+    seed: int, draw: int, dim: int | None, pool: dict[str, int] | None, text_sources: tuple[str, ...] = ()
+) -> InputServices:
+    from quant_lab.stats.random_null import random_text_lookups
+
+    vectors, tokens, _ = random_text_lookups(seed, draw, dim=dim, vocabulary=pool)
+    if pool is None:  # a token measure would otherwise meet phase 1's generic "pass a vocabulary"
+
+        def tokens(text, chunk_id=None):
+            raise QuantLabError(
+                "random_text_empty_pool", f"the text sources {list(text_sources)!r} hold no token at the sheet's "
+                "as_of: the random-text null has no unigram pool to draw tokens from",
+            )  # fmt: skip
+
+    return InputServices(
+        cache=None, variant=f"random-text:{draw}", vectors=lambda _view: vectors, tokens=tokens
+    )
+
+
+def random_text_inputs(sheet: StrategySheet, catalog, draw: int) -> InputServices:
+    """The input services of random-text draw ``draw``: ``random_text_lookups(sheet.seed, draw, dim=<the
+    model's vector source's dimension, None without one>, vocabulary=unigram_pool(<the view at period.as_of>,
+    <the model's text sources>))``, under the variant ``random-text:<draw>``, with no cache (the run makes a
+    fresh one). For ``RunOptions(inputs=...)``."""
+    return _random_text_services(int(sheet.seed), int(draw), *_random_text_spec(sheet, catalog))
+
+
+def combined_null_p(*reports: NullReport) -> float:
+    """The null leg's p of the decision rule [OURS]: the largest p of the legs run (both must pass).
+    A leg ``not_run`` (not applicable, or off in the sheet) is left out; a leg ``refused`` or
+    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass)."""
+    ps = []
+    for r in reports:
+        if r.status == "not_run":
+            continue
+        if r.status != "done" or not math.isfinite(r.p):
+            return math.nan
+        ps.append(float(r.p))
+    return max(ps) if ps else math.nan
+
+
 # --- reports --------------------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class NullDraw:
-    """One null draw: its index, a label (``relabel:<b>``), the registered t (``NULL_STATISTIC``), the raw
-    estimate, the gross t (``gross_returns``; ``None`` without a rerun), the null run's turnover (``None`` without a
-    rerun) and the number of decisions whose skip differs from the real run's."""
+    """One null draw: its index (the offset for the time shift), a label (``relabel:<b>``, ``offset:<o>``, or
+    ``random-text:<b>``, the draw's input variant), the registered t (``NULL_STATISTIC``), the raw estimate, the
+    gross t (``gross_returns``; ``None`` without a rerun or for ``signal_link``), the null run's turnover (likewise)
+    and the number of decisions whose skip differs from the real run's. ``same_as_real``: the draw's predictions
+    equal the real run's at every decision (a random-text draw that never reached the text). ``seconds`` (the
+    draw's wall time) does not enter equality: draws are compared by what they computed."""
 
     draw: int
     label: str
@@ -256,14 +532,19 @@ class NullDraw:
     statistic_gross: float | None
     turnover: float | None
     skipped_differ: int
+    same_as_real: bool = False
+    seconds: float = field(default=0.0, compare=False)
 
 
 @dataclass(frozen=True)
 class NullReport:
     """A null leg. ``status`` is ``done``, ``not_run``, ``refused`` or ``not_enough_data`` (the observed
-    statistic has no t). ``p`` is the empirical p of ``observed`` against the draws (Phipson and Smyth, the tail
-    of the registered direction), ``mc_se`` its Monte Carlo SE; ``p_gross`` the same on gross returns.
-    ``reruns`` says whether each draw reran construction and accounting."""
+    statistic has no t; for the time shift also too few independent shifts). ``p`` is the empirical p of
+    ``observed`` against the draws (Phipson and Smyth, the tail of the registered direction), ``mc_se`` its Monte
+    Carlo SE (``None`` for the time shift's enumeration); ``p_gross`` the same on gross returns. ``reruns`` says
+    whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``.
+    ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
+    ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets)."""
 
     kind: Literal["relabel", "time_shift", "random_text"]
     status: Literal["done", "not_run", "refused", "not_enough_data"]
@@ -274,7 +555,7 @@ class NullReport:
     observed_gross: float | None
     p: float
     p_gross: float | None
-    mc_se: float
+    mc_se: float | None
     tail: str
     real_turnover: float | None
     null_turnover_mean: float | None
@@ -284,6 +565,7 @@ class NullReport:
     reruns: bool
     disclosures: tuple[Disclosure, ...] = ()
     draws_detail: list[NullDraw] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = {k: getattr(self, k) for k in (
@@ -294,6 +576,7 @@ class NullReport:
             {"code": x.code, "message": x.message, "count": x.count} for x in self.disclosures
         ]
         d["draws_detail"] = [asdict(x) for x in self.draws_detail]
+        d["details"] = dict(self.details)
         return json_safe(d)
 
 
@@ -316,29 +599,58 @@ class _Payload:
     ic: list | None  # the signal-link path's precomputed decisions
     ic_arrays: tuple | None = None  # the signal-link path's score matrix, scored masks and skip flags
     ic_index: dict | None = None  # row -> (instant, name indices, centred return ranks, their square sum)
-    relabel_map: str = (
-        "permutation"  # RELABEL_MAP when the payload was built (a spawned worker reads no global)
-    )
+    relabel_map: str = "permutation"  # RELABEL_MAP when built (a spawned worker reads no global)
+    kind: str = "relabel"
+    universes: dict[int, tuple] | None = None
+    span: tuple[int, int] | None = None
+    one: Any = None  # the one-entity signal link's inputs (``inference._OneEntity``)
+    one_x: np.ndarray | None = None  # its real score path, one value per decision
+    text: tuple | None = None  # the random-text path's (dim, unigram pool, text sources)
+    shared_cache: Any = None  # a test hook: the random-text draws use this cache (serial runs only)
 
 
 _G: dict[str, Any] = {}
 
 
-def _payload(sheet, catalog, real: BacktestResult, quantity: str, bench: BacktestResult | None) -> _Payload:
-    """The signal-link path carries no ``PreparedRun`` (it never reruns), only the precomputed IC decisions."""
-    from quant_lab.backtest.inference import IC_MIN_NAMES
+def _payload(
+    sheet, catalog, real: BacktestResult, quantity: str, bench: BacktestResult | None, kind: str = "relabel",
+    shared_cache=None, text_spec: tuple | None = None,
+) -> _Payload:  # fmt: skip
+    """The signal-link path carries no ``PreparedRun`` (it never reruns), only the precomputed IC decisions (or,
+    for the time shift on one entity, the entity's returns and score path); the random-text path carries the
+    ``PreparedRun`` and the draws' text spec (computed once)."""
+    from quant_lab.backtest.inference import (
+        _calendar,
+        _one_entity_inputs,
+        _one_entity_scores,
+        _universe_entities,
+    )
 
-    ic = quantity == "signal_link"
-    plan = arrays = index = None
-    if ic:
-        plan = _ic_plan(real)
+    if kind == "random_text":
+        return _Payload(sheet, catalog, real.prepared, dict(real.predictions), _skipped(real), [], int(sheet.seed),
+                        quantity, bench, None, kind=kind, text=text_spec or _random_text_spec(sheet, catalog),
+                        shared_cache=shared_cache, relabel_map=RELABEL_MAP)  # fmt: skip
+    link = quantity == "signal_link"
+    one = link and len(_universe_entities(real)) == 1
+    skipped = _skipped(real)
+    pl = _Payload(sheet, catalog, None if link else real.prepared, dict(real.predictions), skipped,
+                  _scored_names(real.predictions), int(sheet.seed), quantity, bench,
+                  _ic_plan(real, by_universe=kind == "time_shift") if link and not one else None, kind=kind,
+                  relabel_map=RELABEL_MAP)  # fmt: skip
+    if kind == "relabel" and link and not one:  # the batched relabelling draws read name indices
+        from quant_lab.backtest.inference import IC_MIN_NAMES
+
         S, mask, skip, row, col = _ic_arrays(real)
-        arrays = (S, mask, skip)
-        index = {row[it[0]]: (it[1], np.array([col[e] for e in it[2]], dtype=np.intp), it[3], it[4])
-                 for it in plan if it is not None and len(it[2]) >= IC_MIN_NAMES}  # fmt: skip
-    return _Payload(sheet, catalog, None if ic else real.prepared, dict(real.predictions), _skipped(real),
-                    _scored_names(real.predictions), int(sheet.seed), quantity, bench, plan, arrays,
-                    index, RELABEL_MAP)  # fmt: skip
+        pl.ic_arrays = (S, mask, skip)
+        pl.ic_index = {row[it[0]]: (it[1], np.array([col[e] for e in it[2]], dtype=np.intp), it[4], it[5])
+                       for it in pl.ic if it is not None and len(it[2]) >= IC_MIN_NAMES}  # fmt: skip
+    if kind == "time_shift":
+        pl.universes = _universes(real)
+        pl.span = _shift_span(real.predictions, skipped)
+    if one:
+        entity, pl.one = _one_entity_inputs(real, _calendar(real, None))
+        pl.one_x = _one_entity_scores(real, entity)
+    return pl
 
 
 def _init(payload: _Payload) -> None:
@@ -361,13 +673,16 @@ def _stat(sheet, res, bench) -> tuple[float, float]:
     return _t(sheet, res, statistic_series(sheet, res, benchmark=bench), bench)
 
 
-def _ic_plan(real: BacktestResult) -> list:
+def _ic_plan(real: BacktestResult, by_universe: bool = False) -> list:
     """Per decision, the names entering the rank IC and their next-period returns, as ``_ic_series`` selects them
-    (a selection by name only: the null scores keep the real NaN mask); ``None`` for a decision without an IC."""
+    (a selection by name only); ``None`` for a decision without an IC. The names are those with a finite real
+    score (the relabelling keeps the real NaN mask), or with ``by_universe`` every name of the decision's
+    universe (the time shift moves the mask: ``_ic_stat`` drops the names whose null score is NaN)."""
     from quant_lab.backtest.inference import _calendar, _windows
 
     w = _windows(real, _calendar(real, None))
     cols = {e: j for j, e in enumerate(w.names)}
+    universes = _universes(real)
     skipped = {d for d, s in _skipped(real).items() if s}
     plan: list = []
     last = len(real.decisions) - 1
@@ -377,9 +692,8 @@ def _ic_plan(real: BacktestResult) -> list:
             plan.append(None)
             continue
         names, rets = [], []
-        for e, v in p.scores.items():
-            if not _finite(v):
-                continue
+        candidates = universes[d.index] if by_universe else (e for e, v in p.scores.items() if _finite(v))
+        for e in candidates:
             j = cols.get(e)
             if j is not None and (w.after[k, j] or w.partial[k, j]):
                 continue
@@ -388,9 +702,10 @@ def _ic_plan(real: BacktestResult) -> list:
                 continue
             names.append(e)
             rets.append(r)
-        rb = rankdata(np.asarray(rets, dtype=float), method="average") if names else np.zeros(0)
+        rets_a = np.asarray(rets, dtype=float)
+        rb = rankdata(rets_a, method="average") if names else np.zeros(0)
         rb = rb - rb.mean() if names else rb
-        plan.append((d.index, d.at, names, rb, float(rb @ rb)))
+        plan.append((d.index, d.at, names, rets_a, rb, float(rb @ rb)))
     return plan
 
 
@@ -479,18 +794,28 @@ def _avg_ranks_rows(x: np.ndarray) -> np.ndarray:
 
 def _ic_stat(pl: _Payload, null_scores: Callable[[int, list[str]], np.ndarray]) -> tuple[float, float]:
     """The registered t and estimate of the rank IC series with ``null_scores(decision, names)`` in place of the
-    real scores (the windows and the name selection are the real run's). The arithmetic is ``_spearman``'s, with
-    the returns' centred ranks computed once."""
+    real scores (the windows and the name selection are the real run's; a name whose null score is NaN leaves the
+    decision's IC). The arithmetic is ``_spearman``'s, with the returns' centred ranks computed once (again on the
+    names left when null scores are NaN)."""
     from quant_lab.backtest.inference import IC_MIN_NAMES, StatisticSeries
 
     dates, values = [], []
     for item in pl.ic:
         if item is None:
             continue
-        d, at, names, rb, rbb = item
+        d, at, names, rets, rb, rbb = item
         if len(names) < IC_MIN_NAMES:
             continue
-        ra = _avg_ranks(null_scores(d, names))
+        sc = null_scores(d, names)
+        ok = np.isfinite(sc)
+        if not ok.all():
+            if int(ok.sum()) < IC_MIN_NAMES:
+                continue
+            sc = sc[ok]
+            rb = _avg_ranks(rets[ok])
+            rb = rb - rb.mean()
+            rbb = float(rb @ rb)
+        ra = _avg_ranks(sc)
         ra = ra - ra.mean()
         den = math.sqrt(float(ra @ ra) * rbb)
         if not den > 0.0:
@@ -537,7 +862,52 @@ def _replayed_scores(predictions: Mapping[int, Prediction]) -> Callable[[int, li
     return lambda d, names: np.array([float(predictions[d].scores[e]) for e in names])
 
 
+def _one_entity_t(pl: _Payload, x: np.ndarray) -> tuple[float, float]:
+    """The registered t and estimate of the one-entity signal link on the score path ``x`` (one value per
+    decision) and the real run's returns: ``registered_inference``'s Amihud-Hurvich leg."""
+    from quant_lab.backtest.inference import _ah_leg, _one_entity_stretch
+
+    xs, ys, _, _, _, hole = _one_entity_stretch(x, pl.one)
+    inf = _ah_leg(pl.sheet, xs, ys, hole)
+    return float(inf.t), float(inf.estimate)
+
+
+def _shift_draw(pl: _Payload, o: int) -> NullDraw:
+    label = f"offset:{o}"
+    if pl.quantity == "signal_link":
+        s0, s1 = pl.span
+        if pl.one is not None:
+            x = pl.one_x.copy()
+            x[s0 : s1 + 1] = np.roll(pl.one_x[s0 : s1 + 1], o)
+            for d, why in pl.skipped.items():
+                if why:
+                    x[d] = math.nan
+            t, est = _one_entity_t(pl, x)
+            return NullDraw(o, label, t, est, None, None, 0)
+
+        def null_scores(d: int, names: list[str]) -> np.ndarray:
+            src = _source(d, pl.span, o) if s0 <= d <= s1 else d
+            sc = pl.predictions[src].scores
+            return np.array([float(sc.get(e, math.nan)) for e in names])
+
+        t, est = _ic_stat(pl, null_scores)
+        return NullDraw(o, label, t, est, None, None, 0)
+    replay = _shift(pl.predictions, pl.universes, pl.skipped, pl.span, o)
+    return _rerun_draw(pl, o, label, replay)
+
+
 def _one_draw(pl: _Payload, b: int) -> NullDraw:
+    t0 = time.perf_counter()
+    if pl.kind == "time_shift":
+        x = _shift_draw(pl, b)
+    elif pl.kind == "random_text":
+        x = _random_text_draw(pl, b)
+    else:
+        x = _relabel_draw(pl, b)
+    return replace(x, seconds=time.perf_counter() - t0)
+
+
+def _relabel_draw(pl: _Payload, b: int) -> NullDraw:
     label = f"relabel:{b}"
     if pl.quantity == "signal_link":
         ((t, est),) = _ic_draws(pl, [b])
@@ -546,14 +916,44 @@ def _one_draw(pl: _Payload, b: int) -> NullDraw:
     return _rerun_draw(pl, b, label, replay)
 
 
-def _rerun_draw(pl: _Payload, b: int, label: str, replay: Mapping[int, Prediction]) -> NullDraw:
+def _rerun_draw(
+    pl: _Payload, b: int, label: str, replay: Mapping[int, Prediction] | None, inputs: InputServices | None = None
+) -> NullDraw:  # fmt: skip
     res = run_backtest(pl.sheet, pl.catalog, options=RunOptions(
-        replay=replay, prepared=pl.prepared, lookahead=False, ledger=False, statistic=False))  # fmt: skip
+        replay=replay, inputs=inputs, prepared=pl.prepared, lookahead=False, ledger=False, statistic=False))  # fmt: skip
     t, est = _stat(pl.sheet, res, pl.benchmark)
-    tg, _ = _stat(pl.sheet, _gross_view(res), pl.benchmark)
+    tg = turnover = None
+    if pl.quantity != "signal_link":
+        tg, _ = _stat(pl.sheet, _gross_view(res), pl.benchmark)
+        turnover = _turnover(res)
     null_skipped = _skipped(res)
     differ = sum(1 for d in set(null_skipped) | set(pl.skipped) if null_skipped.get(d) != pl.skipped.get(d))
-    return NullDraw(b, label, t, est, tg, _turnover(res), differ)
+    same = inputs is not None and _same_scores(res.predictions, pl.predictions)
+    return NullDraw(b, label, t, est, tg, turnover, differ, same)
+
+
+def _same_scores(a: Mapping[int, Prediction], b: Mapping[int, Prediction]) -> bool:
+    """Whether two runs' scores are equal at every decision (NaN equal to NaN)."""
+    if a.keys() != b.keys():
+        return False
+    for d, p in a.items():
+        x, y = p.scores, b[d].scores
+        if x.keys() != y.keys():
+            return False
+        for e, v in x.items():
+            w = y[e]
+            if not (v == w or (v is not None and w is not None and math.isnan(v) and math.isnan(w))):
+                return False
+    return True
+
+
+def _random_text_draw(pl: _Payload, b: int) -> NullDraw:
+    """Predictions recomputed on draw ``b``'s random text (its own variant; a fresh cache unless the test hook
+    shares one), booked through the real run's ``PreparedRun``."""
+    inputs = _random_text_services(pl.seed, b, *pl.text)
+    if pl.shared_cache is not None:
+        inputs = replace(inputs, cache=pl.shared_cache)
+    return _rerun_draw(pl, b, inputs.variant, None, inputs)
 
 
 IC_BATCH = 50
@@ -561,9 +961,14 @@ IC_BATCH = 50
 
 
 def _draw_chunk(pl: _Payload, bs: list[int]) -> list[NullDraw]:
-    if pl.quantity == "signal_link":
-        return [NullDraw(b, f"relabel:{b}", t, est, None, None, 0) for b, (t, est) in zip(bs, _ic_draws(pl, bs),
-                                                                                             strict=True)]  # fmt: skip
+    """Draws ``bs``: the relabelling's signal-link draws together (``_ic_draws``, each draw's ``seconds`` the
+    batch's share), every other draw on its own."""
+    if pl.kind == "relabel" and pl.ic_index is not None:
+        t0 = time.perf_counter()
+        out = _ic_draws(pl, bs)
+        each = (time.perf_counter() - t0) / max(len(bs), 1)
+        return [NullDraw(b, f"relabel:{b}", t, est, None, None, 0, seconds=each)
+                for b, (t, est) in zip(bs, out, strict=True)]  # fmt: skip
     return [_one_draw(pl, b) for b in bs]
 
 
@@ -575,17 +980,23 @@ def _worker_chunk(bs: list[int]) -> list[NullDraw]:
 
 
 def _checkpoint_head(sheet, real: BacktestResult, kind: str, observed: float) -> dict:
-    """The header binding a checkpoint: the sheet, the data, the real predictions (``search.replay_hash``), the
-    null, its statistic and the observed value, as JSON reads them back."""
+    """The head binding a checkpoint: the sheet, the data, the model code, the real predictions
+    (``search.replay_hash``), the null (and for the relabelling its map), its statistic and the observed value, as
+    JSON reads them back."""
     from quant_lab.backtest.search import replay_hash
 
+    m = sheet.signal.model
+    code = json_safe(model_code_version(build_model(m.name, m.version, m.params)))
     head = {"schema": NULL_CHECKPOINT_SCHEMA, "sheet_hash": sheet_hash(sheet), "kind": kind,
-            "data_fingerprint": real.data_fingerprint, "predictions_sha256": replay_hash(real.predictions),
-            "statistic": NULL_STATISTIC, "map": RELABEL_MAP, "observed": observed}  # fmt: skip
+            "data_fingerprint": real.data_fingerprint, "statistic": NULL_STATISTIC, "model_code_version": code,
+            "predictions_sha256": replay_hash(real.predictions), "observed": observed}  # fmt: skip
+    if kind == "relabel":
+        head["map"] = RELABEL_MAP
     return json.loads(json.dumps(json_safe(head), sort_keys=True))
 
 
-_DRAW_KEYS = frozenset(f.name for f in fields(NullDraw))
+_DRAW_KEYS = frozenset(f.name for f in fields(NullDraw)) | {"schema"}
+_LABELS = {"relabel": "relabel:{}", "time_shift": "offset:{}", "random_text": "random-text:{}"}
 
 
 def _bad_checkpoint(path: Path, why: str) -> QuantLabError:
@@ -593,20 +1004,26 @@ def _bad_checkpoint(path: Path, why: str) -> QuantLabError:
 
 
 def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
-    """The draws a checkpoint holds. Refused (``[bad_checkpoint]``): a header that is cut, or of another sheet,
-    data, real run or null; a draw line with missing or extra keys, or whose label is not its draw's. A last line
-    cut by a kill (not JSON) is dropped: that draw reruns."""
+    """The draws of a checkpoint whose head is ``head``. A torn last line (no newline: a write cut by a kill) is
+    cut off the file first, so the next line is appended on a line of its own; an unreadable draw line is skipped
+    (that draw reruns). Refused (``[bad_checkpoint]``): an unreadable head, or one of another sheet, data, model
+    code, real run or null; a draw line that is not a ``quant-lab/null-draw/v1`` line with every field, or whose
+    label is not its draw's (``relabel:<b>``, ``offset:<o>``, ``random-text:<b>``)."""
     if not path.exists():
         return {}
-    lines = path.read_text(encoding="utf-8").splitlines()
+    raw = path.read_bytes()
+    if raw and not raw.endswith(b"\n"):
+        raw = raw[: raw.rfind(b"\n") + 1]
+        path.write_bytes(raw)
+    lines = raw.decode("utf-8", errors="replace").splitlines()
     if not lines:
         return {}
     try:
-        got = json.loads(lines[0])
+        first = json.loads(lines[0])
     except json.JSONDecodeError:
-        raise _bad_checkpoint(path, "has a cut header") from None
-    if got != head:
-        raise _bad_checkpoint(path, "belongs to another sheet, data, real run or null")
+        raise _bad_checkpoint(path, "has an unreadable head") from None
+    if first != head:
+        raise _bad_checkpoint(path, "belongs to another sheet, data, model code, real run or null")
     out: dict[int, NullDraw] = {}
     for n, ln in enumerate(lines[1:], start=2):
         if not ln.strip():
@@ -615,10 +1032,11 @@ def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
             x = json.loads(ln)
         except json.JSONDecodeError:  # a line cut by a kill: that draw reruns
             continue
-        if not isinstance(x, dict) or set(x) != _DRAW_KEYS:
+        if not isinstance(x, dict) or set(x) != _DRAW_KEYS or x["schema"] != NULL_DRAW_SCHEMA:
             raise _bad_checkpoint(path, f"line {n} is not a null draw")
-        if x["label"] != f"{kind}:{x['draw']}":
+        if x["label"] != _LABELS[kind].format(x["draw"]):
             raise _bad_checkpoint(path, f"line {n} labels draw {x['draw']} {x['label']!r}")
+        x.pop("schema")
         for k in ("statistic", "estimate"):
             x[k] = math.nan if x[k] is None else x[k]
         out[int(x["draw"])] = NullDraw(**x)
@@ -656,51 +1074,98 @@ def run_null(
     real: BacktestResult,
     *,
     kind: str,
-    draws: int,
+    draws: int | None = None,
     workers: int = 1,
     progress: Callable[[int, int], None] | None = None,
     checkpoint: Path | None = None,
+    out_dir: Path | None = None,
+    shared_cache=None,
 ) -> NullReport:
-    """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``) with ``draws`` draws, seeded by
-    their index (``sheet.seed``, ``RELABEL_STREAM``). ``kind="relabel"``:
+    """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``).
+
+    ``kind="relabel"`` takes ``draws`` draws, seeded by their index (``sheet.seed``, ``RELABEL_STREAM``).
+    ``kind="time_shift"`` enumerates every offset in ``[g, T_d - g]`` (``shift_gap``, ``shift_offsets``), each a
+    draw labelled ``offset:<o>``, so ``draws`` stays ``None``; ``n_independent = T_d // g`` below
+    ``TIME_SHIFT_MIN_INDEPENDENT``, fewer offsets than that, or fewer offsets with a t, give ``not_enough_data``; ``p`` is the enumeration's
+    ``(1 + #{at least as extreme}) / (1 + |O|)`` with no Monte Carlo SE (``mc_se`` None).
+    The relabelling and the time shift:
 
     - a strategy-return quantity (excess return, alpha, active return): one replay through ``real.prepared`` per
       draw; the gross statistic (``gross_returns``) beside the net one; the null runs' turnover;
-    - ``signal_link``: no rerun, the rank IC of the null scores on the real next-period returns.
+    - ``signal_link``: no rerun, the rank IC of the null scores on the real next-period returns (on one entity, the
+      Amihud-Hurvich t of the shifted score path).
+
+    ``kind="random_text"`` (the sheet's ``random_text_draws``, else ``draws``, is the caller's choice): one run per
+    draw with ``random_text_inputs(sheet, catalog, b)`` (predictions recomputed, its own variant, a fresh cache)
+    booked through ``real.prepared``; a strategy-return quantity also gets the gross statistic and the turnover.
+    A sheet without the leg (``needs_random_text`` false) gives ``status="not_run"``, disclosed
+    (``random_text_not_applicable``, or ``random_text_off``).
 
     ``workers > 1`` runs the draws in a process pool (``NULL_START_METHOD``, one BLAS thread per worker, the
     payload sent once per worker); the draws are ordered by index and do not depend on ``workers``.
     ``progress(done, total)`` is called as draws finish; ``checkpoint`` (a file) keeps one line per finished
-    draw, and a rerun on the same sheet, data and null reuses them. Refused: ``[null_identity]`` (one entity, or
-    every decision with fewer than ``RELABEL_MIN_SCORED`` scored names), ``[not_yet_supported]`` (another
-    kind), ``[bad_option]`` (a run of another sheet, a cut run, ``draws`` or ``workers`` below 1)."""
+    draw, and a rerun on the same sheet, data and null reuses them. ``out_dir`` (a run directory) puts the
+    checkpoint at ``nulls/<kind>.jsonl`` unless ``checkpoint`` is given, and, for ``random_text`` and ``time_shift``, writes
+    the status (``running``, phase ``kind``, done/total) as draws finish, then writes back the status found
+    before (``completed``/``done`` when there was none); a draw that raises writes ``failed`` and re-raises. A
+    random-text draw whose scores equal the real run's at every decision refuses the leg (``status="refused"``,
+    disclosure ``null_identity``): the model does not read the text through the input services. ``shared_cache`` is a test hook: the
+    random-text draws use that cache (serial only). Refused: ``[null_identity]`` (relabelling: one entity, or
+    every decision with fewer than ``RELABEL_MIN_SCORED`` scored names), ``[random_text_no_source]`` (a text model
+    naming no ``text_source`` or ``vector_source``), ``[not_yet_supported]`` (another
+    kind), ``[bad_option]`` (a run of another sheet, a cut run, ``workers`` below 1, ``draws`` below 1 for the
+    relabelling and the random text, ``draws`` given for the time shift, a shared cache with ``workers > 1`` or
+    outside the random text)."""
     t0 = time.perf_counter()
-    if kind != "relabel":
-        raise QuantLabError("not_yet_supported", f"the {kind!r} null is not supported yet (relabel only)")
-    if isinstance(draws, bool) or not isinstance(draws, int) or draws < 1:
+    if kind not in NULL_KINDS:
+        raise QuantLabError(
+            "not_yet_supported", f"the {kind!r} null is not supported yet ({', '.join(NULL_KINDS)})"
+        )
+    if kind != "time_shift" and (isinstance(draws, bool) or not isinstance(draws, int) or draws < 1):
         raise QuantLabError("bad_option", f"draws must be an integer of at least 1, got {draws!r}")
+    if kind == "time_shift" and draws is not None:
+        raise QuantLabError("bad_option", "the time shift enumerates every offset: leave draws unset (None)")
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {workers!r}")
+    if shared_cache is not None and (kind != "random_text" or workers > 1):
+        raise QuantLabError("bad_option", "shared_cache is a serial random-text test hook (workers=1)")
     if real.sheet_hash != sheet_hash(sheet):
         raise QuantLabError("bad_option", "the real run is of another sheet: pass the sheet it ran")
     if real.prepared is None or not real.prepared.complete or real.equity is None:
         raise QuantLabError(
             "bad_option", "the null needs a complete real run (not cut by stop_after or stop_at)"
         )
-    universe = {e for dl in real.decision_lines for e in dl["universe"]}
-    if len(universe) <= 1:
-        raise QuantLabError(
-            "null_identity", "one entity: the relabelling null is the identity (use time_shift)"
-        )
-    sizes = [sum(1 for v in p.scores.values() if _finite(v)) for p in real.predictions.values()]
-    if not sizes or max(sizes) < RELABEL_MIN_SCORED:
-        raise QuantLabError(
-            "null_identity",
-            f"every decision has fewer than {RELABEL_MIN_SCORED} scored names: the relabelling is the identity",
-        )
     quantity, direction = _quantity(sheet)
     tail = _TAIL[direction]
-    reruns = quantity != "signal_link"
+    strategy = quantity != "signal_link"
+    text = kind == "random_text"
+    reruns = strategy or text
+    disclosures: list[Disclosure] = []
+    sizes: list[int] = []
+    if text:
+        if not needs_random_text(sheet):
+            off = sheet.evaluation.nulls.random_text == "off"
+            code = "random_text_off" if off else "random_text_not_applicable"
+            why = ("evaluation.nulls.random_text is off" if off
+                   else "the model reads no text (documents or vectors)")  # fmt: skip
+            return NullReport(kind, "not_run", draws, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None,
+                              None, None, time.perf_counter() - t0, 1, False,
+                              (Disclosure(code, f"no random-text leg: {why}"),))  # fmt: skip
+        text_spec = _random_text_spec(sheet, catalog)  # [random_text_no_source] before any work
+    else:
+        text_spec = None
+    if kind == "relabel":
+        universe = {e for dl in real.decision_lines for e in dl["universe"]}
+        if len(universe) <= 1:
+            raise QuantLabError(
+                "null_identity", "one entity: the relabelling null is the identity (use time_shift)"
+            )
+        sizes = [sum(1 for v in p.scores.values() if _finite(v)) for p in real.predictions.values()]
+        if not sizes or max(sizes) < RELABEL_MIN_SCORED:
+            raise QuantLabError(
+                "null_identity",
+                f"every decision has fewer than {RELABEL_MIN_SCORED} scored names: the relabelling is the identity",
+            )
     bench = None
     if quantity in ("alpha", "active_return"):
         from quant_lab.backtest.inference import benchmark_run
@@ -711,33 +1176,56 @@ def run_null(
 
     series = real.statistic if real.statistic is not None else statistic_series(sheet, real, benchmark=bench)
     observed, _ = _t(sheet, real, series, bench)
-    observed_gross = _stat(sheet, _gross_view(real), bench)[0] if reruns else None
-    real_turnover = _turnover(real) if reruns else None
-    disclosures: list[Disclosure] = []
-    if sheet.portfolio.rule in _TIMING_RULES:
+    observed_gross = _stat(sheet, _gross_view(real), bench)[0] if strategy else None
+    real_turnover = _turnover(real) if strategy else None
+    if kind == "relabel" and sheet.portfolio.rule in _TIMING_RULES:
         disclosures.append(Disclosure("timing_not_tested", f"the {sheet.portfolio.rule!r} rule also times the "
                                       "market: the relabelling null holds each date's scores fixed as a set, so "
                                       "it tests the cross-sectional assignment, not the timing"))  # fmt: skip
-    degenerate = sum(1 for n in sizes if n < RELABEL_MIN_SCORED)
+    degenerate = sum(1 for n in sizes if n < RELABEL_MIN_SCORED) if kind == "relabel" else 0
     if degenerate:
         disclosures.append(Disclosure("relabel_identity_decisions", f"{degenerate} decision(s) with fewer than "
                                       f"{RELABEL_MIN_SCORED} scored names: the relabelling is the identity there",
                                       degenerate))  # fmt: skip
-    floor = null_p_floor(len(_scored_names(real.predictions)), draws)
-    if floor >= NULL_LEVEL:
-        disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is {floor:.3g} "
-                                      f"(at most {draws} draws over the distinct maps of the scored names), not "
-                                      f"below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
-    if reruns:
+    if kind == "relabel":
+        floor = null_p_floor(len(_scored_names(real.predictions)), draws)
+        if floor >= NULL_LEVEL:
+            disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is "
+                                          f"{floor:.3g} (at most {draws} draws over the distinct maps of the "
+                                          f"scored names), not below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
+    if strategy:
         disclosures.append(Disclosure("null_gross_from_net", "the null's gross statistic adds each session's costs "
                                       "back to the net run's return; it is not a zero-cost rerun (sizing on the "
                                       "net path)"))  # fmt: skip
+
+    keys: list[int] = [] if kind == "time_shift" else list(range(draws))
+    n_independent = None
+    skipped = _skipped(real)
+    span = None
+    if kind == "time_shift":
+        disclosures.append(Disclosure("stationarity_assumed", "the time shift compares the real alignment of scores "
+                                      "and returns with circularly shifted ones: it assumes the joint process is "
+                                      "stationary, so that every offset is a draw of the same law"))  # fmt: skip
+        span = _shift_span(real.predictions, skipped)
+        if span is not None:
+            t_d = span[1] - span[0] + 1
+            g = shift_gap(sheet, real).g_decisions
+            n_independent = t_d // g
+            if span != (0, len(real.decisions) - 1):
+                out = len(real.decisions) - t_d
+                disclosures.append(Disclosure("shift_span", f"{out} decision(s) outside the scored span (before "
+                                              "the first or after the last finite score) are not shifted",
+                                              out))  # fmt: skip
+            offsets = list(shift_offsets(g, t_d))
+            if n_independent >= TIME_SHIFT_MIN_INDEPENDENT and len(offsets) >= TIME_SHIFT_MIN_INDEPENDENT:
+                keys = offsets
+    total = len(keys)
 
     def report(status: str, detail: list[NullDraw], used_workers: int) -> NullReport:
         stats = [d.statistic for d in detail]
         p, n_used, n_nan = _empirical(stats, observed, tail) if detail else (math.nan, 0, 0)
         p_gross = None
-        if reruns and detail:
+        if strategy and detail:
             p_gross = _empirical([d.statistic_gross for d in detail], observed_gross, tail)[0]
         skips = sum(1 for d in detail if d.skipped_differ)
         disc = list(disclosures)
@@ -748,44 +1236,124 @@ def run_null(
             disc.append(
                 Disclosure("null_draws_nan", f"{n_nan} null draw(s) gave no t: left out of the p", n_nan)
             )
+        details: dict[str, Any] = {}
+        if kind == "time_shift" and detail:
+            moved, lost, cells = _mask_differs(real.predictions, _universes(real), skipped, span,
+                                               [d.draw for d in detail])  # fmt: skip
+            share = lost / cells if cells else 0.0
+            details.update(shift_mask_differs=moved, shift_nan_cells=lost, shift_nan_share=share)
+            if moved:
+                disc.append(Disclosure("shift_mask_differs", f"{moved} offset(s) give another NaN mask than the "
+                                       "real scores (a name absent or unscored at the source decision gets NaN)",
+                                       moved))  # fmt: skip
+            if lost:
+                disc.append(Disclosure("shift_nan_cells", f"{share:.1%} of the (decision, name) cells with a finite "
+                                       "real score get a NaN shifted score, over all offsets (the name is absent or "
+                                       "unscored at the source decision)", lost))  # fmt: skip
+        if kind == "time_shift" and status == "done" and n_used < TIME_SHIFT_MIN_INDEPENDENT:
+            status, p, p_gross = "not_enough_data", math.nan, None if p_gross is None else math.nan
+            disc.append(Disclosure("shift_too_few_finite", f"only {n_used} offset(s) gave a t: fewer than "
+                                   f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
+        n_draws = len(keys) if kind == "time_shift" else draws
+        se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(
-            "relabel", status, draws, n_used, n_nan, observed, observed_gross, p, p_gross, mc_se(p, n_used), tail,
-            real_turnover, float(np.mean(turns)) if turns else None, None, time.perf_counter() - t0, used_workers,
-            reruns, tuple(disc), detail,
+            kind, status, n_draws, n_used, n_nan, observed, observed_gross, p, p_gross, se, tail, real_turnover,
+            float(np.mean(turns)) if turns else None, n_independent, time.perf_counter() - t0, used_workers, reruns,
+            tuple(disc), detail, details,
         )  # fmt: skip
 
-    if math.isnan(observed):
+    if math.isnan(observed) or (kind == "time_shift" and not keys):
         return report("not_enough_data", [], 1)
-    payload = _payload(sheet, catalog, real, quantity, bench)
+    payload = _payload(sheet, catalog, real, quantity, bench, kind, shared_cache, text_spec)
+    if out_dir is not None and checkpoint is None:
+        checkpoint = Path(out_dir) / "nulls" / f"{kind}.jsonl"
     done: dict[int, NullDraw] = {}
-    head = None
     if checkpoint is not None:
         checkpoint = Path(checkpoint)
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
         head = _checkpoint_head(sheet, real, kind, observed)
-        done = {b: x for b, x in _read_checkpoint(checkpoint, head, kind).items() if b < draws}
+        wanted = set(keys)
+        done = {b: x for b, x in _read_checkpoint(checkpoint, head, kind).items() if b in wanted}
         if not checkpoint.exists() or not checkpoint.read_text(encoding="utf-8").strip():
             _write_checkpoint_line(checkpoint, head)
-    todo = [b for b in range(draws) if b not in done]
+    todo = [b for b in keys if b not in done]
+    status_phase = kind if out_dir is not None and kind in PHASES else None
+    before = None
+    if status_phase is not None:
+        try:
+            before = read_status(out_dir)
+        except QuantLabError:  # no status yet (or not one of ours): "completed"/"done" when the leg ends
+            before = None
+
+    def status() -> None:
+        if status_phase is not None:
+            write_status(out_dir, "running", status_phase, len(done), total)
 
     def finished(x: NullDraw) -> None:
         done[x.draw] = x
         if checkpoint is not None:
-            _write_checkpoint_line(checkpoint, asdict(x))
+            _write_checkpoint_line(checkpoint, {"schema": NULL_DRAW_SCHEMA, **asdict(x)})
+        status()
         if progress is not None:
-            progress(len(done), draws)
+            progress(len(done), total)
+        if x.same_as_real:
+            raise _SameAsReal(x.draw)
 
-    size = IC_BATCH if quantity == "signal_link" else 1
+    def restore() -> None:
+        if status_phase is None:
+            return
+        if before is None:
+            write_status(out_dir, "completed", "done", total, total)
+        else:
+            write_status(
+                out_dir, before["state"], before["phase"], before["done"], before["total"], before["error"]
+            )
+
+    batched = kind == "relabel" and payload.ic_index is not None
+    size = IC_BATCH if batched else 1
     chunks = [todo[i : i + size] for i in range(0, len(todo), size)]
     used = min(workers, max(len(chunks), 1))
-    if used <= 1:
-        for c in chunks:
-            for x in _draw_chunk(payload, c):
-                finished(x)
-    else:
-        ctx = mp.get_context(NULL_START_METHOD)
-        with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
-            for xs in ex.map(_worker_chunk, chunks, chunksize=max(1, len(chunks) // (8 * used))):
-                for x in xs:
+    try:
+        status()
+        for x in [done[b] for b in sorted(done)]:  # a resumed draw equal to the real run refuses as well
+            if x.same_as_real:
+                raise _SameAsReal(x.draw)
+        if used <= 1:
+            for c in chunks:
+                for x in _draw_chunk(payload, c):
                     finished(x)
-    return report("done", [done[b] for b in range(draws)], used)
+        else:
+            ctx = mp.get_context(NULL_START_METHOD)
+            with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
+                try:
+                    for xs in ex.map(_worker_chunk, chunks, chunksize=max(1, len(chunks) // (8 * used))):
+                        for x in xs:
+                            finished(x)
+                except _SameAsReal:
+                    ex.shutdown(cancel_futures=True)
+                    raise
+    except _SameAsReal as same:
+        restore()
+        disclosures.append(Disclosure("null_identity", f"random-text draw {same.draw} gave the real run's "
+                                      "predictions at every decision: the model does not read the text through "
+                                      "the input services, so the leg tests nothing (refused)"))  # fmt: skip
+        out = report("refused", [done[b] for b in sorted(done)], used)
+        return replace(out, p=math.nan, mc_se=math.nan, p_gross=None if out.p_gross is None else math.nan)
+    except BaseException as e:
+        if status_phase is not None:
+            write_status(out_dir, "failed", status_phase, len(done), total, error=f"{type(e).__name__}: {e}")
+        raise
+    restore()
+    if text:
+        disclosures.append(Disclosure("random_text_draws_differ", "every random-text draw's predictions differ "
+                                      "from the real run's at some decision (checked per draw)"))  # fmt: skip
+    return report("done", [done[b] for b in keys], used)
+
+
+class _SameAsReal(Exception):
+    """A random-text draw whose predictions equal the real run's: the leg is refused."""
+
+    def __init__(self, draw: int) -> None:
+        super().__init__(draw)
+        self.draw = draw

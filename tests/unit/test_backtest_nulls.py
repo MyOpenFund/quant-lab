@@ -594,9 +594,6 @@ def test_timing_rule_disclosed():
 
 def test_bad_options(ic_world):
     w, real = ic_world
-    for kind in ("time_shift", "random_text"):
-        with pytest.raises(QuantLabError, match="not_yet_supported"):
-            run_null(w.sheet, w.catalog, real, kind=kind, draws=2)
     for kw in ({"draws": 0}, {"draws": True}, {"draws": 2, "workers": 0}):
         with pytest.raises(QuantLabError, match="bad_option"):
             run_null(w.sheet, w.catalog, real, kind="relabel", **kw)
@@ -754,12 +751,12 @@ def test_checkpoint_lines_checked(tmp_path, ic_world):
         ck.write_text("\n".join([good[0], good[1], json.dumps(bad)]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
             run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
-    # a last line cut by a kill, without its newline: the next line starts on a line of its own
+    # a last line cut by a kill, without its newline: healed (cut off), and the draw reruns
     ck.write_text("\n".join(good[:3]) + "\n" + good[3][:12])
     again = run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
     assert again.draws_detail == full.draws_detail
     lines = _ck_lines(ck)
-    assert lines[3] == good[3][:12] and all(json.loads(ln) for ln in lines[4:]) and len(lines) == 7
+    assert len(lines) == 6 and all(json.loads(ln) for ln in lines)  # the torn tail is cut off, then rewritten
 
 
 def test_p_floor_disclosed_on_tiny_universes():
