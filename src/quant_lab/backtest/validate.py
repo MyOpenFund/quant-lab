@@ -1,0 +1,954 @@
+"""``validate_sheet``: every error, warning and open question of a strategy sheet, in one deterministic answer.
+
+- **Errors** are what stops a run: every sheet problem (later-version features, schema, cross checks) in one
+  list, the signal model that cannot be built (``unknown_model``, ``model_version_mismatch``,
+  ``bad_model_params``), a text source the model names but the sheet does not declare, and, with a catalog,
+  series and entities the sheet names but the data lacks (``unknown_series``, ``unknown_entity``). With
+  ``confirmatory`` it adds what a confirmatory run will require: a hypothesis, a cash rate for
+  ``excess_return`` and ``alpha``, ``MIN_CONFIRMATORY_NULL_DRAWS`` null draws, the required baselines, the
+  look-ahead test, a benchmark present at ``period.as_of``, and data that can be checked (sources that cannot be
+  built or read are ``catalog_not_checked`` errors; without a catalog or a base directory it stays a warning).
+- **Warnings** are choices a run accepts and discloses: no costs, nulls off, a missing baseline, the
+  look-ahead test off, a delisting return in the position's favour, random-text draws on a model that reads no
+  text (neither documents nor vectors, ``nulls.RANDOM_TEXT_INPUTS``), a universe where nobody leaves over more than ``UNIVERSE_TURNOVER_MIN_YEARS`` years, and a catalog that
+  was not checked.
+- **Questions** are the decisions the sheet leaves to a default and that change the result. Each names its
+  sheet ``field``, why it matters, its options and the default that applies. Every option's ``value`` and the
+  ``default`` are patches: a mapping of dotted sheet paths to the value to write there (a string in angle
+  brackets, ``<...>``, is a placeholder the user supplies). Writing any option, the default included, closes
+  the question: a question is open while its field is not declared in the sheet.
+
+Errors and warnings are sorted by (path, code, message); questions keep the order of ``QUESTIONS``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from quant_lab.backtest.models import build_model
+from quant_lab.backtest.nulls import RANDOM_TEXT_INPUTS
+from quant_lab.backtest.sheet import (
+    SheetError,
+    SheetProblem,
+    StrategySheet,
+    build_sheet_catalog,
+    collect_sheet,
+    load_sheet_raw,
+)
+from quant_lab.backtest.universe import DelistingPolicy
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.study.validate import MIN_CONFIRMATORY_NULL_DRAWS
+
+__all__ = [
+    "QUESTIONS",
+    "UNIVERSE_TURNOVER_MIN_YEARS",
+    "Option",
+    "Question",
+    "Validation",
+    "validate_sheet",
+]
+
+UNIVERSE_TURNOVER_MIN_YEARS = 5
+"""Over a period longer than this many years, a universe where no entity ever leaves is warned about
+(``static_never_leaves``, ``members_never_leave``): it usually holds only today's survivors."""
+
+DAYS_PER_YEAR = 365.25
+MAIN_SERIES = {"price": "close", "index": "level", "return": "returns"}
+OPTIONAL_SERIES = {"price": ("dividends", "splits")}
+
+
+@dataclass(frozen=True)
+class Option:
+    """One answer: ``value`` is the patch it writes (dotted sheet path to value), ``consequence`` what it does."""
+
+    value: dict[str, Any]
+    consequence: str
+
+    def to_dict(self) -> dict:
+        return {"value": self.value, "consequence": self.consequence}
+
+
+@dataclass(frozen=True)
+class Question:
+    """A decision the sheet leaves to a default. ``field`` is the sheet path it is about; ``default`` is the
+    patch that applies when the question stays open, with its ``default_consequence``."""
+
+    id: str
+    field: str
+    question: str
+    why: str
+    options: tuple[Option, ...]
+    default: dict[str, Any]
+    default_consequence: str
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "field": self.field,
+            "question": self.question,
+            "why": self.why,
+            "options": [o.to_dict() for o in self.options],
+            "default": self.default,
+            "default_consequence": self.default_consequence,
+        }
+
+
+def _problem_dict(p: SheetProblem) -> dict:
+    return {"path": p.path, "code": p.code, "message": p.message, "fix": p.fix}
+
+
+@dataclass(frozen=True)
+class Validation:
+    """What ``validate_sheet`` found. ``ok`` is true when there is no error; warnings and questions do not stop
+    a run. ``checked_catalog`` says whether the data checks ran."""
+
+    errors: tuple[SheetProblem, ...]
+    warnings: tuple[SheetProblem, ...]
+    questions: tuple[Question, ...]
+    checked_catalog: bool
+    confirmatory: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "confirmatory": self.confirmatory,
+            "checked_catalog": self.checked_catalog,
+            "errors": [_problem_dict(p) for p in self.errors],
+            "warnings": [_problem_dict(p) for p in self.warnings],
+            "questions": [q.to_dict() for q in self.questions],
+        }
+
+
+# --- the questions ------------------------------------------------------------------------------------------
+# Wording, options and consequences. ``{...}`` fields are filled from the sheet when a question is asked.
+
+QUESTIONS: dict[str, dict[str, Any]] = {
+    "hypothesis": {
+        "field": "hypothesis",
+        "question": "What must this strategy show to count as working?",
+        "why": (
+            "Without a hypothesis the run reports every quantity with its inference and registers no test: an "
+            "indication only. A confirmatory run refuses a sheet without one."
+        ),
+        "options": [
+            (
+                {"hypothesis": {"quantity": "excess_return", "direction": "greater", "threshold": 0.0}},
+                (
+                    "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio "
+                    "(needs cash.rate)"
+                ),
+            ),
+            (
+                {
+                    "hypothesis": {
+                        "quantity": "alpha",
+                        "direction": "greater",
+                        "benchmark": {"instrument": "{instrument}", "entity": "<benchmark entity id>"},
+                    }
+                },
+                (
+                    "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return "
+                    "and one lag), judged by the deflated Sharpe ratio (needs cash.rate)"
+                ),
+            ),
+            (
+                {
+                    "hypothesis": {
+                        "quantity": "active_return",
+                        "direction": "less",
+                        "benchmark": {"instrument": "{instrument}", "entity": "<benchmark entity id>"},
+                    }
+                },
+                (
+                    "the mean return minus the benchmark's, here in the direction 'less' (stay below it, e.g. a hedge); "
+                    "'greater' tests beating it"
+                ),
+            ),
+            (
+                {"hypothesis": {"quantity": "signal_link", "direction": "greater"}},
+                (
+                    "only the scores' link to the next-period returns: the mean rank IC across entities, or the "
+                    "Amihud-Hurvich slope on one entity; the portfolio's returns are not tested"
+                ),
+            ),
+            (
+                {"hypothesis": None},
+                "no test: every quantity reported as an indication; refused by a confirmatory run",
+            ),
+        ],
+        "default": {"hypothesis": None},
+        "default_consequence": "no hypothesis: an exploratory run with no registered test",
+    },
+    "costs": {
+        "field": "{first_cost}",
+        "question": "What does a trade cost, one way, in basis points of the traded value ({classes})?",
+        "why": (
+            "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is "
+            "free, which flatters a strategy that trades often."
+        ),
+        "options": [
+            ("5", "about the cost of liquid large-cap equities"),
+            ("10", "a mid-cap or a broader market"),
+            ("25", "small caps or less liquid names"),
+            ("0", "frictionless on purpose: results stay gross of costs and the no_costs warning stays"),
+        ],
+        "default": None,  # cost_bp null on every class
+        "default_consequence": "no cost booked: returns gross of costs (disclosed no_costs)",
+    },
+    "cash": {
+        "field": "cash.rate",
+        "question": "Which series is the cash rate (the return of holding cash)?",
+        "why": (
+            "Without cash.rate, cash earns nothing, negative cash pays only the financing spread, and excess "
+            "returns are raw returns; excess_return and alpha cannot be tested in a confirmatory run."
+        ),
+        "options": [
+            (
+                {"cash.rate": {"source": "{source}", "series_id": "<rate series id>", "units": "percent"}},
+                (
+                    "cash accrues that rate (actual/365); financing and borrow are charged over it; excess returns are "
+                    "over it (units: percent or decimal)"
+                ),
+            ),
+            ({"cash.rate": None}, "no rate: cash earns nothing (disclosed no_cash_rate)"),
+        ],
+        "default": {"cash.rate": None},
+        "default_consequence": "cash earns nothing and excess returns are raw returns (disclosed no_cash_rate)",
+    },
+    "selected_at": {
+        "field": "universe.static.selected_at",
+        "question": "When was this list of {n} entities chosen?",
+        "why": (
+            "A list typed today usually holds today's survivors; unless it was known by period.start, the "
+            "run discloses survivorship_static (ex-post metadata)."
+        ),
+        "options": [
+            (
+                {"universe.static.selected_at": "{start}"},
+                (
+                    "the list was known before the period: no survivorship disclosure; refused if an entity's first "
+                    "price is known later (the list could not have named it)"
+                ),
+            ),
+            (
+                {"universe.static.selected_at": "<the instant the list was chosen, UTC>"},
+                "a later instant: the survivorship disclosure stays",
+            ),
+            ({"universe.static.selected_at": None}, "unknown: the run discloses survivorship_static"),
+        ],
+        "default": {"universe.static.selected_at": None},
+        "default_consequence": "the list may hold today's survivors: survivorship_static disclosed",
+    },
+    "delisting_return": {
+        "field": "universe.delisting.delisting_return",
+        "question": "What return does a position get when its entity leaves the universe or stops printing?",
+        "why": (
+            "A members universe closes a position that leaves without a final price at its mark times "
+            "(1 + this return), adverse to the position; a too kind value hides failures."
+        ),
+        "options": [
+            (
+                {"universe.delisting.delisting_return": {"long": -0.30, "short": 0.0}},
+                "Shumway (1997) performance delistings: a long loses 30 %, a short gets no windfall",
+            ),
+            (
+                {"universe.delisting.delisting_return": {"long": -0.50, "short": 0.0}},
+                "harsher, for small or distressed names",
+            ),
+            (
+                {"universe.delisting.delisting_return": {"long": 0.0, "short": 0.0}},
+                "exit at the last mark: kind to longs in names that failed",
+            ),
+        ],
+        "default": {"universe.delisting.delisting_return": {"long": -0.30, "short": 0.0}},
+        "default_consequence": "long -30 %, short 0 %, reversed if prices resume",
+    },
+    "benchmark": {
+        "field": "{benchmark_path}.entity",
+        "question": "Which entity of class {instrument!r} is the benchmark? {entity!r} has no price known at period.as_of.",
+        "why": (
+            "The hypothesis is judged against this benchmark's returns; without its prices alpha, the active "
+            "return and the correlation cannot be computed."
+        ),
+        "options": [],  # filled from the catalog
+        "default": {},
+        "default_consequence": "the run cannot compute the benchmark leg and stops with an error",
+    },
+    "fill_time": {
+        "field": "schedule.time",
+        "question": "At what local time is each decision taken, and until when can its orders reach the market?",
+        "why": (
+            "schedule.time is the decision instant (the model sees what is known then); an order fills at "
+            "the close of the first session whose close and execution.availability.cutoff_local are after "
+            "it. The defaults (16:00 both) decide on the day's close and fill at the next close."
+        ),
+        "options": [
+            (
+                {"schedule.time": "16:00", "execution.availability.cutoff_local": "16:00"},
+                "decide on the day's close, fill at the next session's close",
+            ),
+            (
+                {"schedule.time": "15:30", "execution.availability.cutoff_local": "16:00"},
+                "decide before the close without that day's close, fill at that day's close",
+            ),
+            (
+                {"schedule.time": "09:00", "execution.availability.cutoff_local": "16:00"},
+                "decide before the open on the previous close, fill at that day's close",
+            ),
+        ],
+        "default": {"schedule.time": "16:00", "execution.availability.cutoff_local": "16:00"},
+        "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close",
+    },
+    "model_card": {
+        "field": "signal.model",
+        "question": "What was model {model!r} trained on, and up to when?",
+        "why": (
+            "The model declares no card, so the result cannot split performance before and after its training "
+            "cutoff, and a model trained on the test period looks better than it is. A card lives in the "
+            "model's ModelInfo (code), not in the sheet."
+        ),
+        "options": [
+            ({}, "keep the model without a card: no card split, the training cutoff stays unknown"),
+            (
+                {
+                    "signal.model.name": "<a model that declares a card>",
+                    "signal.model.version": "<its version>",
+                },
+                "use a model with a card: the result splits performance at its training cutoff",
+            ),
+        ],
+        "default": {},
+        "default_consequence": "no card: the training cutoff is unknown and the result has no card split",
+    },
+}
+
+
+def _fill(obj: Any, values: Mapping[str, str]) -> Any:
+    if isinstance(obj, str):
+        return obj.format(**values) if "{" in obj else obj
+    if isinstance(obj, dict):
+        return {_fill(k, values): _fill(v, values) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_fill(v, values) for v in obj]
+    return obj
+
+
+def _question(qid: str, values: Mapping[str, Any], options=None, default=None) -> Question:
+    t = QUESTIONS[qid]
+    opts = options if options is not None else [Option(_fill(v, values), c) for v, c in t["options"]]
+    return Question(
+        id=qid,
+        field=_fill(t["field"], values),
+        question=_fill(t["question"], values),
+        why=t["why"],
+        options=tuple(opts),
+        default=_fill(t["default"], values) if default is None else default,
+        default_consequence=t["default_consequence"],
+    )
+
+
+def _declared(model: Any, *path: str) -> bool:
+    """Whether every key of ``path`` was written in the sheet (not filled by a default)."""
+    cur = model
+    for key in path:
+        if cur is None or key not in cur.model_fields_set:
+            return False
+        cur = getattr(cur, key)
+    return True
+
+
+# --- checks -------------------------------------------------------------------------------------------------
+
+
+def _p(path: str, code: str, message: str, fix: str | None = None) -> SheetProblem:
+    return SheetProblem(path, code, message, fix)
+
+
+def _model_info(s: StrategySheet, errors: list[SheetProblem]):
+    m = s.signal.model
+    try:
+        return build_model(m.name, m.version, m.params).info
+    except QuantLabError as e:
+        where = {"model_version_mismatch": "signal.model.version", "bad_model_params": "signal.model.params"}
+        fixes = {
+            "unknown_model": "use a model that list_models() shows, or install its plugin",
+            "model_version_mismatch": "pin one of the versions the message lists",
+            "bad_model_params": "fix the parameter the message names (unknown parameters are refused)",
+        }
+        errors.append(_p(where.get(e.code, "signal.model.name"), e.code, e.message, fixes.get(e.code)))
+        return None
+
+
+def _text_source_checks(s: StrategySheet) -> list[SheetProblem]:
+    params = s.signal.model.params
+    out = []
+    for path, name in (
+        ("signal.model.params.text_source", params.get("text_source")),
+        (
+            "signal.model.params.measure_params.vector_source",
+            (params.get("measure_params") or {}).get("vector_source"),
+        ),
+    ):
+        if isinstance(name, str) and name not in s.sources:
+            out.append(
+                _p(
+                    path,
+                    "unknown_source",
+                    f"the model reads source {name!r}, which the sheet does not declare",
+                    f"declare it under sources or use one of {sorted(s.sources)}",
+                )
+            )
+    return out
+
+
+BASELINE_HINTS = {
+    "equal_weight": ("the equal-weight portfolio of the universe", "add equal_weight"),
+    "encoder_free": (
+        "the encoder-free sibling of an encoder-based measure",
+        "add {encoder_free: {measure: <an encoder-free measure>, measure_params: {...}}}",
+    ),
+}
+
+
+def _required_baselines(s: StrategySheet) -> list[tuple[str, str, str]]:
+    """The baselines ``evaluate.required_baselines`` asks of ``s`` before a run that it does not declare (the
+    benchmark baseline is never declared: the evaluation adds it), so validate and the run never disagree."""
+    from quant_lab.backtest.evaluate import required_baselines  # the evaluation's rule, imported when used
+
+    have = {b if isinstance(b, str) else "encoder_free" for b in s.evaluation.baselines}
+    return [
+        (name, *BASELINE_HINTS[name])
+        for name in required_baselines(s)
+        if name != "benchmark" and name not in have
+    ]
+
+
+def _sheet_warnings(s: StrategySheet, reads_text: bool | None, confirmatory: bool) -> list[SheetProblem]:
+    out = []
+    if all(not c.cost_bp for c in s.instruments.values()):
+        out.append(
+            _p(
+                "instruments",
+                "no_costs",
+                "no class books a cost: returns are gross of costs",
+                "set cost_bp on each class (one way, bp of the traded value)",
+            )
+        )
+    ev = s.evaluation
+    if ev.nulls.draws is None and not confirmatory:
+        out.append(
+            _p(
+                "evaluation.nulls.draws",
+                "nulls_off",
+                "no null runs: the null leg is not_run",
+                f"set draws (at least {MIN_CONFIRMATORY_NULL_DRAWS} for a confirmatory run)",
+            )
+        )
+    if ev.lookahead_check == "off" and not confirmatory:
+        out.append(
+            _p(
+                "evaluation.lookahead_check",
+                "lookahead_off",
+                "the look-ahead test is off: disclosed",
+                "set lookahead_check: on",
+            )
+        )
+    if reads_text is not None and not confirmatory:
+        for name, what, fix in _required_baselines(s):
+            out.append(_p("evaluation.baselines", "baseline_missing", f"no {name} baseline ({what})", fix))
+    if reads_text is False and ev.nulls.random_text_draws is not None:
+        out.append(
+            _p(
+                "evaluation.nulls.random_text_draws",
+                "random_text_without_text",
+                f"model {s.signal.model.name!r} reads no text, so no random-text leg runs",
+                "remove random_text_draws",
+            )
+        )
+    dr = s.universe.delisting.delisting_return
+    if dr.long > 0:
+        out.append(
+            _p(
+                "universe.delisting.delisting_return.long",
+                "delisting_return_favourable",
+                f"a delisted long gains {dr.long:+.0%}: delisting then pays the strategy",
+                "use 0 or a loss (default -0.30)",
+            )
+        )
+    if dr.short < 0:
+        out.append(
+            _p(
+                "universe.delisting.delisting_return.short",
+                "delisting_return_favourable",
+                f"a delisted short gains {-dr.short:+.0%} (the price falls by {-dr.short:.0%})",
+                "use 0 or a loss for the short (default 0)",
+            )
+        )
+    return out
+
+
+def _confirmatory_errors(s: StrategySheet, reads_text: bool | None) -> list[SheetProblem]:
+    out = []
+    h = s.hypothesis
+    if h is None:
+        out.append(
+            _p(
+                "hypothesis",
+                "hypothesis_required",
+                "a confirmatory run tests a registered hypothesis",
+                "add hypothesis: {quantity, direction, threshold}",
+            )
+        )
+    elif h.quantity in ("excess_return", "alpha") and s.cash.rate is None:
+        out.append(
+            _p(
+                "cash.rate",
+                "cash_rate_required",
+                f"{h.quantity} is measured over the cash rate",
+                "add cash.rate: {source, series_id}",
+            )
+        )
+    n = s.evaluation.nulls
+    min_draws = MIN_CONFIRMATORY_NULL_DRAWS
+    if n.draws is None or n.draws < min_draws:
+        got = "none" if n.draws is None else str(n.draws)
+        out.append(
+            _p(
+                "evaluation.nulls.draws",
+                "null_draws_too_few",
+                f"a confirmatory run needs at least {min_draws} null draws, got {got}",
+                f"set draws: {min_draws} or more",
+            )
+        )
+    if (
+        reads_text
+        and n.random_text != "off"
+        and n.random_text_draws is not None
+        and n.random_text_draws < min_draws
+    ):
+        out.append(
+            _p(
+                "evaluation.nulls.random_text_draws",
+                "null_draws_too_few",
+                f"a confirmatory run needs at least {min_draws} random-text draws, got {n.random_text_draws}",
+                f"set random_text_draws: {min_draws} or more, or remove it",
+            )
+        )
+    if reads_text is not None:
+        for name, what, fix in _required_baselines(s):
+            out.append(
+                _p(
+                    "evaluation.baselines",
+                    "baseline_missing",
+                    f"a confirmatory run needs the {name} baseline ({what})",
+                    fix,
+                )
+            )
+    if s.evaluation.lookahead_check == "off":
+        out.append(
+            _p(
+                "evaluation.lookahead_check",
+                "lookahead_off",
+                "a confirmatory run needs the look-ahead test",
+                "set lookahead_check: on",
+            )
+        )
+    return out
+
+
+# --- catalog checks -----------------------------------------------------------------------------------------
+
+
+class _Data:
+    """The catalog's frames, read once each, restricted to rows known at ``period.as_of``."""
+
+    def __init__(self, catalog, as_of) -> None:
+        self.catalog, self.as_of = catalog, pd.Timestamp(as_of)
+        self._frames: dict[tuple[str, str], pd.DataFrame] = {}
+
+    def series_ids(self, source: str) -> set[str] | None:
+        try:
+            src = self.catalog.get(source)
+        except QuantLabError:
+            return None
+        ids = getattr(src, "series_ids", None)
+        return set(ids()) if callable(ids) else None
+
+    def frame(self, source: str, series_id: str) -> pd.DataFrame:
+        key = (source, series_id)
+        if key not in self._frames:
+            df = self.catalog.get(source).series(series_id).df
+            self._frames[key] = df[df["known_at"] <= self.as_of]
+        return self._frames[key]
+
+    def entities(self, source: str, series_id: str) -> set[str]:
+        return set(self.frame(source, series_id)["entity"].astype(str))
+
+
+def _class_series(c) -> list[tuple[str, str]]:
+    out = [(MAIN_SERIES[c.kind], getattr(c, MAIN_SERIES[c.kind]))]
+    out += [(r, getattr(c, r)) for r in OPTIONAL_SERIES.get(c.kind, ()) if getattr(c, r) is not None]
+    return out
+
+
+def _series_problems(s: StrategySheet, data: _Data) -> tuple[list[SheetProblem], dict[str, set[str]]]:
+    """Unknown sources, series and entities; and, per usable class, the entities its main series prints."""
+    out: list[SheetProblem] = []
+    printed: dict[str, set[str]] = {}
+    for name, c in s.instruments.items():
+        ids = data.series_ids(c.source)
+        if ids is None:
+            out.append(
+                _p(
+                    f"instruments.{name}.source",
+                    "unknown_source",
+                    f"the catalog has no market source {c.source!r}",
+                    "check the source's kind and config",
+                )
+            )
+            continue
+        ok = True
+        for role, sid in _class_series(c):
+            if sid not in ids:
+                ok = ok and role != MAIN_SERIES[c.kind]
+                out.append(
+                    _p(
+                        f"instruments.{name}.{role}",
+                        "unknown_series",
+                        f"source {c.source!r} has no series {sid!r}",
+                        f"use one of {sorted(ids)[:20]}",
+                    )
+                )
+        if not ok:
+            continue
+        ents = data.entities(c.source, getattr(c, MAIN_SERIES[c.kind]))
+        if c.entities is not None:
+            for i, e in enumerate(c.entities):
+                if e not in ents:
+                    out.append(
+                        _p(
+                            f"instruments.{name}.entities.{i}",
+                            "unknown_entity",
+                            f"{e!r} has no {MAIN_SERIES[c.kind]} known at period.as_of",
+                            "check the entity id, or remove it",
+                        )
+                    )
+            ents = ents & set(c.entities)
+        printed[name] = ents
+    r = s.cash.rate
+    if r is not None:
+        ids = data.series_ids(r.source)
+        if ids is None:
+            out.append(
+                _p("cash.rate.source", "unknown_source", f"the catalog has no market source {r.source!r}")
+            )
+        elif r.series_id not in ids:
+            out.append(
+                _p(
+                    "cash.rate.series_id",
+                    "unknown_series",
+                    f"source {r.source!r} has no series {r.series_id!r}",
+                    f"use one of {sorted(ids)[:20]}",
+                )
+            )
+        elif r.entity is not None and r.entity not in data.entities(r.source, r.series_id):
+            out.append(
+                _p(
+                    "cash.rate.entity",
+                    "unknown_entity",
+                    f"series {r.series_id!r} has no row for {r.entity!r} known at period.as_of",
+                    "check the entity id, or remove entity",
+                )
+            )
+    m = s.universe.members
+    if m is not None:
+        ids = data.series_ids(m.source)
+        if ids is None:
+            out.append(
+                _p(
+                    "universe.members.source",
+                    "unknown_source",
+                    f"the catalog has no market source {m.source!r}",
+                )
+            )
+        elif m.series_id not in ids:
+            out.append(
+                _p(
+                    "universe.members.series_id",
+                    "unknown_series",
+                    f"source {m.source!r} has no series {m.series_id!r}",
+                    f"use one of {sorted(ids)[:20]}",
+                )
+            )
+    st = s.universe.static
+    if st is not None and len(printed) == len(s.instruments):
+        anywhere = set().union(*printed.values())
+        for i, e in enumerate(st.entities):
+            if e not in anywhere:
+                out.append(
+                    _p(
+                        f"universe.static.entities.{i}",
+                        "unknown_entity",
+                        f"{e!r} has no price in any instrument class known at period.as_of",
+                        "check the entity id, or remove it",
+                    )
+                )
+    return out, printed
+
+
+def _benchmark_absent(s: StrategySheet, printed: dict[str, set[str]]):
+    """``(path, benchmark, candidates)`` when the named benchmark has no price known at ``period.as_of``."""
+    for path, b in (
+        ("hypothesis.benchmark", s.hypothesis and s.hypothesis.benchmark),
+        ("evaluation.benchmark", s.evaluation.benchmark),
+    ):
+        if b is not None and b.instrument in printed and b.entity not in printed[b.instrument]:
+            return path, b, sorted(printed[b.instrument])
+    return None
+
+
+BENCHMARK_CANDIDATES_MAX = 5
+"""How many of the benchmark class's entities the benchmark question offers (the first, sorted)."""
+
+
+def _benchmark_question(s: StrategySheet, path: str, b, candidates: list[str]) -> Question:
+    opts = [
+        Option({f"{path}.entity": e}, f"judge the strategy against {e!r} of class {b.instrument!r}")
+        for e in candidates[:BENCHMARK_CANDIDATES_MAX]
+    ]
+    opts.append(
+        Option(
+            {f"{path}.entity": "<another entity id with prices>"}, "another entity of the class, with prices"
+        )
+    )
+    if path == "hypothesis.benchmark":
+        opts.append(
+            Option(
+                {
+                    "hypothesis": {
+                        "quantity": "excess_return",
+                        "direction": s.hypothesis.direction,
+                        "threshold": s.hypothesis.threshold,
+                    }
+                },
+                "drop the benchmark: test the return over cash instead (needs cash.rate)",
+            )
+        )
+    else:
+        opts.append(
+            Option({"evaluation.benchmark": None}, "no benchmark: alpha and active return not reported")
+        )
+    return _question(
+        "benchmark", {"benchmark_path": path, "instrument": b.instrument, "entity": b.entity}, options=opts
+    )
+
+
+def _turnover_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str]]) -> list[SheetProblem]:
+    years = (s.period.end - s.period.start).days / DAYS_PER_YEAR
+    if years <= UNIVERSE_TURNOVER_MIN_YEARS:
+        return []
+    start, end = s.period.start, s.period.end  # valid dates are dates
+    m = s.universe.members
+    if m is not None:
+        if m.series_id not in (data.series_ids(m.source) or set()):
+            return []
+        df = data.frame(m.source, m.series_id)
+        v = df[(df["valid_date"] >= start) & (df["valid_date"] <= end)]
+        if len(v) and not (v["value"] <= 0).any():
+            return [
+                _p(
+                    "universe.members",
+                    "members_never_leave",
+                    f"no entity ever leaves the members table over {years:.1f} years: it may list only today's "
+                    "survivors",
+                    "check the table records exits (0), or use one with point-in-time members",
+                )
+            ]
+        return []
+    st = s.universe.static
+    last: dict[str, date] = {}
+    for name, c in s.instruments.items():
+        if name not in printed:
+            continue
+        df = data.frame(c.source, getattr(c, MAIN_SERIES[c.kind]))
+        df = df[df["entity"].isin(st.entities) & (df["valid_date"] <= end)]
+        for e, d in df.groupby("entity")["valid_date"].max().items():
+            last[str(e)] = max(last.get(str(e), d), d)
+    if not last:
+        return []
+    ref = max(last.values())
+    cal = TradingCalendar(s.schedule.calendar)
+    policy = DelistingPolicy.from_sheet(s)
+    if any(e not in last or policy.is_stale(cal, last[e], ref) for e in st.entities):
+        return []
+    return [
+        _p(
+            "universe.static",
+            "static_never_leaves",
+            f"no entity of the static universe stops printing over {years:.1f} years: it may hold only today's "
+            "survivors",
+            "use a members universe, or declare selected_at if the list was known then",
+        )
+    ]
+
+
+# --- questions ----------------------------------------------------------------------------------------------
+
+
+def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Question]:
+    out = []
+    first_class = next(iter(s.instruments))
+    if not _declared(s, "hypothesis"):
+        out.append(_question("hypothesis", {"instrument": first_class}))
+    if not any("cost_bp" in c.model_fields_set for c in s.instruments.values()):
+        paths = [f"instruments.{n}.cost_bp" for n in s.instruments]
+        t = QUESTIONS["costs"]
+        out.append(
+            _question(
+                "costs",
+                {"first_cost": paths[0], "classes": ", ".join(s.instruments)},
+                options=[Option(dict.fromkeys(paths, float(v)), c) for v, c in t["options"]],
+                default=dict.fromkeys(paths),
+            )
+        )
+    if not _declared(s, "cash", "rate"):
+        out.append(_question("cash", {"source": next(iter(s.sources))}))
+    if s.universe.static is not None and not _declared(s.universe.static, "selected_at"):
+        n = len(s.universe.static.entities)
+        tz = TradingCalendar(s.schedule.calendar).tz
+        start = datetime.combine(s.period.start, time(0, 0), tz).astimezone(UTC)
+        out.append(_question("selected_at", {"n": str(n), "start": start.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    if s.universe.members is not None and not _declared(s.universe, "delisting", "delisting_return"):
+        out.append(_question("delisting_return", {}))
+    if benchmark_q is not None:
+        out.append(benchmark_q)
+    if not (_declared(s.schedule, "time") and _declared(s.execution, "availability", "cutoff_local")):
+        out.append(_question("fill_time", {}))
+    if info is not None and info.card is None:
+        out.append(_question("model_card", {"model": s.signal.model.name}))
+    return out
+
+
+# --- entry point --------------------------------------------------------------------------------------------
+
+
+def _key(p: SheetProblem) -> tuple:
+    return (p.path, p.code, p.message)
+
+
+def _scrub(e: Exception) -> str:
+    return f"[{e.code}]" if isinstance(e, QuantLabError) else type(e).__name__
+
+
+def validate_sheet(
+    source: Path | str | Mapping | StrategySheet,
+    *,
+    catalog=None,
+    base_dir: Path | str | None = None,
+    confirmatory: bool = False,
+) -> Validation:
+    """Every error, warning and open question of a sheet given as a YAML path, a raw mapping or a parsed
+    ``StrategySheet``. ``catalog`` (else one built from the sheet's sources against ``base_dir``, by default
+    the sheet file's folder) enables the data checks; ``confirmatory`` adds what a confirmatory run
+    requires. Never raises on a bad sheet: its problems are the errors."""
+    errors: list[SheetProblem] = []
+    warnings: list[SheetProblem] = []
+    if isinstance(source, StrategySheet):
+        sheet = source
+    else:
+        if isinstance(source, str | Path):
+            if base_dir is None:
+                base_dir = Path(source).parent
+            try:
+                raw = load_sheet_raw(source)
+            except SheetError as e:
+                raw, errors = None, list(e.problems)
+        else:
+            raw = source
+        sheet = None
+        if raw is not None:
+            sheet, problems = collect_sheet(raw, env="collect")
+            errors += problems
+    if sheet is None:
+        warnings.append(
+            _p("sources", "catalog_not_checked", "the sheet has errors: the data was not checked")
+        )
+        return _done(errors, warnings, [], False, confirmatory)
+
+    info = _model_info(sheet, errors)
+    reads_text = None if info is None else any(i in RANDOM_TEXT_INPUTS for i in info.inputs)
+    errors += _text_source_checks(sheet)
+    warnings += _sheet_warnings(sheet, reads_text, confirmatory)
+    if confirmatory:
+        errors += _confirmatory_errors(sheet, reads_text)
+
+    checked = False
+    benchmark_q = None
+    unchecked: list[SheetProblem] = []
+    if catalog is None and base_dir is not None:
+        try:
+            catalog = build_sheet_catalog(sheet, base_dir)
+        except Exception as e:  # noqa: BLE001 - a source that cannot be built is a warning, never a crash
+            unchecked.append(
+                _p(
+                    "sources",
+                    "catalog_not_checked",
+                    f"the sources cannot be built: {_scrub(e)}",
+                    "check each source's kind and config (paths are relative to the sheet)",
+                )
+            )
+    elif catalog is None:
+        warnings.append(
+            _p(
+                "sources",
+                "catalog_not_checked",
+                "no catalog or base directory given: the data was not checked",
+                "pass the sheet's path, base_dir or a catalog",
+            )
+        )
+    if catalog is not None:
+        try:
+            data = _Data(catalog, sheet.period.as_of)
+            found, printed = _series_problems(sheet, data)
+            errors += found
+            absent = _benchmark_absent(sheet, printed)
+            if absent is not None:
+                path, b, candidates = absent
+                benchmark_q = _benchmark_question(sheet, path, b, candidates)
+                if confirmatory:
+                    errors.append(
+                        _p(
+                            f"{path}.entity",
+                            "benchmark_absent",
+                            f"{b.entity!r} has no {b.instrument} price known at period.as_of",
+                            "pick an entity of the class with prices (see the benchmark question)",
+                        )
+                    )
+            warnings += _turnover_warnings(sheet, data, printed)
+            checked = True
+        except Exception as e:  # noqa: BLE001 - a source that fails on read is a warning, never a crash
+            unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))
+    # a confirmatory run needs its data checked: sources that cannot be built or read are an error there
+    (errors if confirmatory else warnings).extend(unchecked)
+    return _done(errors, warnings, _questions(sheet, info, benchmark_q), checked, confirmatory)
+
+
+def _done(errors, warnings, questions, checked, confirmatory) -> Validation:
+    return Validation(
+        tuple(sorted(set(errors), key=_key)),
+        tuple(sorted(set(warnings), key=_key)),
+        tuple(questions),
+        checked,
+        confirmatory,
+    )

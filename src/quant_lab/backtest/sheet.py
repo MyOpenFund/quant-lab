@@ -44,6 +44,7 @@ from quant_lab.study.catalog import build_sources
 from quant_lab.study.spec import SourceSpec, resolve_env
 
 __all__ = [
+    "SHEET_EXAMPLES",
     "STRATEGY_SCHEMA",
     "SheetError",
     "SheetProblem",
@@ -51,7 +52,9 @@ __all__ = [
     "booking_hash",
     "build_sheet_catalog",
     "canonical_sheet",
+    "collect_sheet",
     "load_sheet",
+    "load_sheet_raw",
     "parse_sheet",
     "sheet_hash",
 ]
@@ -102,12 +105,35 @@ class _Strict(BaseModel):
 
 
 # --- blocks -------------------------------------------------------------------------------------------------
+# Every field carries a description (and, where it helps, examples) for ``quant-lab schema strategy``; neither
+# enters ``model_dump``, so no hash depends on them.
+
+
+class SheetSource(SourceSpec):
+    """A phase 1 source: a connector ``kind`` and ``name`` and its ``config``."""
+
+    kind: Name = Field(description="The connector kind, as in a study (e.g. files).", examples=["files"])
+    name: Name = Field(
+        description="The connector's name within its kind (e.g. series, documents).", examples=["series"]
+    )
+    config: dict[str, Any] = Field(
+        default_factory=dict,
+        description="The connector's configuration (paths relative to the sheet's folder); ${ENV} placeholders "
+        "are allowed here only. Not part of the sheet hash.",
+        examples=[{"path": "data/series.csv"}],
+    )
 
 
 class PeriodSpec(_Strict):
-    start: date
-    end: date
-    as_of: UTCDatetime
+    """The decisions' range and the instant the data is read as of."""
+
+    start: date = Field(description="The first decision date (ISO date).", examples=["2015-01-01"])
+    end: date = Field(description="The last decision date (ISO date).", examples=["2019-12-31"])
+    as_of: UTCDatetime = Field(
+        description="The instant the catalog is read as of (aware datetime, stored in UTC): nothing known later "
+        "is read, and booking runs on to it.",
+        examples=["2020-01-31T00:00:00Z"],
+    )
 
     @model_validator(mode="after")
     def _order(self) -> PeriodSpec:
@@ -117,75 +143,153 @@ class PeriodSpec(_Strict):
 
 
 class _ClassCommon(_Strict):
-    source: Name
-    currency: Name
-    cost_bp: float | None = Field(default=None, ge=0.0)
-    entities: list[Name] | None = None
-    rebase_min_sessions: int = Field(default=20, ge=2)
-    rebase_tolerance: float = Field(default=1e-6, gt=0.0)
-    non_session_rows: Literal["refuse", "drop"] = "refuse"
+    source: Name = Field(description="The declared source the class reads.", examples=["mkt"])
+    currency: Name = Field(description="The class's currency (one currency per sheet).", examples=["USD"])
+    cost_bp: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Trading cost in basis points of the traded value; none means no cost (disclosed no_costs).",
+        examples=[5],
+    )
+    entities: list[Name] | None = Field(
+        default=None,
+        description="The entities the class admits; none admits every entity of its series.",
+        examples=[["AAPL", "MSFT"]],
+    )
+    rebase_min_sessions: int = Field(
+        default=20,
+        ge=2,
+        description="A series where one update rewrites at least this many past sessions by a common factor is "
+        "refused as re-based.",
+    )
+    rebase_tolerance: float = Field(
+        default=1e-6,
+        gt=0.0,
+        description="The relative tolerance of the common factor in the re-basing check.",
+    )
+    non_session_rows: Literal["refuse", "drop"] = Field(
+        default="refuse",
+        description="A row on a day that is not a session of the calendar: refused, or dropped and disclosed.",
+    )
 
 
 class PriceClass(_ClassCommon):
-    kind: Literal["price"]
-    close: Name
-    dividends: Name | None = None
-    splits: Name | None = None
-    dividend_basis: Literal["post_split", "pre_split"] = "post_split"
+    """Raw closes with corporate actions; growths are total returns."""
+
+    kind: Literal["price"] = Field(description="Raw closes plus dividends and splits.")
+    close: Name = Field(description="The series id of the raw (never re-based) closes.", examples=["close"])
+    dividends: Name | None = Field(
+        default=None,
+        description="The series id of cash dividends by ex-date; none counts no dividend.",
+        examples=["dividends"],
+    )
+    splits: Name | None = Field(
+        default=None, description="The series id of split factors by ex-date; none applies no split.",
+        examples=["splits"],
+    )  # fmt: skip
+    dividend_basis: Literal["post_split", "pre_split"] = Field(
+        default="post_split",
+        description="post_split: a dividend is scaled by the splits between the mark and its ex-date; "
+        "pre_split: it is taken as written.",
+    )
 
 
 class IndexClass(_ClassCommon):
-    kind: Literal["index"]
-    level: Name
+    """A level never re-based; growths are level ratios."""
+
+    kind: Literal["index"] = Field(description="An index level.")
+    level: Name = Field(description="The series id of the level.", examples=["tr"])
 
 
 class ReturnClass(_ClassCommon):
-    kind: Literal["return"]
-    returns: Name
+    """Producer returns; a growth is 1 + r."""
+
+    kind: Literal["return"] = Field(description="Producer per-session returns.")
+    returns: Name = Field(description="The series id of the returns (decimal).", examples=["returns"])
 
 
 InstrumentClass = Annotated[PriceClass | IndexClass | ReturnClass, Field(discriminator="kind")]
 
 
 class RateSpec(_Strict):
-    source: Name
-    series_id: Name
-    entity: Name | None = None
-    units: Literal["percent", "decimal"] = "percent"
+    """The annualised cash rate series."""
+
+    source: Name = Field(description="The declared source of the rate.", examples=["mkt"])
+    series_id: Name = Field(description="The rate's series id.", examples=["rate"])
+    entity: Name | None = Field(default=None, description="The rate's entity in that series, if keyed.",
+                                examples=["cash"])  # fmt: skip
+    units: Literal["percent", "decimal"] = Field(
+        default="percent",
+        description="How the annualised rate is quoted: percent (5 = 5 %) or decimal (0.05).",
+    )
 
 
 class CashSpec(_Strict):
-    rate: RateSpec | None = None
-    short_borrow_bp: float = Field(default=25.0, ge=0.0)
-    financing_spread_bp: float = Field(default=50.0, ge=0.0)
-    initial_equity: float = Field(default=1.0, gt=0.0)
+    """Cash, financing and the starting equity."""
+
+    rate: RateSpec | None = Field(
+        default=None,
+        description="The annualised rate cash earns (actual/365); none earns nothing (disclosed).",
+    )
+    short_borrow_bp: float = Field(
+        default=25.0, ge=0.0, description="Basis points a year paid on the value of short positions."
+    )
+    financing_spread_bp: float = Field(
+        default=50.0, ge=0.0, description="Basis points a year above the rate paid on negative cash."
+    )
+    initial_equity: float = Field(default=1.0, gt=0.0, description="The starting equity.")
 
 
 class StaticUniverse(_Strict):
-    entities: list[Name] = Field(min_length=1)
-    selected_at: UTCDatetime | None = None
+    """A fixed list of entities."""
+
+    entities: list[Name] = Field(min_length=1, description="The entities, by permanent id.",
+                                 examples=[["A", "B", "C"]])  # fmt: skip
+    selected_at: UTCDatetime | None = Field(
+        default=None,
+        description="When the list was drawn up; without one on or before period.start the run discloses "
+        "survivorship_static.",
+        examples=["2014-12-31T00:00:00Z"],
+    )
 
 
 class MembersUniverse(_Strict):
-    source: Name
-    series_id: Name
+    """A point-in-time membership series."""
+
+    source: Name = Field(description="The declared source of the membership series.", examples=["mkt"])
+    series_id: Name = Field(description="The membership series id.", examples=["members"])
 
 
 class DelistingReturn(_Strict):
-    long: float = Field(default=-0.30, gt=-1.0)
-    short: float = Field(default=0.0, gt=-1.0)
+    """The return booked when a name is closed as delisted."""
+
+    long: float = Field(default=-0.30, gt=-1.0, description="The return applied to a long position.")
+    short: float = Field(default=0.0, gt=-1.0, description="The return applied to a short position.")
 
 
 class DelistingSpec(_Strict):
-    stale_sessions: int = Field(default=5, ge=1)
-    delisting_return: DelistingReturn = Field(default_factory=DelistingReturn)
+    """When a name that stops printing is closed, and at what return."""
+
+    stale_sessions: int = Field(
+        default=5, ge=1, description="Sessions without a price after which a name is closed as delisted."
+    )
+    delisting_return: DelistingReturn = Field(
+        default_factory=DelistingReturn, description="The return booked at the delisting close."
+    )
 
 
 class UniverseSpec(_Strict):
-    static: StaticUniverse | None = None
-    members: MembersUniverse | None = None
-    min_size: int = Field(default=1, ge=1)
-    delisting: DelistingSpec = Field(default_factory=DelistingSpec)
+    """Which names a decision may hold."""
+
+    static: StaticUniverse | None = Field(default=None, description="A fixed list (exactly one of static and "
+                                          "members).")  # fmt: skip
+    members: MembersUniverse | None = Field(
+        default=None, description="A point-in-time membership series (exactly one of static and members)."
+    )
+    min_size: int = Field(
+        default=1, ge=1, description="A decision with fewer priced names is skipped and the holdings kept."
+    )
+    delisting: DelistingSpec = Field(default_factory=DelistingSpec, description="The delisting policy.")
 
     @model_validator(mode="after")
     def _one(self) -> UniverseSpec:
@@ -195,12 +299,23 @@ class UniverseSpec(_Strict):
 
 
 class ScheduleSpec(_Strict):
-    calendar: Name = "XNYS"
-    daily: Literal[True] | None = None
-    weekly: Literal["mon", "tue", "wed", "thu", "fri"] | None = None
-    monthly: Literal["first", "last"] | None = None
-    roll: Literal["next", "previous"] = "next"
-    time: HHMM = "16:00"
+    """The decision dates and time."""
+
+    calendar: Name = Field(default="XNYS", description="The trading calendar (one per sheet).",
+                           examples=["XNYS"])  # fmt: skip
+    daily: Literal[True] | None = Field(default=None, description="Decide at every session.")
+    weekly: Literal["mon", "tue", "wed", "thu", "fri"] | None = Field(
+        default=None, description="Decide on this weekday each week.", examples=["tue"]
+    )
+    monthly: Literal["first", "last"] | None = Field(
+        default=None, description="Decide on the first or last session of each month."
+    )
+    roll: Literal["next", "previous"] = Field(
+        default="next", description="Weekly only: a weekday that is not a session rolls to the next or the "
+        "previous session.",
+    )  # fmt: skip
+    time: HHMM = Field(default="16:00", description="The decision time, local to the calendar (HH:MM, quoted).",
+                       examples=["16:00"])  # fmt: skip
 
     @model_validator(mode="after")
     def _one(self) -> ScheduleSpec:
@@ -210,20 +325,37 @@ class ScheduleSpec(_Strict):
 
 
 class ModelRef(_Strict):
-    name: Name
-    version: Version
-    params: dict[str, Any] = Field(default_factory=dict)
+    """A registered model and its parameters."""
+
+    name: Name = Field(description="The model's registered name.", examples=["momentum", "measure_score"])
+    version: Version = Field(
+        description="The model's version (a number is read as a string).", examples=["1"]
+    )
+    params: dict[str, Any] = Field(
+        default_factory=dict, description="The model's parameters, validated by the model.",
+        examples=[{"lookback": 126, "skip": 21}],
+    )  # fmt: skip
 
 
 class EverySpec(_Strict):
-    every: int = Field(ge=1)
+    """Refit every n decisions."""
+
+    every: int = Field(ge=1, description="Refit the model every this many decisions.", examples=[4])
 
 
 class SignalSpec(_Strict):
-    model: ModelRef
-    inputs: list[Name] = Field(default_factory=list)
-    refit: Literal["never"] | EverySpec = "never"
-    train_window: None = None
+    """The model that scores the universe at each decision."""
+
+    model: ModelRef = Field(description="The scoring model.")
+    inputs: list[Name] = Field(
+        default_factory=list,
+        description="Inputs listed for the record; the model reads the view and what its parameters name.",
+    )
+    refit: Literal["never"] | EverySpec = Field(
+        default="never",
+        description="never: fit once at the first decision; {every: n}: refit every n decisions.",
+    )
+    train_window: None = Field(default=None, description="A later version adds it; leave it unset.")
 
 
 class _Empty(_Strict):
@@ -231,36 +363,60 @@ class _Empty(_Strict):
 
 
 class QuantileRule(_Strict):
-    n: int = Field(ge=2)
-    long: Literal["top", "bottom", "none"] = "top"
-    short: Literal["top", "bottom", "none"] = "bottom"
+    """Bucket the scores; hold the top and bottom buckets."""
+
+    n: int = Field(ge=2, description="The number of buckets.", examples=[5])
+    long: Literal["top", "bottom", "none"] = Field(default="top", description="The bucket held long.")
+    short: Literal["top", "bottom", "none"] = Field(default="bottom", description="The bucket held short.")
 
 
 class TopKRule(_Strict):
-    k: int = Field(ge=1)
-    short_k: int = Field(default=0, ge=0)
+    """Hold the k largest scores long and the short_k smallest short."""
+
+    k: int = Field(ge=1, description="Names held long, the largest scores.", examples=[10])
+    short_k: int = Field(default=0, ge=0, description="Names held short, the smallest scores (0: none).")
 
 
 class ThresholdRule(_Strict):
-    long_above: float | None = None
-    short_below: float | None = None
+    """Hold the names whose score crosses a level."""
+
+    long_above: float | None = Field(default=None, description="Long the names scoring above it; none: no "
+                                     "long leg.")  # fmt: skip
+    short_below: float | None = Field(
+        default=None, description="Short the names scoring below it; none: no short leg."
+    )
 
 
 RULES = ("rank", "quantile", "top_k", "threshold", "score")
 
 
 class PortfolioSpec(_Strict):
-    rank: _Empty | None = None
-    quantile: QuantileRule | None = None
-    top_k: TopKRule | None = None
-    threshold: ThresholdRule | None = None
-    score: _Empty | None = None
-    weighting: Literal["equal", "score", "inverse_vol"] = "equal"
-    vol_lookback: int = Field(default=63, ge=2)
-    max_weight: float | None = Field(default=None, gt=0.0)
-    gross: float = Field(default=1.0, gt=0.0)
-    net: float | None = None
-    long_only: bool = False
+    """How scores become target weights: exactly one rule, then weighting, caps and exposures."""
+
+    rank: _Empty | None = Field(default=None, description="Weights proportional to the demeaned ranks: {}.")
+    quantile: QuantileRule | None = Field(default=None, description="Bucket sort.",
+                                          examples=[{"n": 5, "long": "top", "short": "bottom"}])  # fmt: skip
+    top_k: TopKRule | None = Field(default=None, description="The k largest and short_k smallest scores.")
+    threshold: ThresholdRule | None = Field(default=None, description="Scores above and below levels.")
+    score: _Empty | None = Field(default=None, description="Weights proportional to the raw scores: {}.")
+    weighting: Literal["equal", "score", "inverse_vol"] = Field(
+        default="equal",
+        description="Weights inside a leg: equal, by absolute score, or by inverse volatility.",
+    )
+    vol_lookback: int = Field(
+        default=63, ge=2, description="Sessions of returns behind inverse_vol weighting."
+    )
+    max_weight: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="The largest absolute weight of one name; the excess is redistributed.",
+    )
+    gross: float = Field(default=1.0, gt=0.0, description="Long plus short exposure, as a share of equity.")
+    net: float | None = Field(
+        default=None,
+        description="Long minus short exposure; default: the gross without a short leg, 0 with one.",
+    )
+    long_only: bool = Field(default=False, description="Drop every short leg.")
 
     @model_validator(mode="after")
     def _one(self) -> PortfolioSpec:
@@ -274,29 +430,53 @@ class PortfolioSpec(_Strict):
 
 
 class AvailabilityBlock(_Strict):
-    cutoff_local: HHMM = "16:00"
-    lag_sessions: int = Field(default=0, ge=0)
+    """When a known row becomes tradable."""
+
+    cutoff_local: HHMM = Field(
+        default="16:00", description="A row known at or after this local time (or the close when earlier) is "
+        "usable from the next session.",
+    )  # fmt: skip
+    lag_sessions: int = Field(default=0, ge=0, description="Extra sessions before a row is tradable.")
 
 
 class ExecutionSpec(_Strict):
-    availability: AvailabilityBlock = Field(default_factory=AvailabilityBlock)
-    fill: Literal["next_close"] = "next_close"
-    executor: Name = "default"
+    """Availability, fill rule and executor."""
+
+    availability: AvailabilityBlock = Field(default_factory=AvailabilityBlock, description="The availability "
+                                            "rule.")  # fmt: skip
+    fill: Literal["next_close"] = Field(
+        default="next_close", description="Orders fill at the first close known after the decision."
+    )
+    executor: Name = Field(default="default", description="The registered executor.")
 
 
 class BenchmarkRef(_Strict):
-    instrument: Name
-    entity: Name
+    """An entity of a declared instrument class."""
+
+    instrument: Name = Field(description="The declared instrument class holding the benchmark.",
+                             examples=["idx"])  # fmt: skip
+    entity: Name = Field(description="The benchmark entity's id.", examples=["spx"])
 
 
 class HypothesisSpec(_Strict):
     """What the run must show. ``alpha`` and ``active_return`` name their ``benchmark``; ``signal_link`` takes
     none (``[benchmark_unused]``); ``metric`` hypotheses come in a later version (``not_yet_supported``)."""
 
-    quantity: Literal["excess_return", "alpha", "active_return", "signal_link"]
-    benchmark: BenchmarkRef | None = None
-    direction: Literal["greater", "less", "two_sided"]
-    threshold: float = 0.0
+    quantity: Literal["excess_return", "alpha", "active_return", "signal_link"] = Field(
+        description="excess_return: the return above cash; alpha: its intercept on the benchmark (same-day and "
+        "one-day-lagged); active_return: the return minus the benchmark's; signal_link: the mean rank "
+        "correlation of scores and next returns (one entity: the Amihud-Hurvich slope)."
+    )
+    benchmark: BenchmarkRef | None = Field(
+        default=None, description="Required by alpha and active_return; refused on signal_link."
+    )
+    direction: Literal["greater", "less", "two_sided"] = Field(
+        description="The side of the threshold tested."
+    )
+    threshold: float = Field(
+        default=0.0,
+        description="The value the quantity is compared with: a return per session, or a mean rank correlation or slope for signal_link.",
+    )
 
 
 NULL_DRAWS_MIN = 20
@@ -328,21 +508,34 @@ class NullsSpec(_Strict):
     relabelling null or the time shift from the universe; ``random_text`` adds the random-text leg for models
     that read text (``off`` skips it), with ``random_text_draws`` draws (default ``draws``)."""
 
-    draws: Draws | None = None
-    kind: Literal["auto", "relabel", "time_shift"] = "auto"
-    random_text: Annotated[Literal["auto", "off"], BeforeValidator(_bool_to_on_off)] = "auto"
-    random_text_draws: Draws | None = None
+    draws: Draws | None = Field(
+        default=None, description="Null draws (at least 20; 200 for a confirmatory run); none runs no null.",
+        examples=[200],
+    )  # fmt: skip
+    kind: Literal["auto", "relabel", "time_shift"] = Field(
+        default="auto",
+        description="auto: relabelling when the median universe has at least 10 names, the time shift "
+        "otherwise; or force relabel or time_shift.",
+    )
+    random_text: Annotated[Literal["auto", "off"], BeforeValidator(_bool_to_on_off)] = Field(
+        default="auto", description="auto: a random-text leg when the model reads text; off: none."
+    )
+    random_text_draws: Draws | None = Field(
+        default=None, description="Draws of the random-text leg (at least 20); default: draws."
+    )
 
 
 class EncoderFreeSpec(_Strict):
-    measure: Name
-    measure_params: dict[str, Any] = Field(default_factory=dict)
+    """The measure that scores the encoder-free sibling."""
+
+    measure: Name = Field(description="The registered measure.", examples=["novelty.terms"])
+    measure_params: dict[str, Any] = Field(default_factory=dict, description="The measure's parameters.")
 
 
 class EncoderFreeBaseline(_Strict):
     """The encoder-free sibling of a text or graph signal: the same strategy scored by ``measure``."""
 
-    encoder_free: EncoderFreeSpec
+    encoder_free: EncoderFreeSpec = Field(description="The encoder-free measure.")
 
 
 def _baseline_kind(v: Any) -> str:
@@ -360,37 +553,131 @@ class EvaluationSpec(_Strict):
     Amihud-Hurvich slope (``ols``, the paper's; or ``ewc``); ``benchmark`` is for runs without a hypothesis
     (alpha, active return and correlation reported); a hypothesis names its own."""
 
-    metrics: list[Name] | None = None
-    baselines: list[Baseline] = Field(default_factory=list)
-    nulls: NullsSpec = Field(default_factory=NullsSpec)
-    predictive_se: Literal["ols", "ewc"] = "ols"
-    benchmark: BenchmarkRef | None = None
-    lookahead_check: OnOff = "on"
-    lookahead_cuts: int = Field(default=3, ge=1)
+    metrics: list[Name] | None = Field(
+        default=None, description="Metrics listed for the record; the result reports every metric."
+    )
+    baselines: list[Baseline] = Field(
+        default_factory=list,
+        description="Baselines run beside the strategy, each once: equal_weight, {encoder_free: {measure, "
+        "measure_params}}.",
+        examples=[["equal_weight"]],
+    )
+    nulls: NullsSpec = Field(default_factory=NullsSpec, description="The null legs.")
+    predictive_se: Literal["ols", "ewc"] = Field(
+        default="ols", description="One-entity signal_link: the SE(beta) part of the slope's SE (ols: the "
+        "paper's; ewc).",
+    )  # fmt: skip
+    benchmark: BenchmarkRef | None = Field(
+        default=None, description="A reporting benchmark for runs without a hypothesis."
+    )
+    lookahead_check: OnOff = Field(default="on", description="Run the look-ahead test after the run.")
+    lookahead_cuts: int = Field(default=3, ge=1, description="Cut decisions the look-ahead test reruns at.")
+
+
+SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
+    {
+        "schema": "quant-lab/strategy/v1",
+        "id": "price-momentum",
+        "label": "Synthetic price momentum",
+        "question": "Do the past half-year's winners beat its losers over the next week?",
+        "seed": 7,
+        "period": {"start": "2015-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"},
+        "sources": {
+            "mkt": {
+                "kind": "files",
+                "name": "series",
+                "config": {"path": "data/series.csv", "licence": "CC0-1.0 (synthetic)"},
+            }
+        },
+        "instruments": {
+            "stock": {
+                "kind": "price",
+                "source": "mkt",
+                "currency": "USD",
+                "close": "close",
+                "dividends": "dividends",
+                "splits": "splits",
+                "cost_bp": 5,
+            }
+        },
+        "cash": {"rate": {"source": "mkt", "series_id": "rate", "entity": "cash", "units": "percent"}},
+        "universe": {"members": {"source": "mkt", "series_id": "members"}},
+        "schedule": {"weekly": "tue"},
+        "signal": {"model": {"name": "momentum", "version": "1", "params": {"lookback": 126, "skip": 21}}},
+        "portfolio": {"quantile": {"n": 5, "long": "top", "short": "bottom"}},
+        "hypothesis": {"quantity": "excess_return", "direction": "greater"},
+        "evaluation": {"baselines": ["equal_weight"], "nulls": {"draws": 200}},
+    },
+    {
+        "schema": "quant-lab/strategy/v1",
+        "id": "filing-novelty",
+        "label": "Filing novelty",
+        "question": "Do firms whose filings change most beat those whose filings change least?",
+        "period": {"start": "2015-01-01", "end": "2019-12-31", "as_of": "2020-03-31T00:00:00Z"},
+        "sources": {
+            "mkt": {"kind": "files", "name": "series", "config": {"path": "data/series.csv"}},
+            "text": {"kind": "files", "name": "documents", "config": {"path": "data/documents.jsonl"}},
+        },
+        "instruments": {
+            "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 10},
+            "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+        },
+        "universe": {"members": {"source": "mkt", "series_id": "members"}},
+        "schedule": {"monthly": "last"},
+        "signal": {
+            "model": {
+                "name": "measure_score",
+                "version": "1",
+                "params": {"measure": "novelty.terms", "text_source": "text", "doc_type": "filing"},
+            }
+        },
+        "portfolio": {"quantile": {"n": 5, "long": "top", "short": "bottom"}},
+        "hypothesis": {
+            "quantity": "alpha",
+            "direction": "greater",
+            "benchmark": {"instrument": "idx", "entity": "spx"},
+        },
+        "evaluation": {"nulls": {"draws": 200}, "baselines": ["equal_weight"]},
+    },
+)
+"""The examples of the published schema (the price example's sheet first); each parses."""
 
 
 class StrategySheet(_Strict):
     """A strategy variant. Frozen; read it, never mutate it."""
 
-    schema_: Literal["quant-lab/strategy/v1"] = Field(alias="schema")
-    id: Name
-    label: str
-    question: str
-    family: str | None = None
-    seed: int = Field(default=0, ge=0)
-    description: str | None = None
-    period: PeriodSpec
-    sources: dict[Name, SourceSpec]
-    instruments: dict[Name, InstrumentClass] = Field(min_length=1)
-    cash: CashSpec = Field(default_factory=CashSpec)
-    universe: UniverseSpec
-    schedule: ScheduleSpec
-    signal: SignalSpec
-    portfolio: PortfolioSpec
-    execution: ExecutionSpec = Field(default_factory=ExecutionSpec)
-    hypothesis: HypothesisSpec | None = None
-    target: None = None
-    evaluation: EvaluationSpec = Field(default_factory=EvaluationSpec)
+    model_config = ConfigDict(json_schema_extra={"examples": [dict(e) for e in SHEET_EXAMPLES]})
+
+    schema_: Literal["quant-lab/strategy/v1"] = Field(alias="schema", description="The sheet's schema id.")
+    id: Name = Field(description="The strategy's id (also the default run directory name).",
+                     examples=["price-momentum"])  # fmt: skip
+    label: str = Field(description="A short human label; not part of the sheet hash.")
+    question: str = Field(description="The question the strategy asks, in plain words.")
+    family: str | None = Field(
+        default=None,
+        description="The search family whose variants the multiple-testing correction counts; none: the whole "
+        "search ledger.",
+    )
+    seed: int = Field(default=0, ge=0, description="The seed every random draw of the run derives from.")
+    description: str | None = Field(default=None, description="Free text; not part of the sheet hash.")
+    period: PeriodSpec = Field(description="The decisions' range and the data's as-of instant.")
+    sources: dict[Name, SheetSource] = Field(description="The data sources, by name.")
+    instruments: dict[Name, InstrumentClass] = Field(
+        min_length=1, description="The instrument classes, by name."
+    )
+    cash: CashSpec = Field(default_factory=CashSpec, description="The cash rate, financing costs and equity.")
+    universe: UniverseSpec = Field(description="The universe: static or members, minimum size, delisting.")
+    schedule: ScheduleSpec = Field(description="When decisions are taken.")
+    signal: SignalSpec = Field(description="The model that scores the names.")
+    portfolio: PortfolioSpec = Field(description="How scores become target weights.")
+    execution: ExecutionSpec = Field(default_factory=ExecutionSpec, description="Availability and fills.")
+    hypothesis: HypothesisSpec | None = Field(
+        default=None, description="What the run must show; none: every quantity is an indication."
+    )
+    target: None = Field(default=None, description="A later version adds training targets; leave it unset.")
+    evaluation: EvaluationSpec = Field(
+        default_factory=EvaluationSpec, description="Baselines, nulls, benchmark and the look-ahead test."
+    )
 
 
 # --- later-version features ----------------------------------------------------------------------------
@@ -635,26 +922,103 @@ def _resolve_sources(raw: Mapping[str, Any]) -> dict:
     return raw
 
 
-def parse_sheet(raw: Mapping[str, Any], *, where: str = "sheet") -> StrategySheet:
-    """Validate a sheet given as a mapping (``${ENV}`` resolved in source configs)."""
+def _raw_source_refs(raw: Mapping[str, Any]) -> list[SheetProblem]:
+    """The source references of a sheet that failed its schema, read from the raw mapping, so a bad cross
+    reference is reported beside the schema problems."""
+    sources = raw.get("sources")
+    if not isinstance(sources, Mapping):
+        return []
+    refs = []
+    inst = raw.get("instruments")
+    if isinstance(inst, Mapping):
+        refs += [
+            (f"instruments.{n}.source", c.get("source")) for n, c in inst.items() if isinstance(c, Mapping)
+        ]
+    for path, block, key in (
+        ("cash.rate.source", "cash", "rate"),
+        ("universe.members.source", "universe", "members"),
+    ):
+        b = raw.get(block)
+        ref = b.get(key) if isinstance(b, Mapping) else None
+        if isinstance(ref, Mapping):
+            refs.append((path, ref.get("source")))
+    return [
+        _problem(path, "unknown_source", f"no source {src!r}", f"declare it under sources or use one of {sorted(sources)}")
+        for path, src in refs
+        if isinstance(src, str) and src and src not in sources
+    ]  # fmt: skip
+
+
+def _covered_by_later(p: SheetProblem, later: list[SheetProblem]) -> bool:
+    """A schema problem that only restates a later-version feature (the same key, or the union that refused
+    its ``kind``)."""
+    return any(
+        p.path == lp.path or (p.code.startswith("union_tag") and lp.path.startswith(p.path + "."))
+        for lp in later
+        if lp.path != "instruments"
+    )
+
+
+def collect_sheet(
+    raw: Any, *, env: Literal["raise", "collect"] = "raise"
+) -> tuple[StrategySheet | None, list[SheetProblem]]:
+    """The parsed sheet (``None`` when it has problems) and every problem in one list: later-version
+    features, then schema problems (those restating a later feature dropped), then cross checks (from the
+    parsed sheet, or the source references of the raw mapping when the schema failed). With
+    ``env="collect"`` an unset ``${ENV}`` is a ``missing_env`` problem; ``"raise"`` keeps the
+    ``[missing_env]`` error."""
     if not isinstance(raw, Mapping):
-        raise SheetError([SheetProblem("", "bad_type", "a sheet is a mapping of blocks")], where)
+        return None, [SheetProblem("", "bad_type", "a sheet is a mapping of blocks")]
     later = _later_features(raw)
-    if later:
-        raise SheetError(later, where)
-    raw = _resolve_sources(raw)
+    problems = list(later)
+    if env == "raise":
+        raw = _resolve_sources(raw)
+    else:
+        raw, missing = _resolve_sources_collect(raw)
+        problems += missing
     try:
         sheet = StrategySheet.model_validate(raw)
     except ValidationError as e:
-        raise SheetError(_problems(e, raw), where) from None
-    cross = _cross_checks(sheet)
-    if cross:
-        raise SheetError(cross, where)
+        problems += [p for p in _problems(e, raw) if not _covered_by_later(p, later)]
+        problems += _raw_source_refs(raw)
+        return None, problems
+    problems += _cross_checks(sheet)
+    return (None if problems else sheet), problems
+
+
+def _resolve_sources_collect(raw: Mapping[str, Any]) -> tuple[dict, list[SheetProblem]]:
+    raw = dict(raw)
+    out = []
+    sources = raw.get("sources")
+    if isinstance(sources, Mapping):
+        resolved = {}
+        for k, v in sources.items():
+            if isinstance(v, Mapping) and "config" in v:
+                try:
+                    v = {**v, "config": resolve_env(v["config"], f"source {k!r}")}
+                except QuantLabError as e:
+                    out.append(
+                        _problem(
+                            f"sources.{k}.config", e.code, e.message, "set the variable, or write the value"
+                        )
+                    )
+            resolved[k] = v
+        raw["sources"] = resolved
+    return raw, out
+
+
+def parse_sheet(raw: Mapping[str, Any], *, where: str = "sheet") -> StrategySheet:
+    """Validate a sheet given as a mapping (``${ENV}`` resolved in source configs). Every problem is raised
+    at once, in one ``SheetError``: later-version features first, then the schema, then the cross checks."""
+    sheet, problems = collect_sheet(raw)
+    if problems:
+        raise SheetError(problems, where)
     return sheet
 
 
-def load_sheet(path: str | Path) -> StrategySheet:
-    """Read a sheet YAML file (``yaml.safe_load``) and ``parse_sheet`` it."""
+def load_sheet_raw(path: str | Path) -> dict:
+    """The raw mapping of a sheet YAML file (``yaml.safe_load``; an empty file is ``{}``), unvalidated:
+    ``[bad_sheet]`` with ``unreadable`` when it cannot be read or parsed."""
     p = Path(path)
     try:
         raw = yaml.safe_load(p.read_text(encoding="utf-8"))
@@ -662,7 +1026,12 @@ def load_sheet(path: str | Path) -> StrategySheet:
         raise SheetError(
             [SheetProblem("", "unreadable", f"cannot read {p.name!r}: {type(e).__name__}")]
         ) from None
-    return parse_sheet(raw if raw is not None else {}, where=p.name)
+    return raw if raw is not None else {}
+
+
+def load_sheet(path: str | Path) -> StrategySheet:
+    """Read a sheet YAML file (``yaml.safe_load``) and ``parse_sheet`` it."""
+    return parse_sheet(load_sheet_raw(path), where=Path(path).name)
 
 
 # --- hashes and catalog -------------------------------------------------------------------------------------

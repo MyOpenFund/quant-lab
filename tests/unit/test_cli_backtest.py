@@ -1,8 +1,10 @@
-"""The ``quant-lab backtest`` commands: ``run``, ``status`` and ``journal check``, their JSON and exit codes.
+"""The ``quant-lab backtest`` commands (``run`` with ``--ledger`` and ``--workers``, ``status``, ``journal check``,
+``validate``, ``explain``) and ``schema strategy``: their JSON and exit codes (3 when the data cannot answer).
 
 They run on a shortened copy of the price momentum example: its data from 2017-09 on (the momentum look-back
 still fills before the first decision) and a period of 2018-05-01 to 2018-07-15, which holds the correction and
-the delisting. The full example is run by ``tests/golden/test_price_example.py``.
+the delisting. The full example is run by ``tests/golden/test_price_example.py``; ``validate`` and ``explain`` read the full price
+example and the text example.
 """
 
 from __future__ import annotations
@@ -15,19 +17,29 @@ import shutil
 from datetime import timedelta
 from pathlib import Path
 
+import jsonschema
 import pytest
 import yaml
 from pydantic import BaseModel
 
 from examples_util import materialise
-from quant_lab.backtest import RUN_FILES, ModelInfo, Prediction, model
+from quant_lab.backtest import (
+    RUN_FILES,
+    ModelInfo,
+    Prediction,
+    SearchLedger,
+    load_sheet,
+    model,
+    search_counts,
+)
 from quant_lab.backtest.jobs import read_status, scrub_paths, write_status
-from quant_lab.cli import EXIT_ERROR, EXIT_OK, main
+from quant_lab.cli import EXIT_DEGRADED, EXIT_ERROR, EXIT_OK, main
 from quant_lab.pit.view import PointInTimeView
 
 SHEET_ID = "price-momentum"
 DATA_FROM = "2017-09-01"  # close, dividend and split rows before this are dropped; members and rate are kept
 PERIOD = {"start": "2018-05-01", "end": "2018-07-15", "as_of": "2018-07-16T23:00:00Z"}
+CLI_NULL_DRAWS = 20  # the minimum: the shipped example's 200 draws stay in its golden test
 
 
 class _NoParams(BaseModel):
@@ -128,7 +140,8 @@ def assert_clean_json(text: str, *roots: Path) -> dict:
 
 @pytest.fixture(scope="module")
 def folder(tmp_path_factory) -> Path:
-    """The shortened example: generated data cut before ``DATA_FROM`` and ``strategy.yaml`` on ``PERIOD``."""
+    """The shortened example: generated data cut before ``DATA_FROM`` and ``strategy.yaml`` on ``PERIOD``, with
+    ``CLI_NULL_DRAWS`` null draws (the command line's paths, not the example's 200 draws, are tested here)."""
     dest = materialise("price_momentum", tmp_path_factory.mktemp("cli_price"))
     path = dest / "data" / "series.csv"
     with path.open(encoding="utf-8", newline="") as f:
@@ -136,7 +149,9 @@ def folder(tmp_path_factory) -> Path:
     keep = [rows[0]] + [r for r in rows[1:] if r[0] in ("members", "rate") or r[2] >= DATA_FROM]
     with path.open("w", encoding="utf-8", newline="") as f:
         csv.writer(f, lineterminator="\n").writerows(keep)
-    edit_sheet(dest, "strategy.yaml", period=PERIOD)
+    body = yaml.safe_load((dest / "strategy.yaml").read_text(encoding="utf-8"))
+    evaluation = {**body["evaluation"], "nulls": {**body["evaluation"]["nulls"], "draws": CLI_NULL_DRAWS}}
+    edit_sheet(dest, "strategy.yaml", period=PERIOD, evaluation=evaluation)
     return dest
 
 
@@ -292,7 +307,8 @@ def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(
     assert first.startswith("quant-lab: [run_failed] RuntimeError: boom in <path>")
     err = assert_clean_json(rest, folder, run_copy)
     assert err["code"] == "run_failed" and "/home/" not in stderr
-    assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]  # the completed run's files are gone
+    left = sorted(p.name for p in run_copy.iterdir())
+    assert left == ["nulls", "status.json"]  # the completed run's files are gone; its null checkpoints stay
     code, stdout, stderr = cli(["backtest", "status", run_copy])
     assert code == EXIT_OK and json.loads(stdout)["state"] == "failed"
     code, stdout, stderr = cli(["backtest", "journal", "check", run_copy])
@@ -327,7 +343,7 @@ def test_an_error_before_the_run_writes_a_failed_status_in_the_out_dir(run_copy,
     err = assert_clean_json(rest, dest, run_copy, tmp_path)
     st = read_status(run_copy)
     assert st["state"] == "failed" and st["error"].startswith(f"[{err['code']}]")
-    assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]
+    assert sorted(p.name for p in run_copy.iterdir()) == ["nulls", "status.json"]  # null checkpoints stay
     assert str(tmp_path) not in (run_copy / "status.json").read_text(encoding="utf-8")
 
 
@@ -349,11 +365,15 @@ def test_a_run_into_the_sheet_folder_never_deletes_the_input_sheet(folder, tmp_p
     assert not (dest / "status.json").exists()
 
 
+def _files(folder: Path) -> dict[str, bytes]:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
 def test_a_rerun_from_the_run_dirs_own_sheet_into_it_is_refused(run_copy):
-    before = {p.name: p.read_bytes() for p in run_copy.iterdir()}
+    before = _files(run_copy)
     code, _, stderr = cli(["backtest", "run", run_copy / "sheet.yaml", "--out", run_copy, "--no-lookahead"])
     assert code == EXIT_ERROR and stderr.startswith("quant-lab: [bad_out_dir]")
-    assert {p.name: p.read_bytes() for p in run_copy.iterdir()} == before
+    assert _files(run_copy) == before
 
 
 def test_a_model_error_naming_a_path_leaves_no_path_on_stderr(folder, tmp_path):
@@ -436,3 +456,412 @@ def test_journal_check_with_data(ran, folder):
 def test_journal_check_sheet_needs_with_data(ran, folder):
     code, _, stderr = cli(["backtest", "journal", "check", ran[3], "--sheet", folder / "strategy.yaml"])
     assert code == EXIT_ERROR and "[usage]" in stderr
+
+
+# --- run --ledger --------------------------------------------------------------------------------------------
+
+
+def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
+    code, stdout, stderr = cli(
+        [
+            "backtest",
+            "run",
+            folder / "strategy.yaml",
+            "--out",
+            tmp_path / "r",
+            "--no-lookahead",
+            "--ledger",
+            "off",
+        ]
+    )
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert "not_recorded" in body["disclosures"]
+    assert body["ledger"] == {"dir": "off", "recorded": False, "prefix_hash": None}
+    result = json.loads((tmp_path / "r" / "result.json").read_text(encoding="utf-8"))
+    assert "not_recorded" in {d["code"] for d in result["disclosures"]}
+    assert SearchLedger(shared).entries() == []
+
+
+def test_run_records_in_the_given_ledger(folder, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
+    own = tmp_path / "L"
+    code, stdout, stderr = cli(
+        [
+            "backtest",
+            "run",
+            folder / "strategy.yaml",
+            "--out",
+            tmp_path / "r",
+            "--no-lookahead",
+            "--ledger",
+            own,
+        ]
+    )
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    entries = SearchLedger(own).entries()
+    assert search_counts(entries, load_sheet(folder / "strategy.yaml")).ledger_runs == 1
+    assert body["ledger"]["recorded"] and body["ledger"]["prefix_hash"] == entries[-1].hash
+    assert body["ledger"]["dir"] == "L"  # outside the sheet folder: its name only
+    assert "private_ledger" in body["disclosures"] and "not_recorded" not in body["disclosures"]
+    assert SearchLedger(shared).entries() == []
+
+
+def test_run_default_ledger_is_the_shared_one(folder, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
+    code, stdout, stderr = cli(
+        ["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r", "--no-lookahead"]
+    )
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["ledger"]["dir"] == "default" and body["ledger"]["recorded"]
+    assert len([e for e in SearchLedger(shared).entries() if e.kind == "start"]) == 1
+
+
+# --- schema strategy -----------------------------------------------------------------------------------------
+
+STRATEGY_NAMES = {"quant-lab/strategy/v1", "quant-lab/backtest-result/v1", "quant-lab/journal/v1"}
+
+
+def _descriptions(node) -> int:
+    if isinstance(node, dict):
+        return int(isinstance(node.get("description"), str)) + sum(_descriptions(v) for v in node.values())
+    if isinstance(node, list):
+        return sum(_descriptions(v) for v in node)
+    return 0
+
+
+def test_schema_strategy_prints_the_three_valid_schemas():
+    code, stdout, stderr = cli(["schema", "strategy"])
+    assert code == EXIT_OK and stderr == ""
+    body = json.loads(
+        stdout
+    )  # "#/$defs/..." references look like paths to scrub_paths: check the roots instead
+    assert str(Path.home()) not in stdout and str(Path(__file__).resolve().parents[2]) not in stdout
+    assert set(body) == STRATEGY_NAMES
+    for name, schema in body.items():
+        assert schema["$id"] == name
+        jsonschema.Draft202012Validator.check_schema(schema)
+    sheet = body["quant-lab/strategy/v1"]
+    assert _descriptions(sheet) >= 20 and "examples" in json.dumps(sheet)
+
+
+def test_bare_schema_prints_every_schema():
+    code, stdout, _ = cli(["schema"])
+    assert code == EXIT_OK
+    body = json.loads(stdout)
+    assert set(body) == STRATEGY_NAMES | {"quant-lab/study/v1", "quant-lab/prereg/v1", "quant-lab/result/v1"}
+
+
+def test_a_sheet_validates_against_its_schema(price_example):
+    _, stdout, _ = cli(["schema", "strategy"])
+    schema = json.loads(stdout)["quant-lab/strategy/v1"]
+    sheet = yaml.safe_load((price_example / "strategy.yaml").read_text(encoding="utf-8"))
+    jsonschema.validate(sheet, schema)
+
+
+# --- validate and explain ------------------------------------------------------------------------------------
+
+GOLDEN = Path(__file__).resolve().parents[1] / "golden" / "expected"
+
+
+@pytest.fixture(scope="module")
+def price_example(tmp_path_factory) -> Path:
+    return materialise("price_momentum", tmp_path_factory.mktemp("cli_price_full"))
+
+
+@pytest.fixture(scope="module")
+def text_example(tmp_path_factory) -> Path:
+    return materialise("text_novelty", tmp_path_factory.mktemp("cli_text"))
+
+
+def test_validate_prints_the_validation_and_exits_0_without_errors(price_example):
+    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
+    assert code == EXIT_OK and stderr == ""
+    body = assert_clean_json(stdout, price_example)
+    assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
+    assert body["ok"] and body["questions"] and not body["errors"] and body["checked_catalog"]
+    q = body["questions"][0]
+    assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
+    assert all(set(o) == {"value", "consequence"} for o in q["options"])
+
+
+def test_validate_the_text_example(text_example):
+    code, stdout, stderr = cli(["backtest", "validate", text_example / "strategy.yaml"])
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, text_example)
+    assert body["ok"] and body["checked_catalog"] and body["questions"]
+    assert set(body) == {"ok", "confirmatory", "checked_catalog", "errors", "warnings", "questions"}
+
+
+def test_validate_with_errors_prints_the_json_then_exits_1(price_example):
+    bad = edit_sheet(
+        price_example, "bad_model.yaml", signal={"model": {"name": "no_such_model", "version": "1"}}
+    )
+    code, stdout, stderr = cli(["backtest", "validate", bad])
+    assert code == EXIT_ERROR
+    body = assert_clean_json(stdout, price_example)
+    assert not body["ok"] and "unknown_model" in {e["code"] for e in body["errors"]}
+    assert all(set(e) == {"path", "code", "message", "fix"} for e in body["errors"])
+    first, rest = stderr.split("\n", 1)
+    assert first.startswith("quant-lab: [sheet_invalid]") and "unknown_model" in first
+    assert assert_clean_json(rest, price_example)["code"] == "sheet_invalid"
+
+
+def test_validate_an_unparseable_sheet_lists_its_problems(price_example):
+    bad = edit_sheet(price_example, "bad_schedule.yaml", schedule={"weekly": "someday"}, typo_block={})
+    code, stdout, stderr = cli(["backtest", "validate", bad])
+    assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
+    body = assert_clean_json(stdout, price_example)
+    assert not body["ok"] and body["errors"] and not body["checked_catalog"]
+
+
+def test_validate_confirmatory_adds_the_confirmatory_errors(price_example):
+    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--confirmatory"])
+    assert code == EXIT_OK, stderr  # the example has a hypothesis, a cash rate, costs and null draws
+    assert json.loads(stdout)["confirmatory"]
+    body = yaml.safe_load((price_example / "strategy.yaml").read_text(encoding="utf-8"))
+    del body["hypothesis"]
+    path = price_example / "no_hypothesis.yaml"
+    path.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
+    code, stdout, stderr = cli(["backtest", "validate", path, "--confirmatory"])
+    assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
+    body = assert_clean_json(stdout, price_example)
+    assert body["confirmatory"] and "hypothesis_required" in {e["code"] for e in body["errors"]}
+
+
+def test_validate_a_missing_sheet_is_a_coded_error(tmp_path):
+    code, stdout, stderr = cli(["backtest", "validate", tmp_path / "nope.yaml"])
+    assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
+    assert str(tmp_path) not in stdout + stderr and scrub_paths(stderr) == stderr
+
+
+def test_explain_prints_the_explanation_as_json(price_example):
+    code, stdout, stderr = cli(["backtest", "explain", price_example / "strategy.yaml", "--json"])
+    assert code == EXIT_OK and stderr == ""
+    body = assert_clean_json(stdout, price_example)
+    assert set(body) == {"sheet", "text", "sections", "defaults_applied", "hypothesis_sentence"}
+    assert body["text"] == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
+    assert body["sheet"] == {"id": SHEET_ID, "sheet_hash": body["sheet"]["sheet_hash"]}
+    assert len(body["sheet"]["sheet_hash"]) == 64
+    assert all(set(s) == {"block", "sentences"} for s in body["sections"])
+
+
+def test_explain_text_prints_the_golden_text(price_example):
+    code, stdout, stderr = cli(["backtest", "explain", price_example / "strategy.yaml", "--text"])
+    assert code == EXIT_OK and stderr == ""
+    assert stdout == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
+
+
+def test_explain_the_text_example(text_example):
+    code, stdout, stderr = cli(["backtest", "explain", text_example / "strategy.yaml"])
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, text_example)
+    assert body["sheet"]["id"] == "text-novelty" and body["text"].endswith("\n")
+
+
+def test_explain_a_bad_sheet_exits_1_with_its_problems(price_example):
+    bad = edit_sheet(price_example, "bad_explain.yaml", schedule={"weekly": "someday"})
+    code, stdout, stderr = cli(["backtest", "explain", bad])
+    assert code == EXIT_ERROR and stdout == ""
+    first, rest = stderr.split("\n", 1)
+    assert first.startswith("quant-lab: [bad_sheet]")
+    assert assert_clean_json(rest, price_example)["problems"]
+
+
+# --- workers and exit code 3 --------------------------------------------------------------------------------
+
+
+def _spy_run_backtest(monkeypatch) -> list:
+    """Wrap ``cli.run_backtest`` to record the ``RunOptions`` each run gets."""
+    import quant_lab.cli as cli_mod
+
+    seen: list = []
+    real = cli_mod.run_backtest
+
+    def spy(sheet, catalog, *, options=None, **kw):
+        seen.append(options)
+        return real(sheet, catalog, options=options, **kw)
+
+    monkeypatch.setattr(cli_mod, "run_backtest", spy)
+    return seen
+
+
+@pytest.mark.parametrize(("cpus", "expected"), [(2, 2), (16, 4), (None, 1)])
+def test_run_workers_default_is_min_of_4_and_the_cpu_count(folder, tmp_path, monkeypatch, cpus, expected):
+    seen = _spy_run_backtest(monkeypatch)
+    monkeypatch.setattr("os.cpu_count", lambda: cpus)
+    sheet = folder / "strategy.yaml"
+    code, stdout, stderr = cli(
+        ["backtest", "run", sheet, "--out", tmp_path / "r", "--no-lookahead", "--ledger", "off"]
+    )
+    assert code == EXIT_OK, stderr
+    assert [o.workers for o in seen] == [expected]
+    assert json.loads(stdout)["workers"] == expected
+
+
+def test_run_workers_is_passed_to_the_run_options(folder, tmp_path, monkeypatch):
+    seen = _spy_run_backtest(monkeypatch)
+    sheet = folder / "strategy.yaml"
+    argv = [
+        "backtest",
+        "run",
+        sheet,
+        "--out",
+        tmp_path / "r",
+        "--no-lookahead",
+        "--ledger",
+        "off",
+        "--workers",
+        "3",
+    ]
+    code, _, stderr = cli(argv)
+    assert code == EXIT_OK, stderr
+    assert [o.workers for o in seen] == [3]
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "two"])
+def test_run_workers_below_1_is_a_usage_error(folder, tmp_path, bad):
+    out = tmp_path / "r"
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", out, "--workers", bad])
+    assert code == EXIT_ERROR and stdout == ""
+    assert "[usage]" in stderr and "--workers" in stderr
+    assert not out.exists()
+
+
+def test_not_enough_data_exits_3_after_writing(folder, tmp_path):
+    """A hypothesis on the shortened period: eleven weekly decisions, fewer than the twenty inference needs."""
+    short = edit_sheet(folder, "short.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"})
+    out = tmp_path / "short"
+    code, stdout, stderr = cli(["backtest", "run", short, "--out", out, "--no-lookahead", "--ledger", "off"])
+    assert code == EXIT_DEGRADED, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["not_enough_data"] == ["too_few_observations"] and body["state"] == "completed"
+    assert {p.name for p in out.iterdir()} >= set(RUN_FILES)
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result["decision"]["not_enough_data"] == ["too_few_observations"]
+    assert result["label"] == "exploratory"
+    assert stderr.startswith("quant-lab: [degraded_data] ")
+    assert "too_few_observations" in stderr
+    assert scrub_paths(stderr) == stderr
+
+
+def test_a_run_without_hypothesis_is_not_degraded(ran):
+    code, stdout, stderr, _ = ran
+    assert code == EXIT_OK and "degraded_data" not in stderr
+    assert json.loads(stdout)["not_enough_data"] == []
+
+
+def test_a_failed_lookahead_outranks_not_enough_data(folder, tmp_path):
+    peek = edit_sheet(
+        folder,
+        "peek_short.yaml",
+        signal={"model": {"name": "cli_peek", "version": "1", "params": {}}},
+        hypothesis={"quantity": "signal_link", "direction": "greater"},
+    )
+    code, _, stderr = cli(["backtest", "run", peek, "--out", tmp_path / "p", "--ledger", "off"])
+    assert code == EXIT_ERROR and "[lookahead_failed]" in stderr
+
+
+def test_validate_accepts_json(price_example):
+    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
+    assert code == EXIT_OK, stderr
+    assert "questions" in json.loads(stdout)
+
+
+# --- dryrun -------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def small_dryrun(monkeypatch):
+    """The dry run's own null draws cut to 20 (the CLI takes the default criteria otherwise)."""
+    from quant_lab.backtest import dryrun
+
+    monkeypatch.setattr(dryrun, "DRYRUN_NULL_DRAWS", 20)
+
+
+def test_dryrun_writes_and_exits_0(folder, tmp_path, small_dryrun):
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", out, "--workers", "1",
+                                "--json"])  # fmt: skip
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert (out / "dryrun.json").exists() and (out / "run" / "result.json").exists()
+    on_disk = json.loads((out / "dryrun.json").read_text(encoding="utf-8"))
+    assert body["verdict"] == on_disk["verdict"] == "clean" and body["failing"] == []
+    assert body["dir"] == _shown_rel(out, folder) and body["workers"] == 1
+    assert body["legs"] == {k: v["status"] for k, v in on_disk["legs"].items()}
+    assert body["ledger"]["recorded"] is True and body["not_enough_data"] == []
+
+
+def _shown_rel(out: Path, base: Path) -> str:
+    try:
+        return out.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return out.name
+
+
+def test_dryrun_default_out_is_next_to_the_sheet(folder, tmp_path, small_dryrun):
+    dest = tmp_path / "copy"
+    shutil.copytree(folder, dest)
+    code, stdout, stderr = cli(["backtest", "dryrun", dest / "strategy.yaml", "--workers", "1"])
+    assert code == EXIT_OK, stderr
+    sheet_id = yaml.safe_load((dest / "strategy.yaml").read_text(encoding="utf-8"))["id"]
+    assert (dest / "runs" / "dryrun" / sheet_id / "dryrun.json").exists()
+    assert json.loads(stdout)["dir"] == f"runs/dryrun/{sheet_id}"
+
+
+def test_dryrun_suspect_exits_1_after_writing(folder, tmp_path, small_dryrun):
+    """A model that peeks 30 days ahead: the dry run's look-ahead leg fails, the verdict is suspect."""
+    peek = edit_sheet(
+        folder, "peek_dry.yaml", signal={"model": {"name": "cli_peek", "version": "1", "params": {}}}
+    )
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(["backtest", "dryrun", peek, "--out", out, "--workers", "1"])
+    assert code == EXIT_ERROR
+    assert "[dryrun_suspect]" in stderr and "lookahead: failed" in stderr and scrub_paths(stderr) == stderr
+    assert json.loads((out / "dryrun.json").read_text(encoding="utf-8"))["verdict"] == "suspect"
+    assert assert_clean_json(stdout, folder, tmp_path)["verdict"] == "suspect"
+
+
+def test_dryrun_on_data_that_cannot_answer_exits_3(folder, tmp_path, small_dryrun):
+    short = edit_sheet(
+        folder, "short_dry.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"}
+    )
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(["backtest", "dryrun", short, "--out", out, "--workers", "1"])
+    assert code == EXIT_DEGRADED, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["verdict"] == "clean" and body["not_enough_data"] == ["too_few_observations"]
+    assert stderr.startswith("quant-lab: [degraded_data] ") and (out / "dryrun.json").exists()
+
+
+@pytest.mark.parametrize("bad", ["0", "two"])
+def test_dryrun_workers_below_1_is_a_usage_error(folder, tmp_path, bad):
+    code, stdout, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", tmp_path / "d", "--workers",
+                                bad])  # fmt: skip
+    assert code == EXIT_ERROR and stdout == "" and "[usage]" in stderr
+
+
+@pytest.mark.parametrize(("arg", "expected"), [("off", False), ("L", "L")])
+def test_dryrun_ledger_reaches_the_dry_run(folder, tmp_path, monkeypatch, arg, expected):
+    from quant_lab import cli as cli_mod
+    from quant_lab.errors import QuantLabError
+
+    seen = {}
+
+    def spy(*a, **k):
+        seen.update(k)
+        raise QuantLabError("bad_option", "stopped by the test")
+
+    monkeypatch.setattr(cli_mod, "dry_run_sheet", spy)
+    ledger = arg if arg == "off" else tmp_path / arg
+    code, _, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", tmp_path / "d", "--workers", "1",
+                           "--ledger", ledger])  # fmt: skip
+    assert code == EXIT_ERROR and "stopped by the test" in stderr
+    assert seen["ledger"] == (False if expected is False else tmp_path / "L")

@@ -110,7 +110,20 @@ books prices through marks and corrections in one cash ledger, fills each decisi
 reruns it on data cut at sampled decisions (the look-ahead test) and writes `runs/backtest/price-momentum/`
 (a hash-chained journal, the result, the equity curves, the status); `quant-lab backtest journal check
 runs/backtest/price-momentum --with-data --sheet strategy.yaml` re-derives every growth and fill from the data.
+`examples/text_novelty` holds a weekly text sheet on the panel example's filings (`strategy.yaml`, scored
+by term novelty, and `strategy_embedding.yaml`, its twin on a synthetic encoder whose training cutoff falls
+inside the period), with late and amended filings and a cash rate.
 Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs/BACKTEST.md)).
+
+A backtest is easy to flatter after the fact, so each sheet registers one quantity (excess return, alpha, active
+return, or the link between the score and the next returns) with its direction, and every run reports the
+checks with it. Every run is counted in a search ledger, so the result is corrected for the number of variants
+tried (the deflated Sharpe ratio, or Šidák with the effective number of trials). The benchmark is booked the
+way the strategy is. A null leg reruns the strategy with the scores' link to the returns broken (reassigned
+across names, shifted in time, or computed on random text). The result also says how large an effect would
+have had to be for this data to detect it. A run reports each part of the decision rule; it states no verdict
+until pre-registration exists (see [docs/BACKTEST.md](docs/BACKTEST.md#the-registered-quantity-and-its-checks)
+and [docs/INFERENCE.md](docs/INFERENCE.md)).
 
 ## Documentation
 

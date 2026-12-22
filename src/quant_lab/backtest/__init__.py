@@ -7,7 +7,28 @@ from __future__ import annotations
 
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
+from quant_lab.backtest.dryrun import (
+    DEFAULT_CRITERIA,
+    DRYRUN_SCHEMA,
+    BacktestDryRun,
+    dry_run_sheet,
+    dry_run_verdict,
+)
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
+from quant_lab.backtest.evaluate import (
+    BaselineResult,
+    Evaluation,
+    evaluate,
+    required_baselines,
+    run_baseline,
+)
+from quant_lab.backtest.explain import (
+    EXPLAIN_SILENT,
+    HYPOTHESIS_TEMPLATES,
+    Explanation,
+    explain_sheet,
+    strategy_schemas,
+)
 from quant_lab.backtest.inference import (
     IC_MIN_NAMES,
     INFERENCE_MIN_N,
@@ -108,11 +129,17 @@ from quant_lab.backtest.sheet import (
     build_sheet_catalog,
     canonical_sheet,
     load_sheet,
+    load_sheet_raw,
     parse_sheet,
     sheet_hash,
 )
+from quant_lab.backtest.validate import Option, Question, Validation, validate_sheet
 
 __all__ = [
+    "DEFAULT_CRITERIA",
+    "DRYRUN_SCHEMA",
+    "EXPLAIN_SILENT",
+    "HYPOTHESIS_TEMPLATES",
     "IC_MIN_NAMES",
     "INFERENCE_MIN_N",
     "JOURNAL_SCHEMA",
@@ -133,10 +160,14 @@ __all__ = [
     "TIME_SHIFT_EXTRA_PERIODS",
     "TIME_SHIFT_MARGIN_SESSIONS",
     "TIME_SHIFT_MIN_INDEPENDENT",
+    "BacktestDryRun",
     "BacktestResult",
+    "BaselineResult",
     "BenchmarkSessions",
     "CheckItem",
     "DecisionContext",
+    "Evaluation",
+    "Explanation",
     "InputServices",
     "JournalCheck",
     "JournalLine",
@@ -153,9 +184,11 @@ __all__ = [
     "ModelInfo",
     "NullDraw",
     "NullReport",
+    "Option",
     "PortfolioState",
     "Prediction",
     "PreparedRun",
+    "Question",
     "ReferenceFill",
     "RegisteredInference",
     "RunOptions",
@@ -168,6 +201,7 @@ __all__ = [
     "StrategyResult",
     "StrategySheet",
     "TrialSet",
+    "Validation",
     "benchmark_risk",
     "benchmark_run",
     "benchmark_session_flags",
@@ -182,13 +216,18 @@ __all__ = [
     "check_ledger",
     "check_model",
     "combined_null_p",
+    "dry_run_sheet",
+    "dry_run_verdict",
     "effective_trials",
+    "evaluate",
+    "explain_sheet",
     "gross_returns",
     "journal_genesis",
     "ledger_prefix",
     "line_hash",
     "list_models",
     "load_sheet",
+    "load_sheet_raw",
     "load_strategy_result",
     "lookahead_test",
     "make_context",
@@ -207,8 +246,10 @@ __all__ = [
     "registered_inference",
     "relabel_predictions",
     "relabel_step",
+    "required_baselines",
     "resolve_ledger",
     "run_backtest",
+    "run_baseline",
     "run_null",
     "search_counts",
     "series_disclosures",
@@ -217,8 +258,10 @@ __all__ = [
     "shift_offsets",
     "shift_predictions",
     "statistic_series",
+    "strategy_schemas",
     "stratified_cuts",
     "validate_prediction",
+    "validate_sheet",
     "write_journal",
     "write_status",
 ]

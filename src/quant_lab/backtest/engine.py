@@ -15,6 +15,10 @@ after the last close shows in the final equity. Every per-run structure is built
 The universe is a booking read: the engine reads members in an untracked view at ``t_d`` (in a fresh run and
 in a prepared rerun alike), so it never shows in the decision's reads, which are the model's. The ledger
 identity is checked at every session close and at every decision.
+
+A run holds one BLAS thread (``one_blas_thread``) from start to end, as the null draws, the look-ahead reruns and
+the dry run's reruns compared with it exactly do (a pool worker holds one too), so a prediction never differs
+in the last bit between a run and its rerun [OURS].
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -78,6 +83,54 @@ LOOKAHEAD_STREAM = 1
 INJECTION_STREAM = 2
 RELABEL_STREAM = 3  # then the null draw's index
 DRYRUN_STREAM = 4  # then the dry run leg's index
+
+_BLAS = {"depth": 0, "limits": None}
+_BLAS_LOCK = threading.Lock()
+
+
+def _free_blas_control() -> None:
+    """Let any thread change the BLAS limit: threadpoolctl lets only the thread that first set a pthreads OpenBLAS
+    limit change it again, and only its ``with`` form gives that control back."""
+    import threadpoolctl
+
+    ctl = getattr(threadpoolctl, "OpenBLASController", None)
+    if ctl is not None and hasattr(ctl, "clear_controlling_thread"):
+        ctl.clear_controlling_thread(force=True)
+
+
+def _reset_blas_after_fork() -> None:  # a forked worker starts with no block open and a free lock
+    global _BLAS_LOCK
+    _BLAS_LOCK = threading.Lock()
+    _BLAS["depth"], _BLAS["limits"] = 0, None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_blas_after_fork)
+
+
+@contextlib.contextmanager
+def one_blas_thread():
+    """Hold BLAS to one thread inside the block (``threadpool_limits(limits=1, user_api="blas")``; OpenMP, which
+    a text encoder may use, is left alone) [OURS]. Re-entrant and safe across threads: only the outermost block,
+    whichever thread enters or leaves it, sets the limit and gives the earlier one back, so the reruns nested in a
+    run cost nothing more. A forked worker starts afresh and sets its own limit."""
+    from threadpoolctl import threadpool_limits
+
+    with _BLAS_LOCK:
+        if _BLAS["depth"] == 0:
+            _free_blas_control()
+            _BLAS["limits"] = threadpool_limits(limits=1, user_api="blas")
+        _BLAS["depth"] += 1
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS["depth"] -= 1
+            if _BLAS["depth"] == 0:
+                limits, _BLAS["limits"] = _BLAS["limits"], None
+                _free_blas_control()
+                limits.restore_original_limits()
+                _free_blas_control()
 
 
 @dataclass(frozen=True)
@@ -137,7 +190,9 @@ class RunOptions:
     (``BacktestResult.statistic``, the series the ledger stores) and, when the sheet declares a benchmark, the
     benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
-    ``ledger=False`` and ``statistic=False``."""
+    ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the evaluation's
+    null legs (``evaluate.evaluate``); the result does not depend on it. ``kind_of_run`` is the ledger entry's
+    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -150,6 +205,17 @@ class RunOptions:
     progress: Callable[[int, int], None] | None = None
     statistic: bool = True
     ledger: str | Path | None | Literal[False] = None
+    workers: int = 1
+    kind_of_run: Literal["run", "dryrun"] = "run"
+
+    def __post_init__(self) -> None:
+        w = self.workers
+        if isinstance(w, bool) or not isinstance(w, int) or w < 1:
+            raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {w!r}")
+        if self.kind_of_run not in ("run", "dryrun"):
+            raise QuantLabError(
+                "bad_option", f"kind_of_run must be 'run' or 'dryrun', got {self.kind_of_run!r}"
+            )
 
 
 @dataclass
@@ -197,6 +263,19 @@ class BacktestResult:
         from quant_lab.backtest.result import build_strategy_result
 
         return build_strategy_result(self)
+
+    @cached_property
+    def evaluation(self):
+        """The run's ``evaluate.Evaluation`` (baselines, search, nulls, minimum detectable effect, decision
+        components), computed on first access with the run's ``RunOptions.workers``, or during the run when it
+        has an ``out_dir``; ``None`` for a run cut by ``stop_after`` or ``stop_at``. Bound to the ledger prefix
+        that ends at the run's completion entry, so a later access gives the same numbers."""
+        ri = self.result_inputs
+        if ri.get("cut", True) or self.equity is None:
+            return None
+        from quant_lab.backtest.evaluate import evaluate
+
+        return evaluate(ri["sheet"], ri["catalog"], self, workers=ri.get("workers", 1))
 
     @cached_property
     def first_release(self):
@@ -304,12 +383,19 @@ def _stream(
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
     writes its ``running`` status, then removes the other run files an earlier run left there (``RUN_FILES``);
-    the status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
+    the status follows the phases (``decisions``, ``lookahead``, ``baselines``, ``nulls``, ``random_text``,
+    ``writing``, ``done``; the evaluation runs before the files are written); a run that raises writes ``failed`` with
     the error (when the status can still be written), then raises. The run holds the directory's lock
     (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
     holds run files without a quant-lab status, is ``[bad_out_dir]``. The run is recorded in the search ledger (``RunOptions.ledger``): a start entry
     before its first booking window, then a completion with its stored series, or a failure entry when it
-    raises."""
+    raises; an evaluation that raises comes after the completion, so the ledger holds a complete run beside the
+    ``failed`` status. The run holds one BLAS thread (``one_blas_thread``)."""
+    with one_blas_thread():
+        return _run_backtest(sheet, catalog, options)
+
+
+def _run_backtest(sheet, catalog, options: RunOptions | None) -> BacktestResult:
     opts = options or RunOptions()
     if opts.out_dir is None:
         return _recorded_run(sheet, catalog, opts)
@@ -347,6 +433,12 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             phase("decisions", 0, total)  # the running status first, then the earlier run's other files go
             jobs.clear_run_files(out, keep=(jobs.STATUS_FILE,))
             res = _recorded_run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+            if not res.result_inputs["cut"]:
+                from quant_lab.backtest.evaluate import evaluate
+
+                res.__dict__["evaluation"] = evaluate(
+                    sheet, catalog, res, workers=opts.workers, out_dir=out, progress=phase, lock_held=True
+                )  # the lazy property's slot: the result reads it
             phase("writing", 0, 4)
             jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
             phase("done", 1, 1)
@@ -378,7 +470,7 @@ def _recorded_run(
     def on_start(fingerprint: str, mdl) -> None:
         run_id.append(
             book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl),
-                       replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
+                       kind_of_run=opts.kind_of_run, replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
                        prepared=opts.prepared is not None)
         )  # fmt: skip
 
@@ -398,6 +490,7 @@ def _recorded_run(
                 book.fail(run_id[0], getattr(e, "code", None) or type(e).__name__)
         raise
     res.ledger = {"run_id": run_id[0], "recorded": True, "prefix_hash": done.hash}
+    res.result_inputs["ledger_path"] = book.path  # in memory only: the evaluation reads its prefix there
     if replayed is not None:
         res.disclosures.append(
             Disclosure("replayed_run_recorded", "a replayed run was recorded in the search ledger: replaying "
@@ -778,6 +871,9 @@ def _run(
     if not lookahead:
         disc.append(Disclosure("lookahead_not_run", "look-ahead test not run (evaluation.lookahead_check off, "
                                "or RunOptions.lookahead=False)"))  # fmt: skip
+        if opts.kind_of_run == "dryrun":
+            disc.append(Disclosure("lookahead_in_dryrun", "this run is a dry run's: its look-ahead test is the dry "
+                                   "run's, with more cuts (dryrun.json, beside the run directory)"))  # fmt: skip
     if not opts.measure_cache:
         disc.append(
             Disclosure("measure_cache_off", "the measure cache was off: every measure value was computed")
@@ -799,7 +895,8 @@ def _run(
     res.result_inputs = {
         "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
         "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
-        "names": ledger.entities, "initial_equity": sheet.cash.initial_equity,
+        "names": ledger.entities, "initial_equity": sheet.cash.initial_equity, "workers": opts.workers,
+        "cut": opts.stop_after is not None or opts.stop_at is not None,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it
         from quant_lab.backtest.lookahead import lookahead_test
@@ -820,6 +917,8 @@ def _run(
 
         if with_benchmark:
             res.benchmark = benchmark_run(sheet, catalog, real=res)
+            # the benchmark's own problems (a gap, a late hold) are the result's: the generic ones are its own
+            res.disclosures.extend(d for d in res.benchmark.disclosures if d.code.startswith("benchmark_"))
         res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
         res.disclosures.extend(series_disclosures(res.statistic))
     return res

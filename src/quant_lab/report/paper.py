@@ -468,7 +468,7 @@ def _p_max_text(result: Result, v) -> Any:
 
 
 def _lrv(t: TestRecord) -> str | None:
-    """The test's long-run variance; results written before phase 2a carry none and used Newey–West."""
+    """The test's long-run variance; results written before the long-run variance was recorded carry none and used Newey–West."""
     if t.method not in ("ols_hac", "fama_macbeth", "quantile_sorts"):
         return None
     return t.lrv or "nw_legacy"

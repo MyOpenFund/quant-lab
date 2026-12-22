@@ -447,9 +447,11 @@ def test_equity_parquet_and_sheet_yaml(run_dir):
 
 
 def test_double_run_results_differ_only_in_run_id_and_created_at():
+    # unrecorded, so the search counts do not move (test_backtest_evaluate checks the recorded case)
     w = flat_world()
-    a = run_backtest(constant_sheet(w), w.catalog()).result
-    b = run_backtest(constant_sheet(w), w.catalog()).result
+    off = RunOptions(ledger=False)
+    a = run_backtest(constant_sheet(w), w.catalog(), options=off).result
+    b = run_backtest(constant_sheet(w), w.catalog(), options=off).result
     assert a.run_id != b.run_id
     assert strip(a, "run_id", "created_at") == strip(b, "run_id", "created_at")
 

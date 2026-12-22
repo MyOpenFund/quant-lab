@@ -1,0 +1,578 @@
+"""``validate_sheet``: errors in one list, warnings, the questions and the confirmatory checks."""
+
+from __future__ import annotations
+
+import copy
+from datetime import date, timedelta
+
+import pytest
+
+from backtest_world import World, sheet_dict
+from examples_util import materialise
+from quant_lab.backtest import Validation, load_sheet, parse_sheet, required_baselines, validate_sheet
+from quant_lab.backtest.validate import MIN_CONFIRMATORY_NULL_DRAWS, QUESTIONS
+from text_world import TERMS
+
+
+def ids(qs) -> list[str]:
+    return [q.id for q in qs]
+
+
+def codes(ps) -> set[str]:
+    return {p.code for p in ps}
+
+
+def at(ps, code: str):
+    return [p for p in ps if p.code == code]
+
+
+def patch(raw: dict, value: dict) -> dict:
+    """``raw`` with each dotted path of ``value`` written (the client's answer to a question)."""
+    out = copy.deepcopy(raw)
+    for path, v in value.items():
+        cur = out
+        *head, last = path.split(".")
+        for k in head:
+            cur = cur.setdefault(k, {})
+        cur[last] = v
+    return out
+
+
+def placeholders(v) -> bool:
+    if isinstance(v, str):
+        return v.startswith("<")
+    if isinstance(v, dict):
+        return any(placeholders(x) for x in v.values())
+    return False
+
+
+# --- sheets -------------------------------------------------------------------------------------------------
+
+BARE = sheet_dict()
+
+
+def members_sheet(**over) -> dict:
+    return sheet_dict(universe={"members": {"source": "mkt", "series_id": "members"}}, **over)
+
+
+def text_sheet(**over) -> dict:
+    d = sheet_dict(signal={"model": {"name": "measure_score", "version": "1", "params": dict(TERMS)}}, **over)
+    d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
+    return d
+
+
+EMBEDDING = {
+    **TERMS,
+    "measure": "novelty.embedding",
+    "measure_params": {"part": "text", "vector_source": "vec"},
+}
+
+
+def embedding_sheet(d: dict) -> dict:
+    """``d`` scored by the encoder-based ``novelty.embedding`` over an in-memory vector source."""
+    d["signal"] = {"model": {"name": "measure_score", "version": "1", "params": dict(EMBEDDING)}}
+    d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
+    d["sources"]["vec"] = {"kind": "mem", "name": "mem", "config": {}}
+    return d
+
+
+def complete(**over) -> dict:
+    """A sheet that answers every question and passes the confirmatory checks without a catalog."""
+    d = sheet_dict(
+        instruments={"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 5}},
+        cash={"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}},
+        universe={"static": {"entities": ["A", "B", "C"], "selected_at": "2020-01-01T00:00:00Z"}},
+        schedule={"weekly": "tue", "time": "16:00"},
+        execution={"availability": {"cutoff_local": "16:00"}},
+        hypothesis={"quantity": "excess_return", "direction": "greater"},
+        evaluation={"baselines": ["equal_weight"], "nulls": {"draws": 200}},
+    )  # fmt: skip
+    d.update(over)
+    return d
+
+
+# --- errors -------------------------------------------------------------------------------------------------
+
+
+def test_all_problems_in_one_list():
+    raw = sheet_dict(schedule={"weekly": "tue", "on_events": {"source": "ev"}})  # a later feature
+    del raw["question"]  # a schema error
+    raw["instruments"]["stock"]["source"] = "nope"  # a bad cross reference
+    raw["portfolio"] = {"quantile": {"n": 1}}  # a second schema error
+    v = validate_sheet(raw)
+    assert {"not_yet_supported", "missing", "unknown_source", "greater_than_equal"} <= codes(v.errors)
+    assert not v.ok and v.questions == ()
+    # the later feature is reported once, not also as an unknown key
+    assert [p.path for p in v.errors if p.path == "schedule.on_events"] == ["schedule.on_events"]
+
+
+def test_parse_sheet_raises_every_problem_at_once():
+    raw = sheet_dict(execution={"fill": "next_open"})
+    raw["cash"] = {"rate": {"source": "ghost", "series_id": "r"}}
+    raw["seed"] = -1
+    from quant_lab.backtest import SheetError
+
+    with pytest.raises(SheetError) as e:
+        parse_sheet(raw)
+    got = [(p.path, p.code) for p in e.value.problems]
+    assert got[0] == ("execution.fill", "not_yet_supported")  # later features first
+    assert ("seed", "greater_than_equal") in got and ("cash.rate.source", "unknown_source") in got
+    assert ("execution.fill", "literal_error") not in got
+
+
+def test_cross_checks_beside_a_valid_schema_all_reported():
+    raw = sheet_dict(portfolio={"top_k": {"k": 1}, "net": 0.5})
+    raw["instruments"]["stock"]["source"] = "nope"
+    v = validate_sheet(raw)
+    assert {"net_without_short_leg", "unknown_source"} <= codes(v.errors)
+
+
+def test_missing_env_is_a_problem_not_a_crash(monkeypatch):
+    monkeypatch.delenv("QL_NOPE", raising=False)
+    v = validate_sheet(sheet_dict(mkt_path="${QL_NOPE}/p.csv"))
+    assert [(p.path, p.code) for p in v.errors] == [("sources.mkt.config", "missing_env")]
+
+
+def test_unreadable_file_is_an_error(tmp_path):
+    p = tmp_path / "s.yaml"
+    p.write_text("a: [unclosed", encoding="utf-8")
+    v = validate_sheet(p)
+    assert codes(v.errors) == {"unreadable"} and str(tmp_path) not in str(v.to_dict())
+
+
+def test_not_a_mapping():
+    assert codes(validate_sheet(["a"]).errors) == {"bad_type"}
+
+
+@pytest.mark.parametrize(
+    ("model", "path", "code"),
+    [
+        ({"name": "momentum", "version": "1", "params": {"lookbak": 10}}, "signal.model.params", "bad_model_params"),
+        ({"name": "momentum", "version": "1", "params": {"lookback": 10, "skip": 20}}, "signal.model.params",
+         "bad_model_params"),
+        ({"name": "momentum", "version": "9", "params": {}}, "signal.model.version", "model_version_mismatch"),
+        ({"name": "no_such_model", "version": "1", "params": {}}, "signal.model.name", "unknown_model"),
+    ],
+)  # fmt: skip
+def test_model_that_cannot_be_built_is_an_error(model, path, code):
+    v = validate_sheet(sheet_dict(signal={"model": model}))
+    assert [(p.path, p.code) for p in v.errors] == [(path, code)]
+    assert at(v.errors, code)[0].fix
+
+
+def test_text_model_without_its_text_source():
+    d = text_sheet()
+    del d["sources"]["text"]
+    v = validate_sheet(d)
+    assert [(p.path, p.code) for p in v.errors] == [("signal.model.params.text_source", "unknown_source")]
+
+
+def test_text_model_vector_source_undeclared():
+    d = text_sheet()
+    d["signal"]["model"]["params"].update(
+        measure="novelty.embedding", measure_params={"vector_source": "vec"}
+    )
+    paths = [p.path for p in validate_sheet(d).errors if p.code == "unknown_source"]
+    assert paths == ["signal.model.params.measure_params.vector_source"]
+
+
+# --- confirmatory -------------------------------------------------------------------------------------------
+
+
+def test_confirmatory_requirements():
+    v = validate_sheet(BARE, confirmatory=True)
+    assert {"hypothesis_required", "null_draws_too_few", "baseline_missing"} <= codes(v.errors)
+    assert "nulls_off" not in codes(v.warnings) and "baseline_missing" not in codes(v.warnings)
+
+
+def test_complete_sheet_passes_confirmatory_and_asks_nothing():
+    v = validate_sheet(complete(), confirmatory=True)
+    assert v.ok and v.errors == () and v.questions == ()
+    assert codes(v.warnings) == {"catalog_not_checked"}
+
+
+def test_confirmatory_cash_rate_for_excess_return_and_alpha():
+    d = complete(cash={})
+    assert "cash_rate_required" in codes(validate_sheet(d, confirmatory=True).errors)
+    d = complete(cash={}, hypothesis={"quantity": "signal_link", "direction": "greater"})
+    assert "cash_rate_required" not in codes(validate_sheet(d, confirmatory=True).errors)
+
+
+@pytest.mark.parametrize("draws", [None, 20, MIN_CONFIRMATORY_NULL_DRAWS - 1])
+def test_confirmatory_too_few_draws(draws):
+    nulls = {} if draws is None else {"draws": draws}
+    v = validate_sheet(
+        complete(evaluation={"baselines": ["equal_weight"], "nulls": nulls}), confirmatory=True
+    )
+    assert [(p.path, p.code) for p in v.errors] == [("evaluation.nulls.draws", "null_draws_too_few")]
+
+
+def test_confirmatory_lookahead_off():
+    ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200}, "lookahead_check": "off"}
+    v = validate_sheet(complete(evaluation=ev), confirmatory=True)
+    assert codes(v.errors) == {"lookahead_off"}
+    assert "lookahead_off" in codes(validate_sheet(complete(evaluation=ev)).warnings)
+
+
+def test_confirmatory_encoder_based_model_needs_the_encoder_free_sibling_and_text_draws():
+    ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200, "random_text_draws": 50}}
+    v = validate_sheet(embedding_sheet(complete(evaluation=ev)), confirmatory=True)
+    got = sorted((p.path, p.code) for p in v.errors)
+    assert got == [
+        ("evaluation.baselines", "baseline_missing"),
+        ("evaluation.nulls.random_text_draws", "null_draws_too_few"),
+    ]
+    assert "encoder_free" in at(v.errors, "baseline_missing")[0].message
+
+
+def test_confirmatory_encoder_free_text_model_needs_no_encoder_free_sibling():
+    ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200}}
+    d = complete(
+        signal={"model": {"name": "measure_score", "version": "1", "params": dict(TERMS)}}, evaluation=ev
+    )
+    d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
+    assert validate_sheet(d, confirmatory=True).ok
+
+
+def test_one_entity_needs_no_equal_weight_baseline():
+    """A score rule on one entity is not cross-sectional (``evaluate.required_baselines``); a quantile rule
+    is, whatever the universe's size."""
+    d = complete(
+        universe={"static": {"entities": ["A"], "selected_at": "2020-01-01T00:00:00Z"}},
+        portfolio={"score": {}, "long_only": True},
+        evaluation={"nulls": {"draws": 200}},
+    )
+    assert validate_sheet(d, confirmatory=True).ok
+
+
+# --- warnings -----------------------------------------------------------------------------------------------
+
+
+def test_explicit_zero_costs_closes_the_question_keeps_the_warning():
+    d = sheet_dict()
+    d["instruments"]["stock"]["cost_bp"] = 0
+    v = validate_sheet(d)
+    assert "costs" not in ids(v.questions) and "no_costs" in codes(v.warnings)
+
+
+def test_one_class_with_costs_closes_the_question_and_the_warning():
+    d = sheet_dict(instruments={
+        "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 5},
+        "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+    })  # fmt: skip
+    v = validate_sheet(d)
+    assert "costs" not in ids(v.questions) and "no_costs" not in codes(v.warnings)
+
+
+def test_costs_question_writes_every_class():
+    d = sheet_dict(instruments={
+        "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
+        "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+    })  # fmt: skip
+    q = next(q for q in validate_sheet(d).questions if q.id == "costs")
+    assert set(q.options[0].value) == {"instruments.stock.cost_bp", "instruments.idx.cost_bp"}
+    assert q.field == "instruments.stock.cost_bp" and "stock, idx" in q.question
+
+
+def test_random_text_draws_on_a_model_without_text_warns():
+    d = sheet_dict(evaluation={"nulls": {"draws": 50, "random_text_draws": 40}})
+    w = at(validate_sheet(d).warnings, "random_text_without_text")
+    assert [p.path for p in w] == ["evaluation.nulls.random_text_draws"]
+    d = text_sheet(evaluation={"nulls": {"draws": 50, "random_text_draws": 40}})
+    assert "random_text_without_text" not in codes(validate_sheet(d).warnings)
+
+
+@pytest.mark.parametrize(("ret", "path"), [({"long": 0.1}, "long"), ({"short": -0.2}, "short")])
+def test_favourable_delisting_return_warns(ret, path):
+    d = members_sheet()
+    d["universe"]["delisting"] = {"delisting_return": ret}
+    w = at(validate_sheet(d).warnings, "delisting_return_favourable")
+    assert [p.path for p in w] == [f"universe.delisting.delisting_return.{path}"]
+
+
+def _missing(v: Validation) -> set[str]:
+    return {p.message.split(" ")[1] for p in at(v.warnings, "baseline_missing")}
+
+
+def test_nulls_off_and_text_baseline_warnings():
+    v = validate_sheet(text_sheet())
+    assert "nulls_off" in codes(v.warnings)
+    assert _missing(v) == {"equal_weight"}  # novelty.terms is encoder-free: no encoder-free sibling asked
+    assert _missing(validate_sheet(embedding_sheet(sheet_dict()))) == {"equal_weight", "encoder_free"}
+
+
+@pytest.mark.parametrize(
+    ("example", "name", "expected"),
+    [
+        ("price_momentum", "strategy.yaml", set()),
+        ("text_novelty", "strategy.yaml", set()),
+        ("text_novelty", "strategy_embedding.yaml", {"equal_weight", "encoder_free"}),
+    ],
+)
+def test_validate_warns_the_baselines_the_evaluation_requires(tmp_path, example, name, expected):
+    """validate and the evaluation never disagree on the baselines a sheet misses (the benchmark baseline is
+    added by the evaluation itself, never declared)."""
+    path = materialise(example, tmp_path / example) / name
+    sheet = load_sheet(path)
+    declared = {b if isinstance(b, str) else "encoder_free" for b in sheet.evaluation.baselines}
+    required = set(required_baselines(sheet)) - {"benchmark"}
+    v = validate_sheet(path)
+    assert v.checked_catalog
+    assert _missing(v) == required - declared == expected
+
+
+# --- questions ----------------------------------------------------------------------------------------------
+
+
+def test_questions_on_a_bare_sheet():
+    assert ids(validate_sheet(BARE).questions) == ["hypothesis", "costs", "cash", "selected_at", "fill_time"]
+
+
+def test_members_universe_asks_for_the_delisting_return():
+    assert "delisting_return" in ids(validate_sheet(members_sheet()).questions)
+    d = members_sheet()
+    d["universe"]["delisting"] = {"stale_sessions": 5}  # the block, without the return: still open
+    assert "delisting_return" in ids(validate_sheet(d).questions)
+    assert "selected_at" not in ids(validate_sheet(d).questions)
+
+
+def test_question_shape():
+    for q in validate_sheet(members_sheet()).questions:
+        assert q.why and q.question and len(q.options) >= 2 and q.default_consequence
+        assert isinstance(q.default, dict) and all(
+            isinstance(o.value, dict) and o.consequence for o in q.options
+        )
+        assert q.id in QUESTIONS
+    assert validate_sheet(BARE).questions[0].default == {"hypothesis": None}
+
+
+def test_every_answer_closes_its_question():
+    """Writing any option (placeholders aside) or the default closes the question and leaves a valid sheet."""
+    for raw in (BARE, members_sheet()):
+        for q in validate_sheet(raw).questions:
+            answers = [o.value for o in q.options if not placeholders(o.value)] + [q.default]
+            assert answers
+            for value in answers:
+                v = validate_sheet(patch(raw, value))
+                assert v.ok, (q.id, value, v.errors)
+                assert q.id not in ids(v.questions), (q.id, value)
+
+
+def test_questions_tied_to_sheet_paths():
+    for q in validate_sheet(members_sheet()).questions:
+        for o in (*q.options,):
+            for path in o.value:
+                assert path.split(".")[0] in parse_sheet(BARE).model_fields or path.startswith("schema")
+
+
+def test_fill_time_open_until_both_declared():
+    d = sheet_dict(schedule={"weekly": "tue", "time": "16:00"})
+    assert "fill_time" in ids(validate_sheet(d).questions)
+    d["execution"] = {"availability": {"cutoff_local": "16:00"}}
+    assert "fill_time" not in ids(validate_sheet(d).questions)
+
+
+def test_explicit_null_hypothesis_closes_the_question():
+    assert "hypothesis" not in ids(validate_sheet(sheet_dict(hypothesis=None)).questions)
+
+
+def test_selected_at_default_is_midnight_in_the_exchange_time_zone():
+    q = next(q for q in validate_sheet(BARE).questions if q.id == "selected_at")
+    assert q.options[0].value == {"universe.static.selected_at": "2020-01-02T05:00:00Z"}  # New York, EST
+
+
+def test_model_without_card_asks(monkeypatch):
+    from dataclasses import replace
+
+    from quant_lab.backtest.models.builtin import Momentum
+
+    monkeypatch.setattr(Momentum, "info", replace(Momentum.info, card=None))
+    monkeypatch.setattr(Momentum, "__init__", lambda self, p: setattr(self, "params", p))
+    q = validate_sheet(BARE).questions
+    assert ids(q)[-1] == "model_card" and "'momentum'" in q[-1].question
+
+
+def test_deterministic():
+    a = validate_sheet(members_sheet()).to_dict()
+    assert a == validate_sheet(members_sheet()).to_dict()
+    ws = [(w["path"], w["code"], w["message"]) for w in a["warnings"]]
+    assert ws == sorted(ws)
+
+
+def test_accepts_a_parsed_sheet():
+    s = parse_sheet(BARE)
+    assert isinstance(validate_sheet(s), Validation)
+    assert validate_sheet(s).to_dict() == validate_sheet(BARE).to_dict()
+
+
+# --- with a catalog -----------------------------------------------------------------------------------------
+
+
+def priced(world: World, entities, start: date, end: date, step: int = 7) -> World:
+    d = start
+    while d <= end:
+        if d.weekday() < 5:
+            for e in entities:
+                world.price(e, d, 100.0)
+        d += timedelta(days=step)
+    return world
+
+
+def world_sheet(w: World, **over) -> dict:
+    d = sheet_dict(
+        period={"start": w.start.isoformat(), "end": w.end.isoformat(), "as_of": "2030-01-01T00:00:00Z"},
+        universe={"static": {"entities": list(w.entities)}},
+    )
+    d["sources"] = {"mkt": {"kind": "mem", "name": "mem", "config": {}}}
+    d.update(over)
+    return d
+
+
+def tuesdays(start: date, end: date) -> date:
+    return start + timedelta(days=(1 - start.weekday()) % 7)
+
+
+def test_static_never_leaves_warns():  # 6 years, no entity stops printing
+    w = World(("A", "B", "C"), date(2015, 1, 6), date(2020, 12, 29))
+    priced(w, w.entities, tuesdays(w.start, w.end), w.end)
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert v.checked_catalog and "static_never_leaves" in codes(v.warnings)
+
+
+def test_static_with_a_leaver_or_short_period_does_not_warn():
+    w = World(("A", "B", "C"), date(2015, 1, 6), date(2020, 12, 29))
+    priced(w, ("A", "B"), tuesdays(w.start, w.end), w.end)
+    priced(w, ("C",), tuesdays(w.start, w.end), date(2018, 6, 1))
+    assert "static_never_leaves" not in codes(validate_sheet(world_sheet(w), catalog=w.catalog()).warnings)
+    w = World(("A", "B"), date(2017, 1, 3), date(2020, 12, 29))
+    priced(w, w.entities, tuesdays(w.start, w.end), w.end)
+    assert "static_never_leaves" not in codes(validate_sheet(world_sheet(w), catalog=w.catalog()).warnings)
+
+
+def test_members_never_leave_warns():
+    w = World(("A", "B"), date(2014, 1, 7), date(2020, 12, 29))
+    priced(w, w.entities, w.start, w.end, step=28)
+    for e in w.entities:
+        w.member(e, w.start)
+    d = world_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}})
+    assert "members_never_leave" in codes(validate_sheet(d, catalog=w.catalog()).warnings)
+    w.member("B", date(2018, 1, 2), 0.0)
+    assert "members_never_leave" not in codes(validate_sheet(d, catalog=w.catalog()).warnings)
+
+
+def test_unknown_series_and_entities():
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    d = world_sheet(w, universe={"static": {"entities": ["A", "ZZ"]}})
+    d["instruments"]["stock"].update(dividends="divs", entities=["A", "B", "Q"])
+    d["cash"] = {"rate": {"source": "mkt", "series_id": "no_rate"}}
+    v = validate_sheet(d, catalog=w.catalog())
+    got = {(p.path, p.code) for p in v.errors}
+    assert got == {
+        ("instruments.stock.dividends", "unknown_series"),
+        ("instruments.stock.entities.2", "unknown_entity"),
+        ("universe.static.entities.1", "unknown_entity"),
+        ("cash.rate.series_id", "unknown_series"),
+    }
+
+
+def test_missing_main_series():
+    w = priced(World(("A",)), ("A",), date(2024, 1, 2), date(2024, 3, 1))
+    d = world_sheet(w)
+    d["instruments"]["stock"]["close"] = "px"
+    got = {(p.path, p.code) for p in validate_sheet(d, catalog=w.catalog()).errors}
+    assert got == {("instruments.stock.close", "unknown_series")}
+
+
+def benchmark_world():
+    w = priced(World(("A", "B", "C")), ("A", "B", "C", "SPX"), date(2024, 1, 2), date(2024, 12, 31))
+    w.rate(date(2024, 1, 2), 5.0)
+    return w
+
+
+def test_benchmark_absent_is_a_question_and_with_confirmatory_an_error():
+    w = benchmark_world()
+    hyp = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "NDX"}}
+    s = world_sheet(w, hypothesis=hyp)
+    cat = w.catalog()
+    v = validate_sheet(s, catalog=cat)
+    assert "benchmark" in ids(v.questions) and v.ok
+    q = next(q for q in v.questions if q.id == "benchmark")
+    assert q.field == "hypothesis.benchmark.entity"
+    assert {"hypothesis.benchmark.entity": "SPX"} in [o.value for o in q.options]
+    assert "benchmark_absent" in codes(validate_sheet(s, catalog=cat, confirmatory=True).errors)
+    for o in q.options:
+        if not placeholders(o.value):
+            assert "benchmark" not in ids(validate_sheet(patch(s, o.value), catalog=cat).questions)
+
+
+def test_benchmark_outside_its_class_entities_is_absent():
+    w = benchmark_world()
+    hyp = {
+        "quantity": "active_return",
+        "direction": "greater",
+        "benchmark": {"instrument": "stock", "entity": "SPX"},
+    }
+    s = world_sheet(w, hypothesis=hyp)
+    assert "benchmark" not in ids(validate_sheet(s, catalog=w.catalog()).questions)
+    s["instruments"]["stock"]["entities"] = ["A", "B", "C"]
+    assert "benchmark" in ids(validate_sheet(s, catalog=w.catalog()).questions)
+
+
+def test_benchmark_known_only_after_as_of_is_absent():
+    w = benchmark_world()
+    s = world_sheet(w, evaluation={"benchmark": {"instrument": "stock", "entity": "SPX"}})
+    s["period"]["as_of"] = "2023-12-31T00:00:00Z"
+    v = validate_sheet(s, catalog=w.catalog())
+    assert [q.field for q in v.questions if q.id == "benchmark"] == ["evaluation.benchmark.entity"]
+
+
+def test_catalog_not_checked_when_sources_cannot_be_built(tmp_path):
+    import yaml
+
+    p = tmp_path / "s.yaml"
+    d = sheet_dict(mkt_path="missing.csv")
+    p.write_text(yaml.safe_dump(d), encoding="utf-8")
+    v = validate_sheet(p)
+    assert not v.checked_catalog and "catalog_not_checked" in codes(v.warnings)
+    assert str(tmp_path) not in str(v.to_dict())
+
+
+def test_catalog_lacking_a_declared_source():
+    from quant_lab.sources.registry import Catalog
+
+    v = validate_sheet(sheet_dict(), catalog=Catalog({}))
+    assert ("instruments.stock.source", "unknown_source") in {(p.path, p.code) for p in v.errors}
+
+
+def test_a_vectors_only_model_reads_text(monkeypatch):
+    """A model reading vectors and no documents still gets the random-text leg: no ``random_text_without_text``,
+    and its random-text draws are checked under ``confirmatory``."""
+    import dataclasses
+    import importlib
+
+    vmod = importlib.import_module("quant_lab.backtest.validate")
+    real = vmod._model_info
+
+    def vectors_only(s, errors):
+        info = real(s, errors)
+        return None if info is None else dataclasses.replace(info, inputs=("vectors",))
+
+    monkeypatch.setattr(vmod, "_model_info", vectors_only)
+    d = sheet_dict(evaluation={"nulls": {"draws": 50, "random_text_draws": 40}})
+    assert "random_text_without_text" not in codes(validate_sheet(d).warnings)
+    ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200, "random_text_draws": 50}}
+    v = validate_sheet(complete(evaluation=ev), confirmatory=True)
+    assert ("evaluation.nulls.random_text_draws", "null_draws_too_few") in {
+        (p.path, p.code) for p in v.errors
+    }
+
+
+def test_confirmatory_data_that_cannot_be_checked_is_an_error(tmp_path):
+    import yaml
+
+    p = tmp_path / "s.yaml"
+    p.write_text(yaml.safe_dump(sheet_dict(mkt_path="missing.csv")), encoding="utf-8")
+    v = validate_sheet(p, confirmatory=True)
+    assert not v.ok and "catalog_not_checked" in codes(v.errors)
+    assert "catalog_not_checked" not in codes(v.warnings)
+    assert "catalog_not_checked" in codes(validate_sheet(p).warnings) and validate_sheet(p).ok

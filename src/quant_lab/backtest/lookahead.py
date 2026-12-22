@@ -371,6 +371,79 @@ def _compare(checks) -> list[tuple[str, str]]:
     return out
 
 
+@dataclass
+class _CutJob:
+    """What every tested decision reads (sent once per worker)."""
+
+    sheet: Any
+    catalog: Any
+    real: Any
+    n_inject: int
+    inputs: Any
+    measure_cache: bool
+    cal: TradingCalendar
+    avail: AvailabilityRule
+
+
+_G: dict[str, Any] = {}
+
+
+def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None) -> list[LookaheadFailure]:
+    """The failures of tested decision ``j``: the truncated and injected reruns up to ``j``, then the booking
+    cut; ``step()`` after each rerun (a booking cut that does not apply counts as one)."""
+    from quant_lab.backtest.engine import INJECTION_STREAM, RunOptions, run_backtest
+
+    sheet, catalog, real, n_inject = job.sheet, job.catalog, job.real, job.n_inject
+    failures: list[LookaheadFailure] = []
+
+    def rerun(variant: Variant, cat: Callable[[], Catalog], opts) -> Any:
+        try:
+            return run_backtest(sheet, cat(), options=opts)
+        except Exception as e:  # noqa: BLE001 - the real run did not raise: any error is a finding
+            failures.append(LookaheadFailure(j, variant, "error", _cut(f"{type(e).__name__}: {e}")))
+            return None
+
+    def record(variant: Variant, found) -> None:
+        for f, d in found:
+            hint = STATE_HINT if f == "prediction" else ""
+            failures.append(LookaheadFailure(j, variant, f, _cut(d) + hint))
+
+    t = real.decisions[j].at
+    replay = {**{i: real.predictions[i] for i in range(j)}, j: None}  # None: recompute decision j
+    for variant in ("truncated", "future"):
+        rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
+        opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(job.inputs), lookahead=False,
+                          measure_cache=job.measure_cache, ledger=False, statistic=False)  # fmt: skip
+        r = rerun(variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject), opts)
+        if r is not None:
+            record(variant, _compare(_cut_checks(real, r, j, t)))
+        step()
+    u = _booking_cut(real, j, job.cal, job.avail)
+    if u is None:
+        step()
+        return failures
+    opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
+                      inputs=_fresh_inputs(job.inputs), lookahead=False, measure_cache=job.measure_cache,
+                      ledger=False, statistic=False)  # fmt: skip
+    r = rerun("truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject), opts)
+    if r is not None:
+        record("truncated", _compare(_booking_checks(real, r, u)))
+    step()
+    return failures
+
+
+def _init(job: _CutJob) -> None:
+    from quant_lab.backtest.engine import one_blas_thread
+
+    _G["job"] = job
+    _G["limits"] = one_blas_thread()  # one BLAS thread per worker, held for its life
+    _G["limits"].__enter__()
+
+
+def _worker_cut(j: int) -> list[LookaheadFailure]:
+    return _cut_failures(_G["job"], j)
+
+
 def lookahead_test(
     sheet,
     catalog,
@@ -382,6 +455,7 @@ def lookahead_test(
     inputs: InputServices | Callable[[], InputServices] | None = None,
     measure_cache: bool = True,
     progress: Callable[[int, int], None] | None = None,
+    workers: int = 1,
 ) -> LookaheadReport:
     """Test ``real`` (the ``BacktestResult`` of ``sheet`` on ``catalog``) for look-ahead (see the module
     docstring). ``k`` defaults to the sheet's ``evaluation.lookahead_cuts``; ``extra`` adds decisions to test
@@ -390,9 +464,25 @@ def lookahead_test(
     without their cache, and so a cold one); ``measure_cache`` is the run's option, passed to every rerun so
     a run valid with the cache off is rerun the same way. ``progress(done, total)`` is called before the
     first rerun and after each, ``total`` being ``RERUNS_PER_CUT`` per tested decision (a booking cut that
-    does not apply counts as done)."""
-    from quant_lab.backtest.engine import INJECTION_STREAM, LOOKAHEAD_STREAM, RunOptions, run_backtest
+    does not apply counts as done). ``workers > 1`` tests the decisions in a process pool (the null runner's
+    start method, ``nulls.NULL_START_METHOD``; one BLAS thread per worker; under spawn the sheet, catalog, run
+    and ``inputs`` are pickled once per worker), and ``progress`` then advances by ``RERUNS_PER_CUT`` as each
+    decision finishes; the report does not depend on ``workers``. The test holds one BLAS thread
+    (``engine.one_blas_thread``), serial or not, as the real run does, so the reruns compared exactly with it share
+    its arithmetic."""
+    from quant_lab.backtest.engine import one_blas_thread
 
+    with one_blas_thread():
+        return _lookahead_test(sheet, catalog, real, k=k, extra=extra, n_inject=n_inject, inputs=inputs,
+                               measure_cache=measure_cache, progress=progress, workers=workers)  # fmt: skip
+
+
+def _lookahead_test(sheet, catalog, real, *, k, extra, n_inject, inputs, measure_cache, progress,
+                    workers) -> LookaheadReport:  # fmt: skip
+    from quant_lab.backtest.engine import LOOKAHEAD_STREAM
+
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {workers!r}")
     n = len(real.decisions)
     k = sheet.evaluation.lookahead_cuts if k is None else k
     bad = [j for j in extra if not 0 <= j < n]
@@ -408,7 +498,7 @@ def lookahead_test(
     cal = TradingCalendar(sheet.schedule.calendar)
     hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
     avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
-    failures: list[LookaheadFailure] = []
+    job = _CutJob(sheet, catalog, real, n_inject, inputs, measure_cache, cal, avail)
     total = RERUNS_PER_CUT * len(tested)
     done = [0]
 
@@ -418,41 +508,23 @@ def lookahead_test(
         done[0] += 1
 
     step()
+    failures: list[LookaheadFailure] = []
+    used = min(workers, len(tested))
+    if used <= 1:
+        for j in tested:
+            failures.extend(_cut_failures(job, j, step))
+    else:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
 
-    def rerun(j: int, variant: Variant, cat: Callable[[], Catalog], opts) -> Any:
-        try:
-            return run_backtest(sheet, cat(), options=opts)
-        except Exception as e:  # noqa: BLE001 - the real run did not raise: any error is a finding
-            failures.append(LookaheadFailure(j, variant, "error", _cut(f"{type(e).__name__}: {e}")))
-            return None
+        from quant_lab.backtest.nulls import NULL_START_METHOD
 
-    def record(j: int, variant: Variant, found) -> None:
-        for f, d in found:
-            hint = STATE_HINT if f == "prediction" else ""
-            failures.append(LookaheadFailure(j, variant, f, _cut(d) + hint))
-
-    for j in tested:
-        t = real.decisions[j].at
-        replay = {**{i: real.predictions[i] for i in range(j)}, j: None}  # None: recompute decision j
-        for variant in ("truncated", "future"):
-            rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
-            opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(inputs), lookahead=False,
-                              measure_cache=measure_cache, ledger=False, statistic=False)  # fmt: skip
-            r = rerun(j, variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject), opts)
-            if r is not None:
-                record(j, variant, _compare(_cut_checks(real, r, j, t)))
-            step()
-        u = _booking_cut(real, j, cal, avail)
-        if u is None:
-            step()
-            continue
-        opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
-                          inputs=_fresh_inputs(inputs), lookahead=False, measure_cache=measure_cache,
-                          ledger=False, statistic=False)  # fmt: skip
-        r = rerun(j, "truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject), opts)
-        if r is not None:
-            record(j, "truncated", _compare(_booking_checks(real, r, u)))
-        step()
+        ctx = mp.get_context(NULL_START_METHOD)
+        with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(job,)) as ex:
+            for found in ex.map(_worker_cut, tested):  # in the order of ``tested``: the serial order
+                failures.extend(found)
+                for _ in range(RERUNS_PER_CUT):
+                    step()
     informative = sum(_informative(real, j) for j in tested)
     status = "failed" if failures else ("passed" if informative else "vacuous")
     return LookaheadReport(status, tested, n, tuple(failures), informative)

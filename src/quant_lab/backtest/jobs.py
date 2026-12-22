@@ -3,15 +3,18 @@
 ``run_backtest(..., options=RunOptions(out_dir=DIR))`` writes ``RUN_FILES`` into ``DIR``:
 
 - ``status.json`` (``quant-lab/backtest-status/v1``): progress only, never interim P&L. ``state`` is
-  ``running``, ``completed`` or ``failed``; ``phase`` is ``decisions``, ``lookahead``, ``random_text`` (the
-  random-text null's draws, ``nulls.run_null``), ``time_shift`` (the time shift's offsets, likewise), ``writing``
-  or ``done``; ``done`` and ``total`` count the phase's steps; ``error`` names the exception of a failed run,
+  ``running``, ``completed`` or ``failed``; ``phase`` is ``decisions``, ``lookahead``, ``baselines`` and ``nulls``
+  (the evaluation's baselines and main null leg, ``evaluate.evaluate``), ``random_text`` and ``time_shift`` (those
+  null legs' draws, ``nulls.run_null``), ``writing`` or ``done``; a dry run's own directory (``dryrun.dry_run_sheet``)
+  goes through ``dryrun_run``, ``dryrun_lookahead``, ``dryrun_nulls``, ``dryrun_journal`` and ``done``; ``done`` and ``total`` count the phase's steps;
+  ``error`` names the exception of a failed run,
   with absolute paths replaced by ``<path>``. It is rewritten atomically (a temporary file in the
   directory, then ``os.replace``), so a reader never sees a half-written file and a crash while writing
   leaves the previous status;
 - ``journal.jsonl``: the run's journal, whose last hash ``result.json`` binds;
 - ``result.json``: the ``StrategyResult``;
 - ``equity.parquet``: the equity frame and the first-release curve;
+- ``nulls/<kind>.jsonl``: the null legs' checkpoints, when the evaluation runs a null;
 - ``sheet.yaml``: the sheet as hashed (defaults filled, source configs left out, so no host path), with its
   label and description; ``load_sheet`` reads it back to the same sheet hash.
 
@@ -70,7 +73,20 @@ STATUS_FILE = "status.json"
 LOCK_FILE = ".run.lock"
 RUN_FILES = ("status.json", "journal.jsonl", "result.json", "equity.parquet", "sheet.yaml")
 STATES = ("running", "completed", "failed")
-PHASES = ("decisions", "lookahead", "random_text", "time_shift", "writing", "done")
+PHASES = (
+    "decisions",
+    "lookahead",
+    "baselines",
+    "nulls",
+    "random_text",
+    "time_shift",
+    "dryrun_run",
+    "dryrun_lookahead",
+    "dryrun_nulls",
+    "dryrun_journal",
+    "writing",
+    "done",
+)
 # The status file's mode (a temporary file is created 0600) [OURS: readable by the client that polls it].
 STATUS_MODE = 0o644
 # An error message is cut to this many characters in the status [OURS].

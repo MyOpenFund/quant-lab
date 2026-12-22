@@ -544,3 +544,50 @@ def test_a_return_on_no_equity_is_nan_not_infinite():
     assert r[3] == pytest.approx(-1.4)  # off a positive equity into a negative one: a loss beyond the equity
     assert r[4] == pytest.approx(3.0 / -2.0 - 1.0)  # off a negative equity: the formula (an open question)
     assert not np.isinf(r).any()
+
+
+def _blas_counts() -> list[int]:
+    from threadpoolctl import threadpool_info
+
+    return [i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"]
+
+
+@pytest.mark.skipif(not _blas_counts(), reason="no BLAS that threadpoolctl can see")
+def test_one_blas_thread_holds_across_threads():
+    """The limit holds whichever thread enters the block, a block entered on one thread and left on another gives
+    the earlier limit back, and OpenMP is left alone (only BLAS is limited)."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from quant_lab.backtest.engine import one_blas_thread
+
+    before = _blas_counts()
+
+    def job(hold: float) -> list[int]:
+        with one_blas_thread():
+            seen = _blas_counts()
+            time.sleep(hold)
+            return seen
+
+    with ThreadPoolExecutor(2) as ex:
+        assert ex.submit(job, 0).result() == [1] * len(before)
+        assert _blas_counts() == before
+        with one_blas_thread():  # the main thread, after a pool thread used the helper
+            assert _blas_counts() == [1] * len(before)
+        assert _blas_counts() == before
+        f1 = ex.submit(job, 0.2)
+        time.sleep(0.05)
+        f2 = ex.submit(job, 0.5)  # entered while f1 holds it, left after f1 left
+        assert f1.result() == [1] * len(before) and f2.result() == [1] * len(before)
+    assert _blas_counts() == before
+    assert threading.active_count() >= 1
+
+
+def test_one_blas_thread_gives_the_limit_back_after_an_error():
+    from quant_lab.backtest.engine import one_blas_thread
+
+    before = _blas_counts()
+    with pytest.raises(RuntimeError), one_blas_thread():
+        raise RuntimeError("x")
+    assert _blas_counts() == before

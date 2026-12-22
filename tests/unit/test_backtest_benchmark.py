@@ -502,3 +502,13 @@ def test_an_absent_benchmark_is_refused_before_the_ledger_records_the_run(tmp_pa
     with pytest.raises(QuantLabError, match="benchmark_absent"):
         run_backtest(s, w.catalog(), options=RunOptions(ledger=ledger))
     assert not ledger.exists() or SearchLedger(ledger).entries() == []
+
+
+def test_benchmark_disclosures_reach_the_strategy_result():
+    """The benchmark run's own disclosures (here its stale sessions) are the strategy result's too: a reader of
+    the result alone sees that the benchmark it is measured against had a gap."""
+    w = world(skip=_gap(3))
+    real = run_backtest(sheet(w), w.catalog())
+    assert real.benchmark is not None
+    assert "benchmark_stale_sessions" in codes(real.benchmark.disclosures)
+    assert "benchmark_stale_sessions" in codes(real.disclosures)

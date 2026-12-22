@@ -1,0 +1,231 @@
+{
+  "ok": false,
+  "confirmatory": true,
+  "checked_catalog": true,
+  "errors": [
+    {
+      "path": "cash.rate",
+      "code": "cash_rate_required",
+      "message": "alpha is measured over the cash rate",
+      "fix": "add cash.rate: {source, series_id}"
+    },
+    {
+      "path": "evaluation.baselines",
+      "code": "baseline_missing",
+      "message": "a confirmatory run needs the equal_weight baseline (the equal-weight portfolio of the universe)",
+      "fix": "add equal_weight"
+    },
+    {
+      "path": "evaluation.lookahead_check",
+      "code": "lookahead_off",
+      "message": "a confirmatory run needs the look-ahead test",
+      "fix": "set lookahead_check: on"
+    },
+    {
+      "path": "evaluation.nulls.draws",
+      "code": "null_draws_too_few",
+      "message": "a confirmatory run needs at least 200 null draws, got 50",
+      "fix": "set draws: 200 or more"
+    },
+    {
+      "path": "hypothesis.benchmark.entity",
+      "code": "benchmark_absent",
+      "message": "'NDX' has no stock price known at period.as_of",
+      "fix": "pick an entity of the class with prices (see the benchmark question)"
+    }
+  ],
+  "warnings": [
+    {
+      "path": "instruments",
+      "code": "no_costs",
+      "message": "no class books a cost: returns are gross of costs",
+      "fix": "set cost_bp on each class (one way, bp of the traded value)"
+    },
+    {
+      "path": "universe.delisting.delisting_return.long",
+      "code": "delisting_return_favourable",
+      "message": "a delisted long gains +5%: delisting then pays the strategy",
+      "fix": "use 0 or a loss (default -0.30)"
+    }
+  ],
+  "questions": [
+    {
+      "id": "costs",
+      "field": "instruments.stock.cost_bp",
+      "question": "What does a trade cost, one way, in basis points of the traded value (stock)?",
+      "why": "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is free, which flatters a strategy that trades often.",
+      "options": [
+        {
+          "value": {
+            "instruments.stock.cost_bp": 5.0
+          },
+          "consequence": "about the cost of liquid large-cap equities"
+        },
+        {
+          "value": {
+            "instruments.stock.cost_bp": 10.0
+          },
+          "consequence": "a mid-cap or a broader market"
+        },
+        {
+          "value": {
+            "instruments.stock.cost_bp": 25.0
+          },
+          "consequence": "small caps or less liquid names"
+        },
+        {
+          "value": {
+            "instruments.stock.cost_bp": 0.0
+          },
+          "consequence": "frictionless on purpose: results stay gross of costs and the no_costs warning stays"
+        }
+      ],
+      "default": {
+        "instruments.stock.cost_bp": null
+      },
+      "default_consequence": "no cost booked: returns gross of costs (disclosed no_costs)"
+    },
+    {
+      "id": "cash",
+      "field": "cash.rate",
+      "question": "Which series is the cash rate (the return of holding cash)?",
+      "why": "Without cash.rate, cash earns nothing, negative cash pays only the financing spread, and excess returns are raw returns; excess_return and alpha cannot be tested in a confirmatory run.",
+      "options": [
+        {
+          "value": {
+            "cash.rate": {
+              "source": "mkt",
+              "series_id": "<rate series id>",
+              "units": "percent"
+            }
+          },
+          "consequence": "cash accrues that rate (actual/365); financing and borrow are charged over it; excess returns are over it (units: percent or decimal)"
+        },
+        {
+          "value": {
+            "cash.rate": null
+          },
+          "consequence": "no rate: cash earns nothing (disclosed no_cash_rate)"
+        }
+      ],
+      "default": {
+        "cash.rate": null
+      },
+      "default_consequence": "cash earns nothing and excess returns are raw returns (disclosed no_cash_rate)"
+    },
+    {
+      "id": "selected_at",
+      "field": "universe.static.selected_at",
+      "question": "When was this list of 3 entities chosen?",
+      "why": "A list typed today usually holds today's survivors; unless it was known by period.start, the run discloses survivorship_static (ex-post metadata).",
+      "options": [
+        {
+          "value": {
+            "universe.static.selected_at": "2024-01-02T05:00:00Z"
+          },
+          "consequence": "the list was known before the period: no survivorship disclosure; refused if an entity's first price is known later (the list could not have named it)"
+        },
+        {
+          "value": {
+            "universe.static.selected_at": "<the instant the list was chosen, UTC>"
+          },
+          "consequence": "a later instant: the survivorship disclosure stays"
+        },
+        {
+          "value": {
+            "universe.static.selected_at": null
+          },
+          "consequence": "unknown: the run discloses survivorship_static"
+        }
+      ],
+      "default": {
+        "universe.static.selected_at": null
+      },
+      "default_consequence": "the list may hold today's survivors: survivorship_static disclosed"
+    },
+    {
+      "id": "benchmark",
+      "field": "hypothesis.benchmark.entity",
+      "question": "Which entity of class 'stock' is the benchmark? 'NDX' has no price known at period.as_of.",
+      "why": "The hypothesis is judged against this benchmark's returns; without its prices alpha, the active return and the correlation cannot be computed.",
+      "options": [
+        {
+          "value": {
+            "hypothesis.benchmark.entity": "A"
+          },
+          "consequence": "judge the strategy against 'A' of class 'stock'"
+        },
+        {
+          "value": {
+            "hypothesis.benchmark.entity": "B"
+          },
+          "consequence": "judge the strategy against 'B' of class 'stock'"
+        },
+        {
+          "value": {
+            "hypothesis.benchmark.entity": "C"
+          },
+          "consequence": "judge the strategy against 'C' of class 'stock'"
+        },
+        {
+          "value": {
+            "hypothesis.benchmark.entity": "SPX"
+          },
+          "consequence": "judge the strategy against 'SPX' of class 'stock'"
+        },
+        {
+          "value": {
+            "hypothesis.benchmark.entity": "<another entity id with prices>"
+          },
+          "consequence": "another entity of the class, with prices"
+        },
+        {
+          "value": {
+            "hypothesis": {
+              "quantity": "excess_return",
+              "direction": "greater",
+              "threshold": 0.0
+            }
+          },
+          "consequence": "drop the benchmark: test the return over cash instead (needs cash.rate)"
+        }
+      ],
+      "default": {},
+      "default_consequence": "the run cannot compute the benchmark leg and stops with an error"
+    },
+    {
+      "id": "fill_time",
+      "field": "schedule.time",
+      "question": "At what local time is each decision taken, and until when can its orders reach the market?",
+      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (16:00 both) decide on the day's close and fill at the next close.",
+      "options": [
+        {
+          "value": {
+            "schedule.time": "16:00",
+            "execution.availability.cutoff_local": "16:00"
+          },
+          "consequence": "decide on the day's close, fill at the next session's close"
+        },
+        {
+          "value": {
+            "schedule.time": "15:30",
+            "execution.availability.cutoff_local": "16:00"
+          },
+          "consequence": "decide before the close without that day's close, fill at that day's close"
+        },
+        {
+          "value": {
+            "schedule.time": "09:00",
+            "execution.availability.cutoff_local": "16:00"
+          },
+          "consequence": "decide before the open on the previous close, fill at that day's close"
+        }
+      ],
+      "default": {
+        "schedule.time": "16:00",
+        "execution.availability.cutoff_local": "16:00"
+      },
+      "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close"
+    }
+  ]
+}

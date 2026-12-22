@@ -26,7 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 embed = ["sentence-transformers"]
-dev = ["pytest", "pytest-socket", "hypothesis", "ruff", "build", "twine"]
+dev = ["pytest", "pytest-socket", "hypothesis", "jsonschema", "ruff", "build", "twine"]
 
 [project.scripts]
 quant-lab = "quant_lab.cli:main"
