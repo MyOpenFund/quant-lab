@@ -430,6 +430,18 @@ def test_ruin_level_bounds():  # 1.0 would flag every path
     assert parse_sheet(with_eval(ruin_level=0.5)).evaluation.ruin_level == 0.5
 
 
+def test_common_dates_floor():  # at a few common dates every correlation is about +-1
+    from quant_lab.backtest.sheet import COMMON_DATES_FLOOR
+
+    assert COMMON_DATES_FLOOR == 30
+    for field in ("common_dates_session", "common_dates_decision"):
+        p = problem(raises_sheet(with_eval(search={field: COMMON_DATES_FLOOR - 1})), "greater_than_equal")
+        assert p.path == f"evaluation.search.{field}"
+        assert (
+            getattr(parse_sheet(with_eval(search={field: COMMON_DATES_FLOOR})).evaluation.search, field) == 30
+        )
+
+
 def test_max_offsets_at_least_min_independent():
     e = raises_sheet(with_eval(nulls={"time_shift": {"min_independent": 30, "max_offsets": 25}}))
     assert e.problems[0].path == "evaluation.nulls.time_shift"

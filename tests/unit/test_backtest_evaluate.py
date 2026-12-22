@@ -291,11 +291,13 @@ def test_single_variant_is_psr(s, cat, real):
     assert e.search.trials.n == 1 and e.search.dsr.label == "psr" and e.search.dsr.floor_applied
 
 
-def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model that draws nothing: rho_bar 1
+def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model that draws nothing
     run_backtest(_sheet(world, seed=11), cat)
     sh = _sheet(world)
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    assert e.search.trials.n == 2 and e.search.trials.rho_bar == pytest.approx(1.0)
+    t = e.search.trials  # the same stored series: one trial, one Sharpe in the trial variance
+    assert (t.n, t.merged_identical, t.trial_var_n, t.n_eff) == (1, 1, 1, 1.0)
+    assert e.search.counts.family_variants == 2
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
 
 

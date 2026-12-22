@@ -48,6 +48,7 @@ from quant_lab.study.catalog import build_sources
 from quant_lab.study.spec import SourceSpec, resolve_env
 
 __all__ = [
+    "COMMON_DATES_FLOOR",
     "EW_EXPOSURE_MAX",
     "FAMILY_WHOLE_LEDGER",
     "SHEET_EXAMPLES",
@@ -670,14 +671,20 @@ class NetLegSpec(_Strict):
     )  # fmt: skip
 
 
+COMMON_DATES_FLOOR = 30
+"""The smallest common-dates minimum a sheet may set [OURS]: the standard error of a correlation near 0 is about
+``1 / sqrt(n)``, 0.18 at 30 dates; at a few dates every correlation is about +-1, so a lower minimum would let a
+sheet buy a small N_eff."""
+
+
 class SearchSpec(_Strict):
     """The fewest common dates a pair of stored statistic series needs to enter the average correlation."""
 
     common_dates_session: Count = Field(
-        default=252, ge=2, description="Common dates for a pair of per-session series."
+        default=252, ge=COMMON_DATES_FLOOR, description="Common dates for a pair of per-session series."
     )
     common_dates_decision: Count = Field(
-        default=60, ge=2, description="Common dates for a pair of per-decision series."
+        default=60, ge=COMMON_DATES_FLOOR, description="Common dates for a pair of per-decision series."
     )
 
 

@@ -126,6 +126,7 @@ from quant_lab.backtest.search import (
     ledger_prefix,
     resolve_ledger,
     search_counts,
+    statistic_key,
 )
 from quant_lab.backtest.sheet import (
     EW_EXPOSURE_MAX,
@@ -292,6 +293,7 @@ __all__ = [
     "shift_gap",
     "shift_offsets",
     "shift_predictions",
+    "statistic_key",
     "statistic_series",
     "strategy_schemas",
     "stratified_cuts",
