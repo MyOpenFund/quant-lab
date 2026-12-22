@@ -953,3 +953,39 @@ def test_p_floor_reads_the_median_scored_count():
     assert null_p_floor(3, 199) == pytest.approx(1 / 6 + 1 / 200)
     assert null_p_floor(5, 199, "circular") == pytest.approx(1 / 24 + 1 / 200)
     assert null_p_floor(30, 19) == pytest.approx(0.05, abs=1e-12)
+
+
+def test_p_floor_median_skips_decisions_without_a_score(monkeypatch):
+    """The median scored count is taken over the decisions with a scored name: a run whose decisions are mostly
+    unscored (a warm-up, skips) is not read as a tiny universe."""
+    w = no_effect_world(10, 1, seed=11)
+    first = run_backtest(w.sheet, w.catalog, options=RunOptions(ledger=False, statistic=False))
+    col = {e: j for j, e in enumerate(w.names)}
+    lines = first.decision_lines
+    cut = int(0.6 * len(lines))
+    replay = {dl["decision"]: Prediction({e: (math.nan if k < cut else float(w.scores[dl["decision"], col[e]]))
+                                          for e in dl["universe"]}) for k, dl in enumerate(lines)}  # fmt: skip
+    real = run_backtest(
+        w.sheet, w.catalog, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False)
+    )
+    assert sum(1 for p in real.predictions.values() if not _finite(p.scores)) == cut
+    seen = []
+    orig = nulls.null_p_floor
+    monkeypatch.setattr(
+        nulls, "null_p_floor", lambda n, draws, mode=None: seen.append(n) or orig(n, draws, mode)
+    )
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=20)
+    full = [sum(1 for v in p.scores.values() if math.isfinite(v)) for p in real.predictions.values()]
+    assert seen == [int(np.median([n for n in full if n]))] and seen[0] >= 5
+    assert "null_p_floor_above_level" not in {x.code for x in rep.disclosures}
+
+
+def test_relabel_step_refuses_an_image_that_is_not_a_permutation():
+    """A public relabel_step with an image that is not a bijection covering the scored names would never end:
+    refused."""
+    for image in ({"A": "B", "B": "B"}, {"A": "B"}, {"A": "B", "B": "C", "C": "A"} | {"D": "A"}):
+        with pytest.raises(QuantLabError, match="bad_option"):
+            relabel_step(frozenset("AB"), {}, image)
+    with pytest.raises(QuantLabError, match="bad_option"):
+        relabel_step(frozenset("AB"), {"A": 0})  # circular: a scored name without a rank
+    assert relabel_step(frozenset("AB"), {}, {"A": "B", "B": "A", "C": "C"}) == {"A": "B", "B": "A"}

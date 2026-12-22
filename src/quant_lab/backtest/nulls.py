@@ -154,7 +154,7 @@ disclosed when the null cannot reach below it."""
 
 def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
     """An approximate floor of the relabelling null's p [OURS]: ``1 / K + 1 / (1 + draws)``, with ``n`` the median
-    scored names per decision and ``K`` the maps of one decision's scored set, ``n!`` (``first_return``) or
+    scored names per decision (``run_null`` takes it over the decisions with at least one scored name) and ``K`` the maps of one decision's scored set, ``n!`` (``first_return``) or
     ``(n - 1)!`` (``circular``). ``1 / (1 + draws)`` is the Monte Carlo floor; ``1 / K`` is the chance that a draw
     repeats the map of the most extreme one, so draws tie in clusters when ``K`` is small. ``mode`` defaults to
     ``RELABEL_MAP``."""
@@ -176,7 +176,24 @@ def relabel_step(
     """One decision's donor map (receiver -> donor; see the module docstring). With ``image`` (the draw's global
     permutation, receiver -> donor), the ``first_return`` map: each scored receiver's first return along its
     cycle (``rank`` unused). Without, the ``circular`` map: the names of ``scored`` in ``rank`` order, each taking
-    the next one's score."""
+    the next one's score. ``[bad_option]``: an ``image`` that is not a permutation of its keys or does not cover
+    ``scored`` (its cycles would not return), or, without one, a scored name that ``rank`` does not rank."""
+    if image is None:
+        if not scored <= rank.keys():
+            raise QuantLabError("bad_option", "relabel_step: every scored name needs a rank (circular map)")
+    elif (
+        not scored <= image.keys()
+        or len(set(image.values())) != len(image)
+        or set(image.values()) != image.keys()
+    ):
+        raise QuantLabError(
+            "bad_option", "relabel_step: image must be a permutation of names covering the scored set"
+        )
+    return _step(scored, rank, image)
+
+
+def _step(scored: frozenset, rank: Mapping[str, int], image: Mapping[str, str] | None) -> dict[str, str]:
+    """``relabel_step`` without its checks (the draws' own permutations)."""
     if image is None:
         order = sorted(scored, key=rank.__getitem__)
         m = len(order)
@@ -184,7 +201,7 @@ def relabel_step(
     out = {}
     for r in scored:
         d = image[r]
-        while d not in scored:  # ends: r is on its own cycle
+        while d not in scored:  # ends: image is a permutation, so r is on its own cycle
             d = image[d]
         out[r] = d
     return out
@@ -223,7 +240,7 @@ def _donor_maps(
             yield d, None, None
             continue
         scored = frozenset(e for e, v in predictions[d].scores.items() if _finite(v))
-        yield d, scored, relabel_step(scored, rank, image)
+        yield d, scored, _step(scored, rank, image)
 
 
 def _apply(p: Prediction, scored: frozenset, donors: Mapping[str, str]) -> Prediction:
@@ -1304,10 +1321,13 @@ def _run_null(
                                       f"{RELABEL_MIN_SCORED} scored names: the relabelling is the identity there",
                                       degenerate))  # fmt: skip
     if kind == "relabel":
-        floor = null_p_floor(int(np.median(sizes)), draws)
+        median = int(
+            np.median([n for n in sizes if n])
+        )  # over the decisions with a score (not skips, warm-up)
+        floor = null_p_floor(median, draws)
         if floor >= NULL_LEVEL:
             disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is "
-                                          f"about {floor:.3g} ({draws} draws, a median of {int(np.median(sizes))} "
+                                          f"about {floor:.3g} ({draws} draws, a median of {median} "
                                           f"scored names a decision), not below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
     if strategy:
         disclosures.append(Disclosure("null_gross_from_net", "the null's gross statistic adds each session's costs "
@@ -1503,7 +1523,9 @@ run_null.__doc__ = (
 
     With ``out_dir``, the leg holds the run directory's lock (``jobs.run_lock``: a directory another run holds is
     ``[run_in_progress]``) while it writes there; a caller that already holds it (a run writing its directory)
-    passes ``lock_held=True``. A non-zero ``hypothesis.threshold`` is disclosed on every leg
+    passes ``lock_held=True``, which is taken on trust (not checked: the lock is not re-entrant, so it cannot be
+    probed from the holder's process). A ``checkpoint`` given without ``out_dir`` takes no lock: two legs on one
+    checkpoint file at once are the caller's to prevent. A non-zero ``hypothesis.threshold`` is disclosed on every leg
     (``null_tests_zero_not_threshold``): the draws carry no effect, so the null tests against 0."""
 )
 
