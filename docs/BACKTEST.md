@@ -524,6 +524,101 @@ what follows is how they read the run.
   counts the merged sessions. A merged observation covers several sessions: the series has fewer observations
   than sessions, and they are not of equal length, which the EWC t treats as ordinary observations.
 
+## Nulls
+
+`run_null(sheet, catalog, real, *, kind, draws, workers=1, progress=None, checkpoint=None)` builds the null
+distribution of the registered statistic from the real run's cached predictions (`quant_lab.backtest.nulls`).
+This version runs the relabelling null (`kind="relabel"`); the time shift and the random-text leg come next
+(`[not_yet_supported]`).
+
+**The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
+as a set, and a donor map, persistent while donor and receiver both stay scored, reassigns them. For draw `b`:
+
+1. a priority σ_b is a permutation, drawn from `default_rng([seed, RELABEL_STREAM, b])`, of the sorted ids of
+   every entity with a finite real score at some decision;
+2. the donor map (receiver to donor) starts empty;
+3. at each decision the scored set S_d holds the names with a finite real score. First the entry of every
+   receiver outside S_d is deleted: a receiver that leaves the scored set gives up its donor, and on return it
+   is without one. Then every receiver of S_d without a donor, or whose donor is not in S_d, takes the free
+   donor of S_d of highest σ_b priority ("free": held by no receiver of S_d), receivers in id order;
+4. a receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same
+   map; `meta` is kept).
+
+Each decision's map is a bijection of S_d onto itself, so its null scores are a permutation of its real scores
+with the real NaN mask (a property test). Two rules are ours, where the specification is silent or reads
+otherwise:
+
+- **a receiver that leaves the scored set loses its entry.** Read literally, it would keep its donor while
+  that donor is handed to another receiver; on its return two receivers would hold one donor and the map
+  would no longer be a bijection (the three-name return case in the tests);
+- **receivers are processed in id order, donors taken by σ_b priority.** Ordering both by σ_b, as the
+  specification reads, makes the first map the identity (the receiver of highest priority takes itself, and
+  so on), so the null would equal the real run until the first entry or exit.
+
+A decision the real run skipped replays `Prediction({})` and leaves the map unchanged [OURS]. A decision with
+zero or one scored name is the identity there (`relabel_identity_decisions` counts them); a null where every
+decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one entity, is refused
+(`[null_identity]`). For the `threshold` and `score` rules, which also time the market, the report discloses
+`timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
+timing.
+
+**The runner.** The statistic is the registered HAR t (`NULL_STATISTIC = "t"` [OURS]), not the raw estimate:
+null runs have other volatilities and turnovers, and the t is closer to pivotal; each draw stores the estimate
+beside it. The observed value is `registered_inference` on the real run's statistic series.
+
+- A strategy-return quantity (`excess_return`, `alpha`, `active_return`) reruns construction and accounting per
+  draw: the null predictions replay through the real run's `PreparedRun` (`RunOptions(replay=..., prepared=
+  real.prepared)`), as an internal run (`ledger=False`, `statistic=False`, `lookahead=False`, no `out_dir`,
+  no input services, so a fresh measure cache that never holds the real run's values). The alpha and active
+  return draws pair with the real run's benchmark run. Nothing is written and the real result is not changed.
+- `signal_link` needs no rerun: the rank IC depends only on the scores and the real run's next-period returns
+  (the names entering each decision's IC are selected as `statistic_series` selects them, by name only, so the
+  null keeps them). A draw is a relabelling plus one Spearman per decision.
+- **Gross under the null** (`gross_returns`) is the net attribution return plus that session's trading costs
+  over the previous attribution equity [OURS]: the net path's gross return, not a zero-cost rerun, which would
+  double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). `p_gross` compares
+  the gross observed t with the gross draws; the real and the mean null turnovers (one-way, per decision) are
+  reported beside them. Reassignments add turnover under the null, which makes it anti-conservative on net
+  returns.
+- A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
+  per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
+- `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
+  tail (`greater`: positive, `less`: negative, `two_sided`: absolute values), with its Monte Carlo SE; draws
+  without a t are left out (`null_draws_nan`). An observed statistic without a t runs no draw
+  (`not_enough_data`).
+- **Workers.** `workers > 1` runs the draws in a `ProcessPoolExecutor`: fork on Linux only, spawn elsewhere
+  (`NULL_START_METHOD` [OURS]: macOS defaults to spawn, and fork there is unsafe with threads). The payload
+  (sheet, catalog, `PreparedRun`, predictions, benchmark run) goes to each worker once, through its
+  initializer (under spawn, one pickle of the `PreparedRun` per worker), and BLAS is limited to one thread per
+  worker. Draws are seeded by their index and returned in order: the report does not depend on `workers` (a
+  test). The library default is 1.
+- **Checkpoint.** `checkpoint` (a file) keeps a header (`quant-lab/null-checkpoint/v1`: sheet hash, data
+  fingerprint, kind, statistic) and one line per finished draw; a rerun on the same header reuses its draws (a
+  line cut by a kill reruns), another header is `[bad_checkpoint]`.
+
+**Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
+weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
+takes 3.9 s serially; 200 draws took 227 s at 4 fork workers (1.14 s a draw), within the budget. The budget is
+stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 52 s at 1 worker (no rerun).
+
+**Calibration** (`tests/calibration/test_backtest_null_size.py`, 199 draws, size over all worlds with "not
+enough data" counted as no rejection). The worlds (`tests/null_world.py`) carry no effect but the structure a
+wrong null mistakes for one: a common factor, heterogeneous betas and persistent means, scores with a permanent
+per-entity component (AR 0.95 noise around it), a members universe with 10 % churn a year and 80 % coverage.
+Measured (2026-12-22, seed 20261222):
+
+- **IC path, 1,000 worlds** (30 names, 5 years weekly): the relabelling null rejects 3.5 % at 5 % (35 of 1,000,
+  every world tested), below its acceptance band [3.6 %, 6.4 %] (5 % ± 2 Monte Carlo SE): the null is
+  conservative on these worlds. This is an open point, not a passed calibration; the band is not widened.
+- **The per-date shuffle does not separate from it on this world**: on the same worlds and statistic it rejects
+  4.8 %, not above 10 %. The studentised statistic (the HAR t) and the size of the persistent part (a mean
+  of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave the chance correlation of
+  permanent scores and persistent means too small to show; the world is not changed to force it
+  (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome).
+- Reduced copies under `slow`: 120 smaller worlds (20 names, 3 years) reject 1.7 % (band [1 %, 11 %]); with a
+  planted IC of about 0.05 (measured mean 0.047), 60 worlds of the full size reject 88 % (bound > 70 %).
+- The net excess-return calibration (400 worlds, 10 bp, quantile 5 long-short) has not been run yet.
+
 ## The result and the run directory
 
 Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
@@ -798,6 +893,13 @@ used by the backtest commands.
 | run without a hypothesis | registers the excess return, `greater`, threshold 0 | `inference.NO_HYPOTHESIS` | [OURS] |
 | benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
 | booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
+| null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
+| relabelling donor map | an unscored receiver loses its entry; receivers in id order take the free donor of highest priority; a skipped real decision replays `Prediction({})` and keeps the map | `nulls.relabel_step`, `nulls.relabel_predictions` | the algorithm from the spec; these three rules [OURS] |
+| relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
+| gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
+| null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
+| null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
+| session closes | memoised per calendar name | `pit.calendar.TradingCalendar.close_utc` | [OURS] (speed; same values) |
 | next-period window | `(f_d, f_{d+1}]`, `f_d` decision d's first tradable session; the last decision to the run's last session (dropped from the rank IC, `ic_last_window`); a growth from before `f_d` left out (`return_spans_fill`) | `inference.next_period_returns` | [OURS] |
 | delisted names in the next-period window | the policy's long delisting return once per name, in the window holding the delisting close, compounded with what was booked there; an earlier window where prints stop keeps its growths; later windows no return (`ic_after_delisting`); prints stopping with no delisting in the run: no return (`ic_partial_window`) | `inference.next_period_returns` | [OURS] |
 | alpha series check | `registered_inference` refuses (`[bad_option]`) an alpha series whose benchmark, length or mean (beyond `1e-10 * max(1, |alpha|)`) differs from the recomputed Dimson regression | `inference.ALPHA_MATCH_TOL` | [OURS] |
