@@ -137,7 +137,8 @@ class RunOptions:
     (``BacktestResult.statistic``, the series the ledger stores) and, when the sheet declares a benchmark, the
     benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
-    ``ledger=False`` and ``statistic=False``."""
+    ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the evaluation's
+    null legs (``evaluate.evaluate``); the result does not depend on it."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -150,6 +151,12 @@ class RunOptions:
     progress: Callable[[int, int], None] | None = None
     statistic: bool = True
     ledger: str | Path | None | Literal[False] = None
+    workers: int = 1
+
+    def __post_init__(self) -> None:
+        w = self.workers
+        if isinstance(w, bool) or not isinstance(w, int) or w < 1:
+            raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {w!r}")
 
 
 @dataclass
@@ -197,6 +204,19 @@ class BacktestResult:
         from quant_lab.backtest.result import build_strategy_result
 
         return build_strategy_result(self)
+
+    @cached_property
+    def evaluation(self):
+        """The run's ``evaluate.Evaluation`` (baselines, search, nulls, minimum detectable effect, decision
+        components), computed on first access with the run's ``RunOptions.workers``, or during the run when it
+        has an ``out_dir``; ``None`` for a run cut by ``stop_after`` or ``stop_at``. Bound to the ledger prefix
+        that ends at the run's completion entry, so a later access gives the same numbers."""
+        ri = self.result_inputs
+        if ri.get("cut", True) or self.equity is None:
+            return None
+        from quant_lab.backtest.evaluate import evaluate
+
+        return evaluate(ri["sheet"], ri["catalog"], self, workers=ri.get("workers", 1))
 
     @cached_property
     def first_release(self):
@@ -304,7 +324,8 @@ def _stream(
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
     writes its ``running`` status, then removes the other run files an earlier run left there (``RUN_FILES``);
-    the status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
+    the status follows the phases (``decisions``, ``lookahead``, ``baselines``, ``nulls``, ``random_text``,
+    ``writing``, ``done``; the evaluation runs before the files are written); a run that raises writes ``failed`` with
     the error (when the status can still be written), then raises. The run holds the directory's lock
     (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
     holds run files without a quant-lab status, is ``[bad_out_dir]``. The run is recorded in the search ledger (``RunOptions.ledger``): a start entry
@@ -347,6 +368,12 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             phase("decisions", 0, total)  # the running status first, then the earlier run's other files go
             jobs.clear_run_files(out, keep=(jobs.STATUS_FILE,))
             res = _recorded_run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+            if not res.result_inputs["cut"]:
+                from quant_lab.backtest.evaluate import evaluate
+
+                res.__dict__["evaluation"] = evaluate(
+                    sheet, catalog, res, workers=opts.workers, out_dir=out, progress=phase
+                )  # the lazy property's slot: the result reads it
             phase("writing", 0, 4)
             jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
             phase("done", 1, 1)
@@ -398,6 +425,7 @@ def _recorded_run(
                 book.fail(run_id[0], getattr(e, "code", None) or type(e).__name__)
         raise
     res.ledger = {"run_id": run_id[0], "recorded": True, "prefix_hash": done.hash}
+    res.result_inputs["ledger_path"] = book.path  # in memory only: the evaluation reads its prefix there
     if replayed is not None:
         res.disclosures.append(
             Disclosure("replayed_run_recorded", "a replayed run was recorded in the search ledger: replaying "
@@ -790,7 +818,8 @@ def _run(
     res.result_inputs = {
         "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
         "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
-        "names": ledger.entities, "initial_equity": sheet.cash.initial_equity,
+        "names": ledger.entities, "initial_equity": sheet.cash.initial_equity, "workers": opts.workers,
+        "cut": opts.stop_after is not None or opts.stop_at is not None,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it
         from quant_lab.backtest.lookahead import lookahead_test

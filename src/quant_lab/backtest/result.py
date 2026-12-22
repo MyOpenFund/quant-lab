@@ -31,7 +31,12 @@ and the plain box answers "indication, not a test". Fields:
   went stale; a stale entity not held is not counted);
 - ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
   when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
-- ``plain``: the question, the answer, the look-ahead box and what the run does not show.
+- the evaluation blocks (``BacktestResult.evaluation``, ``evaluate.Evaluation``): ``hypothesis``, ``registered``,
+  ``risk``, ``search`` (counts, trials, correction, corrected p, DSR, ``first_entry_at``, ``ledger_check.ok``,
+  ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports without their timings), ``mde`` and
+  ``decision`` (the rule's components, ``verdict`` None); ``None`` blocks for a cut run (``evaluation_not_run``);
+- ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
+  number a field of the result) and what the run does not show.
 """
 
 from __future__ import annotations
@@ -74,12 +79,7 @@ EXPLORATORY_ANSWER = "indication, not a test"
 # most_orders_cancelled: more than this share of the orders placed were cancelled unfilled [OURS].
 CANCELLED_WARN_SHARE = 0.5
 # What an exploratory run does not show, always [OURS: wording].
-DOES_NOT_SHOW = (
-    "a verdict: an exploratory run reports quantities with their inference, not a test",
-    "the variants tried: nothing corrects for how many sheets were run",
-    "baselines, nulls and the minimum detectable effect",
-    "risk against a benchmark (beta, correlation)",
-)
+DOES_NOT_SHOW = ("a verdict: an exploratory run computes the decision rule's components, not a test",)
 
 
 class _M(BaseModel):
@@ -202,6 +202,9 @@ class PlainBox(_M):
     question: str
     answer: Literal["indication, not a test"]
     lookahead: str
+    n_variants: str | None = None
+    mde_text: str | None = None
+    confidence: str | None = None
     what_it_does_not_show: list[str]
 
 
@@ -228,6 +231,14 @@ class StrategyResult(_M):
     ex_post_metadata: list[str]
     warnings: list[Notice]
     licences: dict[str, str | None]
+    hypothesis: dict[str, Any] | None
+    registered: dict[str, Any] | None
+    risk: dict[str, Any] | None
+    search: dict[str, Any] | None
+    baselines: list[dict[str, Any]]
+    nulls: dict[str, Any] | None
+    mde: dict[str, dict[str, Any]]
+    decision: dict[str, Any] | None
     plain: PlainBox
 
 
@@ -481,12 +492,20 @@ def build_strategy_result(res) -> StrategyResult:
                                f"unfilled (more than {CANCELLED_WARN_SHARE:.0%}): prices arrive later than the "
                                "schedule trades", count=unfilled))  # fmt: skip
 
+    ev = res.evaluation
+    if ev is None:
+        disclosures.append(Notice(code="evaluation_not_run", message="the run was cut (stop_after or stop_at): no "
+                                  "baselines, search correction, nulls or minimum detectable effect"))  # fmt: skip
+    else:
+        disclosures.extend(Notice(code=d.code, message=d.message, count=d.count) for d in ev.disclosures)
+        warnings.extend(Notice(code=d.code, message=d.message, count=d.count) for d in ev.warnings)
     codes = {d.code for d in disclosures}
     does_not_show = list(DOES_NOT_SHOW)
     if "no_costs" in codes:
         does_not_show.append("results after transaction costs: none were declared")
     if res.lookahead.status == "not_run":
         does_not_show.append("whether the model reads ahead: the look-ahead test was not run")
+    does_not_show.extend(_evaluation_gaps(ev, sheet))
     params = getattr(mdl, "params", None)
     params = (
         params.model_dump(mode="json") if isinstance(params, BaseModel) else dict(sheet.signal.model.params)
@@ -563,14 +582,85 @@ def build_strategy_result(res) -> StrategyResult:
         "ex_post_metadata": list(res.ex_post_metadata),
         "warnings": warnings,
         "licences": _licences(catalog),
+        **_evaluation_blocks(ev, sheet),
         "plain": {
             "question": sheet.question,
             "answer": EXPLORATORY_ANSWER,
             "lookahead": res.lookahead.box_text(),
+            **_plain_evaluation(ev, sheet),
             "what_it_does_not_show": does_not_show,
         },
     }
     return StrategyResult.model_validate(_safe(body))
+
+
+def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
+    """The result's evaluation blocks (empty for a cut run). The search block names no ledger path; the null
+    reports leave out their timings, so two runs of one sheet on one data differ only in identity and counts."""
+    h = sheet.hypothesis
+    out: dict[str, Any] = {"hypothesis": None if h is None else h.model_dump(mode="json")}
+    if ev is None:
+        out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None)
+        return out
+    out.update(
+        registered=ev.registered.to_dict(), risk=ev.risk, search=ev.search.to_dict(),
+        baselines=[b.to_dict() for b in ev.baselines], nulls=ev.nulls.to_dict(timings=False), mde=ev.mde,
+        decision=ev.decision,
+    )  # fmt: skip
+    return out
+
+
+def _num(x: float | None) -> str:
+    return "not available" if x is None or not math.isfinite(float(x)) else f"{float(x):.4g}"
+
+
+def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
+    """The plain box's evaluation sentences; every number is a field of the result (``search``, ``mde``,
+    ``decision``), written with 4 significant digits."""
+    if ev is None:
+        return {"n_variants": None, "mde_text": None, "confidence": None}
+    s = ev.search
+    if s.counts is None:
+        n_variants = "variants tried: not counted (the run is not in a search ledger)"
+    else:
+        c = s.counts
+        since = "" if c.first_entry_at is None else f" since {c.first_entry_at.date().isoformat()}"
+        fam = "the whole ledger" if c.family is None else repr(c.family)
+        n_variants = (f"{c.ledger_variants} variants tried{since}; {c.family_variants} in family {fam} "
+                      f"(N_eff {_num(s.n_eff)})")  # fmt: skip
+    q = ev.registered.quantity
+    m = ev.mde.get(q) or {}
+    if m.get("value") is None:
+        mde_text = f"no minimum detectable effect for {q}: {m.get('reason') or 'not available'}"
+    else:
+        beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
+        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) on {q} could not "
+                    f"have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
+    d = ev.decision
+    if s.correction == "dsr":
+        first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
+    elif s.correction == "sidak":
+        first = f"Sidak-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
+    else:
+        first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
+    null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"
+    return {"n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}"}
+
+
+def _evaluation_gaps(ev, sheet) -> list[str]:
+    """What the evaluation did not show."""
+    if ev is None:
+        return ["the evaluation (baselines, search, nulls, minimum detectable effect): the run was cut"]
+    out = []
+    if ev.search.counts is None:
+        out.append("the variants tried: the run is not in a search ledger, so it counts as the only trial")
+    if ev.nulls.main is None:
+        out.append("a null test: evaluation.nulls.draws is unset")
+    if not ev.baselines:
+        out.append("baselines: none declared")
+    if ev.risk is None:
+        out.append("risk against a benchmark (beta, correlation): no benchmark declared")
+    return out
 
 
 def _safe(obj: Any) -> Any:

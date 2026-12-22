@@ -8,6 +8,13 @@ from __future__ import annotations
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
+from quant_lab.backtest.evaluate import (
+    BaselineResult,
+    Evaluation,
+    evaluate,
+    required_baselines,
+    run_baseline,
+)
 from quant_lab.backtest.explain import (
     EXPLAIN_SILENT,
     HYPOTHESIS_TEMPLATES,
@@ -140,9 +147,11 @@ __all__ = [
     "TIME_SHIFT_MARGIN_SESSIONS",
     "TIME_SHIFT_MIN_INDEPENDENT",
     "BacktestResult",
+    "BaselineResult",
     "BenchmarkSessions",
     "CheckItem",
     "DecisionContext",
+    "Evaluation",
     "Explanation",
     "InputServices",
     "JournalCheck",
@@ -193,6 +202,7 @@ __all__ = [
     "check_model",
     "combined_null_p",
     "effective_trials",
+    "evaluate",
     "explain_sheet",
     "gross_returns",
     "journal_genesis",
@@ -218,8 +228,10 @@ __all__ = [
     "registered_inference",
     "relabel_predictions",
     "relabel_step",
+    "required_baselines",
     "resolve_ledger",
     "run_backtest",
+    "run_baseline",
     "run_null",
     "search_counts",
     "series_disclosures",

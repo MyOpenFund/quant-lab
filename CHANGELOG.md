@@ -186,6 +186,18 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   under its own cache variant (`random-text:<b>`) with a fresh cache, and books through the real run's
   `PreparedRun`; a per-draw checkpoint (`nulls/random_text.jsonl`, `quant-lab/null-draw/v1` lines) and the
   status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
+- **Evaluation and the result blocks** (`evaluate`, `Evaluation`, `run_baseline`, `BaselineResult`,
+  `required_baselines`; `BacktestResult.evaluation`, `RunOptions.workers`): every complete run is evaluated in a
+  fixed order: the registered inference, the search on the run's own ledger prefix (the deflated Sharpe ratio for
+  `excess_return` and `alpha` with `greater` against 0, Sidak with the effective number of trials otherwise; a run
+  without a hypothesis reports each quantity it can compute with its own Sidak p), the declared baselines
+  (`equal_weight` and `encoder_free` rerun through the real run's `PreparedRun`, then the benchmark), the main
+  null (relabelling or time shift) and the random-text leg, the minimum detectable effect at the corrected level
+  with 80 % power, and the decision rule's components with `verdict: null` (`degraded` when the data cannot
+  answer). The result `quant-lab/backtest-result/v1` (still unreleased) gains `hypothesis`, `registered`, `risk`,
+  `search` (no ledger path), `baselines`, `nulls` (without timings), `mde` and `decision`; the plain box gains
+  `n_variants`, `mde_text` and `confidence`. With a run directory the status passes through `baselines`, `nulls`
+  and `random_text` before `writing`, and the null checkpoints go to `nulls/`.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
