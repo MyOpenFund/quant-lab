@@ -110,6 +110,9 @@ books prices through marks and corrections in one cash ledger, fills each decisi
 reruns it on data cut at sampled decisions (the look-ahead test) and writes `runs/backtest/price-momentum/`
 (a hash-chained journal, the result, the equity curves, the status); `quant-lab backtest journal check
 runs/backtest/price-momentum --with-data --sheet strategy.yaml` re-derives every growth and fill from the data.
+`examples/text_novelty` holds a weekly text sheet on the panel example's filings (`strategy.yaml`, scored
+by term novelty, and `strategy_embedding.yaml`, its twin on a synthetic encoder whose training cutoff falls
+inside the period), with late and amended filings and a cash rate.
 Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs/BACKTEST.md)).
 
 ## Documentation

@@ -106,6 +106,11 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
   the journal check with data.
+- **Text novelty example** (`examples/text_novelty`): the panel example's filings and total return indexes
+  (its generator reused as is), with a cash rate, late and amended filings and a hashing encoder whose training
+  cutoff falls inside the period; a weekly `measure_score` sheet on `novelty.terms` and its twin on
+  `novelty.embedding`, whose runs pass the look-ahead test and the journal check with data, hit the measure
+  cache, and (the twin) split the sessions on both sides of the encoder's cutoff and disclose the encoder.
 - **Sheet hypothesis and evaluation blocks.** `hypothesis.quantity` is `excess_return`, `alpha`,
   `active_return` or `signal_link` (`metric` and `hypothesis.metric` are refused `not_yet_supported`; a
   `signal_link` with a benchmark is `[benchmark_unused]`). `evaluation.nulls` gains `kind` (`auto`, `relabel`,

@@ -807,6 +807,30 @@ written journal that does not check (`[journal_check_failed]`); or a journal che
 `vacuous` look-ahead test exits `0` with `quant-lab: warning [lookahead_vacuous] ...` on stderr. Code `3` is not
 used by the backtest commands.
 
+## Examples
+
+Each example's `generate.py` writes its made-up data under `data/` (git-ignored, seed 7, the same bytes each
+time); its runs pass the look-ahead test and the journal check with data (`tests/golden`).
+
+- `examples/price_momentum`: 30 entities on XNYS from 2015 to 2019, raw closes with dividends and splits, an
+  entrant, a name that stops printing, a late print, a correction and a cash rate; a weekly momentum sheet.
+- `examples/text_novelty`: the phase 1 panel example's ten entities, monthly filings and `tr` indexes
+  (`examples/panel_synthetic/generate.py`, run as is: its `DRIFT` is the planted effect, a filing's novelty
+  moves the next month's return), from 2023 to 2024, with a monthly cash rate, three filings known nine days
+  after their release (`LATE_DOCS`, `LATE_DAYS`), two amended five days after it by a new document
+  (`REVISED`, `REVISION_DAYS`, `REVISION_SHARE`), and the vectors of a hashing encoder (each token a fixed
+  random vector, a chunk the sum of its tokens') whose card states a training cutoff of 2023-12-31
+  (`ENCODER_CUTOFF`). `strategy.yaml` scores each member by `measure_score` with `novelty.terms` of its
+  latest filing (encoder-free: `no_card_cutoff`), weekly on Tuesday, quantile 3 long top and short bottom,
+  `cost_bp: 5`; `strategy_embedding.yaml` is the same sheet on `novelty.embedding` over the example's
+  vectors, so its card split has sessions on both sides of the cutoff and the filings known on or before it
+  are disclosed in `ex_post_metadata` (`vec:encoder:example/hashing-encoder@2023-12-31`). Both run in about
+  6 s each with the look-ahead test. On seed 7 the planted effect is modest: the mean excess return is
+  3.5e-4 a session (EWC t 1.76, p 0.09, 502 sessions) for `strategy.yaml` and 4.2e-4 (t 2.20) for the twin,
+  whose split gives t 2.35 before the cutoff and 0.97 after it; the per-decision rank IC of the term scores
+  averages 0.088 over 90 decisions (14 with fewer than 3 scored names dropped). The hypothesis, baselines and
+  nulls are added once the null legs land.
+
 ## Parameters register
 
 | Parameter | Value | Where | Source |
