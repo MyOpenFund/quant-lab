@@ -989,3 +989,26 @@ def test_relabel_step_refuses_an_image_that_is_not_a_permutation():
     with pytest.raises(QuantLabError, match="bad_option"):
         relabel_step(frozenset("AB"), {"A": 0})  # circular: a scored name without a rank
     assert relabel_step(frozenset("AB"), {}, {"A": "B", "B": "A", "C": "C"}) == {"A": "B", "B": "A"}
+
+
+def test_first_return_donor_persistence_at_coverage_08():
+    """The persistence the docs quote: on 30 names whose scores are present at rate 0.8 each date (the calibration
+    worlds' mask), a receiver scored at two consecutive decisions keeps its donor about 68 % of the time, 84 % when
+    its earlier donor is still scored. On an infinite cycle these are 0.8 x 5/6 = 2/3 and 0.8 / 0.96 = 5/6 (the
+    names between receiver and donor stay unscored); short cycles add a little. The tolerance 0.02 is the spread
+    across mask and draw seeds (0.669-0.678 and 0.834-0.839 over three seeds, an SD near 0.005), not a binomial SE:
+    the ~100,000 pairs are correlated within a draw's permutation."""
+    names = [f"N{i:02d}" for i in range(30)]
+    path = _random_path(260, names, 0.8, 0)
+    kept = pairs = kept_c = pairs_c = 0
+    for b in range(20):
+        m = _donors(path, relabel_predictions(_fake(path), b, 0))
+        for d in range(1, 260):
+            for r in set(path[d]) & set(path[d - 1]):
+                same = m[d][r] == m[d - 1][r]
+                kept, pairs = kept + same, pairs + 1
+                if m[d - 1][r] in path[d]:
+                    kept_c, pairs_c = kept_c + same, pairs_c + 1
+    assert abs(kept / pairs - 0.68) <= 0.02
+    assert abs(kept_c / pairs_c - 0.84) <= 0.02
+    assert kept / pairs > 2 / 3 - 0.01 and kept_c / pairs_c > 5 / 6 - 0.01
