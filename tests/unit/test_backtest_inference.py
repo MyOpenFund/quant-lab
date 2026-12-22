@@ -871,3 +871,52 @@ def test_a_next_fill_after_the_period_caps_the_window():
     assert R.loc[2].to_numpy() == pytest.approx([0.01, 0.02, 0.03, 0.04], rel=1e-12)
     assert res.statistic.dropped == {"ic_constant": 2, "ic_last_window": 1}  # windows 0 and 1 are flat
     assert res.statistic.values[-1] == pytest.approx(1.0)
+
+
+# --- the search ledger ------------------------------------------------------------------------------------------
+
+
+def test_internal_reruns_record_nothing_and_carry_no_statistic(monkeypatch):
+    """The benchmark run and the look-ahead reruns pass ledger=False and statistic=False; only the top-level run
+    is recorded, with its registered statistic."""
+    from quant_lab.backtest import SearchLedger, engine, search_counts
+
+    seen = []
+    real_recorded = engine._recorded_run
+
+    def spy(sheet, catalog, opts, *a, **k):
+        seen.append(opts)
+        return real_recorded(sheet, catalog, opts, *a, **k)
+
+    monkeypatch.setattr(engine, "_recorded_run", spy)
+    w, _ = _lagged_world(60)
+    s = _sheet(w, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"},
+               evaluation={"lookahead_check": "on"})  # fmt: skip
+    res = run_backtest(s, w.catalog())
+    assert len(seen) > 3 and res.lookahead.status != "not_run" and res.benchmark is not None
+    top, *internal = seen
+    assert top.ledger is None and top.statistic is True
+    assert all(o.ledger is False and o.statistic is False for o in internal)
+    entries = SearchLedger().entries()
+    assert search_counts(entries, s).ledger_runs == 1
+    assert res.benchmark.ledger["recorded"] is False and res.ledger["recorded"] is True
+
+
+def test_the_ledger_stores_the_registered_statistic():
+    import pandas as pd
+
+    from quant_lab.backtest import SearchLedger
+
+    w = _ic_world()
+    s = _ic_sheet(w)
+    res = run_backtest(s, w.catalog(), options=RunOptions(replay=_replay(SCORES)))
+    led = SearchLedger()
+    done = led.entries()[-1]
+    assert (done.kind, done.quantity, done.frequency, done.n) == ("complete", "signal_link", "decision", 3)
+    df = pd.read_parquet(led.path / done.series_file)
+    st = res.statistic
+    got = df.dropna(subset=["statistic"])
+    assert list(got["date"]) == [d.astimezone(UTC).isoformat() for d in st.dates]
+    assert got["statistic"].to_numpy() == pytest.approx(st.values, abs=1e-15)
+    # the returns sit at the session closes; these decisions are at the close, so they share rows
+    assert len(df) == len(res.equity) and df["attribution_return"].notna().all()

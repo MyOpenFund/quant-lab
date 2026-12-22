@@ -2,7 +2,7 @@
 
 The decision-date engine of `quant_lab.backtest`: the strategy sheet, the clocks, marks and fills, the ledger,
 the input services, the journal and its checks, the look-ahead test, the benchmark run, the result and the run
-directory, the command line, and the parameters register.
+directory, the search ledger, the command line, and the parameters register.
 
 ## The strategy sheet
 
@@ -197,6 +197,8 @@ alone and returns a `JournalCheck` with one `CheckItem` per check; a detail name
 | `cash_recomputes` | `end = start + legs - trade values + delisted values`; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs the costs leg, and no cost is negative |
 | `equity_recomputes` | positions plus cash equal `equity_end` and, at the start, `equity_at_decision`; the next line's `equity_at_decision` equals `equity_end` |
 | `last_hash_bound` | the last hash (the genesis for an empty journal) equals `last_hash`, when given |
+| `sheet_bound` | `check_journal` only: the run directory's `sheet.yaml` loads and hashes to the result's `sheet.sheet_hash` |
+| `equity_bound` | `check_journal` only, when the result binds one: `equity.parquet` has the sha256 of `curves.equity_sha256` |
 
 Value checks pass within `1e-10` times a scale: `max(1, |V|)` for a position, `max(1, |start|, sum |legs|,
 sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash|`) for equity, so a large
@@ -230,7 +232,7 @@ checks:
 | `decisions_on_schedule` | the lines are the sheet's schedule up to the run's root: as many lines as decisions at or before it, each with its decision's index and instant |
 | `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
 | `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it |
-| `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
+| `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then, with no mark of the entity known between its last booked step and that close; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
 | `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
 
 **The reference path** (`quant_lab.backtest.reference`) is a second, deliberately naive reading of the
@@ -263,11 +265,16 @@ the root view can see through `PointInTimeView.series`:
 `reference_fill(catalog, sheet, trade)` take a prebuilt one as `path=`.
 
 The reference shares semantics with the engine, not code: the calendar's sessions and closes
-(`TradingCalendar`), the view's visibility (`known_at <= as_of`), the sheet's defaults and the decision
-schedule. A bug there reaches both. What stays unverified with the data: the cash legs other than delisting
-and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order sizing (units,
-the target, `equity_at_decision`), a trade's value against its units and price, and the cancellation of an
-order that the journal does not list (orders are not journaled).
+(`TradingCalendar`), the view's visibility (`known_at <= as_of`) and the sheet's defaults. It shares one piece
+of code: `decisions_on_schedule` and the intervals read the decision schedule from `decision_schedule`, the
+engine's own function, so a bug there reaches both. What stays unverified with the data: the cash legs other
+than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order
+sizing (units, the target, `equity_at_decision`), a trade's value against its units and price, the
+cancellation of an order that the journal does not list (orders are not journaled), and which close inside
+an interval a delisting happened at: a `d` step carries no instant, so the check requires a stale close
+after the position's last booked step with no mark of the entity in between, not the instant itself.
+The run's root (`period.root_as_of`) must be an aware instant from the first decision to `period.as_of`,
+else `[bad_run_dir]`.
 
 ## Booking notes
 
@@ -544,10 +551,15 @@ run's fields and the positions booked at each close, and it builds the journal w
   discloses `card_split_one_sided`; without a cutoff `card_split` is `None` and the result discloses
   `no_card_cutoff`. Built-in rule models state no cutoff.
 - **Curves.** The final booking and attribution equity and their gap (final and largest absolute), and the
-  **first-release gap** [OURS diagnostic]: the attribution equity minus the equity of the same positions (as
-  booked at each close) earning the latest total returns (`MarketReader(root view).returns`) and the cash return.
-  It is near zero when nothing was revised; first releases later corrected, costs, the financing spread, borrow,
-  delistings and late entries show in it. `equity.parquet` carries the curve (`first_release`).
+  **first-release gap** [OURS diagnostic]: the attribution equity minus the equity of the same positions earning
+  the latest total returns (`MarketReader(root view).returns`) and the cash return. The positions are keyed by
+  mark session: an entity's value at the mark of session s, after the fills priced at s (a correction of that
+  mark or a delisting at s updates it), held until its next booking; the cash is the cash each close accrued on.
+  So closes known after their close instant (a lag in the price `known_at`) do not shift the positions.
+  A delisted holding's exit value, corrected while it is delisted, stands at its mark. It is near zero when
+  nothing was revised; first releases later corrected, costs, borrow, delistings, late entries and the
+  financing spread show in it (the spread is the part of the `financing` leg above the cash rate: the whole
+  leg only without a rate). `equity.parquet` carries the curve (`first_release`).
 - **Diagnostics.** The run's counters, the measure cache's hits and misses, the age of the newest price the model
   read at each decision (min, median, max hours), the exits from the tradable universe, `corrections_booked`
   (corrections of an entity's current mark that the tracker applied, held or not; a correction of an older
@@ -562,7 +574,8 @@ run's fields and the positions booked at each close, and it builds the journal w
 `RunOptions(out_dir=DIR)` writes `RUN_FILES` into `DIR`: `journal.jsonl` first, then `equity.parquet`,
 `sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
 written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
-(`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead`, `writing`
+(`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead` (one step per rerun: three per tested
+decision, `lookahead.RERUNS_PER_CUT`), `writing`
 (one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
 (absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
 total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then
@@ -573,6 +586,98 @@ an absolute path.
 it takes 77-102 s over two measurements: the journal build 16-20 s, its check without data 10 s, the
 first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
 format is unchanged.
+
+## The search ledger
+
+Every top-level run is counted, so a correction knows how many variants were tried (`quant_lab.backtest.search`,
+schema `quant-lab/ledger/v1`).
+
+**Where.** `RunOptions.ledger` names the ledger directory; unset, `resolve_ledger` takes `QUANT_LAB_LEDGER`, then
+`~/.quant-lab/ledger/`. It is created on the first write. A run recorded in another directory than that shared
+one discloses `private_ledger`: the shared counts do not include it. `RunOptions(ledger=False)` records nothing
+and the run discloses `not_recorded`; the look-ahead reruns pass it, and so must every internal rerun (nulls,
+baselines, the benchmark run), since they read no new real result. The tests point `QUANT_LAB_LEDGER` at a
+fresh directory per test (`tests/conftest.py`; module- and session-scoped fixtures use one per session), so no
+test writes to the home directory and no test's runs change another's counts.
+
+**What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet` and `ledger.lock`.
+- A `start` entry is written before the run's first booking window: run id, sheet id and hash, `family`, the
+  hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
+  version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
+  `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
+  `stop_at` (a cut run) and `prepared`.
+- At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
+  statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
+  (`estimate`). The series file holds `date`, `attribution_return` (at the session closes, as session statistics are dated) and `statistic`, NaN where the
+  other has none; `date` is an ISO date, or an aware instant in UTC ISO form, so two decisions on one day are
+  two keys (a naive instant other than midnight is `[ledger_bad_series]`). The file and its directory are
+  synced before the entry is written. The statistic is the run's registered statistic series
+  (`res.statistic`, see [the registered statistic](#the-registered-statistic)); a run without one (cut by
+  `stop_after` or `stop_at`, or run with `statistic=False`) stores its per-session excess return at the session
+  closes, under quantity `excess_return`. Internal reruns (look-ahead, benchmark) pass `ledger=False` and
+  `statistic=False`: they record nothing and carry no statistic.
+- A run that raises writes a `fail` entry with the error's code (or its type name). A run killed between its
+  start and its end keeps its start alone; it still counts as a run and as an independent variant.
+- No entry names an absolute path or a host.
+
+**Integrity.**
+- Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
+  waiting at most 30 s while another process holds it (`[ledger_locked]`). Any other lock failure is
+  `[ledger_lock_unsupported]` at once. The ledger needs a filesystem whose locks work across every process
+  that writes to it: a local disk. On NFS mounted with `nolock`, locks are local to each client, so two hosts
+  writing to one ledger are not serialised and can break the chain; give each host its own ledger, or use a
+  mount with working locks.
+- Entries are hash-chained as the journal is: `hash` is the sha256 of the entry's canonical JSON without
+  `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first). Deleting the ledger cannot be
+  prevented; editing an entry breaks the chain. A full rewrite (entries removed and every hash recomputed) is
+  caught only against a hash kept elsewhere: `check_ledger(path, expect_hash=<a result's prefix_hash>)`.
+- A crash inside a write leaves a partial last line: readers ignore it, `check_ledger` reports it, and the next
+  write moves it aside to `entries.partial-<instant>` before appending (the entry never completed, so its run
+  counts as killed). A last line that is a whole entry continuing the chain but lacks its newline is not a
+  crash; the next write refuses it (`[ledger_partial_line_valid]`) rather than delete it. An unreadable line
+  before the last is `[ledger_corrupt]`.
+- `check_ledger(path, expect_hash=None)` returns `ok`, `chain` (readable lines, hashes, links, completions and
+  failures after an open start, one start per run), `series_hashes` (every completed run's file present with
+  its sha256), `orphan_series` (series files that no entry accounts for: neither completed nor of a run still
+  open, the trace of removed entries), `expect_found`, `n_entries`, `first_at` and `detail`. It reads the lines
+  under the lock and hashes the series files after releasing it.
+
+**Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: sheet hash, data fingerprint,
+model code version and replay hash. A rerun of the same sheet on the same data and code adds a run, not a
+variant; the same sheet on other data, with changed model code, or replaying other predictions is another trial
+(a recorded replay also discloses `replayed_run_recorded`). The sheet hash covers `hypothesis` and
+`evaluation`, so an edit of the evaluation alone (null draws, baselines) makes a new variant: N can only grow.
+`search_counts` gives the runs and variants of the whole ledger and of the sheet's `family` (the whole ledger
+when the sheet names none; both counts are printed, so renaming hides nothing), the family's runs killed or
+failed (runs still in flight when the entries were read count there too), and the first entry's date.
+
+**The run's prefix.** `ledger_prefix(entries, run_id)` is the ledger up to and including the run's completion
+entry; every count and trial set of a run is computed on it, so its numbers do not move when later runs are
+recorded. A run started earlier and still running at that point counts there as killed. The completion entry's
+hash is `BacktestResult.ledger["prefix_hash"]`.
+
+**Effective trials.** `effective_trials(entries, sheet, current_run_id=, path=)` first verifies the prefix's hash
+chain (`[ledger_chain_broken]`). Within the family it takes, for each variant, its latest completed uncut run in
+the prefix (a cut run stands for its variant only when the variant has no uncut one); a variant without a
+completion counts as independent (`no_series`). A variant is comparable when the quantity of its stored series
+(no hypothesis: `excess_return`), its benchmark, currency and frequency, read from its chained completion entry,
+equal the run's; otherwise it counts as independent, by reason (`not_comparable`).
+- `trial_sharpe_var` is the ddof = 1 variance of every comparable variant's non-annualised statistic Sharpe,
+  read from its chained entry (None below 2): deleting series files does not shrink it.
+- ρ̄ is the mean pairwise-complete Pearson correlation of the comparable statistic series whose file checks
+  against its sha256 (else `series_missing` or `series_hash`), over pairs with at least `COMMON_DATES_MIN` (252)
+  common dates, 0 when no pair qualifies, clipped to [0, 1] after the mean (`rho_clipped`). It is one set of
+  masked matrix products on the dates × variants grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates on
+  4 cores the products take about 9 s and `effective_trials` about 19 s (chain check included), reading and checking the 5,000
+  series files included.
+- N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N the variants of the family and N_M (`n_measured`) those in at least
+  one qualifying pair: a variant no pair measured counts as independent and does not inherit ρ̄.
+  `n_eff_unreliable` when the comparable variants exceed the run's observation count.
+
+The correlation uses the statistic series, not the returns: two alpha variants that share a beta have
+correlated returns but uncorrelated residuals, and count as two. **ρ̄ is usually 0 for per-decision series.** An
+IC per weekly or monthly decision reaches 252 common dates only after about 5 or 21 years, so most such pairs
+do not qualify and every variant counts as independent. This is conservative: N_eff is then N.
 
 ## Command line
 
@@ -587,15 +692,31 @@ absolute path.
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `warnings` and `disclosures` (codes). `--no-lookahead` skips the look-ahead test (the result discloses
   `lookahead_not_run`); without it the sheet's `evaluation.lookahead_check` decides.
+  A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
+  the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
+  earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
+  directory only when the directory holds no run file or a readable quant-lab `status.json`; run files without
+  one (files the run did not write) are `[bad_out_dir]` and nothing is removed. An error before the run starts
+  (a bad sheet, missing data) with the run directory known (`--out`, or the default once the sheet loads)
+  writes a `failed` status (phase `decisions`, `0` of `0`, the coded error) and removes them too, under the
+  same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
+  one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
+  `[bad_out_dir]` before anything is written.
 - `quant-lab backtest status DIR` prints `status.json` as written (`state` `running`, `completed` or
   `failed`; `phase`, `done`, `total`, `error`, `updated_at`). An MCP launches `run` in the background and
   polls it.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
-  with `--with-data` (`[usage]` otherwise).
+  with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
+  running, or one that failed) is `[run_not_completed]`, from `check_journal` too; a directory without a
+  status (files written by `write_run_files` alone) is checked; a `status.json` without a known `state` and
+  `phase`, or a dangling link, is `[bad_status]`. The check also binds the other files: `sheet_bound` and
+  `equity_bound` fail on a directory that mixes two runs' files.
 
 **Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
-`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); or, after
+`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); absolute
+paths are replaced by `<path>` on every stderr line of a backtest command, the coded line included. An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
+scrubbed. Or, after
 writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
 written journal that does not check (`[journal_check_failed]`); or a journal check that fails
 (`[journal_check_failed]`; a journal with an unreadable line, cut or edited, fails the check `readable`). A
@@ -626,6 +747,12 @@ used by the backtest commands.
 | failed look-ahead test | the run directory is written, then exit 1 with `[lookahead_failed]` (a refusal) | `cli` | [OURS] |
 | vacuous look-ahead test | exit 0 with a `[lookahead_vacuous]` warning on stderr; the result discloses `lookahead_vacuous` | `cli.VACUOUS_LOOKAHEAD_EXIT` | [OURS] |
 | unreadable journal line | a failed check named `readable` (exit 1, `[journal_check_failed]`), not an error | `cli.UNREADABLE_CHECK` | [OURS] |
+| an error before the run starts | with the run directory known, its earlier run files are removed and a `failed` status is written; a bad sheet without `--out` writes nothing | `cli` | [OURS] |
+| an earlier run's files in the run directory | removed when a run starts there (`jobs.clear_run_files`) | `run_backtest` | [OURS] |
+| run lock | `.run.lock` in the run directory, `flock` (released by the system when the process ends), removed after the run; without `fcntl`, a file created exclusively (a lock left by a killed process is removed by hand); a second run is `[run_in_progress]` | `jobs.run_lock`, `jobs.LOCK_FILE` | [OURS] |
+| clearing a run directory | only with no run file in it, or a readable quant-lab `status.json`; else `[bad_out_dir]`, nothing removed; an input sheet among the run files is `[bad_out_dir]` | `jobs.check_clearable`, `cli` | [OURS] |
+| a run directory whose status is not `completed` | `[run_not_completed]` in `check_journal` and `journal check`; no status file is accepted | `jobs.require_completed` | [OURS] |
+| unexpected exception in `backtest run` | `[run_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
 | paths in CLI output | a run directory relative to the sheet's folder when inside it, else its name | `cli` | [OURS] |
 | journal entity listing | ≤ 500 | `journal.ENTITY_LISTING_MAX` | spec |
 | prediction names listed | top and bottom 5 (the v1 field names `top5`, `bottom5` carry it) | `journal.TOP_N` | spec |
@@ -636,7 +763,7 @@ used by the backtest commands.
 | check with data on other data | refused (`[data_mismatch]`): the catalog the sheet builds must carry the run's data fingerprint | `journal.check_journal` | [OURS] |
 | unfilled orders re-derived | an `unfilled` or `end_of_run` cancellation fails when the reference fills the order at or before it | `journal.check_journal` | [OURS] |
 | reference staleness | at least `stale_sessions` sessions strictly between the mark known at a close and that close's session | `reference.ReferencePath.stale_closes` | `stale_sessions` from the sheet; the open interval [OURS], as the engine's register row |
-| reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, for a late decision's first tradable session | `reference.SESSION_MARGIN_DAYS` | [OURS] |
+| reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, up to the calendar's last session, for a late decision's first tradable session (still missing: `[calendar_out_of_range]`) | `reference.SESSION_MARGIN_DAYS` | [OURS] |
 | delisting legs re-derived | within `1e-10` times the sum of the absolute exit, correction and reversal terms | `journal.check_journal` | [OURS] |
 | null last hash | binds an empty journal only (the genesis) | `journal.check_journal` | [OURS] |
 | reference re-base detection | the median of one instant's ratios; at least `rebase_min_sessions` ratios within `rebase_tolerance` of it, the median off 1 by more | `reference.ReferencePath` | thresholds from the spec; the median rule [OURS] |
@@ -708,8 +835,22 @@ used by the backtest commands.
 | most orders cancelled | warned when `unfilled_orders / orders_placed > 0.5` | `result.CANCELLED_WARN_SHARE` | [OURS] |
 | card split sides | before: sessions on or before the cutoff; after: sessions after it (as phase 1's encoder split) | `result.build_strategy_result` | [OURS] |
 | card split cutoff for a model without one | the encoder of `measure_params.vector_source`, its training cutoff else its release date | `result._card_cutoff` | spec (the encoder's effective cutoff); the lookup [OURS] |
-| first-release gap | the booked positions at each close earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
+| first-release gap | the booked positions at each mark session earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
 | plain box wording | "indication, not a test" and the list of what the run does not show | `result.EXPLORATORY_ANSWER`, `result.DOES_NOT_SHOW` | the answer from the spec; the list [OURS] |
 | status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
 | status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
 | `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |
+| search ledger | `~/.quant-lab/ledger/`, after `RunOptions.ledger` and `QUANT_LAB_LEDGER`; the family is the whole ledger | `search.resolve_ledger` | spec |
+| ledger lock | exclusive, `fcntl.flock` (POSIX) or `msvcrt.locking` (Windows), 30 s timeout (`[ledger_locked]`), polled every 10 ms | `search.LOCK_TIMEOUT_S`, `search.LOCK_POLL_S` | [OURS] |
+| ledger chain | entries hash-chained as the journal; a partial last line ignored, then removed by the next write | `search` | [OURS] |
+| ρ̄ pairs | at least 252 common dates, clipped to [0, 1]; 0 without a pair | `search.COMMON_DATES_MIN` | spec |
+| quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
+| stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
+| a variant | a distinct sheet hash, data fingerprint, model code version and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
+| a variant's series | its latest completed uncut run; a cut run only when it has no uncut one | `search.effective_trials` | [OURS] |
+| N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
+| trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |
+| lock failure other than held | `[ledger_lock_unsupported]` at once (a local disk is needed; NFS `nolock` locks per client) | `search._try_lock` | [OURS] |
+| interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
+| private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
+| `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |

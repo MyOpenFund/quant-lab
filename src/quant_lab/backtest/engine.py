@@ -19,13 +19,16 @@ identity is checked at every session close and at every decision.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -38,6 +41,7 @@ from quant_lab.backtest.instruments import (
     FirstMark,
     InstrumentBook,
     MarkBatch,
+    MarkCorrection,
     MarkTracker,
     NewMark,
 )
@@ -48,13 +52,14 @@ from quant_lab.backtest.models import (
     Prediction,
     build_model,
     make_context,
+    model_code_version,
     validate_prediction,
 )
 from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.schedule import decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
-from quant_lab.data.snapshot import _collect, _snapshot_id
+from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
@@ -125,10 +130,14 @@ class RunOptions:
     gives the run a fresh ``MeasureCache`` on its data fingerprint, unless ``inputs.cache`` holds one (it must
     carry that fingerprint); off, no cache is used and the run discloses ``measure_cache_off``. ``out_dir`` writes
     the run directory (``jobs.RUN_FILES``) and its status through the run's phases (see ``quant_lab.backtest.jobs``);
-    ``progress(done, total)`` is called after each decision. ``statistic`` (on by default) gives a complete run
-    its registered statistic series (``BacktestResult.statistic``) and, when the sheet declares a benchmark, the
-    benchmark run (``BacktestResult.benchmark``), after the look-ahead test; internal reruns (benchmark, nulls,
-    baselines) pass ``False``, and a run cut by ``stop_after`` or ``stop_at`` has neither."""
+    ``progress(done, total)`` is called after each decision. ``ledger`` is the search ledger the run is recorded
+    in (see ``quant_lab.backtest.search``): ``None`` resolves it (``QUANT_LAB_LEDGER``, then
+    ``~/.quant-lab/ledger/``), a path names it, ``False`` records nothing and discloses ``not_recorded``.
+    ``statistic`` (on by default) gives a complete run its registered statistic series
+    (``BacktestResult.statistic``, the series the ledger stores) and, when the sheet declares a benchmark, the
+    benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
+    ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
+    ``ledger=False`` and ``statistic=False``."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -140,6 +149,7 @@ class RunOptions:
     stop_at: datetime | None = None
     progress: Callable[[int, int], None] | None = None
     statistic: bool = True
+    ledger: str | Path | None | Literal[False] = None
 
 
 @dataclass
@@ -166,6 +176,9 @@ class BacktestResult:
     result_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     statistic: Any = None  # a StatisticSeries (inference.statistic_series), on complete top-level runs
     benchmark: BacktestResult | None = field(default=None, repr=False)  # the benchmark run, when declared
+    ledger: dict[str, Any] = field(
+        default_factory=lambda: {"run_id": None, "recorded": False, "prefix_hash": None}
+    )
 
     @cached_property
     def journal(self) -> list[JournalLine]:
@@ -178,8 +191,8 @@ class BacktestResult:
     @cached_property
     def result(self):
         """The exploratory ``StrategyResult`` (``quant-lab/backtest-result/v1``), built on first access from the
-        run's fields and ``result_inputs`` (the sheet, catalog, root view, model and booked positions per
-        close), so a rerun that never reads it does not build the journal it binds. Its ``journal.last_hash``
+        run's fields and ``result_inputs`` (the sheet, catalog, root view, model and booked positions per mark
+        session), so a rerun that never reads it does not build the journal it binds. Its ``journal.last_hash``
         is the last hash of ``journal``."""
         from quant_lab.backtest.result import build_strategy_result
 
@@ -192,10 +205,21 @@ class BacktestResult:
 
         return first_release_curve(self)
 
+    @cached_property
+    def equity_parquet(self) -> bytes:
+        """``result_equity()`` as the bytes of ``equity.parquet`` (``result.curves.equity_sha256`` binds them)."""
+        buf = io.BytesIO()
+        self.result_equity().to_parquet(buf, index=False)
+        return buf.getvalue()
+
     def result_equity(self) -> pd.DataFrame:
-        """The equity frame with the first-release curve (``first_release``), as ``equity.parquet`` holds it."""
+        """The equity frame with the first-release curve (``first_release``), as ``equity.parquet`` holds it (NaN
+        where the curve cannot be built: the result discloses ``first_release_gap_unavailable``)."""
         df = self.equity.copy()
-        fr = self.first_release
+        try:
+            fr = self.first_release
+        except QuantLabError:
+            fr = np.full(len(df), np.nan)
         df["first_release"] = fr if fr is not None else np.zeros(len(df))
         return df
 
@@ -279,19 +303,26 @@ def _stream(
 
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
     """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
-    directory's status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that
-    raises writes ``failed`` with the error, then raises."""
+    writes its ``running`` status, then removes the other run files an earlier run left there (``RUN_FILES``);
+    the status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
+    the error (when the status can still be written), then raises. The run holds the directory's lock
+    (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
+    holds run files without a quant-lab status, is ``[bad_out_dir]``. The run is recorded in the search ledger (``RunOptions.ledger``): a start entry
+    before its first booking window, then a completion with its stored series, or a failure entry when it
+    raises."""
     opts = options or RunOptions()
     if opts.out_dir is None:
-        return _run(sheet, catalog, opts)
-    from quant_lab.backtest.jobs import write_run_files, write_status
+        return _recorded_run(sheet, catalog, opts)
+    from quant_lab.backtest import jobs
 
     out = Path(opts.out_dir)
+    if os.path.lexists(out) and not out.is_dir():
+        raise QuantLabError("bad_out_dir", f"the run directory {out.name!r} is a file: give a directory")
     total = len(decision_schedule(sheet))
     where = {"phase": "decisions", "done": 0, "total": total}
 
     def status(state: str = "running", error: str | None = None) -> None:
-        write_status(out, state, where["phase"], where["done"], where["total"], error)
+        jobs.write_status(out, state, where["phase"], where["done"], where["total"], error)
 
     def phase(name: str, done: int, n: int) -> None:
         where.update(phase=name, done=done, total=n)
@@ -305,20 +336,88 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             user_progress(done, n)
 
     try:
-        phase("decisions", 0, total)
-        res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
-        phase("writing", 0, 4)
-        write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
-        phase("done", 1, 1)
-        status("completed")
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise QuantLabError(
+            "bad_out_dir", f"cannot make the run directory {out.name!r}: {type(e).__name__}"
+        ) from None
+    with jobs.run_lock(out):
+        jobs.check_clearable(out)
+        try:
+            phase("decisions", 0, total)  # the running status first, then the earlier run's other files go
+            jobs.clear_run_files(out, keep=(jobs.STATUS_FILE,))
+            res = _recorded_run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+            phase("writing", 0, 4)
+            jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
+            phase("done", 1, 1)
+            status("completed")
+        except BaseException as e:
+            with contextlib.suppress(Exception):  # the run's error, not the status's, is the one raised
+                status("failed", f"{type(e).__name__}: {e}")
+            raise
+    return res
+
+
+def _recorded_run(
+    sheet, catalog, opts: RunOptions, on_phase: Callable[[str, int, int], None] | None = None
+) -> BacktestResult:
+    """``_run`` with its search-ledger entries (see ``RunOptions.ledger``)."""
+    if opts.ledger is False:
+        res = _run(sheet, catalog, opts, on_phase)
+        res.disclosures.append(
+            Disclosure("not_recorded", "the run was not recorded in the search ledger (RunOptions.ledger=False): "
+                       "the search counts do not include it")
+        )  # fmt: skip
+        return res
+    from quant_lab.backtest.search import SearchLedger, ledger_statistic, replay_hash, resolve_ledger
+
+    book = SearchLedger(opts.ledger)
+    run_id: list[str] = []
+    replayed = replay_hash(opts.replay)
+
+    def on_start(fingerprint: str, mdl) -> None:
+        run_id.append(
+            book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl),
+                       replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
+                       prepared=opts.prepared is not None)
+        )  # fmt: skip
+
+    try:
+        res = _run(sheet, catalog, opts, on_phase, on_start=on_start)
+        # keyed at the session closes, as the session statistic series are dated, so one row holds both
+        cal = res.result_inputs["calendar"]
+        returns = pd.Series(
+            res.equity["attribution_return"].to_numpy(dtype=float),
+            index=[cal.close_utc(x) for x in res.equity["session"]],
+        )
+        done = book.complete(run_id[0], returns=returns, statistic=ledger_statistic(res))
     except BaseException as e:
-        status("failed", f"{type(e).__name__}: {e}")
+        if run_id:
+            # never mask the run's error: if the failure entry cannot be written, the start counts as killed
+            with contextlib.suppress(Exception):
+                book.fail(run_id[0], getattr(e, "code", None) or type(e).__name__)
         raise
+    res.ledger = {"run_id": run_id[0], "recorded": True, "prefix_hash": done.hash}
+    if replayed is not None:
+        res.disclosures.append(
+            Disclosure("replayed_run_recorded", "a replayed run was recorded in the search ledger: replaying "
+                       "other predictions is another trial (a variant of its own); internal reruns pass "
+                       "RunOptions(ledger=False)")
+        )  # fmt: skip
+    if opts.ledger is not None and book.path.resolve() != resolve_ledger().resolve():
+        res.disclosures.append(
+            Disclosure("private_ledger", "the run was recorded in a ledger of its own (RunOptions.ledger), not "
+                       "the shared one: the shared counts do not include it")
+        )  # fmt: skip
     return res
 
 
 def _run(
-    sheet, catalog, opts: RunOptions, on_phase: Callable[[str, int, int], None] | None = None
+    sheet,
+    catalog,
+    opts: RunOptions,
+    on_phase: Callable[[str, int, int], None] | None = None,
+    on_start: Callable[[str, Any], None] | None = None,
 ) -> BacktestResult:
     decisions = decision_schedule(sheet)
     if opts.stop_at is not None:
@@ -342,8 +441,8 @@ def _run(
         root_at = sheet.period.as_of
     root = PointInTimeView(catalog, root_at)
     book = InstrumentBook.from_sheet(sheet)
-    snapshot_inputs = _collect(catalog)
-    fingerprint = _snapshot_id(snapshot_inputs)
+    snapshot_inputs = collect_inputs(catalog)
+    fingerprint = inputs_snapshot_id(snapshot_inputs)
     bhash = booking_hash(sheet)
     prepared = opts.prepared
     if prepared is not None and (prepared.data_fingerprint != fingerprint or prepared.booking_hash != bhash):
@@ -398,8 +497,10 @@ def _run(
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
     system_tables, price_tables = _table_sets(sheet, catalog)
     exposures: list[tuple[date, float, float]] = []
-    close_values: list[tuple[np.ndarray, np.ndarray]] = []  # per close, the codes held and their values
-    close_equity: list[float] = []
+    # positions by mark session: (sessions, codes, values) after each booking that set an entity's value at a
+    # session (its mark and the fills priced at it, a correction of it, a delisting), in booking order
+    mark_values: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    accrual_cash: list[float] = []  # per close, the cash the close's accrual earned on
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
     interval_trades: list = []
@@ -416,6 +517,31 @@ def _run(
         if tr is not None:
             interval_trades.append(tr)
 
+    last_val = np.zeros(0)  # by code: the last value recorded (0 before any record)
+    last_day = np.zeros(0, dtype="datetime64[D]")  # by code: the session of that record
+
+    def keep(codes: np.ndarray, days: np.ndarray, vals: np.ndarray) -> np.ndarray:
+        """The records that change the carried value: a value other than the entity's last recorded one, or a
+        session before that record's (an entity never held, or held flat, adds nothing)."""
+        nonlocal last_val, last_day
+        n = len(ledger.entities)
+        if len(last_val) < n:
+            grow = n - len(last_val)
+            last_val = np.concatenate([last_val, np.zeros(grow)])
+            last_day = np.concatenate([last_day, np.full(grow, np.datetime64("1970-01-01", "D"))])
+        out = (vals != last_val[codes]) | (days < last_day[codes])
+        last_val[codes[out]] = vals[out]
+        last_day[codes[out]] = days[out]
+        return out
+
+    def record(entity: str, session: date, value: float | None = None) -> None:
+        i = ledger.code(entity)
+        v = np.array([ledger.values()[i] if value is None else value])
+        codes = np.array([i], dtype=np.intp)
+        days = np.array([session], dtype="datetime64[D]")
+        if keep(codes, days, v)[0]:
+            mark_values.append((days, codes, v))
+
     def book_stream(items) -> None:
         for it in items:
             kind = type(it)
@@ -430,10 +556,19 @@ def _run(
                         where = it.index
                         for j in sorted(where[e] for e in pend if e in where):
                             fill(it.event(j))
+                codes_ = np.fromiter(
+                    map(ledger.codes().__getitem__, it.entities), dtype=np.intp, count=len(it)
+                )
+                vals = ledger.values()[codes_]
+                days = np.array(it.unique_sessions, dtype="datetime64[D]")[it.session_inverse]
+                sel = keep(codes_, days, vals)
+                if sel.any():
+                    mark_values.append((days[sel], codes_[sel], vals[sel]))
             elif kind is CloseInstant:
                 prev = last_accrued[0]
                 days = (it.session - prev).days if prev is not None else 0
                 r = it.rate
+                accrual_cash.append(ledger.cash)
                 ledger.accrue(it.session, it.at, days, r)
                 last_accrued[0] = it.session
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
@@ -444,6 +579,7 @@ def _run(
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
                         ledger.delist(names[i], it.at, it.session, policy)
+                        record(names[i], it.session)
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
                         if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
@@ -452,16 +588,15 @@ def _run(
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()
                 exposures.append((it.session, gross, net))
-                vals = ledger.values()
-                held = np.flatnonzero(vals)
-                close_values.append((held, vals[held]))
-                close_equity.append(ledger.equity)
             else:
                 ledger.apply(it)
                 if kind is NewMark or kind is FirstMark:
                     newest_mark[0] = it.known_at
                 if kind is NewMark:
                     fill(it)
+                    record(it.entity, it.session)
+                elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
+                    record(it.entity, it.session, ledger.exit_value(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []
@@ -484,6 +619,8 @@ def _run(
         tracker_counts.update(dict(window_counts[-1]))
         return items
 
+    if on_start is not None:  # the search ledger's start entry, before the first booking window
+        on_start(fingerprint, mdl)
     prev_t: datetime | None = None
     n = len(decisions_run)
     for d in decisions_run:
@@ -652,19 +789,16 @@ def _run(
     )  # fmt: skip
     res.result_inputs = {
         "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
-        "snapshot_inputs": tuple(snapshot_inputs), "close_values": close_values, "close_equity": close_equity,
+        "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
         "names": ledger.entities, "initial_equity": sheet.cash.initial_equity,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it
         from quant_lab.backtest.lookahead import lookahead_test
 
-        if on_phase is not None:
-            on_phase("lookahead", 0, 1)
+        on_step = None if on_phase is None else partial(on_phase, "lookahead")
         res.lookahead = lookahead_test(
-            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache
+            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache, progress=on_step
         )
-        if on_phase is not None:
-            on_phase("lookahead", 1, 1)
         if res.lookahead.status in ("failed", "vacuous"):
             res.disclosures.append(Disclosure(f"lookahead_{res.lookahead.status}", res.lookahead.box_text(),
                                               len(res.lookahead.tested)))  # fmt: skip

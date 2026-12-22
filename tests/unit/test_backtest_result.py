@@ -14,7 +14,7 @@ from backtest_world import World, close_at
 from quant_lab.backtest import jobs
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
-from quant_lab.backtest.journal import read_journal
+from quant_lab.backtest.journal import check_journal, read_journal
 from quant_lab.backtest.models import ModelCard, ModelInfo, Prediction, model
 from quant_lab.backtest.result import (
     CANCELLED_WARN_SHARE,
@@ -146,12 +146,31 @@ def test_card_split_on_encoder_cutoff(
     assert r.encoders and r.encoders[0]["effective_cutoff"] == "2023-05-01"
 
 
+def test_card_split_on_an_encoder_training_cutoff(tmp_path_factory):
+    data = panel_data(tmp_path_factory.mktemp("panel_tc"))
+    cat = panel_catalog(data)
+    vec = cat.get("vec")
+    vec.encoder = dataclasses.replace(
+        CARD, release_date=date(2023, 6, 1), training_cutoff=date(2023, 5, 1), cutoff_source="the card"
+    )
+    vec._set = dataclasses.replace(vec._set, card=vec.encoder)
+    params = {
+        **TERMS,
+        "measure": "novelty.embedding",
+        "measure_params": {"part": "text", "vector_source": "vec"},
+    }
+    r = run_backtest(text_sheet(params), cat).result
+    assert r.card_split.cutoff == "2023-05-01" and r.card_split.basis == "encoder_training_cutoff"
+
+
 def test_card_split_on_a_model_card_cutoff():
     w = flat_world()
     r = run_backtest(dated(w, "test_dated_mid"), w.catalog()).result
     s = r.card_split
     assert s.basis == "model_training_cutoff" and s.cutoff == "2024-02-15"
     assert s.before.n + s.after.n == len(DAYS) and s.before.n > 0 and s.after.n > 0
+    assert CAL.is_session(date(2024, 2, 15))  # the cutoff session itself is on the before side
+    assert s.before.n == sum(d <= date(2024, 2, 15) for d in DAYS)
     assert "card_split_one_sided" not in codes(r.disclosures)
 
 
@@ -169,6 +188,40 @@ def test_a_cutoff_outside_the_period_leaves_one_side_empty_and_says_so(name, emp
 def test_no_cutoff_gives_no_card_split_and_discloses_it(base):
     _, res = base
     assert res.result.card_split is None and "no_card_cutoff" in codes(res.result.disclosures)
+
+
+def test_cancelled_warning_follows_its_share(monkeypatch):
+    from quant_lab.backtest import result as result_mod
+
+    late = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for d in CAL.sessions_in_range(date(2023, 11, 1), DAYS[-1]):
+        for e in ("A", "B"):
+            late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
+    s = constant_sheet(
+        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+    )
+    res = run_backtest(s, late.catalog())
+    share = res.counters["unfilled_orders"] / res.counters["orders_placed"]
+    monkeypatch.setattr(result_mod, "CANCELLED_WARN_SHARE", share)  # more than the share warns, not equal
+    assert "most_orders_cancelled" not in codes(result_mod.build_strategy_result(res).warnings)
+    monkeypatch.setattr(result_mod, "CANCELLED_WARN_SHARE", share - 1e-9)
+    assert "most_orders_cancelled" in codes(result_mod.build_strategy_result(res).warnings)
+
+
+def test_diagnostics_count_universe_exits_and_price_ages():
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
+    mom = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 5, "skip": 0}}}
+    dg = run_backtest(constant_sheet(w, signal=mom), w.catalog()).result.diagnostics
+    assert dg.universe_exits == 1  # B leaves the tradable universe once its prices go stale
+    a = dg.newest_price_age_hours
+    assert a.min is not None and 0.0 <= a.min <= a.median <= a.max <= 24.0 * 4
+
+
+def test_the_plain_box_says_when_the_lookahead_test_was_not_run(base, run_dir):
+    line = "whether the model reads ahead: the look-ahead test was not run"
+    assert line in base[1].result.plain.what_it_does_not_show
+    assert line not in run_dir[2].result.plain.what_it_does_not_show
 
 
 def test_disclosures():
@@ -254,6 +307,93 @@ def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
     assert fixed.booking_final == pytest.approx(fixed.attribution_final)
 
 
+@pytest.mark.parametrize("lag", [0, 1])
+def test_first_release_gap_is_zero_when_closes_are_known_after_the_close(lag):
+    # closes known an hour after the close instant: the positions are those at each session's mark, not
+    # those at the close instant (which still hold the previous session's fills)
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, e in enumerate(("A", "B")):
+        p = 100.0
+        for k, d in enumerate(DAYS):
+            p *= (1.001 + 0.002 * i * (-1) ** k) if k else 1.0
+            w.price(e, d, p, known=close_at(d) + timedelta(hours=lag))
+    res = run_backtest(constant_sheet(w), w.catalog())
+    gap = res.result.curves.first_release_gap
+    # what remains is the financing spread (here the whole financing leg: the sheet has no cash rate) on the
+    # negative cash of fills at a later price than sized
+    financing = sum(rec.cash_legs["financing"] for rec in res.intervals)
+    assert gap.final == pytest.approx(financing, rel=1e-6, abs=1e-14)
+    assert gap.max_abs == pytest.approx(abs(financing), rel=1e-6, abs=1e-14)
+
+
+def test_first_release_gap_unavailable_names_no_absolute_path(monkeypatch):
+    from quant_lab.backtest import result as result_mod
+
+    def broken(res):
+        raise QuantLabError("no_returns", "cannot read /home/someone/data/close.csv")
+
+    monkeypatch.setattr(result_mod, "first_release_curve", broken)
+    w = flat_world()
+    r = run_backtest(constant_sheet(w), w.catalog()).result
+    note = next(d for d in r.disclosures if d.code == "first_release_gap_unavailable")
+    assert note.message == "[no_returns] cannot read <path>"
+    assert r.curves.first_release_gap is None
+
+
+@model
+class _Wave:
+    """Long-short scores that change with the decision date."""
+
+    info = ModelInfo("test_wave", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return ""
+
+    def predict(self, ctx):
+        import math
+
+        k = ctx.at.toordinal() // 7
+        return Prediction({e: math.sin(1.7 * (i + 1) * (k + 1)) for i, e in enumerate(sorted(ctx.universe))})
+
+
+def test_first_release_gap_is_zero_when_a_delisted_holdings_stale_mark_is_corrected():
+    """B stops printing after 2024-02-01 and is delisted while held; its 2/1 close is corrected (+10 %) while it is
+    delisted, then its later closes arrive as a late backfill. With no spread and no borrow, the gap is zero."""
+    import numpy as np
+
+    pre = CAL.sessions_in_range(date(2023, 11, 1), date(2023, 12, 29))
+    ents = ("A", "B", "C", "D")
+    w = World(ents, start=DAYS[0], end=DAYS[-1])
+    rng = np.random.default_rng(3)
+    stop, backfill = date(2024, 2, 1), close_at(date(2024, 2, 20)) + timedelta(hours=3)
+    for e in ents:
+        p = 100.0
+        for d in pre + DAYS:
+            p *= float(np.exp(rng.normal(0.0005, 0.02)))
+            if e == "B" and d == stop:
+                w.price(e, d, p, known=close_at(d) + timedelta(hours=1))
+                w.price(e, d, p * 1.1, known=close_at(date(2024, 2, 14)))  # corrected while delisted
+            elif e == "B" and d > stop:
+                w.price(e, d, p * 1.1, known=max(close_at(d) + timedelta(hours=1), backfill))
+            else:
+                w.price(e, d, p, known=close_at(d) + timedelta(hours=1))
+    for d in (pre + DAYS)[::5]:
+        w.rate(d, 5.0)
+    s = constant_sheet(
+        w,
+        signal={"model": {"name": "test_wave", "version": "1", "params": {}}},
+        portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}},
+        cash={"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}, "short_borrow_bp": 0,
+              "financing_spread_bp": 0},
+    )  # fmt: skip
+    res = run_backtest(s, w.catalog())
+    assert res.counters["delistings"] == 1
+    assert res.result.curves.first_release_gap.final == pytest.approx(0.0, abs=1e-12)
+
+
 # --- the run directory ------------------------------------------------------------------------------------
 
 
@@ -324,6 +464,178 @@ def test_a_failed_run_writes_a_failed_status(tmp_path):
     assert str(tmp_path) not in (tmp_path / "run" / "status.json").read_text()
 
 
+def test_a_failed_run_into_a_completed_run_dir_removes_the_old_files(tmp_path):
+    w = flat_world()
+    out = tmp_path / "run"
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+    assert check_journal(out).ok
+    s = constant_sheet(w, signal={"model": {"name": "test_raises", "version": "1", "params": {}}})
+    with pytest.raises(RuntimeError):
+        run_backtest(s, w.catalog(), options=RunOptions(out_dir=out))
+    assert sorted(p.name for p in out.iterdir()) == ["status.json"]  # the old run's files are gone
+    assert read_status(out)["state"] == "failed"
+    with pytest.raises(QuantLabError, match="run_not_completed"):
+        check_journal(out)
+
+
+def test_journal_check_refuses_a_run_dir_whose_status_is_not_completed(run_dir, tmp_path):
+    import shutil
+
+    copy = tmp_path / "run"
+    shutil.copytree(run_dir[1], copy)
+    for state in ("running", "failed"):
+        write_status(copy, state, "writing", 1, 4, None)
+        with pytest.raises(QuantLabError, match=rf"run_not_completed.*{state}"):
+            check_journal(copy)
+    write_status(copy, "completed", "done", 1, 1, None)
+    assert check_journal(copy).ok
+
+
+def test_out_dir_on_a_file_is_a_coded_error(tmp_path):
+    w = flat_world()
+    f = tmp_path / "file"
+    f.write_text("x", encoding="utf-8")
+    with pytest.raises(QuantLabError, match="bad_out_dir"):
+        run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=f))
+    assert f.read_text(encoding="utf-8") == "x"
+
+
+def test_out_dir_under_a_file_or_on_a_dangling_link_is_a_coded_error(tmp_path):
+    w = flat_world()
+    f = tmp_path / "file"
+    f.write_text("x", encoding="utf-8")
+    os.symlink(tmp_path / "nowhere", tmp_path / "dangling")
+    for out in (f / "sub", tmp_path / "dangling"):
+        with pytest.raises(QuantLabError, match="bad_out_dir"):
+            run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+
+
+def test_a_failed_status_that_cannot_be_written_keeps_the_run_error(tmp_path, monkeypatch):
+    w = flat_world()
+    s = constant_sheet(w, signal={"model": {"name": "test_raises", "version": "1", "params": {}}})
+    real = jobs.write_status
+
+    def flaky(directory, state, *a, **k):
+        if state == "failed":
+            raise OSError("disk full")
+        return real(directory, state, *a, **k)
+
+    monkeypatch.setattr(jobs, "write_status", flaky)
+    with pytest.raises(RuntimeError, match="boom"):
+        run_backtest(s, w.catalog(), options=RunOptions(out_dir=tmp_path / "run"))
+
+
+def test_a_dir_with_run_files_but_no_quant_lab_status_is_not_cleared(tmp_path):
+    w = flat_world()
+    out = tmp_path / "mine"
+    out.mkdir()
+    (out / "result.json").write_text("my own file", encoding="utf-8")
+    with pytest.raises(QuantLabError, match="bad_out_dir"):
+        run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+    assert sorted(p.name for p in out.iterdir()) == ["result.json"]
+    assert (out / "result.json").read_text(encoding="utf-8") == "my own file"
+
+
+def test_a_dir_with_other_files_only_is_run_into(tmp_path):
+    w = flat_world()
+    out = tmp_path / "notes"
+    out.mkdir()
+    (out / "notes.txt").write_text("n", encoding="utf-8")
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+    assert sorted(p.name for p in out.iterdir()) == sorted([*RUN_FILES, "notes.txt"])
+
+
+def test_the_running_status_is_written_before_old_files_are_removed(run_dir, tmp_path, monkeypatch):
+    import shutil
+
+    out = tmp_path / "run"
+    shutil.copytree(run_dir[1], out)
+    seen = []
+    real_status, real_clear = jobs.write_status, jobs.clear_run_files
+    monkeypatch.setattr(
+        jobs, "write_status", lambda d, st, *a, **k: seen.append(st) or real_status(d, st, *a, **k)
+    )
+    monkeypatch.setattr(jobs, "clear_run_files", lambda d, **k: seen.append("clear") or real_clear(d, **k))
+    w = flat_world()
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+    assert seen[:2] == ["running", "clear"]
+
+
+def test_a_second_run_into_a_locked_dir_is_refused(run_dir, tmp_path):
+    import shutil
+    import threading
+
+    out = tmp_path / "run"
+    shutil.copytree(run_dir[1], out)
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with jobs.run_lock(out):
+            held.set()
+            release.wait(30)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert held.wait(30)
+        w = flat_world()
+        with pytest.raises(QuantLabError, match="run_in_progress"):
+            run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))
+    finally:
+        release.set()
+        t.join(30)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before  # untouched, the lock file gone
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=out))  # free again
+
+
+@pytest.mark.parametrize("swap", ["sheet.yaml", "equity.parquet"])
+def test_a_mixed_run_dir_fails_the_check(tmp_path, swap):
+    import shutil
+
+    w = flat_world()
+    a, b = tmp_path / "a", tmp_path / "b"
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=a))
+    run_backtest(constant_sheet(w, portfolio={"score": {}, "long_only": True, "gross": 0.5}), w.catalog(),
+                 options=RunOptions(out_dir=b))  # fmt: skip
+    assert check_journal(b).ok
+    shutil.copy(a / swap, b / swap)
+    c = check_journal(b)
+    name = {"sheet.yaml": "sheet_bound", "equity.parquet": "equity_bound"}[swap]
+    assert not c.ok and not c.checks[name].ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"schema": STATUS_SCHEMA, "phase": "done", "done": 1, "total": 1},
+        {"schema": STATUS_SCHEMA, "state": "running", "done": 1, "total": 1},
+        {"schema": STATUS_SCHEMA, "state": "done", "phase": "done", "done": 1, "total": 1},
+    ],
+)
+def test_a_status_without_its_state_or_phase_is_bad_status(run_dir, tmp_path, body):
+    import shutil
+
+    out = tmp_path / "run"
+    shutil.copytree(run_dir[1], out)
+    (out / "status.json").write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(QuantLabError, match="bad_status"):
+        check_journal(out)
+    with pytest.raises(QuantLabError, match="bad_status"):
+        read_status(out)
+
+
+def test_a_dangling_status_link_is_bad_status(run_dir, tmp_path):
+    import shutil
+
+    out = tmp_path / "run"
+    shutil.copytree(run_dir[1], out)
+    (out / "status.json").unlink()
+    os.symlink(tmp_path / "nowhere.json", out / "status.json")
+    with pytest.raises(QuantLabError, match="bad_status"):
+        check_journal(out)
+
+
 @model
 class _Raises:
     info = ModelInfo("test_raises", "1", _NoParams, 0, 0, ())
@@ -354,6 +666,21 @@ def test_write_status_is_atomic(tmp_path, monkeypatch):
         write_status(tmp_path, "running", "decisions", 2, 10, None)
     assert read_status(tmp_path)["done"] == 1  # the old status stands
     assert [p.name for p in tmp_path.iterdir()] == ["status.json"]
+
+
+def test_status_error_names_no_absolute_path(tmp_path):
+    body = write_status(tmp_path, "failed", "decisions", 0, 1, "RuntimeError: boom in /home/someone/m.py")
+    assert body["error"] == "RuntimeError: boom in <path>" == read_status(tmp_path)["error"]
+
+
+def test_sheet_document_leaves_source_configs_out():
+    from backtest_world import sheet_dict
+    from quant_lab.backtest import parse_sheet
+    from quant_lab.backtest.jobs import sheet_document
+
+    d = sheet_document(parse_sheet(sheet_dict(mkt_path="/home/someone/data/p.csv")))
+    assert d["sources"]["mkt"] == {"kind": "files", "name": "series"}
+    assert "/home/" not in json.dumps(d)
 
 
 def test_status_refuses_a_bad_state(tmp_path):

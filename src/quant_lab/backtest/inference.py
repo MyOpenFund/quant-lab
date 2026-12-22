@@ -259,7 +259,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
         if real.data_fingerprint != catalog_fingerprint(catalog):
             raise QuantLabError("data_mismatch", "the real run was booked on other data than this catalog's")
     bs = benchmark_sheet(sheet, catalog)
-    res = run_backtest(bs, catalog, options=RunOptions(lookahead=False, statistic=False))
+    res = run_backtest(bs, catalog, options=RunOptions(lookahead=False, ledger=False, statistic=False))
     policy = sheet.universe.delisting
     if res.counters.get("delistings"):
         raise QuantLabError(

@@ -10,8 +10,8 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   field (path, code, message, fix), variant and booking hashes, decision schedule (daily, weekly with
   holiday roll, monthly first or last).
 - **Calendars** start in 1980 (was 1990), so a 40-year test from 1986 runs.
-- **Data identity.** `catalog_fingerprint` (in `quant_lab.data.snapshot`) identifies a catalog's data for
-  the journal genesis and prepared reruns; `build_sources` (in `quant_lab.study.catalog`) builds a sheet's
+- **Data identity.** `catalog_fingerprint` (in `quant_lab.data.snapshot`, with its pieces `collect_inputs`,
+  `inputs_snapshot_id` and `input_dict`) identifies a catalog's data for the journal genesis and prepared reruns; `build_sources` (in `quant_lab.study.catalog`) builds a sheet's
   or a study's sources against a base directory.
 - **Engine pieces** (`quant_lab.backtest`): instruments with raw closes plus corporate actions and a mark
   tracker (corrections, late prints, late actions and returns, re-based series refused), the point-in-time
@@ -80,8 +80,10 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   warnings (`all_decisions_skipped`, `most_orders_cancelled`) and a plain box answering "indication, not a
   test". `RunOptions.out_dir` writes `RUN_FILES` (`status.json`, `journal.jsonl`, `result.json`,
   `equity.parquet`, `sheet.yaml`) with no host or absolute path; `write_status` / `read_status` keep an atomic,
-  progress-only status (`quant-lab/backtest-status/v1`) through the phases, `failed` with the error when a run
-  raises.
+  progress-only status (`quant-lab/backtest-status/v1`) through the phases (the look-ahead phase one step per
+  rerun), `failed` with the error when a run raises. The first-release curve keys positions by mark session, so
+  closes known after their close instant leave it aligned; look-ahead failure details and the
+  `first_release_gap_unavailable` note name no absolute path.
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
   by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
   of 20 years x 500 entities takes about 5 s (was 24 s).
@@ -92,6 +94,14 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   (with `{code, message, problems}` as JSON on stderr, a sheet error's problems included), and after writing
   the outputs on a failed look-ahead test (`[lookahead_failed]`) or a journal that does not check
   (`[journal_check_failed]`, an unreadable line included); a vacuous look-ahead test exits 0 with a warning.
+  A run removes an earlier run's files from its directory first, and an error before the run starts writes a
+  `failed` status into a known run directory, so a failed run never leaves older files that still check;
+  `check_journal` and `journal check` refuse a directory whose status is not `completed`
+  (`[run_not_completed]`), and bind `sheet.yaml` and `equity.parquet` (`sheet_bound`, `equity_bound`; the
+  result carries `curves.equity_sha256`). A run holds the directory's lock (`[run_in_progress]` for a second),
+  clears only a directory with no run file or a quant-lab status, and never an input sheet that is one of its
+  run files (`[bad_out_dir]`). An unexpected exception in `run` is `[run_failed]`; every stderr line of a
+  backtest command has its paths scrubbed; `--out` on a file is `[bad_out_dir]`.
 - **Price momentum example** (`examples/price_momentum`): 30 synthetic entities on XNYS from 2015 to 2019 with
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
@@ -121,7 +131,17 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   UTC instants, with what was dropped counted; its EWC, Dimson or Amihud-Hurvich t in the registered direction
   and threshold, `not_enough_data` below 20 observations; beta and correlation to the benchmark. A complete
   top-level run carries `BacktestResult.statistic` and, when a benchmark is declared, `BacktestResult.benchmark`
-  (`RunOptions.statistic`, on by default; internal reruns pass `False`).
+  (`RunOptions.statistic`, on by default; internal reruns pass `False` with `ledger=False`; the search ledger stores this series).
+- **Search ledger** `quant-lab/ledger/v1` (`quant_lab.backtest`): every top-level `run_backtest` is recorded
+  (`RunOptions.ledger`: a path, else `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`; `False` records nothing
+  and discloses `not_recorded`) with a start entry before its first booking window, then a completion with its
+  stored attribution returns and statistic series, or a failure. Entries are hash-chained and written under an
+  exclusive lock (`[ledger_locked]` after 30 s); `check_ledger` finds an edit, a missing or changed series file
+  and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
+  `ledger_prefix` and `effective_trials` (N, comparable variants, ρ̄ of the statistic series over pairs with at
+  least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
+  A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
+  discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

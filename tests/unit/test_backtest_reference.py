@@ -299,9 +299,15 @@ def imported_backtest_modules(module: str, source: str | None = None) -> set[str
 
 
 def test_reference_is_independent():
-    assert not {"instruments", "accounting", "execution", "engine"} & imported_backtest_modules(
+    assert not {"instruments", "accounting", "execution", "engine", "universe"} & imported_backtest_modules(
         "quant_lab.backtest.reference"
     )
+    text = (SRC / "backtest" / "reference.py").read_text(encoding="utf-8")
+    assert not [
+        m
+        for m in _imports("quant_lab.backtest.reference", text)
+        if m.startswith("quant_lab.pit.availability")
+    ]
     # the helper sees through a chain: the journal reaches the ledger
     assert "accounting" in imported_backtest_modules("quant_lab.backtest.journal")
     # and through relative imports
@@ -862,3 +868,109 @@ def test_a_prebuilt_reference_path_is_reused(rich):
     assert reference_fill(rich["catalog"], rich["sheet"], t, path=path) == reference_fill(
         rich["catalog"], rich["sheet"], t
     )
+
+
+# --- a delisting pinned among the growths, the calendar's end, the run's root ------------------------------
+
+
+def _crash_world() -> World:
+    """A falls 50 % on Jan 10, its last print before a halt (stale at the Jan 17 close with
+    ``stale_sessions: 3``), and resumes on Feb 12."""
+    w = World(("A", "B", "C"), start=DAYS[0], end=DAYS[-1])
+    rng = np.random.default_rng(1)
+    for e in ("A", "B", "C"):
+        p = 100.0
+        for d in HIST:
+            p *= float(np.exp(rng.normal(0.0, 0.01)))
+            if e == "A" and d == date(2024, 1, 10):
+                p *= 0.5
+            if e == "A" and date(2024, 1, 10) < d < date(2024, 2, 12):
+                continue
+            w.price(e, d, p)
+    return w
+
+
+CRASH = {"schedule": {"monthly": "first"},
+         "universe": {"static": {"entities": ["A", "B", "C"]}, "delisting": {"stale_sessions": 3}}}  # fmt: skip
+
+
+def _refit(lines):
+    """Make the data-free recomputations consistent again after an edit of steps or legs, and rehash."""
+    from quant_lab.backtest.journal import PositionRecord, _exposure_and_turnover, _walk
+
+    prev_cash, prev_pos = None, {}
+    for i, x in enumerate(lines):
+        if prev_cash is not None:
+            x.cash.start = prev_cash
+        for e, p in list(x.positions.items()):
+            if i > 0:
+                p.start = prev_pos.get(e, 0.0)
+            p.end = _walk(p.start, p.steps)[0]
+        for e, v in prev_pos.items():
+            if e not in x.positions and v != 0.0:
+                x.positions[e] = PositionRecord(start=v, steps=[], end=v)
+        moves = sum((-v if k == "t" else v) for p in x.positions.values() for k, v in p.steps if k in "td")
+        x.cash.end = x.cash.start + sum(x.cash.legs.values()) + moves
+        x.equity_at_decision = sum(p.start for p in x.positions.values()) + x.cash.start
+        x.equity_end = sum(p.end for p in x.positions.values()) + x.cash.end
+        eq0 = x.equity_at_decision
+        held = {e: (p.start / eq0 if eq0 else 0.0) for e, p in x.positions.items()}
+        g, n, t = _exposure_and_turnover(None if x.target is None else x.target.weights, held)
+        x.exposure.gross, x.exposure.net, x.turnover = g, n, t
+        prev_cash, prev_pos = x.cash.end, {e: p.end for e, p in x.positions.items()}
+    return rehash(lines)
+
+
+def test_a_delisting_step_before_the_last_growth_fails(tmp_path):
+    """A's delisting moved before its crash growth, at the pre-crash value, the legs and the chain made
+    consistent: every check without data passes, the reference finds the crash mark before the stale close."""
+    path = constant(_crash_world(), tmp_path / "data", **CRASH)
+    res = run_sheet(path)
+    assert check_journal(write_run_dir(tmp_path / "ok", res, path), sheet_path=path, with_data=True).ok
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    p = lines[0].positions["A"]
+    steps = list(p.steps)
+    di = next(i for i, s in enumerate(steps) if s[0] == "d")
+    assert steps[di - 1][0] == "g"
+    v = p.start
+    for k, val in steps[: di - 1]:
+        v = v * val if k == "g" else v + val
+    old = steps[di][1]
+    p.steps = steps[: di - 1] + [("d", v)]
+    lines[0].cash.legs["delisting"] = v * -0.3
+    if "reversals" in lines[1].cash.legs:
+        lines[1].cash.legs["reversals"] *= v / old
+    forged = _refit(lines)
+    run = write_run_dir(tmp_path / "bad", res, path, lines=forged)
+    assert check_journal(run).ok
+    c = check_journal(run, sheet_path=path, with_data=True)
+    assert not c.checks["delistings_rederived"].ok and "2024-01-10" in c.checks["delistings_rederived"].detail
+
+
+@pytest.mark.parametrize("lag", [0, 2])
+def test_a_period_ending_near_the_calendars_end_checks(tmp_path, lag):
+    end = date(2028, 12, 15)
+    hist = CAL.sessions_in_range(date(2028, 7, 1), end)
+    w = World(("A", "B", "C"), start=date(2028, 9, 1), end=end)
+    for e, slope in (("A", 1.0), ("B", 0.5), ("C", -0.2)):
+        for i, d in enumerate(hist):
+            w.price(e, d, 100 + i * slope)
+    path = momentum(
+        w, tmp_path / "data", execution={"availability": {"lag_sessions": lag}}, schedule={"daily": True}
+    )
+    res = run_sheet(path)
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+@pytest.mark.parametrize(
+    "root", ["2030-01-01T00:00:00", "2031-01-01T00:00:00+00:00", "2023-06-01T00:00:00+00:00", 5]
+)
+def test_a_root_instant_outside_the_run_is_a_bad_run_dir(rich, tmp_path, root):
+    run = tmp_path / "run"
+    shutil.copytree(rich["run"], run)
+    r = json.loads((run / "result.json").read_text())
+    r["period"]["root_as_of"] = root
+    (run / "result.json").write_text(json.dumps(r))
+    with pytest.raises(QuantLabError, match="bad_run_dir"):
+        check_journal(run, sheet_path=rich["sheet_path"], with_data=True)

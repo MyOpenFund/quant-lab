@@ -40,7 +40,7 @@ CALENDAR_MARGIN_DAYS = 10
 
 
 def _first_session(cal) -> date:
-    return cal._cal.first_session.date()
+    return cal.first_session
 
 
 class MarketReader:
@@ -54,7 +54,7 @@ class MarketReader:
         t = self.view.as_of
         cal = self.calendar
         first = _first_session(cal)
-        hi = min(t.date() + timedelta(days=1), cal._cal.last_session.date())
+        hi = min(t.date() + timedelta(days=1), cal.last_session)
         if hi < first:
             return []
         lo = max(first, hi - timedelta(days=int(k * CALENDAR_DAYS_PER_SESSION) + CALENDAR_MARGIN_DAYS))

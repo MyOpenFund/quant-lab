@@ -475,3 +475,14 @@ def test_benchmark_refuses_a_partial_real_run():
     cut = run_backtest(s, w.catalog(), options=RunOptions(stop_after=3))
     with pytest.raises(QuantLabError, match="bad_option"):
         benchmark_run(s, w.catalog(), real=cut)
+
+
+def test_the_benchmark_run_records_nothing_in_the_ledger(tmp_path, monkeypatch):
+    """An internal run: the benchmark of a recorded run never enters the search ledger."""
+    from quant_lab.backtest.search import SearchLedger
+
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(ledger))
+    w = world()
+    benchmark_run(sheet(w), w.catalog())
+    assert not ledger.exists() or SearchLedger(ledger).entries() == []
