@@ -156,7 +156,8 @@ The backtest engine, its command line and a price example.
   with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
   anti-conservative for `greater` (its reassignments add turnover), so that calibration is a strict expected
   failure and the fallback to gross is pending a ruling. The net bias is disclosed by the registered direction
-  (`null_net_anticonservative`, for which `combined_null_p` gives NaN, or `null_net_conservative`). A relabelling
+  (`null_net_anticonservative`, for which `combined_null_p` gives NaN, or `null_net_conservative`; two-sided by
+  the null's centre; a gap within `NET_TURNOVER_RTOL` is not disclosed). A relabelling
   that is the identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The
   checkpoint head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind, the null's
   revision (`NULL_REVISION`) and numpy's version; a checkpoint is checked whole (UTF-8, every line, no draw

@@ -916,11 +916,9 @@ def test_net_anticonservative_disclosed(excess_world):
     [
         ("greater", 1.0, "null_net_anticonservative"),  # more costs push the null t down: small p for greater
         ("less", 1.0, "null_net_conservative"),
-        ("two_sided", 1.0, "null_net_conservative"),  # the null sits farther from 0 than the observed t
         ("greater", 0.2, "null_net_conservative"),  # the side flips with fewer null costs
         ("less", 0.2, "null_net_anticonservative"),
-        ("two_sided", 0.2, "null_net_anticonservative"),
-    ],
+    ],  # two_sided depends on the null's centre: test_net_disclosure_two_sided_follows_the_null_centre
 )
 def test_net_disclosure_follows_the_direction(direction, null_turnover, code):
     import unittest.mock as um
@@ -1012,3 +1010,26 @@ def test_first_return_donor_persistence_at_coverage_08():
     assert abs(kept / pairs - 0.68) <= 0.02
     assert abs(kept_c / pairs_c - 0.84) <= 0.02
     assert kept / pairs > 2 / 3 - 0.01 and kept_c / pairs_c > 5 / 6 - 0.01
+
+
+@pytest.mark.parametrize(
+    ("direction", "null_turn", "centre", "code"),
+    [
+        ("two_sided", 0.55, 1.4, "null_net_anticonservative"),  # more costs pull a positive null toward 0
+        ("two_sided", 0.55, -1.4, "null_net_conservative"),  # ... and push a negative one away from 0
+        ("two_sided", 0.30, -1.4, "null_net_anticonservative"),  # fewer costs pull a negative null toward 0
+        ("two_sided", 0.30, 1.4, "null_net_conservative"),
+        ("two_sided", 0.55, math.nan, "null_net_anticonservative"),  # an unknown centre is not trusted
+        ("greater", 0.55, -1.4, "null_net_anticonservative"),  # one-sided: the centre does not matter
+        ("less", 0.55, 1.4, "null_net_conservative"),
+    ],
+)
+def test_net_disclosure_two_sided_follows_the_null_centre(direction, null_turn, centre, code):
+    d = nulls._net_disclosure(null_turn, 0.41, direction, centre)
+    assert d is not None and d.code == code
+
+
+def test_net_disclosure_ignores_a_rounding_gap():
+    assert nulls._net_disclosure(0.41 * (1 + 1e-9), 0.41, "greater", 0.0) is None
+    assert nulls._net_disclosure(0.41 * (1 + nulls.NET_TURNOVER_RTOL / 2), 0.41, "greater", 0.0) is None
+    assert nulls._net_disclosure(0.41 * (1 + 2 * nulls.NET_TURNOVER_RTOL), 0.41, "greater", 0.0) is not None

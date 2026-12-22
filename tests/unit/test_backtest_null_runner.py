@@ -12,7 +12,7 @@ import pytest
 
 from null_world import no_effect_world
 from quant_lab.backtest import Prediction, RunOptions, nulls, run_backtest
-from quant_lab.backtest.jobs import read_status, run_lock, write_status
+from quant_lab.backtest.jobs import LOCK_FILE, read_status, run_lock, write_status
 from quant_lab.backtest.nulls import NULL_CHECKPOINT_SCHEMA, run_null
 from quant_lab.errors import QuantLabError
 from text_world import TERMS, panel_catalog, panel_data, sheet
@@ -314,3 +314,21 @@ def test_a_forked_child_closes_its_copy_of_the_lock(tmp_path):
         with pytest.raises(QuantLabError, match="run_in_progress"), run_lock(tmp_path):
             pass
     assert not jobs._HELD_LOCKS
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_leaving_the_lock_block_keeps_the_parents_lock(tmp_path):
+    """A child forked inside ``run_lock`` that unwinds the block (not a pool worker, which ends with ``os._exit``)
+    neither removes the lock file nor closes a descriptor of the parent's: the parent still holds the directory."""
+    with run_lock(tmp_path):
+        pid = os.fork()
+        if pid == 0:  # the child leaves the with block below, then ends without running the parent's code
+            child = True
+        else:
+            child = False
+            os.waitpid(pid, 0)
+            assert (tmp_path / LOCK_FILE).exists()
+            with pytest.raises(QuantLabError, match="run_in_progress"), run_lock(tmp_path):
+                pass
+    if child:
+        os._exit(0)

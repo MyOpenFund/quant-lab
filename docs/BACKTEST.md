@@ -653,12 +653,15 @@ beside it. The observed value is `registered_inference` on the real run's statis
   the gross observed t with the gross draws; the real and the mean null turnovers (one-way, per decision) are
   reported beside them. Reassignments change the turnover under the null, and costs lower a net t: a null that
   turns over more than the real run sits below the observed t on net returns, which makes its net p
-  anti-conservative for `greater` and conservative for `less` and `two_sided` (the null sits farther from 0);
-  a null that turns over less flips both sides. The report discloses the side that applies to the registered
+  anti-conservative for `greater` and conservative for `less`; a null that turns over less flips both.
+  `two_sided` tests the uncentred |t|, so its side follows the null's centre (its mean net t): the shift is
+  anti-conservative when it moves the null toward 0 (more turnover and a centre above 0, as a long-only sheet
+  whose null draws still earn the market, or less turnover and a centre below 0), and an unknown centre counts
+  as anti-conservative. A turnover gap within `NET_TURNOVER_RTOL` (1 %) is not disclosed. The report discloses the side that applies to the registered
   direction, with both turnovers: `null_net_anticonservative` (the net p is not to be trusted, pending a ruling
   on the fallback to gross; `combined_null_p` gives NaN for such a leg) or `null_net_conservative` (the net p
   loses power, not size). Measured on the calibration worlds (null 0.552 against real 0.408): 9.50 % for
-  `greater` at a nominal 5 %, 2.25 % for `less` and two-sided.
+  `greater` at a nominal 5 %, 2.25 % for `less` and two-sided (zero-drift worlds, null centred below 0).
 - A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
   per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
 - `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
@@ -1122,6 +1125,7 @@ used by the backtest commands.
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
 | relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (pending a ruling) |
 | null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision (over the decisions with a scored name), K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
+| net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
 | time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |

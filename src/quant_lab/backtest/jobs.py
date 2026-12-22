@@ -181,13 +181,15 @@ def run_lock(directory: str | Path) -> Iterator[None]:
             os.close(fd)
             raise busy from None
     _HELD_LOCKS.add(fd)
+    owner = os.getpid()
     try:
         yield
     finally:
-        _HELD_LOCKS.discard(fd)
-        with contextlib.suppress(OSError):
-            path.unlink()
-        os.close(fd)
+        if os.getpid() == owner:  # a forked child unwinding this block must not release the parent's lock
+            _HELD_LOCKS.discard(fd)
+            with contextlib.suppress(OSError):
+                path.unlink()
+            os.close(fd)
 
 
 def _has_status(d: Path) -> bool:

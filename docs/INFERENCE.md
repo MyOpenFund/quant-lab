@@ -215,7 +215,8 @@ p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; 
 draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
 the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
 reassignments add turnover, which lowers its net t: on net returns it is anti-conservative for `greater` (9.50 %
-at a nominal 5 % on the calibration worlds) and conservative for `less` and two-sided (2.25 %); the report
+at a nominal 5 % on the calibration worlds) and conservative for `less` (2.25 %); two-sided follows the
+null's centre (2.25 % on the zero-drift worlds, anti-conservative when the extra costs pull the null toward 0); the report
 discloses the side that applies (`null_net_anticonservative`, which the combined null p reads as NaN pending a
 ruling, or `null_net_conservative`).
 

@@ -76,6 +76,7 @@ from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
+    "NET_TURNOVER_RTOL",
     "NULL_CHECKPOINT_SCHEMA",
     "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
@@ -531,17 +532,34 @@ NET_ANTICONSERVATIVE = "null_net_anticonservative"
 ``combined_null_p`` gives NaN for it."""
 
 
-def _net_disclosure(null_turn: float, real_turn: float, direction: str) -> Disclosure:
+NET_TURNOVER_RTOL = 0.01
+"""[OURS] The relative gap between the null's mean turnover and the real run's below which no net-bias disclosure is
+made: a gap of a rounding error says nothing about costs, and would otherwise block the leg."""
+
+
+def _net_disclosure(
+    null_turn: float, real_turn: float, direction: str, null_centre: float
+) -> Disclosure | None:
     """The net p's bias from the null's own turnover [OURS]. Costs lower a net t, so a null that turns over more
-    than the real run sits below the observed t on net returns: anti-conservative for ``greater``, conservative
-    for ``less`` and ``two_sided`` (the null sits farther from 0). A null that turns over less flips both sides.
-    Measured on the calibration worlds (null 0.552 against real 0.408 one-way): 9.50 % for ``greater`` at a
-    nominal 5 %, 2.25 % for ``less`` and two-sided."""
+    than the real run sits below where it would on net returns: anti-conservative for ``greater``, conservative for
+    ``less``; a null that turns over less flips both. ``two_sided`` tests the uncentred |t|, so the side depends
+    on the null's centre ``null_centre`` (its mean net t): the shift is anti-conservative when it moves the null
+    toward 0 (more turnover and a centre above 0, or less and a centre below 0), and an unknown centre counts as
+    anti-conservative. Measured on the zero-drift calibration worlds (null 0.552 against real 0.408 one-way):
+    9.50 % for ``greater`` at a nominal 5 %, 2.25 % for ``less`` and two-sided. None when the gap is within
+    ``NET_TURNOVER_RTOL``."""
+    if abs(null_turn - real_turn) <= NET_TURNOVER_RTOL * max(abs(real_turn), 1e-12):
+        return None
     more = null_turn > real_turn
-    anti = more if direction == "greater" else not more
+    if direction == "greater":
+        anti = more
+    elif direction == "less":
+        anti = not more
+    else:
+        anti = not math.isfinite(null_centre) or (null_centre > 0 if more else null_centre < 0)
     head = (f"the null runs turn over {null_turn:.3f} a decision (one-way) against {real_turn:.3f} for the real "
             f"run: on net returns the null pays {'more' if more else 'fewer'} costs than the real run, which moves "
-            f"its net t {'down' if more else 'up'} against the observed one; for the registered direction "
+            f"its net t {'down' if more else 'up'} (null centre {null_centre:.2f}); for the registered direction "
             f"({direction}) the net p is ")  # fmt: skip
     if anti:
         return Disclosure(NET_ANTICONSERVATIVE, head + "anti-conservative and not to be trusted, pending a ruling "
@@ -556,7 +574,8 @@ def combined_null_p(*reports: NullReport) -> float:
     ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass). A leg that discloses
     ``null_net_anticonservative`` (its net p is anti-conservative in the registered direction: the null's
     turnover moves its net t away from the tested tail) also gives NaN: its p is not a valid test, and whether to
-    fall back to the gross p is pending a ruling, so nothing switches silently."""
+    fall back to the gross p is pending a ruling, so nothing switches silently. A consumer tests the result with
+    ``math.isfinite(p) and p <= level``: a NaN compares false both ways."""
     ps = []
     for r in reports:
         if r.status == "not_run":
@@ -726,7 +745,7 @@ def _exit_when_orphaned(parent: int) -> None:
     os._exit(1)
 
 
-def _init(payload: _Payload) -> None:
+def _init(payload: _Payload, parent: int | None = None) -> None:
     """A pool worker's initializer: the payload, one BLAS thread, and a daemon thread that ends the worker when its
     parent dies [OURS: a forked worker would otherwise run its draw to the end; it no longer holds the run lock,
     ``jobs.run_lock``, either way]."""
@@ -734,7 +753,9 @@ def _init(payload: _Payload) -> None:
 
     _G["payload"] = payload
     _G["limits"] = threadpool_limits(1)  # one BLAS thread per worker
-    threading.Thread(target=_exit_when_orphaned, args=(os.getppid(),), daemon=True).start()
+    # the parent's pid comes from the parent: read here, a parent killed before this runs would give the reaper's
+    threading.Thread(target=_exit_when_orphaned, args=(os.getppid() if parent is None else parent,),
+                     daemon=True).start()  # fmt: skip
 
 
 def _t(sheet, res, series, bench) -> tuple[float, float]:
@@ -1114,7 +1135,7 @@ def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
         if raw and not _head_line(head).startswith(raw):
             raise _bad_checkpoint(path, "has an unreadable head")
         if raw:
-            path.write_bytes(b"")
+            os.truncate(path, 0)
         return {}
     try:
         text = keep.decode("utf-8")
@@ -1158,8 +1179,8 @@ def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
         if seen is not None and not _same_draw(seen, draw):
             raise _bad_checkpoint(path, f"line {n + 1} writes draw {draw.draw} again with other values")
         out[draw.draw] = draw
-    if keep != raw:
-        path.write_bytes(keep)
+    if keep != raw:  # keep is a prefix of raw: a truncate, so a kill while healing loses no kept line
+        os.truncate(path, len(keep))
     return out
 
 
@@ -1392,8 +1413,12 @@ def _run_null(
                                    f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
         null_turn = float(np.mean(turns)) if turns else None
-        if null_turn is not None and real_turnover is not None and null_turn != real_turnover:
-            disc.append(_net_disclosure(null_turn, real_turnover, direction))
+        if null_turn is not None and real_turnover is not None:
+            stats_ = [d.statistic for d in detail if d.statistic is not None and math.isfinite(d.statistic)]
+            centre = float(np.mean(stats_)) if stats_ else math.nan
+            nd = _net_disclosure(null_turn, real_turnover, direction, centre)
+            if nd is not None:
+                disc.append(nd)
         n_draws = len(keys) if kind == "time_shift" else draws
         se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(
@@ -1465,7 +1490,9 @@ def _run_null(
                     finished(x)
         else:
             ctx = mp.get_context(NULL_START_METHOD)
-            with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
+            with ProcessPoolExecutor(
+                used, mp_context=ctx, initializer=_init, initargs=(payload, os.getpid())
+            ) as ex:
                 # one chunk a task (one draw for the rerun kinds), taken as it completes: a finished draw reaches
                 # the checkpoint and the status then, not with a batch; the report is ordered by draw at the end
                 futures = [ex.submit(_worker_chunk, c) for c in chunks]
