@@ -765,17 +765,34 @@ examples never enter `model_dump`, so they change no sheet hash.
 
 ## Command line
 
-The three backtest commands print JSON on stdout (`--json` is accepted and changes nothing) and name no
-absolute path.
+The backtest commands print JSON on stdout (`--json` is accepted and changes nothing; `explain --text` prints
+the plain text instead) and name no absolute path. `quant-lab schema strategy` prints `strategy_schemas()`
+(the bare `quant-lab schema` prints these with the study, pre-registration and result schemas).
 
-- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead]` runs the sheet on the catalog it builds
+- `quant-lab backtest validate SHEET [--confirmatory]` prints `validate_sheet(SHEET)` (the data checks on the
+  catalog its sources build, relative paths from the sheet's folder; `--confirmatory` adds what a confirmatory
+  run requires) as `Validation.to_dict()`: `ok`, `confirmatory`, `checked_catalog`, `errors`, `warnings` and
+  `questions` (see [Validate](#validate)), absolute paths in messages replaced by `<path>`. Warnings and
+  questions exit `0`, so a client asks the questions before running; any error exits `1` with
+  `[sheet_invalid]` (its error codes) on stderr after the JSON. A sheet that does not parse, or a missing file,
+  is a list of errors too, not a crash.
+- `quant-lab backtest explain SHEET [--text]` loads the sheet (`[bad_sheet]` with its problems when it does
+  not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
+  `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
+  for approval before `run`.
+- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
   folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
   `sheet_hash`), `data_fingerprint`, `decisions`, `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
-  `warnings` and `disclosures` (codes). `--no-lookahead` skips the look-ahead test (the result discloses
-  `lookahead_not_run`); without it the sheet's `evaluation.lookahead_check` decides.
+  `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
+  the hash of the run's completion entry), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
+  look-ahead test (the result discloses `lookahead_not_run`); without it the sheet's
+  `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
+  (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
+  records nothing and the result discloses `not_recorded` (`./off` names a folder called `off`); without it
+  the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`.
   A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
   the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
   earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
@@ -800,7 +817,8 @@ absolute path.
 **Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
 `{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); absolute
 paths are replaced by `<path>` on every stderr line of a backtest command, the coded line included. An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
-scrubbed. Or, after
+scrubbed (`[validate_failed]`, `[explain_failed]` for the other two). `validate` exits `1` with
+`[sheet_invalid]` after printing its JSON when the sheet has an error. Or, after
 writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
 written journal that does not check (`[journal_check_failed]`); or a journal check that fails
 (`[journal_check_failed]`; a journal with an unreadable line, cut or edited, fails the check `readable`). A

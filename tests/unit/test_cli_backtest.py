@@ -1,8 +1,10 @@
-"""The ``quant-lab backtest`` commands: ``run``, ``status`` and ``journal check``, their JSON and exit codes.
+"""The ``quant-lab backtest`` commands (``run`` with ``--ledger``, ``status``, ``journal check``, ``validate``,
+``explain``) and ``schema strategy``: their JSON and exit codes.
 
 They run on a shortened copy of the price momentum example: its data from 2017-09 on (the momentum look-back
 still fills before the first decision) and a period of 2018-05-01 to 2018-07-15, which holds the correction and
-the delisting. The full example is run by ``tests/golden/test_price_example.py``.
+the delisting. The full example is run by ``tests/golden/test_price_example.py``; ``validate`` and ``explain`` read the full price
+example and the text example.
 """
 
 from __future__ import annotations
@@ -15,12 +17,21 @@ import shutil
 from datetime import timedelta
 from pathlib import Path
 
+import jsonschema
 import pytest
 import yaml
 from pydantic import BaseModel
 
 from examples_util import materialise
-from quant_lab.backtest import RUN_FILES, ModelInfo, Prediction, model
+from quant_lab.backtest import (
+    RUN_FILES,
+    ModelInfo,
+    Prediction,
+    SearchLedger,
+    load_sheet,
+    model,
+    search_counts,
+)
 from quant_lab.backtest.jobs import read_status, scrub_paths, write_status
 from quant_lab.cli import EXIT_ERROR, EXIT_OK, main
 from quant_lab.pit.view import PointInTimeView
@@ -436,3 +447,215 @@ def test_journal_check_with_data(ran, folder):
 def test_journal_check_sheet_needs_with_data(ran, folder):
     code, _, stderr = cli(["backtest", "journal", "check", ran[3], "--sheet", folder / "strategy.yaml"])
     assert code == EXIT_ERROR and "[usage]" in stderr
+
+
+# --- run --ledger --------------------------------------------------------------------------------------------
+# TODO(plan 2b-2, Task 14 second part): `backtest dryrun SHEET [--out DIR] [--workers N]`, `--workers N` on
+# `backtest run`, and exit code 3 (`[degraded_data]`) for a run whose decision lists not_enough_data, once
+# the nulls and the dry run land.
+
+
+def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
+    code, stdout, stderr = cli(
+        [
+            "backtest",
+            "run",
+            folder / "strategy.yaml",
+            "--out",
+            tmp_path / "r",
+            "--no-lookahead",
+            "--ledger",
+            "off",
+        ]
+    )
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert "not_recorded" in body["disclosures"]
+    assert body["ledger"] == {"dir": "off", "recorded": False, "prefix_hash": None}
+    result = json.loads((tmp_path / "r" / "result.json").read_text(encoding="utf-8"))
+    assert "not_recorded" in {d["code"] for d in result["disclosures"]}
+    assert SearchLedger(shared).entries() == []
+
+
+def test_run_records_in_the_given_ledger(folder, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
+    own = tmp_path / "L"
+    code, stdout, stderr = cli(
+        [
+            "backtest",
+            "run",
+            folder / "strategy.yaml",
+            "--out",
+            tmp_path / "r",
+            "--no-lookahead",
+            "--ledger",
+            own,
+        ]
+    )
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    entries = SearchLedger(own).entries()
+    assert search_counts(entries, load_sheet(folder / "strategy.yaml")).ledger_runs == 1
+    assert body["ledger"]["recorded"] and body["ledger"]["prefix_hash"] == entries[-1].hash
+    assert body["ledger"]["dir"] == "L"  # outside the sheet folder: its name only
+    assert "private_ledger" in body["disclosures"] and "not_recorded" not in body["disclosures"]
+    assert SearchLedger(shared).entries() == []
+
+
+def test_run_default_ledger_is_the_shared_one(folder, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
+    code, stdout, stderr = cli(
+        ["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r", "--no-lookahead"]
+    )
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["ledger"]["dir"] == "default" and body["ledger"]["recorded"]
+    assert len([e for e in SearchLedger(shared).entries() if e.kind == "start"]) == 1
+
+
+# --- schema strategy -----------------------------------------------------------------------------------------
+
+STRATEGY_NAMES = {"quant-lab/strategy/v1", "quant-lab/backtest-result/v1", "quant-lab/journal/v1"}
+
+
+def _descriptions(node) -> int:
+    if isinstance(node, dict):
+        return int(isinstance(node.get("description"), str)) + sum(_descriptions(v) for v in node.values())
+    if isinstance(node, list):
+        return sum(_descriptions(v) for v in node)
+    return 0
+
+
+def test_schema_strategy_prints_the_three_valid_schemas():
+    code, stdout, stderr = cli(["schema", "strategy"])
+    assert code == EXIT_OK and stderr == ""
+    body = json.loads(
+        stdout
+    )  # "#/$defs/..." references look like paths to scrub_paths: check the roots instead
+    assert str(Path.home()) not in stdout and str(Path(__file__).resolve().parents[2]) not in stdout
+    assert set(body) == STRATEGY_NAMES
+    for name, schema in body.items():
+        assert schema["$id"] == name
+        jsonschema.Draft202012Validator.check_schema(schema)
+    sheet = body["quant-lab/strategy/v1"]
+    assert _descriptions(sheet) >= 20 and "examples" in json.dumps(sheet)
+
+
+def test_bare_schema_prints_every_schema():
+    code, stdout, _ = cli(["schema"])
+    assert code == EXIT_OK
+    body = json.loads(stdout)
+    assert set(body) == STRATEGY_NAMES | {"quant-lab/study/v1", "quant-lab/prereg/v1", "quant-lab/result/v1"}
+
+
+def test_a_sheet_validates_against_its_schema(price_example):
+    _, stdout, _ = cli(["schema", "strategy"])
+    schema = json.loads(stdout)["quant-lab/strategy/v1"]
+    sheet = yaml.safe_load((price_example / "strategy.yaml").read_text(encoding="utf-8"))
+    jsonschema.validate(sheet, schema)
+
+
+# --- validate and explain ------------------------------------------------------------------------------------
+
+GOLDEN = Path(__file__).resolve().parents[1] / "golden" / "expected"
+
+
+@pytest.fixture(scope="module")
+def price_example(tmp_path_factory) -> Path:
+    return materialise("price_momentum", tmp_path_factory.mktemp("cli_price_full"))
+
+
+@pytest.fixture(scope="module")
+def text_example(tmp_path_factory) -> Path:
+    return materialise("text_novelty", tmp_path_factory.mktemp("cli_text"))
+
+
+def test_validate_prints_the_validation_and_exits_0_on_warnings_only(price_example):
+    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
+    assert code == EXIT_OK and stderr == ""
+    body = assert_clean_json(stdout, price_example)
+    assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
+    assert body["ok"] and body["warnings"] and not body["errors"] and body["checked_catalog"]
+    q = body["questions"][0]
+    assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
+    assert all(set(o) == {"value", "consequence"} for o in q["options"])
+
+
+def test_validate_the_text_example(text_example):
+    code, stdout, stderr = cli(["backtest", "validate", text_example / "strategy.yaml"])
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, text_example)
+    assert body["ok"] and body["checked_catalog"] and body["questions"]
+    assert set(body) == {"ok", "confirmatory", "checked_catalog", "errors", "warnings", "questions"}
+
+
+def test_validate_with_errors_prints_the_json_then_exits_1(price_example):
+    bad = edit_sheet(
+        price_example, "bad_model.yaml", signal={"model": {"name": "no_such_model", "version": "1"}}
+    )
+    code, stdout, stderr = cli(["backtest", "validate", bad])
+    assert code == EXIT_ERROR
+    body = assert_clean_json(stdout, price_example)
+    assert not body["ok"] and "unknown_model" in {e["code"] for e in body["errors"]}
+    assert all(set(e) == {"path", "code", "message", "fix"} for e in body["errors"])
+    first, rest = stderr.split("\n", 1)
+    assert first.startswith("quant-lab: [sheet_invalid]") and "unknown_model" in first
+    assert assert_clean_json(rest, price_example)["code"] == "sheet_invalid"
+
+
+def test_validate_an_unparseable_sheet_lists_its_problems(price_example):
+    bad = edit_sheet(price_example, "bad_schedule.yaml", schedule={"weekly": "someday"}, typo_block={})
+    code, stdout, stderr = cli(["backtest", "validate", bad])
+    assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
+    body = assert_clean_json(stdout, price_example)
+    assert not body["ok"] and body["errors"] and not body["checked_catalog"]
+
+
+def test_validate_confirmatory_adds_the_confirmatory_errors(price_example):
+    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--confirmatory"])
+    assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
+    body = assert_clean_json(stdout, price_example)
+    assert body["confirmatory"] and "hypothesis_required" in {e["code"] for e in body["errors"]}
+
+
+def test_validate_a_missing_sheet_is_a_coded_error(tmp_path):
+    code, stdout, stderr = cli(["backtest", "validate", tmp_path / "nope.yaml"])
+    assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
+    assert str(tmp_path) not in stdout + stderr and scrub_paths(stderr) == stderr
+
+
+def test_explain_prints_the_explanation_as_json(price_example):
+    code, stdout, stderr = cli(["backtest", "explain", price_example / "strategy.yaml", "--json"])
+    assert code == EXIT_OK and stderr == ""
+    body = assert_clean_json(stdout, price_example)
+    assert set(body) == {"sheet", "text", "sections", "defaults_applied", "hypothesis_sentence"}
+    assert body["text"] == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
+    assert body["sheet"] == {"id": SHEET_ID, "sheet_hash": body["sheet"]["sheet_hash"]}
+    assert len(body["sheet"]["sheet_hash"]) == 64
+    assert all(set(s) == {"block", "sentences"} for s in body["sections"])
+
+
+def test_explain_text_prints_the_golden_text(price_example):
+    code, stdout, stderr = cli(["backtest", "explain", price_example / "strategy.yaml", "--text"])
+    assert code == EXIT_OK and stderr == ""
+    assert stdout == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
+
+
+def test_explain_the_text_example(text_example):
+    code, stdout, stderr = cli(["backtest", "explain", text_example / "strategy.yaml"])
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, text_example)
+    assert body["sheet"]["id"] == "text-novelty" and body["text"].endswith("\n")
+
+
+def test_explain_a_bad_sheet_exits_1_with_its_problems(price_example):
+    bad = edit_sheet(price_example, "bad_explain.yaml", schedule={"weekly": "someday"})
+    code, stdout, stderr = cli(["backtest", "explain", bad])
+    assert code == EXIT_ERROR and stdout == ""
+    first, rest = stderr.split("\n", 1)
+    assert first.startswith("quant-lab: [bad_sheet]")
+    assert assert_clean_json(rest, price_example)["problems"]

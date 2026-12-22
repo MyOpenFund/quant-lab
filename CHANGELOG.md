@@ -159,6 +159,11 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   (`no_costs`, `nulls_off`, `baseline_missing`, `lookahead_off`, `random_text_without_text`,
   `delisting_return_favourable`, `static_never_leaves`, `members_never_leave`, `catalog_not_checked`); the
   eight questions with their options as sheet patches; and with `confirmatory` what the gate will require.
+- **Command line** (2b-2): `quant-lab schema strategy` (the bare `schema` prints every schema),
+  `quant-lab backtest validate SHEET [--confirmatory]` (the validation as JSON, exit 1 with `[sheet_invalid]`
+  on an error, 0 with warnings and questions only), `quant-lab backtest explain SHEET [--text]` (JSON with the
+  sheet's id and hash, or the plain text), and `--ledger PATH|off` on `backtest run` (its summary gains
+  `ledger`).
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

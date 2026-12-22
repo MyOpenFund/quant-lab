@@ -35,7 +35,11 @@ Subcommands (``quant-lab <command> --help`` for the options):
   so ``report`` keeps its positional ``RESULT``);
 - ``power``: Fisher-z power at ``--effect`` and ``--n``, the ``--n`` needed for ``--target`` power, or the
   power of a pre-registration's assumed effect at its expected n;
-- ``schema [study|prereg|result]``: the JSON schemas, each with its name as ``$id``;
+- ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
+  prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
+  ``schema`` prints every one;
+- ``backtest run|status|journal check|validate|explain``: strategy backtests (see "Strategy backtests" in
+  ``docs/BACKTEST.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -52,7 +56,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import numpy as np
 import yaml
@@ -63,9 +67,13 @@ from quant_lab.backtest import (
     SheetError,
     build_sheet_catalog,
     check_journal,
+    explain_sheet,
     load_sheet,
     read_status,
     run_backtest,
+    sheet_hash,
+    strategy_schemas,
+    validate_sheet,
 )
 from quant_lab.backtest.jobs import (
     STATUS_FILE,
@@ -406,9 +414,12 @@ def _schema(args: argparse.Namespace) -> int:
         "quant-lab/result/v1": Result.model_json_schema(by_alias=True),
     }
     schemas = {name: {"$id": name, **body} for name, body in schemas.items()}  # each schema names itself
-    if args.which:
+    if args.which == "strategy":
+        _print_json(strategy_schemas())
+    elif args.which:
         _print_json(schemas[f"quant-lab/{args.which}/v1"])
     else:
+        schemas.update(strategy_schemas())
         _print_json(schemas)
     return EXIT_OK
 
@@ -480,6 +491,22 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 UNREADABLE_CHECK = "readable"
 
 
+# ``--ledger off`` records nothing; any other value is the ledger directory (``./off`` names a folder "off").
+LEDGER_OFF = "off"
+
+
+def _ledger_arg(text: str) -> Path | Literal[False]:
+    return False if text == LEDGER_OFF else Path(text)
+
+
+def _ledger_shown(arg: Path | Literal[False] | None, base: Path) -> str:
+    """Where the run was recorded, without an absolute path: ``off``, ``default`` (``QUANT_LAB_LEDGER``, else
+    ``~/.quant-lab/ledger/``) or the given directory as ``_shown`` prints it."""
+    if arg is False:
+        return LEDGER_OFF
+    return "default" if arg is None else _shown(arg, base)
+
+
 def _warn(code: str, message: str) -> None:
     print(f"{PROG}: warning [{code}] {scrub_paths(message)}", file=sys.stderr)
 
@@ -540,7 +567,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
     except BaseException as e:
         _failed_before_run(out, e)
         raise
-    options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None)
+    options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger)
     res = run_backtest(sheet, catalog, options=options)
     result = res.result
     check = check_journal(out)  # the files as written: result.json binds journal.jsonl
@@ -568,6 +595,11 @@ def _backtest_run(args: argparse.Namespace) -> int:
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),
             },
+            "ledger": {
+                "dir": _ledger_shown(args.ledger, base),
+                "recorded": res.ledger["recorded"],
+                "prefix_hash": res.ledger["prefix_hash"],
+            },
             "warnings": _codes(result.warnings),
             "disclosures": _codes(result.disclosures),
         }
@@ -585,6 +617,27 @@ def _backtest_run(args: argparse.Namespace) -> int:
     if lookahead.status == "vacuous":
         _warn("lookahead_vacuous", lookahead.box_text())
         return VACUOUS_LOOKAHEAD_EXIT
+    return EXIT_OK
+
+
+def _backtest_validate(args: argparse.Namespace) -> int:
+    """``validate_sheet`` as JSON on stdout (paths scrubbed); with errors, then ``[sheet_invalid]``."""
+    v = validate_sheet(args.sheet, confirmatory=args.confirmatory)
+    print(scrub_paths(json.dumps(v.to_dict(), indent=2, sort_keys=True, allow_nan=False, default=str)))
+    if not v.ok:
+        codes = sorted({p.code for p in v.errors})
+        raise QuantLabError("sheet_invalid", f"the sheet has {len(v.errors)} error(s): {codes}")
+    return EXIT_OK
+
+
+def _backtest_explain(args: argparse.Namespace) -> int:
+    """``explain_sheet`` as JSON with the sheet's id and hash, or (``--text``) its text alone."""
+    sheet = load_sheet(args.sheet)
+    ex = explain_sheet(sheet)
+    if args.text:
+        sys.stdout.write(ex.text)
+    else:
+        _print_json({"sheet": {"id": sheet.id, "sheet_hash": sheet_hash(sheet)}, **ex.to_dict()})
     return EXIT_OK
 
 
@@ -749,8 +802,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--prereg", type=Path, default=None)
     sp.set_defaults(fn=_power)
 
-    sp = sub.add_parser("schema", help="JSON schemas of the study, pre-registration and result files")
-    sp.add_argument("which", nargs="?", choices=["study", "prereg", "result"])
+    sp = sub.add_parser(
+        "schema", help="JSON schemas of the study, pre-registration, result and strategy backtest files"
+    )
+    sp.add_argument("which", nargs="?", choices=["study", "prereg", "result", "strategy"])
     sp.set_defaults(fn=_schema)
 
     gr = sub.add_parser("graph-rule", help="graph rule tools").add_subparsers(
@@ -769,9 +824,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", type=int, default=0)
     sp.set_defaults(fn=_compare)
 
-    bt = sub.add_parser("backtest", help="strategy backtests: run, status, journal check").add_subparsers(
-        dest="action", required=True, parser_class=_Parser
-    )
+    bt = sub.add_parser(
+        "backtest", help="strategy backtests: run, status, journal check, validate, explain"
+    ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
@@ -782,6 +837,14 @@ def _parser() -> argparse.ArgumentParser:
         "--out", type=Path, default=None, help="run directory (default: runs/backtest/<sheet id>/)"
     )
     sp.add_argument("--no-lookahead", action="store_true", help="skip the look-ahead test")
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger directory, or 'off' to record nothing (default: QUANT_LAB_LEDGER, else "
+        "~/.quant-lab/ledger/)",
+    )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
     sp = bt.add_parser("status", help="the status file of a run directory")
@@ -797,6 +860,17 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--sheet", type=Path, default=None, help="the run's sheet (with --with-data)")
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_journal_check))
+    sp = bt.add_parser("validate", help="a sheet's errors, warnings and open questions; exit 1 on errors")
+    sp.add_argument("sheet", type=Path)
+    sp.add_argument("--confirmatory", action="store_true", help="add what a confirmatory run will require")
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_validate, unexpected="validate_failed"))
+    sp = bt.add_parser("explain", help="a sheet restated in plain language")
+    sp.add_argument("sheet", type=Path)
+    fmt = sp.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="the default: JSON with the text and its sections")
+    fmt.add_argument("--text", action="store_true", help="print the plain text alone")
+    sp.set_defaults(fn=_json_errors(_backtest_explain, unexpected="explain_failed"))
     return p
 
 
