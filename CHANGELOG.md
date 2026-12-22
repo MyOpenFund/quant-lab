@@ -151,6 +151,12 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   spawn elsewhere) independent of the worker count, and resume from a checkpoint. Calibrated on factor worlds
   with persistent means and permanent score components, with a per-date shuffle as the negative control.
   `TradingCalendar.close_utc` is memoised per calendar.
+- **Random-text null leg** (`run_null(kind="random_text")`, `needs_random_text`, `random_text_inputs`,
+  `combined_null_p`; `quant_lab.stats.unigram_pool`, factored out of the study runner unchanged): for models
+  that read text, each draw recomputes the predictions on random vectors and tokens from the unigram pool,
+  under its own cache variant (`random-text:<b>`) with a fresh cache, and books through the real run's
+  `PreparedRun`; a per-draw checkpoint (`nulls/random_text.jsonl`, `quant-lab/null-draw/v1` lines) and the
+  status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

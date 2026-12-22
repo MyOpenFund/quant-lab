@@ -461,7 +461,7 @@ def test_timing_rule_disclosed():
 
 def test_bad_options(ic_world):
     w, real = ic_world
-    for kind in ("time_shift", "random_text"):
+    for kind in ("time_shift",):
         with pytest.raises(QuantLabError, match="not_yet_supported"):
             run_null(w.sheet, w.catalog, real, kind=kind, draws=2)
     for kw in ({"draws": 0}, {"draws": True}, {"draws": 2, "workers": 0}):

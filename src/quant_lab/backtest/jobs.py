@@ -3,8 +3,8 @@
 ``run_backtest(..., options=RunOptions(out_dir=DIR))`` writes ``RUN_FILES`` into ``DIR``:
 
 - ``status.json`` (``quant-lab/backtest-status/v1``): progress only, never interim P&L. ``state`` is
-  ``running``, ``completed`` or ``failed``; ``phase`` is ``decisions``, ``lookahead``, ``writing`` or
-  ``done``; ``done`` and ``total`` count the phase's steps; ``error`` names the exception of a failed run,
+  ``running``, ``completed`` or ``failed``; ``phase`` is ``decisions``, ``lookahead``, ``random_text`` (the
+  random-text null's draws, ``nulls.run_null``), ``writing`` or ``done``; ``done`` and ``total`` count the phase's steps; ``error`` names the exception of a failed run,
   with absolute paths replaced by ``<path>``. It is rewritten atomically (a temporary file in the
   directory, then ``os.replace``), so a reader never sees a half-written file and a crash while writing
   leaves the previous status;
@@ -69,7 +69,7 @@ STATUS_FILE = "status.json"
 LOCK_FILE = ".run.lock"
 RUN_FILES = ("status.json", "journal.jsonl", "result.json", "equity.parquet", "sheet.yaml")
 STATES = ("running", "completed", "failed")
-PHASES = ("decisions", "lookahead", "writing", "done")
+PHASES = ("decisions", "lookahead", "random_text", "writing", "done")
 # The status file's mode (a temporary file is created 0600) [OURS: readable by the client that polls it].
 STATUS_MODE = 0o644
 # An error message is cut to this many characters in the status [OURS].

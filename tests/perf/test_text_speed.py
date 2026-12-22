@@ -130,3 +130,16 @@ def test_measure_score_text_path(world):
     print(f"\ntext path: {took:.1f} s, {len(res.decisions)} decisions, cache {res.cache_stats}")
     assert res.cache_stats["hits"] > 0
     assert took < BOUND_S
+
+
+def test_random_text_draw_cost(world):
+    """One random-text null draw (predictions recomputed on random tokens, booking reused) against a text run."""
+    from quant_lab.backtest.nulls import run_null
+
+    sheet, cat = world
+    real = run_backtest(sheet, cat, options=RunOptions(lookahead=False, ledger=False))
+    rep = run_null(sheet, cat, real, kind="random_text", draws=2)
+    per_draw = [d.seconds for d in rep.draws_detail]
+    print(f"\nrandom-text draw: {per_draw[0]:.1f} s, {per_draw[1]:.1f} s ({len(real.decisions)} decisions); "
+          f"200 draws at 4 workers about {200 * max(per_draw) / 4 / 60:.0f} min")  # fmt: skip
+    assert rep.status == "done" and max(per_draw) < BOUND_S

@@ -31,7 +31,7 @@ from quant_lab.stats.permutation import PermResult, freedman_lane, naive_permuta
 from quant_lab.stats.placebo import PlaceboResult, exclusion_mask, shift_placebo
 from quant_lab.stats.power import mde_t, n_required, power_at
 from quant_lab.stats.predictive import AH_MIN_N, PredictiveResult, ah_statistic_series, amihud_hurvich
-from quant_lab.stats.random_null import NullResult, random_text_lookups, random_text_null
+from quant_lab.stats.random_null import NullResult, random_text_lookups, random_text_null, unigram_pool
 from quant_lab.stats.ranks import rank_scaled
 from quant_lab.stats.sharpe import (
     DSRResult,
@@ -99,4 +99,5 @@ __all__ = [
     "sidak",
     "sidak_level",
     "spec_curve",
+    "unigram_pool",
 ]

@@ -72,7 +72,8 @@ import hashlib
 import json
 import math
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,7 +86,7 @@ from quant_lab.errors import QuantLabError
 from quant_lab.measures.base import TokenLookup, VectorLookup, default_tokenizer
 from quant_lab.stats._common import check_direction, check_int, json_safe, mc_se, monte_carlo_p
 
-__all__ = ["NullResult", "random_text_lookups", "random_text_null"]
+__all__ = ["NullResult", "random_text_lookups", "random_text_null", "unigram_pool"]
 
 CHECKPOINT_SCHEMA = "quant-lab/null-checkpoint/v1"
 TOKEN_KEY = "draw,chunk_id,position"
@@ -300,6 +301,20 @@ def _lookups(
     vkey = int(vec_ss.generate_state(1, np.uint64)[0])
     tkey = int(tok_ss.generate_state(1, np.uint64)[0])
     return _vector_lookup(vkey, dims), _token_lookup(tkey, tokenizer, pool), np.random.default_rng(child)
+
+
+def unigram_pool(view, text_sources: Iterable[str]) -> dict[str, int] | None:
+    """The random-text null's unigram pool, as token counts: every token (``default_tokenizer``) of every chunk
+    of the documents ``view`` (a ``PointInTimeView``) shows in ``text_sources`` (several sources: counts
+    summed); ``None`` when no source is named or the sources hold no token. The pool is one fixed distribution
+    for the whole sample, so the null's word frequencies are stationary (no vocabulary drift); later documents
+    shape those frequencies, which is noise for the null, not information about any item."""
+    counts: Counter = Counter()
+    for name in sorted(set(text_sources)):
+        ids = [d.doc_id for d in view.documents(name)]
+        chunks = view.chunks(name, ids) if ids else []
+        counts.update(t for c in chunks for t in default_tokenizer(c.text))
+    return dict(counts) or None
 
 
 def random_text_lookups(
