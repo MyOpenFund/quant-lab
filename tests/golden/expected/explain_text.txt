@@ -1,0 +1,64 @@
+Header
+Strategy text-novelty (Filing novelty).
+Question: Do firms whose filings change most beat those whose filings change least?
+No family declared: the multiple-testing correction counts every variant in the search ledger.
+Seed 7: every random draw of the run derives from it.
+
+Period
+Decisions from 2023-03-01 to 2023-06-30.
+Data as known at 2025-06-30T00:00:00Z: nothing that became known later is read, and booking runs on to that instant.
+
+Universe
+Source mkt: connector series.
+Source text: connector documents.
+Class idx: index levels from series tr in USD, from source mkt; a growth is the ratio of two levels.
+Class idx admits every entity of its series (default).
+A class idx series where one update rewrites at least 20 past sessions (default) by a common factor (within 1e-06 (default)) is refused as re-based.
+A class idx row on a day that is not a session is refused (default).
+Universe: the point-in-time members in series members of source mkt, as known at each decision.
+A decision holds only names with a price known by then.
+A decision with fewer than 1 names (default) is skipped and the holdings are kept.
+A name whose prices stop for 5 sessions (default) is closed at its last price with a return of -0.3 on a long position and 0 on a short one (default); prices that resume book the reversal.
+
+Schedule
+Decisions every Tuesday, on the XNYS calendar (default), at 16:00 local time (default).
+A Tuesday that is not a session rolls to the next session (default).
+Each decision sees only what was known at its instant.
+
+Signal
+Scores come from model measure_score version 1 with parameters doc_type "filing", measure "novelty.terms", measure_params {part: "text"}, text_source "text".
+No inputs listed.
+The model is fitted once, at the first decision, and never refitted (default).
+
+Portfolio
+The names are sorted into 3 buckets by score; long the top bucket, short the bottom bucket.
+Short legs are held as the rule says (default).
+Inside a leg, names get equal weights (default).
+Volatility lookback 63 sessions (default) (read by inverse_vol weighting only).
+Gross exposure 1 (default) and net 0 (none declared: 0 with a short leg): the long leg gets 0.5 of equity and the short leg 0.5; an empty leg leaves its share in cash.
+No cap per name.
+
+Execution
+A price known at or after 16:00 local time (default) (or the session close when earlier) is usable from the next session, plus 0 sessions (default).
+Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision is cancelled and replaced.
+
+Cash and costs
+No cost declared: results are gross of costs.
+No cash rate declared: cash earns nothing, and the run discloses no_cash_rate.
+Negative cash pays the rate (0 here) plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
+The run starts with equity 1 (default).
+
+Hypothesis
+Judged on whether its scores rank the next period's returns: a mean rank correlation greater than 0.
+The test uses the EWC t of the mean rank correlation per decision; the decision rule asks for a p value below 0.05 after the Šidák correction for the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
+
+Evaluation
+Every performance metric is reported (default).
+Baselines beside the strategy: equal weight (the same universe, equally weighted); the encoder-free sibling (the same strategy scored by measure novelty.terms with no parameters).
+200 null draws.
+Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
+Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with as many draws as the null (default).
+Standard error of a one-entity signal_link slope: ols (default) (the paper's OLS part).
+No reporting benchmark.
+After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
+Every run is exploratory until pre-registration exists: no yes or no.

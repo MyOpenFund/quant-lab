@@ -1,0 +1,65 @@
+Header
+Strategy price-momentum (Synthetic price momentum).
+Question: Do the past half-year's winners beat its losers over the next week?
+No family declared: the multiple-testing correction counts every variant in the search ledger.
+Seed 7: every random draw of the run derives from it.
+
+Period
+Decisions from 2015-01-01 to 2019-12-31.
+Data as known at 2020-01-31T00:00:00Z: nothing that became known later is read, and booking runs on to that instant.
+
+Universe
+Source mkt: connector series.
+Class stock: raw closes from series close in USD, from source mkt; a growth is the total return over the segment.
+Class stock counts the dividends of series dividends.
+Class stock applies the splits of series splits.
+Class stock dividend basis post_split (default): a dividend is scaled by the splits between the mark and its ex-date.
+Class stock admits every entity of its series (default).
+A class stock series where one update rewrites at least 20 past sessions (default) by a common factor (within 1e-06 (default)) is refused as re-based.
+A class stock row on a day that is not a session is refused (default).
+Universe: the point-in-time members in series members of source mkt, as known at each decision.
+A decision holds only names with a price known by then.
+A decision with fewer than 1 names (default) is skipped and the holdings are kept.
+A name whose prices stop for 5 sessions (default) is closed at its last price with a return of -0.3 on a long position and 0 on a short one (default); prices that resume book the reversal.
+
+Schedule
+Decisions every Tuesday, on the XNYS calendar (default), at 16:00 local time (default).
+A Tuesday that is not a session rolls to the next session (default).
+Each decision sees only what was known at its instant.
+
+Signal
+Scores come from model momentum version 1 with parameters lookback 126, skip 21.
+No inputs listed.
+The model is fitted once, at the first decision, and never refitted (default).
+
+Portfolio
+The names are sorted into 5 buckets by score; long the top bucket, short the bottom bucket.
+Short legs are held as the rule says (default).
+Inside a leg, names get equal weights (default).
+Volatility lookback 63 sessions (default) (read by inverse_vol weighting only).
+Gross exposure 1 (default) and net 0 (none declared: 0 with a short leg): the long leg gets 0.5 of equity and the short leg 0.5; an empty leg leaves its share in cash.
+No cap per name.
+
+Execution
+A price known at or after 16:00 local time (default) (or the session close when earlier) is usable from the next session, plus 0 sessions (default).
+Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision is cancelled and replaced.
+
+Cash and costs
+Trades in class stock cost 5 bp of the traded value.
+Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in percent, accrued actual/365 over calendar days at the rate known then.
+Negative cash pays that rate plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
+The run starts with equity 1 (default).
+
+Hypothesis
+No hypothesis: every quantity is reported as an indication, not a test.
+
+Evaluation
+Every performance metric is reported (default).
+No baseline declared.
+No null draws: no null is run, and the result reports nulls: not_run.
+Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
+Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with no draws while the null is not run (default).
+Standard error of a one-entity signal_link slope: ols (default) (the paper's OLS part).
+No reporting benchmark.
+After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
+Every run is exploratory until pre-registration exists: no yes or no.

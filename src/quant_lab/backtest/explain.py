@@ -1,0 +1,711 @@
+"""A deterministic plain-language restatement of a strategy sheet, and the published JSON schemas.
+
+``explain_sheet(sheet)`` reads only the frozen ``StrategySheet`` (no catalog, no file, no network): the same
+object the engine runs, so what it says is what the engine does. A client (the MCP) shows it to the user for
+approval before a run. The sentences come in ``BLOCKS`` order; every field of the canonical sheet is stated
+except ``EXPLAIN_SILENT`` (a test changes each other field and checks that the text changes). A field the sheet
+leaves at its default is said, marked "(default)", and listed in ``defaults_applied`` by its dotted path;
+``costs`` is listed when no instrument class declares a cost. Numbers use ``EXPLAIN_FORMAT`` and never show a
+rounded value; dates and instants are ISO (instants in UTC with ``Z``).
+
+``strategy_schemas()`` gives the JSON schemas of the strategy sheet (descriptions and examples), the
+exploratory result and the journal line, each with its name as ``$id``.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any
+
+from pydantic import BaseModel
+
+from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.sheet import STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
+
+__all__ = [
+    "BLOCKS",
+    "EXPLAIN_FORMAT",
+    "EXPLAIN_SILENT",
+    "EXPLORATORY_SENTENCE",
+    "HYPOTHESIS_TEMPLATES",
+    "RELABEL_MEDIAN_MIN",
+    "Explanation",
+    "Section",
+    "explain_sheet",
+    "fmt_number",
+    "strategy_schemas",
+]
+
+BLOCKS = (
+    "header",
+    "period",
+    "universe",
+    "schedule",
+    "signal",
+    "portfolio",
+    "execution",
+    "cash and costs",
+    "hypothesis",
+    "evaluation",
+)
+"""The sections, in order. Sources and instrument classes are stated in ``universe`` (what can be held and
+where its data comes from); costs in ``cash and costs``."""
+
+EXPLAIN_FORMAT = "{:g}"
+"""Numbers are written with this format; when it would round the value, the shortest exact form is written
+instead (``repr``), so a threshold is never shown other than it is [OURS]."""
+
+EXPLAIN_SILENT = ("schema", "sources.*.kind")
+"""The canonical fields ``explain`` does not state, by design: the schema id (one value in v1) and a source's
+connector kind (its connector ``name`` is stated). Patterns over dotted paths (``fnmatch``)."""
+
+EXPLORATORY_SENTENCE = "Every run is exploratory until pre-registration exists: no yes or no."
+
+RELABEL_MEDIAN_MIN = 10
+"""``nulls.kind: auto`` relabels when the median universe has at least this many names, else shifts in time
+(the median is [OURS]; the specification says universes under 10 entities). Stated by ``explain``; the null legs apply the same rule."""
+
+HYPOTHESIS_TEMPLATES = {
+    "excess_return": "Judged on whether its return above cash is {cmp} {threshold} a session.",
+    "alpha": "Judged on whether its return above cash, after removing its exposure to {benchmark} (same-day and "
+    "one-day-lagged), is {cmp} {threshold}.",
+    "active_return": "Judged on whether it {beats} {benchmark} by {by} {threshold} a session.",
+    "signal_link": "Judged on whether its scores rank the next period's returns: a mean rank correlation {cmp} "
+    "{threshold}.",
+    "signal_link_one_entity": "Judged on whether its score predicts the next period's return (a slope corrected "
+    "for the score's persistence) {cmp} {threshold}.",
+    "none": "No hypothesis: every quantity is reported as an indication, not a test.",
+}
+"""The hypothesis sentence per quantity (``signal_link_one_entity`` for a static universe of one entity)."""
+
+_CMP = {"greater": "greater than", "less": "less than", "two_sided": "different from"}
+_ACTIVE = {
+    "greater": ("beats", "more than"),
+    "less": ("beats", "less than"),
+    "two_sided": ("differs from", "an amount other than"),
+}
+_WEEKDAY = {"mon": "Monday", "tue": "Tuesday", "wed": "Wednesday", "thu": "Thursday", "fri": "Friday"}
+
+
+@dataclass(frozen=True)
+class Section:
+    """One block of the restatement and its sentences."""
+
+    block: str
+    sentences: tuple[str, ...]
+
+    def to_dict(self) -> dict:
+        return {"block": self.block, "sentences": list(self.sentences)}
+
+
+@dataclass(frozen=True)
+class Explanation:
+    """``text`` (the sections joined), the ``sections``, the dotted paths of the ``defaults_applied`` (and
+    ``costs``) and the ``hypothesis_sentence``."""
+
+    text: str
+    sections: tuple[Section, ...]
+    defaults_applied: tuple[str, ...]
+    hypothesis_sentence: str
+
+    def to_dict(self) -> dict:
+        return {
+            "text": self.text,
+            "sections": [s.to_dict() for s in self.sections],
+            "defaults_applied": list(self.defaults_applied),
+            "hypothesis_sentence": self.hypothesis_sentence,
+        }
+
+
+# --- formatting ----------------------------------------------------------------------------------------------
+
+
+def fmt_number(x: float) -> str:
+    """``EXPLAIN_FORMAT``, or the exact shortest form when the format would round."""
+    if isinstance(x, bool):
+        return "true" if x else "false"
+    if isinstance(x, int):
+        return str(x)
+    s = EXPLAIN_FORMAT.format(x)
+    return s if float(s) == x else repr(float(x))
+
+
+def _bp(x: float) -> str:
+    return f"{fmt_number(x)} bp"
+
+
+def _instant(t: datetime) -> str:
+    return t.isoformat().replace("+00:00", "Z")
+
+
+def _value(v: Any) -> str:
+    """A parameter value, keys sorted: the same sheet always reads the same. Strings are quoted, so the
+    string "1" never reads as the number 1."""
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if v is None:
+        return "none"
+    if isinstance(v, bool | int | float):
+        return fmt_number(v)
+    if isinstance(v, date | datetime):
+        return _instant(v) if isinstance(v, datetime) else v.isoformat()
+    if isinstance(v, Mapping):
+        return "{" + ", ".join(f"{k}: {_value(v[k])}" for k in sorted(v)) + "}"
+    if isinstance(v, list | tuple):
+        return "[" + ", ".join(_value(x) for x in v) + "]"
+    return str(v)
+
+
+def _params(p: Mapping[str, Any]) -> str:
+    return ", ".join(f"{k} {_value(p[k])}" for k in sorted(p))
+
+
+def _names(xs) -> str:
+    return ", ".join(xs)
+
+
+class _Defaults:
+    """Marks the fields a sheet leaves at their default and records their paths."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    def __call__(self, model: BaseModel, field: str, path: str) -> str:
+        if field in model.model_fields_set:
+            return ""
+        self.paths.append(path)
+        return " (default)"
+
+    def note(self, model: BaseModel, field: str, path: str) -> str:
+        """Record the default without a marker: for sentences that already say "no ... declared"."""
+        self(model, field, path)
+        return ""
+
+
+def _bench(b) -> str:
+    return f"{b.entity} in class {b.instrument}"
+
+
+def _one_entity(s: StrategySheet) -> bool:
+    return s.universe.static is not None and len(s.universe.static.entities) == 1
+
+
+# --- blocks ------------------------------------------------------------------------------------------------
+
+
+def _header(s: StrategySheet, d: _Defaults) -> list[str]:
+    out = [f"Strategy {s.id}" + (f" ({s.label})." if s.label else "."), f"Question: {s.question}"]
+    if s.family is None:
+        out.append(
+            "No family declared"
+            + d.note(s, "family", "family")
+            + ": the multiple-testing correction counts every "
+            "variant in the search ledger."
+        )
+    else:
+        out.append(
+            f"Family {s.family}: the multiple-testing correction counts the variants of this family (the whole "
+            "ledger's count is shown beside it)."
+        )
+    out.append(f"Seed {s.seed}" + d(s, "seed", "seed") + ": every random draw of the run derives from it.")
+    return out
+
+
+def _period(s: StrategySheet, d: _Defaults) -> list[str]:
+    p = s.period
+    return [
+        f"Decisions from {p.start.isoformat()} to {p.end.isoformat()}.",
+        (
+            f"Data as known at {_instant(p.as_of)}: nothing that became known later is read, and booking runs on "
+            "to that instant."
+        ),
+    ]
+
+
+def _class(name: str, c, d: _Defaults) -> list[str]:
+    at = f"instruments.{name}"
+    src = f"in {c.currency}, from source {c.source}"
+    if c.kind == "price":
+        out = [
+            f"Class {name}: raw closes from series {c.close} {src}; a growth is the total return over the segment."
+        ]
+        if c.dividends is None:
+            out.append(f"Class {name} has no dividend series" + d.note(c, "dividends", f"{at}.dividends") +
+                       ": dividends are not counted.")  # fmt: skip
+        else:
+            out.append(f"Class {name} counts the dividends of series {c.dividends}.")
+        if c.splits is None:
+            out.append(f"Class {name} has no split series" + d.note(c, "splits", f"{at}.splits") +
+                       ": no split is applied, so a split reads as a price move.")  # fmt: skip
+        else:
+            out.append(f"Class {name} applies the splits of series {c.splits}.")
+        basis = (
+            "a dividend is scaled by the splits between the mark and its ex-date"
+            if c.dividend_basis == "post_split"
+            else "a dividend is taken as written, never scaled by splits"
+        )
+        out.append(
+            f"Class {name} dividend basis {c.dividend_basis}"
+            + d(c, "dividend_basis", f"{at}.dividend_basis")
+            + f": {basis}."
+        )
+    elif c.kind == "index":
+        out = [
+            f"Class {name}: index levels from series {c.level} {src}; a growth is the ratio of two levels."
+        ]
+    else:
+        out = [
+            f"Class {name}: producer returns from series {c.returns} {src}; a growth is 1 plus the return."
+        ]
+    if c.entities is None:
+        out.append(
+            f"Class {name} admits every entity of its series" + d(c, "entities", f"{at}.entities") + "."
+        )
+    else:
+        out.append(f"Class {name} admits only {_names(c.entities)}.")
+    out.append(
+        f"A class {name} series where one update rewrites at least {c.rebase_min_sessions} past sessions"
+        + d(c, "rebase_min_sessions", f"{at}.rebase_min_sessions")
+        + f" by a common factor (within {fmt_number(c.rebase_tolerance)}"
+        + d(c, "rebase_tolerance", f"{at}.rebase_tolerance")
+        + ") is refused as re-based."
+    )
+    rows = "refused" if c.non_session_rows == "refuse" else "dropped and disclosed"
+    out.append(
+        f"A class {name} row on a day that is not a session is {rows}"
+        + d(c, "non_session_rows", f"{at}.non_session_rows")
+        + "."
+    )
+    return out
+
+
+def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
+    out = [f"Source {k}: connector {s.sources[k].name}." for k in sorted(s.sources)]
+    for name in sorted(s.instruments):
+        out += _class(name, s.instruments[name], d)
+    u = s.universe
+    if u.static is not None:
+        st = u.static
+        if st.selected_at is None:
+            sel = (
+                ", with no selection date"
+                + d.note(st, "selected_at", "universe.static.selected_at")
+                + ": it may hold only today's survivors, and the run discloses survivorship_static"
+            )
+        else:
+            sel = f", selected at {_instant(st.selected_at)}"
+        out.append(f"Universe: the fixed list {_names(st.entities)}{sel}.")
+    else:
+        m = u.members
+        out.append(
+            f"Universe: the point-in-time members in series {m.series_id} of source {m.source}, as known at "
+            "each decision."
+        )
+    out.append("A decision holds only names with a price known by then.")
+    out.append(
+        f"A decision with fewer than {u.min_size} names" + d(u, "min_size", "universe.min_size") +
+        " is skipped and the holdings are kept."
+    )  # fmt: skip
+    dl = u.delisting
+    r = dl.delisting_return
+    dd = "" if "delisting" in u.model_fields_set else d(u, "delisting", "universe.delisting")
+    out.append(
+        f"A name whose prices stop for {dl.stale_sessions} sessions"
+        + (dd or d(dl, "stale_sessions", "universe.delisting.stale_sessions"))
+        + f" is closed at its last price with a return of {fmt_number(r.long)} on a long position and "
+        f"{fmt_number(r.short)} on a short one"
+        + (dd or d(dl, "delisting_return", "universe.delisting.delisting_return"))
+        + "; prices that resume book the reversal."
+    )
+    return out
+
+
+def _schedule(s: StrategySheet, d: _Defaults) -> list[str]:
+    sc = s.schedule
+    roll = d(sc, "roll", "schedule.roll")
+    if sc.daily:
+        when = "at every session"
+        rolls = f"Roll {sc.roll}{roll} is read by weekly schedules only."
+    elif sc.weekly is not None:
+        day = _WEEKDAY[sc.weekly]
+        when = f"every {day}"
+        rolls = f"A {day} that is not a session rolls to the {sc.roll} session{roll}."
+    else:
+        when = f"on the {sc.monthly} session of each month"
+        rolls = f"Roll {sc.roll}{roll} is read by weekly schedules only."
+    return [
+        f"Decisions {when}, on the {sc.calendar} calendar" + d(sc, "calendar", "schedule.calendar") +
+        f", at {sc.time} local time" + d(sc, "time", "schedule.time") + ".",
+        rolls,
+        "Each decision sees only what was known at its instant.",
+    ]  # fmt: skip
+
+
+def _signal(s: StrategySheet, d: _Defaults) -> list[str]:
+    sg = s.signal
+    m = sg.model
+    params = f" with parameters {_params(m.params)}" if m.params else " with no parameters" + d(
+        m, "params", "signal.model.params"
+    )  # fmt: skip
+    out = [f"Scores come from model {m.name} version {m.version}{params}."]
+    if sg.inputs:
+        out.append(
+            f"Inputs listed: {_names(sg.inputs)}; they are recorded, and the model reads the view and what its "
+            "parameters name."
+        )
+    else:
+        out.append("No inputs listed" + d.note(sg, "inputs", "signal.inputs") + ".")
+    if sg.refit == "never":
+        out.append(
+            "The model is fitted once, at the first decision, and never refitted"
+            + d(sg, "refit", "signal.refit")
+            + "."
+        )
+    else:
+        out.append(
+            f"The model is fitted at the first decision and refitted every {sg.refit.every} decisions."
+        )
+    return out
+
+
+def _leg_word(side: str) -> str:
+    return {"top": "the top bucket", "bottom": "the bottom bucket", "none": "nothing"}[side]
+
+
+def _rule(pf) -> str:
+    r = pf.rule
+    if r == "rank":
+        return (
+            "Weights are proportional to the ranks of the scores (long only)"
+            if pf.long_only
+            else "Weights are proportional to the demeaned ranks of the scores"
+        )
+    if r == "quantile":
+        q = pf.quantile
+        return (
+            f"The names are sorted into {q.n} buckets by score; long {_leg_word(q.long)}, short "
+            f"{_leg_word(q.short)}"
+        )
+    if r == "top_k":
+        k = pf.top_k
+        short = f"short the {k.short_k} lowest" if k.short_k else "no short leg (short_k 0)"
+        return (
+            f"Long the {k.k} highest scores, {short}; names tied at the boundary enter together or not at all"
+        )
+    if r == "threshold":
+        t = pf.threshold
+        long = (
+            "no long leg"
+            if t.long_above is None
+            else f"long the names scoring above {fmt_number(t.long_above)}"
+        )
+        short = (
+            "no short leg"
+            if t.short_below is None
+            else f"short the names scoring below {fmt_number(t.short_below)}"
+        )
+        return f"{long[0].upper()}{long[1:]}, {short}"
+    return "Weights are proportional to the raw scores: long the positive ones, short the negative ones"
+
+
+def _net_origin(pf, short: bool, d: _Defaults) -> str:
+    if pf.net is not None:
+        return d(pf, "net", "portfolio.net")
+    d.note(pf, "net", "portfolio.net")
+    return (
+        " (none declared: 0 with a short leg)" if short else " (none declared: the gross without a short leg)"
+    )
+
+
+def _portfolio(s: StrategySheet, d: _Defaults) -> list[str]:
+    pf = s.portfolio
+    out = [_rule(pf) + "."]
+    out.append(
+        ("Long only: no short leg is held" if pf.long_only else "Short legs are held as the rule says")
+        + d(pf, "long_only", "portfolio.long_only")
+        + "."
+    )
+    weigh = {
+        "equal": "Inside a leg, names get equal weights",
+        "score": "Inside a leg, weights are proportional to the absolute score",
+        "inverse_vol": "Inside a leg, weights are proportional to 1 over the volatility of each name's returns "
+        "(no position when it cannot be computed)",
+    }[pf.weighting]
+    out.append(weigh + d(pf, "weighting", "portfolio.weighting") + ".")
+    out.append(
+        f"Volatility lookback {pf.vol_lookback} sessions" + d(pf, "vol_lookback", "portfolio.vol_lookback") +
+        (" (read by inverse_vol weighting only)." if pf.weighting != "inverse_vol" else ".")
+    )  # fmt: skip
+    short = has_short_leg(pf)
+    net = pf.net if pf.net is not None else (0.0 if short else pf.gross)
+    long_share, short_share = (pf.gross + net) / 2.0, (pf.gross - net) / 2.0
+    out.append(
+        f"Gross exposure {fmt_number(pf.gross)}"
+        + d(pf, "gross", "portfolio.gross")
+        + f" and net {fmt_number(net)}"
+        + _net_origin(pf, short, d)
+        + f": the long leg gets {fmt_number(long_share)} of equity and the short leg {fmt_number(short_share)}; "
+        "an empty leg leaves its share in cash."
+    )
+    if pf.max_weight is None:
+        out.append("No cap per name" + d.note(pf, "max_weight", "portfolio.max_weight") + ".")
+    else:
+        out.append(
+            f"No name above {fmt_number(pf.max_weight)} of equity: the excess goes to the other names, then to cash."
+        )
+    return out
+
+
+def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
+    ex = s.execution
+    av = ex.availability
+    da = "" if "availability" in ex.model_fields_set else d(ex, "availability", "execution.availability")
+    return [
+        f"A price known at or after {av.cutoff_local} local time"
+        + (da or d(av, "cutoff_local", "execution.availability.cutoff_local"))
+        + f" (or the session close when earlier) is usable from the next session, plus {av.lag_sessions} "
+        "sessions" + (da or d(av, "lag_sessions", "execution.availability.lag_sessions")) + ".",
+        f"Orders placed at a decision fill at the first close known after it ({ex.fill}"
+        + d(ex, "fill", "execution.fill")
+        + f"), through executor {ex.executor}"
+        + d(ex, "executor", "execution.executor")
+        + "; an order still unfilled at the next decision is cancelled and replaced.",
+    ]
+
+
+def _cash(s: StrategySheet, d: _Defaults) -> list[str]:
+    out = []
+    names = sorted(s.instruments)
+    if all(s.instruments[n].cost_bp is None for n in names):
+        d.paths.append("costs")
+        out.append("No cost declared: results are gross of costs.")
+        for n in names:
+            d.note(s.instruments[n], "cost_bp", f"instruments.{n}.cost_bp")
+    else:
+        for n in names:
+            c = s.instruments[n]
+            if c.cost_bp is None:
+                out.append(
+                    f"No cost declared for class {n}" + d.note(c, "cost_bp", f"instruments.{n}.cost_bp") +
+                    ": its trades are gross of costs."
+                )  # fmt: skip
+            else:
+                out.append(f"Trades in class {n} cost {_bp(c.cost_bp)} of the traded value.")
+    cs = s.cash
+    if cs.rate is None:
+        out.append(
+            "No cash rate declared"
+            + d.note(cs, "rate", "cash.rate")
+            + ": cash earns nothing, and the run discloses no_cash_rate."
+        )
+        rate = "the rate (0 here)"
+    else:
+        r = cs.rate
+        ent = f", entity {r.entity}" if r.entity is not None else d(r, "entity", "cash.rate.entity")
+        units = d(r, "units", "cash.rate.units")
+        out.append(
+            f"Cash earns the annualised rate of series {r.series_id} of source {r.source}{ent}, quoted in {r.units}{units}, "
+            "accrued actual/365 over calendar days at the rate known then."
+        )
+        rate = "that rate"
+    out.append(
+        f"Negative cash pays {rate} plus {_bp(cs.financing_spread_bp)} a year"
+        + d(cs, "financing_spread_bp", "cash.financing_spread_bp")
+        + f"; short positions pay {_bp(cs.short_borrow_bp)} a year on their value"
+        + d(cs, "short_borrow_bp", "cash.short_borrow_bp")
+        + "."
+    )
+    out.append(
+        f"The run starts with equity {fmt_number(cs.initial_equity)}"
+        + d(cs, "initial_equity", "cash.initial_equity")
+        + "."
+    )
+    return out
+
+
+def hypothesis_sentence(s: StrategySheet) -> str:
+    h = s.hypothesis
+    if h is None:
+        return HYPOTHESIS_TEMPLATES["none"]
+    t = fmt_number(h.threshold)
+    if h.quantity == "active_return":
+        beats, by = _ACTIVE[h.direction]
+        return HYPOTHESIS_TEMPLATES["active_return"].format(beats=beats, benchmark=_bench(h.benchmark), by=by,
+                                                            threshold=t)  # fmt: skip
+    key = "signal_link_one_entity" if h.quantity == "signal_link" and _one_entity(s) else h.quantity
+    bench = _bench(h.benchmark) if h.benchmark is not None else ""
+    return HYPOTHESIS_TEMPLATES[key].format(cmp=_CMP[h.direction], threshold=t, benchmark=bench)
+
+
+def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
+    h = s.hypothesis
+    sentence = hypothesis_sentence(s)
+    if h is None:
+        d.paths.append("hypothesis")
+        return [sentence]
+    out = [sentence]
+    if "threshold" not in h.model_fields_set:
+        d.paths.append("hypothesis.threshold")
+    if h.quantity == "signal_link" and _one_entity(s):
+        analytic = "the Amihud-Hurvich reduced-bias slope and its t"
+    elif h.quantity == "signal_link":
+        analytic = "the EWC t of the mean rank correlation per decision"
+    elif h.quantity == "alpha":
+        analytic = "the intercept of a regression on the benchmark's return above cash (same day and one day "
+        analytic += "before), with an EWC t"
+    else:
+        analytic = "the EWC t of the mean"
+    dsr = h.quantity in ("excess_return", "alpha") and h.direction == "greater" and h.threshold == 0.0
+    corrected = (
+        "a deflated Sharpe ratio above 0.95 over the variants tried"
+        if dsr
+        else "a p value below 0.05 after the Šidák correction for the variants tried"
+    )
+    null = (
+        "a null p below 0.05 (the larger of the two when a random-text leg also runs)"
+        if s.evaluation.nulls.draws is not None
+        else "a null p below 0.05, which this sheet leaves missing (no null draws)"
+    )
+    out.append(
+        f"The test uses {analytic}; the decision rule asks for {corrected}, and {null}. It is computed and "
+        "shown, never turned into a verdict."
+    )
+    return out
+
+
+def _nulls(s: StrategySheet, d: _Defaults) -> list[str]:
+    n = s.evaluation.nulls
+    nd = "" if "nulls" in s.evaluation.model_fields_set else d(s.evaluation, "nulls", "evaluation.nulls")
+    out = []
+    if n.draws is None:
+        out.append(
+            "No null draws" + d.note(n, "draws", "evaluation.nulls.draws") +
+            ": no null is run, and the result reports nulls: not_run."
+        )  # fmt: skip
+    else:
+        out.append(f"{n.draws} null draws.")
+    kd = nd or d(n, "kind", "evaluation.nulls.kind")
+    if n.kind == "relabel":
+        out.append("Null kind relabel: the scores are reassigned across names at each decision.")
+    elif n.kind == "time_shift":
+        out.append(
+            "Null kind time_shift: the scores are shifted in time by every offset of at least the gap."
+        )
+    elif _one_entity(s):
+        out.append(f"Null kind auto{kd}: with one entity, the time shift.")
+    else:
+        out.append(
+            f"Null kind auto{kd}: the relabelling null when the median universe has at least "
+            f"{RELABEL_MEDIAN_MIN} names, the time shift otherwise."
+        )
+    rd = nd or d(n, "random_text", "evaluation.nulls.random_text")
+    if n.random_text == "off":
+        out.append("No random-text leg (random_text off).")
+    else:
+        if n.random_text_draws is not None:
+            draws = f"{n.random_text_draws} draws"
+        else:
+            draws = (
+                "as many draws as the null" if n.draws is not None else "no draws while the null is not run"
+            ) + (nd or d(n, "random_text_draws", "evaluation.nulls.random_text_draws"))
+        out.append(f"Random text auto{rd}: if the model reads text, a random-text leg reruns it on random text, "
+                   f"with {draws}.")  # fmt: skip
+    return out
+
+
+def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
+    ev = s.evaluation
+    out = []
+    if ev.metrics is None:
+        out.append("Every performance metric is reported" + d(ev, "metrics", "evaluation.metrics") + ".")
+    else:
+        out.append(f"Metrics listed: {_names(ev.metrics)}; the result reports every performance metric.")
+    if not ev.baselines:
+        out.append("No baseline declared" + d.note(ev, "baselines", "evaluation.baselines") + ".")
+    else:
+        parts = []
+        for b in ev.baselines:
+            if isinstance(b, EncoderFreeBaseline):
+                e = b.encoder_free
+                p = (
+                    f" with parameters {_params(e.measure_params)}"
+                    if e.measure_params
+                    else " with no parameters"
+                )
+                parts.append(f"the encoder-free sibling (the same strategy scored by measure {e.measure}{p})")
+            else:
+                parts.append("equal weight (the same universe, equally weighted)")
+        out.append("Baselines beside the strategy: " + "; ".join(parts) + ".")
+    out += _nulls(s, d)
+    out.append(
+        f"Standard error of a one-entity signal_link slope: {ev.predictive_se}"
+        + d(ev, "predictive_se", "evaluation.predictive_se")
+        + (" (the paper's OLS part)." if ev.predictive_se == "ols" else " (an EWC part).")
+    )
+    if ev.benchmark is None:
+        out.append("No reporting benchmark" + d.note(ev, "benchmark", "evaluation.benchmark") + ".")
+    else:
+        out.append(
+            f"Reporting benchmark {_bench(ev.benchmark)}: alpha, active return and correlation are reported "
+            "beside the metrics."
+        )
+    cuts = d(ev, "lookahead_cuts", "evaluation.lookahead_cuts")
+    if ev.lookahead_check == "on":
+        out.append(
+            "After the run, the look-ahead test" + d(ev, "lookahead_check", "evaluation.lookahead_check") +
+            f" reruns it at {ev.lookahead_cuts} cut decisions{cuts} on data truncated there and with future "
+            "rows injected, and checks that nothing up to each cut changes."
+        )  # fmt: skip
+    else:
+        out.append(f"No look-ahead test (lookahead_check off; {ev.lookahead_cuts} cuts{cuts} when on).")
+    out.append(EXPLORATORY_SENTENCE)
+    return out
+
+
+_BUILDERS = {
+    "header": _header,
+    "period": _period,
+    "universe": _universe,
+    "schedule": _schedule,
+    "signal": _signal,
+    "portfolio": _portfolio,
+    "execution": _execution,
+    "cash and costs": _cash,
+    "hypothesis": _hypothesis,
+    "evaluation": _evaluation,
+}
+
+
+def explain_sheet(sheet: StrategySheet) -> Explanation:
+    """The plain-language restatement of ``sheet`` (see the module docstring)."""
+    d = _Defaults()
+    sections = tuple(Section(b, tuple(_BUILDERS[b](sheet, d))) for b in BLOCKS)
+    text = (
+        "\n\n".join(f"{s.block[0].upper()}{s.block[1:]}\n" + "\n".join(s.sentences) for s in sections) + "\n"
+    )
+    return Explanation(
+        text=text,
+        sections=sections,
+        defaults_applied=tuple(dict.fromkeys(d.paths)),
+        hypothesis_sentence=hypothesis_sentence(sheet),
+    )
+
+
+# --- schemas -------------------------------------------------------------------------------------------------
+
+
+def strategy_schemas() -> dict[str, dict]:
+    """The JSON schemas of ``quant-lab/strategy/v1`` (descriptions and examples),
+    ``quant-lab/backtest-result/v1`` and ``quant-lab/journal/v1``, each with its name as ``$id``."""
+    from quant_lab.backtest.journal import JOURNAL_SCHEMA, JournalLine
+    from quant_lab.backtest.result import STRATEGY_RESULT_SCHEMA, StrategyResult
+
+    bodies = {
+        STRATEGY_SCHEMA: StrategySheet.model_json_schema(by_alias=True),
+        STRATEGY_RESULT_SCHEMA: StrategyResult.model_json_schema(by_alias=True),
+        JOURNAL_SCHEMA: JournalLine.model_json_schema(by_alias=True),
+    }
+    return {name: {"$id": name, **body} for name, body in bodies.items()}

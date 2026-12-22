@@ -8,6 +8,13 @@ from __future__ import annotations
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
+from quant_lab.backtest.explain import (
+    EXPLAIN_SILENT,
+    HYPOTHESIS_TEMPLATES,
+    Explanation,
+    explain_sheet,
+    strategy_schemas,
+)
 from quant_lab.backtest.inference import (
     IC_MIN_NAMES,
     INFERENCE_MIN_N,
@@ -88,6 +95,8 @@ from quant_lab.backtest.sheet import (
 from quant_lab.backtest.validate import Option, Question, Validation, validate_sheet
 
 __all__ = [
+    "EXPLAIN_SILENT",
+    "HYPOTHESIS_TEMPLATES",
     "IC_MIN_NAMES",
     "INFERENCE_MIN_N",
     "JOURNAL_SCHEMA",
@@ -101,6 +110,7 @@ __all__ = [
     "BenchmarkSessions",
     "CheckItem",
     "DecisionContext",
+    "Explanation",
     "InputServices",
     "JournalCheck",
     "JournalLine",
@@ -146,6 +156,7 @@ __all__ = [
     "check_ledger",
     "check_model",
     "effective_trials",
+    "explain_sheet",
     "journal_genesis",
     "ledger_prefix",
     "line_hash",
@@ -171,6 +182,7 @@ __all__ = [
     "series_disclosures",
     "sheet_hash",
     "statistic_series",
+    "strategy_schemas",
     "stratified_cuts",
     "validate_prediction",
     "validate_sheet",

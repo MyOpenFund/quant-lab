@@ -2,7 +2,7 @@
 
 The decision-date engine of `quant_lab.backtest`: the strategy sheet, the clocks, marks and fills, the ledger,
 the input services, the journal and its checks, the look-ahead test, the benchmark run, the result and the run
-directory, the search ledger, the command line, and the parameters register.
+directory, the search ledger, `explain` and the schemas, the command line, and the parameters register.
 
 ## The strategy sheet
 
@@ -731,6 +731,38 @@ correlated returns but uncorrelated residuals, and count as two. **ρ̄ is usual
 IC per weekly or monthly decision reaches 252 common dates only after about 5 or 21 years, so most such pairs
 do not qualify and every variant counts as independent. This is conservative: N_eff is then N.
 
+## `explain` and the schemas
+
+`explain_sheet(sheet)` restates a sheet in plain words, for a client (the MCP) to show the user for approval
+before a run. It reads only the frozen `StrategySheet` the engine runs (no catalog, file or network), so it
+says what the engine will do, and the same sheet always reads the same (parameter keys sorted). It returns an
+`Explanation`:
+
+- `sections`: one `Section(block, sentences)` per block, in a fixed order: header, period, universe (with the
+  sources and the instrument classes), schedule, signal, portfolio, execution, cash and costs, hypothesis,
+  evaluation;
+- `text`: the sections joined, ending with "Every run is exploratory until pre-registration exists: no yes or
+  no.";
+- `hypothesis_sentence`: from `HYPOTHESIS_TEMPLATES` by quantity (`signal_link` on a static universe of one
+  entity has its own); `less` and `two_sided` change the comparison words;
+- `defaults_applied`: the dotted path of every field the sheet leaves at its default (those sentences say
+  "(default)" or "No ... declared"), and `costs` when no class declares a cost ("No cost declared: results are
+  gross of costs.").
+
+Every canonical field is stated except `EXPLAIN_SILENT`: `schema` and each source's connector `kind` (its
+`name` is stated). A test changes each other leaf of the canonical sheet to another valid value and checks
+that the text changes. A field that only some settings read is still stated, with the setting that reads it
+(`vol_lookback` with `inverse_vol`, `roll` with weekly schedules, `predictive_se` with a one-entity
+`signal_link`). `signal.inputs` and `evaluation.metrics` are stated as recorded: the model reads the view and
+what its parameters name, and the result reports every metric. Numbers are written with `{:g}`, or exactly
+when `{:g}` would round; basis points as "5 bp"; dates and instants in ISO (UTC with `Z`); strings inside
+model parameters are quoted.
+
+`strategy_schemas()` gives the JSON schemas of `quant-lab/strategy/v1` (every property with a description,
+many with examples, and the price example and a text sheet as top-level `examples`, both of which parse),
+`quant-lab/backtest-result/v1` and `quant-lab/journal/v1`, each with its name as `$id`. Descriptions and
+examples never enter `model_dump`, so they change no sheet hash.
+
 ## Command line
 
 The three backtest commands print JSON on stdout (`--json` is accepted and changes nothing) and name no
@@ -913,3 +945,8 @@ used by the backtest commands.
 | interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
 | private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
 | `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |
+| `explain` silent fields | `schema`, `sources.*.kind` | `explain.EXPLAIN_SILENT` | [OURS] |
+| `explain` numbers | `{:g}`, or the exact shortest form when `{:g}` would round | `explain.EXPLAIN_FORMAT`, `explain.fmt_number` | spec (`{:g}`); the exact fallback [OURS] |
+| `explain` block order | header, period, universe (sources and classes), schedule, signal, portfolio, execution, cash and costs, hypothesis, evaluation | `explain.BLOCKS` | [OURS] |
+| `explain` relabelling threshold stated | `nulls.kind: auto` relabels when the median universe has at least 10 names | `explain.RELABEL_MEDIAN_MIN` | spec (10 entities); the median [OURS] |
+| one entity in `explain` | a static universe of exactly one entity | `explain` | [OURS] |

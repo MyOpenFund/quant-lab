@@ -117,6 +117,12 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   `[benchmark_misplaced]` beside one) are new. Seed streams `RELABEL_STREAM` (3) and `DRYRUN_STREAM` (4).
   **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): 0.2.0 is unreleased,
   so no hash was published.
+- **`explain` and the schemas** (`explain_sheet`, `Explanation`, `strategy_schemas`): a deterministic
+  plain-language restatement of a sheet that reads only the sheet, states every field the engine reads (a
+  property test changes each one) and every default it applies, with the hypothesis sentence and the
+  closing "exploratory" line; golden-tested. Every sheet field carries a description (many an example) and the
+  strategy schema has two examples that parse; hashes do not change. A sheet's sources are `SheetSource`
+  (a `SourceSpec` with descriptions).
 - **Benchmark run** (`benchmark_run`, `benchmark_sheet`, `benchmark_session_flags`): the sheet's benchmark
   run through the engine alone in its class at zero cost, held long at gross 1, so it is booked first release
   as the strategy is; `[benchmark_missing]`, `[benchmark_absent]`, `[benchmark_delisted]` (a print gap reaching

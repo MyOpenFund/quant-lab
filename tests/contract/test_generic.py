@@ -107,6 +107,8 @@ BACKTEST = [
     "RUN_FILES",
     "read_status",
     "write_status",
+    "explain_sheet",
+    "strategy_schemas",
 ]
 GRAPH = [
     "mutual_knn",
