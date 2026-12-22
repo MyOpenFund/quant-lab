@@ -155,8 +155,8 @@ def test_relabel_power_at_high_coverage():
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="measured outside the band (14.75 % over 400 worlds, 2026-12-22): the null's reassignments add turnover "
-    "(null 0.631 against real 0.408 one-way per decision), so on net returns it is anti-conservative; "
+    reason="measured outside the band (9.50 % over 400 worlds with first_return, 2026-12-22): the null's reassignments "
+    "add turnover (null 0.552 against real 0.408 one-way per decision), so on net returns it is anti-conservative; "
     "the gross rate is in range. Comparing on gross with net beside it (the planned fallback) waits for a ruling",
 )
 def test_relabel_size_on_net_excess_return():

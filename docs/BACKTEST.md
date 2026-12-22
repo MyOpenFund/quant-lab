@@ -784,7 +784,10 @@ all would pass the IC size here too, and the IC size says nothing on persistence
 measured shares above are the evidence for it.
 
 **Net excess return, 400 worlds** (10 bp, quantile 5 long-short; band [2.42 %, 6.58 %], the recentred 4.5 % ± 2 MC
-SE; the plan's [2.8 %, 7.2 %] centred at 5 %). `first_return`: not measured yet (running). The earlier `permutation` revision:
+SE; the plan's [2.8 %, 7.2 %] centred at 5 %). `first_return`: the registered (`greater`) tail rejects **9.50 %** (MC SE 1.5 %), outside the band; `less` 2.25 %,
+two-sided 2.25 %, every world tested; on gross returns 3.50 % (`greater`), 6.00 % (`less`), 4.75 % (two-sided). The
+null turns over 0.552 one-way a decision against 0.408 for the real run (mean null net t −1.81 against −1.44
+observed): less than the earlier revision, still anti-conservative on net. The earlier `permutation` revision:
 the registered (`greater`) tail rejects **14.75 %** (MC SE 1.8 %), far outside the band; the `less` tail 0.5 %,
 two-sided 0.5 %, every world tested. On gross returns the same draws reject 3.25 % (`greater`), 6.75 % (`less`)
 and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per decision against 0.408 for the
