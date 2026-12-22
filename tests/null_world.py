@@ -163,3 +163,53 @@ def per_date_shuffle_predictions(real, draw: int, seed: int) -> dict[int, Predic
             sc[e] = p.scores[fin[j]]
         out[d] = Prediction(sc)
     return out
+
+
+def one_entity_world(
+    years: int = 5,
+    *,
+    rho_score: float = 0.5,
+    seed: int = 0,
+    lead_nan: int = 0,
+    hypothesis: dict | None = None,
+    portfolio: dict | None = None,
+    cost_bp: float = 0.0,
+) -> NullWorld:
+    """One entity ``A``, monthly decisions (last session), iid daily returns of sd 1 %, an AR(``rho_score``) score
+    independent of them; the first ``lead_nan`` decisions have no score (a model's warm-up)."""
+    rng = np.random.default_rng([seed, 20261223])
+    start = date(2010, 1, 4)
+    end = date(2010 + years - 1, 12, 31)
+    hist = CAL.sessions_in_range(date(2009, 12, 1), date(2009, 12, 31))
+    days = hist + CAL.sessions_in_range(start, end)
+    w = World(("A",), start=start, end=end)
+    sheet = w.sheet(
+        schedule={"monthly": "last"},
+        signal={"model": {"name": "constant", "version": "1", "params": {}}},
+        portfolio=portfolio or {"score": {}},
+        cash={"financing_spread_bp": 0.0},
+        kinds={
+            "stock": {
+                "kind": "price",
+                "source": "mkt",
+                "currency": "USD",
+                "close": "close",
+                "cost_bp": float(cost_bp),
+            }
+        },
+        evaluation={"lookahead_check": "off"},
+        hypothesis=hypothesis or {"quantity": "signal_link", "direction": "greater"},
+        seed=int(seed),
+    )
+    D = len(decision_schedule(sheet))
+    x = np.empty(D)
+    x[0] = rng.standard_normal() / np.sqrt(1.0 - rho_score**2)
+    for d in range(1, D):
+        x[d] = rho_score * x[d - 1] + rng.standard_normal()
+    x[:lead_nan] = np.nan
+    prices = 100.0 * np.cumprod(1.0 + rng.normal(0.0, 0.01, len(days)))
+    for i, d in enumerate(days):
+        w.price("A", d, prices[i])
+    from quant_lab.sources.registry import Catalog
+
+    return NullWorld(sheet, Catalog({"mkt": _FixedMem(w.rows, name="mkt")}), x[:, None], ["A"])

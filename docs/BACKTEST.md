@@ -526,10 +526,10 @@ what follows is how they read the run.
 
 ## Nulls
 
-`run_null(sheet, catalog, real, *, kind, draws, workers=1, progress=None, checkpoint=None)` builds the null
+`run_null(sheet, catalog, real, *, kind, draws=None, workers=1, progress=None, checkpoint=None)` builds the null
 distribution of the registered statistic from the real run's cached predictions (`quant_lab.backtest.nulls`).
-This version runs the relabelling null (`kind="relabel"`); the time shift and the random-text leg come next
-(`[not_yet_supported]`).
+This version runs the relabelling null (`kind="relabel"`, `draws` draws) and the time shift (`kind="time_shift"`,
+every offset enumerated, `draws` left unset); the random-text leg comes next (`[not_yet_supported]`).
 
 **The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
 as a set, and a donor map, persistent while donor and receiver both stay scored, reassigns them. For draw `b`:
@@ -561,6 +561,37 @@ decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one e
 (`[null_identity]`). For the `threshold` and `score` rules, which also time the market, the report discloses
 `timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
 timing.
+
+**The time shift** (spec §6.3) tests the timing of the scores against the returns: each name's score path is
+shifted circularly by an offset o (in decisions) while the returns stay where they are. The null score of entity
+e at decision d is its real score at decision (d − o) mod T_d, kept for the names of d's universe; a name absent
+or unscored at the source decision gets NaN, so the NaN mask moves with the scores (`shift_mask_differs` counts
+the offsets whose mask is not the real one). Expected returns and uncertainties move with the scores.
+
+- **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `TIME_SHIFT_MARGIN_SESSIONS` (20,
+  spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
+  g = ⌈g_sessions / sessions_per_decision⌉ decisions, at least 1. Momentum with lookback 126 on weekly decisions
+  gives ⌈146 / 5⌉ = 30; a monthly model with lookback and horizon 0 gives 1 (so the one-entity calibration's
+  T counts decisions).
+- **The offsets**: every o in [g, T_d − g] (`shift_offsets`), each a draw labelled `offset:<o>`. With
+  n_independent = ⌊T_d / g⌋ below `TIME_SHIFT_MIN_INDEPENDENT` (20, spec), or no offset, the leg is
+  `not_enough_data` and runs nothing.
+- **The scored span** [OURS]: T_d counts the decisions from the first with a finite score to the last; the
+  decisions outside it (a model's warm-up, or skips at the end) keep their real predictions and are not shifted
+  (`shift_span` counts them). Shifting a warm-up of NaN scores into the middle would break every one-entity
+  score path into two pieces (no Amihud-Hurvich t) and move a block of cash into the middle of a strategy.
+- A decision the real run skipped replays `Prediction({})`; a skipped source decision gives NaN scores.
+- **The p** is the enumeration's (1 + #{s_o at least as extreme}) / (1 + |O|) in the registered tail, with no
+  Monte Carlo SE (`mc_se` None); offsets without a t are left out (`null_draws_nan`). The test assumes the joint
+  process of scores and returns is stationary (`stationarity_assumed`, always disclosed).
+- **Statistic**: `signal_link` needs no rerun, on one entity or many. On one entity each offset recomputes the
+  Amihud–Hurvich t (`registered_inference`'s leg) on the shifted score path and the real run's next-period
+  returns; on several entities, the rank IC t of the shifted scores (a name whose null score is NaN leaves that
+  decision's IC, and the returns' ranks are recomputed on the names left). A strategy-return quantity reruns
+  every offset (replay + prepared, as the relabelling's draws), gross and net.
+
+The `auto` choice between the two nulls (relabelling on a median universe of 10 names or more, the
+time shift below) belongs to the evaluation; `run_null` runs the kind it is given.
 
 **The runner.** The statistic is the registered HAR t (`NULL_STATISTIC = "t"` [OURS]), not the raw estimate:
 null runs have other volatilities and turnovers, and the t is closer to pivotal; each draw stores the estimate
@@ -601,6 +632,14 @@ weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux
 takes 3.9 s serially; 200 draws took 227 s at 4 fork workers (1.14 s a draw), within the budget. The budget is
 stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 52 s at 1 worker (no rerun).
 
+The time shift reruns every offset for a strategy-return quantity. On a 5-entity copy of the perf world (20 years
+daily, weekly momentum, excess return; `test_time_shift_small_universe_budget`, bound 600 s at 4 workers [OURS],
+the spec's budget applied to the enumerated count), momentum with lookback 126 so that g = 30 and 933 offsets
+(T_d 992, 33 independent shifts): 860 s at 2 fork workers (0.92 s an offset) on a 4-core Linux machine shared
+with other jobs (load about 6). The 4-worker budget has not been measured on an idle machine; at 2 workers it is
+missed. A one-entity `signal_link` offset is one
+Amihud–Hurvich fit (about 0.5 ms): 260 offsets take about 0.13 s.
+
 **Calibration** (`tests/calibration/test_backtest_null_size.py`, 199 draws, size over all worlds with "not
 enough data" counted as no rejection). The worlds (`tests/null_world.py`) carry no effect but the structure a
 wrong null mistakes for one: a common factor, heterogeneous betas and persistent means, scores with a permanent
@@ -618,6 +657,28 @@ Measured (2026-12-22, seed 20261222):
 - Reduced copies under `slow`: 120 smaller worlds (20 names, 3 years) reject 1.7 % (band [1 %, 11 %]); with a
   planted IC of about 0.05 (measured mean 0.047), 60 worlds of the full size reject 88 % (bound > 70 %).
 - The net excess-return calibration (400 worlds, 10 bp, quantile 5 long-short) has not been run yet.
+
+**Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
+measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
+scores, monthly decisions with lookback and horizon 0, so g = 1 and every offset in [1, T] is a draw. The
+statistic is the Amihud–Hurvich t; both tails come from the same draws. "U" is the rate over all worlds (a world
+without an observed t, ρ̂ᶜ ≥ 1, counted as no rejection), "C" over the tested worlds.
+
+| Case (T = 260 unless said) | tested | shift `greater` U / C | shift `less` U / C | conjunction `greater` U / C | conjunction `less` U | bounds |
+|---|---|---|---|---|---|---|
+| no effect, corr 0, AR(0.99) score | 74.6 % | 4.0 / 5.4 % | 3.6 / 4.9 % | 2.4 / 3.2 % | 2.1 % | shift per tail U ≤ 6.5 %, C ≤ 8 % |
+| no effect, corr 0, random-walk score | 54.0 % | 2.6 / 4.8 % | 2.5 / 4.6 % | 1.4 / 2.6 % | 1.4 % | as above |
+| Stambaugh (ρ 0.99, corr −0.9) | 73.7 % | 6.1 / 8.3 % | 0.03 / 0.03 % | 4.7 / 6.3 % | 0.0 % | conjunction `greater` U ≤ 6.5 %, C ≤ 8.5 %; `less` U ≤ 6.5 %; shift `greater` C ≤ 13 % |
+| Stambaugh, T = 520 | 90.7 % | 6.5 / 7.2 % | 0.2 / 0.3 % | 4.8 / 5.3 % | 0.1 % | as above |
+
+On the Stambaugh fixture the Amihud–Hurvich test alone rejects 6.0 / 8.1 % (`greater`, U / C) at T = 260 and
+5.9 / 6.5 % at 520: the shift alone is oversized in the bias direction as much as the analytic test, and the
+conjunction of the two brings the rate back under 5 % over all worlds. Power, one entity, AR(0.9) score,
+corr −0.9, β planted at 2.8 × √((1 − ρ²)/T): the conjunction rejects 85.1 % at T = 260 and 88.9 % at 520 (shift
+alone 88.1 % and 91.0 %; bound > 50 %). The `slow` copy runs the same code on 400 worlds (power 200) with the
+bounds moved out by 3 Monte Carlo SE. The five-name cost-bearing calibration (threshold rule, 10 bp, excess
+return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %,
+`less` tail 5.5 %.
 
 ## The result and the run directory
 
@@ -896,6 +957,10 @@ used by the backtest commands.
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
 | relabelling donor map | an unscored receiver loses its entry; receivers in id order take the free donor of highest priority; a skipped real decision replays `Prediction({})` and keeps the map | `nulls.relabel_step`, `nulls.relabel_predictions` | the algorithm from the spec; these three rules [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
+| time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median [OURS] |
+| time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋) give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
+| time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
+| time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
 | null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |

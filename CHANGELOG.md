@@ -151,6 +151,12 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   spawn elsewhere) independent of the worker count, and resume from a checkpoint. Calibrated on factor worlds
   with persistent means and permanent score components, with a per-date shuffle as the negative control.
   `TradingCalendar.close_utc` is memoised per calendar.
+- **Time-shift null** (`run_null(kind="time_shift")`, `shift_gap`, `shift_offsets`, `shift_predictions`): each
+  name's score path shifted circularly over the scored span, every offset in [g, T_d − g] enumerated (g the
+  model's lookback and horizon plus 20 sessions, in decisions), `not_enough_data` below 20 independent shifts,
+  the enumeration's p. `signal_link` needs no rerun (the Amihud–Hurvich t on one entity, the rank IC t on
+  several); strategy-return quantities rerun each offset. Calibrated on Stambaugh's fixture (the conjunction
+  with the Amihud–Hurvich test), without an effect, with a planted effect, and on a 5-name cost-bearing world.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
