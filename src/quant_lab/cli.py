@@ -671,7 +671,7 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
     out = args.out if args.out is not None else base / "runs" / "dryrun" / sheet.id
     catalog = build_sheet_catalog(sheet, base)
     workers = default_workers() if args.workers is None else args.workers
-    d = dry_run_sheet(sheet, catalog, out, sheet_path=args.sheet, workers=workers)
+    d = dry_run_sheet(sheet, catalog, out, sheet_path=args.sheet, workers=workers, ledger=args.ledger)
     result = load_strategy_result(out / "run" / "result.json")
     not_enough = list((result.decision or {}).get("not_enough_data") or [])
     _print_json(
@@ -686,7 +686,7 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
             "criteria": d.criteria,
             "workers": workers,
             "not_enough_data": not_enough,
-            "ledger": d.ledger,
+            "ledger": {**d.ledger, "dir": _ledger_shown(args.ledger, base)},
             "timings": d.timings,
         }
     )
@@ -969,6 +969,14 @@ def _parser() -> argparse.ArgumentParser:
         metavar="N",
         help=f"processes for the look-ahead reruns and the null draws (default: min({DEFAULT_MAX_WORKERS}, the "
         "CPU count))",
+    )
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger of the real run, or 'off' to record nothing (default: QUANT_LAB_LEDGER, else "
+        "~/.quant-lab/ledger/)",
     )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_dryrun, unexpected="dryrun_failed"))

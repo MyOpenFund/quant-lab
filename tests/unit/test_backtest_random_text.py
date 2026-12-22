@@ -399,8 +399,21 @@ def test_a_draw_equal_to_the_real_run_refuses_the_leg(plugin_models, cat):
     s = _plugin_sheet("test.reads_view")
     real = run_backtest(s, cat, options=RunOptions(ledger=False))
     rep = run_null(s, cat, real, kind="random_text", draws=3)
-    assert rep.status == "refused" and math.isnan(rep.p) and len(rep.draws_detail) == 1
+    assert rep.status == "refused" and math.isnan(rep.p) and len(rep.draws_detail) == 0 and rep.n_used == 0
     assert "null_identity" in {x.code for x in rep.disclosures}
+
+
+def test_a_refused_leg_does_not_depend_on_workers(plugin_models, cat):
+    """Which identical draw finishes first under a pool is chance: the refused report names none of them, so
+    the result is the same serial and with workers."""
+    from quant_lab.backtest.evaluate import NullsBlock
+
+    s = _plugin_sheet("test.reads_view")
+    real = run_backtest(s, cat, options=RunOptions(ledger=False))
+    one = run_null(s, cat, real, kind="random_text", draws=4, workers=1)
+    two = run_null(s, cat, real, kind="random_text", draws=4, workers=2)
+    assert one.status == two.status == "refused" and len(one.draws_detail) == len(two.draws_detail) == 0
+    assert NullsBlock(None, one).to_dict(timings=False) == NullsBlock(None, two).to_dict(timings=False)
 
 
 def test_draws_that_differ_are_checked_and_disclosed(s_text, cat, real):

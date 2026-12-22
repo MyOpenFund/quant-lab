@@ -228,6 +228,17 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`quant-lab/backtest-dryrun/v1`, no path). The look-ahead cuts run in the null runner's process pool and the
   report does not depend on the worker count. Status phases `dryrun_run`, `dryrun_lookahead`, `dryrun_nulls`,
   `dryrun_journal`.
+- **Evaluation and dry run, tightened.** The rule is attainable only with a finite corrected analytic p (and a
+  finite DSR on the DSR route; else `analytic_leg_unavailable`, with its reason) and a null whose p floor is
+  below the level (`null_p_floor_above_level` in `not_enough_data`); a null without an observed t because the
+  series does not vary is `zero_variance`. A run directory's null checkpoint the leg refuses
+  (`[bad_checkpoint]`, e.g. a head that differs only in the observed value) is moved aside and the leg rerun.
+  A refused random-text leg reports no draw, so `result.json` does not depend on `workers`. A run, its
+  evaluation, the look-ahead test, a null leg and a dry run each hold one BLAS thread. `validate_sheet` treats
+  a model reading vectors as reading text, and under `confirmatory` sources that cannot be built or read are an
+  error. `backtest dryrun` takes `--ledger PATH|off` and refuses a run directory as `--out` (`[bad_out_dir]`);
+  a refused main null makes the random-text comparison `no_comparison`. The decision's `reason` reads
+  "exploratory: no confirmatory gate yet".
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

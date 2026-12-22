@@ -6,10 +6,11 @@
   series and entities the sheet names but the data lacks (``unknown_series``, ``unknown_entity``). With
   ``confirmatory`` it adds what a confirmatory run will require: a hypothesis, a cash rate for
   ``excess_return`` and ``alpha``, ``MIN_CONFIRMATORY_NULL_DRAWS`` null draws, the required baselines, the
-  look-ahead test, and a benchmark present at ``period.as_of``.
+  look-ahead test, a benchmark present at ``period.as_of``, and data that can be checked (sources that cannot be
+  built or read are ``catalog_not_checked`` errors; without a catalog or a base directory it stays a warning).
 - **Warnings** are choices a run accepts and discloses: no costs, nulls off, a missing baseline, the
   look-ahead test off, a delisting return in the position's favour, random-text draws on a model that reads no
-  text, a universe where nobody leaves over more than ``UNIVERSE_TURNOVER_MIN_YEARS`` years, and a catalog that
+  text (neither documents nor vectors, ``nulls.RANDOM_TEXT_INPUTS``), a universe where nobody leaves over more than ``UNIVERSE_TURNOVER_MIN_YEARS`` years, and a catalog that
   was not checked.
 - **Questions** are the decisions the sheet leaves to a default and that change the result. Each names its
   sheet ``field``, why it matters, its options and the default that applies. Every option's ``value`` and the
@@ -31,6 +32,7 @@ from typing import Any
 import pandas as pd
 
 from quant_lab.backtest.models import build_model
+from quant_lab.backtest.nulls import RANDOM_TEXT_INPUTS
 from quant_lab.backtest.sheet import (
     SheetError,
     SheetProblem,
@@ -58,7 +60,6 @@ UNIVERSE_TURNOVER_MIN_YEARS = 5
 (``static_never_leaves``, ``members_never_leave``): it usually holds only today's survivors."""
 
 DAYS_PER_YEAR = 365.25
-TEXT_INPUT = "documents"  # a model whose ModelInfo.inputs holds it reads text
 MAIN_SERIES = {"price": "close", "index": "level", "return": "returns"}
 OPTIONAL_SERIES = {"price": ("dividends", "splits")}
 
@@ -886,7 +887,7 @@ def validate_sheet(
         return _done(errors, warnings, [], False, confirmatory)
 
     info = _model_info(sheet, errors)
-    reads_text = None if info is None else TEXT_INPUT in info.inputs
+    reads_text = None if info is None else any(i in RANDOM_TEXT_INPUTS for i in info.inputs)
     errors += _text_source_checks(sheet)
     warnings += _sheet_warnings(sheet, reads_text, confirmatory)
     if confirmatory:
@@ -894,11 +895,12 @@ def validate_sheet(
 
     checked = False
     benchmark_q = None
+    unchecked: list[SheetProblem] = []
     if catalog is None and base_dir is not None:
         try:
             catalog = build_sheet_catalog(sheet, base_dir)
         except Exception as e:  # noqa: BLE001 - a source that cannot be built is a warning, never a crash
-            warnings.append(
+            unchecked.append(
                 _p(
                     "sources",
                     "catalog_not_checked",
@@ -936,7 +938,9 @@ def validate_sheet(
             warnings += _turnover_warnings(sheet, data, printed)
             checked = True
         except Exception as e:  # noqa: BLE001 - a source that fails on read is a warning, never a crash
-            warnings.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))
+            unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))
+    # a confirmatory run needs its data checked: sources that cannot be built or read are an error there
+    (errors if confirmatory else warnings).extend(unchecked)
     return _done(errors, warnings, _questions(sheet, info, benchmark_q), checked, confirmatory)
 
 

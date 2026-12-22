@@ -15,6 +15,10 @@ after the last close shows in the final equity. Every per-run structure is built
 The universe is a booking read: the engine reads members in an untracked view at ``t_d`` (in a fresh run and
 in a prepared rerun alike), so it never shows in the decision's reads, which are the model's. The ledger
 identity is checked at every session close and at every decision.
+
+A run holds one BLAS thread (``one_blas_thread``) from start to end, as the null draws, the look-ahead reruns and
+the dry run's reruns compared with it exactly do (a pool worker holds one too), so a prediction never differs
+in the last bit between a run and its rerun [OURS].
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -78,6 +83,30 @@ LOOKAHEAD_STREAM = 1
 INJECTION_STREAM = 2
 RELABEL_STREAM = 3  # then the null draw's index
 DRYRUN_STREAM = 4  # then the dry run leg's index
+
+_BLAS = {"depth": 0, "limits": None}
+_BLAS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def one_blas_thread():
+    """Hold BLAS (and OpenMP) to one thread inside the block (``threadpoolctl.threadpool_limits(1)``). Re-entrant:
+    only the outermost block sets the limit and gives the earlier one back, so the reruns nested in a run cost
+    nothing more."""
+    from threadpoolctl import threadpool_limits
+
+    with _BLAS_LOCK:
+        if _BLAS["depth"] == 0:
+            _BLAS["limits"] = threadpool_limits(1)
+        _BLAS["depth"] += 1
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS["depth"] -= 1
+            if _BLAS["depth"] == 0:
+                limits, _BLAS["limits"] = _BLAS["limits"], None
+                limits.restore_original_limits()
 
 
 @dataclass(frozen=True)
@@ -336,7 +365,13 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
     holds run files without a quant-lab status, is ``[bad_out_dir]``. The run is recorded in the search ledger (``RunOptions.ledger``): a start entry
     before its first booking window, then a completion with its stored series, or a failure entry when it
-    raises."""
+    raises; an evaluation that raises comes after the completion, so the ledger holds a complete run beside the
+    ``failed`` status. The run holds one BLAS thread (``one_blas_thread``)."""
+    with one_blas_thread():
+        return _run_backtest(sheet, catalog, options)
+
+
+def _run_backtest(sheet, catalog, options: RunOptions | None) -> BacktestResult:
     opts = options or RunOptions()
     if opts.out_dir is None:
         return _recorded_run(sheet, catalog, opts)

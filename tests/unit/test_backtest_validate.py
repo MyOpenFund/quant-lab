@@ -542,3 +542,37 @@ def test_catalog_lacking_a_declared_source():
 
     v = validate_sheet(sheet_dict(), catalog=Catalog({}))
     assert ("instruments.stock.source", "unknown_source") in {(p.path, p.code) for p in v.errors}
+
+
+def test_a_vectors_only_model_reads_text(monkeypatch):
+    """A model reading vectors and no documents still gets the random-text leg: no ``random_text_without_text``,
+    and its random-text draws are checked under ``confirmatory``."""
+    import dataclasses
+    import importlib
+
+    vmod = importlib.import_module("quant_lab.backtest.validate")
+    real = vmod._model_info
+
+    def vectors_only(s, errors):
+        info = real(s, errors)
+        return None if info is None else dataclasses.replace(info, inputs=("vectors",))
+
+    monkeypatch.setattr(vmod, "_model_info", vectors_only)
+    d = sheet_dict(evaluation={"nulls": {"draws": 50, "random_text_draws": 40}})
+    assert "random_text_without_text" not in codes(validate_sheet(d).warnings)
+    ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200, "random_text_draws": 50}}
+    v = validate_sheet(complete(evaluation=ev), confirmatory=True)
+    assert ("evaluation.nulls.random_text_draws", "null_draws_too_few") in {
+        (p.path, p.code) for p in v.errors
+    }
+
+
+def test_confirmatory_data_that_cannot_be_checked_is_an_error(tmp_path):
+    import yaml
+
+    p = tmp_path / "s.yaml"
+    p.write_text(yaml.safe_dump(sheet_dict(mkt_path="missing.csv")), encoding="utf-8")
+    v = validate_sheet(p, confirmatory=True)
+    assert not v.ok and "catalog_not_checked" in codes(v.errors)
+    assert "catalog_not_checked" not in codes(v.warnings)
+    assert "catalog_not_checked" in codes(validate_sheet(p).warnings) and validate_sheet(p).ok

@@ -72,12 +72,14 @@ baseline is never declared (the evaluation adds it).
 
 **Warnings** are accepted and disclosed: `no_costs` (every `cost_bp` none or 0), `nulls_off`,
 `baseline_missing` and `lookahead_off` (exploratory), `random_text_without_text` (`random_text_draws` on a
-model that reads no text), `delisting_return_favourable` (a long return above 0 or a short return below 0),
+model that reads no text: neither documents nor vectors, `nulls.RANDOM_TEXT_INPUTS`, as the evaluation decides), `delisting_return_favourable` (a long return above 0 or a short return below 0),
 `static_never_leaves` and `members_never_leave` (with the catalog, over a period longer than
 `UNIVERSE_TURNOVER_MIN_YEARS` years: no static entity's last print is stale against the latest one, by the
 sheet's stale rule, or no members row is 0 or below), and `catalog_not_checked` (the sheet has errors, no
 catalog or base directory was given, or the sources cannot be built or read; the message names the error
-code, never a path).
+code, never a path). With `confirmatory`, sources that cannot be built or read are a `catalog_not_checked`
+error instead (a confirmatory run needs its data checked); without a catalog or a base directory it stays a
+warning (the caller chose a check of the sheet alone) [OURS].
 
 **Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
 `hypothesis`, `costs` (no class declares `cost_bp`), `cash` (no `cash.rate`), `selected_at` (a static universe),
@@ -806,8 +808,10 @@ with `random_text_not_applicable` (or `random_text_off`). Its draw count is `ran
   at the first random token a measure asks for.
 - **A void leg is refused.** After each draw the run's scores are compared with the real run's; a draw equal at
   every decision (a model that reads the view directly, not through the input services) stops the leg with
-  `status="refused"`, p NaN and the disclosure `null_identity`. A leg that passes the check discloses
-  `random_text_draws_differ`.
+  `status="refused"`, p NaN and the disclosure `null_identity`. The refused report holds no draw and names
+  none (`draws_detail` empty, `n_used` 0, no turnover): with workers, which identical draw finishes first is
+  chance, so the report, and `result.json`, do not depend on `workers` [OURS]. A leg that passes the check
+  discloses `random_text_draws_differ`.
 - **One variant per draw, a fresh cache.** The inputs carry the variant `random-text:<b>` and no cache, so each
   draw's run makes a fresh `MeasureCache` and every key it stores names its variant: a draw never reads a real
   value, and a real run never reads a draw's (a test shares one cache between a real run and two draws, poisons
@@ -986,8 +990,15 @@ The order is fixed:
    relabelling and the random text take the sheet's draws (`random_text_draws`, else `draws`); the time shift
    enumerates its offsets. In a run directory a leg's checkpoint `nulls/<kind>.jsonl` whose head names another
    sheet, data, model code or null is moved to `nulls/<kind>.stale.jsonl` (an earlier one replaced) and the leg
-   starts afresh, disclosed `null_checkpoint_discarded` [OURS]; `run_null(checkpoint=...)` given a file keeps the
-   hard `[bad_checkpoint]`.
+   starts afresh, disclosed `null_checkpoint_discarded` [OURS]. A head equal but for the observed value (known
+   only once the leg starts), or a file the leg refuses otherwise (`[bad_checkpoint]`: unreadable, a malformed
+   line), is moved aside the same way and the leg reruns once [OURS: a reused run directory must not fail the
+   run]. `run_null(checkpoint=...)` given a file keeps the hard `[bad_checkpoint]`.
+
+An evaluation that raises, during `run_backtest(out_dir=...)`, fails the run after the search ledger recorded
+it: the ledger holds a complete run (its completion entry and series, so later corrections count it) and the
+run directory holds a `failed` status and no result [OURS: the run was made and looked at; the ledger records
+looks, not results].
 
 **Minimum detectable effect** (`mde`, per quantity): at power `MDE_POWER` (0.80) and the corrected level. The t
 form is `(t_{1−α*,ν} + t_{0.80,ν})·SE` (`stats.mde_t`), α* = `sidak_level(0.05, N_eff)`, halved for `two_sided`,
@@ -1000,15 +1011,24 @@ units; the Sharpe form has `se_sharpe`, the Sharpe's standard error at SR₀, in
 **Decision** (`decision`): `rule` ("corrected analytic p < 0.05 and null p < 0.05"), `correction`,
 `analytic_p_corrected`, `dsr`, `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
 status, p, usable draws), `attainable`, `not_enough_data`, `disclosures`, `verdict: null` and `reason`
-("exploratory until the 2c gate"). `not_enough_data` names `rho_c_ge_1` (the Amihud–Hurvich ρ̂ᶜ at or above 1),
+("exploratory: no confirmatory gate yet"). `not_enough_data` names `rho_c_ge_1` (the Amihud–Hurvich ρ̂ᶜ at or above 1),
 `independent_shifts_below_20` (the time shift's ⌊T_d/g⌋ or its offsets below 20), `too_few_observations` (fewer
-than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing) and
-`null_draws_below_20` (a leg with fewer than 20 usable draws: 1/(1 + 19) = 0.05 is not below 0.05; a time shift
-with enough offsets but fewer than 20 with a finite t, `shift_too_few_finite`, maps here). `attainable` is false when a null leg did not run, was refused or
-lacks data, `not_enough_data` is not empty, there is no hypothesis, or the null p is NaN [OURS: a rule without
-its null leg or its corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`,
+than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing),
+`zero_variance` (a null whose observed t is missing because the registered series does not vary, the
+registered reason `zero_variance`), `null_draws_below_20` (a leg with fewer than 20 usable draws: 1/(1 + 19) =
+0.05 is not below 0.05; a time shift with enough offsets but fewer than 20 with a finite t,
+`shift_too_few_finite`, maps here) and `null_p_floor_above_level` (a relabelling whose smallest attainable p,
+`nulls.null_p_floor`, is not below the level: it cannot reject). `attainable` is false when a null leg did not
+run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the null p is NaN, or
+the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR) [OURS: a rule
+without its null leg or its corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`,
 `random_text_off`, `null_refused`, `null_net_anticonservative` (a leg whose net p is anti-conservative in the
-registered direction: no null p, so not attainable, pending a ruling on the fallback to gross), `no_hypothesis`; `random_text_off`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. `Evaluation.degraded` is true when
+registered direction: no null p, so not attainable, pending a ruling on the fallback to gross),
+`analytic_leg_unavailable` (the corrected analytic leg is missing; the evaluation's disclosure of that code
+names why: the DSR's reason or the registered inference's), `no_hypothesis`; `random_text_off`,
+`analytic_leg_unavailable`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. The
+module's constants are reached with `importlib.import_module("quant_lab.backtest.evaluate")` (the package's
+`evaluate` is the function). `Evaluation.degraded` is true when
 `not_enough_data` is not empty.
 
 ## The dry run
@@ -1022,8 +1042,8 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
 - **The real run is recorded.** It is a look at the real result, so it enters the search ledger like any
   top-level run, its start entry marked `kind_of_run: "dryrun"` (`RunOptions.kind_of_run`): with the same sheet
   hash it adds a run, not a variant. Its result discloses `lookahead_in_dryrun` (its look-ahead test is the dry
-  run's) and it runs with one BLAS thread (`threadpool_limits(1)`), as the reruns compared with it exactly do, so
-  a prediction cannot differ in the last bit. A `sheet_path` holding another sheet is refused before the run
+  run's). The whole dry run holds one BLAS thread (`engine.one_blas_thread`, `threadpool_limits(1)`), as the
+  reruns compared with it exactly do, so a prediction cannot differ in the last bit. A `sheet_path` holding another sheet is refused before the run
   (`[bad_option]`). `dryrun.json`'s `ledger` gives the real run's `recorded`, `run_id` and `kind_of_run`. Every
   other run of the dry run is internal (no ledger entry, no statistic, no look-ahead test, nothing written).
 - **`lookahead`.** `lookahead_test` with `lookahead_cuts` (20, or the sheet's `evaluation.lookahead_cuts` when
@@ -1292,11 +1312,14 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
   `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
   for approval before `run`.
-- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N]` runs `dry_run_sheet` with the default criteria
-  into `DIR`, by default `runs/dryrun/<sheet id>/` next to the sheet ([OURS]), `--workers` as for `run`
-  (`min(4, os.cpu_count())` by default). It prints `dir`, `files`, `sheet` (`id`, `sheet_hash`),
-  `data_fingerprint`, `verdict`, `failing`, `legs` (each leg's status), `criteria`, `workers`, `not_enough_data`
-  (the real run's decision list), `ledger` and `timings`. A `suspect` verdict exits `1` with `[dryrun_suspect]`
+- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N] [--ledger PATH|off]` runs `dry_run_sheet` with the
+  default criteria into `DIR`, by default `runs/dryrun/<sheet id>/` next to the sheet ([OURS]), `--workers` as
+  for `run` (`min(4, os.cpu_count())` by default), `--ledger` as for `run` (the real run's search ledger). It
+  prints `dir`, `files`, `sheet` (`id`, `sheet_hash`), `data_fingerprint`, `verdict`, `failing`, `legs` (each
+  leg's status), `criteria`, `workers`, `not_enough_data` (the real run's decision list), `ledger` (`recorded`,
+  `run_id`, `kind_of_run` and `dir` as `run` shows it) and `timings`. A `DIR` holding a run's files beside its
+  status (`journal.jsonl`, `result.json`, ...: a run directory, not a dry run's) is `[bad_out_dir]`, nothing
+  removed. A `suspect` verdict exits `1` with `[dryrun_suspect]`
   (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists
   `not_enough_data` exits `3` with `[degraded_data]`, as `run` does: the data cannot answer, which is not a
   success; else `0`.
@@ -1340,7 +1363,7 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
 **Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
 `{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); absolute
 paths are replaced by `<path>` on every stderr line of a backtest command, the coded line included. An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
-scrubbed (`[validate_failed]`, `[explain_failed]` for the other two). `validate` exits `1` with
+scrubbed (`[validate_failed]`, `[explain_failed]` and `[dryrun_failed]` for the other three). `validate` exits `1` with
 `[sheet_invalid]` after printing its JSON when the sheet has an error. Or, after
 writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
 written journal that does not check (`[journal_check_failed]`); or a journal check that fails
@@ -1380,9 +1403,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
   averages 0.088 over 90 decisions (14 with fewer than 3 scored names dropped). `strategy.yaml` registers
   `signal_link`, `greater`, with the `equal_weight` baseline, 200 relabelling draws and 20 random-text draws
   (`random_text_draws`, below the confirmatory 200 to keep CI short); on seed 7 its relabelling null p is
-  0.080 and its random-text p 0.143, and its dry run is clean. The price example registers `excess_return`,
+  0.080 and its random-text p 0.143 (indicative: measured before the relabelling's first-return map), and its
+  dry run is clean. The price example registers `excess_return`,
   `greater`, with the `equal_weight` baseline and 200 relabelling draws; on seed 7 the planted momentum is
-  weak net of costs (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p is 0.080.
+  weak net of costs (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p is 0.0896 under the
+  first-return map.
 
 ## Parameters register
 
@@ -1496,7 +1521,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | dry-run finite-draw floor | the location criterion is untestable (a failure) with fewer than 20 finite draws on a side | `dry_run_sheet(min_finite_draws=)`, `sheet.NULL_DRAWS_MIN` | [OURS] |
 | dry-run rank IC comparison | median universe per decision of at least 3 names (`IC_MIN_NAMES`), else the gross t | `dryrun._compared` | [OURS] |
 | dry-run criteria and file | `DEFAULT_CRITERIA`: 20 cuts, 3 fast-path draws, 20 random-text draws, 200 null draws, z 3.29, 20 finite draws; recorded in `dryrun.json` (`DRYRUN_SCHEMA`, `quant-lab/backtest-dryrun/v1`) as used | `dryrun.DEFAULT_CRITERIA`, `dryrun.DRYRUN_SCHEMA` | the cuts and z from the spec and phase 1; the draw counts [OURS] |
-| dry-run real run threads | one BLAS thread (`threadpool_limits(1)`) | `dryrun.dry_run_sheet` | [OURS] |
+| run, rerun and evaluation threads | one BLAS thread (`threadpool_limits(1)`) for a whole run, its evaluation, the look-ahead test, a null leg and a dry run; one per pool worker | `engine.one_blas_thread` | [OURS] |
 | dry-run real run | recorded in the search ledger (`kind_of_run: "dryrun"`); its own look-ahead test off (the dry run's replaces it) | `dryrun.dry_run_sheet` | the record from the spec; the test off [OURS] |
 | dry-run fast path | 3 draws of the main null, prepared replay equal to a replay without it (equity frame, journal lines but `replayed` and the hashes); offsets spread evenly, from 1 when too few, the real predictions when there is none | `dryrun.DRYRUN_FAST_PATH_DRAWS` | [OURS] |
 | dry-run random-text location | 20 random-text draws against the main null (the sheet's draws, else 200); compared on the rank IC t for ranking sheets of several names or `signal_link`, the gross t for other strategy returns, the registered t for one-entity `signal_link`; z 3.29 | `dryrun.DRYRUN_RANDOM_TEXT_DRAWS`, `dryrun.DRYRUN_NULL_DRAWS`, `dryrun.Z_LOCATION`, `dryrun.location_check` | phase 1's `null_location`; the statistic choice and the draw counts [OURS] |
@@ -1525,7 +1550,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | `evaluate.evaluate` | [OURS] |
 | null draws in the decision | a leg with fewer than 20 usable draws is `null_draws_below_20` | `evaluate.NULL_DRAWS_MIN_P` | from the empirical p |
 | result timings | the null reports in `result.json` leave out `seconds` and `workers` (the `Evaluation` keeps them) | `result` | [OURS] |
-| stale null checkpoint in a run directory | moved to `nulls/<kind>.stale.jsonl`, the leg rerun, `null_checkpoint_discarded`; an explicit `checkpoint=` stays `[bad_checkpoint]` | `evaluate.STALE_SUFFIX` | [OURS] |
+| stale null checkpoint in a run directory | moved to `nulls/<kind>.stale.jsonl`, the leg rerun, `null_checkpoint_discarded` (also a head that differs only in the observed value, or a file the leg refuses with `[bad_checkpoint]`: rerun once); an explicit `checkpoint=` stays `[bad_checkpoint]` | `evaluate.STALE_SUFFIX` | [OURS] |
 | N_eff of exploratory quantities | one N_eff, from the trials of the stored (excess-return) series, for every quantity of a run without a hypothesis | `evaluate.evaluate` | [OURS] |
 | ledger check in the result | the run's prefix only: chain and the prefix's series files | `evaluate._prefix_check` | [OURS] |
 | equal-weight gross | the sheet's gross, long only; above 1 disclosed `equal_weight_levered` | `evaluate.baseline_sheet` | [OURS] |

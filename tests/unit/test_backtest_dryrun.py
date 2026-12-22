@@ -671,3 +671,63 @@ def test_run_result_points_at_the_dry_run_and_the_sheet_cuts_count(tmp_path):
     assert d.criteria["lookahead_cuts"] == 5 and len(d.legs["lookahead"]["tested"]) == 5
     body = json.loads((tmp_path / "dry" / "run" / "result.json").read_text(encoding="utf-8"))
     assert "lookahead_in_dryrun" in json.dumps(body["disclosures"])
+
+
+def test_a_refused_main_null_is_no_comparison(monkeypatch, clean):
+    """The random-text comparison with its main null refused (an identity relabelling) cannot compare."""
+    from quant_lab.backtest.nulls import NullReport
+
+    path, _, _ = clean
+    s, cat = _load(path)
+    real = run_backtest(s, cat, options=RunOptions(ledger=False, lookahead=False))
+
+    def report(kind, status):
+        return NullReport(kind, status, 20, 0, 0, 1.0, None, math.nan, None, math.nan, "positive", None, None,
+                          None, 0.0, 1, False)  # fmt: skip
+
+    def fake(sheet, catalog, real, **kw):
+        if kw["kind"] == "random_text":
+            return report("random_text", "done"), None
+        return report(kw["kind"], "refused"), None
+
+    monkeypatch.setattr(dryrun, "_reads_text", lambda sheet: True)
+    monkeypatch.setattr(dryrun, "_try_null", fake)
+    leg = dryrun._random_text_leg(s, cat, real, "relabel", dict(DEFAULT_CRITERIA), 1, lambda d, n: None)
+    assert leg["status"] == "fail" and [c["code"] for c in leg["causes"]] == ["no_comparison"]
+    assert "refused" in leg["causes"][0]["detail"]
+
+
+def test_a_run_directory_is_not_a_dry_run_directory(clean, tmp_path):
+    """A run directory's files are not the dry run's to remove: refused, left as they are."""
+    path, _, _ = clean
+    s, cat = _load(path)
+    out = tmp_path / "r"
+    run_backtest(s, cat, options=RunOptions(out_dir=out, ledger=False, lookahead=False))
+    before = (out / "result.json").read_bytes()
+    with pytest.raises(QuantLabError, match="bad_out_dir"):
+        dry_run_sheet(s, cat, out, sheet_path=path, **FAST)
+    assert (out / "result.json").read_bytes() == before and not (out / "dryrun.json").exists()
+
+
+def test_a_path_in_a_leg_error_is_scrubbed_and_legs_hold_one_blas_thread(tmp_path, monkeypatch):
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    secret = tmp_path / "secret" / "draws.bin"
+
+    def boom(*a, **k):
+        raise RuntimeError(f"cannot read {secret}")
+
+    seen: set[int] = set()
+    journal = dryrun._journal_leg
+
+    def spy(*a, **k):
+        seen.update(i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas")
+        return journal(*a, **k)
+
+    monkeypatch.setattr(dryrun, "_draws", boom)
+    monkeypatch.setattr(dryrun, "_journal_leg", spy)
+    with threadpool_limits(2):
+        _dry(_write(_price_world(), tmp_path / "data"), tmp_path / "dry", lookahead_cuts=1)
+    text = (tmp_path / "dry" / "dryrun.json").read_text(encoding="utf-8")
+    assert "cannot read <path>" in text and str(tmp_path) not in text
+    assert seen == {1}

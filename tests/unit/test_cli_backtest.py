@@ -459,9 +459,6 @@ def test_journal_check_sheet_needs_with_data(ran, folder):
 
 
 # --- run --ledger --------------------------------------------------------------------------------------------
-# TODO(plan 2b-2, Task 14 second part): `backtest dryrun SHEET [--out DIR] [--workers N]`, `--workers N` on
-# `backtest run`, and exit code 3 (`[degraded_data]`) for a run whose decision lists not_enough_data, once
-# the nulls and the dry run land.
 
 
 def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
@@ -849,3 +846,22 @@ def test_dryrun_workers_below_1_is_a_usage_error(folder, tmp_path, bad):
     code, stdout, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", tmp_path / "d", "--workers",
                                 bad])  # fmt: skip
     assert code == EXIT_ERROR and stdout == "" and "[usage]" in stderr
+
+
+@pytest.mark.parametrize(("arg", "expected"), [("off", False), ("L", "L")])
+def test_dryrun_ledger_reaches_the_dry_run(folder, tmp_path, monkeypatch, arg, expected):
+    from quant_lab import cli as cli_mod
+    from quant_lab.errors import QuantLabError
+
+    seen = {}
+
+    def spy(*a, **k):
+        seen.update(k)
+        raise QuantLabError("bad_option", "stopped by the test")
+
+    monkeypatch.setattr(cli_mod, "dry_run_sheet", spy)
+    ledger = arg if arg == "off" else tmp_path / arg
+    code, _, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", tmp_path / "d", "--workers", "1",
+                           "--ledger", ledger])  # fmt: skip
+    assert code == EXIT_ERROR and "stopped by the test" in stderr
+    assert seen["ledger"] == (False if expected is False else tmp_path / "L")

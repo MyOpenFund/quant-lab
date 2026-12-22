@@ -1,4 +1,4 @@
-"""Opt-in dry-run timing (QUANT_LAB_PERF=1) on the 2b-1 perf world (20 years daily, 500 entities, weekly momentum,
+"""Opt-in dry-run timing (QUANT_LAB_PERF=1) on the backtest perf world (20 years daily, 500 entities, weekly momentum,
 quantile 5) with a members universe: 20 + 10 look-ahead cuts, the fast path, 200 relabelling draws of the
 null-inputs leg (excess return, so every draw reruns), the journal check with data. Bound 25 minutes [OURS: about
 9 of cuts and 6 of draws at 4 workers, plus the run and the check], stated at 4 workers;

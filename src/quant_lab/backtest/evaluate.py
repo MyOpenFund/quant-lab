@@ -21,7 +21,9 @@ verdict is left empty (``decision["verdict"] is None``).
    ``RELABEL_MEDIAN_MIN`` names, else shifts in time), then the random-text leg for a model that reads text.
    Without ``nulls.draws`` no null runs (``nulls_not_run``). The relabelling and the random text take the
    sheet's draws (``random_text_draws``, else ``draws``); the time shift enumerates its offsets. A stale
-   checkpoint in the run directory is moved aside (``STALE_SUFFIX``, ``null_checkpoint_discarded``).
+   checkpoint in the run directory, or one the leg refuses (``[bad_checkpoint]``: a head that differs only in
+   the observed value, a damaged file), is moved aside (``STALE_SUFFIX``, ``null_checkpoint_discarded``) and the
+   leg runs afresh, once.
 
 The minimum detectable effect is at the corrected level with power ``MDE_POWER``: the t form
 ``(t_{1-a*} + t_{power}) SE`` (``stats.mde_t``, ``a*`` the Sidak level, halved two-sided) beyond the
@@ -30,12 +32,16 @@ threshold, or, for a DSR-governed hypothesis, the Sharpe ``SR0 + (z_{DSR_LEVEL} 
 
 ``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p, or ``1 - DSR``), ``dsr``,
 ``null_p`` (``nulls.combined_null_p``: the larger p of the legs run), ``null_legs``, ``attainable`` (false
-without a hypothesis, ``no_hypothesis``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``,
-``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason),
+without a hypothesis, ``no_hypothesis``, or without a finite corrected p, and for the DSR route a finite DSR,
+``analytic_leg_unavailable``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``,
+``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason, or a null whose
+observed t is missing), ``zero_variance`` (a null whose observed t is missing because the series does not vary),
 ``null_draws_below_20`` (also a time shift with enough offsets but fewer than 20 finite ones,
-``shift_too_few_finite``)), ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``,
-``null_refused``, ``null_net_anticonservative`` (a leg whose net p is no test: no null p, not attainable),
-``no_hypothesis``), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
+``shift_too_few_finite``), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level)),
+``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
+``null_net_anticonservative`` (a leg whose net p is no test: no null p, not attainable),
+``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
+``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
 ``not_enough_data`` is not empty. See docs/BACKTEST.md (Evaluation).
 """
 
@@ -52,7 +58,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from quant_lab.backtest.engine import BacktestResult, RunOptions, run_backtest
+from quant_lab.backtest.engine import BacktestResult, RunOptions, one_blas_thread, run_backtest
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
 from quant_lab.backtest.inference import (
     INFERENCE_MIN_N,
@@ -143,7 +149,7 @@ CROSS_SECTIONAL_RULES = ("rank", "quantile", "top_k")
 BASELINES = ("equal_weight", "encoder_free", "benchmark")
 
 DECISION_RULE = "corrected analytic p < 0.05 and null p < 0.05"
-EXPLORATORY_REASON = "exploratory until the 2c gate"
+EXPLORATORY_REASON = "exploratory: no confirmatory gate yet"
 
 _UNITS = {
     "excess_return": "return per session",
@@ -341,7 +347,9 @@ def _try_registered(sheet, res, bench) -> tuple[RegisteredInference | None, str 
     try:
         return _registered(sheet, res, bench), None
     except QuantLabError as e:
-        return None, f"[{e.code}] {e.message}"
+        from quant_lab.backtest.jobs import scrub_paths
+
+        return None, scrub_paths(f"[{e.code}] {e.message}")  # the result names no host path
 
 
 # --- the evaluation -------------------------------------------------------------------------------------------
@@ -542,15 +550,14 @@ def _no_dsr(label: str, n_eff: float, reason: str) -> DSRResult:
     return DSRResult(math.nan, math.nan, math.nan, False, label, n_eff, False, reason)
 
 
-def _refused(kind: str, e: QuantLabError, tail: str) -> NullReport:
-    return NullReport(kind, "refused", 0, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None, None, None,
-                      0.0, 1, False, (Disclosure(e.code, e.message),))  # fmt: skip
+# a leg disclosing it cannot give a p below the level (``nulls.null_p_floor``): a ``not_enough_data`` reason
+_NULL_P_FLOOR = "null_p_floor_above_level"
 
 
-def _leg_reasons(r: NullReport) -> list[str]:
+def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
     if r.status == "not_enough_data":
-        if math.isnan(r.observed):
-            return ["too_few_observations"]
+        if math.isnan(r.observed):  # the run's own t is missing: the registered reason says why
+            return ["zero_variance" if registered.reason == "zero_variance" else "too_few_observations"]
         if r.kind == "time_shift" and (
             r.n_independent is None or r.n_independent < NULL_DRAWS_MIN_P or r.draws < NULL_DRAWS_MIN_P
         ):
@@ -558,7 +565,24 @@ def _leg_reasons(r: NullReport) -> list[str]:
         return ["null_draws_below_20"]
     if r.status == "done" and 1.0 / (1.0 + r.n_used) >= DECISION_LEVEL:
         return ["null_draws_below_20"]
+    if r.status == "done" and any(d.code == _NULL_P_FLOOR for d in r.disclosures):
+        return [_NULL_P_FLOOR]
     return []
+
+
+def _analytic_unavailable(registered: RegisteredInference, correction: str, corrected_p,
+                          dsr: DSRResult | None) -> str | None:  # fmt: skip
+    """Why the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR), or
+    ``None`` when it is there or there is no hypothesis to correct."""
+    if correction == "none":
+        return None
+    p_ok = corrected_p is not None and math.isfinite(float(corrected_p))
+    dsr_ok = correction != "dsr" or (dsr is not None and math.isfinite(float(dsr.dsr)))
+    if p_ok and dsr_ok:
+        return None
+    why = (dsr.reason if correction == "dsr" and dsr is not None else None) or registered.reason
+    what = "deflated Sharpe ratio" if correction == "dsr" else "Sidak-corrected p"
+    return f"no {what}: {why or 'not finite'}"
 
 
 def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr: DSRResult | None,
@@ -585,13 +609,16 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
     if dsr is not None and dsr.reason == "too_few_observations":
         reasons.append("too_few_observations")
     for r in legs:
-        reasons.extend(_leg_reasons(r))
+        reasons.extend(_leg_reasons(r, registered))
     reasons = list(dict.fromkeys(reasons))
+    analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
+    if analytic is not None:
+        notes.append("analytic_leg_unavailable")
     ran = [r for r in legs if r.status != "not_run"]
     null_p = combined_null_p(*legs) if legs else math.nan
     attainable = (
         bool(ran) and all(r.status == "done" for r in ran) and not reasons and correction != "none"
-        and math.isfinite(null_p)
+        and math.isfinite(null_p) and analytic is None
     )  # fmt: skip
     return json_safe({
         "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
@@ -625,7 +652,8 @@ def _fresh_checkpoint(
     try:
         found = json.loads(first)
         want = _checkpoint_head(sheet, real, kind, math.nan)
-        # the observed value follows from the rest of the head (sheet, data, predictions), so it is not compared
+        # the observed value is not known yet; a head that differs only there is caught by the leg itself
+        # ([bad_checkpoint]), and _run_leg moves it aside as well
         same = isinstance(found, dict) and {k: v for k, v in found.items() if k != "observed"} == {
             k: v for k, v in want.items() if k != "observed"
         }
@@ -666,7 +694,32 @@ def evaluate(
     is called at the phases ``baselines``, ``nulls`` and ``random_text``. Each null leg takes the run directory's
     lock (``jobs.run_lock``) unless ``lock_held`` says the caller already holds it, as ``run_backtest`` does. Refused: ``[bad_option]`` (a run of
     another sheet, or a cut run), ``[ledger_prefix_mismatch]`` (the ledger no longer holds the run's
-    completion entry as written)."""
+    completion entry as written). The evaluation holds one BLAS thread (``engine.one_blas_thread``), as the run
+    it evaluates does."""
+    with one_blas_thread():
+        return _evaluate(
+            sheet, catalog, real, workers=workers, out_dir=out_dir, progress=progress, lock_held=lock_held
+        )
+
+
+def _run_leg(sheet, catalog, real, out: Path | None, disclosures: list[Disclosure], *, kind: str,
+             **kw) -> NullReport:  # fmt: skip
+    """``run_null`` into the run directory ``out``; a ``[bad_checkpoint]`` on the directory's own checkpoint
+    (one ``_fresh_checkpoint`` let through: a head that differs only in ``observed``, or a damaged file) moves it
+    aside as a stale one is and reruns the leg once [OURS: a reused run directory must not fail the run]."""
+    try:
+        return run_null(sheet, catalog, real, kind=kind, out_dir=out, **kw)
+    except QuantLabError as e:
+        path = None if out is None else out / "nulls" / f"{kind}.jsonl"
+        if e.code != "bad_checkpoint" or path is None or not path.is_file():
+            raise
+    os.replace(path, path.with_name(f"{kind}{STALE_SUFFIX}"))
+    disclosures.append(Disclosure("null_checkpoint_discarded", f"the run directory's {kind} checkpoint could not be "
+                                  f"read back for this run: moved to nulls/{kind}{STALE_SUFFIX}, the leg ran afresh"))  # fmt: skip
+    return run_null(sheet, catalog, real, kind=kind, out_dir=out, **kw)
+
+
+def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) -> Evaluation:
     _check_real(sheet, real)
     out = None if out_dir is None else Path(out_dir)
 
@@ -755,15 +808,9 @@ def evaluate(
         draws = ns.draws if kind == "relabel" else None
         total = draws if draws is not None else 1
         phase("nulls", 0, total)
-        tail = {"greater": "positive", "less": "negative", "two_sided": "abs"}[registered.direction]
         disclosures.extend(_fresh_checkpoint(out, sheet, real, kind))
-        try:
-            main = run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, out_dir=out,
-                            lock_held=lock_held, progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
-        except QuantLabError as e:
-            if e.code != "null_identity":
-                raise
-            main = _refused(kind, e, tail)
+        main = _run_leg(sheet, catalog, real, out, disclosures, kind=kind, draws=draws, workers=workers,
+                        lock_held=lock_held, progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
         phase("nulls", total, total)
         if _reads_text(sheet):
             rt_draws = ns.random_text_draws if ns.random_text_draws is not None else ns.draws
@@ -771,8 +818,8 @@ def evaluate(
             if run_text:
                 phase("random_text", 0, rt_draws)
                 disclosures.extend(_fresh_checkpoint(out, sheet, real, "random_text"))
-            text = run_null(sheet, catalog, real, kind="random_text", draws=rt_draws, workers=workers,
-                            out_dir=out, lock_held=lock_held)  # fmt: skip
+            text = _run_leg(sheet, catalog, real, out, disclosures, kind="random_text", draws=rt_draws,
+                            workers=workers, lock_held=lock_held)  # fmt: skip
             if run_text:
                 phase("random_text", rt_draws, rt_draws)
             disclosures.extend(d for d in text.disclosures if d.code == "random_text_off")
@@ -781,4 +828,8 @@ def evaluate(
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
     nulls = NullsBlock(main, text)
     decision = _decision(registered, correction, corrected_p, dsr, nulls)
+    analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
+    if analytic is not None:
+        disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "
+                                      "the rule is not attainable"))  # fmt: skip
     return Evaluation(registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings)

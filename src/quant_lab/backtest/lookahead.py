@@ -433,10 +433,11 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
 
 
 def _init(job: _CutJob) -> None:
-    from threadpoolctl import threadpool_limits
+    from quant_lab.backtest.engine import one_blas_thread
 
     _G["job"] = job
-    _G["limits"] = threadpool_limits(1)  # one BLAS thread per worker
+    _G["limits"] = one_blas_thread()  # one BLAS thread per worker, held for its life
+    _G["limits"].__enter__()
 
 
 def _worker_cut(j: int) -> list[LookaheadFailure]:
@@ -466,7 +467,18 @@ def lookahead_test(
     does not apply counts as done). ``workers > 1`` tests the decisions in a process pool (the null runner's
     start method, ``nulls.NULL_START_METHOD``; one BLAS thread per worker; under spawn the sheet, catalog, run
     and ``inputs`` are pickled once per worker), and ``progress`` then advances by ``RERUNS_PER_CUT`` as each
-    decision finishes; the report does not depend on ``workers``."""
+    decision finishes; the report does not depend on ``workers``. The test holds one BLAS thread
+    (``engine.one_blas_thread``), serial or not, as the real run does, so the reruns compared exactly with it share
+    its arithmetic."""
+    from quant_lab.backtest.engine import one_blas_thread
+
+    with one_blas_thread():
+        return _lookahead_test(sheet, catalog, real, k=k, extra=extra, n_inject=n_inject, inputs=inputs,
+                               measure_cache=measure_cache, progress=progress, workers=workers)  # fmt: skip
+
+
+def _lookahead_test(sheet, catalog, real, *, k, extra, n_inject, inputs, measure_cache, progress,
+                    workers) -> LookaheadReport:  # fmt: skip
     from quant_lab.backtest.engine import LOOKAHEAD_STREAM
 
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:

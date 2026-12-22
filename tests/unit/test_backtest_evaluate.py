@@ -391,7 +391,7 @@ def test_decision_has_components_and_no_verdict(world, cat):
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
     e = evaluate(sh, cat, run_backtest(sh, cat))
     d = e.decision
-    assert d["verdict"] is None and d["reason"] == "exploratory until the 2c gate"
+    assert d["verdict"] is None and d["reason"] == "exploratory: no confirmatory gate yet"
     assert {
         "rule",
         "analytic_p_corrected",
@@ -616,7 +616,7 @@ def test_workers_option_reaches_the_null(monkeypatch, tmp_path, world, cat):
         RunOptions(workers=0)
 
 
-# --- review fixes -----------------------------------------------------------------------------------------------
+# --- run directories, checkpoints and the decision's edge cases ------------------------------------------------
 
 
 def _result_json(d) -> dict:
@@ -765,3 +765,126 @@ def test_an_anticonservative_net_leg_makes_the_rule_unattainable():
     d = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(bad, None))
     assert d["null_p"] is None and not d["attainable"]  # NaN is written as null
     assert "null_net_anticonservative" in d["disclosures"]
+
+
+def _leg(**over):
+    from dataclasses import replace as dc_replace
+
+    from quant_lab.backtest.nulls import NullReport
+
+    leg = NullReport("relabel", "done", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4, 0.55, None,
+                     0.0, 1, False)  # fmt: skip
+    return dc_replace(leg, **over)
+
+
+def _inference(n: int = 500, reason=None, t: float = 5.0):
+    from quant_lab.backtest.inference import RegisteredInference
+
+    return RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, t, None, 1e-6, 2e-6, n,
+                               "ewc_mean", reason)  # fmt: skip
+
+
+def test_attainable_needs_a_finite_corrected_analytic_p():
+    """A done null leg with p 0.01 but no corrected p: the corrected leg is missing, so not attainable."""
+    nulls = evaluate_mod.NullsBlock(_leg(), None)
+    d = evaluate_mod._decision(_inference(), "sidak", math.nan, None, nulls)
+    assert not d["attainable"] and d["analytic_p_corrected"] is None
+    assert "analytic_leg_unavailable" in d["disclosures"] and d["not_enough_data"] == []
+    assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls)["attainable"]
+    why = evaluate_mod._analytic_unavailable(_inference(reason="degenerate_lrv"), "sidak", None, None)
+    assert why is not None and "degenerate_lrv" in why
+
+
+def test_attainable_needs_a_finite_dsr():
+    from quant_lab.stats.sharpe import DSRResult
+
+    nulls = evaluate_mod.NullsBlock(_leg(), None)
+    dsr = DSRResult(math.nan, math.nan, math.nan, False, "dsr", 3.0, False, "degenerate_moments")
+    d = evaluate_mod._decision(_inference(), "dsr", math.nan, dsr, nulls)
+    assert not d["attainable"] and "analytic_leg_unavailable" in d["disclosures"]
+    assert "degenerate_moments" in evaluate_mod._analytic_unavailable(_inference(), "dsr", None, dsr)
+
+
+def test_a_null_whose_p_floor_is_above_the_level_is_not_attainable():
+    from quant_lab.backtest.instruments import Disclosure
+
+    leg = _leg(disclosures=(Disclosure("null_p_floor_above_level", "x"),))
+    d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert not d["attainable"] and d["not_enough_data"] == ["null_p_floor_above_level"]
+
+
+def test_a_missing_observed_t_from_zero_variance_has_its_own_reason():
+    leg = _leg(status="not_enough_data", observed=math.nan, p=math.nan, n_used=0)
+    r = _inference(reason="zero_variance", t=math.nan)
+    d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["zero_variance"] and not d["attainable"]
+    short = _inference(n=5, reason="not_enough_data", t=math.nan)
+    d = evaluate_mod._decision(short, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["too_few_observations"]
+
+
+def test_a_run_dir_checkpoint_with_another_observed_is_discarded_not_fatal(tmp_path, world, cat):
+    """A head equal but for ``observed`` passes the stale check and fails the checkpoint's own: it is moved
+    aside and the leg reruns, so the run completes."""
+    out = tmp_path / "run"
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    run_backtest(sh, cat, options=RunOptions(out_dir=out))
+    ck = out / "nulls" / "relabel.jsonl"
+    lines = ck.read_text().splitlines()
+    head = json.loads(lines[0])
+    head["observed"] = float(head["observed"]) + 1.0
+    edited = "\n".join([json.dumps(head, sort_keys=True), *lines[1:]]) + "\n"
+    ck.write_text(edited)
+    res = run_backtest(sh, cat, options=RunOptions(out_dir=out))
+    assert res.evaluation.nulls.main.status == "done"
+    assert (out / "nulls" / "relabel.stale.jsonl").read_text() == edited
+    assert "null_checkpoint_discarded" in {d["code"] for d in _result_json(out)["disclosures"]}
+    assert jobs.read_status(out)["state"] == "completed"
+
+
+def test_a_baseline_note_names_no_path(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise QuantLabError("bad_option", f"cannot read {tmp_path / 'secret' / 'file.parquet'}")
+
+    monkeypatch.setattr(evaluate_mod, "_registered", boom)
+    reg, note = evaluate_mod._try_registered(None, None, None)
+    assert reg is None and str(tmp_path) not in note and "<path>" in note
+
+
+def _blas_threads() -> set[int]:
+    from threadpoolctl import threadpool_info
+
+    return {i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"}
+
+
+def test_runs_reruns_and_serial_null_draws_hold_one_blas_thread(monkeypatch, world, cat):
+    """Compared exactly with each other, the real run, the look-ahead reruns and the serial null draws all run
+    on one BLAS thread, whatever the caller's limit."""
+    from threadpoolctl import threadpool_limits
+
+    from quant_lab.backtest import lookahead as lookahead_mod
+    from quant_lab.backtest import nulls as nulls_mod
+
+    seen: dict[str, set[int]] = {}
+
+    def spy(mod, name):
+        orig = getattr(mod, name)
+
+        def wrapped(*a, **k):
+            seen.setdefault(name, set()).update(_blas_threads())
+            return orig(*a, **k)
+
+        monkeypatch.setattr(mod, name, wrapped)
+
+    spy(engine_mod, "_run")
+    spy(nulls_mod, "_draw_chunk")
+    spy(lookahead_mod, "_cut_failures")
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    with threadpool_limits(2):
+        assert _blas_threads() == {2}
+        real = run_backtest(sh, cat, options=RunOptions(lookahead=False))
+        nulls_mod.run_null(sh, cat, real, kind="relabel", draws=2)
+        lookahead_mod.lookahead_test(sh, cat, real, k=1)
+        assert _blas_threads() == {2}  # the caller's limit is given back
+    assert set(seen) == {"_run", "_draw_chunk", "_cut_failures"}
+    assert all(v == {1} for v in seen.values()), seen

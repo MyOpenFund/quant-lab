@@ -373,7 +373,7 @@ above 0.95), and the Šidák p with N_eff otherwise (below). The null leg is the
 time shift); a model that reads text adds the random-text leg, and the rule takes the larger of the two p values,
 so both must pass (`combined_null_p` [OURS]: the specification names one null p). A leg with fewer than 20
 usable draws cannot give p < 0.05 (1/(1 + 19) = 0.05). Every run of this version is exploratory: the result's
-`decision` block carries each component with `verdict: null` ("exploratory until the 2c gate"); no yes or no.
+`decision` block carries each component with `verdict: null` ("exploratory: no confirmatory gate yet"); no yes or no.
 
 ## Search and multiplicity
 

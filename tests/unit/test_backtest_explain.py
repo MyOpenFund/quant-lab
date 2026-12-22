@@ -1,4 +1,4 @@
-"""``explain_sheet`` and the strategy schemas (plan 2b-2, Task 12)."""
+"""``explain_sheet`` and the strategy schemas."""
 
 from __future__ import annotations
 

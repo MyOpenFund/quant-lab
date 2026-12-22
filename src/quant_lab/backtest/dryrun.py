@@ -3,7 +3,7 @@
 ``dry_run_sheet(sheet, catalog, out_dir, *, sheet_path, ...)`` makes the real run into ``out_dir/run/`` (a look at
 the real result, so it is recorded in the search ledger, its entry marked ``kind_of_run: "dryrun"``; with the same
 sheet hash it adds a run, not a variant; its own look-ahead test is off, the dry run's replaces it, and its result
-discloses ``lookahead_in_dryrun``; it runs with one BLAS thread, as the reruns compared with it exactly), then runs
+discloses ``lookahead_in_dryrun``; the whole dry run holds one BLAS thread, as the reruns compared with it exactly), then runs
 the legs below and writes ``out_dir/dryrun.json``. A ``sheet_path`` holding another sheet is refused before the run
 (``[bad_option]``). Every other run it makes is internal (no ledger entry, no statistic,
 no look-ahead test, nothing written). ``out_dir/status.json`` follows the phases ``dryrun_run`` (the real run's
@@ -78,10 +78,9 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from threadpoolctl import threadpool_limits
 
 from quant_lab.backtest import jobs
-from quant_lab.backtest.engine import DRYRUN_STREAM, BacktestResult, RunOptions, run_backtest
+from quant_lab.backtest.engine import DRYRUN_STREAM, BacktestResult, RunOptions, one_blas_thread, run_backtest
 from quant_lab.backtest.journal import check_journal
 from quant_lab.backtest.lookahead import DETAIL_MAX, lookahead_test, stratified_cuts
 from quant_lab.backtest.nulls import (
@@ -507,6 +506,9 @@ def _random_text_leg(
     if text is not None and text.status == "refused":
         msg = next((x.message for x in text.disclosures if x.code == "null_identity"), "refused")
         problems.append(_cause("null_identity", msg))
+    if main is not None and main.status == "refused":
+        msg = next((x.message for x in main.disclosures if x.code == "null_identity"), "no reason given")
+        problems.append(_cause("no_comparison", f"the {kind} null is refused: {msg}"))
     for name, r in (("the main null", main), ("the random-text leg", text)):
         if r is not None and r.status not in ("done", "refused"):
             problems.append(_cause("no_comparison", f"{name} is {r.status}"))
@@ -594,7 +596,17 @@ def dry_run_sheet(
     ``ledger`` is the real run's ``RunOptions.ledger``. Refused: ``[bad_option]`` (``workers``,
     ``lookahead_cuts`` or ``fast_path_draws`` below 1, ``random_text_draws`` below 2, ``null_draws`` below
     ``NULL_DRAWS_MIN``, ``z_location`` not above 0), ``[run_in_progress]`` (another dry run holds ``out_dir``),
-    ``[bad_out_dir]``."""
+    ``[bad_out_dir]`` (a file, or a run directory: one holding a run's files beside its status). The whole dry
+    run holds one BLAS thread (``engine.one_blas_thread``), as every rerun compared with the real run exactly."""
+    with one_blas_thread():
+        return _dry_run_sheet(sheet, catalog, out_dir, sheet_path=sheet_path, workers=workers,
+                              lookahead_cuts=lookahead_cuts, fast_path_draws=fast_path_draws,
+                              random_text_draws=random_text_draws, null_draws=null_draws, z_location=z_location,
+                              min_finite_draws=min_finite_draws, ledger=ledger)  # fmt: skip
+
+
+def _dry_run_sheet(sheet, catalog, out_dir, *, sheet_path, workers, lookahead_cuts, fast_path_draws,
+                   random_text_draws, null_draws, z_location, min_finite_draws, ledger) -> BacktestDryRun:  # fmt: skip
     workers = _int_at_least("workers", workers, 1)
     if null_draws is None:
         null_draws = sheet.evaluation.nulls.draws or DRYRUN_NULL_DRAWS
@@ -617,6 +629,12 @@ def dry_run_sheet(
     out = Path(out_dir)
     if os.path.lexists(out) and not out.is_dir():
         raise QuantLabError("bad_out_dir", f"the dry-run directory {out.name!r} is a file: give a directory")
+    run_files = [n for n in jobs.RUN_FILES if n != jobs.STATUS_FILE and os.path.lexists(out / n)]
+    if (
+        run_files
+    ):  # a dry run writes none of them at its top level: a run directory, not the dry run's to clear
+        raise QuantLabError("bad_out_dir", f"{out.name!r} holds a run's files ({', '.join(run_files)}): a run "
+                            "directory, not a dry run's; give another --out")  # fmt: skip
     out.mkdir(parents=True, exist_ok=True)
     where = {"phase": "dryrun_run", "done": 0, "total": 0}
 
@@ -632,10 +650,9 @@ def dry_run_sheet(
             status("dryrun_run", 0, 0)
             (out / DRYRUN_FILE).unlink(missing_ok=True)  # an earlier verdict never outlives this dry run
             t = time.perf_counter()
-            with threadpool_limits(1):  # one BLAS thread, as every rerun compared with it exactly
-                real = run_backtest(sheet, catalog, options=RunOptions(
-                    out_dir=out / DRYRUN_RUN_DIR, lookahead=False, workers=workers, ledger=ledger,
-                    kind_of_run="dryrun", progress=lambda d, n: status("dryrun_run", d, n)))  # fmt: skip
+            real = run_backtest(sheet, catalog, options=RunOptions(
+                out_dir=out / DRYRUN_RUN_DIR, lookahead=False, workers=workers, ledger=ledger,
+                kind_of_run="dryrun", progress=lambda d, n: status("dryrun_run", d, n)))  # fmt: skip
             timings["run"] = time.perf_counter() - t
             t = time.perf_counter()
             status("dryrun_lookahead", 0, 1)

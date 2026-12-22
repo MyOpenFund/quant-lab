@@ -165,7 +165,12 @@ def test_graph_aliases_build_the_documented_rules():
 
 
 def test_src_names_no_private_document():
-    assert offending_lines(r"spec §|\blesson L\d|\bplan 2b|\b2b-\d|\bTask \d+|chantier") == []
+    assert (
+        offending_lines(
+            r"spec §|\blesson L\d|\bplan 2b|\b2b-\d|\bTask \d+|chantier|\b2c gate\b|\bphase 2[a-c]\b"
+        )
+        == []
+    )
 
 
 def test_backtest_is_imported_only_by_cli_and_report():
