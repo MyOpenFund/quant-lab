@@ -307,6 +307,10 @@ written against the development tree:
 - `NULL_REVISION` 2: a null checkpoint written before it is refused by its head (a run directory's is moved
   aside and the leg reruns); its draw lines lack `bankrupt`.
 - `decision["degraded_reasons"]` is what a client reads for exit 3 (`not_enough_data` alone misses a bankruptcy).
+- The time shift reads `evaluation.nulls.time_shift` (`min_independent`, `margin_sessions`, `max_offsets`): more
+  offsets than `max_offsets` are thinned evenly, both ends kept (`time_shift_offsets_thinned`), so a long daily run's
+  p has another denominator; a parameter off its default is disclosed (`time_shift_parameters_changed`).
+  `time_shift_plan(sheet)` gives the reach before a run (`ShiftPlan`). `shift_offsets` returns a list.
 - Every null leg (relabelling, time shift, random text) now compares on gross returns for a strategy-return
   quantity (`nulls.NULL_COMPARED_ON`), the net p beside it. `NullReport` gains `compared_on`, `observed_net` and
   `p_net`; `observed_gross` and `p_gross` are gone (they are `observed` and `p` now), so `nulls.*.p` and

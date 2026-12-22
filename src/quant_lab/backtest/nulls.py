@@ -77,13 +77,16 @@ from quant_lab.backtest.engine import (
 )
 from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.jobs import PHASES, read_status, run_lock, write_status
+from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
-from quant_lab.backtest.sheet import StrategySheet, sheet_hash
+from quant_lab.backtest.schedule import decision_schedule
+from quant_lab.backtest.sheet import StrategySheet, TimeShiftSpec, sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
     "NET_TURNOVER_RTOL",
+    "NOMINAL_SESSIONS_PER_DECISION",
     "NULL_CHECKPOINT_SCHEMA",
     "NULL_COMPARED_ON",
     "NULL_DRAW_SCHEMA",
@@ -100,6 +103,7 @@ __all__ = [
     "NullDraw",
     "NullReport",
     "ShiftGap",
+    "ShiftPlan",
     "combined_null_p",
     "gross_returns",
     "needs_random_text",
@@ -111,6 +115,7 @@ __all__ = [
     "shift_gap",
     "shift_offsets",
     "shift_predictions",
+    "time_shift_plan",
 ]
 
 NULL_STATISTIC = "t"
@@ -147,10 +152,16 @@ RANDOM_TEXT_INPUTS = ("documents", "vectors")
 """A model whose ``ModelInfo.inputs`` include one of these reads text: its sheet gets the random-text leg."""
 
 TIME_SHIFT_MARGIN_SESSIONS = 20
-"""The time shift's gap is ``lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` sessions (the specification's 20)."""
+"""The default of ``evaluation.nulls.time_shift.margin_sessions``: the time shift's gap is ``lookback + horizon +
+margin_sessions`` sessions (the specification's 20)."""
 
 TIME_SHIFT_MIN_INDEPENDENT = 20
-"""Fewer independent shifts (``T_d // g``) than this give ``not_enough_data`` (the specification's 20)."""
+"""The default of ``evaluation.nulls.time_shift.min_independent``: fewer independent shifts (``T_d // g``), fewer
+offsets, or fewer offsets with a t than this give ``not_enough_data`` (the specification's 20)."""
+
+NOMINAL_SESSIONS_PER_DECISION = {"daily": 1, "weekly": 5, "monthly": 21}
+"""Sessions per decision by frequency when no calendar is read (``time_shift_plan(nominal=True)``, ``explain``)
+[OURS]: within one decision of the calendar's gap (a test on the archetypes)."""
 
 TIME_SHIFT_EXTRA_PERIODS = 1
 """Decision periods added to the time shift's gap [OURS]: the registered statistic pairs a decision's score with
@@ -297,33 +308,118 @@ def relabel_predictions(real: BacktestResult, draw: int, seed: int) -> dict[int,
 
 @dataclass(frozen=True)
 class ShiftGap:
-    """The time shift's gap: ``g_sessions = lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` (the sheet's model
-    ``ModelInfo``), ``sessions_per_decision`` the median count of sessions from one decision session to the next
-    [OURS], and ``g_decisions = max(1, ceil(g_sessions / sessions_per_decision)) + TIME_SHIFT_EXTRA_PERIODS``
-    (the statistic's own return window, one decision period [OURS])."""
+    """The time shift's gap: ``g_sessions = lookback + horizon + margin_sessions`` (the sheet's model
+    ``ModelInfo``, ``evaluation.nulls.time_shift.margin_sessions``), ``sessions_per_decision`` the median count of
+    sessions from one decision session to the next [OURS], and ``g_decisions = max(1, ceil(g_sessions /
+    sessions_per_decision)) + TIME_SHIFT_EXTRA_PERIODS`` (the statistic's own return window, one decision period
+    [OURS])."""
 
     g_sessions: int
     g_decisions: int
     sessions_per_decision: float
 
 
+def _sessions_per_decision(cal, sessions) -> float:
+    """The median count of sessions from one decision session to the next (1 for fewer than two decisions)."""
+    steps = [cal.sessions_strictly_between(a, b) + 1 for a, b in itertools.pairwise(sessions)]
+    return max(float(np.median(steps)), 1.0) if steps else 1.0
+
+
+def _gap(sheet: StrategySheet, spd: float) -> ShiftGap:
+    info = _model_info(sheet)
+    g_sessions = (
+        int(info.lookback) + int(info.horizon) + int(sheet.evaluation.nulls.time_shift.margin_sessions)
+    )
+    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)) + TIME_SHIFT_EXTRA_PERIODS, spd)
+
+
 def shift_gap(sheet: StrategySheet, real: BacktestResult) -> ShiftGap:
     """The time shift's gap of ``real`` (a run of ``sheet``); see ``ShiftGap``."""
     from quant_lab.backtest.inference import _calendar
 
-    m = sheet.signal.model
-    info = build_model(m.name, m.version, m.params).info
-    g_sessions = int(info.lookback) + int(info.horizon) + TIME_SHIFT_MARGIN_SESSIONS
-    cal = _calendar(real, None)
-    sess = [d.session for d in real.decisions]
-    steps = [cal.sessions_strictly_between(a, b) + 1 for a, b in itertools.pairwise(sess)]
-    spd = max(float(np.median(steps)), 1.0) if steps else 1.0
-    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)) + TIME_SHIFT_EXTRA_PERIODS, spd)
+    return _gap(sheet, _sessions_per_decision(_calendar(real, None), [d.session for d in real.decisions]))
 
 
-def shift_offsets(g: int, t_d: int) -> range:
-    """Every offset of the time shift: ``[g, t_d - g]`` (the specification's range), empty when ``t_d < 2 g``."""
-    return range(int(g), int(t_d) - int(g) + 1)
+def shift_offsets(g: int, t_d: int, max_offsets: int | None = None) -> list[int]:
+    """The offsets of the time shift: every one of ``[g, t_d - g]`` (the specification's range, empty when
+    ``t_d < 2 g``), or, when the range holds more than ``max_offsets``, ``max_offsets`` of them evenly spaced with
+    both ends kept (``round(linspace(g, t_d - g, max_offsets))``: the spacing is then above 1, so they are
+    distinct)."""
+    g, t_d = int(g), int(t_d)
+    full = range(g, t_d - g + 1)
+    if max_offsets is None or len(full) <= int(max_offsets):
+        return list(full)
+    return sorted({int(x) for x in np.round(np.linspace(g, t_d - g, int(max_offsets)))})
+
+
+@dataclass(frozen=True)
+class ShiftPlan:
+    """The time shift's reach before a run (``time_shift_plan``). ``t_d`` the scheduled decisions (assuming the
+    first is scored: a model's warm-up without data before the period leaves early decisions unscored, and the run
+    counts only its scored span), ``sessions_per_decision`` the median sessions between scheduled decisions (the
+    calendar's, or ``NOMINAL_SESSIONS_PER_DECISION``), ``g_sessions`` and ``g_decisions`` the gap as ``shift_gap``,
+    ``n_independent = t_d // g_decisions`` against ``min_independent``, ``spare`` their difference, ``reachable``
+    when it is not negative, ``tight`` when reachable with ``spare * g_decisions * sessions_per_decision`` below
+    the model's ``lookback_sessions`` (one lost shift fails the leg unless the data holds the look-back before the
+    period start), ``years_needed = min_independent * g_decisions * sessions_per_decision / 252``,
+    ``years_available = t_d * sessions_per_decision / 252``, ``offsets = max(0, t_d - 2 g_decisions + 1)`` and
+    ``offsets_used`` at most ``max_offsets``."""
+
+    g_sessions: int
+    g_decisions: int
+    sessions_per_decision: float
+    t_d: int
+    n_independent: int
+    min_independent: int
+    spare: int
+    reachable: bool
+    tight: bool
+    lookback_sessions: int
+    years_needed: float
+    years_available: float
+    offsets: int
+    offsets_used: int
+
+
+def time_shift_plan(sheet: StrategySheet, *, nominal: bool = False) -> ShiftPlan:
+    """The time shift's ``ShiftPlan`` of ``sheet`` before any run: from ``decision_schedule(sheet)`` (its errors
+    raised as they are) and the sheet's ``evaluation.nulls.time_shift``; ``nominal`` reads no calendar (the
+    sessions per decision of ``NOMINAL_SESSIONS_PER_DECISION``)."""
+    sched = decision_schedule(sheet)
+    if nominal:
+        sch = sheet.schedule
+        freq = "daily" if sch.daily else "monthly" if sch.monthly is not None else "weekly"
+        spd = float(NOMINAL_SESSIONS_PER_DECISION[freq])
+    else:
+        from quant_lab.pit.calendar import TradingCalendar
+
+        spd = _sessions_per_decision(TradingCalendar(sheet.schedule.calendar), [d.session for d in sched])
+    gap = _gap(sheet, spd)
+    ts = sheet.evaluation.nulls.time_shift
+    t_d, g = len(sched), gap.g_decisions
+    n_ind = t_d // g
+    spare = n_ind - int(ts.min_independent)
+    lookback = int(_model_info(sheet).lookback)
+    offsets = max(0, t_d - 2 * g + 1)
+    return ShiftPlan(
+        g_sessions=gap.g_sessions, g_decisions=g, sessions_per_decision=spd, t_d=t_d, n_independent=n_ind,
+        min_independent=int(ts.min_independent), spare=spare, reachable=spare >= 0,
+        tight=spare >= 0 and spare * g * spd < lookback, lookback_sessions=lookback,
+        years_needed=int(ts.min_independent) * g * spd / PERIODS_PER_YEAR,
+        years_available=t_d * spd / PERIODS_PER_YEAR, offsets=offsets,
+        offsets_used=min(offsets, int(ts.max_offsets)),
+    )  # fmt: skip
+
+
+def _time_shift_changed(ts: TimeShiftSpec) -> Disclosure | None:
+    """``time_shift_parameters_changed`` when a time-shift parameter is not its default."""
+    default = TimeShiftSpec()
+    changed = [f"{k} {getattr(ts, k)} (default {getattr(default, k)})" for k in type(ts).model_fields
+               if getattr(ts, k) != getattr(default, k)]  # fmt: skip
+    if not changed:
+        return None
+    return Disclosure("time_shift_parameters_changed", "the time shift runs with " + ", ".join(changed),
+                      len(changed))  # fmt: skip
 
 
 def _shift_span(
@@ -1304,10 +1400,13 @@ def _run_null(
     """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``).
 
     ``kind="relabel"`` takes ``draws`` draws, seeded by their index (``sheet.seed``, ``RELABEL_STREAM``).
-    ``kind="time_shift"`` enumerates every offset in ``[g, T_d - g]`` (``shift_gap``, ``shift_offsets``), each a
-    draw labelled ``offset:<o>``, so ``draws`` stays ``None``; ``n_independent = T_d // g`` below
-    ``TIME_SHIFT_MIN_INDEPENDENT``, fewer offsets than that, or fewer offsets with a t, give ``not_enough_data``; ``p`` is the enumeration's
-    ``(1 + #{at least as extreme}) / (1 + |O|)`` with no Monte Carlo SE (``mc_se`` None).
+    ``kind="time_shift"`` enumerates the offsets in ``[g, T_d - g]`` (``shift_gap``, ``shift_offsets``; at most
+    ``evaluation.nulls.time_shift.max_offsets``, evenly spaced with both ends kept, ``time_shift_offsets_thinned``),
+    each a draw labelled ``offset:<o>``, so ``draws`` stays ``None``; ``n_independent = T_d // g`` below
+    ``evaluation.nulls.time_shift.min_independent``, fewer offsets than that, or fewer offsets with a t, give
+    ``not_enough_data``; a time-shift parameter off its default is disclosed (``time_shift_parameters_changed``);
+    ``p`` is the enumeration's ``(1 + #{at least as extreme}) / (1 + |O|)``, ``|O|`` the offsets used, with no Monte
+    Carlo SE (``mc_se`` None).
     The relabelling and the time shift:
 
     - a strategy-return quantity (excess return, alpha, active return): one replay through ``real.prepared`` per
@@ -1436,12 +1535,16 @@ def _run_null(
 
     keys: list[int] = [] if kind == "time_shift" else list(range(draws))
     n_independent = None
+    need = int(sheet.evaluation.nulls.time_shift.min_independent)
     skipped = _skipped(real)
     span = None
     if kind == "time_shift":
         disclosures.append(Disclosure("stationarity_assumed", "the time shift compares the real alignment of scores "
                                       "and returns with circularly shifted ones: it assumes the joint process is "
                                       "stationary, so that every offset is a draw of the same law"))  # fmt: skip
+        changed = _time_shift_changed(sheet.evaluation.nulls.time_shift)
+        if changed is not None:
+            disclosures.append(changed)
         span = _scored_span(real)
         if span is not None:
             t_d = span[1] - span[0] + 1
@@ -1453,9 +1556,13 @@ def _run_null(
                                               "the first or after the last finite score, or after the bankruptcy "
                                               "session) are not shifted",
                                               out))  # fmt: skip
-            offsets = list(shift_offsets(g, t_d))
-            if n_independent >= TIME_SHIFT_MIN_INDEPENDENT and len(offsets) >= TIME_SHIFT_MIN_INDEPENDENT:
-                keys = offsets
+            every = len(shift_offsets(g, t_d))
+            if n_independent >= need and every >= need:
+                keys = shift_offsets(g, t_d, sheet.evaluation.nulls.time_shift.max_offsets)
+                if len(keys) < every:
+                    disclosures.append(Disclosure("time_shift_offsets_thinned", f"{len(keys)} of the {every} "
+                                                  "offsets are used, evenly spaced with both ends kept "
+                                                  "(evaluation.nulls.time_shift.max_offsets)", every))  # fmt: skip
     total = len(keys)
 
     def report(status: str, detail: list[NullDraw], used_workers: int) -> NullReport:
@@ -1505,10 +1612,10 @@ def _run_null(
                 disc.append(Disclosure("shift_nan_cells", f"{share:.1%} of the (decision, name) cells with a finite "
                                        "real score get a NaN shifted score, over all offsets (the name is absent or "
                                        "unscored at the source decision)", lost))  # fmt: skip
-        if kind == "time_shift" and status == "done" and n_used < TIME_SHIFT_MIN_INDEPENDENT:
+        if kind == "time_shift" and status == "done" and n_used < need:
             status, p, p_net = "not_enough_data", math.nan, None if p_net is None else math.nan
             disc.append(Disclosure("shift_too_few_finite", f"only {n_used} offset(s) gave a t: fewer than "
-                                   f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
+                                   f"{need}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
         null_turn = float(np.mean(turns)) if turns else None
         if null_turn is not None and real_turnover is not None:

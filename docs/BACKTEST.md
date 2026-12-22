@@ -737,7 +737,11 @@ the offsets whose mask is not the real one, and `shift_nan_cells` the cells with
 NaN shifted one, over all offsets, with their share in the report's `details`). Expected returns and
 uncertainties move with the scores.
 
-- **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `TIME_SHIFT_MARGIN_SESSIONS` (20,
+- **The parameters** (`evaluation.nulls.time_shift`): `min_independent` (20, spec), `margin_sessions` (20, spec)
+  and `max_offsets` (500 [OURS]), with `max_offsets ≥ min_independent` (a sheet check). A value off its default is
+  disclosed on the leg (`time_shift_parameters_changed`, the values and their defaults). `TIME_SHIFT_MIN_INDEPENDENT`
+  and `TIME_SHIFT_MARGIN_SESSIONS` are the defaults.
+- **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `margin_sessions` (20 by default,
   spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
   g = max(1, ⌈g_sessions / sessions_per_decision⌉) + `TIME_SHIFT_EXTRA_PERIODS` decisions. The extra decision
   period is [OURS] and conservative: the registered statistic pairs a decision's score with the return of the
@@ -746,10 +750,26 @@ uncertainties move with the scores.
   wrapped offset (T_d − 1) gives decision k the score of decision k + 1, made inside k's return window (before
   the fill that ends it) at every decision; with g = 2 never (a unit test). Momentum with lookback 126 on weekly
   decisions gives ⌈146 / 5⌉ + 1 = 31.
-- **The offsets**: every o in [g, T_d − g] (`shift_offsets`), each a draw labelled `offset:<o>`. With
-  n_independent = ⌊T_d / g⌋ below `TIME_SHIFT_MIN_INDEPENDENT` (20, spec), or fewer offsets than that, the leg
-  is `not_enough_data` and runs nothing; fewer than 20 offsets with a finite t also give `not_enough_data`
-  (`shift_too_few_finite`), with no p.
+- **The offsets**: every o in [g, T_d − g] (`shift_offsets`), each a draw labelled `offset:<o>`; when the range
+  holds more than `max_offsets`, `max_offsets` of them, evenly spaced with both ends kept
+  (round(linspace(g, T_d − g, max_offsets)): the spacing is then above 1, so they are distinct), disclosed
+  (`time_shift_offsets_thinned`, its count all the offsets, its message the number used). With n_independent =
+  ⌊T_d / g⌋ below `min_independent`, or fewer offsets than that, the leg is `not_enough_data` and runs nothing;
+  fewer than `min_independent` offsets with a finite t also give `not_enough_data` (`shift_too_few_finite`), with
+  no p. Below 20 finite offsets (a `min_independent` lowered under 20) the decision reads the leg as
+  `null_draws_below_20`: the p cannot go below 0.05.
+- **The plan before a run** (`time_shift_plan(sheet)`, a `ShiftPlan`): the same gap from the decision schedule
+  (the calendar's median sessions between scheduled decisions; `nominal=True` reads
+  `NOMINAL_SESSIONS_PER_DECISION`, 1, 5 and 21 for daily, weekly and monthly, no calendar), T_d the scheduled
+  decisions **assuming the first is scored**, `n_independent` = ⌊T_d / g⌋, `spare` = n_independent −
+  `min_independent`, `reachable` when spare ≥ 0, `tight` when reachable with spare · g · s below the model's
+  look-back (s the sessions per decision), the history needed `min_independent` · g · s / 252 years and the
+  history available T_d · s / 252, the offsets and those used (at most `max_offsets`). The run counts only its
+  scored span, so a tight plan can fail: without data before the period, a model's warm-up leaves early
+  decisions unscored. A moving average 20/200 on one entity, monthly over 20 years: g = ⌈220 / 21⌉ + 1 = 12, 240
+  decisions, exactly 20 shifts (no spare, tight); without pre-period data about 10 decisions are lost and the run
+  gets 19 shifts, `not_enough_data`. A 12-1 momentum monthly: g = ⌈272 / 21⌉ + 1 = 14, 17 shifts in 20 years,
+  23.3 years needed: unreachable.
 - **The scored span** [OURS]: T_d counts the decisions from the first with a finite score to the last; the
   decisions outside it (a model's warm-up, or skips at the end) keep their real predictions and are not shifted
   (`shift_span` counts them). Shifting a warm-up of NaN scores into the middle would break every one-entity
@@ -1599,7 +1619,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t; information on `p_net` only (the leg compares on gross) | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
-| time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
+| time-shift offsets | every offset in [g, T_d − g], at most `max_offsets` evenly spaced with both ends kept (`time_shift_offsets_thinned`); fewer than `min_independent` independent shifts (⌊T_d / g⌋), offsets, or offsets with a finite t give `not_enough_data`; a parameter off its default is disclosed (`time_shift_parameters_changed`) | `nulls.shift_offsets`, `evaluation.nulls.time_shift`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` (the default) | spec; the thinning [OURS] |
+| time-shift plan | before a run, from the decision schedule, assuming the first decision is scored; tight when the spare shifts cover less than the model's look-back | `nulls.time_shift_plan`, `nulls.ShiftPlan` | spec; tight [OURS] |
+| nominal sessions per decision | 1 daily, 5 weekly, 21 monthly (no calendar read) | `nulls.NOMINAL_SESSIONS_PER_DECISION` | [OURS] |
 | time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
 | time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun); 0 after a bankruptcy under `on_bankrupt: stop` | `nulls.gross_returns` | [OURS] |

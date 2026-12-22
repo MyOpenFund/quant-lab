@@ -194,18 +194,25 @@ def one_entity_world(
     hypothesis: dict | None = None,
     portfolio: dict | None = None,
     cost_bp: float = 0.0,
+    model: dict | None = None,
+    schedule: dict | None = None,
+    evaluation: dict | None = None,
+    first_year: int = 2010,
 ) -> NullWorld:
-    """One entity ``A``, monthly decisions (last session), iid daily returns of sd 1 %, an AR(``rho_score``) score
-    independent of them; the first ``lead_nan`` decisions have no score (a model's warm-up)."""
+    """One entity ``A``, monthly decisions (last session; ``schedule`` another), iid daily returns of sd 1 %, an
+    AR(``rho_score``) score independent of them; the first ``lead_nan`` decisions have no score (a model's warm-up).
+    ``model`` replaces the sheet's ``constant`` model (its look-back sets the time shift's gap; ``real()`` still
+    replays the AR scores); ``evaluation`` is merged into the sheet's evaluation block. The period runs from the first
+    session of ``first_year``; the prices start one month before it."""
     rng = np.random.default_rng([seed, 20261223])
-    start = date(2010, 1, 4)
-    end = date(2010 + years - 1, 12, 31)
-    hist = CAL.sessions_in_range(date(2009, 12, 1), date(2009, 12, 31))
+    start = CAL.sessions_in_range(date(first_year, 1, 1), date(first_year, 1, 31))[0]
+    end = date(first_year + years - 1, 12, 31)
+    hist = CAL.sessions_in_range(date(first_year - 1, 12, 1), date(first_year - 1, 12, 31))
     days = hist + CAL.sessions_in_range(start, end)
     w = World(("A",), start=start, end=end)
     sheet = w.sheet(
-        schedule={"monthly": "last"},
-        signal={"model": {"name": "constant", "version": "1", "params": {}}},
+        schedule=schedule or {"monthly": "last"},
+        signal={"model": model or {"name": "constant", "version": "1", "params": {}}},
         portfolio=portfolio or {"score": {}},
         cash={"financing_spread_bp": 0.0},
         kinds={
@@ -217,7 +224,7 @@ def one_entity_world(
                 "cost_bp": float(cost_bp),
             }
         },
-        evaluation={"lookahead_check": "off"},
+        evaluation={"lookahead_check": "off", **(evaluation or {})},
         hypothesis=hypothesis or {"quantity": "signal_link", "direction": "greater"},
         seed=int(seed),
     )

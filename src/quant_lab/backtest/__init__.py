@@ -79,6 +79,7 @@ from quant_lab.backtest.models import (
 )
 from quant_lab.backtest.models.contract import check_model
 from quant_lab.backtest.nulls import (
+    NOMINAL_SESSIONS_PER_DECISION,
     NULL_CHECKPOINT_SCHEMA,
     NULL_COMPARED_ON,
     NULL_DRAW_SCHEMA,
@@ -94,6 +95,7 @@ from quant_lab.backtest.nulls import (
     NullDraw,
     NullReport,
     ShiftGap,
+    ShiftPlan,
     combined_null_p,
     gross_returns,
     needs_random_text,
@@ -105,6 +107,7 @@ from quant_lab.backtest.nulls import (
     shift_gap,
     shift_offsets,
     shift_predictions,
+    time_shift_plan,
 )
 from quant_lab.backtest.reference import ReferenceFill, reference_fill, reference_growths
 from quant_lab.backtest.result import STRATEGY_RESULT_SCHEMA, StrategyResult, load_strategy_result
@@ -161,6 +164,7 @@ __all__ = [
     "INFERENCE_MIN_N",
     "JOURNAL_SCHEMA",
     "LEDGER_SCHEMA",
+    "NOMINAL_SESSIONS_PER_DECISION",
     "NO_HYPOTHESIS",
     "NULL_CHECKPOINT_SCHEMA",
     "NULL_COMPARED_ON",
@@ -222,6 +226,7 @@ __all__ = [
     "SheetError",
     "SheetProblem",
     "ShiftGap",
+    "ShiftPlan",
     "StatisticSeries",
     "StrategyResult",
     "StrategySheet",
@@ -290,6 +295,7 @@ __all__ = [
     "statistic_series",
     "strategy_schemas",
     "stratified_cuts",
+    "time_shift_plan",
     "validate_prediction",
     "validate_sheet",
     "variant_fields",
