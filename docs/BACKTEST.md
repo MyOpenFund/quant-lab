@@ -747,10 +747,10 @@ conjunction of the two brings the rate back under 5 % over all worlds. Power, on
 corr −0.9, β planted at 2.8 × √((1 − ρ²)/T): the conjunction rejects 85.1 % at T = 260 and 88.9 % at 520 (shift
 alone 88.1 % and 91.0 %; bound > 50 %). The `slow` copy runs the same code on 400 worlds (power 200) with the
 bounds moved out by 3 Monte Carlo SE. The five-name cost-bearing calibration (threshold rule, 10 bp, excess
-return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %,
-`less` tail 5.5 %. These worlds (constant model, weekly) were run with g = 4, before the extra decision period;
-the gap is now 5 (offsets 5 to T_d − 5 instead of 4 to T_d − 4), and the rates have not been rerun. The
-one-entity cases set g = 1 themselves (`GAP` in the test) and are unchanged.
+return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested, g = 5 (the
+extra decision period included): net 5.5 %, gross 6.0 %, `less` tail 6.5 % (measured 2026-12-22; with g = 4,
+before the extra period, the same worlds gave 5.0 %, 6.0 % and 5.5 %). The one-entity cases set g = 1 themselves
+(`GAP` in the test).
 
 ## The result and the run directory
 
