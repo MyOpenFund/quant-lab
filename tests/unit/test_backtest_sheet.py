@@ -6,7 +6,15 @@ import pytest
 from pydantic import ValidationError
 
 from backtest_world import sheet_dict
-from quant_lab.backtest import SheetError, booking_hash, build_sheet_catalog, parse_sheet, sheet_hash
+from quant_lab.backtest import (
+    SheetError,
+    booking_hash,
+    build_sheet_catalog,
+    canonical_sheet,
+    parse_sheet,
+    sheet_hash,
+    variant_hash,
+)
 from quant_lab.errors import QuantLabError
 
 
@@ -367,7 +375,7 @@ def test_evaluation_benchmark_for_runs_without_a_hypothesis():
     assert p.path == "evaluation.benchmark" and "hypothesis.benchmark" in p.fix
 
 
-def test_evaluation_fields_enter_the_hash():  # an evaluation-only edit is a variant
+def test_evaluation_fields_enter_the_hash():  # the sheet hash covers every evaluation field
     assert sheet_hash(parse_sheet(with_nulls(draws=200))) != sheet_hash(parse_sheet(with_nulls(draws=400)))
     a = parse_sheet(sheet_dict(evaluation={"baselines": ["equal_weight"]}))
     assert sheet_hash(a) != sheet_hash(parse_sheet(sheet_dict()))
@@ -377,3 +385,222 @@ def test_booking_hash_ignores_evaluation_and_hypothesis():
     a = parse_sheet(with_nulls(draws=200))
     b = parse_sheet(sheet_dict(hypothesis=alpha_on("stock", "SPX"), evaluation={"predictive_se": "ewc"}))
     assert booking_hash(a) == booking_hash(b) == booking_hash(parse_sheet(sheet_dict()))
+
+
+# --- the evaluation parameters and the variant hash ------------------------------------------------------
+
+
+def with_eval(**ev) -> dict:
+    return sheet_dict(evaluation=ev)
+
+
+def with_ew(exposure) -> dict:
+    return with_eval(equal_weight={"exposure": exposure})
+
+
+def test_new_evaluation_defaults():
+    ev = parse_sheet(sheet_dict()).evaluation
+    assert (ev.on_bankrupt, ev.ruin_level) == ("stop", 0.0)
+    assert ev.equal_weight.exposure == "realised_mean" and ev.equal_weight.cash_below == 0.05
+    assert (ev.net_leg.against, ev.net_leg.exposure_threshold) == ("equal_weight", 0.2)
+    ts = ev.nulls.time_shift
+    assert (ts.min_independent, ts.margin_sessions, ts.max_offsets) == (20, 20, 500)
+    assert (ev.search.common_dates_session, ev.search.common_dates_decision) == (252, 60)
+
+
+def test_equal_weight_exposure_number_bool_and_bound():
+    from quant_lab.backtest.sheet import EW_EXPOSURE_MAX
+
+    assert parse_sheet(with_ew(-0.5)).evaluation.equal_weight.exposure == -0.5
+    assert parse_sheet(with_ew(2)).evaluation.equal_weight.exposure == 2.0
+    assert parse_sheet(with_ew("declared")).evaluation.equal_weight.exposure == "declared"
+    p = problem(raises_sheet(with_ew(True)), "float_type")
+    assert p.path == "evaluation.equal_weight.exposure" and p.fix
+    p = problem(raises_sheet(with_ew(EW_EXPOSURE_MAX + 0.5)), "exposure_out_of_range")
+    assert p.path == "evaluation.equal_weight.exposure" and p.fix
+    assert parse_sheet(with_ew(-EW_EXPOSURE_MAX)).evaluation.equal_weight.exposure == -EW_EXPOSURE_MAX
+    assert problem(raises_sheet(with_ew("mean")), "literal_error").path == "evaluation.equal_weight.exposure"
+    assert problem(raises_sheet(with_eval(equal_weight={"cash_below": -0.1})), "greater_than_equal")
+
+
+def test_ruin_level_bounds():  # 1.0 would flag every path
+    p = problem(raises_sheet(with_eval(ruin_level=1.0)), "less_than")
+    assert p.path == "evaluation.ruin_level" and p.fix
+    assert problem(raises_sheet(with_eval(ruin_level=-0.1)), "greater_than_equal")
+    assert parse_sheet(with_eval(ruin_level=0.5)).evaluation.ruin_level == 0.5
+
+
+def test_max_offsets_at_least_min_independent():
+    e = raises_sheet(with_eval(nulls={"time_shift": {"min_independent": 30, "max_offsets": 25}}))
+    assert e.problems[0].path == "evaluation.nulls.time_shift"
+    assert parse_sheet(with_eval(nulls={"time_shift": {"min_independent": 30, "max_offsets": 30}}))
+
+
+@pytest.mark.parametrize(
+    ("evaluation", "path"),
+    [
+        ({"nulls": {"time_shift": {"min_independent": True}}}, "evaluation.nulls.time_shift.min_independent"),
+        ({"nulls": {"time_shift": {"margin_sessions": -1}}}, "evaluation.nulls.time_shift.margin_sessions"),
+        ({"nulls": {"time_shift": {"max_offsets": 19}}}, "evaluation.nulls.time_shift.max_offsets"),
+        ({"search": {"common_dates_session": 1}}, "evaluation.search.common_dates_session"),
+        ({"search": {"common_dates_decision": True}}, "evaluation.search.common_dates_decision"),
+        ({"net_leg": {"exposure_threshold": -0.1}}, "evaluation.net_leg.exposure_threshold"),
+        ({"net_leg": {"against": "benchmark"}}, "evaluation.net_leg.against"),
+        ({"on_bankrupt": "halt"}, "evaluation.on_bankrupt"),
+    ],
+)
+def test_bad_new_evaluation_values_refused_with_path(evaluation, path):
+    p = raises_sheet(with_eval(**evaluation)).problems[0]
+    assert p.path == path and p.fix
+
+
+def test_alpha_net_leg_needs_a_benchmark():
+    p = problem(raises_sheet(with_eval(net_leg={"against": "alpha"})), "benchmark_missing")
+    assert p.path == "evaluation.net_leg.against" and p.fix
+    bench = {"instrument": "stock", "entity": "SPX"}
+    assert parse_sheet(with_eval(net_leg={"against": "alpha"}, benchmark=bench))
+    assert parse_sheet(
+        sheet_dict(hypothesis=alpha_on("stock", "SPX"), evaluation={"net_leg": {"against": "alpha"}})
+    )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"nulls": {"draws": 200}},
+        {"nulls": {"draws": 200, "random_text_draws": 40}},
+        {"baselines": ["equal_weight"]},
+        {"lookahead_cuts": 5},
+        {"nulls": {"time_shift": {"max_offsets": 300}}},
+        {"equal_weight": {"exposure": "declared"}},
+        {"equal_weight": {"cash_below": 0.1}},
+        {"ruin_level": 0.9},
+        {"metrics": ["sharpe_lo"]},
+    ],
+)
+def test_evaluation_only_edits_keep_the_variant_hash(patch):
+    a, b = parse_sheet(sheet_dict()), parse_sheet(with_eval(**patch))
+    assert variant_hash(a) == variant_hash(b) and sheet_hash(a) != sheet_hash(b)
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"nulls": {"kind": "time_shift"}},
+        {"nulls": {"random_text": "off"}},
+        {"predictive_se": "ewc"},
+        {"on_bankrupt": "continue"},
+        {"net_leg": {"exposure_threshold": 0.3}},
+        {"net_leg": {"against": "cash"}},
+        {"search": {"common_dates_decision": 40}},
+        {"search": {"common_dates_session": 300}},
+        {"nulls": {"time_shift": {"min_independent": 10}}},
+        {"nulls": {"time_shift": {"margin_sessions": 5}}},
+        {"lookahead_check": "off"},
+        {"benchmark": {"instrument": "stock", "entity": "SPX"}},
+    ],
+)
+def test_edits_that_change_a_test_change_the_variant_hash(patch):
+    assert variant_hash(parse_sheet(sheet_dict())) != variant_hash(parse_sheet(with_eval(**patch)))
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"hypothesis": alpha_on("stock", "SPX")},
+        {"hypothesis": {"quantity": "excess_return", "direction": "greater"}},
+        {"model_params": {"lookback": 126}},
+        {"seed": 8},
+        {"family": "mom"},
+        {"portfolio": {"rank": {}}},
+        {"portfolio": {"score": {}}},
+        {"cash": {"short_borrow_bp": 30}},
+        {"universe": {"static": {"entities": ["A", "B"]}}},
+    ],
+)
+def test_strategy_edits_change_the_variant_hash(over):
+    assert variant_hash(parse_sheet(sheet_dict())) != variant_hash(parse_sheet(sheet_dict(**over)))
+
+
+def test_declared_empty_blocks_are_told_apart():  # rank: {} and score: {} carry no leaf of their own
+    a = parse_sheet(sheet_dict(portfolio={"rank": {}}))
+    b = parse_sheet(sheet_dict(portfolio={"score": {}}))
+    assert variant_hash(a) != variant_hash(b)
+
+
+def test_hypothesis_threshold_written_at_its_default_counts_inside_the_block():
+    h = {"quantity": "excess_return", "direction": "greater"}
+    a = parse_sheet(sheet_dict(hypothesis=h))
+    b = parse_sheet(sheet_dict(hypothesis={**h, "threshold": 0.0}))
+    assert variant_hash(a) == variant_hash(b)  # the same sheet: the default is filled in either way
+    c = parse_sheet(sheet_dict(hypothesis={**h, "threshold": 0.001}))
+    assert variant_hash(a) != variant_hash(c)
+
+
+def test_variant_hash_ignores_label_description_and_source_config():
+    a = parse_sheet(sheet_dict())
+    b = parse_sheet(sheet_dict(label="b", description="c", mkt_path="other.csv"))
+    assert variant_hash(a) == variant_hash(b) and len(variant_hash(a)) == 64
+
+
+def test_variant_hash_binds_its_revision(monkeypatch):
+    from quant_lab.backtest import sheet as sheet_mod
+
+    before = variant_hash(parse_sheet(sheet_dict()))
+    monkeypatch.setattr(sheet_mod, "VARIANT_REVISION", sheet_mod.VARIANT_REVISION + 1)
+    assert variant_hash(parse_sheet(sheet_dict())) != before
+
+
+def _sheet_with_extra_field(default):
+    """A sheet model whose evaluation block gains a defaulted field, as a later schema addition would."""
+    from pydantic import Field
+
+    from quant_lab.backtest.sheet import EvaluationSpec, StrategySheet
+
+    class LaterEvaluation(EvaluationSpec):
+        future_knob: int = Field(default=default, description="A later knob.")
+
+    class LaterSheet(StrategySheet):
+        evaluation: LaterEvaluation = Field(default_factory=LaterEvaluation, description="Evaluation.")
+
+    return LaterSheet
+
+
+def test_a_new_defaulted_field_keeps_variant_hashes():
+    before = variant_hash(parse_sheet(sheet_dict()))
+    later = _sheet_with_extra_field(7)
+    s = later.model_validate(sheet_dict())
+    assert sheet_hash(s) != sheet_hash(parse_sheet(sheet_dict()))
+    assert variant_hash(s) == before
+    assert variant_hash(later.model_validate(with_eval(future_knob=8))) != before
+
+
+def test_declaring_a_default_value_is_not_a_new_variant():
+    base = parse_sheet(sheet_dict())
+    assert variant_hash(base) == variant_hash(parse_sheet(with_eval(on_bankrupt="stop")))
+    assert variant_hash(base) == variant_hash(parse_sheet(sheet_dict(cash={"short_borrow_bp": 25})))
+    assert variant_hash(base) == variant_hash(
+        parse_sheet(with_eval(nulls={"time_shift": {"min_independent": 20}}))
+    )
+
+
+def test_booking_hash_ignores_the_new_fields():
+    assert booking_hash(parse_sheet(sheet_dict())) == booking_hash(
+        parse_sheet(with_eval(on_bankrupt="continue", ruin_level=0.5, search={"common_dates_decision": 40}))
+    )
+
+
+def _has_path(tree: dict, dotted: str) -> bool:
+    cur = tree
+    for k in dotted.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            return False
+        cur = cur[k]
+    return True
+
+
+def test_variant_hash_excluded_paths_exist():  # a renamed field cannot silently stay hashed
+    from quant_lab.backtest.sheet import VARIANT_HASH_EXCLUDED
+
+    c = canonical_sheet(parse_sheet(sheet_dict()))
+    assert VARIANT_HASH_EXCLUDED and all(_has_path(c, p) for p in VARIANT_HASH_EXCLUDED)

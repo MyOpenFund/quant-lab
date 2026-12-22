@@ -10,7 +10,9 @@ can say which key to change and how. Features of a later version are refused wit
 the sheet with its defaults filled, without ``label``, ``description`` and every source's ``config`` (so a
 host path never identifies a variant; the data fingerprint identifies the data). ``booking_hash`` covers
 only the blocks that decide the booked event stream (period, sources, instruments, cash, universe,
-schedule, execution).
+schedule, execution). ``variant_hash`` is what makes the search ledger count another trial: the sheet's
+non-default leaves, without the evaluation fields that only change a result's precision or display
+(``VARIANT_HASH_EXCLUDED``), bound to ``VARIANT_REVISION``.
 """
 
 from __future__ import annotations
@@ -44,11 +46,18 @@ from quant_lab.study.catalog import build_sources
 from quant_lab.study.spec import SourceSpec, resolve_env
 
 __all__ = [
+    "EW_EXPOSURE_MAX",
     "SHEET_EXAMPLES",
     "STRATEGY_SCHEMA",
+    "VARIANT_HASH_EXCLUDED",
+    "VARIANT_REVISION",
+    "EqualWeightSpec",
+    "NetLegSpec",
+    "SearchSpec",
     "SheetError",
     "SheetProblem",
     "StrategySheet",
+    "TimeShiftSpec",
     "booking_hash",
     "build_sheet_catalog",
     "canonical_sheet",
@@ -57,6 +66,7 @@ __all__ = [
     "load_sheet_raw",
     "parse_sheet",
     "sheet_hash",
+    "variant_hash",
 ]
 
 STRATEGY_SCHEMA = "quant-lab/strategy/v1"
@@ -501,6 +511,33 @@ def _no_bool(v: Any) -> Any:
 
 
 Draws = Annotated[int, BeforeValidator(_no_bool), AfterValidator(_enough_draws)]
+Count = Annotated[int, BeforeValidator(_no_bool)]
+
+
+class TimeShiftSpec(_Strict):
+    """The time-shift null's reach: the independent shifts it needs, the margin of its gap and the most
+    offsets it enumerates (evenly spaced, both ends kept, when more fit)."""
+
+    min_independent: Count = Field(
+        default=20, ge=2, description="The fewest independent shifts (the span over the gap) the time shift "
+        "needs; fewer is not_enough_data.",
+    )  # fmt: skip
+    margin_sessions: Count = Field(
+        default=20, ge=0, description="Sessions added to the model's look-back and horizon in the gap between "
+        "two shifts.",
+    )  # fmt: skip
+    max_offsets: Count = Field(
+        default=500, ge=20, description="The most offsets the time shift enumerates; more are thinned evenly, "
+        "both ends kept. At least min_independent.",
+    )  # fmt: skip
+
+    @model_validator(mode="after")
+    def _enough_offsets(self) -> TimeShiftSpec:
+        if self.max_offsets < self.min_independent:
+            raise ValueError(
+                f"max_offsets ({self.max_offsets}) must be at least min_independent ({self.min_independent})"
+            )
+        return self
 
 
 class NullsSpec(_Strict):
@@ -522,6 +559,10 @@ class NullsSpec(_Strict):
     )
     random_text_draws: Draws | None = Field(
         default=None, description="Draws of the random-text leg (at least 20); default: draws."
+    )
+    time_shift: TimeShiftSpec = Field(
+        default_factory=TimeShiftSpec,
+        description="The time shift's independent shifts, gap margin and offsets.",
     )
 
 
@@ -548,6 +589,69 @@ Baseline = Annotated[
 ]  # fmt: skip
 
 
+EW_EXPOSURE_MAX = 10.0
+"""The largest absolute net exposure a sheet may give the equal-weight baseline: a sanity bound, not a model
+[OURS]."""
+
+_EW_WORDS = ("realised_mean", "declared")
+
+
+def _ew_exposure(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise PydanticCustomError(
+            "float_type", "the exposure is a number or one of {words}, not {value}",
+            {"words": ", ".join(_EW_WORDS), "value": v},
+        )  # fmt: skip
+    if isinstance(v, int | float):
+        v = float(v)
+        if not abs(v) <= EW_EXPOSURE_MAX:
+            raise PydanticCustomError(
+                "exposure_out_of_range", "the exposure {value} is outside [-{bound}, {bound}]",
+                {"value": v, "bound": EW_EXPOSURE_MAX},
+            )  # fmt: skip
+    return v
+
+
+class EqualWeightSpec(_Strict):
+    """The net exposure the equal-weight baseline is held at."""
+
+    exposure: Annotated[Literal["realised_mean", "declared"] | float, BeforeValidator(_ew_exposure)] = Field(
+        default="realised_mean",
+        description="realised_mean: the strategy's mean realised net exposure; declared: the portfolio's "
+        f"declared net; or a number within +-{EW_EXPOSURE_MAX:g}.",
+        examples=["realised_mean", 1.0],
+    )
+    cash_below: float = Field(
+        default=0.05, ge=0.0, description="An absolute exposure below this holds the baseline at cash (no "
+        "portfolio is built).",
+    )  # fmt: skip
+
+
+class NetLegSpec(_Strict):
+    """What a long-biased book's net leg is judged against."""
+
+    against: Literal["equal_weight", "alpha", "cash"] = Field(
+        default="equal_weight",
+        description="equal_weight: the equal-weight book at the strategy's realised exposure; alpha: the "
+        "benchmark regression's intercept (needs a benchmark); cash: the excess return alone.",
+    )
+    exposure_threshold: float = Field(
+        default=0.2, ge=0.0, description="The net leg applies when the realised net exposure differs from the "
+        "registered quantity's reference exposure by more than this.",
+    )  # fmt: skip
+
+
+class SearchSpec(_Strict):
+    """The fewest common dates a pair of stored statistic series needs to enter the average correlation."""
+
+    common_dates_session: Count = Field(
+        default=252, ge=2, description="Common dates for a pair of per-session series."
+    )
+    common_dates_decision: Count = Field(
+        default=60, ge=2, description="Common dates for a pair of per-decision series."
+    )
+
+
 class EvaluationSpec(_Strict):
     """What a run reports beside its metrics. ``predictive_se`` is the SE(beta) part of the one-entity
     Amihud-Hurvich slope (``ols``, the paper's; or ``ewc``); ``benchmark`` is for runs without a hypothesis
@@ -572,6 +676,23 @@ class EvaluationSpec(_Strict):
     )
     lookahead_check: OnOff = Field(default="on", description="Run the look-ahead test after the run.")
     lookahead_cuts: int = Field(default=3, ge=1, description="Cut decisions the look-ahead test reruns at.")
+    on_bankrupt: Literal["stop", "continue"] = Field(
+        default="stop", description="stop: from the session the capital falls to zero, the book is floored at "
+        "zero and every statistic is cut there; continue: the booked path as it is, flagged.",
+    )  # fmt: skip
+    ruin_level: float = Field(
+        default=0.0, ge=0.0, lt=1.0, description="Flag the first session whose equity falls this share below "
+        "its running peak (0: off). A flag only.",
+    )  # fmt: skip
+    equal_weight: EqualWeightSpec = Field(
+        default_factory=EqualWeightSpec, description="The exposure of the equal-weight baseline."
+    )
+    net_leg: NetLegSpec = Field(
+        default_factory=NetLegSpec, description="The reference and the threshold of the net leg."
+    )
+    search: SearchSpec = Field(
+        default_factory=SearchSpec, description="The common dates the search ledger's correlations need."
+    )
 
 
 SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
@@ -741,6 +862,9 @@ _FIXES = {
     "value_error": "see the message",
     "greater_than": "use a larger value",
     "greater_than_equal": "use a larger value",
+    "less_than": "use a smaller value",
+    "float_type": "use a number (e.g. 1.0), or one of realised_mean, declared",
+    "exposure_out_of_range": f"use a number within -{EW_EXPOSURE_MAX:g} and {EW_EXPOSURE_MAX:g}",
     "less_than_equal": "use a smaller value",
     "too_short": "add at least one item",
     "int_parsing": "use a whole number",
@@ -839,6 +963,21 @@ def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
                 "random_text_draws_unused",
                 f"random_text_draws is set but {why}",
                 "remove random_text_draws, or set nulls.draws (and random_text: auto)",
+            )
+        )
+    ev = s.evaluation
+    if (
+        ev.net_leg.against == "alpha"
+        and ev.benchmark is None
+        and (s.hypothesis is None or s.hypothesis.benchmark is None)
+    ):
+        out.append(
+            _problem(
+                "evaluation.net_leg.against",
+                "benchmark_missing",
+                "the alpha net leg is the intercept on a benchmark, and the sheet names none",
+                "name a benchmark (hypothesis.benchmark, or evaluation.benchmark without a hypothesis), or use "
+                "against: equal_weight",
             )
         )
     seen = []
@@ -1063,6 +1202,96 @@ def booking_hash(sheet: StrategySheet) -> str:
     variants that share it)."""
     c = canonical_sheet(sheet)
     return _sha({k: c[k] for k in BOOKING_BLOCKS})
+
+
+VARIANT_REVISION = 1
+"""Bound into every variant hash; bumped only when a default's meaning changes (a sheet that leaves the field
+at its default would otherwise keep its variant hash for a different test)."""
+
+VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
+    "evaluation.nulls.draws",
+    "evaluation.nulls.random_text_draws",
+    "evaluation.nulls.time_shift.max_offsets",
+    "evaluation.baselines",
+    "evaluation.equal_weight",
+    "evaluation.lookahead_cuts",
+    "evaluation.ruin_level",
+    "evaluation.metrics",
+)
+"""The fields that leave the variant hash (each with its subtree): they change a result's precision (draws,
+offsets, cuts) or what is shown beside it (baselines, the equal-weight exposure, the ruin flag, metrics), not
+the test, its correction or the degraded status. Every other field stays, ``hypothesis``, ``nulls.kind``, the
+benchmark, ``predictive_se``, ``on_bankrupt``, ``net_leg``, ``search``, ``lookahead_check`` and the time
+shift's ``min_independent`` and ``margin_sessions`` included."""
+
+
+def _field_default(info) -> tuple[bool, Any]:
+    """``(has a default, the default)`` of a pydantic field; a factory is called."""
+    from pydantic_core import PydanticUndefined
+
+    if info.default_factory is not None:
+        return True, info.default_factory()
+    if info.default is PydanticUndefined:
+        return False, None
+    return True, info.default
+
+
+def _jsonable(v: Any) -> Any:
+    from pydantic_core import to_jsonable_python
+
+    return to_jsonable_python(v.model_dump(mode="json", by_alias=True) if isinstance(v, BaseModel) else v)
+
+
+def _variant_leaves(
+    model: BaseModel, canonical: dict, prefix: str = "", *, every: bool = False
+) -> dict[str, Any]:
+    """The leaves of ``canonical`` (the JSON dump of ``model``) that differ from their field's default, as
+    dotted paths. Models are walked field by field; any other value (a list, a parameter mapping, a scalar)
+    is a leaf. A model at its default contributes nothing. Inside a block whose default is not a model (an
+    optional block declared, a model where a word is the default) every leaf counts, ``every``: the default
+    sheet holds nothing there. A declared block without a leaf of its own (``rank: {}``) counts as present.
+    A mapping of user names to models (sources, instruments) is walked per name, each model by its own
+    defaults."""
+    out: dict[str, Any] = {}
+    for name, info in type(model).model_fields.items():
+        key = info.alias or name
+        if key not in canonical:
+            continue  # left out of the canonical sheet (label, description, source configs)
+        value, dumped = getattr(model, name), canonical[key]
+        path = f"{prefix}{key}"
+        has_default, default = _field_default(info)
+        at_default = has_default and _jsonable(default) == dumped
+        if at_default and not every:
+            continue
+        if isinstance(value, BaseModel):
+            inner_every = every or not isinstance(default, BaseModel) and has_default
+            inner = _variant_leaves(value, dumped, path + ".", every=inner_every)
+            if inner:
+                out.update(inner)
+            elif not at_default or every:
+                out[path] = {}
+        elif isinstance(value, dict) and value and all(isinstance(v, BaseModel) for v in value.values()):
+            for k, v in value.items():
+                inner = _variant_leaves(v, dumped[k], f"{path}.{k}.", every=every)
+                out.update(inner or {f"{path}.{k}": {}})
+        else:
+            out[path] = dumped
+    return out
+
+
+def _excluded(path: str) -> bool:
+    return any(path == p or path.startswith(p + ".") for p in VARIANT_HASH_EXCLUDED)
+
+
+def variant_hash(sheet: StrategySheet) -> str:
+    """The identity of a trial in the search ledger: the sha256 of ``{"revision": VARIANT_REVISION, "fields":
+    <the non-default leaves of the canonical sheet, as dotted paths to values>}`` without
+    ``VARIANT_HASH_EXCLUDED``. A later defaulted field leaves the variant hash of a sheet that does not set it
+    unchanged; declaring a field at its default changes nothing."""
+    leaves = _variant_leaves(sheet, canonical_sheet(sheet))
+    return _sha(
+        {"revision": VARIANT_REVISION, "fields": {k: v for k, v in leaves.items() if not _excluded(k)}}
+    )
 
 
 def build_sheet_catalog(sheet: StrategySheet, base_dir: str | Path) -> Catalog:

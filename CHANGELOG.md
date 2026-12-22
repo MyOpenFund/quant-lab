@@ -249,6 +249,16 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   the Amihud–Hurvich slope, the Dimson alpha, Šidák, PSR and DSR (the paper's example), the effective number of
   trials and the minimum detectable effect, the time-shift null, the backtest decision rule and the calibration
   of the backtest legs. `docs/PUBLIC_API.md`: the search ledger's and the null checkpoints' files.
+- **Evaluation parameters and the variant hash.** The sheet's `evaluation` gains `on_bankrupt` (`stop`),
+  `ruin_level` (0, off), `equal_weight` (`exposure` `realised_mean`, `declared` or a number within
+  ±`EW_EXPOSURE_MAX`; `cash_below` 0.05), `net_leg` (`against` `equal_weight`, `alpha` with a benchmark, or
+  `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) and
+  `nulls.time_shift` (`min_independent` 20, `margin_sessions` 20, `max_offsets` 500), with their blocks
+  `EqualWeightSpec`, `NetLegSpec`, `SearchSpec` and `TimeShiftSpec`. `variant_hash` (with
+  `VARIANT_HASH_EXCLUDED` and `VARIANT_REVISION`) hashes the sheet's non-default leaves without the fields
+  that change only a result's precision or display (null and random-text draws, `max_offsets`, baselines,
+  `equal_weight`, look-ahead cuts, `ruin_level`, metrics). Every sheet hash changes once (the new fields have
+  defaults, and defaults are hashed); the goldens carrying one are regenerated.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:
@@ -261,6 +271,9 @@ written against the development tree:
   least 20 when set (was 1).
 - Every 0.2.0 sheet hash changed before release: the hash dumps defaults, and the new fields have some. A
   search ledger or a run directory written before this change counts the same sheet as another variant.
+- Every sheet hash changes once more with the evaluation parameters (`on_bankrupt`, `ruin_level`,
+  `equal_weight`, `net_leg`, `search`, `nulls.time_shift`): a run directory written before it is bound to its old
+  sheet hash; rerun the sheet.
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
 

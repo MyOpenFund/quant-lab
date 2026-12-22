@@ -31,16 +31,17 @@ from quant_lab.backtest import (
 )
 from quant_lab.backtest.explain import BLOCKS, EXPLORATORY_SENTENCE, fmt_number
 
-# The sheet hashes of the fixtures, computed before the fields carried descriptions (commit bb1a66c): a
+# The sheet hashes of the fixtures, recomputed when the evaluation block gained its defaulted fields (on_bankrupt,
+# ruin_level, equal_weight, net_leg, search, nulls.time_shift: a defaulted field enters every sheet hash once). A
 # description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "3c1a04cb695e3be37dca4ec382c273ecdd7142505a47b08334ca8aea35e01909",
-    "text": "16137f3e41709dc5c59392f483cc778b5fad74bd7fb3f73c77a7989791ab59a8",
-    "alpha": "1db7d0e3754e2f74ef228f1248cd940883632b2b493fa99a7f561e245f84b473",
-    "less": "2aa95ad43b74662974fdb85d8f61b48ef6728b4cb20d9fcaf2b0694b09a34505",
-    "one_entity": "9492649cc345efec12b9205f23b7e7d9fba809b227bfa750151db97a42015c10",
-    "active": "ebf2c8930645f4f44342e5e60ede2d8629d9d40503c68bc5f0d4aaa5cf89fbde",
-    "no_hypothesis": "b19ea6063cb07e5b4a2adfd18cebb4a46fde8161808cbc716945cded9ee005bb",
+    "price": "fae4150e77ef1947b030cc1c51345cbbda20d57ffc4f8f9307d8697581598005",
+    "text": "351f628becea21874b4b462c15d1a8c211374274e0ac44dfd92f5f61f5d822d2",
+    "alpha": "c64914959b6d9fe934c64125655dc9efd981a335248ad3c6293baac7ad88f717",
+    "less": "6beec93a0ae75ccc0d48854e2f519fe87f1ffe769732f9a8768c581666daf8f4",
+    "one_entity": "b5c67c4431ce9bd28bee9ea49f3f86c5e83c09019aad07215c1211a02693c3cf",
+    "active": "70ebab33595d168a293b4b4a045b42d12699aadbff730abf9df078548206214e",
+    "no_hypothesis": "85ab070a5da1aebd1165ae6504ca6b6b74157b02238efc7f74534c8a2f0c4450",
 }
 
 

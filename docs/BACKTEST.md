@@ -25,17 +25,28 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `"16:00"`, `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) |
 
 `random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
 or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
 `random_text_draws` on a model that reads no text parses; `validate_sheet` warns about it
 (`random_text_without_text`).
 
-`sheet_hash` identifies the variant: the canonical JSON of the sheet with its defaults filled, without `label`,
-`description` and the sources' `config` (a host path never identifies a variant; the data fingerprint
-identifies the data). It covers `hypothesis` and `evaluation`, so an edit of the null draws or the baselines
-alone is a new variant. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
+`sheet_hash` identifies the sheet: the canonical JSON of the sheet with its defaults filled, without `label`,
+`description` and the sources' `config` (a host path never identifies a sheet; the data fingerprint
+identifies the data). It covers `hypothesis` and `evaluation`, and binds the run directory, the journal, the
+null checkpoints and the result; a new defaulted field changes every sheet hash once. `variant_hash` is what
+makes the search ledger count another trial: the sha256 of `{"revision": VARIANT_REVISION, "fields": ...}`
+over the canonical sheet's leaves that differ from their field's default, as dotted paths (a declared optional
+block counts every leaf; a declared block without a leaf of its own, as `rank: {}`, counts as present), without
+the subtrees of `VARIANT_HASH_EXCLUDED`: `evaluation.nulls.draws`, `nulls.random_text_draws`,
+`nulls.time_shift.max_offsets`, `baselines`, `equal_weight`, `lookahead_cuts`, `ruin_level` and `metrics`. They
+change a result's precision or what is shown beside it, not the test: 20 and then 200 null draws of one sheet
+are one variant run twice. Every other field stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`,
+`on_bankrupt`, `net_leg`, `search`, `lookahead_check`, the time shift's `min_independent` and
+`margin_sessions`: lowering `min_independent` to get a p is a forking path). Hashing only non-default leaves
+keeps a variant hash when a later version adds a defaulted field; `VARIANT_REVISION` (1) is bumped only when a
+default's meaning changes. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
 
 ## Validate
@@ -1508,7 +1519,15 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
 | statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
-| evaluation edits | enter the sheet hash: a new variant | `canonical_sheet` | [OURS] |
+| evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
+| variant hash | the non-default leaves of the canonical sheet without `VARIANT_HASH_EXCLUDED` (null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | draws, baselines and cuts from a review ruling; `max_offsets`, `equal_weight`, `ruin_level` and metrics [OURS] |
+| bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | review ruling |
+| ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | review ruling |
+| equal-weight exposure | `realised_mean`, `declared`, or a number within ±10 | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | review ruling; the bound [OURS] |
+| equal-weight at cash | an absolute exposure below 0.05 | `evaluation.equal_weight.cash_below` | [OURS] |
+| net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | review ruling |
+| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` a review ruling |
+| common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 a review ruling |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
 | look-ahead vacuous status | no failure and no informative tested decision | `LookaheadReport` | [OURS] |
