@@ -1,4 +1,4 @@
-"""Decision schedule (plan 2b-1, Task 3)."""
+"""Decision schedule."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def test_calendar_reaches_1986():
     assert TradingCalendar("XNYS").is_session(date(1986, 1, 2))
 
 
-# ---------------------------------------------------------------- Task 2-3 review fixes
+# ---------------------------------------------------------------- edge cases
 
 
 def test_monthly_picks_from_whole_months():

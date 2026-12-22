@@ -1,4 +1,4 @@
-"""Portfolio construction (plan 2b-1, Task 9)."""
+"""Portfolio construction."""
 
 from __future__ import annotations
 
