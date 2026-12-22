@@ -1,0 +1,71 @@
+Header
+Strategy momentum-test (Momentum test).
+Question: Do past winners keep winning?
+Family momentum: the multiple-testing correction counts the variants of this family (the whole ledger's count is shown beside it).
+Seed 11: every random draw of the run derives from it.
+
+Period
+Decisions from 2020-01-02 to 2020-12-31.
+Data as known at 2021-01-31T00:00:00Z: nothing that became known later is read, and booking runs on to that instant.
+
+Universe
+Source mkt: connector series.
+Class idx: index levels from series level in USD, from source mkt; a growth is the ratio of two levels.
+Class idx admits every entity of its series (default).
+A class idx series where one update rewrites at least 20 past sessions (default) by a common factor (within 1e-06 (default)) is refused as re-based.
+A class idx row on a day that is not a session is refused (default).
+Class stock: raw closes from series close in USD, from source mkt; a growth is the total return over the segment.
+Class stock counts the dividends of series dividends.
+Class stock applies the splits of series splits.
+Class stock dividend basis pre_split: a dividend is taken as written, never scaled by splits.
+Class stock admits only A, B, C.
+A class stock series where one update rewrites at least 30 past sessions by a common factor (within 1e-05) is refused as re-based.
+A class stock row on a day that is not a session is dropped and disclosed.
+Universe: the fixed list A, B, C, selected at 2019-12-31T00:00:00Z.
+A decision holds only names with a price known by then.
+A decision with fewer than 2 names is skipped and the holdings are kept.
+A name whose prices stop for 4 sessions is closed at its last price with a return of -0.5 on a long position and 0.1 on a short one; prices that resume book the reversal.
+
+Schedule
+Decisions on the last session of each month, on the XNYS calendar, at 15:30 local time.
+Roll previous is read by weekly schedules only.
+Each decision sees only what was known at its instant.
+
+Signal
+Scores come from model momentum version 1 with parameters lookback 126, skip 21.
+Inputs listed: close; they are recorded, and the model reads the view and what its parameters name.
+The model is fitted at the first decision and refitted every 4 decisions.
+
+Portfolio
+Long the 2 highest scores, short the 1 lowest; names tied at the boundary enter together or not at all.
+Short legs are held as the rule says.
+Inside a leg, weights are proportional to 1 over the volatility of each name's returns (no position when it cannot be computed).
+Volatility lookback 42 sessions.
+Gross exposure 1.5 and net 0.5: the long leg gets 1 of equity and the short leg 0.5; an empty leg leaves its share in cash.
+No name above 0.4 of equity: the excess goes to the other names, then to cash.
+
+Execution
+A price known at or after 15:00 local time (or the session close when earlier) is usable from the next session, plus 1 sessions.
+Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default; an order still unfilled at the next decision is cancelled and replaced.
+
+Cash and costs
+Trades in class idx cost 1.5 bp of the traded value.
+Trades in class stock cost 5 bp of the traded value.
+Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in decimal, accrued actual/365 over calendar days at the rate known then.
+Negative cash pays that rate plus 60 bp a year; short positions pay 30 bp a year on their value.
+The run starts with equity 100.
+
+Hypothesis
+Judged on whether its return above cash, after removing its exposure to spx in class idx (same-day and one-day-lagged), is greater than 0.
+The test uses the intercept of a regression on the benchmark's return above cash (same day and one day before), with an EWC t; the decision rule asks for a deflated Sharpe ratio above 0.95 over the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
+
+Evaluation
+Metrics listed: sharpe_naive, max_drawdown; the result reports every performance metric.
+Baselines beside the strategy: equal weight (the same universe, equally weighted).
+199 null draws.
+Null kind relabel: the scores are reassigned across names at each decision.
+No random-text leg (random_text off).
+Standard error of a one-entity signal_link slope: ewc (an EWC part).
+No reporting benchmark.
+After the run, the look-ahead test reruns it at 5 cut decisions on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
+Every run is exploratory until pre-registration exists: no yes or no.

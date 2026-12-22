@@ -5,7 +5,10 @@ a lint finding) or a usage error, with ``quant-lab: [code] message`` on stderr; 
 run finished and wrote its result, but its plain answer is ``not enough data`` (a primary test without
 a decision or an estimate, too few events or periods after an encoder's cutoff for inference, power
 below the floor at the declared effect, or too many skipped periods). A missing power computation alone
-is not degraded data (panel methods have none): the report lists it under limitations.
+is not degraded data (panel methods have none): the report lists it under limitations. ``backtest run``
+exits ``3`` too, after writing the run directory, when the run's decision lists ``not_enough_data``, and so does
+``backtest dryrun`` (its real run's decision) when its verdict is ``clean``; a ``suspect`` dry run exits ``1``
+(``[dryrun_suspect]``) after writing ``dryrun.json``.
 
 A study or pre-registration argument may be a file or a folder (its ``prereg.yaml`` when present, else
 its ``study.yaml``); a file is recognised by its ``schema``. Relative paths in the study's source configs
@@ -35,7 +38,11 @@ Subcommands (``quant-lab <command> --help`` for the options):
   so ``report`` keeps its positional ``RESULT``);
 - ``power``: Fisher-z power at ``--effect`` and ``--n``, the ``--n`` needed for ``--target`` power, or the
   power of a pre-registration's assumed effect at its expected n;
-- ``schema [study|prereg|result]``: the JSON schemas, each with its name as ``$id``;
+- ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
+  prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
+  ``schema`` prints every one;
+- ``backtest run|status|journal check|validate|explain|dryrun``: strategy backtests (see "Strategy backtests" in
+  ``docs/BACKTEST.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -50,9 +57,10 @@ import contextlib
 import dataclasses
 import json
 import math
+import os
 import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import numpy as np
 import yaml
@@ -63,9 +71,14 @@ from quant_lab.backtest import (
     SheetError,
     build_sheet_catalog,
     check_journal,
+    dry_run_sheet,
+    explain_sheet,
     load_sheet,
     read_status,
     run_backtest,
+    sheet_hash,
+    strategy_schemas,
+    validate_sheet,
 )
 from quant_lab.backtest.jobs import (
     STATUS_FILE,
@@ -406,9 +419,12 @@ def _schema(args: argparse.Namespace) -> int:
         "quant-lab/result/v1": Result.model_json_schema(by_alias=True),
     }
     schemas = {name: {"$id": name, **body} for name, body in schemas.items()}  # each schema names itself
-    if args.which:
+    if args.which == "strategy":
+        _print_json(strategy_schemas())
+    elif args.which:
         _print_json(schemas[f"quant-lab/{args.which}/v1"])
     else:
+        schemas.update(strategy_schemas())
         _print_json(schemas)
     return EXIT_OK
 
@@ -478,6 +494,46 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 # A journal file with an unreadable line (cut, edited into invalid JSON) is a failed check, named
 # ``readable`` [OURS: a client gets one signal for a journal that does not check].
 UNREADABLE_CHECK = "readable"
+# A complete run whose decision lists ``not_enough_data`` (exploratory runs included) exits ``EXIT_DEGRADED``
+# with ``quant-lab: [degraded_data] ...`` on stderr (phase 1's line) after every file is written: "the data cannot answer" is not a success [OURS]. An error
+# exit (a failed look-ahead test or journal check) takes precedence.
+DEGRADED_CODE = "degraded_data"
+
+
+# ``--ledger off`` records nothing; any other value is the ledger directory (``./off`` names a folder "off").
+LEDGER_OFF = "off"
+
+
+def _ledger_arg(text: str) -> Path | Literal[False]:
+    return False if text == LEDGER_OFF else Path(text)
+
+
+# ``backtest run --workers`` defaults to this many processes at most, fewer on a smaller machine; the library's
+# ``RunOptions.workers`` stays 1 [OURS: the null budget of 200 draws in 10 minutes is stated at 4 workers].
+DEFAULT_MAX_WORKERS = 4
+
+
+def default_workers() -> int:
+    """``min(DEFAULT_MAX_WORKERS, os.cpu_count())``, 1 when the count is unknown."""
+    return min(DEFAULT_MAX_WORKERS, os.cpu_count() or 1)
+
+
+def _workers_arg(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be an integer of at least 1, got {text!r}")
+    return n
+
+
+def _ledger_shown(arg: Path | Literal[False] | None, base: Path) -> str:
+    """Where the run was recorded, without an absolute path: ``off``, ``default`` (``QUANT_LAB_LEDGER``, else
+    ``~/.quant-lab/ledger/``) or the given directory as ``_shown`` prints it."""
+    if arg is False:
+        return LEDGER_OFF
+    return "default" if arg is None else _shown(arg, base)
 
 
 def _warn(code: str, message: str) -> None:
@@ -540,11 +596,15 @@ def _backtest_run(args: argparse.Namespace) -> int:
     except BaseException as e:
         _failed_before_run(out, e)
         raise
-    options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None)
+    workers = default_workers() if args.workers is None else args.workers
+    options = RunOptions(
+        out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger, workers=workers
+    )
     res = run_backtest(sheet, catalog, options=options)
     result = res.result
     check = check_journal(out)  # the files as written: result.json binds journal.jsonl
     lookahead = res.lookahead
+    not_enough = list((result.decision or {}).get("not_enough_data") or [])
     _print_json(
         {
             "run_dir": _shown(out, base),
@@ -555,6 +615,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
             "sheet": {"id": sheet.id, "sheet_hash": res.sheet_hash},
             "data_fingerprint": res.data_fingerprint,
             "decisions": len(res.decision_lines),
+            "workers": workers,
+            "not_enough_data": not_enough,
             "lookahead": lookahead.status,
             "lookahead_box": lookahead.box_text(),
             "journal": {
@@ -567,6 +629,11 @@ def _backtest_run(args: argparse.Namespace) -> int:
             "curves": {
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),
+            },
+            "ledger": {
+                "dir": _ledger_shown(args.ledger, base),
+                "recorded": res.ledger["recorded"],
+                "prefix_hash": res.ledger["prefix_hash"],
             },
             "warnings": _codes(result.warnings),
             "disclosures": _codes(result.disclosures),
@@ -582,9 +649,74 @@ def _backtest_run(args: argparse.Namespace) -> int:
         print(f"{PROG}: {scrub_paths(str(e))}", file=sys.stderr)
     if failed:
         raise failed[-1]
+    code = EXIT_OK
     if lookahead.status == "vacuous":
         _warn("lookahead_vacuous", lookahead.box_text())
-        return VACUOUS_LOOKAHEAD_EXIT
+        code = VACUOUS_LOOKAHEAD_EXIT
+    if not_enough:
+        msg = f"the data cannot answer: {not_enough} (see the result's decision)"
+        print(f"{PROG}: [{DEGRADED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+        code = EXIT_DEGRADED
+    return code
+
+
+def _backtest_dryrun(args: argparse.Namespace) -> int:
+    """``dry_run_sheet`` into ``--out`` (default ``runs/dryrun/<sheet id>/`` next to the sheet) with the default
+    criteria; a summary as JSON. Exit 1 (``[dryrun_suspect]``) on a suspect verdict, after ``dryrun.json`` is
+    written; else 3 (``[degraded_data]``) when the real run's decision lists ``not_enough_data``; else 0."""
+    from quant_lab.backtest import load_strategy_result
+
+    base = args.sheet.parent
+    sheet = load_sheet(args.sheet)
+    out = args.out if args.out is not None else base / "runs" / "dryrun" / sheet.id
+    catalog = build_sheet_catalog(sheet, base)
+    workers = default_workers() if args.workers is None else args.workers
+    d = dry_run_sheet(sheet, catalog, out, sheet_path=args.sheet, workers=workers, ledger=args.ledger)
+    result = load_strategy_result(out / "run" / "result.json")
+    not_enough = list((result.decision or {}).get("not_enough_data") or [])
+    _print_json(
+        {
+            "dir": _shown(out, base),
+            "files": ["dryrun.json", "status.json", "run/"],
+            "sheet": {"id": sheet.id, "sheet_hash": d.sheet_hash},
+            "data_fingerprint": d.data_fingerprint,
+            "verdict": d.verdict,
+            "failing": [scrub_paths(f) for f in d.failing],
+            "legs": {k: v["status"] for k, v in d.legs.items()},
+            "criteria": d.criteria,
+            "workers": workers,
+            "not_enough_data": not_enough,
+            "ledger": {**d.ledger, "dir": _ledger_shown(args.ledger, base)},
+            "timings": d.timings,
+        }
+    )
+    if d.verdict == "suspect":
+        raise QuantLabError("dryrun_suspect", "the dry run is suspect: " + "; ".join(d.failing))
+    if not_enough:
+        msg = f"the data cannot answer: {not_enough} (see the run's decision)"
+        print(f"{PROG}: [{DEGRADED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+        return EXIT_DEGRADED
+    return EXIT_OK
+
+
+def _backtest_validate(args: argparse.Namespace) -> int:
+    """``validate_sheet`` as JSON on stdout (paths scrubbed); with errors, then ``[sheet_invalid]``."""
+    v = validate_sheet(args.sheet, confirmatory=args.confirmatory)
+    print(scrub_paths(json.dumps(v.to_dict(), indent=2, sort_keys=True, allow_nan=False, default=str)))
+    if not v.ok:
+        codes = sorted({p.code for p in v.errors})
+        raise QuantLabError("sheet_invalid", f"the sheet has {len(v.errors)} error(s): {codes}")
+    return EXIT_OK
+
+
+def _backtest_explain(args: argparse.Namespace) -> int:
+    """``explain_sheet`` as JSON with the sheet's id and hash, or (``--text``) its text alone."""
+    sheet = load_sheet(args.sheet)
+    ex = explain_sheet(sheet)
+    if args.text:
+        sys.stdout.write(ex.text)
+    else:
+        _print_json({"sheet": {"id": sheet.id, "sheet_hash": sheet_hash(sheet)}, **ex.to_dict()})
     return EXIT_OK
 
 
@@ -749,8 +881,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--prereg", type=Path, default=None)
     sp.set_defaults(fn=_power)
 
-    sp = sub.add_parser("schema", help="JSON schemas of the study, pre-registration and result files")
-    sp.add_argument("which", nargs="?", choices=["study", "prereg", "result"])
+    sp = sub.add_parser(
+        "schema", help="JSON schemas of the study, pre-registration, result and strategy backtest files"
+    )
+    sp.add_argument("which", nargs="?", choices=["study", "prereg", "result", "strategy"])
     sp.set_defaults(fn=_schema)
 
     gr = sub.add_parser("graph-rule", help="graph rule tools").add_subparsers(
@@ -769,9 +903,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", type=int, default=0)
     sp.set_defaults(fn=_compare)
 
-    bt = sub.add_parser("backtest", help="strategy backtests: run, status, journal check").add_subparsers(
-        dest="action", required=True, parser_class=_Parser
-    )
+    bt = sub.add_parser(
+        "backtest", help="strategy backtests: run, status, journal check, validate, explain, dryrun"
+    ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
@@ -782,6 +916,21 @@ def _parser() -> argparse.ArgumentParser:
         "--out", type=Path, default=None, help="run directory (default: runs/backtest/<sheet id>/)"
     )
     sp.add_argument("--no-lookahead", action="store_true", help="skip the look-ahead test")
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger directory, or 'off' to record nothing (default: QUANT_LAB_LEDGER, else "
+        "~/.quant-lab/ledger/)",
+    )
+    sp.add_argument(
+        "--workers",
+        type=_workers_arg,
+        default=None,
+        metavar="N",
+        help=f"processes for the null draws (default: min({DEFAULT_MAX_WORKERS}, the CPU count))",
+    )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
     sp = bt.add_parser("status", help="the status file of a run directory")
@@ -797,6 +946,40 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--sheet", type=Path, default=None, help="the run's sheet (with --with-data)")
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_journal_check))
+    sp = bt.add_parser("validate", help="a sheet's errors, warnings and open questions; exit 1 on errors")
+    sp.add_argument("sheet", type=Path)
+    sp.add_argument("--confirmatory", action="store_true", help="add what a confirmatory run will require")
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_validate, unexpected="validate_failed"))
+    sp = bt.add_parser("explain", help="a sheet restated in plain language")
+    sp.add_argument("sheet", type=Path)
+    fmt = sp.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="the default: JSON with the text and its sections")
+    fmt.add_argument("--text", action="store_true", help="print the plain text alone")
+    sp.set_defaults(fn=_json_errors(_backtest_explain, unexpected="explain_failed"))
+    sp = bt.add_parser("dryrun", help="the dry run of a sheet; writes dryrun.json; exit 1 when suspect")
+    sp.add_argument("sheet", type=Path)
+    sp.add_argument(
+        "--out", type=Path, default=None, help="dry-run directory (default: runs/dryrun/<sheet id>/)"
+    )
+    sp.add_argument(
+        "--workers",
+        type=_workers_arg,
+        default=None,
+        metavar="N",
+        help=f"processes for the look-ahead reruns and the null draws (default: min({DEFAULT_MAX_WORKERS}, the "
+        "CPU count))",
+    )
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger of the real run, or 'off' to record nothing (default: QUANT_LAB_LEDGER, else "
+        "~/.quant-lab/ledger/)",
+    )
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_dryrun, unexpected="dryrun_failed"))
     return p
 
 

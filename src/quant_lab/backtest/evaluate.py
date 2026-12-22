@@ -1,0 +1,839 @@
+"""The evaluation of a complete run: baselines, the search correction, the null legs, the minimum detectable
+effect and the components of the decision rule. Every run is exploratory: the rule is computed and shown, the
+verdict is left empty (``decision["verdict"] is None``).
+
+``evaluate(sheet, catalog, real)`` works in a fixed order:
+
+1. the registered inference (``inference.registered_inference`` on the run's statistic series);
+2. the search, on the ledger prefix that ends at the run's own completion entry (``search.ledger_prefix``), so
+   an evaluation computed after later runs gives the same counts, trials and correction. The correction is the
+   deflated Sharpe ratio (``dsr``) for ``excess_return`` and ``alpha`` with ``greater`` and threshold 0, Sidak
+   with the effective number of trials (``sidak``) for any other hypothesis, both on the one-sided p; ``none``
+   without a hypothesis, where every quantity the run can compute is reported with its own Sidak p and minimum
+   detectable effect (the excess return; alpha and active return with ``evaluation.benchmark``; the rank IC on
+   several entities), each ``greater`` against 0 [OURS, as ``inference.NO_HYPOTHESIS``], all with the one N_eff
+   of the run's trials (the ledger compares the stored excess-return series) [OURS]. A run not recorded in a
+   ledger counts as one trial (``search_not_recorded``) [OURS]. The ledger check is restricted to the prefix;
+3. the baselines the sheet declares (``evaluation.baselines``, in order), then the benchmark when the sheet
+   names one; a baseline ``required_baselines`` asks for and the sheet does not declare is warned
+   (``baseline_missing``);
+4. the main null (``nulls.kind``: ``auto`` relabels when the median universe of the run has at least
+   ``RELABEL_MEDIAN_MIN`` names, else shifts in time), then the random-text leg for a model that reads text.
+   Without ``nulls.draws`` no null runs (``nulls_not_run``). The relabelling and the random text take the
+   sheet's draws (``random_text_draws``, else ``draws``); the time shift enumerates its offsets. A stale
+   checkpoint in the run directory, or one the leg refuses (``[bad_checkpoint]``: a head that differs only in
+   the observed value, a damaged file), is moved aside (``STALE_SUFFIX``, ``null_checkpoint_discarded``) and the
+   leg runs afresh, once.
+
+The minimum detectable effect is at the corrected level with power ``MDE_POWER``: the t form
+``(t_{1-a*} + t_{power}) SE`` (``stats.mde_t``, ``a*`` the Sidak level, halved two-sided) beyond the
+threshold, or, for a DSR-governed hypothesis, the Sharpe ``SR0 + (z_{DSR_LEVEL} + z_{power}) SE(SR0)``
+(``stats.mde_sharpe``) times the series' standard deviation [OURS].
+
+``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p, or ``1 - DSR``), ``dsr``,
+``null_p`` (``nulls.combined_null_p``: the larger p of the legs run), ``null_legs``, ``attainable`` (false
+without a hypothesis, ``no_hypothesis``, or without a finite corrected p, and for the DSR route a finite DSR,
+``analytic_leg_unavailable``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``,
+``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason, or a null whose
+observed t is missing), ``zero_variance`` (a null whose observed t is missing because the series does not vary),
+``null_draws_below_20`` (also a time shift with enough offsets but fewer than 20 finite ones,
+``shift_too_few_finite``), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level)),
+``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
+``null_net_anticonservative`` (a leg whose net p is no test: no null p, not attainable),
+``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
+``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
+``not_enough_data`` is not empty. See docs/BACKTEST.md (Evaluation).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import statistics
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+from quant_lab.backtest.engine import BacktestResult, RunOptions, one_blas_thread, run_backtest
+from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
+from quant_lab.backtest.inference import (
+    INFERENCE_MIN_N,
+    RegisteredInference,
+    benchmark_risk,
+    benchmark_run,
+    registered_inference,
+    statistic_series,
+)
+from quant_lab.backtest.instruments import Disclosure
+from quant_lab.backtest.journal import _exposure_and_turnover
+from quant_lab.backtest.metrics import performance_metrics
+from quant_lab.backtest.nulls import (
+    NET_ANTICONSERVATIVE,
+    RANDOM_TEXT_INPUTS,
+    NullReport,
+    _checkpoint_head,
+    _model_info,
+    combined_null_p,
+    needs_random_text,
+    run_null,
+)
+from quant_lab.backtest.search import (
+    LedgerCheck,
+    SearchCounts,
+    SearchLedger,
+    TrialSet,
+    _chain_problems,
+    _sha,
+    effective_trials,
+    ledger_prefix,
+    search_counts,
+)
+from quant_lab.backtest.sheet import (
+    EncoderFreeBaseline,
+    HypothesisSpec,
+    ModelRef,
+    PortfolioSpec,
+    StrategySheet,
+    _Empty,
+    sheet_hash,
+)
+from quant_lab.errors import QuantLabError
+from quant_lab.stats._common import json_safe
+from quant_lab.stats.multiple import sidak, sidak_level
+from quant_lab.stats.power import mde_t
+from quant_lab.stats.sharpe import DSRResult, deflated_sharpe, mde_sharpe, sharpe_moments, sharpe_se
+
+__all__ = [
+    "BASELINES",
+    "CROSS_SECTIONAL_RULES",
+    "DECISION_LEVEL",
+    "DECISION_RULE",
+    "DSR_LEVEL",
+    "DSR_QUANTITIES",
+    "EXPLORATORY_REASON",
+    "MDE_POWER",
+    "NULL_DRAWS_MIN_P",
+    "STALE_SUFFIX",
+    "BaselineResult",
+    "Evaluation",
+    "NullsBlock",
+    "SearchBlock",
+    "baseline_sheet",
+    "evaluate",
+    "required_baselines",
+    "run_baseline",
+]
+
+DECISION_LEVEL = 0.05
+"""The level of both legs of the decision rule: corrected analytic p and null p below it."""
+
+DSR_LEVEL = 0.95
+"""The deflated Sharpe ratio a DSR-governed hypothesis must exceed (its corrected leg)."""
+
+MDE_POWER = 0.80
+"""The power of the minimum detectable effect."""
+
+NULL_DRAWS_MIN_P = 20
+"""A null leg with fewer usable draws cannot give a p below ``DECISION_LEVEL`` (1/(1 + 19) = 0.05)."""
+
+DSR_QUANTITIES = ("excess_return", "alpha")
+"""The quantities whose ``greater`` hypothesis against 0 is corrected by the deflated Sharpe ratio."""
+
+CROSS_SECTIONAL_RULES = ("rank", "quantile", "top_k")
+"""Portfolio rules that compare names: they always get the equal-weight baseline."""
+
+BASELINES = ("equal_weight", "encoder_free", "benchmark")
+
+DECISION_RULE = "corrected analytic p < 0.05 and null p < 0.05"
+EXPLORATORY_REASON = "exploratory: no confirmatory gate yet"
+
+_UNITS = {
+    "excess_return": "return per session",
+    "alpha": "return per session",
+    "active_return": "return per session",
+    "signal_link": "mean rank correlation per decision",
+    "signal_link_one_entity": "slope per unit of score",
+}
+
+
+# --- baselines ------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BaselineResult:
+    """A baseline run beside the strategy: its ``name`` (``BASELINES``), its ``metrics``
+    (``performance_metrics``), the registered quantity measured on it (``None`` when it cannot be, ``note``
+    says why), its sheet hash and whether it was booked through the real run's ``PreparedRun``."""
+
+    name: str
+    metrics: dict[str, float | None]
+    registered: RegisteredInference | None
+    sheet_hash: str
+    reused_prepared: bool
+    note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe({
+            "name": self.name, "metrics": dict(self.metrics), "sheet_hash": self.sheet_hash,
+            "reused_prepared": self.reused_prepared, "note": self.note,
+            "registered": None if self.registered is None else self.registered.to_dict(),
+        })  # fmt: skip
+
+
+def _measure_encoder_based(sheet: StrategySheet) -> bool:
+    from quant_lab.measures.base import get_measure
+
+    m = sheet.signal.model.params.get("measure")
+    if not isinstance(m, str):
+        return False
+    try:
+        return bool(get_measure(m).info.encoder_based)
+    except QuantLabError:
+        return False
+
+
+def _median_universe(sheet: StrategySheet, real: BacktestResult | None) -> float | None:
+    if real is not None and real.decision_lines:
+        return float(statistics.median(len(dl["universe"]) for dl in real.decision_lines))
+    if sheet.universe.static is not None:
+        return float(len(sheet.universe.static.entities))
+    return None  # a members universe, before a run
+
+
+def required_baselines(sheet: StrategySheet, real: BacktestResult | None = None) -> tuple[str, ...]:
+    """The baselines a run of ``sheet`` should report: ``equal_weight`` for a cross-sectional rule
+    (``CROSS_SECTIONAL_RULES``) or any rule on a median universe of at least ``RELABEL_MEDIAN_MIN`` names (the
+    run's universes with ``real``; before a run, a static universe's size, and a members universe counts
+    [OURS: one baseline more rather than one less]); ``encoder_free`` when the model's ``measure`` is
+    ``encoder_based``; ``benchmark`` when the hypothesis names one."""
+    out = []
+    median = _median_universe(sheet, real)
+    if sheet.portfolio.rule in CROSS_SECTIONAL_RULES or median is None or median >= RELABEL_MEDIAN_MIN:
+        out.append("equal_weight")
+    if _measure_encoder_based(sheet):
+        out.append("encoder_free")
+    h = sheet.hypothesis
+    if h is not None and h.benchmark is not None:
+        out.append("benchmark")
+    return tuple(out)
+
+
+def _encoder_free(sheet: StrategySheet):
+    for b in sheet.evaluation.baselines:
+        if isinstance(b, EncoderFreeBaseline):
+            return b.encoder_free
+    raise QuantLabError(
+        "baseline_missing", "the sheet declares no encoder_free baseline: add {encoder_free: {measure: <an "
+        "encoder-free measure>, measure_params: {...}}} to evaluation.baselines",
+    )  # fmt: skip
+
+
+def baseline_sheet(sheet: StrategySheet, which: str) -> StrategySheet:
+    """The derived sheet of a baseline that reruns on the real booking: ``equal_weight`` replaces the signal
+    with the ``constant`` model and the portfolio with ``{score: {}, long_only: true, gross: <the sheet's
+    gross>}``; ``encoder_free`` replaces the model's ``measure`` and ``measure_params`` with the declared
+    ones. Universe, instruments, costs, cash, schedule and execution stay, so the booking hash does."""
+    if which == "equal_weight":
+        return sheet.model_copy(update={
+            "signal": sheet.signal.model_copy(update={"model": ModelRef(name="constant", version="1", params={})}),
+            "portfolio": PortfolioSpec(score=_Empty(), long_only=True, gross=sheet.portfolio.gross),
+        })  # fmt: skip
+    if which == "encoder_free":
+        spec = _encoder_free(sheet)
+        m = sheet.signal.model
+        params = {**m.params, "measure": spec.measure, "measure_params": dict(spec.measure_params)}
+        model = ModelRef(name=m.name, version=m.version, params=params)
+        return sheet.model_copy(update={"signal": sheet.signal.model_copy(update={"model": model})})
+    raise QuantLabError("bad_option", f"no baseline sheet {which!r}: one of {BASELINES[:2]}")
+
+
+def _run_metrics(res: BacktestResult) -> dict[str, float | None]:
+    """``performance_metrics`` as the result computes it: the journal's turnover (``sum |target - held|`` per
+    decision) and the intervals' cash legs, without building the journal."""
+    turnover = []
+    for dl in res.decision_lines:
+        tg = res.targets.get(dl["decision"])
+        turnover.append(_exposure_and_turnover(None if tg is None else dict(tg.weights), dl["held"])[2])
+    legs: dict[str, float] = {}
+    for rec in res.intervals:
+        for k, v in rec.cash_legs.items():
+            legs[k] = legs.get(k, 0.0) + float(v)
+    return performance_metrics(
+        res.equity,
+        initial_equity=float(res.result_inputs["initial_equity"]),
+        turnover=turnover,
+        cash_legs=legs,
+    )
+
+
+def _names_benchmark(sheet: StrategySheet) -> bool:
+    h = sheet.hypothesis
+    return (h is not None and h.benchmark is not None) or sheet.evaluation.benchmark is not None
+
+
+def _benchmark_of(sheet: StrategySheet, catalog, real: BacktestResult) -> BacktestResult | None:
+    if not _names_benchmark(sheet):
+        return None
+    return real.benchmark if real.benchmark is not None else benchmark_run(sheet, catalog, real=real)
+
+
+def _registered(sheet: StrategySheet, res: BacktestResult, bench) -> RegisteredInference:
+    series = statistic_series(sheet, res, benchmark=bench)
+    return registered_inference(sheet, res, series, benchmark=bench)
+
+
+def _check_real(sheet: StrategySheet, real: BacktestResult) -> None:
+    if real.sheet_hash != sheet_hash(sheet):
+        raise QuantLabError("bad_option", "the real run is of another sheet: pass the sheet it ran")
+    if (
+        real.result_inputs.get("cut")
+        or real.prepared is None
+        or not real.prepared.complete
+        or real.equity is None
+    ):
+        raise QuantLabError(
+            "bad_option", "the evaluation needs a complete run (not cut by stop_after or stop_at)"
+        )
+
+
+def run_baseline(
+    sheet: StrategySheet,
+    catalog,
+    real: BacktestResult,
+    which: str,
+    *,
+    benchmark: BacktestResult | None = None,
+) -> BaselineResult:
+    """The ``which`` baseline (``BASELINES``) of ``real``, a complete run of ``sheet``. ``equal_weight`` and
+    ``encoder_free`` run ``baseline_sheet`` through ``real.prepared`` as internal runs (``ledger=False``,
+    ``lookahead=False``, ``statistic=False``, nothing written), and measure the sheet's registered quantity on
+    it (with the real run's benchmark run). ``benchmark`` is the benchmark run (``real.benchmark``, else
+    ``inference.benchmark_run``), measured by its own excess return in the hypothesis' direction [OURS: the
+    benchmark's alpha and active return on itself are zero by construction]. Refused: ``[baseline_missing]``
+    (``encoder_free`` not declared, ``benchmark`` not named), ``[bad_option]``. ``benchmark`` passes the
+    benchmark run already made (``evaluate`` makes it once); without it the run's own, else a new one."""
+    _check_real(sheet, real)
+    if which not in BASELINES:
+        raise QuantLabError("bad_option", f"no baseline {which!r}: one of {BASELINES}")
+    if which == "benchmark":
+        bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
+        if bench is None:
+            raise QuantLabError("baseline_missing", "the sheet names no benchmark (hypothesis or evaluation)")
+        h = sheet.hypothesis
+        own = HypothesisSpec(
+            quantity="excess_return",
+            direction=h.direction if h is not None else "greater",
+            threshold=float(h.threshold) if h is not None and h.quantity != "signal_link" else 0.0,
+        )
+        bsheet = bench.result_inputs["sheet"].model_copy(update={"hypothesis": own})
+        reg, note = _try_registered(bsheet, bench, None)
+        return BaselineResult("benchmark", _run_metrics(bench), reg, bench.sheet_hash, False, note)
+    bs = baseline_sheet(sheet, which)
+    res = run_backtest(
+        bs,
+        catalog,
+        options=RunOptions(prepared=real.prepared, ledger=False, lookahead=False, statistic=False),
+    )
+    bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
+    reg, note = _try_registered(bs, res, bench)
+    return BaselineResult(which, _run_metrics(res), reg, sheet_hash(bs), True, note)
+
+
+def _try_registered(sheet, res, bench) -> tuple[RegisteredInference | None, str | None]:
+    try:
+        return _registered(sheet, res, bench), None
+    except QuantLabError as e:
+        from quant_lab.backtest.jobs import scrub_paths
+
+        return None, scrub_paths(f"[{e.code}] {e.message}")  # the result names no host path
+
+
+# --- the evaluation -------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SearchBlock:
+    """The search behind the correction: ``counts`` and ``trials`` on the run's ledger prefix (``None`` when
+    the run was not recorded), the ``correction`` (``dsr``, ``sidak`` or ``none``), the corrected one-sided p
+    (``1 - DSR`` or Sidak's), the ``DSRResult``, the ledger check (``expect_hash`` the run's prefix hash) and,
+    per quantity reported, its estimate, t, one-sided p, correction and corrected p (``by_quantity``)."""
+
+    counts: SearchCounts | None
+    trials: TrialSet | None
+    correction: Literal["dsr", "sidak", "none"]
+    corrected_p: float | None
+    dsr: DSRResult | None
+    ledger_check: LedgerCheck | None
+    by_quantity: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def n_eff(self) -> float:
+        return float(self.trials.n_eff) if self.trials is not None else 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """The result's search block: no ledger path, the ledger check's ``ok`` only."""
+        return json_safe({
+            "counts": None if self.counts is None else self.counts.to_dict(),
+            "trials": None if self.trials is None else self.trials.to_dict(),
+            "correction": self.correction, "corrected_p": self.corrected_p,
+            "dsr": None if self.dsr is None else self.dsr.to_dict(),
+            "first_entry_at": None if self.counts is None else self.counts.to_dict()["first_entry_at"],
+            "ledger_check": None if self.ledger_check is None else {"ok": self.ledger_check.ok},
+            "by_quantity": self.by_quantity,
+        })  # fmt: skip
+
+
+@dataclass(frozen=True)
+class NullsBlock:
+    """The main null leg (relabelling or time shift) and the random-text leg; ``None`` when not run."""
+
+    main: NullReport | None
+    random_text: NullReport | None
+
+    def to_dict(self, *, timings: bool = True) -> dict[str, Any]:
+        def one(r: NullReport | None):
+            if r is None:
+                return None
+            d = r.to_dict()
+            if not timings:  # the result carries what was computed, not how (time, processes)
+                d.pop("seconds", None)
+                d.pop("workers", None)  # the draws do not depend on it; a resumed leg uses one
+                for x in d["draws_detail"]:
+                    x.pop("seconds", None)
+            return d
+
+        return {"main": one(self.main), "random_text": one(self.random_text)}
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """The evaluation of a run (see the module docstring)."""
+
+    registered: RegisteredInference
+    risk: dict[str, Any] | None
+    search: SearchBlock
+    baselines: list[BaselineResult]
+    nulls: NullsBlock
+    mde: dict[str, dict[str, Any]]
+    decision: dict[str, Any]
+    disclosures: list[Disclosure] = field(default_factory=list)
+    warnings: list[Disclosure] = field(default_factory=list)
+
+    @property
+    def degraded(self) -> bool:
+        """The data cannot answer: ``decision["not_enough_data"]`` is not empty."""
+        return bool(self.decision["not_enough_data"])
+
+    def to_dict(self) -> dict[str, Any]:
+        def notes(xs):
+            return [{"code": x.code, "message": x.message, "count": x.count} for x in xs]
+
+        return json_safe({
+            "registered": self.registered.to_dict(), "risk": self.risk, "search": self.search.to_dict(),
+            "baselines": [b.to_dict() for b in self.baselines], "nulls": self.nulls.to_dict(), "mde": self.mde,
+            "decision": self.decision, "disclosures": notes(self.disclosures), "warnings": notes(self.warnings),
+            "degraded": self.degraded,
+        })  # fmt: skip
+
+
+def _correction(sheet: StrategySheet) -> str:
+    h = sheet.hypothesis
+    if h is None:
+        return "none"
+    if h.quantity in DSR_QUANTITIES and h.direction == "greater" and float(h.threshold) == 0.0:
+        return "dsr"
+    return "sidak"
+
+
+def _universe_size(real: BacktestResult) -> int:
+    return len({e for dl in real.decision_lines for e in dl["universe"]})
+
+
+def _quantities(sheet: StrategySheet, real: BacktestResult) -> list[tuple[str, StrategySheet]]:
+    """``(quantity, sheet registering it)`` for every quantity reported: the hypothesis' alone, or, without
+    one, the excess return, alpha and active return with ``evaluation.benchmark``, and the rank IC on several
+    entities."""
+    if sheet.hypothesis is not None:
+        return [(sheet.hypothesis.quantity, sheet)]
+    out = [("excess_return", sheet)]
+    b = sheet.evaluation.benchmark
+    if b is not None:
+        for q in ("alpha", "active_return"):
+            h = HypothesisSpec(quantity=q, benchmark=b, direction="greater")
+            out.append((q, sheet.model_copy(update={"hypothesis": h})))
+    if _universe_size(real) > 1:
+        h = HypothesisSpec(quantity="signal_link", direction="greater")
+        out.append(("signal_link", sheet.model_copy(update={"hypothesis": h})))
+    return out
+
+
+def _search(sheet: StrategySheet, real: BacktestResult) -> tuple[SearchCounts | None, TrialSet | None,
+                                                                 LedgerCheck | None]:  # fmt: skip
+    if not real.ledger.get("recorded"):
+        return None, None, None
+    path = real.result_inputs.get("ledger_path")
+    run_id, prefix_hash = real.ledger["run_id"], real.ledger["prefix_hash"]
+    entries = SearchLedger(path).entries()
+    prefix = ledger_prefix(entries, run_id)
+    if prefix[-1].hash != prefix_hash:
+        raise QuantLabError(
+            "ledger_prefix_mismatch", "the run's completion entry in the ledger is not the one it wrote: run "
+            "check_ledger on the ledger",
+        )  # fmt: skip
+    counts = search_counts(prefix, sheet)
+    trials = effective_trials(entries, sheet, current_run_id=run_id, path=path)
+    return counts, trials, _prefix_check(SearchLedger(path).path, prefix)
+
+
+def _prefix_check(root: Path, prefix) -> LedgerCheck:
+    """The ledger check restricted to the run's prefix [OURS]: its hash chain, and the series file of each
+    completion in it present with its sha256. Entries written after the run, a partial line or orphan series
+    files (``check_ledger`` on the whole ledger) do not change it, so a later evaluation gives the same."""
+    problems = list(_chain_problems(prefix))
+    chain = not problems
+    series_ok = True
+    for e in prefix:
+        if e.kind != "complete":
+            continue
+        f = root / e.series_file
+        if not f.is_file() or _sha(f.read_bytes()) != e.series_sha256:
+            series_ok = False
+            problems.append(f"run {e.run_id}: series file missing or changed")
+    return LedgerCheck(chain and series_ok, chain, series_ok, len(prefix), prefix[0].at if prefix else None,
+                       "; ".join(problems[:10]) or None, 0, True)  # fmt: skip
+
+
+def _f(x) -> float | None:
+    if x is None:
+        return None
+    v = float(x)
+    return v if math.isfinite(v) else None
+
+
+def _units(quantity: str, inf: RegisteredInference) -> str:
+    if quantity == "signal_link" and inf.method == "amihud_hurvich":
+        return _UNITS["signal_link_one_entity"]
+    return _UNITS[quantity]
+
+
+def _mde(inf: RegisteredInference, values: np.ndarray, correction: str, dsr: DSRResult | None,
+         n_eff: float) -> dict[str, Any]:  # fmt: skip
+    units = _units(inf.quantity, inf)
+    if correction == "dsr":
+        m = sharpe_moments(values)
+        sr0 = dsr.sr0 if dsr is not None else math.nan
+        ok = math.isfinite(sr0) and m.degenerate_reason is None and inf.reason is None
+        sr = mde_sharpe(m, sr0, level=DSR_LEVEL, power=MDE_POWER) if ok else math.nan
+        sd = float(np.std(values[np.isfinite(values)], ddof=1)) if ok else math.nan
+        return json_safe({
+            "value": sr * sd, "sharpe": sr, "units": units, "level": round(1.0 - DSR_LEVEL, 12), "power": MDE_POWER,
+            "se_sharpe": sharpe_se(m, sr0) if ok else math.nan, "nu": None, "method": "dsr", "sided": "one",
+            "reason": None if ok else (inf.reason or (dsr.reason if dsr is not None else None)
+                                       or m.degenerate_reason),
+        })  # fmt: skip
+    level = sidak_level(DECISION_LEVEL, n_eff)
+    sided = "two" if inf.direction == "two_sided" else "one"
+    se = inf.se
+    ok = inf.reason is None and math.isfinite(se)
+    value = mde_t(se, inf.nu, level, power=MDE_POWER, sided=sided) if ok else math.nan
+    return json_safe({
+        "value": value, "units": units, "level": level, "power": MDE_POWER, "se": se, "nu": inf.nu,
+        "method": "t", "sided": sided, "reason": None if ok else inf.reason,
+    })  # fmt: skip
+
+
+def _no_dsr(label: str, n_eff: float, reason: str) -> DSRResult:
+    return DSRResult(math.nan, math.nan, math.nan, False, label, n_eff, False, reason)
+
+
+# a leg disclosing it cannot give a p below the level (``nulls.null_p_floor``): a ``not_enough_data`` reason
+_NULL_P_FLOOR = "null_p_floor_above_level"
+
+
+def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
+    if r.status == "not_enough_data":
+        if math.isnan(r.observed):  # the run's own t is missing: the registered reason says why
+            return ["zero_variance" if registered.reason == "zero_variance" else "too_few_observations"]
+        if r.kind == "time_shift" and (
+            r.n_independent is None or r.n_independent < NULL_DRAWS_MIN_P or r.draws < NULL_DRAWS_MIN_P
+        ):
+            return ["independent_shifts_below_20"]
+        return ["null_draws_below_20"]
+    if r.status == "done" and 1.0 / (1.0 + r.n_used) >= DECISION_LEVEL:
+        return ["null_draws_below_20"]
+    if r.status == "done" and any(d.code == _NULL_P_FLOOR for d in r.disclosures):
+        return [_NULL_P_FLOOR]
+    return []
+
+
+def _analytic_unavailable(registered: RegisteredInference, correction: str, corrected_p,
+                          dsr: DSRResult | None) -> str | None:  # fmt: skip
+    """Why the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR), or
+    ``None`` when it is there or there is no hypothesis to correct."""
+    if correction == "none":
+        return None
+    p_ok = corrected_p is not None and math.isfinite(float(corrected_p))
+    dsr_ok = correction != "dsr" or (dsr is not None and math.isfinite(float(dsr.dsr)))
+    if p_ok and dsr_ok:
+        return None
+    why = (dsr.reason if correction == "dsr" and dsr is not None else None) or registered.reason
+    what = "deflated Sharpe ratio" if correction == "dsr" else "Sidak-corrected p"
+    return f"no {what}: {why or 'not finite'}"
+
+
+def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr: DSRResult | None,
+              nulls: NullsBlock) -> dict[str, Any]:  # fmt: skip
+    legs = [r for r in (nulls.main, nulls.random_text) if r is not None]
+    notes: list[str] = []
+    if nulls.main is None:
+        notes.append("nulls_not_run")
+    for r in legs:
+        if r.status == "not_run":
+            notes.extend(d.code for d in r.disclosures)
+        if r.status == "refused":
+            notes.append("null_refused")
+        if any(d.code == NET_ANTICONSERVATIVE for d in r.disclosures):
+            notes.append(NET_ANTICONSERVATIVE)  # its p is no test: combined_null_p gives NaN
+    if correction == "none":
+        notes.append("no_hypothesis")
+    reasons: list[str] = []
+    rho = registered.method == "amihud_hurvich" and registered.extra.get("ah_reason") == "not_enough_data"
+    if rho:
+        reasons.append("rho_c_ge_1")
+    if (registered.reason == "not_enough_data" and not rho) or registered.n < INFERENCE_MIN_N:
+        reasons.append("too_few_observations")
+    if dsr is not None and dsr.reason == "too_few_observations":
+        reasons.append("too_few_observations")
+    for r in legs:
+        reasons.extend(_leg_reasons(r, registered))
+    reasons = list(dict.fromkeys(reasons))
+    analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
+    if analytic is not None:
+        notes.append("analytic_leg_unavailable")
+    ran = [r for r in legs if r.status != "not_run"]
+    null_p = combined_null_p(*legs) if legs else math.nan
+    attainable = (
+        bool(ran) and all(r.status == "done" for r in ran) and not reasons and correction != "none"
+        and math.isfinite(null_p) and analytic is None
+    )  # fmt: skip
+    return json_safe({
+        "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
+        "dsr": None if dsr is None else dsr.dsr, "null_p": null_p,
+        "null_legs": [{"kind": r.kind, "status": r.status, "p": r.p, "n_used": r.n_used} for r in legs],
+        "attainable": attainable, "not_enough_data": reasons, "disclosures": list(dict.fromkeys(notes)),
+        "verdict": None, "reason": EXPLORATORY_REASON,
+    })  # fmt: skip
+
+
+STALE_SUFFIX = ".stale.jsonl"
+"""A run directory's null checkpoint whose head is another sheet's, data's, model code's or null's is moved to
+``nulls/<kind>.stale.jsonl`` (an earlier one replaced) and the leg starts afresh [OURS]."""
+
+
+def _fresh_checkpoint(
+    out: Path | None, sheet: StrategySheet, real: BacktestResult, kind: str
+) -> list[Disclosure]:
+    """Move aside the run directory's checkpoint of ``kind`` when its head does not match this run (an edited
+    sheet, other data or model code): a run directory is reused across variants, so a stale checkpoint must not
+    fail the run. An explicit ``run_null(checkpoint=...)`` keeps its hard ``[bad_checkpoint]``."""
+    if out is None:
+        return []
+    path = out / "nulls" / f"{kind}.jsonl"
+    if not path.is_file():
+        return []
+    with path.open("rb") as f:
+        first = f.readline()
+    if not first.strip():
+        return []
+    try:
+        found = json.loads(first)
+        want = _checkpoint_head(sheet, real, kind, math.nan)
+        # the observed value is not known yet; a head that differs only there is caught by the leg itself
+        # ([bad_checkpoint]), and _run_leg moves it aside as well
+        same = isinstance(found, dict) and {k: v for k, v in found.items() if k != "observed"} == {
+            k: v for k, v in want.items() if k != "observed"
+        }
+    except ValueError:
+        same = False
+    if same:
+        return []
+    os.replace(path, path.with_name(f"{kind}{STALE_SUFFIX}"))
+    return [Disclosure("null_checkpoint_discarded", f"the run directory's {kind} checkpoint belonged to another "
+                       f"sheet, data, model code or null: moved to nulls/{kind}{STALE_SUFFIX}, the leg ran afresh")]  # fmt: skip
+
+
+def _main_kind(sheet: StrategySheet, real: BacktestResult) -> str:
+    kind = sheet.evaluation.nulls.kind
+    if kind != "auto":
+        return kind
+    median = _median_universe(sheet, real)
+    return "relabel" if median is not None and median >= RELABEL_MEDIAN_MIN else "time_shift"
+
+
+def _reads_text(sheet: StrategySheet) -> bool:
+    return any(i in RANDOM_TEXT_INPUTS for i in _model_info(sheet).inputs)
+
+
+def evaluate(
+    sheet: StrategySheet,
+    catalog,
+    real: BacktestResult,
+    *,
+    workers: int = 1,
+    out_dir: str | Path | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
+    lock_held: bool = False,
+) -> Evaluation:
+    """The ``Evaluation`` of ``real``, a complete run of ``sheet`` on ``catalog`` (see the module docstring).
+    ``workers`` goes to the null legs; ``out_dir`` (the run directory) keeps their checkpoints in ``nulls/``
+    and lets the random-text and time-shift legs write their status phases; ``progress(phase, done, total)``
+    is called at the phases ``baselines``, ``nulls`` and ``random_text``. Each null leg takes the run directory's
+    lock (``jobs.run_lock``) unless ``lock_held`` says the caller already holds it, as ``run_backtest`` does. Refused: ``[bad_option]`` (a run of
+    another sheet, or a cut run), ``[ledger_prefix_mismatch]`` (the ledger no longer holds the run's
+    completion entry as written). The evaluation holds one BLAS thread (``engine.one_blas_thread``), as the run
+    it evaluates does."""
+    with one_blas_thread():
+        return _evaluate(
+            sheet, catalog, real, workers=workers, out_dir=out_dir, progress=progress, lock_held=lock_held
+        )
+
+
+def _run_leg(sheet, catalog, real, out: Path | None, disclosures: list[Disclosure], *, kind: str,
+             **kw) -> NullReport:  # fmt: skip
+    """``run_null`` into the run directory ``out``; a ``[bad_checkpoint]`` on the directory's own checkpoint
+    (one ``_fresh_checkpoint`` let through: a head that differs only in ``observed``, or a damaged file) moves it
+    aside as a stale one is and reruns the leg once [OURS: a reused run directory must not fail the run]."""
+    try:
+        return run_null(sheet, catalog, real, kind=kind, out_dir=out, **kw)
+    except QuantLabError as e:
+        path = None if out is None else out / "nulls" / f"{kind}.jsonl"
+        if e.code != "bad_checkpoint" or path is None or not path.is_file():
+            raise
+        from quant_lab.backtest.jobs import scrub_paths
+
+        why = scrub_paths(e.message)
+    os.replace(path, path.with_name(f"{kind}{STALE_SUFFIX}"))
+    disclosures.append(Disclosure("null_checkpoint_discarded", f"the run directory's {kind} checkpoint could not be "
+                                  f"read back for this run ({why}): moved to nulls/{kind}{STALE_SUFFIX}, the leg ran "
+                                  "afresh"))  # fmt: skip
+    return run_null(sheet, catalog, real, kind=kind, out_dir=out, **kw)
+
+
+def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) -> Evaluation:
+    _check_real(sheet, real)
+    out = None if out_dir is None else Path(out_dir)
+
+    def phase(name: str, done: int, total: int) -> None:
+        if progress is not None:
+            progress(name, done, total)
+
+    disclosures: list[Disclosure] = []
+    warnings: list[Disclosure] = []
+    bench = _benchmark_of(sheet, catalog, real)
+    # 1. the registered inference, and every quantity reported
+    quantities = _quantities(sheet, real)
+    inferences: dict[str, tuple[RegisteredInference, np.ndarray]] = {}
+    for q, sq in quantities:
+        series = real.statistic if sq is sheet and real.statistic is not None else None
+        if series is None or series.quantity != q:
+            series = statistic_series(sq, real, benchmark=bench)
+        inferences[q] = (registered_inference(sq, real, series, benchmark=bench),
+                         np.asarray(series.values, dtype=float))  # fmt: skip
+    registered, values = inferences[quantities[0][0]]
+    # 2. the search, on the run's ledger prefix
+    counts, trials, check = _search(sheet, real)
+    if counts is None:
+        disclosures.append(Disclosure("search_not_recorded", "the run is not in a search ledger: the correction "
+                                      "counts it as the only trial (N_eff = 1)"))  # fmt: skip
+    elif trials.n_eff_unreliable:
+        disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable variants for "
+                                      f"{registered.n} observations: the effective number of trials is unreliable "
+                                      "with more trials than observations"))  # fmt: skip
+    n_eff = float(trials.n_eff) if trials is not None else 1.0
+    correction = _correction(sheet)
+    dsr = None
+    corrected_p = None
+    if correction == "dsr":
+        label = "psr" if n_eff == 1.0 else "dsr"
+        if registered.reason == "not_enough_data" or registered.n < INFERENCE_MIN_N:
+            dsr = _no_dsr(label, n_eff, "too_few_observations")
+        else:
+            m = sharpe_moments(values)
+            dsr = deflated_sharpe(
+                m, trial_var=None if trials is None else trials.trial_sharpe_var, n_eff=n_eff
+            )
+        corrected_p = _f(1.0 - dsr.dsr)
+    elif correction == "sidak":
+        corrected_p = _f(sidak(registered.p_one_sided, n_eff))
+    by_quantity: dict[str, dict[str, Any]] = {}
+    mde: dict[str, dict[str, Any]] = {}
+    for q, (inf, v) in inferences.items():
+        own = correction if sheet.hypothesis is not None else "sidak"
+        cp = corrected_p if sheet.hypothesis is not None else _f(sidak(inf.p_one_sided, n_eff))
+        by_quantity[q] = json_safe({"estimate": inf.estimate, "t": inf.t, "p_one_sided": inf.p_one_sided,
+                                    "correction": own, "corrected_p": cp, "reason": inf.reason})  # fmt: skip
+        mde[q] = _mde(inf, v, own, dsr, n_eff)
+    search = SearchBlock(counts, trials, correction, corrected_p, dsr, check, by_quantity)
+    risk = None
+    if bench is not None:
+        risk = json_safe(benchmark_risk(real, bench))
+    # 3. baselines
+    names = [b if isinstance(b, str) else "encoder_free" for b in sheet.evaluation.baselines]
+    if bench is not None:
+        names.append("benchmark")
+    for need in required_baselines(sheet, real):
+        if need not in names:
+            what = {"equal_weight": "the equal-weight portfolio of the universe",
+                    "encoder_free": "the encoder-free sibling of an encoder-based measure"}[need]  # fmt: skip
+            missing = Disclosure("baseline_missing", f"no {need} baseline ({what}): declare it in "
+                                 "evaluation.baselines")  # fmt: skip
+            warnings.append(missing)
+            disclosures.append(missing)
+    if "equal_weight" in names and sheet.portfolio.gross > 1.0:
+        disclosures.append(Disclosure("equal_weight_levered", f"the equal-weight baseline is held at the sheet's "
+                                      f"gross {sheet.portfolio.gross:g}, long only: levered above 1"))  # fmt: skip
+    baselines = []
+    phase("baselines", 0, len(names))
+    for i, name in enumerate(names):
+        baselines.append(run_baseline(sheet, catalog, real, name, benchmark=bench))
+        phase("baselines", i + 1, len(names))
+    # 4. the main null, then the random text
+    ns = sheet.evaluation.nulls
+    main = text = None
+    if ns.draws is None:
+        disclosures.append(Disclosure("nulls_not_run", "no null was run (evaluation.nulls.draws is unset): the "
+                                      "null leg of the decision rule is missing"))  # fmt: skip
+    else:
+        kind = _main_kind(sheet, real)
+        draws = ns.draws if kind == "relabel" else None
+        total = draws if draws is not None else 1
+        phase("nulls", 0, total)
+        disclosures.extend(_fresh_checkpoint(out, sheet, real, kind))
+        main = _run_leg(sheet, catalog, real, out, disclosures, kind=kind, draws=draws, workers=workers,
+                        lock_held=lock_held, progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
+        phase("nulls", total, total)
+        if _reads_text(sheet):
+            rt_draws = ns.random_text_draws if ns.random_text_draws is not None else ns.draws
+            run_text = needs_random_text(sheet)
+            if run_text:
+                phase("random_text", 0, rt_draws)
+                disclosures.extend(_fresh_checkpoint(out, sheet, real, "random_text"))
+            text = _run_leg(sheet, catalog, real, out, disclosures, kind="random_text", draws=rt_draws,
+                            workers=workers, lock_held=lock_held)  # fmt: skip
+            if run_text:
+                phase("random_text", rt_draws, rt_draws)
+            disclosures.extend(d for d in text.disclosures if d.code == "random_text_off")
+    if sheet.hypothesis is None:
+        disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
+                                      "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
+    nulls = NullsBlock(main, text)
+    decision = _decision(registered, correction, corrected_p, dsr, nulls)
+    analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
+    if analytic is not None:
+        disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "
+                                      "the rule is not attainable"))  # fmt: skip
+    return Evaluation(registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings)

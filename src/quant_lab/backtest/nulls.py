@@ -67,7 +67,13 @@ from typing import Any, Literal
 import numpy as np
 from scipy.stats import rankdata
 
-from quant_lab.backtest.engine import RELABEL_STREAM, BacktestResult, RunOptions, run_backtest
+from quant_lab.backtest.engine import (
+    RELABEL_STREAM,
+    BacktestResult,
+    RunOptions,
+    one_blas_thread,
+    run_backtest,
+)
 from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.jobs import PHASES, read_status, run_lock, write_status
 from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
@@ -749,10 +755,9 @@ def _init(payload: _Payload, parent: int | None = None) -> None:
     """A pool worker's initializer: the payload, one BLAS thread, and a daemon thread that ends the worker when its
     parent dies [OURS: a forked worker would otherwise run its draw to the end; it no longer holds the run lock,
     ``jobs.run_lock``, either way]."""
-    from threadpoolctl import threadpool_limits
-
     _G["payload"] = payload
-    _G["limits"] = threadpool_limits(1)  # one BLAS thread per worker
+    _G["limits"] = one_blas_thread()  # one BLAS thread per worker, held for its life
+    _G["limits"].__enter__()
     # the parent's pid comes from the parent: read here, a parent killed before this runs would give the reaper's
     threading.Thread(target=_exit_when_orphaned, args=(os.getppid() if parent is None else parent,),
                      daemon=True).start()  # fmt: skip
@@ -1228,6 +1233,7 @@ def _run_null(
     checkpoint: Path | None = None,
     out_dir: Path | None = None,
     shared_cache=None,
+    caller_status: bool = False,
 ) -> NullReport:
     """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``).
 
@@ -1255,7 +1261,8 @@ def _run_null(
     draw, and a rerun on the same sheet, data and null reuses them. ``out_dir`` (a run directory) puts the
     checkpoint at ``nulls/<kind>.jsonl`` unless ``checkpoint`` is given, and, for ``random_text`` and ``time_shift``, writes
     the status (``running``, phase ``kind``, done/total) as draws finish, then writes back the status found
-    before (``completed``/``done`` when there was none); a draw that raises writes ``failed`` and re-raises. A
+    before (``completed``/``done`` when there was none, or when it is this leg's own phase left by a failed or
+    killed run of it; with ``lock_held`` the caller owns that status and gets it back); a draw that raises writes ``failed`` and re-raises. A
     random-text draw whose scores equal the real run's at every decision refuses the leg (``status="refused"``,
     disclosure ``null_identity``): the model does not read the text through the input services. ``shared_cache`` is a test hook: the
     random-text draws use that cache (serial only). The relabelling of one entity, or where every decision has
@@ -1467,7 +1474,7 @@ def _run_null(
     def restore() -> None:
         if status_phase is None:
             return
-        if before is None or before["phase"] == status_phase:
+        if before is None or (before["phase"] == status_phase and not caller_status):
             # nothing to give back, or a status this leg left itself (a failed or killed run of it): stale
             write_status(out_dir, "completed", "done", total, total)
         else:
@@ -1503,12 +1510,14 @@ def _run_null(
                 except BaseException:
                     ex.shutdown(cancel_futures=True)
                     raise
-    except _SameAsReal as same:
+    except _SameAsReal:
         restore()
-        disclosures.append(Disclosure("null_identity", f"random-text draw {same.draw} gave the real run's "
-                                      "predictions at every decision: the model does not read the text through "
-                                      "the input services, so the leg tests nothing (refused)"))  # fmt: skip
-        out = report("refused", [done[b] for b in sorted(done)], used)
+        # which identical draw a pool finishes first is chance: the report names none and holds no draw, so it
+        # does not depend on workers (the checkpoint keeps the draws that finished)
+        disclosures.append(Disclosure("null_identity", "a random-text draw gave the real run's predictions at "
+                                      "every decision: the model does not read the text through the input "
+                                      "services, so the leg tests nothing (refused)"))  # fmt: skip
+        out = report("refused", [], used)
         return replace(out, p=math.nan, mc_se=math.nan, p_gross=None if out.p_gross is None else math.nan)
     except BaseException as e:
         if status_phase is not None:
@@ -1535,9 +1544,18 @@ def run_null(
     shared_cache=None,
     lock_held: bool = False,
 ) -> NullReport:
+    with one_blas_thread():  # a serial draw is compared with the real run, which holds one BLAS thread too
+        return _locked_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
+                            checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
+                            lock_held=lock_held)  # fmt: skip
+
+
+def _locked_null(sheet, catalog, real, *, kind, draws, workers, progress, checkpoint, out_dir, shared_cache,
+                 lock_held) -> NullReport:  # fmt: skip
     if out_dir is None or lock_held:
         return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
-                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache)  # fmt: skip
+                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
+                         caller_status=lock_held)  # fmt: skip
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     with run_lock(out_dir):
         return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
@@ -1553,7 +1571,11 @@ run_null.__doc__ = (
     passes ``lock_held=True``, which is taken on trust (not checked: the lock is not re-entrant, so it cannot be
     probed from the holder's process). A ``checkpoint`` given without ``out_dir`` takes no lock: two legs on one
     checkpoint file at once are the caller's to prevent. A non-zero ``hypothesis.threshold`` is disclosed on every leg
-    (``null_tests_zero_not_threshold``): the draws carry no effect, so the null tests against 0."""
+    (``null_tests_zero_not_threshold``): the draws carry no effect, so the null tests against 0. The leg holds one BLAS
+    thread (``engine.one_blas_thread``), as the real run and each pool worker do, so a serial draw's arithmetic is
+    the real run's and the random text's exact identity check compares like with like. A refused random-text leg
+    reports no draw and names none (``draws_detail`` empty, ``n_used`` 0): which identical draw a pool finishes
+    first is chance, so the report does not depend on ``workers``."""
 )
 
 

@@ -1,0 +1,85 @@
+{
+  "ok": true,
+  "confirmatory": false,
+  "checked_catalog": true,
+  "errors": [],
+  "warnings": [],
+  "questions": [
+    {
+      "id": "delisting_return",
+      "field": "universe.delisting.delisting_return",
+      "question": "What return does a position get when its entity leaves the universe or stops printing?",
+      "why": "A members universe closes a position that leaves without a final price at its mark times (1 + this return), adverse to the position; a too kind value hides failures.",
+      "options": [
+        {
+          "value": {
+            "universe.delisting.delisting_return": {
+              "long": -0.3,
+              "short": 0.0
+            }
+          },
+          "consequence": "Shumway (1997) performance delistings: a long loses 30 %, a short gets no windfall"
+        },
+        {
+          "value": {
+            "universe.delisting.delisting_return": {
+              "long": -0.5,
+              "short": 0.0
+            }
+          },
+          "consequence": "harsher, for small or distressed names"
+        },
+        {
+          "value": {
+            "universe.delisting.delisting_return": {
+              "long": 0.0,
+              "short": 0.0
+            }
+          },
+          "consequence": "exit at the last mark: kind to longs in names that failed"
+        }
+      ],
+      "default": {
+        "universe.delisting.delisting_return": {
+          "long": -0.3,
+          "short": 0.0
+        }
+      },
+      "default_consequence": "long -30 %, short 0 %, reversed if prices resume"
+    },
+    {
+      "id": "fill_time",
+      "field": "schedule.time",
+      "question": "At what local time is each decision taken, and until when can its orders reach the market?",
+      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (16:00 both) decide on the day's close and fill at the next close.",
+      "options": [
+        {
+          "value": {
+            "schedule.time": "16:00",
+            "execution.availability.cutoff_local": "16:00"
+          },
+          "consequence": "decide on the day's close, fill at the next session's close"
+        },
+        {
+          "value": {
+            "schedule.time": "15:30",
+            "execution.availability.cutoff_local": "16:00"
+          },
+          "consequence": "decide before the close without that day's close, fill at that day's close"
+        },
+        {
+          "value": {
+            "schedule.time": "09:00",
+            "execution.availability.cutoff_local": "16:00"
+          },
+          "consequence": "decide before the open on the previous close, fill at that day's close"
+        }
+      ],
+      "default": {
+        "schedule.time": "16:00",
+        "execution.availability.cutoff_local": "16:00"
+      },
+      "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close"
+    }
+  ]
+}

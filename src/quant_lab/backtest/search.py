@@ -309,8 +309,8 @@ def _unwritable(e: OSError) -> QuantLabError:
     return QuantLabError(
         "ledger_unwritable",
         f"the search ledger's directory cannot be written ({errno.errorcode.get(e.errno, e.errno)}: "
-        f"{e.strerror or e}): point {LEDGER_ENV} or RunOptions(ledger=) at a writable directory, or record "
-        "nothing with RunOptions(ledger=False)",
+        f"{e.strerror or e}): point {LEDGER_ENV}, RunOptions(ledger=) or --ledger PATH at a writable directory, "
+        "or record nothing with RunOptions(ledger=False) or --ledger off",
     )
 
 

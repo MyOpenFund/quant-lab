@@ -2,7 +2,8 @@
 
 ## 0.2.0 (unreleased)
 
-The backtest engine, its command line and a price example.
+The backtest engine, its command line and a price example; its honesty layer (the registered quantity, the
+benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
@@ -106,6 +107,11 @@ The backtest engine, its command line and a price example.
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
   the journal check with data.
+- **Text novelty example** (`examples/text_novelty`): the panel example's filings and total return indexes
+  (its generator reused as is), with a cash rate, late and amended filings and a hashing encoder whose training
+  cutoff falls inside the period; a weekly `measure_score` sheet on `novelty.terms` and its twin on
+  `novelty.embedding`, whose runs pass the look-ahead test and the journal check with data, hit the measure
+  cache, and (the twin) split the sessions on both sides of the encoder's cutoff and disclose the encoder.
 - **Sheet hypothesis and evaluation blocks.** `hypothesis.quantity` is `excess_return`, `alpha`,
   `active_return` or `signal_link` (`metric` and `hypothesis.metric` are refused `not_yet_supported`; a
   `signal_link` with a benchmark is `[benchmark_unused]`). `evaluation.nulls` gains `kind` (`auto`, `relabel`,
@@ -117,6 +123,12 @@ The backtest engine, its command line and a price example.
   `[benchmark_misplaced]` beside one) are new. Seed streams `RELABEL_STREAM` (3) and `DRYRUN_STREAM` (4).
   **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): 0.2.0 is unreleased,
   so no hash was published.
+- **`explain` and the schemas** (`explain_sheet`, `Explanation`, `strategy_schemas`): a deterministic
+  plain-language restatement of a sheet that reads only the sheet, states every field the engine reads (a
+  property test changes each one) and every default it applies, with the hypothesis sentence and the
+  closing "exploratory" line; golden-tested. Every sheet field carries a description (many an example) and the
+  strategy schema has two examples that parse; hashes do not change. A sheet's sources are `SheetSource`
+  (a `SourceSpec` with descriptions).
 - **Benchmark run** (`benchmark_run`, `benchmark_sheet`, `benchmark_session_flags`): the sheet's benchmark
   run through the engine alone in its class at zero cost, held long at gross 1, so it is booked first release
   as the strategy is; `[benchmark_missing]`, `[benchmark_absent]` (both refused before a recorded run starts,
@@ -144,6 +156,21 @@ The backtest engine, its command line and a price example.
   least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
   A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
   discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
+- **Validate** (`validate_sheet`, `Validation`, `Question`, `Option`, `load_sheet_raw`): a sheet's errors in one
+  list (`parse_sheet` too now raises later-version, schema and cross-check problems together), the model that
+  cannot be built, an undeclared text source, and with a catalog unknown series and entities; warnings
+  (`no_costs`, `nulls_off`, `baseline_missing`, `lookahead_off`, `random_text_without_text`,
+  `delisting_return_favourable`, `static_never_leaves`, `members_never_leave`, `catalog_not_checked`); the
+  eight questions with their options as sheet patches; and with `confirmatory` what the gate will require.
+- **Command line**: `quant-lab schema strategy` (the bare `schema` prints every schema),
+  `quant-lab backtest validate SHEET [--confirmatory]` (the validation as JSON, exit 1 with `[sheet_invalid]`
+  on an error, 0 with warnings and questions only), `quant-lab backtest explain SHEET [--text]` (JSON with the
+  sheet's id and hash, or the plain text), and `--ledger PATH|off` and `--workers N` on `backtest run` (its
+  summary gains `ledger`, `workers` and `not_enough_data`; the command's default is `min(4, os.cpu_count())`
+  workers, the library's 1). A run whose decision lists `not_enough_data` exits 3 with `[degraded_data]` on
+  stderr after writing its files, exploratory runs included. `quant-lab backtest dryrun SHEET [--out DIR]
+  [--workers N]` writes the dry run (default `runs/dryrun/<sheet id>/`) and exits 1 with `[dryrun_suspect]` on a
+  suspect verdict, 3 with `[degraded_data]` when its real run cannot answer, else 0.
 - **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `null_p_floor`,
   `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
   reassigns each date's real scores (a global permutation contracted to each date's scored set; or a circular
@@ -179,9 +206,63 @@ The backtest engine, its command line and a price example.
   under its own cache variant (`random-text:<b>`) with a fresh cache, and books through the real run's
   `PreparedRun`; a per-draw checkpoint (`nulls/random_text.jsonl`, `quant-lab/null-draw/v1` lines) and the
   status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
+- **Evaluation and the result blocks** (`evaluate`, `Evaluation`, `run_baseline`, `BaselineResult`,
+  `required_baselines`; `BacktestResult.evaluation`, `RunOptions.workers`): every complete run is evaluated in a
+  fixed order: the registered inference, the search on the run's own ledger prefix (the deflated Sharpe ratio for
+  `excess_return` and `alpha` with `greater` against 0, Sidak with the effective number of trials otherwise; a run
+  without a hypothesis reports each quantity it can compute with its own Sidak p), the declared baselines
+  (`equal_weight` and `encoder_free` rerun through the real run's `PreparedRun`, then the benchmark), the main
+  null (relabelling or time shift) and the random-text leg, the minimum detectable effect at the corrected level
+  with 80 % power, and the decision rule's components with `verdict: null` (`degraded` when the data cannot
+  answer). The result `quant-lab/backtest-result/v1` (still unreleased) gains `hypothesis`, `registered`, `risk`,
+  `search` (no ledger path), `baselines`, `nulls` (without timings), `mde` and `decision`; the plain box gains
+  `n_variants`, `mde_text` and `confidence`. With a run directory the status passes through `baselines`, `nulls`
+  and `random_text` before `writing`, and the null checkpoints go to `nulls/`.
+- **Dry run** (`dry_run_sheet`, `BacktestDryRun`, `dry_run_verdict`, `DEFAULT_CRITERIA`; `RunOptions.kind_of_run`,
+  `lookahead_test(workers=, progress=)`): the rehearsal of a sheet into a directory: the real run into `run/`,
+  recorded in the search ledger as `kind_of_run: "dryrun"` (a run, not a variant), then the look-ahead test with
+  20 cuts plus the refit and universe-change decisions (at most 10, stratified), the journal check with data,
+  the null fast path (3 draws of the main null replayed with and without the `PreparedRun`, equal), the
+  random-text location criterion on the rank IC t (or the gross t) and an information-only leg on the null's
+  first draw taken as real; `verdict` `clean` or `suspect` with one `failing` line per cause, in `dryrun.json`
+  (`quant-lab/backtest-dryrun/v1`, no path). The look-ahead cuts run in the null runner's process pool and the
+  report does not depend on the worker count. Status phases `dryrun_run`, `dryrun_lookahead`, `dryrun_nulls`,
+  `dryrun_journal`.
+- **Evaluation and dry run, tightened.** The rule is attainable only with a finite corrected analytic p (and a
+  finite DSR on the DSR route; else `analytic_leg_unavailable`, with its reason) and a null whose p floor is
+  below the level (`null_p_floor_above_level` in `not_enough_data`); a null without an observed t because the
+  series does not vary is `zero_variance`. A run directory's null checkpoint the leg refuses
+  (`[bad_checkpoint]`, e.g. a head that differs only in the observed value) is moved aside and the leg rerun.
+  A refused random-text leg reports no draw, so `result.json` does not depend on `workers`. A run, its
+  evaluation, the look-ahead test, a null leg and a dry run each hold one BLAS thread. `validate_sheet` treats
+  a model reading vectors as reading text, and under `confirmatory` sources that cannot be built or read are an
+  error. `backtest dryrun` takes `--ledger PATH|off` and refuses a run directory as `--out` (`[bad_out_dir]`);
+  a refused main null makes the random-text comparison `no_comparison`. The decision's `reason` reads
+  "exploratory: no confirmatory gate yet".
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
+- **Docs.** `docs/BACKTEST.md`: the registered quantity and its checks, the benchmark run, the
+  registered statistic, the nulls and their performance design, the evaluation, the search ledger, validate,
+  `explain` and the schemas; a contract test (`tests/contract/test_docs_register.py`) requires every module
+  constant an `[OURS]` comment names in `backtest/` and `stats/` to have its register row. `docs/INFERENCE.md`:
+  the Amihud–Hurvich slope, the Dimson alpha, Šidák, PSR and DSR (the paper's example), the effective number of
+  trials and the minimum detectable effect, the time-shift null, the backtest decision rule and the calibration
+  of the backtest legs. `docs/PUBLIC_API.md`: the search ledger's and the null checkpoints' files.
+
+**Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
+written against the development tree:
+
+- `stats.random_null.unigram_pool` (also `quant_lab.stats.unigram_pool`) is factored out of the study runner,
+  with the same output; the runner calls it.
+- The strategy sheet schema adds `evaluation.nulls.kind`, `evaluation.nulls.random_text`,
+  `evaluation.nulls.random_text_draws`, the baseline objects (`{encoder_free: {measure, measure_params}}`; a
+  baseline was a name), `evaluation.benchmark` and `evaluation.predictive_se`; `evaluation.nulls.draws` is at
+  least 20 when set (was 1).
+- Every 0.2.0 sheet hash changed before release: the hash dumps defaults, and the new fields have some. A
+  search ledger or a run directory written before this change counts the same sheet as another variant.
+- `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
+  client that polls `status.json` must accept the new phases.
 
 ## 0.1.0 (unreleased)
 

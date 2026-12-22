@@ -1,0 +1,892 @@
+"""The evaluation of a run: baselines on the prepared run, the search (DSR or Sidak on the ledger prefix), the
+null legs, the minimum detectable effect, the decision components, and the result blocks they feed."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import math
+from datetime import date
+
+import numpy as np
+import pytest
+
+from backtest_world import World
+from null_world import one_entity_world
+from quant_lab.backtest import (
+    Evaluation,
+    RunOptions,
+    SearchLedger,
+    effective_trials,
+    evaluate,
+    jobs,
+    parse_sheet,
+    required_baselines,
+    run_backtest,
+    run_baseline,
+    sheet_hash,
+)
+from quant_lab.backtest import engine as engine_mod
+from quant_lab.backtest.sheet import booking_hash, canonical_sheet
+from quant_lab.errors import QuantLabError
+from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats import mde_sharpe, mde_t, sharpe_moments, sidak, sidak_level
+from text_world import TERMS, panel_catalog, panel_data
+from text_world import sheet as text_sheet
+
+CAL = TradingCalendar("XNYS")
+HIST = CAL.sessions_in_range(date(2023, 11, 1), date(2023, 12, 29))
+DAYS = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))
+NAMES = tuple(f"E{i:02d}" for i in range(12))
+KINDS = {
+    "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
+    "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+}
+BENCH = {"instrument": "idx", "entity": "SPX"}
+EXCESS = {"quantity": "excess_return", "direction": "greater"}
+MOMENTUM = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 20, "skip": 0}}}
+EMB = {**TERMS, "measure": "novelty.embedding", "measure_params": {"part": "text", "vector_source": "vec"}}
+SPAN = ("2023-03-01", "2024-06-30")
+# the module (the package's ``evaluate`` attribute is the function)
+evaluate_mod = importlib.import_module("quant_lab.backtest.evaluate")
+
+
+def _world(seed: int = 1, names=NAMES) -> World:
+    """``names`` with random daily returns (a small drift) and an index SPX, two months of history first."""
+    rng = np.random.default_rng([seed, 10])
+    w = World(names + ("SPX",), start=DAYS[0], end=DAYS[-1])
+    days = HIST + DAYS
+    r = rng.normal(0.0004, 0.012, (len(days), len(names)))
+    rb = rng.normal(0.0003, 0.008, len(days))
+    p = 100.0 * np.cumprod(1.0 + r, axis=0)
+    lb = 100.0 * np.cumprod(1.0 + rb)
+    for i, d in enumerate(days):
+        for j, e in enumerate(names):
+            w.price(e, d, float(p[i, j]))
+        w.level("SPX", d, float(lb[i]))
+    return w
+
+
+def _sheet(w: World, names=NAMES, *, hypothesis=EXCESS, evaluation=None, **over):
+    d = {
+        "kinds": KINDS,
+        "universe": {"static": {"entities": list(names)}},
+        "signal": MOMENTUM,
+        "portfolio": {"quantile": {"n": 3, "long": "top", "short": "bottom"}},
+        "cash": {"financing_spread_bp": 0.0},
+        "evaluation": {"lookahead_check": "off", **(evaluation or {})},
+    }
+    if hypothesis is not None:
+        d["hypothesis"] = hypothesis
+    d.update(over)
+    return w.sheet(**d)
+
+
+def _nulls(sheet, **kw):
+    """``sheet`` with ``evaluation.nulls`` fields set without validation (a library caller's sheet)."""
+    ev = sheet.evaluation
+    return sheet.model_copy(
+        update={"evaluation": ev.model_copy(update={"nulls": ev.nulls.model_copy(update=kw)})}
+    )
+
+
+@pytest.fixture(scope="module")
+def world():
+    return _world()
+
+
+@pytest.fixture(scope="module")
+def cat(world):
+    return world.catalog()
+
+
+@pytest.fixture
+def s(world):
+    return _sheet(world)
+
+
+@pytest.fixture
+def real(s, cat):
+    return run_backtest(s, cat)
+
+
+# --- baselines --------------------------------------------------------------------------------------------------
+
+
+def _ew_world():
+    """A, B, C flat at 100 except A, which gains 1 % every session; no costs, no cash rate."""
+    w = World(("A", "B", "C"), start=DAYS[0], end=DAYS[60])
+    for d in HIST + DAYS[:61]:
+        k = (HIST + DAYS).index(d)
+        w.price("A", d, 100.0 * 1.01**k)
+        w.price("B", d, 100.0)
+        w.price("C", d, 100.0)
+    return w
+
+
+def test_equal_weight_baseline_closed_form():
+    """Daily decisions at the close, fills at the next close: the units filled at close k+1 are sized at
+    decision k, ``E_k / (3 L_A(k))``, and earn A's 1 % over session k+2, so ``E_{k+2} = E_{k+1} + c E_k`` with
+    ``c = 1.01 * 0.01 / 3``; flat B and C add nothing."""
+    w = _ew_world()
+    s = _sheet(w, ("A", "B", "C"), schedule={"daily": True}, signal=MOMENTUM,
+               portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}})  # fmt: skip
+    real = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+    b = run_baseline(s, w.catalog(), real, "equal_weight")
+    eq = real.equity
+    E = [1.0, 1.0]
+    c = 1.01 * 0.01 / 3.0
+    while len(E) < len(eq):
+        E.append(E[-1] + c * E[-2])
+    T = len(eq)
+    closed = E[-1] ** (252 / T) - 1.0
+    assert b.name == "equal_weight" and b.reused_prepared
+    assert b.metrics["cagr"] == pytest.approx(closed, rel=1e-9)
+    assert b.registered is not None and b.registered.quantity == "excess_return"
+
+
+def test_equal_weight_sheet_is_constant_score_long_only(s):
+    b = evaluate_mod.baseline_sheet(s, "equal_weight")
+    assert b.signal.model.name == "constant" and b.portfolio.rule == "score" and b.portfolio.long_only
+    assert (
+        b.portfolio.gross == s.portfolio.gross and b.universe == s.universe and b.instruments == s.instruments
+    )
+    assert booking_hash(b) == booking_hash(s)
+
+
+def test_baseline_metrics_are_the_result_metrics(s, cat, real):
+    assert evaluate_mod._run_metrics(real) == real.result.metrics
+
+
+def test_baselines_reuse_the_prepared_run(monkeypatch, s, cat, real):
+    count = []
+    orig = engine_mod._stream
+
+    def spy(*a, **k):
+        count.append(1)
+        return orig(*a, **k)
+
+    monkeypatch.setattr(engine_mod, "_stream", spy)
+    b = run_baseline(s, cat, real, "equal_weight")
+    assert count == [] and b.reused_prepared
+
+
+def test_baseline_runs_are_internal(monkeypatch, s, cat, real):
+    seen = []
+    orig = evaluate_mod.run_backtest
+
+    def spy(sheet, catalog, *, options):
+        seen.append(options)
+        return orig(sheet, catalog, options=options)
+
+    monkeypatch.setattr(evaluate_mod, "run_backtest", spy)
+    run_baseline(s, cat, real, "equal_weight")
+    (o,) = seen
+    assert (o.ledger, o.statistic, o.lookahead, o.out_dir, o.prepared) == (
+        False,
+        False,
+        False,
+        None,
+        real.prepared,
+    )
+
+
+def _swap_measure(sheet, measure, measure_params):
+    d = canonical_sheet(sheet) | {"label": sheet.label}
+    d["sources"] = {k: {**v, "config": {}} for k, v in d["sources"].items()}
+    d["signal"]["model"]["params"].update(measure=measure, measure_params=measure_params)
+    return parse_sheet(d)
+
+
+@pytest.fixture(scope="module")
+def tcat(tmp_path_factory):
+    return panel_catalog(panel_data(tmp_path_factory.mktemp("panel")))
+
+
+def test_encoder_free_baseline_swaps_the_measure(tcat):
+    free = {"measure": "novelty.terms", "measure_params": {"part": "text"}}
+    s_enc = text_sheet(EMB, *SPAN, hypothesis=EXCESS, evaluation={"lookahead_check": "off",
+                                                                  "baselines": [{"encoder_free": free}]})  # fmt: skip
+    real = run_backtest(s_enc, tcat, options=RunOptions(ledger=False))
+    b = run_baseline(s_enc, tcat, real, "encoder_free")
+    assert b.sheet_hash == sheet_hash(_swap_measure(s_enc, "novelty.terms", {"part": "text"}))
+    assert b.name == "encoder_free" and b.reused_prepared and b.registered.quantity == "excess_return"
+    assert required_baselines(s_enc) == ("equal_weight", "encoder_free")
+
+
+def test_encoder_free_needs_its_declaration(s, cat, real):
+    with pytest.raises(QuantLabError, match="baseline_missing"):
+        run_baseline(s, cat, real, "encoder_free")
+    with pytest.raises(QuantLabError, match="bad_option"):
+        run_baseline(s, cat, real, "buy_and_hold")
+
+
+def test_benchmark_baseline_is_the_benchmark_run(world, cat):
+    s = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    real = run_backtest(s, cat)
+    b = run_baseline(s, cat, real, "benchmark")
+    assert b.sheet_hash == real.benchmark.sheet_hash and not b.reused_prepared
+    assert b.registered.quantity == "excess_return" and b.registered.n > 20
+    assert "benchmark" in required_baselines(s)
+
+
+def test_required_baselines(world):
+    assert required_baselines(_sheet(world)) == ("equal_weight",)  # a cross-sectional rule
+    one = _sheet(world, ("E00",), portfolio={"score": {}}, hypothesis={"quantity": "signal_link",
+                                                                       "direction": "greater"})  # fmt: skip
+    assert required_baselines(one) == ()
+    timing = _sheet(world, portfolio={"threshold": {"long_above": 0.0}})
+    assert required_baselines(timing) == ("equal_weight",)  # a median universe of 12 names
+    small = _sheet(world, NAMES[:3], portfolio={"threshold": {"long_above": 0.0}})
+    assert required_baselines(small) == ()
+
+
+def test_missing_baseline_is_warned(s, cat, real):
+    e = evaluate(s, cat, real)
+    assert [b.name for b in e.baselines] == []
+    assert any(w.code == "baseline_missing" and "equal_weight" in w.message for w in e.warnings)
+
+
+def test_declared_baselines_run_in_order(world, cat):
+    s = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"},
+               evaluation={"baselines": ["equal_weight"]})  # fmt: skip
+    e = evaluate(s, cat, run_backtest(s, cat))
+    assert [b.name for b in e.baselines] == ["equal_weight", "benchmark"]
+    assert not any(w.code == "baseline_missing" for w in e.warnings)
+
+
+# --- the search -------------------------------------------------------------------------------------------------
+
+
+def test_correction_choice(world, cat):
+    def corr(h):
+        sh = _sheet(world, hypothesis=h)
+        return evaluate(sh, cat, run_backtest(sh, cat)).search.correction
+
+    assert corr(EXCESS) == "dsr"
+    assert corr({"quantity": "excess_return", "direction": "less"}) == "sidak"
+    assert corr({"quantity": "excess_return", "direction": "greater", "threshold": 0.001}) == "sidak"
+    assert corr({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"}) == "dsr"
+    assert corr({"quantity": "active_return", "benchmark": BENCH, "direction": "greater"}) == "sidak"
+    assert corr({"quantity": "signal_link", "direction": "greater"}) == "sidak"
+    assert corr(None) == "none"
+
+
+def test_dsr_uses_ledger_trials(world, cat):
+    for lookback in (10, 40):  # two other variants recorded first
+        mom = {"model": {"name": "momentum", "version": "1", "params": {"lookback": lookback, "skip": 0}}}
+        run_backtest(_sheet(world, signal=mom), cat)
+    sh = _sheet(world)
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    assert e.search.trials.n == 3 and e.search.trials.n_comparable == 3
+    assert 1.0 < e.search.trials.n_eff < 3.0 and e.search.trials.pairs_used == 3
+    assert e.search.dsr.n_eff == e.search.trials.n_eff and e.search.dsr.label == "dsr"
+    assert e.search.corrected_p == pytest.approx(1.0 - e.search.dsr.dsr)
+    assert e.search.counts.ledger_variants == 3 and e.search.ledger_check.ok
+
+
+def test_single_variant_is_psr(s, cat, real):
+    e = evaluate(s, cat, real)
+    assert e.search.trials.n == 1 and e.search.dsr.label == "psr" and e.search.dsr.floor_applied
+
+
+def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model that draws nothing: rho_bar 1
+    run_backtest(_sheet(world, seed=11), cat)
+    sh = _sheet(world)
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.search.trials.n == 2 and e.search.trials.rho_bar == pytest.approx(1.0)
+    assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
+
+
+def test_sidak_corrected_p(world, cat):
+    for seed in (11, 12):
+        run_backtest(
+            _sheet(world, seed=seed, hypothesis={"quantity": "excess_return", "direction": "less"}), cat
+        )
+    sh = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "less"})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.search.dsr is None
+    assert e.search.corrected_p == pytest.approx(sidak(e.registered.p_one_sided, e.search.trials.n_eff))
+
+
+def test_unrecorded_run_counts_as_one_trial(s, cat):
+    real = run_backtest(s, cat, options=RunOptions(ledger=False))
+    e = evaluate(s, cat, real)
+    assert e.search.counts is None and e.search.trials is None and e.search.ledger_check is None
+    assert e.search.dsr.label == "psr" and "search_not_recorded" in {d.code for d in e.disclosures}
+
+
+def test_lazy_evaluation_is_bound_to_its_ledger_prefix(world, cat):
+    a_sheet = _sheet(world)
+    run_a = run_backtest(a_sheet, cat)
+    book = SearchLedger()
+    trials_at_a_completion = effective_trials(book.entries(), a_sheet, current_run_id=run_a.ledger["run_id"])
+    run_backtest(_sheet(world, seed=21), cat)  # run B, another variant
+    assert run_a.evaluation.search.trials == trials_at_a_completion
+    assert run_a.evaluation.search.counts.ledger_runs == 1
+
+
+# --- the minimum detectable effect --------------------------------------------------------------------------------
+
+
+def test_mde_matches_stats(world, cat):
+    s_sidak = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "less"})
+    e = evaluate(s_sidak, cat, run_backtest(s_sidak, cat))
+    r = e.registered
+    m = e.mde[r.quantity]
+    assert m["value"] == pytest.approx(mde_t(r.se, r.nu, sidak_level(0.05, e.search.trials.n_eff)))
+    assert m["method"] == "t" and m["level"] == pytest.approx(sidak_level(0.05, e.search.trials.n_eff))
+    two = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
+    e2 = evaluate(two, cat, run_backtest(two, cat))
+    r2 = e2.registered
+    assert e2.mde["excess_return"]["value"] == pytest.approx(
+        mde_t(r2.se, r2.nu, sidak_level(0.05, 1.0), sided="two")
+    )
+
+
+def test_mde_in_sharpe_units_for_dsr(s, cat, real):
+    e = evaluate(s, cat, real)
+    m = e.mde["excess_return"]
+    v = np.asarray(real.statistic.values, dtype=float)
+    sm = sharpe_moments(v)
+    sr = mde_sharpe(sm, e.search.dsr.sr0)
+    assert m["method"] == "dsr" and m["sharpe"] == pytest.approx(sr)
+    assert m["value"] == pytest.approx(sr * v.std(ddof=1))
+
+
+def test_exploratory_without_hypothesis_reports_every_quantity(world, cat):
+    s_nohyp = _sheet(world, hypothesis=None, evaluation={"benchmark": BENCH})
+    e = evaluate(s_nohyp, cat, run_backtest(s_nohyp, cat))
+    assert {"excess_return", "alpha", "active_return", "signal_link"} == set(e.mde)
+    assert e.search.correction == "none" and e.search.corrected_p is None
+    q = e.search.by_quantity
+    assert set(q) == set(e.mde) and all(x["correction"] == "sidak" for x in q.values())
+    assert q["signal_link"]["corrected_p"] == pytest.approx(sidak(q["signal_link"]["p_one_sided"], 1.0))
+    assert e.decision["verdict"] is None and e.decision["analytic_p_corrected"] is None
+    plain = _sheet(world, hypothesis=None)
+    assert set(evaluate(plain, cat, run_backtest(plain, cat)).mde) == {"excess_return", "signal_link"}
+
+
+def test_risk_block_reports_correlation(world, cat):
+    s_alpha = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    e = evaluate(s_alpha, cat, run_backtest(s_alpha, cat))
+    assert e.risk["correlation"] is not None and math.isfinite(e.risk["correlation"]) and e.risk["n"] > 20
+    assert evaluate(_sheet(world), cat, run_backtest(_sheet(world), cat)).risk is None
+
+
+# --- nulls and the decision ---------------------------------------------------------------------------------------
+
+
+def test_nulls_not_run_without_draws(s, cat, real):
+    e = evaluate(s, cat, real)
+    assert e.nulls.main is None and e.nulls.random_text is None
+    assert "nulls_not_run" in {d.code for d in e.disclosures}
+    d = e.decision
+    assert d["null_p"] is None and not d["attainable"] and "nulls_not_run" in d["disclosures"]
+    assert d["not_enough_data"] == [] and not e.degraded
+
+
+def test_decision_has_components_and_no_verdict(world, cat):
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    d = e.decision
+    assert d["verdict"] is None and d["reason"] == "exploratory: no confirmatory gate yet"
+    assert {
+        "rule",
+        "analytic_p_corrected",
+        "dsr",
+        "null_p",
+        "null_legs",
+        "attainable",
+        "not_enough_data",
+    } <= set(d)
+    assert d["rule"] == "corrected analytic p < 0.05 and null p < 0.05"
+    assert e.nulls.main.kind == "relabel" and e.nulls.main.status == "done" and e.nulls.random_text is None
+    assert d["null_p"] == pytest.approx(e.nulls.main.p) and d["dsr"] == pytest.approx(e.search.dsr.dsr)
+    assert d["null_legs"] == [{"kind": "relabel", "status": "done", "p": e.nulls.main.p, "n_used": 20}]
+    assert d["attainable"] and d["not_enough_data"] == []
+
+
+def test_unattainable_with_few_draws(world, cat):
+    def evaluate_with_draws(n):
+        sh = _nulls(_sheet(world), draws=n)
+        return evaluate(sh, cat, run_backtest(sh, cat))
+
+    e = evaluate_with_draws(19)  # min p 1/20 = 0.05, not below
+    assert "null_draws_below_20" in e.decision["not_enough_data"] and not e.decision["attainable"]
+    assert e.degraded
+
+
+def test_null_leg_draws_and_kinds(monkeypatch, world, cat):
+    seen = []
+    orig = evaluate_mod.run_null
+
+    def spy(sheet, catalog, real, **kw):
+        seen.append(kw)
+        return orig(sheet, catalog, real, **kw)
+
+    monkeypatch.setattr(evaluate_mod, "run_null", spy)
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20, "kind": "time_shift"}})
+    e = evaluate(sh, cat, run_backtest(sh, cat), workers=1)
+    assert seen[-1]["kind"] == "time_shift" and seen[-1]["draws"] is None
+    assert e.nulls.main.kind == "time_shift"
+    small = _sheet(world, NAMES[:4], evaluation={"nulls": {"draws": 20}})  # auto, median universe below 10
+    evaluate(small, cat, run_backtest(small, cat))
+    assert seen[-1]["kind"] == "time_shift" and seen[-1]["draws"] is None
+    big = _sheet(world, evaluation={"nulls": {"draws": 21}})
+    evaluate(big, cat, run_backtest(big, cat))
+    assert seen[-1]["kind"] == "relabel" and seen[-1]["draws"] == 21
+
+
+def test_time_shift_not_enough_data_is_named(world, cat):
+    sh = _sheet(world, NAMES[:4], evaluation={"nulls": {"draws": 20}})  # 52 weekly decisions: few shifts
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.nulls.main.status == "not_enough_data"
+    assert "independent_shifts_below_20" in e.decision["not_enough_data"] and e.degraded
+
+
+def test_forced_relabel_on_one_entity_is_refused_not_raised(world, cat):
+    sh = _sheet(
+        world, ("E00",), portfolio={"score": {}}, evaluation={"nulls": {"draws": 20, "kind": "relabel"}}
+    )
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.nulls.main.status == "refused" and "null_identity" in {d.code for d in e.nulls.main.disclosures}
+    assert not e.decision["attainable"]
+
+
+def test_one_entity_signal_link_reasons():
+    w = one_entity_world(1, seed=5, hypothesis={"quantity": "signal_link", "direction": "greater"})
+    real = w.real(ledger=None)
+    e = evaluate(w.sheet, w.catalog, real)
+    assert (
+        "too_few_observations" in e.decision["not_enough_data"]
+    )  # 12 monthly decisions: fewer than 20 pairs
+    assert e.mde["signal_link"]["method"] == "t"
+
+
+def test_random_text_off_is_disclosed_in_the_decision(tcat):
+    sh = text_sheet(TERMS, *SPAN, hypothesis={"quantity": "signal_link", "direction": "greater"},
+                    evaluation={"lookahead_check": "off", "nulls": {"draws": 20, "random_text": "off"}})  # fmt: skip
+    e = evaluate(sh, tcat, run_backtest(sh, tcat))
+    assert e.nulls.random_text.status == "not_run"
+    assert "random_text_off" in e.decision["disclosures"]
+    assert [x["kind"] for x in e.decision["null_legs"]] == ["relabel", "random_text"]
+    assert e.decision["null_p"] == pytest.approx(e.nulls.main.p)  # the rule rests on one leg
+
+
+def test_random_text_leg_takes_its_draws(monkeypatch, tcat):
+    seen = []
+    orig = evaluate_mod.run_null
+
+    def spy(sheet, catalog, real, **kw):
+        seen.append(kw)
+        if kw["kind"] == "random_text":
+            kw = {**kw, "draws": 2}  # the leg's count is checked; two draws keep the test fast
+        return orig(sheet, catalog, real, **kw)
+
+    monkeypatch.setattr(evaluate_mod, "run_null", spy)
+    sh = text_sheet(TERMS, *SPAN, hypothesis={"quantity": "signal_link", "direction": "greater"},
+                    evaluation={"lookahead_check": "off", "nulls": {"draws": 20, "random_text_draws": 25}})  # fmt: skip
+    e = evaluate(sh, tcat, run_backtest(sh, tcat))
+    assert [(k["kind"], k["draws"]) for k in seen] == [("relabel", 20), ("random_text", 25)]
+    assert e.nulls.random_text.status == "done"
+    assert e.decision["null_p"] == pytest.approx(max(e.nulls.main.p, e.nulls.random_text.p))
+
+
+def test_evaluate_refuses_another_sheet_or_a_cut_run(world, cat, s, real):
+    with pytest.raises(QuantLabError, match="bad_option"):
+        evaluate(_sheet(world, seed=99), cat, real)
+    cut = run_backtest(s, cat, options=RunOptions(stop_after=5))
+    with pytest.raises(QuantLabError, match="bad_option"):
+        evaluate(s, cat, cut)
+    assert cut.evaluation is None and cut.result.decision is None
+
+
+def test_evaluation_to_dict_is_json(s, cat, real):
+    e = evaluate(s, cat, real)
+    assert isinstance(e, Evaluation)
+    json.dumps(e.to_dict(), allow_nan=False)
+
+
+# --- the result -------------------------------------------------------------------------------------------------
+
+
+def test_result_blocks_and_plain_box(s, cat, real):
+    r = real.result
+    assert r.plain.answer == "indication, not a test" and "variants tried" in r.plain.n_variants
+    assert r.decision["verdict"] is None and r.hypothesis == {"quantity": "excess_return", "direction": "greater",
+                                                              "threshold": 0.0, "benchmark": None}  # fmt: skip
+    assert r.registered["quantity"] == "excess_return" and r.search["correction"] == "dsr"
+    assert r.search["ledger_check"]["ok"] and r.search["first_entry_at"] is not None
+    assert r.nulls == {"main": None, "random_text": None} and r.baselines == []
+    assert "could not have been detected" in r.plain.mde_text
+    x = r.mde["excess_return"]["value"]
+    assert f"{x:.4g}" in r.plain.mde_text
+    assert "PSR" in r.plain.confidence and f"{r.search['dsr']['dsr']:.4g}" in r.plain.confidence
+    assert "1 variants tried" in r.plain.n_variants or "1 variant tried" in r.plain.n_variants
+    assert not any("variants tried" in x for x in r.plain.what_it_does_not_show)
+    assert any("null" in x for x in r.plain.what_it_does_not_show)
+
+
+def _run_dir_text(d) -> str:
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(d.rglob("*"))
+                     if p.is_file() and p.suffix != ".parquet")  # fmt: skip
+
+
+def test_result_has_no_ledger_path(tmp_path, monkeypatch, world, cat):
+    led = tmp_path / "private-ledger"
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(led))
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    run_backtest(sh, cat, options=RunOptions(out_dir=tmp_path / "run"))
+    text = _run_dir_text(tmp_path / "run")
+    assert str(led) not in text and "private-ledger" not in text
+    assert (tmp_path / "run" / "nulls" / "relabel.jsonl").is_file()
+
+
+def _strip(d: dict, *paths: str) -> dict:
+    d = json.loads(json.dumps(d))
+    for p in paths:
+        *head, last = p.split(".")
+        x = d
+        for k in head:
+            x = x[k]
+        x.pop(last)
+    return d
+
+
+def test_double_run_results_differ_only_in_identity_and_counts(world, cat):
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}, "baselines": ["equal_weight"]})
+    a = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
+    b = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
+    keys = ("run_id", "created_at", "search.counts", "search.trials", "plain.n_variants")
+    assert a["search"]["counts"]["ledger_runs"] + 1 == b["search"]["counts"]["ledger_runs"]
+    assert _strip(a, *keys) == _strip(b, *keys)
+
+
+def _phases(monkeypatch):
+    seen = []
+    orig = jobs.write_status
+
+    def spy(directory, state, phase, *a, **k):
+        if not seen or seen[-1] != phase:
+            seen.append(phase)
+        return orig(directory, state, phase, *a, **k)
+
+    monkeypatch.setattr(jobs, "write_status", spy)
+    from quant_lab.backtest import nulls
+
+    monkeypatch.setattr(nulls, "write_status", spy)
+    return seen
+
+
+def test_status_phases_cover_nulls(tmp_path, monkeypatch, world, cat):
+    phases_seen = _phases(monkeypatch)
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}, "lookahead_check": "on", "lookahead_cuts": 1})
+    res = run_backtest(sh, cat, options=RunOptions(out_dir=tmp_path / "run"))
+    assert [p for p in phases_seen] == ["decisions", "lookahead", "baselines", "nulls", "writing", "done"]
+    st = jobs.read_status(tmp_path / "run")
+    assert (st["state"], st["phase"]) == ("completed", "done")
+    on_disk = json.loads((tmp_path / "run" / "result.json").read_text())
+    assert on_disk["nulls"]["main"]["status"] == "done" and res.evaluation.nulls.main.status == "done"
+
+
+def test_status_phases_cover_random_text(tmp_path, monkeypatch, tcat):
+    phases_seen = _phases(monkeypatch)
+    sh = _nulls(text_sheet(TERMS, *SPAN, hypothesis={"quantity": "signal_link", "direction": "greater"},
+                           evaluation={"lookahead_check": "off", "nulls": {"draws": 20}}), random_text_draws=2)  # fmt: skip
+    run_backtest(sh, tcat, options=RunOptions(out_dir=tmp_path / "run"))
+    assert phases_seen == ["decisions", "baselines", "nulls", "random_text", "writing", "done"]
+    assert (tmp_path / "run" / "nulls" / "random_text.jsonl").is_file()
+
+
+def test_workers_option_reaches_the_null(monkeypatch, tmp_path, world, cat):
+    seen = []
+    orig = evaluate_mod.run_null
+
+    def spy(sheet, catalog, real, **kw):
+        seen.append(kw["workers"])
+        return orig(sheet, catalog, real, **kw)
+
+    monkeypatch.setattr(evaluate_mod, "run_null", spy)
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    run_backtest(sh, cat, options=RunOptions(out_dir=tmp_path / "run", workers=2))
+    assert seen == [2]
+    with pytest.raises(QuantLabError, match="bad_option"):
+        RunOptions(workers=0)
+
+
+# --- run directories, checkpoints and the decision's edge cases ------------------------------------------------
+
+
+def _result_json(d) -> dict:
+    return json.loads((d / "result.json").read_text(encoding="utf-8"))
+
+
+def test_stale_checkpoint_is_moved_aside_not_fatal(tmp_path, world, cat):
+    out = tmp_path / "run"
+    run_backtest(_sheet(world, evaluation={"nulls": {"draws": 20}}), cat, options=RunOptions(out_dir=out))
+    old = (out / "nulls" / "relabel.jsonl").read_text()
+    sh = _sheet(world, evaluation={"nulls": {"draws": 21}})  # another sheet hash: the head does not match
+    res = run_backtest(sh, cat, options=RunOptions(out_dir=out))
+    assert (out / "nulls" / "relabel.stale.jsonl").read_text() == old
+    lines = (out / "nulls" / "relabel.jsonl").read_text().splitlines()
+    assert json.loads(lines[0])["sheet_hash"] == sheet_hash(sh) and len(lines) == 1 + 21
+    codes = {d["code"] for d in _result_json(out)["disclosures"]}
+    assert "null_checkpoint_discarded" in codes and res.evaluation.nulls.main.status == "done"
+    # other data, same sheet: discarded again, the earlier stale file replaced
+    prev = (out / "nulls" / "relabel.jsonl").read_text()
+    other = _world(seed=2).catalog()
+    run_backtest(sh, other, options=RunOptions(out_dir=out))
+    assert (out / "nulls" / "relabel.stale.jsonl").read_text() == prev
+    # a clean rerun discards nothing
+    run_backtest(sh, other, options=RunOptions(out_dir=out))
+    assert "null_checkpoint_discarded" not in {d["code"] for d in _result_json(out)["disclosures"]}
+
+
+def test_explicit_checkpoint_mismatch_stays_hard(tmp_path, world, cat):
+    from quant_lab.backtest.nulls import run_null
+
+    ck = tmp_path / "ck.jsonl"
+    a = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    run_null(a, cat, run_backtest(a, cat), kind="relabel", draws=20, checkpoint=ck)
+    b = _sheet(world, evaluation={"nulls": {"draws": 21}})
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(b, cat, run_backtest(b, cat), kind="relabel", draws=21, checkpoint=ck)
+
+
+KEYS = ("run_id", "created_at", "search.counts", "search.trials", "plain.n_variants")
+
+
+def test_result_does_not_depend_on_workers(tmp_path, world, cat):
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    run_backtest(sh, cat, options=RunOptions(out_dir=one, workers=1))
+    run_backtest(sh, cat, options=RunOptions(out_dir=two, workers=2))
+    a, b = _result_json(one), _result_json(two)
+    assert "workers" not in a["nulls"]["main"]
+    assert _strip(a, *KEYS) == _strip(b, *KEYS)
+    run_backtest(sh, cat, options=RunOptions(out_dir=two, workers=2))  # every draw from the checkpoint
+    assert _strip(_result_json(two), *KEYS) == _strip(b, *KEYS)
+
+
+def test_no_hypothesis_is_not_attainable(world, cat):
+    sh = _sheet(world, hypothesis=None, evaluation={"nulls": {"draws": 20}})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert not e.decision["attainable"] and "no_hypothesis" in e.decision["disclosures"]
+    assert "no_hypothesis" in {d.code for d in e.disclosures}
+
+
+def test_levered_equal_weight_is_disclosed(world, cat):
+    sh = _sheet(world, portfolio={"quantile": {"n": 3, "long": "top", "short": "bottom"}, "gross": 2.0},
+                evaluation={"baselines": ["equal_weight"]})  # fmt: skip
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    lev = [d for d in e.disclosures if d.code == "equal_weight_levered"]
+    assert lev and "2" in lev[0].message
+    assert evaluate_mod.baseline_sheet(sh, "equal_weight").portfolio.gross == 2.0
+    plain = _sheet(world, evaluation={"baselines": ["equal_weight"]})
+    assert "equal_weight_levered" not in {
+        d.code for d in evaluate(plain, cat, run_backtest(plain, cat)).disclosures
+    }
+
+
+def test_ledger_check_is_on_the_prefix(world, cat):
+    a = run_backtest(_sheet(world), cat)
+    run_backtest(_sheet(world, seed=31), cat)
+    (led,) = [x for x in [SearchLedger().path]]
+    with (led / "entries.jsonl").open("ab") as f:
+        f.write(b'{"torn')  # a partial line written after the run's prefix
+    ev = a.evaluation
+    assert ev.search.ledger_check.ok and ev.search.ledger_check.n_entries == 2  # start and completion of A
+
+
+def test_too_few_observations_whatever_the_reason():
+    from quant_lab.backtest.inference import RegisteredInference
+
+    r = RegisteredInference("excess_return", "greater", 0.0, 0.0, math.nan, math.nan, 10, math.nan, math.nan,
+                            5, "ewc_mean", "zero_variance")  # fmt: skip
+    d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(None, None))
+    assert d["not_enough_data"] == ["too_few_observations"]
+
+
+def test_dsr_mde_names_its_sharpe_se(s, cat, real):
+    m = evaluate(s, cat, real).mde["excess_return"]
+    assert "se" not in m and m["se_sharpe"] > 0 and m["level"] == 0.05
+
+
+def test_gaps_name_refused_nulls_text_off_and_missing_baselines(world, cat, tcat):
+    sh = _sheet(
+        world, ("E00",), portfolio={"score": {}}, evaluation={"nulls": {"draws": 20, "kind": "relabel"}}
+    )
+    r = run_backtest(sh, cat).result
+    assert any("refused" in x for x in r.plain.what_it_does_not_show)
+    t = text_sheet(TERMS, *SPAN, hypothesis={"quantity": "signal_link", "direction": "greater"},
+                   evaluation={"lookahead_check": "off", "nulls": {"draws": 20, "random_text": "off"}})  # fmt: skip
+    rt = run_backtest(t, tcat).result
+    assert any("random-text" in x for x in rt.plain.what_it_does_not_show)
+    assert any("equal_weight" in x for x in rt.plain.what_it_does_not_show)
+    codes = {d.code for d in rt.disclosures}
+    assert {"random_text_off", "baseline_missing"} <= codes
+
+
+def test_benchmark_run_once_per_evaluation(monkeypatch, world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"},
+                evaluation={"baselines": ["equal_weight"]})  # fmt: skip
+    real = run_backtest(sh, cat, options=RunOptions(statistic=False))
+    calls = []
+    orig = evaluate_mod.benchmark_run
+
+    def spy(*a, **k):
+        calls.append(1)
+        return orig(*a, **k)
+
+    monkeypatch.setattr(evaluate_mod, "benchmark_run", spy)
+    e = evaluate(sh, cat, real)
+    assert len(calls) == 1 and [b.name for b in e.baselines] == ["equal_weight", "benchmark"]
+
+
+def test_an_anticonservative_net_leg_makes_the_rule_unattainable():
+    """A leg whose net p is anti-conservative in the registered direction gives no null p (NaN) and so no
+    attainable rule; the decision names why."""
+    from dataclasses import replace as dc_replace
+
+    from quant_lab.backtest.inference import RegisteredInference
+    from quant_lab.backtest.instruments import Disclosure
+    from quant_lab.backtest.nulls import NullReport
+
+    r = RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, 5.0, None, 1e-6, 2e-6, 500,
+                            "ewc_mean", None)  # fmt: skip
+    leg = NullReport("relabel", "done", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4, 0.55, None,
+                     0.0, 1, False)  # fmt: skip
+    ok = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert ok["attainable"] and ok["null_p"] == 0.01
+    bad = dc_replace(leg, disclosures=(Disclosure("null_net_anticonservative", "x"),))
+    d = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(bad, None))
+    assert d["null_p"] is None and not d["attainable"]  # NaN is written as null
+    assert "null_net_anticonservative" in d["disclosures"]
+
+
+def _leg(**over):
+    from dataclasses import replace as dc_replace
+
+    from quant_lab.backtest.nulls import NullReport
+
+    leg = NullReport("relabel", "done", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4, 0.55, None,
+                     0.0, 1, False)  # fmt: skip
+    return dc_replace(leg, **over)
+
+
+def _inference(n: int = 500, reason=None, t: float = 5.0):
+    from quant_lab.backtest.inference import RegisteredInference
+
+    return RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, t, None, 1e-6, 2e-6, n,
+                               "ewc_mean", reason)  # fmt: skip
+
+
+def test_attainable_needs_a_finite_corrected_analytic_p():
+    """A done null leg with p 0.01 but no corrected p: the corrected leg is missing, so not attainable."""
+    nulls = evaluate_mod.NullsBlock(_leg(), None)
+    d = evaluate_mod._decision(_inference(), "sidak", math.nan, None, nulls)
+    assert not d["attainable"] and d["analytic_p_corrected"] is None
+    assert "analytic_leg_unavailable" in d["disclosures"] and d["not_enough_data"] == []
+    assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls)["attainable"]
+    why = evaluate_mod._analytic_unavailable(_inference(reason="degenerate_lrv"), "sidak", None, None)
+    assert why is not None and "degenerate_lrv" in why
+
+
+def test_attainable_needs_a_finite_dsr():
+    from quant_lab.stats.sharpe import DSRResult
+
+    nulls = evaluate_mod.NullsBlock(_leg(), None)
+    dsr = DSRResult(math.nan, math.nan, math.nan, False, "dsr", 3.0, False, "degenerate_moments")
+    d = evaluate_mod._decision(_inference(), "dsr", math.nan, dsr, nulls)
+    assert not d["attainable"] and "analytic_leg_unavailable" in d["disclosures"]
+    assert "degenerate_moments" in evaluate_mod._analytic_unavailable(_inference(), "dsr", None, dsr)
+
+
+def test_a_null_whose_p_floor_is_above_the_level_is_not_attainable():
+    from quant_lab.backtest.instruments import Disclosure
+
+    leg = _leg(disclosures=(Disclosure("null_p_floor_above_level", "x"),))
+    d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert not d["attainable"] and d["not_enough_data"] == ["null_p_floor_above_level"]
+
+
+def test_a_missing_observed_t_from_zero_variance_has_its_own_reason():
+    leg = _leg(status="not_enough_data", observed=math.nan, p=math.nan, n_used=0)
+    r = _inference(reason="zero_variance", t=math.nan)
+    d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["zero_variance"] and not d["attainable"]
+    short = _inference(n=5, reason="not_enough_data", t=math.nan)
+    d = evaluate_mod._decision(short, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["too_few_observations"]
+
+
+def test_a_run_dir_checkpoint_with_another_observed_is_discarded_not_fatal(tmp_path, world, cat):
+    """A head equal but for ``observed`` passes the stale check and fails the checkpoint's own: it is moved
+    aside and the leg reruns, so the run completes."""
+    out = tmp_path / "run"
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    run_backtest(sh, cat, options=RunOptions(out_dir=out))
+    ck = out / "nulls" / "relabel.jsonl"
+    lines = ck.read_text().splitlines()
+    head = json.loads(lines[0])
+    head["observed"] = float(head["observed"]) + 1.0
+    edited = "\n".join([json.dumps(head, sort_keys=True), *lines[1:]]) + "\n"
+    ck.write_text(edited)
+    res = run_backtest(sh, cat, options=RunOptions(out_dir=out))
+    assert res.evaluation.nulls.main.status == "done"
+    assert (out / "nulls" / "relabel.stale.jsonl").read_text() == edited
+    msg = {d["code"]: d["message"] for d in _result_json(out)["disclosures"]}["null_checkpoint_discarded"]
+    assert "belongs to" in msg  # the checkpoint's own refusal is named
+    assert str(tmp_path) not in msg
+    assert jobs.read_status(out)["state"] == "completed"
+
+
+def test_a_baseline_note_names_no_path(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise QuantLabError("bad_option", f"cannot read {tmp_path / 'secret' / 'file.parquet'}")
+
+    monkeypatch.setattr(evaluate_mod, "_registered", boom)
+    reg, note = evaluate_mod._try_registered(None, None, None)
+    assert reg is None and str(tmp_path) not in note and "<path>" in note
+
+
+def _blas_threads() -> set[int]:
+    from threadpoolctl import threadpool_info
+
+    return {i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"}
+
+
+def test_runs_reruns_and_serial_null_draws_hold_one_blas_thread(monkeypatch, world, cat):
+    """Compared exactly with each other, the real run, the look-ahead reruns and the serial null draws all run
+    on one BLAS thread, whatever the caller's limit."""
+    from threadpoolctl import threadpool_limits
+
+    from quant_lab.backtest import lookahead as lookahead_mod
+    from quant_lab.backtest import nulls as nulls_mod
+
+    seen: dict[str, set[int]] = {}
+
+    def spy(mod, name):
+        orig = getattr(mod, name)
+
+        def wrapped(*a, **k):
+            seen.setdefault(name, set()).update(_blas_threads())
+            return orig(*a, **k)
+
+        monkeypatch.setattr(mod, name, wrapped)
+
+    spy(engine_mod, "_run")
+    spy(nulls_mod, "_draw_chunk")
+    spy(lookahead_mod, "_cut_failures")
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    with threadpool_limits(2):
+        assert _blas_threads() == {2}
+        real = run_backtest(sh, cat, options=RunOptions(lookahead=False))
+        nulls_mod.run_null(sh, cat, real, kind="relabel", draws=2)
+        lookahead_mod.lookahead_test(sh, cat, real, k=1)
+        assert _blas_threads() == {2}  # the caller's limit is given back
+    assert set(seen) == {"_run", "_draw_chunk", "_cut_failures"}
+    assert all(v == {1} for v in seen.values()), seen
