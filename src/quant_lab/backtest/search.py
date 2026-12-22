@@ -1,0 +1,993 @@
+"""The search ledger (``quant-lab/ledger/v1``): every run counted from its start, so a correction knows how
+many variants were tried.
+
+A ledger is a directory (``resolve_ledger``: the argument, then ``QUANT_LAB_LEDGER``, then
+``~/.quant-lab/ledger/``, created on first write) holding:
+
+- ``entries.jsonl``: one canonical JSON line per entry, append-only. A run writes a ``start`` entry before its
+  first booking window and, at its end, a ``complete`` entry (with its stored series) or a ``fail`` entry. A
+  run killed in between keeps its ``start`` alone: it counts as a run and as an independent variant, without
+  series.
+- ``series/<run_id>.parquet``: the completed run's attribution returns (at the session closes) and its statistic series
+  (on its own dates or instants), columns ``date`` (an ISO date, or an aware UTC ISO instant),
+  ``attribution_return``, ``statistic``, NaN where the other has none.
+- ``ledger.lock``: every read and write takes an exclusive lock on it (``fcntl.flock`` on POSIX,
+  ``msvcrt.locking`` on Windows), waiting at most ``LOCK_TIMEOUT_S`` (``[ledger_locked]``). A lock call that
+  fails for another reason than "held elsewhere" is ``[ledger_lock_unsupported]``: the ledger needs a
+  filesystem with working locks. A directory that cannot be created or written is ``[ledger_unwritable]``.
+
+Entries are hash-chained as the journal is: ``hash`` is the sha256 of the entry's canonical JSON without
+``hash`` (sorted keys, no whitespace, UTF-8), ``prev_hash`` the previous entry's ``hash`` (the first entry's is
+``ledger_genesis()``). Deleting the ledger cannot be prevented; editing an entry breaks the chain and
+``check_ledger`` finds it; a full rewrite of the chain is found only against a hash kept elsewhere (a result's
+``prefix_hash``, through ``check_ledger(expect_hash=)``). A write interrupted by a crash leaves a partial last
+line (no newline): readers ignore it, ``check_ledger`` reports it (``ok`` false), and the next write moves it
+aside to ``entries.partial-<instant>`` before appending (its run counts as killed). A final line without its
+newline that is a whole entry continuing the chain is not a crash: the next write refuses it
+(``[ledger_partial_line_valid]``). Entries carry no absolute path and no host name.
+
+A **variant** is a distinct ``(sheet hash, data fingerprint, model code version, replay hash)``: the same sheet
+on other data, with other model code, or replaying other predictions is another trial. Counts and trials of a
+run are computed on its **prefix** (``ledger_prefix``): the entries up to and including its own completion
+entry, so they do not move when later runs are recorded.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import importlib
+import io
+import json
+import math
+import os
+import time
+import uuid
+import warnings
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any, Literal, NamedTuple
+
+import numpy as np
+import pandas as pd
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from quant_lab.errors import QuantLabError
+from quant_lab.stats.multiple import effective_n
+from quant_lab.stats.sharpe import sharpe_moments
+
+__all__ = [
+    "COMMON_DATES_MIN",
+    "LEDGER_ENV",
+    "LEDGER_SCHEMA",
+    "LOCK_TIMEOUT_S",
+    "NO_HYPOTHESIS_QUANTITY",
+    "LedgerCheck",
+    "LedgerEntry",
+    "RhoBar",
+    "SearchCounts",
+    "SearchLedger",
+    "TrialSet",
+    "check_ledger",
+    "effective_trials",
+    "entry_hash",
+    "ledger_genesis",
+    "ledger_prefix",
+    "ledger_statistic",
+    "replay_hash",
+    "resolve_ledger",
+    "rho_bar_matrix",
+    "search_counts",
+    "variant_key",
+]
+
+LEDGER_SCHEMA = "quant-lab/ledger/v1"
+LEDGER_ENV = "QUANT_LAB_LEDGER"
+ENTRIES_FILE = "entries.jsonl"
+PARTIAL_PREFIX = "entries.partial-"
+LOCK_FILE = "ledger.lock"
+SERIES_DIR = "series"
+
+LOCK_TIMEOUT_S = 30.0
+"""How long a write waits for the lock before ``[ledger_locked]`` [OURS]."""
+LOCK_POLL_S = 0.01
+"""The lock's retry interval [OURS]."""
+
+COMMON_DATES_MIN = 252
+"""The fewest common dates a pair of statistic series needs to enter the average correlation."""
+
+NO_HYPOTHESIS_QUANTITY = "excess_return"
+"""The registered quantity of a run without a hypothesis, for comparability [OURS: the default series]."""
+
+_WINDOWS = os.name == "nt"
+_HELD_ERRNOS = {errno.EAGAIN, errno.EACCES, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)}
+_HELD_ERRNOS_WINDOWS = _HELD_ERRNOS | {getattr(errno, "EDEADLK", 36), getattr(errno, "EDEADLOCK", 36)}
+
+
+# --- entries ------------------------------------------------------------------------------------------------
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class LedgerHypothesis(_Strict):
+    quantity: str
+    benchmark: dict[str, str] | None
+    direction: str
+    threshold: float
+
+
+_START = ("sheet_id", "sheet_hash", "data_fingerprint", "model_code_version", "kind_of_run", "prepared")
+_COMPLETE = ("series_file", "series_sha256", "n", "frequency", "quantity")
+
+
+class LedgerEntry(_Strict):
+    """One ledger line. ``start``: the variant (sheet id and hash, family, hypothesis, currency), the data
+    fingerprint, the model code version, ``kind_of_run`` (``run`` or ``dryrun``), and how the run was driven:
+    ``replay_sha256`` (the hash of the replayed predictions, or null), ``stop_after`` or ``stop_at`` (a cut
+    run) and ``prepared`` (a prepared rerun). ``complete``: the series file (exactly
+    ``series/<run_id>.parquet``) and its sha256, the statistic's observation count ``n``, ``frequency``,
+    ``quantity``, its non-annualised Sharpe, skewness, kurtosis (non-excess) and mean (``estimate``).
+    ``fail``: ``error_code``."""
+
+    schema_: Literal["quant-lab/ledger/v1"] = Field(default=LEDGER_SCHEMA, alias="schema")
+    kind: Literal["start", "complete", "fail"]
+    run_id: str
+    at: AwareDatetime
+    prev_hash: str
+    hash: str = ""
+    # start
+    sheet_id: str | None = None
+    sheet_hash: str | None = None
+    family: str | None = None
+    hypothesis: LedgerHypothesis | None = None
+    currency: str | None = None
+    data_fingerprint: str | None = None
+    model_code_version: dict[str, str | None] | None = None
+    kind_of_run: Literal["run", "dryrun"] | None = None
+    replay_sha256: str | None = None
+    stop_after: int | None = None
+    stop_at: AwareDatetime | None = None
+    prepared: bool | None = None
+    # complete
+    series_file: str | None = None
+    series_sha256: str | None = None
+    n: int | None = None
+    frequency: str | None = None
+    quantity: str | None = None
+    sharpe: float | None = None
+    skew: float | None = None
+    kurt: float | None = None
+    estimate: float | None = None
+    # fail
+    error_code: str | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, populate_by_name=True)
+
+    @model_validator(mode="after")
+    def _fields_of_kind(self) -> LedgerEntry:
+        need = {"start": _START, "complete": _COMPLETE, "fail": ("error_code",)}[self.kind]
+        missing = [f for f in need if getattr(self, f) is None]
+        if missing:
+            raise ValueError(f"a {self.kind} entry needs {', '.join(missing)}")
+        for f in ("sharpe", "skew", "kurt", "estimate"):
+            v = getattr(self, f)
+            if v is not None and not math.isfinite(v):
+                raise ValueError(f"{f} must be finite or null")
+        if self.kind == "complete" and self.series_file != series_file_of(self.run_id):
+            raise ValueError(f"series_file must be {series_file_of(self.run_id)!r}")
+        return self
+
+    @property
+    def cut(self) -> bool:
+        """A start entry of a run cut short (``stop_after`` or ``stop_at``)."""
+        return self.stop_after is not None or self.stop_at is not None
+
+    def dump(self, *, with_hash: bool = True) -> dict:
+        return json.loads(self.model_dump_json(by_alias=True, exclude=None if with_hash else {"hash"}))
+
+
+def series_file_of(run_id: str) -> str:
+    return f"{SERIES_DIR}/{run_id}.parquet"
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _sha(text: str | bytes) -> str:
+    return hashlib.sha256(text.encode("utf-8") if isinstance(text, str) else text).hexdigest()
+
+
+def ledger_genesis() -> str:
+    """The first entry's ``prev_hash``."""
+    return _sha(f"{LEDGER_SCHEMA}|genesis")
+
+
+def entry_hash(e: LedgerEntry) -> str:
+    return _sha(_dumps(e.dump(with_hash=False)))
+
+
+def _parse(line: str | bytes) -> LedgerEntry:
+    d = json.loads(line)
+    if not isinstance(d, dict):
+        raise TypeError("a ledger line is a JSON object")
+    for k in ("at", "stop_at"):
+        if isinstance(d.get(k), str):
+            d[k] = datetime.fromisoformat(d[k])
+    if isinstance(d.get("hypothesis"), dict):
+        d["hypothesis"] = LedgerHypothesis(**d["hypothesis"])
+    return LedgerEntry(**d)
+
+
+def _finite_or_none(x: float) -> float | None:
+    x = float(x)
+    return x if math.isfinite(x) else None
+
+
+def variant_key(start: LedgerEntry) -> tuple:
+    """What makes a start entry's run another trial: the sheet hash, the data fingerprint, the model code
+    version and the replay hash."""
+    return (start.sheet_hash, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
+
+
+def replay_hash(replay: Mapping[int, Any] | None) -> str | None:
+    """The sha256 of a replay map (decision index to a prediction, or None to predict), each prediction by
+    its journal hash; None without a replay."""
+    if replay is None:
+        return None
+    from quant_lab.backtest.journal import prediction_summary
+
+    return _sha(_dumps({str(int(k)): None if p is None else prediction_summary(p).hash
+                        for k, p in sorted(replay.items())}))  # fmt: skip
+
+
+# --- paths and the lock -------------------------------------------------------------------------------------
+
+
+def resolve_ledger(path: str | Path | None = None) -> Path:
+    """The ledger directory: ``path``, then ``QUANT_LAB_LEDGER``, then ``~/.quant-lab/ledger/``. Nothing is
+    created here; the first write creates it."""
+    if path is not None:
+        return Path(path).expanduser()
+    env = os.environ.get(LEDGER_ENV)
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".quant-lab" / "ledger"
+
+
+def _unsupported(e: OSError) -> QuantLabError:
+    return QuantLabError(
+        "ledger_lock_unsupported",
+        f"the search ledger's lock failed ({errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}): the "
+        "ledger needs a filesystem with working file locks; put it on a local disk",
+    )
+
+
+def _try_lock(fd: int) -> bool:
+    """True when the lock is taken, False when another process holds it; ``[ledger_lock_unsupported]`` on any
+    other failure."""
+    if _WINDOWS:
+        msvcrt = importlib.import_module("msvcrt")
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as e:
+            if e.errno in _HELD_ERRNOS_WINDOWS:
+                return False
+            raise _unsupported(e) from None
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError as e:
+        if e.errno in _HELD_ERRNOS:
+            return False
+        raise _unsupported(e) from None
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if _WINDOWS:
+        msvcrt = importlib.import_module("msvcrt")
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _unwritable(e: OSError) -> QuantLabError:
+    return QuantLabError(
+        "ledger_unwritable",
+        f"the search ledger's directory cannot be written ({errno.errorcode.get(e.errno, e.errno)}: "
+        f"{e.strerror or e}): point {LEDGER_ENV} or RunOptions(ledger=) at a writable directory, or record "
+        "nothing with RunOptions(ledger=False)",
+    )
+
+
+@contextmanager
+def _ledger_io() -> Iterator[None]:
+    """A filesystem error on the ledger's own files is ``[ledger_unwritable]``."""
+    try:
+        yield
+    except OSError as e:
+        raise _unwritable(e) from None
+
+
+@contextmanager
+def _locked(root: Path, timeout: float | None = None) -> Iterator[None]:
+    with _ledger_io():
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        limit = LOCK_TIMEOUT_S if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise QuantLabError(
+                    "ledger_locked",
+                    f"the search ledger stayed locked for {limit:g} s: another run is writing to it; retry, "
+                    "or point this run at another ledger",
+                )
+            time.sleep(LOCK_POLL_S)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(d: Path) -> None:
+    if _WINDOWS:
+        return
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# --- reading ------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Lines:
+    complete: list[str]  # the newline-terminated lines, without the newline
+    partial: bytes  # an interrupted write's trailing bytes (no newline), or b""
+    size_complete: int  # the byte length of the complete lines
+
+
+def _read_lines(root: Path) -> _Lines:
+    p = root / ENTRIES_FILE
+    if not p.exists():
+        return _Lines([], b"", 0)
+    raw = p.read_bytes()
+    cut = raw.rfind(b"\n") + 1
+    text = raw[:cut].decode("utf-8")
+    return _Lines(text.split("\n")[:-1] if text else [], raw[cut:], cut)
+
+
+def _parse_all(lines: Sequence[str]) -> list[LedgerEntry]:
+    out = []
+    for i, line in enumerate(lines):
+        try:
+            out.append(_parse(line))
+        except (ValueError, TypeError, ValidationError) as e:
+            raise QuantLabError(
+                "ledger_corrupt",
+                f"ledger line {i + 1} is unreadable ({type(e).__name__}); run check_ledger on the ledger",
+            ) from None
+    return out
+
+
+def _continues(partial: bytes, last: LedgerEntry | None) -> bool:
+    """Whether trailing bytes without a newline are a whole entry continuing the chain."""
+    try:
+        e = _parse(partial)
+    except (ValueError, TypeError, ValidationError, UnicodeDecodeError):
+        return False
+    prev = last.hash if last is not None else ledger_genesis()
+    return e.hash == entry_hash(e) and e.prev_hash == prev
+
+
+@dataclass(frozen=True)
+class _ExcessSeries:
+    quantity: str
+    frequency: str
+    dates: tuple
+    values: np.ndarray
+    benchmark: str | None = None
+
+
+def ledger_statistic(res) -> Any:
+    """The statistic series a run stores: ``res.statistic`` (the registered statistic series of a complete run,
+    ``inference.statistic_series``) when the run carries one; else, for a run without one (cut by
+    ``stop_after`` or ``stop_at``, or run with ``statistic=False``), its per-session excess return (attribution
+    return minus cash return), dated at the session closes as ``statistic_series`` dates it."""
+    stat = getattr(res, "statistic", None)
+    if stat is not None:
+        return stat
+    eq = res.equity
+    if eq is None or not len(eq):
+        return _ExcessSeries(NO_HYPOTHESIS_QUANTITY, "session", (), np.zeros(0))
+    values = eq["attribution_return"].to_numpy(dtype=float) - eq["cash_return"].to_numpy(dtype=float)
+    cal = res.result_inputs.get("calendar")
+    dates = tuple(cal.close_utc(s) for s in eq["session"]) if cal is not None else tuple(eq["session"])
+    return _ExcessSeries(NO_HYPOTHESIS_QUANTITY, "session", dates, values)
+
+
+# --- the ledger ---------------------------------------------------------------------------------------------
+
+
+def _hypothesis(sheet) -> LedgerHypothesis | None:
+    h = getattr(sheet, "hypothesis", None)
+    if h is None:
+        return None
+    b = h.benchmark
+    return LedgerHypothesis(
+        quantity=h.quantity,
+        benchmark=None if b is None else {"instrument": b.instrument, "entity": b.entity},
+        direction=h.direction,
+        threshold=float(h.threshold),
+    )
+
+
+def _currency(sheet) -> str:
+    return ",".join(sorted({c.currency for c in sheet.instruments.values()}))
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _key(d: Any) -> str:
+    """A series key: a date as its ISO date, an aware instant as its UTC ISO instant; a naive instant is
+    refused unless at midnight (then its date)."""
+    if isinstance(d, pd.Timestamp):
+        d = d.to_pydatetime()
+    elif isinstance(d, np.datetime64):
+        d = pd.Timestamp(d).to_pydatetime()
+    if isinstance(d, datetime):
+        if d.tzinfo is None:
+            if d.time() != datetime.min.time():
+                raise QuantLabError(
+                    "ledger_bad_series", f"a naive instant {d.isoformat()} in a series: give aware instants"
+                )
+            return d.date().isoformat()
+        return d.astimezone(UTC).isoformat()
+    if isinstance(d, date):
+        return d.isoformat()
+    raise QuantLabError(
+        "ledger_bad_series", f"a series key of type {type(d).__name__}: give dates or instants"
+    )
+
+
+def _series_frame(returns: pd.Series, statistic) -> pd.DataFrame:
+    """``date``, ``attribution_return``, ``statistic`` on the union of the two key sets."""
+    keys = [_key(d) for d in statistic.dates]
+    values = np.asarray(statistic.values, dtype=float)
+    if len(keys) != values.size:
+        raise QuantLabError("ledger_bad_series", "the statistic series has as many dates as values")
+    if len(set(keys)) != len(keys):
+        raise QuantLabError("ledger_bad_series", "the statistic series repeats a date")
+    st = pd.Series(values, index=pd.Index(keys, dtype=object), name="statistic")
+    r = pd.Series(np.asarray(returns, dtype=float), index=pd.Index([_key(d) for d in returns.index], dtype=object),
+                  name="attribution_return")  # fmt: skip
+    if r.index.has_duplicates:
+        raise QuantLabError("ledger_bad_series", "the attribution returns repeat a session")
+    df = pd.concat([r, st], axis=1)
+    df = df.loc[sorted(df.index)]
+    df.index.name = "date"
+    return df.reset_index()
+
+
+class SearchLedger:
+    """An append-only, locked, hash-chained search ledger in ``path`` (see the module docstring)."""
+
+    def __init__(self, path: str | Path | None = None, *, lock_timeout: float | None = None) -> None:
+        self.path = resolve_ledger(path)
+        self.lock_timeout = lock_timeout
+
+    def _append(self, payload: dict[str, Any], check=None) -> LedgerEntry:
+        with _locked(self.path, self.lock_timeout), _ledger_io():
+            lines = _read_lines(self.path)
+            p = self.path / ENTRIES_FILE
+            last = None
+            if lines.complete:
+                try:
+                    last = _parse(lines.complete[-1])
+                except (ValueError, TypeError, ValidationError):
+                    raise QuantLabError(
+                        "ledger_corrupt",
+                        "the ledger's last line is unreadable: run check_ledger on the ledger",
+                    ) from None
+            if lines.partial:
+                if _continues(lines.partial, last):
+                    raise QuantLabError(
+                        "ledger_partial_line_valid",
+                        "the ledger's last line is a whole entry without its newline, not an interrupted "
+                        "write: it is not removed; run check_ledger and restore the newline",
+                    )
+                aside = self.path / f"{PARTIAL_PREFIX}{_now():%Y%m%dT%H%M%S%f}-{uuid.uuid4().hex[:8]}"
+                with open(aside, "wb") as f:  # kept, not dropped: the evidence of the interrupted write
+                    f.write(lines.partial)
+                    f.flush()
+                    os.fsync(f.fileno())
+                with open(p, "r+b") as f:
+                    f.truncate(lines.size_complete)
+                    os.fsync(f.fileno())
+            if check is not None:
+                check(lines.complete)
+            e = LedgerEntry(
+                **payload, prev_hash=last.hash if last is not None else ledger_genesis(), at=_now()
+            )
+            e = e.model_copy(update={"hash": entry_hash(e)})
+            data = (_dumps(e.dump()) + "\n").encode("utf-8")
+            fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return e
+
+    def start(
+        self,
+        sheet,
+        *,
+        data_fingerprint: str,
+        model_code_version: dict,
+        kind_of_run: str = "run",
+        replay_sha256: str | None = None,
+        stop_after: int | None = None,
+        stop_at: datetime | None = None,
+        prepared: bool = False,
+    ) -> str:
+        """Record a run's start; returns its run id."""
+        from quant_lab.backtest.sheet import sheet_hash
+
+        run_id = f"{_now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:16]}"
+        self._append(
+            {
+                "kind": "start", "run_id": run_id, "sheet_id": sheet.id, "sheet_hash": sheet_hash(sheet),
+                "family": sheet.family, "hypothesis": _hypothesis(sheet), "currency": _currency(sheet),
+                "data_fingerprint": data_fingerprint,
+                "model_code_version": {str(k): (None if v is None else str(v)) for k, v in model_code_version.items()},
+                "kind_of_run": kind_of_run, "replay_sha256": replay_sha256,
+                "stop_after": None if stop_after is None else int(stop_after),
+                "stop_at": None if stop_at is None else stop_at.astimezone(UTC), "prepared": bool(prepared),
+            }
+        )  # fmt: skip
+        return run_id
+
+    def _open_run(self, run_id: str):
+        needle = json.dumps(run_id)
+
+        def check(lines: list[str]) -> None:  # a substring filter, then the parsed field decides
+            kinds = []
+            for x in lines:
+                if needle in x:
+                    d = json.loads(x)
+                    if d.get("run_id") == run_id:
+                        kinds.append(d.get("kind"))
+            if "start" not in kinds:
+                raise QuantLabError("ledger_unknown_run", f"no start entry for run {run_id!r} in the ledger")
+            if len(kinds) > 1:
+                raise QuantLabError("ledger_run_closed", f"run {run_id!r} is already completed or failed")
+
+        return check
+
+    def complete(self, run_id: str, *, returns: pd.Series, statistic) -> LedgerEntry:
+        """Store the run's attribution returns (indexed by session) and its statistic series (an object with
+        ``quantity``, ``frequency``, ``dates`` and ``values``, as ``StatisticSeries``; dates or aware
+        instants), then record the completion. The series file and its directory are synced first."""
+        df = _series_frame(returns, statistic)
+        rel = series_file_of(run_id)
+        target = self.path / rel
+        with _ledger_io():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".parquet.tmp")
+            df.to_parquet(tmp, index=False)
+            with open(tmp, "rb+") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            _fsync_dir(target.parent)
+            digest = _sha(target.read_bytes())
+        stat = df["statistic"].to_numpy(dtype=float)
+        m = sharpe_moments(stat)
+        finite = stat[np.isfinite(stat)]
+        est = float(finite.mean()) if finite.size else math.nan
+        return self._append(
+            {
+                "kind": "complete", "run_id": run_id, "series_file": rel, "series_sha256": digest,
+                "n": int(finite.size), "frequency": str(statistic.frequency), "quantity": str(statistic.quantity),
+                "sharpe": _finite_or_none(m.sr), "skew": _finite_or_none(m.skew), "kurt": _finite_or_none(m.kurt),
+                "estimate": _finite_or_none(est),
+            },
+            check=self._open_run(run_id),
+        )  # fmt: skip
+
+    def fail(self, run_id: str, error_code: str) -> LedgerEntry:
+        """Record that the run raised (``error_code``: the error's code, or its type name)."""
+        return self._append(
+            {"kind": "fail", "run_id": run_id, "error_code": str(error_code)}, check=self._open_run(run_id)
+        )
+
+    def entries(self) -> list[LedgerEntry]:
+        """Every complete entry, in order (a partial last line is ignored; ``[ledger_corrupt]`` on an
+        unreadable line before it). The chain is checked by ``check_ledger`` and ``effective_trials``."""
+        if not (self.path / ENTRIES_FILE).exists():
+            return []
+        with _locked(self.path, self.lock_timeout):
+            lines = _read_lines(self.path).complete
+        return _parse_all(lines)
+
+
+# --- the check ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LedgerCheck:
+    """``ok`` when the chain holds, every stored series matches its hash, no series file is orphaned, no
+    partial line is left and, when asked, the expected hash is in the chain (``expect_found``); ``detail``
+    names the first problems."""
+
+    ok: bool
+    chain: bool
+    series_hashes: bool
+    n_entries: int
+    first_at: datetime | None
+    detail: str | None = None
+    orphan_series: int = 0
+    expect_found: bool | None = None
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["first_at"] = None if self.first_at is None else self.first_at.isoformat()
+        return d
+
+
+def _chain_problems(entries: Sequence[LedgerEntry]) -> list[str]:
+    out, prev = [], ledger_genesis()
+    for i, e in enumerate(entries):
+        if e.hash != entry_hash(e):
+            out.append(f"line {i + 1}: hash does not match its content")
+        if prev is not None and e.prev_hash != prev:
+            out.append(f"line {i + 1}: prev_hash does not match the previous entry")
+        prev = e.hash
+    return out
+
+
+def check_ledger(path: str | Path | None = None, *, expect_hash: str | None = None) -> LedgerCheck:
+    """Check the ledger in ``path`` (resolved as ``resolve_ledger``): every line readable, each ``hash`` the
+    sha256 of its entry, each ``prev_hash`` the previous one's (the genesis first), completions and failures
+    after their run's start and at most one per run, every completed run's series file present with its
+    sha256, and no series file that no entry accounts for (``orphan_series``: a file whose run has no
+    completion and no open start, the trace of removed entries). ``expect_hash`` (a result's
+    ``prefix_hash``) must be an entry's hash: a full rewrite of the chain is found only this way. The lines
+    are read under the lock; the series files are hashed after it is released."""
+    root = resolve_ledger(path)
+    if not (root / ENTRIES_FILE).exists():
+        found = None if expect_hash is None else False
+        return LedgerCheck(found is not False, True, True, 0, None, None, 0, found)
+    with _locked(root):
+        lines = _read_lines(root)
+    problems: list[str] = []
+    chain, entries = True, []
+    prev: str | None = ledger_genesis()
+    for i, line in enumerate(lines.complete):
+        try:
+            e = _parse(line)
+        except (ValueError, TypeError, ValidationError) as ex:
+            chain = False
+            problems.append(f"line {i + 1} unreadable ({type(ex).__name__})")
+            prev = None
+            continue
+        if e.hash != entry_hash(e):
+            chain = False
+            problems.append(f"line {i + 1}: hash does not match its content")
+        if prev is not None and e.prev_hash != prev:
+            chain = False
+            problems.append(f"line {i + 1}: prev_hash does not match the previous entry")
+        prev = e.hash
+        entries.append(e)
+    started, closed = set(), set()
+    for e in entries:
+        if e.kind == "start":
+            if e.run_id in started:
+                chain = False
+                problems.append(f"run {e.run_id}: two start entries")
+            started.add(e.run_id)
+        elif e.run_id not in started or e.run_id in closed:
+            chain = False
+            problems.append(f"run {e.run_id}: a {e.kind} entry without an open start")
+        else:
+            closed.add(e.run_id)
+    series_ok = True
+    named = set()
+    for e in entries:
+        if e.kind != "complete":
+            continue
+        named.add(e.series_file)
+        f = root / e.series_file
+        if not f.is_file():
+            series_ok = False
+            problems.append(f"run {e.run_id}: series file missing")
+        elif _sha(f.read_bytes()) != e.series_sha256:
+            series_ok = False
+            problems.append(f"run {e.run_id}: series file does not match its sha256")
+    open_runs = started - closed
+    orphans = 0
+    sdir = root / SERIES_DIR
+    if sdir.is_dir():
+        for f in sorted(sdir.glob("*.parquet")):
+            rel = f"{SERIES_DIR}/{f.name}"
+            if rel not in named and f.stem not in open_runs:
+                orphans += 1
+                if orphans <= 3:
+                    problems.append(f"orphan series {rel}: no entry completes it (entries removed?)")
+    if lines.partial:
+        last = entries[-1] if entries else None
+        what = ("a whole entry without its newline (not an interrupted write; the next write refuses it)"
+                if _continues(lines.partial, last)
+                else "an interrupted write: ignored by readers, moved aside by the next write")  # fmt: skip
+        problems.append(f"a partial last line ({len(lines.partial)} bytes): {what}")
+    aside = sorted(x.name for x in root.glob(f"{PARTIAL_PREFIX}*"))
+    if aside:
+        problems.append(f"{len(aside)} interrupted write(s) kept aside ({aside[0]}...)")
+    found = None if expect_hash is None else any(e.hash == expect_hash for e in entries)
+    ok = chain and series_ok and not lines.partial and orphans == 0 and found is not False
+    if found is False:
+        problems.append("the expected hash is not in the chain (the ledger was rewritten or is another one)")
+    first = entries[0].at if entries else None
+    return LedgerCheck(
+        ok, chain, series_ok, len(entries), first, "; ".join(problems[:10]) or None, orphans, found
+    )
+
+
+# --- counts -------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SearchCounts:
+    """Runs (start entries) and variants (distinct ``variant_key``) in the whole ledger and in the sheet's
+    family (the whole ledger when the sheet names none, ``family`` None); ``killed_or_failed`` counts the
+    family's runs without a completion, runs still in flight when the entries were read included;
+    ``first_entry_at`` the ledger's first entry (both counts and the first date are printed)."""
+
+    ledger_runs: int
+    ledger_variants: int
+    family: str | None
+    family_runs: int
+    family_variants: int
+    killed_or_failed: int
+    first_entry_at: datetime | None
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["first_entry_at"] = None if self.first_entry_at is None else self.first_entry_at.isoformat()
+        return d
+
+
+def _family_starts(entries: Sequence[LedgerEntry], family: str | None) -> list[LedgerEntry]:
+    return [e for e in entries if e.kind == "start" and (family is None or e.family == family)]
+
+
+def search_counts(entries: Sequence[LedgerEntry], sheet) -> SearchCounts:
+    """The counts of ``entries`` (pass a run's ``ledger_prefix`` to bind them to the run)."""
+    starts = [e for e in entries if e.kind == "start"]
+    done = {e.run_id for e in entries if e.kind == "complete"}
+    family = getattr(sheet, "family", None)
+    fam = _family_starts(entries, family)
+    return SearchCounts(
+        ledger_runs=len(starts),
+        ledger_variants=len({variant_key(e) for e in starts}),
+        family=family,
+        family_runs=len(fam),
+        family_variants=len({variant_key(e) for e in fam}),
+        killed_or_failed=sum(1 for e in fam if e.run_id not in done),
+        first_entry_at=entries[0].at if entries else None,
+    )
+
+
+def ledger_prefix(entries: Sequence[LedgerEntry], run_id: str) -> list[LedgerEntry]:
+    """The entries up to and including ``run_id``'s completion entry (``[ledger_run_not_complete]`` when it
+    has none). Its last entry's ``hash`` is the run's ``ledger_prefix_hash``."""
+    for i, e in enumerate(entries):
+        if e.kind == "complete" and e.run_id == run_id:
+            return list(entries[: i + 1])
+    raise QuantLabError("ledger_run_not_complete", f"run {run_id!r} has no completion entry in the ledger")
+
+
+# --- effective trials ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TrialSet:
+    """The trials behind a run's correction, on its ledger prefix and within its family.
+
+    - ``n``: the variants (``variant_key``) of the family.
+    - ``n_comparable``: those comparable to the run (same quantity, benchmark, currency and frequency, from
+      their chained completion entry), the run's own included; ``trial_sharpe_var`` is the ddof = 1 variance
+      of their ``trial_var_n`` non-annualised statistic Sharpes (None below 2).
+    - ``rho_bar``: the mean correlation of the comparable statistic series over the ``pairs_used`` pairs with
+      at least ``COMMON_DATES_MIN`` common dates (0 without such a pair), clipped to [0, 1]
+      (``rho_clipped``); ``n_measured`` the variants in at least one such pair.
+    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured)``: a variant no pair measured counts as
+      independent; ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
+    - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
+      (independent) and ``no_series`` (no completion: killed, failed or in flight); ``series_missing`` and
+      ``series_hash`` mark comparable variants whose file could not enter ``rho_bar``."""
+
+    n: int
+    n_comparable: int
+    rho_bar: float
+    pairs_used: int
+    rho_clipped: bool
+    n_eff: float
+    n_eff_unreliable: bool
+    trial_sharpe_var: float | None
+    trial_var_n: int
+    n_measured: int = 0
+    not_comparable: dict[str, int] = field(default_factory=dict)
+    drives: str = "n_eff"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class RhoBar(NamedTuple):
+    rho_bar: float
+    pairs_used: int
+    clipped: bool
+    n_measured: int
+
+
+def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN) -> RhoBar:
+    """The mean pairwise-complete Pearson correlation of the columns of ``frame`` (dates x variants, NaN where
+    absent) over pairs with at least ``min_common`` common finite values and non-zero variance on them,
+    clipped to [0, 1]; 0 without such a pair. ``n_measured`` counts the columns in at least one such pair.
+    Computed with masked matrix products: common counts ``M'M``, pairwise sums ``X'M``, sums of squares
+    ``(X^2)'M`` and cross products ``X'X``."""
+    x = frame.to_numpy(dtype=float)
+    if x.ndim != 2 or x.shape[1] < 2:
+        return RhoBar(0.0, 0, False, 0)
+    mask = np.isfinite(x)
+    m = mask.astype(float)
+    cnt = m.sum(axis=0)
+    centre = np.where(cnt > 0, np.nansum(np.where(mask, x, 0.0), axis=0) / np.maximum(cnt, 1), 0.0)
+    x0 = np.where(mask, x - centre, 0.0)  # centred by column for precision; correlation is shift invariant
+    n = m.T @ m
+    s = x0.T @ m  # s[i, j] = sum of x_i over the dates i and j share
+    ss = (x0 * x0).T @ m
+    p = x0.T @ x0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mi = s / n
+        mj = s.T / n
+        cov = p / n - mi * mj
+        vi = ss / n - mi * mi
+        vj = ss.T / n - mj * mj
+        r = cov / np.sqrt(vi * vj)
+    iu = np.triu_indices(x.shape[1], k=1)
+    sel = (n[iu] >= min_common) & np.isfinite(r[iu]) & (vi[iu] > 0) & (vj[iu] > 0)
+    used = int(sel.sum())
+    if used == 0:
+        return RhoBar(0.0, 0, False, 0)
+    measured = int(np.unique(np.concatenate([iu[0][sel], iu[1][sel]])).size)
+    raw = float(np.clip(r[iu][sel], -1.0, 1.0).mean())
+    clipped = raw < 0.0 or raw > 1.0
+    return RhoBar(min(1.0, max(0.0, raw)), used, clipped, measured)
+
+
+def _grid(cols: dict[str, tuple[np.ndarray, np.ndarray]]) -> pd.DataFrame:
+    """Keys x variants on the union key grid, NaN where a variant has no value."""
+    if not cols:
+        return pd.DataFrame()
+    codes, uniq = pd.factorize(np.concatenate([k for k, _ in cols.values()]))
+    x = np.full((len(uniq), len(cols)), np.nan)
+    at = 0
+    for j, (k, v) in enumerate(cols.values()):
+        x[codes[at : at + k.size], j] = v
+        at += k.size
+    return pd.DataFrame(x, columns=list(cols))
+
+
+def _benchmark(start: LedgerEntry):
+    b = start.hypothesis.benchmark if start.hypothesis is not None else None
+    return None if b is None else (b["instrument"], b["entity"])
+
+
+def effective_trials(
+    entries: Sequence[LedgerEntry], sheet, *, current_run_id: str, path: str | Path | None = None
+) -> TrialSet:
+    """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)``, within the
+    sheet's family. The prefix's hash chain is verified first (``[ledger_chain_broken]``). Each variant is
+    its latest completed uncut run in the prefix (its latest cut run only when it has no uncut one); a variant
+    without a completion counts as independent. ``path`` is the ledger holding the series files."""
+    from quant_lab.backtest.sheet import sheet_hash
+
+    root = resolve_ledger(path)
+    prefix = ledger_prefix(entries, current_run_id)
+    broken = _chain_problems(prefix)
+    if broken:
+        raise QuantLabError(
+            "ledger_chain_broken", f"the ledger's hash chain is broken ({broken[0]}): run check_ledger on it"
+        )
+    starts = {e.run_id: e for e in prefix if e.kind == "start"}
+    cur_start = starts.get(current_run_id)
+    if cur_start is None:
+        raise QuantLabError("ledger_unknown_run", f"no start entry for run {current_run_id!r} in the ledger")
+    if cur_start.sheet_hash != sheet_hash(sheet):
+        raise QuantLabError(
+            "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
+        )
+    cur_c = prefix[-1]
+    family = getattr(sheet, "family", None)
+    order: list[tuple] = []
+    fam_ids = set()
+    for s in _family_starts(prefix, family):
+        fam_ids.add(s.run_id)
+        if variant_key(s) not in order:
+            order.append(variant_key(s))
+    latest: dict[tuple, LedgerEntry] = {}  # variant -> its latest completion, uncut runs first
+    for e in prefix:
+        if e.kind == "complete" and e.run_id in fam_ids:
+            k = variant_key(starts[e.run_id])
+            held = latest.get(k)
+            if held is None or not starts[e.run_id].cut or starts[held.run_id].cut:
+                latest[k] = e
+    key = (cur_c.quantity, _benchmark(cur_start), cur_start.currency, cur_c.frequency)
+    reasons: dict[str, int] = {}
+    comparable: list[LedgerEntry] = []
+    cols: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for v in order:
+        c = latest.get(v)
+        if c is None:
+            reasons["no_series"] = reasons.get("no_series", 0) + 1
+            continue
+        s = starts[c.run_id]
+        k = (c.quantity, _benchmark(s), s.currency, c.frequency)
+        why = next((name for name, a, b in zip(("quantity", "benchmark", "currency", "frequency"), k, key,
+                                                strict=True) if a != b), None)  # fmt: skip
+        if why is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+            continue
+        comparable.append(c)  # its Sharpe is in the chained entry: it enters V whatever its file
+        f = root / c.series_file
+        if not f.is_file():
+            reasons["series_missing"] = reasons.get("series_missing", 0) + 1
+            continue
+        raw = f.read_bytes()
+        if _sha(raw) != c.series_sha256:
+            reasons["series_hash"] = reasons.get("series_hash", 0) + 1
+            continue
+        df = pd.read_parquet(
+            io.BytesIO(raw), columns=["date", "statistic"]
+        )  # the bytes whose hash was checked
+        cols[c.run_id] = (df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float))
+    n, n_c = len(order), len(comparable)
+    rb = rho_bar_matrix(_grid(cols)) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
+    t_obs = int(cur_c.n)
+    if rb.n_measured >= 2:
+        with warnings.catch_warnings():  # the flag carries the warning
+            warnings.simplefilter("ignore")
+            n_eff = effective_n(rb.rho_bar, rb.n_measured, T=max(t_obs, 1)) + (n - rb.n_measured)
+    else:
+        n_eff = float(n)
+    sharpes = [c.sharpe for c in comparable if c.sharpe is not None]
+    var = float(np.var(sharpes, ddof=1)) if len(sharpes) >= 2 else None
+    return TrialSet(
+        n=n, n_comparable=n_c, rho_bar=rb.rho_bar, pairs_used=rb.pairs_used, rho_clipped=rb.clipped,
+        n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
+        n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())),
+    )  # fmt: skip

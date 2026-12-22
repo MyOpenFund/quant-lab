@@ -1,8 +1,8 @@
 # Backtest engine
 
 The decision-date engine of `quant_lab.backtest`: the strategy sheet, the clocks, marks and fills, the ledger,
-the input services, the journal and its checks, the look-ahead test, the result and the run directory, the
-command line, and the parameters register.
+the input services, the journal and its checks, the look-ahead test, the benchmark run, the result and the run
+directory, the search ledger, the command line, and the parameters register.
 
 ## The strategy sheet
 
@@ -15,7 +15,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 |---|---|
 | top level | `schema`, `id`, `label`, `question`, `family`, `seed` (0), `description` |
 | `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
-| `sources` | the phase 1 source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
+| `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
 | `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
 | `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0) |
@@ -23,12 +23,17 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `"16:00"`, `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`) |
-| `hypothesis` | `quantity`, `benchmark`, `direction`, `threshold`, `metric` (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines`, `nulls`, `lookahead_check` (`on`), `lookahead_cuts` (3) |
+| `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3) |
+
+`random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
+or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
+`random_text_draws` on a model that reads no text parses; `backtest validate` warns about it.
 
 `sheet_hash` identifies the variant: the canonical JSON of the sheet with its defaults filled, without `label`,
 `description` and the sources' `config` (a host path never identifies a variant; the data fingerprint
-identifies the data). `booking_hash` covers the blocks that decide the booked event stream (period, sources,
+identifies the data). It covers `hypothesis` and `evaluation`, so an edit of the null draws or the baselines
+alone is a new variant. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
 
 ## Clocks
@@ -297,10 +302,10 @@ decision `t_d`, for each member:
 - **Combine.** `latest` (default) scores the item. `mean_window` (needs `window_days`) scores the mean of the
   non-NaN values of the documents known in `(t_d - window_days, t_d]`; none, or all NaN, gives NaN.
 - **Evaluation clock.** Each value is the measure in `view.at(eval_at)`: the document's `known_at`
-  (`evaluate_at: document`, the default) or `t_d` (`decision`). The phase 1 measure contract (a value depends
+  (`evaluate_at: document`, the default) or `t_d` (`decision`). The core's measure contract (a value depends
   only on what was known at its item's clock) makes the two equal; `check_model` checks it for any model whose
   params have `evaluate_at` (the predictions, the ex-post disclosures and the refusals, with and without
-  `strict_encoder`), and the tests check it for every phase 1 measure on the panel example. With `document`,
+  `strict_encoder`), and the tests check it for every core measure on the panel example. With `document`,
   each document is computed once per run. At the decision clock, the encoder is held to the document's clock:
   an encoder whose cutoff is on or after the date of the item's `known_at` is disclosed (refused under
   `strict_encoder`) as at the document clock.
@@ -417,6 +422,431 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
   entities x weekly decisions, the default test (cuts 171, 440, 781 of 992) takes about 200 s, after
   a run of about 45 s.
 
+## The benchmark
+
+`alpha`, `active_return` and the correlation to the benchmark read the benchmark's returns from an engine run
+of the benchmark itself (`benchmark_run(sheet, catalog, real=None)`), so the benchmark is booked as the
+strategy is: first release (a late print or a correction is booked when it becomes known, never back-filled),
+the sheet's cash and the same fills. The benchmark is `hypothesis.benchmark`, else `evaluation.benchmark`
+(`[benchmark_missing]` without either). `benchmark_sheet(sheet, catalog=None)` derives the run's sheet:
+
+- its instrument class alone, restricted to the benchmark entity (`entities: [<benchmark>]`), at `cost_bp: 0`;
+  the strategy's other classes and names are not read, and the benchmark need not be in the strategy's universe;
+- a static universe of that entity, `selected_at` midnight of `period.start` on the schedule's calendar, and
+  `min_size` 1. With `catalog`, a benchmark whose first price known at `period.as_of` is later is selected at
+  that price instead, and the engine discloses `survivorship_static`; `benchmark_run` runs this sheet, which is
+  its `result_inputs["sheet"]`;
+- the `constant` model and the `score` rule, long only at gross 1, so each decision sizes a weight of 1 at the
+  decision's level. The order fills at the next close, so between decisions the weight drifts from 1 by the
+  move from the decision to the fill, and a negative cash balance pays the financing spread: the series is close
+  to buy-and-hold, not equal (within 10 bp a session and 20 bp over a run at 1 % daily volatility in the tests);
+- no hypothesis and no look-ahead test; period, sources, schedule, cash, execution, seed and the delisting
+  policy are the sheet's own.
+
+Refusals:
+
+- `[benchmark_absent]`: the benchmark entity has no price row (close, level or return) known at `period.as_of`,
+  or its class lists `entities` without it. A complete run checks this (and `[benchmark_missing]`) before its
+  start entry, so a typo costs no ledger trial; the refusals below need the benchmark's run.
+- `[benchmark_delisted]`: the run booked a delisting. The stale check runs at each close on the marks booked by
+  then, so the length of gap that delists depends on when prints become known: at least `stale_sessions`
+  sessions strictly between the newest booked print and a close. With prints known at their close and the
+  default 5, six missing prints in a row while held; with prints known after their close (before the next
+  one), five.
+- `[benchmark_never_held]`: no order filled in the period (for example, every benchmark row is dated after
+  `period.end`).
+- `[benchmark_return_gap]`: a `return` class benchmark with a stale session (below). The next return carries only
+  its own session, so a return never received is a move lost and the total return would be wrong. A late
+  return booked for that session counts as received.
+
+`benchmark_session_flags(res)` gives the sessions behind the counters (`BenchmarkSessions`):
+
+- `stale`: the sessions of the period after the benchmark's first booked print never booked as a print of
+  their own (a gap, or a print first released after the next one), or for a `return` class by a late return.
+  Counted in `counters["benchmark_stale_sessions"]` and disclosed (`benchmark_stale_sessions`) when there are
+  any: there the benchmark earns 0;
+- `catch_up`: for a `price` or `index` class, the booked session right after stale sessions, whose growth
+  carries their move;
+- `first_fill`: the session of the first fill;
+- `uninvested`: the period's sessions up to and including the first fill, counted in
+  `counters["benchmark_uninvested_sessions"]`. When they run past the first session an order of decision 0 can
+  fill at (a benchmark first priced later, or an order cancelled stale), the run discloses
+  `benchmark_held_late`.
+
+With `real` (the strategy run it serves), a run of another sheet or a partial run (cut before
+`period.as_of`) is `[bad_option]` and a run on other data `[data_mismatch]`, both checked before the benchmark
+runs. The benchmark run is an internal rerun: it writes nothing and runs no look-ahead test. On the performance
+world (20 years, weekly, a 500-name price series holding the benchmark) it takes about 7 s.
+
+## The registered statistic
+
+A complete top-level run (no `stop_after`, no `stop_at`) carries, after its look-ahead test, the series whose
+mean is its registered quantity (`BacktestResult.statistic`, a `StatisticSeries`) and, when the sheet declares a
+benchmark, the benchmark run (`BacktestResult.benchmark`). `RunOptions(statistic=False)` skips both; the
+benchmark run and every other internal rerun pass it. The series and its analytic inference
+(`registered_inference`) are described in [INFERENCE.md](INFERENCE.md#the-registered-statistic-of-a-backtest);
+what follows is how they read the run.
+
+- **Dates** are aware UTC instants: a session's close for session series (excess return, alpha, active
+  return), a decision's instant for decision series (rank IC, the one-entity series). A date labels the
+  observation; it is not when the value became known (an IC dated t_d needs the returns up to the next fill).
+- **Booked entity returns** (`booked_entity_returns(real, calendar=None)`): for each session of the run and
+  each entity of its event stream, the product of the growths the run booked for the entity and placed on that
+  session, minus 1, NaN where nothing is booked. They are the run's first-release growths, placed as the
+  attribution curve places their P&L: a mark's growth on its session, a mark correction on the corrected mark's
+  session, a late action or a late return on its own session as the factor `1 + delta / (L(b) / L(a))` of its
+  segment (the ledger's level adjustment). A revision of an older session or a late first print is never
+  booked, so never used. The factors are booked whether or not the run held the entity [OURS]; the delisting
+  return is not a growth and is applied by the next-period returns.
+- **Next-period returns** (`next_period_returns(real, calendar=None)`): decision d's orders fill at the close of
+  its first tradable session `f_d`, after that session's growth, so its holding earns the sessions in
+  `(f_d, f_{d+1}]`; the last decision runs to the run's last session. Compounded booked entity returns, NaN when
+  nothing is booked in the window. [OURS] rules:
+  - a name's window starts at its first print on or after `f_d`, as a fill does: a mark's growth from a session
+    before `f_d` (a name stale at the fill, whose catch-up print carries a move from before it) is left out
+    (`return_spans_fill`);
+  - a name the delisting policy delists for good (its `stale_sessions` rule, whether held or not, with prints
+    never resuming) takes the policy's long delisting return (−30 % by default) once, as the strategy books it:
+    in the window whose interval holds the delisting close, compounded with what was booked there
+    (`ic_delisted_names`, disclosed as `ic_delisting_return`). An earlier window in which its prints stop keeps
+    its booked growths (a full window, not partial); a later decision that still scores it has no return
+    (`ic_after_delisting`);
+  - a name whose prints stop in the window with no delisting in the run has no return there
+    (`ic_partial_window`).
+  - a halt that resumes is not a delisting: the window keeps what was booked before the halt, and the catch-up
+    growth, which spans the next fill, is left out of the next window.
+- **Benchmark pairing.** Alpha, active return and `benchmark_risk` read the strategy and the benchmark run on
+  their common sessions. The benchmark's uninvested sessions (up to and including its first fill) are dropped
+  (`benchmark_uninvested`). Its stale sessions (no booked print: it earned 0) are not observations of their
+  own (`benchmark_missing`): they are merged into the catch-up session after them, whose growth carries their
+  move, and the strategy's return is compounded over the same sessions, so both sides cover the same stretch
+  [OURS; dropping the stale sessions alone would pair a multi-session benchmark move with a one-session
+  strategy return]. Stale sessions at the end, with no catch-up, are dropped. `meta["benchmark_merged_sessions"]`
+  counts the merged sessions. A merged observation covers several sessions: the series has fewer observations
+  than sessions, and they are not of equal length, which the EWC t treats as ordinary observations.
+
+## Nulls
+
+`run_null(sheet, catalog, real, *, kind, draws=None, workers=1, progress=None, checkpoint=None, out_dir=None,
+shared_cache=None, lock_held=False)` (`shared_cache` a serial random-text test hook) builds the null distribution of the registered statistic (`quant_lab.backtest.nulls`). This version runs the
+relabelling null (`kind="relabel"`, `draws` draws, from the real run's cached predictions), the time shift
+(`kind="time_shift"`, every offset enumerated, `draws` left unset, from the cached predictions) and the random-text
+leg (`kind="random_text"`, predictions recomputed on random text).
+
+**The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
+as a set, and a map drawn once per draw and applied afresh at each decision (stateless) reassigns them. Draw `b`
+uses the generator `default_rng([seed, RELABEL_STREAM, b])` over the sorted ids of every entity with a finite
+real score at some decision. At each decision the scored set S_d holds the names with a finite real score; a
+receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same map;
+`meta` is kept). `RELABEL_MAP` picks the map:
+
+- **`first_return`** (the default): the generator's permutation π_b contracted to S_d. A scored receiver r's
+  donor is its first return π_b^k(r), the smallest k ≥ 1 with π_b^k(r) in S_d: the next scored name along its
+  cycle. The map is uniform on the permutations of S_d (one name on average is its own donor, as under any
+  uniform permutation) and is π_b itself where every name is scored;
+- **`circular`**: π_b read as a circular order, a scored receiver's donor the next scored name after it. A single
+  cycle through S_d, so no name is its own donor; like any derangement, its mean leans against the observed
+  value (the expected null IC is about −1/(|S_d| − 1) of the observed one).
+
+Each decision's map is a bijection of S_d onto itself, so its null scores are a permutation of its real scores
+with the real NaN mask (a property test). Under `first_return` a receiver keeps its donor while both stay scored
+and no name between them on the cycle returns; a receiver whose image leaves takes the next scored name of the
+cycle and keeps it while both stay scored. Measured persistence on a coverage-0.8 calibration world (30 names, 5
+years, 20 draws): a receiver scored at two consecutive decisions keeps its donor 68 % of the time (`circular`
+67 %), 84 % when its earlier donor is still scored (`circular` 83 %); the real run keeps every name's own score
+path (100 %).
+
+An earlier revision (`permutation`) took π_b(r) where it was scored and matched the remaining receivers, in id
+order, to the remaining donors by a second priority. It passed the IC calibration (below) but reassigned the
+patched receivers at almost every decision on a world whose NaNs move every date, which lowers persistence and
+raises the null's turnover on the net path (0.63 one-way a decision against 0.41 for the real run). Checkpoint
+heads bind the map's name, so a checkpoint of that revision is refused.
+
+**Why not the specification's map** [OURS, pending a ruling; the first implementation followed it]. The specification's map is stateful: a donor map
+kept across decisions, where each receiver without a donor takes the free donor of highest priority. That map
+drifts toward the identity. A name that enters or returns is both the receiver without a donor and a free
+donor; when it is the only one, it becomes its own donor, and self-donor pairs outlive the others and
+accumulate (97 % of the names their own donor by the last decision at coverage 0.99; 13.6 % on average on the
+calibration worlds, against 4.2 % for a uniform map). The null then shares part of the real assignment: the
+mean null t followed the observed t (slope +0.119 across worlds), the size fell to 3.5 % on the 1,000 IC worlds (the table below; an
+independent estimate implied about 3.1 %) and the power at coverage 0.99 to 0.46 (0.92 for a correct null).
+Both stateless maps have no state to drift, so the rules the stateful map needed (deleting the entry of a receiver that leaves the scored set, so that the map stays a
+bijection after a return; a skipped decision leaving the map unchanged) have no object and are gone.
+
+A decision the real run skipped replays `Prediction({})` [OURS]. A decision with
+zero or one scored name is the identity there (`relabel_identity_decisions` counts them); a null where every
+decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one entity, is refused
+(`[null_identity]`). For the `threshold` and `score` rules, which also time the market, the report discloses
+`timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
+timing.
+
+**A non-zero threshold (an open question).** Every leg compares the registered t, taken on
+`estimate − threshold`, with the same t on draws that carry no effect at all: the null leg tests against 0, not
+against the threshold. Nothing is refused; every leg's report discloses `null_tests_zero_not_threshold` with the
+threshold. Testing against the threshold would need draws that carry the threshold's effect.
+
+**Refusals and the run lock.** A relabelling that is the identity (one entity, or every decision with fewer than
+`RELABEL_MIN_SCORED` scored names) returns a refused report (`status="refused"`, disclosure `null_identity`), as a
+random-text leg whose draws equal the real run does. With `out_dir`, `run_null` holds the run directory's lock
+(`jobs.run_lock`) while it writes there; a caller already holding it (a run writing its directory) passes
+`lock_held=True`, since the lock is not re-entrant; that flag is taken on trust, not checked. A `checkpoint`
+given without `out_dir` takes no lock (two legs on one checkpoint file are the caller's to prevent). Pool
+workers forked while the lock is held do not keep it (the child closes its copy of the descriptor), and a worker
+whose parent dies exits within about `WORKER_ORPHAN_POLL` (0.5 s), so a resume after a killed run is not
+`[run_in_progress]`. After a leg's own failed or killed status (its phase,
+`failed` or `running`), a rerun ends with `completed`/`done` rather than writing that stale status back.
+
+**The time shift** tests the timing of the scores against the returns: each name's score path is
+shifted circularly by an offset o (in decisions) while the returns stay where they are. The null score of entity
+e at decision d is its real score at decision (d − o) mod T_d, kept for the names of d's universe; a name absent
+or unscored at the source decision gets NaN, so the NaN mask moves with the scores (`shift_mask_differs` counts
+the offsets whose mask is not the real one, and `shift_nan_cells` the cells with a finite real score that get a
+NaN shifted one, over all offsets, with their share in the report's `details`). Expected returns and
+uncertainties move with the scores.
+
+- **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `TIME_SHIFT_MARGIN_SESSIONS` (20,
+  spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
+  g = max(1, ⌈g_sessions / sessions_per_decision⌉) + `TIME_SHIFT_EXTRA_PERIODS` decisions. The extra decision
+  period is [OURS] and conservative: the registered statistic pairs a decision's score with the return of the
+  period after it, from the fill after the decision to the next fill, so the gap also covers that window, fill
+  lag included. Monthly decisions with lookback and horizon 0 show why: ⌈20 / 21⌉ = 1, and with g = 1 the nearest
+  wrapped offset (T_d − 1) gives decision k the score of decision k + 1, made inside k's return window (before
+  the fill that ends it) at every decision; with g = 2 never (a unit test). Momentum with lookback 126 on weekly
+  decisions gives ⌈146 / 5⌉ + 1 = 31.
+- **The offsets**: every o in [g, T_d − g] (`shift_offsets`), each a draw labelled `offset:<o>`. With
+  n_independent = ⌊T_d / g⌋ below `TIME_SHIFT_MIN_INDEPENDENT` (20, spec), or fewer offsets than that, the leg
+  is `not_enough_data` and runs nothing; fewer than 20 offsets with a finite t also give `not_enough_data`
+  (`shift_too_few_finite`), with no p.
+- **The scored span** [OURS]: T_d counts the decisions from the first with a finite score to the last; the
+  decisions outside it (a model's warm-up, or skips at the end) keep their real predictions and are not shifted
+  (`shift_span` counts them). Shifting a warm-up of NaN scores into the middle would break every one-entity
+  score path into two pieces (no Amihud-Hurvich t) and move a block of cash into the middle of a strategy.
+- A decision the real run skipped replays `Prediction({})`; a skipped source decision gives NaN scores.
+- **The p** is the enumeration's (1 + #{s_o at least as extreme}) / (1 + |O|) in the registered tail, with no
+  Monte Carlo SE (`mc_se` None); offsets without a t are left out (`null_draws_nan`). The test assumes the joint
+  process of scores and returns is stationary (`stationarity_assumed`, always disclosed).
+- **Statistic**: `signal_link` needs no rerun, on one entity or many. On one entity each offset recomputes the
+  Amihud–Hurvich t (`registered_inference`'s leg) on the shifted score path and the real run's next-period
+  returns; on several entities, the rank IC t of the shifted scores (a name whose null score is NaN leaves that
+  decision's IC, and the returns' ranks are recomputed on the names left). A strategy-return quantity reruns
+  every offset (replay + prepared, as the relabelling's draws), gross and net.
+
+The `auto` choice between the two nulls (relabelling on a median universe of 10 names or more, the
+time shift below) belongs to the evaluation; `run_null` runs the kind it is given.
+
+**The runner.** The statistic is the registered HAR t (`NULL_STATISTIC = "t"` [OURS]), not the raw estimate:
+null runs have other volatilities and turnovers, and the t is closer to pivotal; each draw stores the estimate
+beside it. The observed value is `registered_inference` on the real run's statistic series.
+
+- A strategy-return quantity (`excess_return`, `alpha`, `active_return`) reruns construction and accounting per
+  draw: the null predictions replay through the real run's `PreparedRun` (`RunOptions(replay=..., prepared=
+  real.prepared)`), as an internal run (`ledger=False`, `statistic=False`, `lookahead=False`, no `out_dir`,
+  no input services, so a fresh measure cache that never holds the real run's values). The alpha and active
+  return draws pair with the real run's benchmark run. Nothing is written and the real result is not changed.
+- `signal_link` needs no rerun: the rank IC depends only on the scores and the real run's next-period returns
+  (the names entering each decision's IC are selected as `statistic_series` selects them, by name only, so the
+  null keeps them). A draw is a relabelling plus one Spearman per decision; the draws are computed in batches of
+  `IC_BATCH` (50) on name indices, each draw's value independent of its batch (a test).
+- **Gross under the null** (`gross_returns`) is the net attribution return plus that session's trading costs
+  over the previous attribution equity [OURS]: the net path's gross return, not a zero-cost rerun, which would
+  double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). `p_gross` compares
+  the gross observed t with the gross draws; the real and the mean null turnovers (one-way, per decision) are
+  reported beside them. Reassignments change the turnover under the null, and costs lower a net t: a null that
+  turns over more than the real run sits below the observed t on net returns, which makes its net p
+  anti-conservative for `greater` and conservative for `less`; a null that turns over less flips both.
+  `two_sided` tests the uncentred |t|, so its side follows the null's centre (its mean net t): the shift is
+  anti-conservative when it moves the null toward 0 (more turnover and a centre above 0, as a long-only sheet
+  whose null draws still earn the market, or less turnover and a centre below 0), and an unknown centre counts
+  as anti-conservative. A turnover gap within `NET_TURNOVER_RTOL` (1 %) is not disclosed. The report discloses the side that applies to the registered
+  direction, with both turnovers: `null_net_anticonservative` (the net p is not to be trusted, pending a ruling
+  on the fallback to gross; `combined_null_p` gives NaN for such a leg) or `null_net_conservative` (the net p
+  loses power, not size). Measured on the calibration worlds (null 0.552 against real 0.408): 9.50 % for
+  `greater` at a nominal 5 %, 2.25 % for `less` and two-sided (zero-drift worlds, null centred below 0).
+- A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
+  per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
+- `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
+  tail (`greater`: positive, `less`: negative, `two_sided`: absolute values), with its Monte Carlo SE; draws
+  without a t are left out (`null_draws_nan`). An observed statistic without a t runs no draw
+  (`not_enough_data`).
+- **Workers.** `workers > 1` runs the draws in a `ProcessPoolExecutor`: fork on Linux only, spawn elsewhere
+  (`NULL_START_METHOD` [OURS]: macOS defaults to spawn, and fork there is unsafe with threads). The payload
+  (sheet, catalog, `PreparedRun`, predictions, benchmark run) goes to each worker once, through its
+  initializer (under spawn, one pickle of the `PreparedRun` per worker), and BLAS is limited to one thread per
+  worker. Fork from a parent that runs threads (a test runner, BLAS pools) is what Python warns about: a child
+  inherits locks held by other threads and could deadlock on them; the workers take no lock the parent's threads
+  hold during a draw, and spawn (`NULL_START_METHOD`) is the remedy where that cannot be assumed. Draws are seeded
+  by their index and returned in order: the report does not depend on `workers` (a
+  test). The library default is 1.
+- **Status.** With `out_dir`, the time shift writes the status phase `time_shift` (`running`, done/total) as
+  offsets finish and writes back the earlier status at the end, as the random-text leg does; an offset that
+  raises writes `failed`. Its checkpoint head carries the model code version, and a torn last line is healed.
+- **Checkpoint.** `checkpoint` (a file) keeps a head (`quant-lab/backtest-null-checkpoint/v1`, distinct from the study
+  runner's `quant-lab/null-checkpoint/v1`: sheet hash, data
+  fingerprint, model code version, the real predictions' hash (`search.replay_hash`), kind, statistic, the
+  observed value, for the relabelling its map, the null's own revision `NULL_REVISION` [OURS: bumped on any
+  change to what a draw computes] and numpy's version, whose generator draws the permutations) and one
+  `quant-lab/null-draw/v1` line per finished draw; a rerun on the same head reuses its draws. For every kind, an
+  unreadable or other head, bytes that are not UTF-8, a draw line without every field, a label that is not its
+  draw's (`relabel:<b>`, `offset:<o>`, `random-text:<b>`), an unreadable line before the last, and one draw
+  written twice with other values are `[bad_checkpoint]`, and the file is left as it is. Only once the whole
+  file is checked is a write cut by a kill healed: a torn last line (no newline), or an unreadable last line, is
+  cut off and its draw reruns.
+- **Tiny universes.** With n names scored at a decision (the median over the decisions with a scored name, so
+  skipped and warm-up decisions do not shrink it) there are n! maps of that
+  set ((n − 1)! circular orders). `null_p_floor(n, draws)` = 1/K + 1/(1 + draws) [OURS] approximates the smallest
+  p reachable: 1/(1 + draws) is the Monte Carlo floor, and 1/K is the chance that a draw repeats the most extreme
+  map, so on small sets the draws tie in clusters. `null_p_floor_above_level` is disclosed when it is not below
+  `NULL_LEVEL` (0.05): three names or fewer (four under `circular`; four names at 199 draws give 0.0467), or
+  fewer than 20 draws. It is an approximation, not a bound: the scored set changes across decisions, which adds
+  distinct null values.
+
+**The random-text leg** (the specification's random-text null) tests whether the text carries the signal: the predictions are recomputed
+with the text replaced by noise, as the study runner's random-text null does (`random_text_lookups`). It applies when the
+model reads text (`ModelInfo.inputs` include `documents` or `vectors`, `needs_random_text`) and
+`evaluation.nulls.random_text` is not `off`; otherwise `run_null(kind="random_text")` returns `status="not_run"`
+with `random_text_not_applicable` (or `random_text_off`). Its draw count is `random_text_draws`, else `draws`
+(the caller passes it).
+
+- **Draw b's inputs** (`random_text_inputs(sheet, catalog, b)`): `random_text_lookups(sheet.seed, b, dim=...,
+  vocabulary=...)`, the random unit vectors of the model's vector source's dimension (`None` without one) and
+  random tokens drawn from the unigram pool of the model's text sources (`text_source`, `vector_source`, at the
+  top of the model's parameters or in `measure_params`) at `period.as_of` (`stats.unigram_pool`,
+  factored out of the study runner unchanged). Text lengths are kept; the content is noise. The sources
+  are found from those parameter names only (the model's validated parameters; `ModelInfo` names no source): a
+  model that reads text and names neither is refused (`[random_text_no_source]`), a `vector_source` that is not
+  a vector source is `[bad_model_params]`, and text sources that hold no token give `[random_text_empty_pool]`
+  at the first random token a measure asks for.
+- **A void leg is refused.** After each draw the run's scores are compared with the real run's; a draw equal at
+  every decision (a model that reads the view directly, not through the input services) stops the leg with
+  `status="refused"`, p NaN and the disclosure `null_identity`. A leg that passes the check discloses
+  `random_text_draws_differ`.
+- **One variant per draw, a fresh cache.** The inputs carry the variant `random-text:<b>` and no cache, so each
+  draw's run makes a fresh `MeasureCache` and every key it stores names its variant: a draw never reads a real
+  value, and a real run never reads a draw's (a test shares one cache between a real run and two draws, poisons
+  the real values and checks the keys differ and no poisoned value reaches a draw).
+- **Booking reused.** A draw is `run_backtest(options=RunOptions(inputs=..., prepared=real.prepared,
+  lookahead=False, ledger=False, statistic=False))`: an internal run that books through the real run's
+  `PreparedRun` (equal to a fresh booking, a test). The statistic is the registered t, as for the relabelling;
+  a strategy-return quantity also gets the gross t and the turnover. The relabelling's identity refusals do not
+  apply (one entity is tested).
+- **Background job.** One draw costs about one text run, so `out_dir` (the run directory) keeps a checkpoint
+  at `nulls/random_text.jsonl` (the `quant-lab/backtest-null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
+  line per draw: draw, label, statistic, estimate, gross t, turnover, skips, `same_as_real`, seconds) and
+  writes the status phase `random_text` (`running`, done/total) as draws finish. The head carries the model's
+  code version (`model_code_version`), so a checkpoint written by other model code is `[bad_checkpoint]`, as is an
+  unreadable head; a torn last line (a write cut by a kill) is cut off before the next line is appended. A
+  resume reruns only the missing draws. When the leg ends (done or refused), the status found before it is
+  written back (`completed`/`done` when there was none) [OURS: the simpler of the two, the caller owns the run's
+  phases]; a draw that raises writes `failed` with the error (paths scrubbed), then the error is raised.
+- **Two legs** [OURS]: a text sheet has two null legs (relabelling or shift, and random text); the null leg
+  of the decision rule is the larger of the two p values, so both must pass (`combined_null_p`; a leg
+  `not_run` is left out, a leg refused or without data gives NaN, and so does a leg disclosing
+  `null_net_anticonservative`, pending a ruling on the fallback to gross).
+
+Cost (`tests/perf/test_text_speed.py`, 100 entities, 10 years of monthly documents, 470 weekly decisions,
+measured 2026-12-22 on a loaded 4-core machine): a draw takes 93-95 s against 99 s for the real text run (the
+measures dominate; the reused booking saves little), so 200 draws are about 80 minutes at 4 workers and the leg
+runs as a background job.
+
+Calibration (`tests/calibration/test_random_text_size.py`, opt-in, no reduced copy since a draw is a full text
+run): 150 uninformative text worlds (10 names, monthly documents drawn from one Zipf vocabulary with a permanent
+per-name length, factor returns with heterogeneous betas, weekly decisions over 2 years, the rank IC), 99 draws
+each (the attainable size is 4 %). Measured 2026-12-22 (seed 20261223): 4.7 % rejected at 5 %, every world
+tested, mean p 0.50, under the bound 7.5 % (4 % plus 2 Monte Carlo SE); the test also requires a rate of at least
+1 %, at least 90 % of the worlds tested and a mean p in [0.4, 0.6]. The world draws its text the way the null
+does (i.i.d. words from one vocabulary), so the real run is exchangeable with the draws: the calibration
+validates the leg's machinery, not its robustness to a per-name persistent vocabulary, which the relabelling leg
+covers through the max rule (both legs must pass).
+
+**Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
+weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
+takes 3.9 s serially; 200 draws took 227 s at 4 fork workers (1.14 s a draw), within the budget. The budget is
+stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 8.9 s at 1 worker (no rerun; 52 s
+before the draws were batched).
+
+The time shift reruns every offset for a strategy-return quantity. On a 5-entity copy of the perf world (20 years
+daily, weekly momentum, excess return; `test_time_shift_small_universe_budget`, bound 600 s at 4 workers [OURS],
+the spec's budget applied to the enumerated count), momentum with lookback 126 (measured with g = 30 before the
+extra decision period, 933 offsets on 992 decisions; with it, g = 31 and 931 offsets). Measured: a serial cost of
+about 1 CPU-s an offset (0.98–1.18 s); 860 s at 2 fork workers (0.92 s an offset) on a 4-core Linux machine
+shared with other jobs (load about 6). Extrapolated, about 250–300 s at 4 idle workers. **The 4-worker budget is
+unverified**: the test skips its assertion below 4 workers (`budget stated at 4 workers`), and the relabelling
+budget test does the same. A one-entity `signal_link` offset is one
+Amihud–Hurvich fit (about 0.5 ms): 260 offsets take about 0.13 s.
+
+**Calibration** (`tests/calibration/test_backtest_null_size.py`, 199 draws, size over all worlds with "not
+enough data" counted as no rejection). The worlds (`tests/null_world.py`) carry no effect but the structure a
+wrong null mistakes for one: a common factor, heterogeneous betas and persistent means, scores with a permanent
+per-entity component (AR 0.95 noise around it), a members universe with 10 % churn a year and 80 % coverage.
+With 199 draws, p < 0.05 means at most 8 draws at least as extreme, so an exact null rejects 9/200 = 4.5 %: the
+size band is 4.5 % ± 2 Monte Carlo SE for the number of worlds ([3.19 %, 5.81 %] at 1,000), a correction of a
+band centred at 5 %, not a widening. A null that shares part of the real assignment follows the observed
+t, so the tests also regress the mean null t on the observed t across worlds: |slope| ≤ max(3 SE, 0.01) (3 SE
+for a false alarm near 0.3 %, the floor so that a slope too small to matter does not fail a precise estimate; the
+full test also requires SE ≤ 0.01 / 3, so that the floor, not 3 SE, sets the bound, and at least 95 % of the
+worlds tested; the smoke checks |slope| ≤ 0.05, about 7 of its measured SEs, which still fails the stateful map's
++0.119 and the circular order's −0.07 on 20 names). Measured (2026-12-22, seed 20261222, 2 processes):
+
+| test | `first_return` (default) | `permutation` (earlier revision) | `circular` | the specification's stateful map | bound |
+|---|---|---|---|---|---|
+| IC size, 1,000 worlds (30 names, 5 years weekly) | 4.00 % | 4.30 % | 4.60 % | 3.5 % | [3.19 %, 5.81 %] |
+| slope of the mean null t on the observed t | −0.0019 (SE 0.0023) | −0.0045 (SE 0.0024) | −0.0466 (SE 0.0023) | +0.119 | ≤ max(3 SE, 0.01) |
+| power, coverage 0.99, planted IC about 0.05, 200 worlds | 95.0 % | 94.0 % | 95.5 % | 46 % (an independent estimate) | ≥ 80 % |
+| power, coverage 0.8, planted IC about 0.05, 60 worlds | 91.7 % | 95.0 % | 93.3 % | 88.3 % | > 70 % |
+| smoke size, 120 worlds (20 names, 3 years); slope | 2.5 %; −0.0000 (SE 0.0074) | 2.5 % | 3.3 % | 1.7 % | [1 %, 11 %] |
+
+The circular order fails the slope: a derangement's mean leans against the observed value (−1/(|S_d| − 1), about
+−0.04 with 24 scored names), so it is not the default. The per-date shuffle did not separate from the first map
+on these worlds (4.8 %, measured once with the stateful map): the studentised statistic and the small persistent
+part (a mean of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave too little to show; the
+world is not changed to force it. The negative control is a strict expected failure (an assertion that could
+not fail is gone; a pass would mean the worlds now separate the two nulls, and fails the run). So this world cannot detect a loss of
+persistence: a null that kept no persistence at all would pass the IC size here too, and the IC size says nothing
+on persistence; the persistence tests and the measured shares above are the evidence for it (a fast test pins
+them on a coverage-0.8 mask: about 2/3 and 5/6 on an infinite cycle, 0.8 × 5/6 and 0.8 / 0.96, a little more with
+short cycles).
+
+**Net excess return, 400 worlds** (10 bp, quantile 5 long-short; band [2.42 %, 6.58 %], the recentred 4.5 % ± 2 MC
+SE, rather than [2.8 %, 7.2 %] centred at 5 %). `first_return`: the registered (`greater`) tail rejects **9.50 %** (MC SE 1.5 %), outside the band; `less` 2.25 %,
+two-sided 2.25 %, every world tested; on gross returns 3.50 % (`greater`), 6.00 % (`less`), 4.75 % (two-sided). The
+null turns over 0.552 one-way a decision against 0.408 for the real run (mean null net t −1.81 against −1.44
+observed): less than the earlier revision, still anti-conservative on net. The earlier `permutation` revision:
+the registered (`greater`) tail rejects **14.75 %** (MC SE 1.8 %), far outside the band; the `less` tail 0.5 %,
+two-sided 0.5 %, every world tested. On gross returns the same draws reject 3.25 % (`greater`), 6.75 % (`less`)
+and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per decision against 0.408 for the
+real run; the mean null net t is −2.08 against −1.44 observed), so on net returns the null is anti-conservative,
+as the specification expects. The test is kept as a strict expected failure; comparing on gross returns with net
+beside it (the fallback to gross) is pending a ruling, and nothing switches silently. Under the null the gross
+rates are asymmetric (`permutation`: 6.75 % in the `less` tail, 3.25 % in `greater`; `first_return`: 6.00 % and
+3.50 %), which suggests that the gross statistic of the null's own path is not centred where the real run's is.
+That is weak evidence: at 400 worlds the Monte Carlo SE of a rate near 5 % is about 1.1 %, so the gaps (3.5 and
+2.5 points) are about 2.2 and 1.6 SE of a difference, treating the two tails as independent (`first_return`'s two rates are both
+inside the band, `permutation`'s 6.75 % just above it); it does not settle whether falling back to gross is sound.
+
+**Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
+measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
+scores, monthly decisions with lookback and horizon 0; the test sets g = 1 (`shift_gap` now gives 2 with the
+extra decision period) and every offset in [1, T] is a draw. The statistic is the Amihud–Hurvich t; both tails come from the same draws. "U" is the rate over all worlds (a world
+without an observed t, ρ̂ᶜ ≥ 1, counted as no rejection), "C" over the tested worlds.
+
+| Case (T = 260 unless said) | tested | shift `greater` U / C | shift `less` U / C | conjunction `greater` U / C | conjunction `less` U | bounds |
+|---|---|---|---|---|---|---|
+| no effect, corr 0, AR(0.99) score | 74.6 % | 4.0 / 5.4 % | 3.6 / 4.9 % | 2.4 / 3.2 % | 2.1 % | shift per tail U ≤ 6.5 %, C ≤ 8 % |
+| no effect, corr 0, random-walk score | 54.0 % | 2.6 / 4.8 % | 2.5 / 4.6 % | 1.4 / 2.6 % | 1.4 % | as above |
+| Stambaugh (ρ 0.99, corr −0.9) | 73.7 % | 6.1 / 8.3 % | 0.03 / 0.03 % | 4.7 / 6.3 % | 0.0 % | conjunction `greater` U ≤ 6.5 %, C ≤ 8.5 %; `less` U ≤ 6.5 %; shift `greater` C ≤ 13 % |
+| Stambaugh, T = 520 | 90.7 % | 6.5 / 7.2 % | 0.2 / 0.3 % | 4.8 / 5.3 % | 0.1 % | as above |
+
+On the Stambaugh fixture the Amihud–Hurvich test alone rejects 6.0 / 8.1 % (`greater`, U / C) at T = 260 and
+5.9 / 6.5 % at 520: the shift alone is oversized in the bias direction as much as the analytic test, and the
+conjunction of the two brings the rate back under 5 % over all worlds. Power, one entity, AR(0.9) score,
+corr −0.9, β planted at 2.8 × √((1 − ρ²)/T): the conjunction rejects 85.1 % at T = 260 and 88.9 % at 520 (shift
+alone 88.1 % and 91.0 %; bound > 50 %). The `slow` copy runs the same code on 400 worlds (power 200) with the
+bounds moved out by 3 Monte Carlo SE. The five-name cost-bearing calibration (threshold rule, 10 bp, excess
+return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested, g = 5 (the
+extra decision period included): net 5.5 %, gross 6.0 %, `less` tail 6.5 % (measured 2026-12-22; with g = 4,
+before the extra period, the same worlds gave 5.0 %, 6.0 % and 5.5 %). The one-entity cases set g = 1 themselves
+(`GAP` in the test).
+
 ## The result and the run directory
 
 Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
@@ -425,7 +855,9 @@ answers "indication, not a test". It is built on first access (a look-ahead reru
 run's fields and the positions booked at each close, and it builds the journal whose last hash it binds.
 
 - **Metrics** (`performance_metrics`) are computed on the attribution curve, whose return at session `s` is
-  `attribution_pnl[s] / E_attr(s - 1)` with `E_attr` before the first session the initial equity. The excess
+  `attribution_pnl[s] / E_attr(s - 1)` with `E_attr` before the first session the initial equity, and NaN when
+  `E_attr(s - 1)` is exactly zero [OURS: the division is undefined; a return off a negative equity keeps the
+  formula, an open question]. The excess
   return is the attribution return minus the cash return; without a cash rate it is the raw return, and the
   result discloses `excess_is_raw`. CAGR `(E_T/E_0)^(P/T) - 1` with `P` = 252; volatility `sd sqrt(P)`; Sharpe
   naive `mean(x)/sd(x) sqrt(P)` and Lo `mean(x)/sqrt(ewc_lrv(x - mean, ewc_nu(T))) sqrt(P)`; Sortino against 0;
@@ -468,8 +900,8 @@ run's fields and the positions booked at each close, and it builds the journal w
 `sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
 written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
 (`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead` (one step per rerun: three per tested
-decision, `lookahead.RERUNS_PER_CUT`), `writing`
-(one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
+decision, `lookahead.RERUNS_PER_CUT`), `random_text` (one step per random-text null draw, when `run_null`
+is given the run directory), `time_shift` (one step per offset, likewise), `writing` (one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
 (absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
 total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then
 `os.replace`, so a crash while writing leaves the previous status and no temporary file. No file names a host or
@@ -479,6 +911,99 @@ an absolute path.
 it takes 77-102 s over two measurements: the journal build 16-20 s, its check without data 10 s, the
 first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
 format is unchanged.
+
+## The search ledger
+
+Every top-level run is counted, so a correction knows how many variants were tried (`quant_lab.backtest.search`,
+schema `quant-lab/ledger/v1`).
+
+**Where.** `RunOptions.ledger` names the ledger directory; unset, `resolve_ledger` takes `QUANT_LAB_LEDGER`, then
+`~/.quant-lab/ledger/`. It is created on the first write. A run recorded in another directory than that shared
+one discloses `private_ledger`: the shared counts do not include it. `RunOptions(ledger=False)` records nothing
+and the run discloses `not_recorded`; the look-ahead reruns pass it, and so must every internal rerun (nulls,
+baselines, the benchmark run), since they read no new real result. The tests point `QUANT_LAB_LEDGER` at a
+fresh directory per test (`tests/conftest.py`; module- and session-scoped fixtures use one per session), so no
+test writes to the home directory and no test's runs change another's counts.
+
+**What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet` and `ledger.lock`.
+- A `start` entry is written before the run's first booking window: run id, sheet id and hash, `family`, the
+  hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
+  version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
+  `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
+  `stop_at` (a cut run) and `prepared`.
+- At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
+  statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
+  (`estimate`). The series file holds `date`, `attribution_return` (at the session closes, as session statistics are dated) and `statistic`, NaN where the
+  other has none; `date` is an ISO date, or an aware instant in UTC ISO form, so two decisions on one day are
+  two keys (a naive instant other than midnight is `[ledger_bad_series]`). The file and its directory are
+  synced before the entry is written. The statistic is the run's registered statistic series
+  (`res.statistic`, see [the registered statistic](#the-registered-statistic)); a run without one (cut by
+  `stop_after` or `stop_at`, or run with `statistic=False`) stores its per-session excess return at the session
+  closes, under quantity `excess_return`. Internal reruns (look-ahead, benchmark) pass `ledger=False` and
+  `statistic=False`: they record nothing and carry no statistic.
+- A run that raises writes a `fail` entry with the error's code (or its type name). A run killed between its
+  start and its end keeps its start alone; it still counts as a run and as an independent variant.
+- No entry names an absolute path or a host.
+
+**Integrity.**
+- Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
+  waiting at most 30 s while another process holds it (`[ledger_locked]`). Any other lock failure is
+  `[ledger_lock_unsupported]` at once. A ledger directory that cannot be created or written is
+  `[ledger_unwritable]` (point `QUANT_LAB_LEDGER` or `RunOptions(ledger=)` elsewhere, or pass `ledger=False`).
+  The ledger needs a filesystem whose locks work across every process that writes to it: a local disk. On NFS
+  mounted with `nolock`, locks are local to each client, so two hosts writing to one ledger are not serialised
+  and can break the chain; give each host its own ledger, or use a mount with working locks.
+- Entries are hash-chained as the journal is: `hash` is the sha256 of the entry's canonical JSON without
+  `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first). Deleting the ledger cannot be
+  prevented; editing an entry breaks the chain. A full rewrite (entries removed and every hash recomputed) is
+  caught only against a hash kept elsewhere: `check_ledger(path, expect_hash=<a result's prefix_hash>)`.
+- A crash inside a write leaves a partial last line: readers ignore it, `check_ledger` reports it, and the next
+  write moves it aside to `entries.partial-<instant>` before appending (the entry never completed, so its run
+  counts as killed). A last line that is a whole entry continuing the chain but lacks its newline is not a
+  crash; the next write refuses it (`[ledger_partial_line_valid]`) rather than delete it. An unreadable line
+  before the last is `[ledger_corrupt]`.
+- `check_ledger(path, expect_hash=None)` returns `ok`, `chain` (readable lines, hashes, links, completions and
+  failures after an open start, one start per run), `series_hashes` (every completed run's file present with
+  its sha256), `orphan_series` (series files that no entry accounts for: neither completed nor of a run still
+  open, the trace of removed entries), `expect_found`, `n_entries`, `first_at` and `detail`. It reads the lines
+  under the lock and hashes the series files after releasing it.
+
+**Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: sheet hash, data fingerprint,
+model code version and replay hash. A rerun of the same sheet on the same data and code adds a run, not a
+variant; the same sheet on other data, with changed model code, or replaying other predictions is another trial
+(a recorded replay also discloses `replayed_run_recorded`). The sheet hash covers `hypothesis` and
+`evaluation`, so an edit of the evaluation alone (null draws, baselines) makes a new variant: N can only grow.
+`search_counts` gives the runs and variants of the whole ledger and of the sheet's `family` (the whole ledger
+when the sheet names none; both counts are printed, so renaming hides nothing), the family's runs killed or
+failed (runs still in flight when the entries were read count there too), and the first entry's date.
+
+**The run's prefix.** `ledger_prefix(entries, run_id)` is the ledger up to and including the run's completion
+entry; every count and trial set of a run is computed on it, so its numbers do not move when later runs are
+recorded. A run started earlier and still running at that point counts there as killed. The completion entry's
+hash is `BacktestResult.ledger["prefix_hash"]`.
+
+**Effective trials.** `effective_trials(entries, sheet, current_run_id=, path=)` first verifies the prefix's hash
+chain (`[ledger_chain_broken]`). Within the family it takes, for each variant, its latest completed uncut run in
+the prefix (a cut run stands for its variant only when the variant has no uncut one); a variant without a
+completion counts as independent (`no_series`). A variant is comparable when the quantity of its stored series
+(no hypothesis: `excess_return`), its benchmark, currency and frequency, read from its chained completion entry,
+equal the run's; otherwise it counts as independent, by reason (`not_comparable`).
+- `trial_sharpe_var` is the ddof = 1 variance of every comparable variant's non-annualised statistic Sharpe,
+  read from its chained entry (None below 2): deleting series files does not shrink it.
+- ρ̄ is the mean pairwise-complete Pearson correlation of the comparable statistic series whose file checks
+  against its sha256 (else `series_missing` or `series_hash`), over pairs with at least `COMMON_DATES_MIN` (252)
+  common dates, 0 when no pair qualifies, clipped to [0, 1] after the mean (`rho_clipped`). It is one set of
+  masked matrix products on the dates × variants grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates on
+  4 cores the products take about 9 s and `effective_trials` about 19 s (chain check included), reading and checking the 5,000
+  series files included.
+- N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N the variants of the family and N_M (`n_measured`) those in at least
+  one qualifying pair: a variant no pair measured counts as independent and does not inherit ρ̄.
+  `n_eff_unreliable` when the comparable variants exceed the run's observation count.
+
+The correlation uses the statistic series, not the returns: two alpha variants that share a beta have
+correlated returns but uncorrelated residuals, and count as two. **ρ̄ is usually 0 for per-decision series.** An
+IC per weekly or monthly decision reaches 252 common dates only after about 5 or 21 years, so most such pairs
+do not qualify and every variant counts as independent. This is conservative: N_eff is then N.
 
 ## Command line
 
@@ -528,7 +1053,7 @@ used by the backtest commands.
 
 | Parameter | Value | Where | Source |
 |---|---|---|---|
-| decision time | 16:00 local on the decision's session | `ScheduleSpec.time` | phase 1 availability [OURS] |
+| decision time | 16:00 local on the decision's session | `ScheduleSpec.time` | the core's availability [OURS] |
 | price `known_at` | the session close; the lag lives in `AvailabilityRule` (`cutoff_local` 16:00, `lag_sessions` 0): a close is usable from the next session | `AvailabilityBlock` | spec |
 | fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
 | holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
@@ -568,6 +1093,7 @@ used by the backtest commands.
 | delisting legs re-derived | within `1e-10` times the sum of the absolute exit, correction and reversal terms | `journal.check_journal` | [OURS] |
 | null last hash | binds an empty journal only (the genesis) | `journal.check_journal` | [OURS] |
 | reference re-base detection | the median of one instant's ratios; at least `rebase_min_sessions` ratios within `rebase_tolerance` of it, the median off 1 by more | `reference.ReferencePath` | thresholds from the spec; the median rule [OURS] |
+| Amihud–Hurvich slope (one-entity `signal_link`) | t referred to N(0, 1); at least 20 pairs; ρ̂ᶜ outside (−1, 1) is "not enough data"; `se`: `ols` (default) or `ewc` | `stats.predictive.amihud_hurvich`, `AH_MIN_N` | AH 2004 eqs. (7), (10); the reference distribution, the minimum and ρ̂ᶜ ≤ −1 [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
@@ -579,12 +1105,55 @@ used by the backtest commands.
 | market reader calendar span | `k * 1.6 + 10` calendar days to find the last `k` sessions | `market.CALENDAR_DAYS_PER_SESSION`, `market.CALENDAR_MARGIN_DAYS` | [OURS] |
 | `momentum` defaults | `lookback` 252, `skip` 21 sessions | `models.builtin.MomentumParams` | [OURS] |
 | `moving_average` defaults | `fast` 50, `slow` 200 sessions | `models.builtin.MAParams` | [OURS] |
-| seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2 | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM` | [OURS] |
+| seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2, relabelling 3 (then the draw), dry run 4 (then the leg) | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM`, `RELABEL_STREAM`, `DRYRUN_STREAM` | [OURS] |
+| null draws | none by default (`nulls: not_run`); at least 20 when set (`[null_draws_too_few]`: p < 0.05 needs 1/(1 + B) < 0.05) | `NullsSpec.draws`, `sheet.NULL_DRAWS_MIN` | the minimum from the empirical p; off by default [OURS] |
+| null kind | `auto` (relabelling, or the time shift on small universes), or forced `relabel` / `time_shift` | `NullsSpec.kind` | [OURS] |
+| random-text leg | `auto` for models that read text, `off`; `random_text_draws` defaults to `draws` | `NullsSpec.random_text`, `NullsSpec.random_text_draws` | [OURS] |
+| random-text draws that cannot run | refused (`[random_text_draws_unused]`) with `random_text: off` or no `draws`; on a model that reads no text, a `validate` warning | `sheet._evaluation_checks` | [OURS] |
+| encoder-free baseline | declared in the sheet: `{encoder_free: {measure, measure_params}}` | `EvaluationSpec.baselines` | [OURS] |
+| one-entity slope SE part | the augmented regression's OLS SE (the paper's iid assumption), or `ewc` | `EvaluationSpec.predictive_se` | Amihud and Hurvich 2004; the option from the spec |
+| benchmark run | the benchmark's class alone, restricted to it at zero cost; static universe selected at midnight of `period.start`; `constant` model, `score` rule, long only, gross 1; the sheet's period, cash, schedule, execution and delisting policy | `inference.benchmark_sheet`, `inference.BENCHMARK_MODEL` | [OURS] |
+| benchmark without history before the period | selected at its first price known at `period.as_of` (`survivorship_static` disclosed), not refused | `inference.benchmark_sheet(sheet, catalog)` | [OURS] |
+| benchmark delisting | refused (`[benchmark_delisted]`): the sheet's `stale_sessions` and open interval apply, on the marks booked at each close | `inference.benchmark_run` | [OURS] |
+| benchmark never held | refused (`[benchmark_never_held]`) | `inference.benchmark_run` | [OURS] |
+| return-class benchmark gap | a session without a return (none arrives late) refused (`[benchmark_return_gap]`) | `inference.benchmark_run` | [OURS] |
+| benchmark stale and catch-up sessions | stale: sessions of the period after its first booked print never booked as a print (or a late return); catch-up: the booked session after them (price and index) | `inference.benchmark_session_flags` | [OURS] |
+| benchmark held late | disclosed when the sessions up to the first fill run past the first session decision 0's order can fill at | `inference.benchmark_run` | [OURS] |
+| rank IC names | at least 3 names with a finite score and a finite next-period return per decision, else the decision is dropped (`ic_too_few_names`); ties take average ranks, all tied is `ic_constant` | `inference.IC_MIN_NAMES` | [OURS] |
+| registered statistic minimum | fewer than 20 observations (pairs for Amihud-Hurvich) give `not_enough_data` | `inference.INFERENCE_MIN_N` | [OURS], as `AH_MIN_N` |
+| run without a hypothesis | registers the excess return, `greater`, threshold 0 | `inference.NO_HYPOTHESIS` | [OURS] |
+| benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
+| booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
+| null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
+| relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (pending a ruling) |
+| null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision (over the decisions with a scored name), K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
+| null revision | 1, bound by every checkpoint head with numpy's version; bumped on any change to what a draw computes | `nulls.NULL_REVISION` | [OURS] |
+| net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
+| relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
+| time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
+| time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
+| time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
+| time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
+| gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
+| signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
+| random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
+| combined null p | the larger of the relabelling (or shift) p and the random-text p; a leg not run is left out | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
+| null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version, the real predictions' hash, the observed value, and for the relabelling its map), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
+| null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
+| null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
+| session closes | memoised per calendar name | `pit.calendar.TradingCalendar.close_utc` | [OURS] (speed; same values) |
+| next-period window | `(f_d, f_{d+1}]`, `f_d` decision d's first tradable session; the last decision to the run's last session (dropped from the rank IC, `ic_last_window`); a growth from before `f_d` left out (`return_spans_fill`) | `inference.next_period_returns` | [OURS] |
+| delisted names in the next-period window | the policy's long delisting return once per name, in the window holding the delisting close, compounded with what was booked there; an earlier window where prints stop keeps its growths; later windows no return (`ic_after_delisting`); prints stopping with no delisting in the run: no return (`ic_partial_window`) | `inference.next_period_returns` | [OURS] |
+| alpha series check | `registered_inference` refuses (`[bad_option]`) an alpha series whose benchmark, length or mean (beyond `1e-10 * max(1, |alpha|)`) differs from the recomputed Dimson regression | `inference.ALPHA_MATCH_TOL` | [OURS] |
+| one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
+| statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |
+| signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
+| evaluation edits | enter the sheet hash: a new variant | `canonical_sheet` | [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
 | look-ahead vacuous status | no failure and no informative tested decision | `LookaheadReport` | [OURS] |
 | look-ahead booking cut | the close of the decision's first tradable session (where its orders can first fill, any lag), or 1 µs before the next decision or the root; truncated only; reruns keep the run's `measure_cache` option | `lookahead.BOOKING_CUT_SESSIONS` | [OURS] |
-| look-ahead injected rows | 20 per observation table (`n_inject`), and 20 junk vectors per vector source | `lookahead_test(n_inject=20)` | the phase 1 `with_future_rows` default |
+| look-ahead injected rows | 20 per observation table (`n_inject`), and 20 junk vectors per vector source | `lookahead_test(n_inject=20)` | the core's `with_future_rows` default |
 | injected rows anchored on t | up to 50 visible entities (a sample when more), their last 3 valid dates re-versioned and 1 backfill in the 10 days before, known within 7 days | `registry.FUTURE_ANCHOR_ENTITIES`, `FUTURE_ANCHOR_DATES`, `FUTURE_BACKFILL_DAYS`, `FUTURE_ANCHOR_SECONDS` | [OURS] |
 | junk vectors | N(0, 1000) per coordinate | `lookahead.JUNK_VECTOR_SCALE` | [OURS] |
 | look-ahead failed and vacuous boxes | "look-ahead test failed on m of k tested decisions (D decisions)", "look-ahead test vacuous: none of the k tested of D decisions had a finite score" | `LookaheadReport.box_text` | passed text from the spec; the others [OURS] |
@@ -593,9 +1162,9 @@ used by the backtest commands.
 | `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
 | `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
 | `measure_score` entity match | the member's value, any scheme unless `entity_scheme` is set | `models.builtin.MeasureScoreParams` | [OURS] |
-| `measure_score` ties | later `known_at`, then later `released_at`, then larger `doc_id` | `models.builtin.MeasureScore` | [OURS] (as phase 1 `previous_event`) |
+| `measure_score` ties | later `known_at`, then later `released_at`, then larger `doc_id` | `models.builtin.MeasureScore` | [OURS] (as the core's `previous_event`) |
 | `measure_score` window | `mean_window` over `(t_d - window_days, t_d]`, NaN values dropped; `window_days` required, refused with `latest` | `models.builtin.MeasureScoreParams` | [OURS] |
-| `measure_score` evaluation clock | `evaluate_at: document` (default) or `decision` | `models.builtin.MeasureScoreParams` | [OURS] (both equal by the phase 1 measure contract) |
+| `measure_score` evaluation clock | `evaluate_at: document` (default) or `decision` | `models.builtin.MeasureScoreParams` | [OURS] (both equal by the core's measure contract) |
 | `measure_score` look-back | `ceil(max(max_age_days, window_days) * 252 / 365)` sessions | `models.builtin.SESSIONS_PER_YEAR`, `DAYS_PER_YEAR`, `measure_score_lookback` | [OURS] |
 | measure cache key | (measure, params sha256, rule hash or empty, card hash or empty, data fingerprint, source, doc id, `eval_at`, variant, basis, `strict_encoder`); the visible set is (fingerprint, `eval_at`) | `cache.MeasureKey` | spec key by visible set; the equivalence [OURS] |
 | substituted inputs | need a variant other than `"real"` when a cache is used | `engine._run_inputs`, `MeasureScore` | the spec's key by draw; the refusal [OURS] |
@@ -608,10 +1177,25 @@ used by the backtest commands.
 | exposure | mean over sessions of gross and net exposure over the booking equity, sessions with booking equity at or below zero left out | `metrics.performance_metrics` | [OURS] |
 | costs, financing, borrow, interest | the cash legs of the run's intervals (from decision 0) over the initial equity; paid legs positive | `metrics.performance_metrics` | [OURS] |
 | most orders cancelled | warned when `unfilled_orders / orders_placed > 0.5` | `result.CANCELLED_WARN_SHARE` | [OURS] |
-| card split sides | before: sessions on or before the cutoff; after: sessions after it (as phase 1's encoder split) | `result.build_strategy_result` | [OURS] |
+| card split sides | before: sessions on or before the cutoff; after: sessions after it (as the core's encoder split) | `result.build_strategy_result` | [OURS] |
 | card split cutoff for a model without one | the encoder of `measure_params.vector_source`, its training cutoff else its release date | `result._card_cutoff` | spec (the encoder's effective cutoff); the lookup [OURS] |
 | first-release gap | the booked positions at each mark session earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
 | plain box wording | "indication, not a test" and the list of what the run does not show | `result.EXPLORATORY_ANSWER`, `result.DOES_NOT_SHOW` | the answer from the spec; the list [OURS] |
 | status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
 | status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
 | `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |
+| search ledger | `~/.quant-lab/ledger/`, after `RunOptions.ledger` and `QUANT_LAB_LEDGER`; the family is the whole ledger | `search.resolve_ledger` | spec |
+| ledger lock | exclusive, `fcntl.flock` (POSIX) or `msvcrt.locking` (Windows), 30 s timeout (`[ledger_locked]`), polled every 10 ms | `search.LOCK_TIMEOUT_S`, `search.LOCK_POLL_S` | [OURS] |
+| ledger chain | entries hash-chained as the journal; a partial last line ignored, then removed by the next write | `search` | [OURS] |
+| ρ̄ pairs | at least 252 common dates, clipped to [0, 1]; 0 without a pair | `search.COMMON_DATES_MIN` | spec |
+| quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
+| stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
+| a variant | a distinct sheet hash, data fingerprint, model code version and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
+| a variant's series | its latest completed uncut run; a cut run only when it has no uncut one | `search.effective_trials` | [OURS] |
+| N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
+| trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |
+| lock failure other than held | `[ledger_lock_unsupported]` at once (a local disk is needed; NFS `nolock` locks per client) | `search._try_lock` | [OURS] |
+| ledger directory not writable | `[ledger_unwritable]` at once, naming `QUANT_LAB_LEDGER` and `ledger=False` | `search._ledger_io` | [OURS] |
+| interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
+| private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
+| `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |

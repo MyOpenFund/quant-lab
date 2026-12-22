@@ -49,18 +49,23 @@ class _Src:
 
 @pytest.fixture(scope="module")
 def world():
+    return make_world(N_ENT)
+
+
+def make_world(n_ent: int):
+    """The perf sheet and catalog on ``n_ent`` entities (seed 0)."""
     cal = TradingCalendar("XNYS")
     days = cal.sessions_in_range(START, END)
     close = pd.to_datetime([cal.close_utc(d) for d in days], utc=True)
     rng = np.random.default_rng(0)
-    prices = 100 * np.exp(np.cumsum(rng.normal(0.0002, 0.015, size=(len(days), N_ENT)), axis=0))
+    prices = 100 * np.exp(np.cumsum(rng.normal(0.0002, 0.015, size=(len(days), n_ent)), axis=0))
     df = pd.DataFrame(
         {
             "series_id": "close",
-            "entity": np.repeat([f"E{i:03d}" for i in range(N_ENT)], len(days)),
-            "valid_date": days * N_ENT,
-            "observed_at": np.tile(close, N_ENT),
-            "known_at": np.tile(close, N_ENT),
+            "entity": np.repeat([f"E{i:03d}" for i in range(n_ent)], len(days)),
+            "valid_date": days * n_ent,
+            "observed_at": np.tile(close, n_ent),
+            "known_at": np.tile(close, n_ent),
             "known_at_kind": "published",
             "known_at_basis": "perf",
             "value": prices.T.ravel(),
@@ -72,7 +77,7 @@ def world():
             "period": {"start": "2006-01-03", "end": "2024-12-31", "as_of": datetime(2025, 1, 31, tzinfo=UTC).isoformat()},
             "sources": {"mkt": {"kind": "mem", "name": "mem", "config": {}}},
             "instruments": {"s": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}},
-            "universe": {"static": {"entities": [f"E{i:03d}" for i in range(N_ENT)]}},
+            "universe": {"static": {"entities": [f"E{i:03d}" for i in range(n_ent)]}},
             "schedule": {"weekly": "tue"},
             "signal": {"model": {"name": "momentum", "version": "1", "params": {"lookback": 252, "skip": 21}}},
             "portfolio": {"quantile": {"n": 5}},

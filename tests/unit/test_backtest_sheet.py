@@ -1,4 +1,4 @@
-"""The strategy sheet quant-lab/strategy/v1 (plan 2b-1, Task 2)."""
+"""The strategy sheet quant-lab/strategy/v1."""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def test_build_sheet_catalog_resolves_relative_paths(tmp_path):
     assert build_sheet_catalog(parse_sheet(sheet_dict(mkt_path="data/p.csv")), tmp_path).names() == ["mkt"]
 
 
-# ---------------------------------------------------------------- Task 2-3 review fixes
+# ---------------------------------------------------------------- error paths, YAML spellings, edge values
 
 
 def test_paths_through_the_instruments_union_and_user_names():
@@ -189,3 +189,191 @@ def test_every_source_reference_is_checked():
         "benchmark": {"instrument": "nope", "entity": "X"},
     }
     assert raises_sheet(sheet_dict(hypothesis=hyp)).problems[0].path == "hypothesis.benchmark.instrument"
+
+
+# ---------------------------------------------------------------- hypothesis, nulls, baselines, benchmark
+
+
+def codes(e: QuantLabError) -> set[str]:
+    return {p.code for p in e.problems}
+
+
+def problem(e: QuantLabError, code: str):
+    return next(p for p in e.problems if p.code == code)
+
+
+def with_nulls(**nulls) -> dict:
+    return sheet_dict(evaluation={"nulls": nulls})
+
+
+def test_metric_hypothesis_not_yet_supported():
+    hyp = {"quantity": "metric", "direction": "less", "metric": "volatility"}
+    p = raises_sheet(sheet_dict(hypothesis=hyp)).problems[0]
+    assert p.code == "not_yet_supported" and p.path == "hypothesis.quantity" and "later version" in p.fix
+    hyp = {"quantity": "excess_return", "direction": "greater", "metric": "volatility"}
+    p = raises_sheet(sheet_dict(hypothesis=hyp)).problems[0]
+    assert p.code == "not_yet_supported" and p.path == "hypothesis.metric"
+
+
+def test_signal_link_with_benchmark_refused():
+    hyp = {**alpha_on("stock", "SPX"), "quantity": "signal_link"}
+    p = problem(raises_sheet(sheet_dict(hypothesis=hyp)), "benchmark_unused")
+    assert p.path == "hypothesis.benchmark" and p.fix
+    s = parse_sheet(sheet_dict(hypothesis={"quantity": "signal_link", "direction": "two_sided"}))
+    assert s.hypothesis.benchmark is None
+
+
+@pytest.mark.parametrize("quantity", ["alpha", "active_return"])
+def test_benchmark_quantities_need_the_hypothesis_benchmark(quantity):
+    hyp = {"quantity": quantity, "direction": "greater"}
+    p = raises_sheet(sheet_dict(hypothesis=hyp)).problems[0]
+    assert (p.path, p.code) == ("hypothesis.benchmark", "missing") and "benchmark:" in p.fix
+    # a benchmark under evaluation does not stand in for the hypothesis's own
+    d = sheet_dict(hypothesis=hyp, evaluation={"benchmark": {"instrument": "stock", "entity": "SPX"}})
+    assert "missing" in codes(raises_sheet(d))
+
+
+def test_baselines_and_nulls_parse():
+    s = parse_sheet(
+        sheet_dict(
+            evaluation={
+                "baselines": ["equal_weight", {"encoder_free": {"measure": "novelty.terms"}}],
+                "nulls": {"draws": 200},
+            }
+        )
+    )
+    n = s.evaluation.nulls
+    assert (n.draws, n.kind, n.random_text, n.random_text_draws) == (200, "auto", "auto", None)
+    assert s.evaluation.baselines[0] == "equal_weight"
+    assert s.evaluation.baselines[1].encoder_free.measure == "novelty.terms"
+    assert s.evaluation.baselines[1].encoder_free.measure_params == {}
+    assert s.evaluation.predictive_se == "ols" and s.evaluation.benchmark is None
+
+
+def test_evaluation_defaults():
+    e = parse_sheet(sheet_dict()).evaluation
+    assert (e.baselines, e.nulls.draws, e.nulls.kind, e.nulls.random_text, e.predictive_se, e.benchmark) == (
+        [],
+        None,
+        "auto",
+        "auto",
+        "ols",
+        None,
+    )
+
+
+@pytest.mark.parametrize("key", ["draws", "random_text_draws"])
+@pytest.mark.parametrize("value", [19, 1, 0, -5])
+def test_null_draws_below_twenty_refused(key, value):
+    nulls = {"draws": 200, key: value}
+    p = raises_sheet(with_nulls(**nulls)).problems[0]
+    assert (p.path, p.code) == (f"evaluation.nulls.{key}", "null_draws_too_few") and "20" in p.fix
+
+
+def test_twenty_null_draws_accepted():
+    assert parse_sheet(with_nulls(draws=20, random_text_draws=20)).evaluation.nulls.draws == 20
+
+
+@pytest.mark.parametrize(
+    ("nulls", "path", "code"),
+    [
+        ({"draws": "many"}, "evaluation.nulls.draws", "int_parsing"),
+        ({"draws": 200.5}, "evaluation.nulls.draws", "int_from_float"),
+        ({"draws": True}, "evaluation.nulls.draws", "int_type"),
+        ({"draws": 200, "random_text_draws": True}, "evaluation.nulls.random_text_draws", "int_type"),
+        ({"draws": False}, "evaluation.nulls.draws", "int_type"),
+        ({"kind": "shuffle"}, "evaluation.nulls.kind", "literal_error"),
+        ({"random_text": "on"}, "evaluation.nulls.random_text", "literal_error"),
+        ({"random_text": True}, "evaluation.nulls.random_text", "literal_error"),
+        ({"draws": 200, "seed": 3}, "evaluation.nulls.seed", "extra_forbidden"),
+    ],
+)
+def test_bad_null_values_refused_with_path_and_fix(nulls, path, code):
+    p = raises_sheet(with_nulls(**nulls)).problems[0]
+    assert (p.path, p.code) == (path, code) and p.fix
+
+
+def test_random_text_off_reads_the_yaml_bool():
+    assert parse_sheet(with_nulls(draws=200, random_text=False)).evaluation.nulls.random_text == "off"
+
+
+@pytest.mark.parametrize(
+    "nulls", [{"draws": 200, "random_text": "off", "random_text_draws": 50}, {"random_text_draws": 50}]
+)
+def test_random_text_draws_that_cannot_run_refused(nulls):
+    p = problem(raises_sheet(with_nulls(**nulls)), "random_text_draws_unused")
+    assert p.path == "evaluation.nulls.random_text_draws" and p.fix
+
+
+def test_random_text_draws_without_a_text_model_parse():
+    # whether the model reads text is in its ModelInfo, not in the sheet: validate warns, parsing accepts
+    s = parse_sheet(with_nulls(draws=200, random_text_draws=50))
+    assert s.signal.model.name == "momentum" and s.evaluation.nulls.random_text_draws == 50
+
+
+@pytest.mark.parametrize(
+    ("baselines", "path", "code"),
+    [
+        (["equal"], "evaluation.baselines.0", "literal_error"),
+        ([{"encoder_free": {}}], "evaluation.baselines.0.encoder_free.measure", "missing"),
+        (
+            [{"encoder_free": {"measure": ""}}],
+            "evaluation.baselines.0.encoder_free.measure",
+            "string_too_short",
+        ),
+        (
+            [{"encoder_free": {"measure": "novelty.terms", "params": {}}}],
+            "evaluation.baselines.0.encoder_free.params",
+            "extra_forbidden",
+        ),
+        ([{"encoder_free": {"measure": "m"}, "x": 1}], "evaluation.baselines.0.x", "extra_forbidden"),
+        (["equal_weight", "equal_weight"], "evaluation.baselines.1", "duplicate_baseline"),
+        (
+            [{"encoder_free": {"measure": "m", "measure_params": {"w": float("nan")}}}],
+            "evaluation.baselines.0.encoder_free.measure_params",
+            "finite_number",
+        ),
+    ],
+)
+def test_bad_baselines_refused_with_path_and_fix(baselines, path, code):
+    e = raises_sheet(sheet_dict(evaluation={"baselines": baselines}))
+    p = problem(e, code)
+    assert p.path == path and p.fix
+
+
+@pytest.mark.parametrize(
+    ("evaluation", "path", "code"),
+    [
+        ({"predictive_se": "nw"}, "evaluation.predictive_se", "literal_error"),
+        ({"benchmark": {"instrument": "stock"}}, "evaluation.benchmark.entity", "missing"),
+        ({"benchmark": {"instrument": "nope", "entity": "SPX"}}, "evaluation.benchmark.instrument", "unknown_instrument"),
+        ({"benchmark": {"instrument": "stock", "entity": "SPX", "lag": 1}}, "evaluation.benchmark.lag", "extra_forbidden"),
+        ({"bootstrap": 1}, "evaluation.bootstrap", "extra_forbidden"),
+    ],
+)  # fmt: skip
+def test_bad_evaluation_values_refused_with_path_and_fix(evaluation, path, code):
+    p = problem(raises_sheet(sheet_dict(evaluation=evaluation)), code)
+    assert p.path == path and p.fix
+
+
+def test_evaluation_benchmark_for_runs_without_a_hypothesis():
+    bench = {"instrument": "stock", "entity": "SPX"}
+    s = parse_sheet(sheet_dict(evaluation={"benchmark": bench, "predictive_se": "ewc"}))
+    assert s.evaluation.benchmark.entity == "SPX" and s.evaluation.predictive_se == "ewc"
+    d = sheet_dict(
+        hypothesis={"quantity": "excess_return", "direction": "greater"}, evaluation={"benchmark": bench}
+    )
+    p = problem(raises_sheet(d), "benchmark_misplaced")
+    assert p.path == "evaluation.benchmark" and "hypothesis.benchmark" in p.fix
+
+
+def test_evaluation_fields_enter_the_hash():  # an evaluation-only edit is a variant
+    assert sheet_hash(parse_sheet(with_nulls(draws=200))) != sheet_hash(parse_sheet(with_nulls(draws=400)))
+    a = parse_sheet(sheet_dict(evaluation={"baselines": ["equal_weight"]}))
+    assert sheet_hash(a) != sheet_hash(parse_sheet(sheet_dict()))
+
+
+def test_booking_hash_ignores_evaluation_and_hypothesis():
+    a = parse_sheet(with_nulls(draws=200))
+    b = parse_sheet(sheet_dict(hypothesis=alpha_on("stock", "SPX"), evaluation={"predictive_se": "ewc"}))
+    assert booking_hash(a) == booking_hash(b) == booking_hash(parse_sheet(sheet_dict()))

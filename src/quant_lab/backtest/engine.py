@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from functools import cached_property, partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -52,6 +52,7 @@ from quant_lab.backtest.models import (
     Prediction,
     build_model,
     make_context,
+    model_code_version,
     validate_prediction,
 )
 from quant_lab.backtest.portfolio import Target, build_constructor
@@ -65,8 +66,8 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
 
-__all__ = ["DECISION_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
-           "PreparedRun", "RunOptions", "run_backtest"]  # fmt: skip
+__all__ = ["DECISION_STREAM", "DRYRUN_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "RELABEL_STREAM",
+           "BacktestResult", "CloseInstant", "PreparedRun", "RunOptions", "run_backtest"]  # fmt: skip
 
 # Orders below this many units are not placed [OURS: rebalancing a position already at its target leaves float
 # dust of about 1e-17 units, which is no trade].
@@ -75,6 +76,8 @@ DUST_UNITS = 1e-15
 DECISION_STREAM = 0
 LOOKAHEAD_STREAM = 1
 INJECTION_STREAM = 2
+RELABEL_STREAM = 3  # then the null draw's index
+DRYRUN_STREAM = 4  # then the dry run leg's index
 
 
 @dataclass(frozen=True)
@@ -127,7 +130,14 @@ class RunOptions:
     gives the run a fresh ``MeasureCache`` on its data fingerprint, unless ``inputs.cache`` holds one (it must
     carry that fingerprint); off, no cache is used and the run discloses ``measure_cache_off``. ``out_dir`` writes
     the run directory (``jobs.RUN_FILES``) and its status through the run's phases (see ``quant_lab.backtest.jobs``);
-    ``progress(done, total)`` is called after each decision."""
+    ``progress(done, total)`` is called after each decision. ``ledger`` is the search ledger the run is recorded
+    in (see ``quant_lab.backtest.search``): ``None`` resolves it (``QUANT_LAB_LEDGER``, then
+    ``~/.quant-lab/ledger/``), a path names it, ``False`` records nothing and discloses ``not_recorded``.
+    ``statistic`` (on by default) gives a complete run its registered statistic series
+    (``BacktestResult.statistic``, the series the ledger stores) and, when the sheet declares a benchmark, the
+    benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
+    ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
+    ``ledger=False`` and ``statistic=False``."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -138,6 +148,8 @@ class RunOptions:
     stop_after: int | None = None
     stop_at: datetime | None = None
     progress: Callable[[int, int], None] | None = None
+    statistic: bool = True
+    ledger: str | Path | None | Literal[False] = None
 
 
 @dataclass
@@ -162,6 +174,11 @@ class BacktestResult:
     journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     lookahead: Any = None  # a LookaheadReport
     result_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
+    statistic: Any = None  # a StatisticSeries (inference.statistic_series), on complete top-level runs
+    benchmark: BacktestResult | None = field(default=None, repr=False)  # the benchmark run, when declared
+    ledger: dict[str, Any] = field(
+        default_factory=lambda: {"run_id": None, "recorded": False, "prefix_hash": None}
+    )
 
     @cached_property
     def journal(self) -> list[JournalLine]:
@@ -290,10 +307,12 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     the status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
     the error (when the status can still be written), then raises. The run holds the directory's lock
     (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
-    holds run files without a quant-lab status, is ``[bad_out_dir]``."""
+    holds run files without a quant-lab status, is ``[bad_out_dir]``. The run is recorded in the search ledger (``RunOptions.ledger``): a start entry
+    before its first booking window, then a completion with its stored series, or a failure entry when it
+    raises."""
     opts = options or RunOptions()
     if opts.out_dir is None:
-        return _run(sheet, catalog, opts)
+        return _recorded_run(sheet, catalog, opts)
     from quant_lab.backtest import jobs
 
     out = Path(opts.out_dir)
@@ -327,7 +346,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         try:
             phase("decisions", 0, total)  # the running status first, then the earlier run's other files go
             jobs.clear_run_files(out, keep=(jobs.STATUS_FILE,))
-            res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+            res = _recorded_run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
             phase("writing", 0, 4)
             jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
             phase("done", 1, 1)
@@ -339,8 +358,66 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     return res
 
 
-def _run(
+def _recorded_run(
     sheet, catalog, opts: RunOptions, on_phase: Callable[[str, int, int], None] | None = None
+) -> BacktestResult:
+    """``_run`` with its search-ledger entries (see ``RunOptions.ledger``)."""
+    if opts.ledger is False:
+        res = _run(sheet, catalog, opts, on_phase)
+        res.disclosures.append(
+            Disclosure("not_recorded", "the run was not recorded in the search ledger (RunOptions.ledger=False): "
+                       "the search counts do not include it")
+        )  # fmt: skip
+        return res
+    from quant_lab.backtest.search import SearchLedger, ledger_statistic, replay_hash, resolve_ledger
+
+    book = SearchLedger(opts.ledger)
+    run_id: list[str] = []
+    replayed = replay_hash(opts.replay)
+
+    def on_start(fingerprint: str, mdl) -> None:
+        run_id.append(
+            book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl),
+                       replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
+                       prepared=opts.prepared is not None)
+        )  # fmt: skip
+
+    try:
+        res = _run(sheet, catalog, opts, on_phase, on_start=on_start)
+        # keyed at the session closes, as the session statistic series are dated, so one row holds both
+        cal = res.result_inputs["calendar"]
+        returns = pd.Series(
+            res.equity["attribution_return"].to_numpy(dtype=float),
+            index=[cal.close_utc(x) for x in res.equity["session"]],
+        )
+        done = book.complete(run_id[0], returns=returns, statistic=ledger_statistic(res))
+    except BaseException as e:
+        if run_id:
+            # never mask the run's error: if the failure entry cannot be written, the start counts as killed
+            with contextlib.suppress(Exception):
+                book.fail(run_id[0], getattr(e, "code", None) or type(e).__name__)
+        raise
+    res.ledger = {"run_id": run_id[0], "recorded": True, "prefix_hash": done.hash}
+    if replayed is not None:
+        res.disclosures.append(
+            Disclosure("replayed_run_recorded", "a replayed run was recorded in the search ledger: replaying "
+                       "other predictions is another trial (a variant of its own); internal reruns pass "
+                       "RunOptions(ledger=False)")
+        )  # fmt: skip
+    if opts.ledger is not None and book.path.resolve() != resolve_ledger().resolve():
+        res.disclosures.append(
+            Disclosure("private_ledger", "the run was recorded in a ledger of its own (RunOptions.ledger), not "
+                       "the shared one: the shared counts do not include it")
+        )  # fmt: skip
+    return res
+
+
+def _run(
+    sheet,
+    catalog,
+    opts: RunOptions,
+    on_phase: Callable[[str, int, int], None] | None = None,
+    on_start: Callable[[str, Any], None] | None = None,
 ) -> BacktestResult:
     decisions = decision_schedule(sheet)
     if opts.stop_at is not None:
@@ -542,6 +619,17 @@ def _run(
         tracker_counts.update(dict(window_counts[-1]))
         return items
 
+    h = sheet.hypothesis
+    with_statistic = opts.statistic and opts.stop_after is None and opts.stop_at is None
+    with_benchmark = (h is not None and h.benchmark is not None) or sheet.evaluation.benchmark is not None
+    if with_statistic and with_benchmark:
+        from quant_lab.backtest.inference import benchmark_sheet
+
+        # a benchmark that names no class or no known price is refused before the ledger records a trial;
+        # what only its run finds (delisted, never held, a return gap) is refused after the run
+        benchmark_sheet(sheet, catalog)
+    if on_start is not None:  # the search ledger's start entry, before the first booking window
+        on_start(fingerprint, mdl)
     prev_t: datetime | None = None
     n = len(decisions_run)
     for d in decisions_run:
@@ -727,6 +815,13 @@ def _run(
         from quant_lab.backtest.lookahead import LookaheadReport
 
         res.lookahead = LookaheadReport.not_run(len(decisions_run))
+    if with_statistic:
+        from quant_lab.backtest.inference import benchmark_run, series_disclosures, statistic_series
+
+        if with_benchmark:
+            res.benchmark = benchmark_run(sheet, catalog, real=res)
+        res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
+        res.disclosures.extend(series_disclosures(res.statistic))
     return res
 
 
@@ -795,6 +890,16 @@ def _journal_inputs(res: BacktestResult, sheet, system_tables, price_tables) -> 
     }
 
 
+def _attribution_returns(lv: np.ndarray, initial: float) -> np.ndarray:
+    """Each session's attribution return, ``lv / previous - 1``; NaN where the previous equity is exactly zero
+    [OURS]: the division is undefined there, and an infinite return would refuse every statistic downstream. A
+    return off a negative equity keeps the formula (its meaning is an open question)."""
+    prev = np.concatenate([[initial], lv[:-1]])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = lv / prev - 1.0
+    return np.where(prev != 0, r, np.nan)
+
+
 def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd.DataFrame:
     if not exposures:
         return pd.DataFrame(columns=["session", "booking", "attribution", "attribution_return", "cash_return",
@@ -809,13 +914,12 @@ def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd
     # entries attributed after the last sampled session (late entries for the last sessions) join the last row
     if len(cum):
         lv[-1] = initial + cum[-1]
-    prev = np.concatenate([[initial], lv[:-1]])
     df = pd.DataFrame(
         {
             "session": sessions,
             "booking": booking,
             "attribution": lv,
-            "attribution_return": lv / prev - 1.0,
+            "attribution_return": _attribution_returns(lv, initial),
             "cash_return": np.asarray(cash_returns[: len(sessions)], dtype=float),
             "gross_exposure": [g for _, g, _ in exposures],
             "net_exposure": [x for _, _, x in exposures],

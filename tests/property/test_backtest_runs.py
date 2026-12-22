@@ -171,10 +171,15 @@ def test_prepared_replay_rerun_equals_the_run_on_a_messy_world():
     from quant_lab.backtest.engine import RunOptions
 
     again = run_backtest(
-        messy_sheet(w), w.catalog(), options=RunOptions(prepared=full.prepared, replay=full.predictions)
+        messy_sheet(w),
+        w.catalog(),
+        options=RunOptions(prepared=full.prepared, replay=full.predictions, ledger=False),
     )
     _same_run(full, again)
-    assert again.disclosures == full.disclosures and again.ex_post_metadata == full.ex_post_metadata
+    rerun_only = [
+        d for d in again.disclosures if d.code != "not_recorded"
+    ]  # an internal rerun is not recorded
+    assert rerun_only == full.disclosures and again.ex_post_metadata == full.ex_post_metadata
 
 
 def test_a_run_cut_at_decision_j_on_the_truncated_catalog_is_the_full_runs_prefix():

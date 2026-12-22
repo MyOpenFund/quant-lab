@@ -2,7 +2,7 @@
 
 A model sees only a ``DecisionContext``: the view at the decision instant, the universe, the portfolio state,
 a seeded generator, a ``MarketReader`` (total returns in the sheet's conventions) and ``InputServices`` (the
-measure cache, the variant and the vector / token lookups the 2b-2 nulls substitute). ``build_model(name,
+measure cache, the variant and the vector / token lookups the nulls substitute). ``build_model(name,
 version, params)`` looks in the registry, then in the ``quant_lab.models`` entry points; the sheet pins the
 version.
 """

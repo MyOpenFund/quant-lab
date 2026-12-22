@@ -37,7 +37,7 @@ Statistics* 36(4), checked against the accepted manuscript:
   `degenerate_lrv` and no p, rather than an astronomically large t.
 
 `lrv` selects the estimator per test: `ewc` (default), `nw` (Newey–West with S = ⌈1.3·T^(1/2)⌉ (eq. (3)),
-Bartlett weights 1 − j/S, fixed-b p-values; at least 8 observations), or `nw_legacy` (the phase 1 method
+Bartlett weights 1 − j/S, fixed-b p-values; at least 8 observations), or `nw_legacy` (the legacy method
 below, with `nw_lags` and `p_dist`; kept to reproduce earlier results). Results record `lrv` and `nu`.
 
 **Size of a nominal 5 % two-sided test** (`tests/calibration/test_har_size.py`, seed 20261221, 20,000 draws
@@ -54,7 +54,7 @@ per cell for means, 40,000 for slopes):
 The t of a mean — Fama–MacBeth slopes, sort spreads, and later the backtest's returns — keeps its size
 from 12 periods on. An OLS slope with the unrestricted estimator is oversized in short samples, mostly
 from the estimated residuals (about 7.6 % at T = 12 even with independent x and u), and more with
-controls: with two AR(1) 0.3 controls, 8.0 % at T = 24, 6.7 % at 60, 6.0 % at 120 (the final review measured
+controls: with two AR(1) 0.3 controls, 8.0 % at T = 24, 6.7 % at 60, 6.0 % at 120 (an independent check measured
 10.3 % at T = 12 with two controls and 13.1 % with four). Every `ols_hac` test below 60 rows is therefore
 flagged `analytic_p_oversized`, whatever its `lrv`. The calibration replicates the paper's own Table 1
 anchor (6.2 % at T = 200 with ρ_x = ρ_u = √0.3) exactly. The
@@ -67,10 +67,10 @@ values. `quant_lab/stats/data/fixed_b_bartlett.json` tabulates them by simulatio
 the t of a mean on 200,000 i.i.d. N(0, 1) series of length 2,000, Bartlett weights 1 − j/S, S = round(b·n),
 b = 0.005 … 0.5, seed 20261221). p is interpolated from the table (quantile rows in b, then log α in |t|);
 beyond its smallest level, 0.001, p is clipped and `p_bound` is True (carried by Fama–MacBeth, sorts and
-test results; reports print "≤ 0.001"). An independent check in the review
+test results; reports print "≤ 0.001"). An independent check
 (exact tail probabilities of the limiting quadratic form) gives 4.99–5.07 % at the table's 5 % quantiles.
 
-### The Newey–West size problem (phase 1 method, `lrv: nw_legacy`)
+### The Newey–West size problem (the legacy method, `lrv: nw_legacy`)
 
 With 6 lags, the Newey–West t of a mean over few periods rejects far more often than its nominal level.
 Simulated true size of a nominal 5 % two-sided test (independent series, 6 lags, 100,000 draws):
@@ -89,6 +89,142 @@ limitations state. An event study's `ols_hac` test is treated the same way: its 
 and it is flagged below 60 events (its lags follow the rule of thumb, so the table is a guide, not its
 exact size). The analytic p is one leg of the decision rule, never a verdict on its own: the other
 leg is a null built by simulation.
+
+## Amihud–Hurvich: a predictive slope with a persistent score
+
+On one entity, the question "does the score predict the next period's return?" is a predictive regression
+y_t = α + β·x_{t−1} + u_t, and a persistent score biases its OLS slope. Stambaugh (1999), "Predictive
+regressions", *Journal of Financial Economics* 54(3), 375–421, writes the score as an AR(1),
+x_t = θ + ρ·x_{t−1} + v_t, with u_t = φ·v_t + e_t and φ = σ_uv/σ²_v (Amihud and Hurvich 2004, eqs. (1)–(2),
+and y_t = α + β·x_{t−1} + φ·v_t + e_t, their eq. (5)). Then E[β̂ − β] = φ·E[ρ̂ − ρ] exactly (their eq. (3)), and E[ρ̂ − ρ] ≈ −(1 + 3ρ)/n (Kendall 1954). Scores of returns are often
+persistent with innovations negatively correlated with returns, so the OLS t rejects far too often in one
+direction: 22 % of worlds in the `greater` tail at 5 % on the fixture below.
+
+`amihud_hurvich(y, x)` implements Amihud and Hurvich (2004), "Predictive regressions: a reduced-bias
+estimation method", *Journal of Financial and Quantitative Analysis* 39(4), 813–841, eqs. (7) and (10), with n
+the number of pairs (x_{t−1}, x_t), `y` the n returns and `x` the n + 1 scores:
+
+1. ρ̂ is the OLS slope of x_t on (1, x_{t−1}); Var(ρ̂) its OLS variance;
+2. ρ̂ᶜ = ρ̂ + (1 + 3ρ̂)/n + 3(1 + 3ρ̂)/n² (eq. (7));
+3. v̂ᶜ_t = x_t − θ̂ᶜ − ρ̂ᶜ·x_{t−1}, with the paper's θ̂ᶜ = (1 − ρ̂ᶜ)·(x_1 + … + x_n)/n (its (E3.2)); a
+   constant in v̂ᶜ is absorbed by the intercept of step 4, so θ̂ᶜ changes neither β̂ᶜ nor φ̂ nor their SEs;
+4. OLS of y_t on (1, x_{t−1}, v̂ᶜ_t) gives β̂ᶜ, φ̂ and SE(β̂ᶜ). It is solved on demeaned columns scaled to
+   unit SD (rank test included; df n − 3), so the result does not depend on the score's level or units;
+5. SE² = φ̂²·Var(ρ̂ᶜ) + SE(β̂ᶜ)², Var(ρ̂ᶜ) = (1 + 3/n + 9/n²)²·Var(ρ̂) (eq. (10)); t = β̂ᶜ/SE.
+
+The paper calls this standard error heuristic and gives no reference distribution (its applications compare
+the t to 1.96). quant-lab refers t to the standard normal **[OURS]**, two-sided and per tail.
+
+- **Assumptions**, disclosed with every result (`assumptions`): one stationary AR(1) predictor,
+  non-overlapping one-period returns, i.i.d. errors.
+- **`se`**: `ols` (default) is the augmented regression's OLS standard error, the paper's i.i.d. assumption;
+  `ewc` replaces only SE(β̂ᶜ) by the EWC HAC standard error (`ols_hac(lrv="ewc")`). The φ̂²·Var(ρ̂ᶜ) term is
+  the same under both.
+- **Not enough data.** |ρ̂ᶜ| ≥ 1 gives `not_enough_data`: β̂ᶜ, ρ̂ᶜ and φ̂ are returned (bias can be measured
+  on every world) but SE, t and p are not. ρ̂ᶜ ≤ −1 is refused like ρ̂ᶜ ≥ 1 **[OURS]**, since the paper
+  assumes |ρ| < 1. The test comes first, so a trend or an explosive score is "not enough data", not
+  `zero_variance`. Fewer than `AH_MIN_N` = 20 pairs gives `too_few_observations`
+  [OURS]. A NaN in either series is refused (`[missing_values]`): a hole in a time series is never dropped
+  silently [OURS].
+- **The statistic series** `ah_statistic_series(y, x)` is z_t = x̃_{t−1}·y_t / mean(x̃²), x̃ the lagged score
+  residualised on (1, v̂ᶜ_t), so mean(z) = β̂ᶜ exactly (Frisch–Waugh).
+
+**Size on Stambaugh's fixture** (ρ = 0.99, corr(u, v) = −0.9, β = 0; σ_u = σ_v = 1; 4,000 worlds per T,
+seed 20261222, `tests/calibration/test_predictive_size.py` with `QUANT_LAB_CALIBRATION=1`). *Unconditional*
+counts a "not enough data" world as no rejection (the chance a user is told "significant" under H0);
+*conditional* is over the tested worlds.
+
+| | T = 260 | T = 520 |
+|---|---|---|
+| share "not enough data" | 23.9 % | 9.4 % |
+| AH `greater` at 5 %, unconditional / conditional | 6.1 % / 8.1 % | 5.8 % / 6.4 % |
+| AH `less` at 5 %, unconditional / conditional | 0.1 % / 0.1 % | 2.6 % / 2.8 % |
+| AH two-sided at 5 %, unconditional / conditional | 3.2 % / 4.2 % | 3.7 % / 4.0 % |
+| OLS t `greater` at 5 % | 22.3 % | |
+| mean β̂ᶜ / mean OLS bias, over all worlds | 0.17 | 0.14 |
+
+The one-sided test in the bias direction is oversized by about 3 points among the tested worlds at T = 260,
+and a quarter of the worlds cannot be tested; at T = 520 it is within about 1.5 points. Without the
+Stambaugh correlation (corr = 0, T = 260) the two-sided rate on tested worlds is 4.9 % for an AR(0.99) score
+and 5.0 % for a random walk (with 26 % and 48 % of worlds "not enough data").
+
+## The registered statistic of a backtest
+
+A backtest's `hypothesis` registers one quantity; `statistic_series(sheet, real, *, benchmark)`
+gives the series whose mean is that quantity, and `registered_inference(sheet, real, series, *, benchmark=None)`
+its analytic leg. A run without a hypothesis registers the excess return, `greater`, threshold 0
+(`NO_HYPOTHESIS`, [OURS]). How the run's returns are read (first-release booked returns, the next-period
+window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-statistic).
+
+| Quantity | Series | Inference (`method`) |
+|---|---|---|
+| `excess_return` | x_s = attribution return − cash return, per session (raw returns without a cash rate, `meta["no_cash_rate"]`) | EWC t of the mean (`ewc_mean`) |
+| `alpha` | u_s = y_s − β̂₀·x_s − β̂₁·x_{s−1}, intercept kept, so mean(u) = α̂ | `ols_hac(y, [1, x, x_lag], lrv="ewc")`, t of α̂ (`dimson_ewc`) |
+| `active_return` | strategy minus benchmark attribution return | EWC t of the mean (`ewc_mean`) |
+| `signal_link`, several entities | IC_d = Spearman(scores_d, next-period returns_d), average ranks for ties, over the names with both finite | EWC t of the mean IC (`ewc_mean`) |
+| `signal_link`, one entity | z_t = x̃_{t−1}·y_t / mean(x̃²) (`ah_statistic_series`), mean(z) = β̂ᶜ | Amihud–Hurvich (`amihud_hurvich`) |
+
+- **Dimson alpha.** Dimson (1979), "Risk measurement when shares are subject to infrequent trading", *Journal
+  of Financial Economics* 7(2), 197–226, sums the slopes on leads and lags of the market return. quant-lab uses
+  the spec's restricted form, the current and one lagged benchmark return: y_t = α + β₀·x_t + β₁·x_{t−1} + ε_t,
+  y and x the strategy's and the benchmark's excess returns, beta = β₀ + β₁. The first observation has no lag
+  and is dropped (`alpha_first_lag`). `extra`: `beta0`, `beta1`, `beta_sum`, `raw_active_mean` (the mean of the
+  strategy's minus the benchmark's return).
+- **Threshold and direction.** t = (estimate − threshold)/SE. `p_one_sided` is 1 − F(t) for `greater`, F(t) for
+  `less`, the two-sided p for `two_sided`; F is Student's t(ν), ν = ⌊0.4·T^(2/3)⌋ (EWC), or N(0, 1) for
+  Amihud–Hurvich (ν is `None`).
+- **Not enough data.** Fewer than `INFERENCE_MIN_N` = 20 observations (pairs for Amihud–Hurvich) give
+  `reason: not_enough_data`: the estimate is kept, SE, t and p are NaN [OURS]. The deflated Sharpe ratio's
+  caller uses the same gate. Other reasons: `zero_variance`, `degenerate_lrv` (EWC), `singular_design` (Dimson),
+  `series_hole` (one entity).
+- **One entity.** `signal_link` on a universe that only ever holds one entity routes to `amihud_hurvich` with
+  `se` = `evaluation.predictive_se`. x is the score at decisions t₀..t₀+n, y_t the next-period return of decision
+  t − 1, so the last decision's return (no next score) is unused. Leading and trailing unscored decisions are
+  trimmed (`score_missing`); an unscored decision inside the stretch is `series_hole`: a time series is never
+  compacted [OURS]. `extra`: `rho_c`, `phi`, `beta_ols`, `rho_hat`, `se_method`, `assumptions`, `ah_reason`
+  (Amihud–Hurvich's own reason; its `too_few_observations` reads `not_enough_data`). A one-sided test discloses
+  `ah_one_sided_oversized_near_unit_root` (on Stambaugh's fixture the bias-direction
+  tail rejects about 8 % of tested worlds at 5 % with 260 decisions, and a quarter of worlds are not tested).
+- **Holes.** The rank IC drops decisions with fewer than `IC_MIN_NAMES` = 3 usable names (`ic_too_few_names`),
+  with every score or return tied (`ic_constant`), and skipped decisions (`decision_skipped`); names with a NaN
+  score or return leave that decision's IC (`meta["score_missing_names"]`, `meta["return_missing_names"]`). The
+  last decision's window ends with the run, not at a next fill, and is dropped (`ic_last_window`). A name stale at
+  the fill, delisted, or whose prints stop in the window is read as in
+  [BACKTEST.md](BACKTEST.md#the-registered-statistic) (`return_spans_fill`, `meta["ic_delisted_names"]`,
+  `ic_after_delisting`, `ic_partial_window`). Nothing is filled with zero.
+- **Compaction before EWC.** The EWC t runs on the series as kept: the dropped dates are removed, not filled, so
+  neighbouring observations of the kept series may be further apart in time than one period. The long-run
+  variance treats them as consecutive [OURS]; a series with many holes is better read with its `dropped` counts.
+  A one-entity series is never compacted (a hole inside is `series_hole`).
+- **Risk.** `benchmark_risk(real, benchmark)`: the Pearson correlation of the strategy's and the benchmark's
+  attribution returns, the plain OLS beta of the excess returns and the Dimson beta β₀ + β₁, on the paired
+  observations, with their count.
+
+## The relabelling null of a backtest
+
+The null leg of a cross-sectional backtest (`run_null`, see [BACKTEST.md](BACKTEST.md#nulls)) reassigns each
+date's real scores across names with a map drawn once per draw and applied afresh at each date: by default a
+global permutation contracted to each date's scored set (a receiver takes the next scored name along its
+cycle). The null keeps the scored set and the NaN mask of every date and is uniform on its permutations; a
+receiver keeps its donor, so the donor's score path, while both stay scored and no name between them on the cycle
+returns, and the link between a name and its own scores is broken except at fixed points, as under any uniform
+permutation. Measured on a coverage-0.8 world: a receiver scored at two consecutive dates keeps its donor 68 % of the time, 84 %
+when its earlier donor is still scored. The real run keeps every name's own score path, so
+the null's persistence is lower than the real run's wherever the scored set moves. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
+p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
+draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
+the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
+reassignments add turnover, which lowers its net t: on net returns it is anti-conservative for `greater` (9.50 %
+at a nominal 5 % on the calibration worlds) and conservative for `less` (2.25 %); two-sided follows the
+null's centre (2.25 % on the zero-drift worlds, anti-conservative when the extra costs pull the null toward 0); the report
+discloses the side that applies (`null_net_anticonservative`, which the combined null p reads as NaN pending a
+ruling, or `null_net_conservative`).
+
+A per-date shuffle (an independent permutation of the scores at every date) is not this null: it breaks the
+persistence of the scores, so on worlds where a name's score has a permanent component and its mean return
+is persistent, a chance correlation of the two survives the whole sample in the real run but not in the
+shuffled ones, and the shuffle's null is too narrow. The calibration uses it as a negative control; on its
+worlds the shuffle did not over-reject (4.8 %), so that control is a strict expected failure, not a pass.
 
 ## The random-text null
 
@@ -167,6 +303,55 @@ dates do about as well), the side after the encoder's cutoff has enough data and
 (p at least 0.05) or of the wrong sign, or a declared encoder-free sibling is not supported. The decision
 rule itself does not change.
 
+## Search and multiplicity
+
+A backtest is rarely the first variant tried. The library corrects the best of N trials in two ways
+(`quant_lab.stats`; the backtest's evaluation applies them).
+
+- **Effective number of trials** (`effective_n`). Bailey and López de Prado (2014), "The deflated Sharpe
+  ratio", *J. of Portfolio Management* 40(5), Appendix A.3, eq. (9): N_eff = ρ̄ + (1 − ρ̄)·M, with M the
+  number of trials and ρ̄ their average pairwise correlation, clipped to [0, 1]. N_eff is a real number:
+  M near-identical trials (ρ̄ ≈ 1) count as about one, M independent ones as M. The paper warns that the
+  estimate is unreliable with more trials than observations: given the series length T, M > T emits an
+  `[n_eff_unreliable]` warning, which the caller discloses.
+- **Šidák** (`sidak`, `sidak_level`). Šidák (1967), "Rectangular confidence regions for the means of
+  multivariate normal distributions", *JASA* 62(318), 626–633: the corrected p of the best of N_eff
+  trials is p* = 1 − (1 − p)^N_eff, and the per-trial level is α* = 1 − (1 − α)^(1/N_eff).
+- **Probabilistic Sharpe ratio** (`sharpe_moments`, `psr`, `sharpe_se`). Bailey and López de Prado
+  (2012), "The Sharpe ratio efficient frontier", *J. of Risk* 15(2), eq. (11), built on the asymptotic distribution of ŜR in eq. (8):
+  PSR(SR*) = Φ((ŜR − SR*)·√(T − 1) / √(1 − γ̂₃·ŜR + ((γ̂₄ − 1)/4)·ŜR²)). ŜR is non-annualised
+  (mean / sd, ddof = 1), γ̂₃ the sample skewness and γ̂₄ the sample **non-excess** kurtosis (moment
+  estimators). A non-positive radicand gives NaN with `degenerate_moments`; it is never clipped. So do
+  moments no distribution has, γ̂₄ < 1 + γ̂₃² (Pearson 1916; typically an excess kurtosis passed as γ̂₄),
+  within a relative tolerance `KURT_BOUND_TOL` = 1e-9 [OURS], since the paper's example sits exactly on the
+  bound. The PSR is asymptotic: these functions set no minimum T beyond 2, and the caller gates short
+  series.
+- **Deflated Sharpe ratio** (`expected_max_sharpe`, `deflated_sharpe`). Bailey and López de Prado (2014),
+  eq. (2): DSR = PSR(SR₀), with the expected maximum Sharpe of N_eff trials, eq. (1),
+  SR₀ = √V·((1 − γ)·Φ⁻¹(1 − 1/N_eff) + γ·Φ⁻¹(1 − 1/(N_eff·e))), γ = 0.5772156649 (Euler–Mascheroni) and
+  V the variance of the trials' non-annualised Sharpes. The quantiles are taken from the upper tail
+  (Φ⁻¹(1 − p) as `norm.isf(p)`), which keeps their digits at large N_eff. Two guards:
+  - **trial-variance floor**: V is max(V, 1/T), and 1/T with fewer than two comparable trials
+    (`floor_applied`); 1/T is the variance of a Sharpe estimate under the null;
+  - **SR₀ ≥ 0**: the bracket turns negative below N_eff ≈ 1.28 (N_eff = 1.05 gives SR₀ ≈ −0.48·√V),
+    which would make DSR larger than PSR(0) and let two near-identical variants pass. SR₀ is clipped at 0
+    (`sr0_clipped`). With N_eff = 1 the result is PSR(0), labelled `psr`.
+
+  The paper's numerical example (pp. 9–10: N = 100, V = 1/2 annualised, T = 1,250, ŜR = 2.5 annualised,
+  γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
+  four digits.
+
+## Minimum detectable effect
+
+- **t form** (`mde_t`), the standard power formula: MDE = (t₁₋α*,ν + t_power,ν)·SE, one-sided (two-sided
+  uses α*/2), with α* the Šidák level and the normal when no ν is given. Defaults: 5 % and 80 % power. It
+  approximates the exact power, the noncentral t: at one-sided 5 % and 80 % power the exact power at the
+  MDE is 0.8005 at ν = 119, 0.8018 at ν = 30 and 0.8070 at ν = 5, so the formula slightly overstates the
+  MDE on few degrees of freedom.
+- **Sharpe form** (`mde_sharpe`) [OURS], for the hypotheses that DSR governs: the t form has no DSR
+  equivalent, so the MDE is given in Sharpe units, SR_MDE = SR₀ + (z₀.₉₅ + z₀.₈₀)·σ̂(SR) with σ̂(SR) the PSR
+  standard error evaluated at SR₀. Multiplying by the series' standard deviation gives a mean.
+
 ## The dry run
 
 Before the real run, `dry_run` runs the whole study on **one random-text draw** in place of the text, with
@@ -237,6 +422,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 
 | Parameter | Default |
 |---|---|
+| relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation contracted to each date's scored set (`RELABEL_MAP` `first_return`) [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |
@@ -256,6 +442,12 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | movement score | 10 subsamples of 80 %, reporting threshold z 1.645 |
 | dense graph limit | 6,000 nodes |
 | availability | 16:00 local cutoff, then the next session |
+| effective number of trials | N_eff = ρ̄ + (1 − ρ̄)·M, ρ̄ clipped to [0, 1]; `[n_eff_unreliable]` when M > T (B&LdP 2014, App. A.3) |
+| Šidák | p* = 1 − (1 − p)^N_eff; level α* = 1 − (1 − α)^(1/N_eff) |
+| deflated Sharpe | non-annualised inputs; γ̂₄ < 1 + γ̂₃² is `degenerate_moments` within `KURT_BOUND_TOL` 1e-9 [OURS]; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
+| minimum detectable effect | 5 % at the Šidák level, 80 % power (`mde_t`); Sharpe units at SR₀ for DSR-governed hypotheses (`mde_sharpe`, level 0.95) [OURS] |
+| registered statistic | at least `INFERENCE_MIN_N` = 20 observations [OURS]; rank IC over at least `IC_MIN_NAMES` = 3 names [OURS]; Dimson alpha with one lag (the spec's restricted form); no hypothesis: excess return, `greater`, 0 [OURS] |
+| Amihud–Hurvich | standard-normal reference for t [OURS]; at least `AH_MIN_N` = 20 pairs [OURS]; ρ̂ᶜ outside (−1, 1) is "not enough data" (ρ̂ᶜ ≤ −1 [OURS]); `se`: `ols` (default) or `ewc`; a NaN refused [OURS] |
 
 ## Reports and narratives
 

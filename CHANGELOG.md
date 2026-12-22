@@ -2,7 +2,7 @@
 
 ## 0.2.0 (unreleased)
 
-Phase 2b-1: the backtest engine, its command line and a price example.
+The backtest engine, its command line and a price example.
 
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
@@ -106,15 +106,88 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
   late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
   the journal check with data.
+- **Sheet hypothesis and evaluation blocks.** `hypothesis.quantity` is `excess_return`, `alpha`,
+  `active_return` or `signal_link` (`metric` and `hypothesis.metric` are refused `not_yet_supported`; a
+  `signal_link` with a benchmark is `[benchmark_unused]`). `evaluation.nulls` gains `kind` (`auto`, `relabel`,
+  `time_shift`), `random_text` (`auto`, `off`) and `random_text_draws`; draws are at least 20 when set
+  (`[null_draws_too_few]`, was 1; a YAML bool is `[int_type]`), and `random_text_draws` that no leg can use is
+  `[random_text_draws_unused]`. `evaluation.baselines` takes `equal_weight` and
+  `{encoder_free: {measure, measure_params}}` (was a list of names; a repeat is `[duplicate_baseline]`);
+  `evaluation.predictive_se` (`ols`, `ewc`) and `evaluation.benchmark` (runs without a hypothesis;
+  `[benchmark_misplaced]` beside one) are new. Seed streams `RELABEL_STREAM` (3) and `DRYRUN_STREAM` (4).
+  **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): 0.2.0 is unreleased,
+  so no hash was published.
+- **Benchmark run** (`benchmark_run`, `benchmark_sheet`, `benchmark_session_flags`): the sheet's benchmark
+  run through the engine alone in its class at zero cost, held long at gross 1, so it is booked first release
+  as the strategy is; `[benchmark_missing]`, `[benchmark_absent]` (both refused before a recorded run starts,
+  so no ledger entry), `[benchmark_delisted]` (a print gap reaching
+  the stale check would book the delisting return), `[benchmark_never_held]`, `[benchmark_return_gap]`; the
+  stale, catch-up and uninvested sessions and the first fill given per session, counted and disclosed
+  (`benchmark_stale_sessions`, `benchmark_held_late`).
+- **Registered statistic series and inference** (`statistic_series`, `registered_inference`, `benchmark_risk`,
+  `booked_entity_returns`, `next_period_returns`, `StatisticSeries`, `RegisteredInference`): the series whose
+  mean is the registered quantity (excess return; Dimson alpha residual with one lag; active return; rank IC
+  per decision on first-release booked returns, a name's window starting at its first print after the fill and
+  taking the delisting return once, in the window of the delisting; the Amihud-Hurvich z series on one entity), dated at aware
+  UTC instants, with what was dropped counted; its EWC, Dimson or Amihud-Hurvich t in the registered direction
+  and threshold, `not_enough_data` below 20 observations (an alpha or one-entity `signal_link` series that is not
+  the run's own is `[bad_option]`); beta and correlation to the benchmark. A complete
+  top-level run carries `BacktestResult.statistic` and, when a benchmark is declared, `BacktestResult.benchmark`
+  (`RunOptions.statistic`, on by default; internal reruns pass `False` with `ledger=False`; the search ledger stores this series).
+- **Search ledger** `quant-lab/ledger/v1` (`quant_lab.backtest`): every top-level `run_backtest` is recorded
+  (`RunOptions.ledger`: a path, else `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`; `False` records nothing
+  and discloses `not_recorded`) with a start entry before its first booking window, then a completion with its
+  stored attribution returns and statistic series, or a failure. Entries are hash-chained and written under an
+  exclusive lock (`[ledger_locked]` after 30 s; a directory that cannot be written is `[ledger_unwritable]`);
+  `check_ledger` finds an edit, a missing or changed series file and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
+  `ledger_prefix` and `effective_trials` (N, comparable variants, ρ̄ of the statistic series over pairs with at
+  least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
+  A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
+  discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
+- **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `null_p_floor`,
+  `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
+  reassigns each date's real scores (a global permutation contracted to each date's scored set; or a circular
+  order, `RELABEL_MAP`), replacing the specification's stateful donor map, which drifts toward the identity; the statistic is the registered HAR t,
+  gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
+  `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun
+  and is computed in batches. Draws are seeded by index, run in a process pool (`workers`, fork on Linux, spawn
+  elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. On factor worlds with
+  persistent means and permanent score components, the rank-IC size is in its band (4.0 % at the attainable 4.5 %)
+  with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
+  anti-conservative for `greater` (its reassignments add turnover), so that calibration is a strict expected
+  failure and the fallback to gross is pending a ruling. The net bias is disclosed by the registered direction
+  (`null_net_anticonservative`, for which `combined_null_p` gives NaN, or `null_net_conservative`; two-sided by
+  the null's centre; a gap within `NET_TURNOVER_RTOL` is not disclosed). A relabelling
+  that is the identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The
+  checkpoint head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind, the null's
+  revision (`NULL_REVISION`) and numpy's version; a checkpoint is checked whole (UTF-8, every line, no draw
+  written twice with other values) before a torn tail is healed. Forked pool workers do not keep the run lock and
+  exit when their parent dies. `relabel_step` refuses an image that is not a permutation covering the scored set.
+  `TradingCalendar.close_utc` is memoised per calendar.
+- **Attribution returns off a zero equity** are NaN, not infinite: a book that goes through zero equity no longer
+  refuses its statistic and its ledger entry.
+- **Time-shift null** (`run_null(kind="time_shift")`, `shift_gap`, `shift_offsets`, `shift_predictions`): each
+  name's score path shifted circularly over the scored span, every offset in [g, T_d − g] enumerated (g the
+  model's lookback and horizon plus 20 sessions, in decisions, plus one decision period), `not_enough_data` below
+  20 independent shifts, offsets or offsets with a t,
+  the enumeration's p. `signal_link` needs no rerun (the Amihud–Hurvich t on one entity, the rank IC t on
+  several); strategy-return quantities rerun each offset. Calibrated on Stambaugh's fixture (the conjunction
+  with the Amihud–Hurvich test), without an effect, with a planted effect, and on a 5-name cost-bearing world.
+- **Random-text null leg** (`run_null(kind="random_text")`, `needs_random_text`, `random_text_inputs`,
+  `combined_null_p`; `quant_lab.stats.unigram_pool`, factored out of the study runner unchanged): for models
+  that read text, each draw recomputes the predictions on random vectors and tokens from the unigram pool,
+  under its own cache variant (`random-text:<b>`) with a fresh cache, and books through the real run's
+  `PreparedRun`; a per-draw checkpoint (`nulls/random_text.jsonl`, `quant-lab/null-draw/v1` lines) and the
+  status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
 
 ## 0.1.0 (unreleased)
 
-Phase 1: the generic, point-in-time core, tested on synthetic data only.
+The generic, point-in-time core, tested on synthetic data only.
 
-- **Changed before release (phase 2a): long-run variance.** Every HAC test (`ols_hac`, `fama_macbeth`,
+- **Changed before release: long-run variance.** Every HAC test (`ols_hac`, `fama_macbeth`,
   `quantile_sorts`, new `hac_mean`) defaults to the EWC estimator of Lazarus, Lewis, Stock and Watson (2018)
   with Student's t(ν) p-values, ν = ⌊0.4·T^(2/3)⌋: the size of the t of a mean is 4.8–5.8 % from 12 to 120
   periods (it was 19.6 % at 12 periods with Newey–West 6 lags). New `lrv` option and study key: `ewc`, `nw`

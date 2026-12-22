@@ -1,4 +1,4 @@
-"""Point-in-time universe and delisting policy (plan 2b-1, Task 5)."""
+"""Point-in-time universe and delisting policy."""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ def test_members_hash_is_order_free():
     assert members_hash(("B", "A")) == members_hash(("A", "B")) != members_hash(("A",))
 
 
-# ---------------------------------------------------------------- Task 5 review fixes
+# ---------------------------------------------------------------- edge cases
 
 
 def test_non_finite_membership_values_refused():

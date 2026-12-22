@@ -1,4 +1,4 @@
-"""Vectorised and incremental series paths of PointInTimeView (plan 2b-1, Task 1)."""
+"""Vectorised and incremental series paths of PointInTimeView."""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def test_normalize_refuses_naive_datetime64():
         SeriesFrame.from_frame(df)
 
 
-# ---------------------------------------------------------------- Task 1 review fixes
+# ---------------------------------------------------------------- edge cases
 
 
 def test_panel_keeps_a_cell_withdrawn_to_nan():
