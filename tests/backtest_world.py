@@ -189,6 +189,36 @@ class CrashWorld(World):
     def strategy_sheet(self, **over):
         return self.sheet(**{**self.sheet_kw, **over})
 
+    def write(self, folder, **over):
+        """The world on disk: ``data/series.csv`` (a ``files.series`` source) and ``strategy.yaml``; returns the
+        sheet's path."""
+        import csv
+        import json
+        from pathlib import Path
+
+        folder = Path(folder)
+        (folder / "data").mkdir(parents=True, exist_ok=True)
+        with (folder / "data" / "series.csv").open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(REQUIRED), lineterminator="\n")
+            w.writeheader()
+            for r in self.rows:
+                iso = {k: r[k].isoformat() for k in ("valid_date", "observed_at", "known_at")}
+                w.writerow({**r, **iso, "value": repr(r["value"])})
+        d = sheet_dict(
+            mkt_path="data/series.csv",
+            period={
+                "start": self.start.isoformat(),
+                "end": self.end.isoformat(),
+                "as_of": "2030-01-01T00:00:00Z",
+            },
+            universe={"static": {"entities": list(self.entities)}},
+        )
+        d["instruments"] = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}}
+        d.update({**self.sheet_kw, **over})
+        path = folder / "strategy.yaml"
+        path.write_text(json.dumps(d, indent=1), encoding="utf-8")  # JSON is YAML
+        return path
+
     def run(self, options=None, **over):
         from quant_lab.backtest.engine import RunOptions, run_backtest
 
@@ -228,3 +258,45 @@ def levered_crash_world(
             p *= 1.0 + (crash if i == crash_row else 0.001)
         w.price("A", d, p)
     return w
+
+
+def crash_universe_world(
+    jump_row: int = 60,
+    n_sessions: int = 120,
+    direction: str = "greater",
+    seed: int = 3,
+    on_bankrupt: str = "stop",
+    quantity: str = "excess_return",
+    scores: dict | None = None,
+):
+    """Five names ``A``..``E`` with small seeded daily moves; ``C`` jumps +150 % at session ``jump_row``. The real
+    run replays fixed scores (``A`` 5 down to ``E`` 1) into a 2x long-short of the top and bottom fifths (long
+    ``A``, short ``E``): it never goes bankrupt. A relabelling draw that gives ``C`` the lowest score shorts it
+    and goes bankrupt at ``jump_row``. ``scores`` replaces the real run's scores (``C`` lowest: the real run goes
+    bankrupt). Returns ``(sheet, catalog, real)``."""
+    import numpy as np
+
+    from quant_lab.backtest.engine import RunOptions, run_backtest
+    from quant_lab.backtest.models import Prediction
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))[:n_sessions]
+    w = World(tuple("ABCDE"), start=days[0], end=days[-1])
+    rng = np.random.default_rng(seed)
+    for e in w.entities:
+        p = 100.0
+        for i, d in enumerate(days):
+            if i:
+                p *= 2.5 if (e == "C" and i == jump_row) else 1.0 + 0.01 * rng.standard_normal()
+            w.price(e, d, p)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"quantile": {"n": 5, "long": "top", "short": "bottom"}, "gross": 2.0},
+                schedule={"daily": True}, cash={"financing_spread_bp": 0.0},
+                evaluation={"lookahead_check": "off", "on_bankrupt": on_bankrupt},
+                hypothesis={"quantity": quantity, "direction": direction})  # fmt: skip
+    cat = w.catalog()
+    first = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False))
+    scores = scores or {"A": 5.0, "B": 4.0, "C": 3.0, "D": 2.0, "E": 1.0}
+    replay = {dl["decision"]: Prediction(dict(scores)) for dl in first.decision_lines}
+    real = run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False))
+    return s, cat, real

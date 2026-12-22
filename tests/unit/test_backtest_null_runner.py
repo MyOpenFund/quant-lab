@@ -332,3 +332,71 @@ def test_a_forked_child_leaving_the_lock_block_keeps_the_parents_lock(tmp_path):
                 pass
     if child:
         os._exit(0)
+
+
+# --- null draws that go bankrupt -----------------------------------------------------------------------------
+
+
+def test_null_draws_bankrupt_counted():  # the real run never goes bankrupt; draws that short C do
+    import math
+
+    from backtest_world import crash_universe_world
+
+    s, cat, real = crash_universe_world(jump_row=60)
+    assert real.bankruptcy is None
+    rep = run_null(s, cat, real, kind="relabel", draws=20)
+    disc = {d.code: d for d in rep.disclosures}
+    bankrupt = [d for d in rep.draws_detail if d.bankrupt is not None]
+    assert rep.status == "done" and rep.n_used == 20 and rep.n_nan == 0
+    assert bankrupt and disc["null_draws_bankrupt"].count == len(bankrupt)
+    assert all(d.bankrupt == "truncated" and math.isfinite(d.statistic) for d in bankrupt)  # 61 sessions: a t
+    assert rep.to_dict()["draws_detail"][bankrupt[0].draw]["bankrupt"] == "truncated"
+
+
+_WORST = {"greater": -float("inf"), "less": float("inf"), "two_sided": 0.0}
+
+
+@pytest.mark.parametrize("direction", ["greater", "less", "two_sided"])
+def test_early_bankrupt_draw_is_the_worst_value(direction):  # bankrupt at its 4th session: no t
+    from backtest_world import crash_universe_world
+
+    s, cat, real = crash_universe_world(jump_row=3, direction=direction)
+    rep = run_null(s, cat, real, kind="relabel", draws=20)
+    early = [d for d in rep.draws_detail if d.bankrupt == "no_t"]
+    assert early and rep.n_nan == 0 and rep.n_used == rep.draws == 20
+    for d in early:
+        assert d.statistic == _WORST[direction] and d.statistic_gross == _WORST[direction]
+    assert {d.code: d for d in rep.disclosures}["null_draws_bankrupt"].count == len(early)
+    stats = [d.statistic for d in rep.draws_detail]
+    from quant_lab.stats._common import monte_carlo_p
+
+    assert rep.p == monte_carlo_p(stats, rep.observed, rep.tail)[0]
+    json.dumps(rep.to_dict(), allow_nan=False)
+
+
+def test_early_bankrupt_draw_survives_the_checkpoint(tmp_path):
+    from backtest_world import crash_universe_world
+
+    s, cat, real = crash_universe_world(jump_row=3)
+    path = tmp_path / "relabel.jsonl"
+    first = run_null(s, cat, real, kind="relabel", draws=20, checkpoint=path)
+    again = run_null(s, cat, real, kind="relabel", draws=20, checkpoint=path)
+    assert [d.statistic for d in again.draws_detail] == [d.statistic for d in first.draws_detail]
+    assert again.p == first.p and again.n_nan == 0
+
+
+def test_continue_keeps_an_early_bankrupt_draw_out_of_the_p():  # the earlier behaviour, flagged
+    import math
+
+    from backtest_world import crash_universe_world
+
+    s, cat, real = crash_universe_world(jump_row=3, on_bankrupt="continue")
+    rep = run_null(s, cat, real, kind="relabel", draws=20)
+    flagged = [d for d in rep.draws_detail if d.bankrupt is not None]
+    assert flagged and all(d.bankrupt == "continued" for d in flagged)
+    assert all(not math.isinf(d.statistic) for d in rep.draws_detail)
+    assert {d.code: d for d in rep.disclosures}["null_draws_bankrupt"].count == len(flagged)
+
+
+def test_null_revision_is_2():
+    assert nulls.NULL_REVISION == 2

@@ -945,3 +945,67 @@ def test_the_ledger_stores_the_registered_statistic():
     assert got["statistic"].to_numpy() == pytest.approx(st.values, abs=1e-15)
     # the returns sit at the session closes; these decisions are at the close, so they share rows
     assert len(df) == len(res.equity) and df["attribution_return"].notna().all()
+
+
+# --- the cut at a bankruptcy ---------------------------------------------------------------------------------
+
+
+def test_statistic_cut_at_bankruptcy():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    assert len(r.statistic.values) == 31 and r.statistic.dropped["after_bankruptcy"] == len(r.equity) - 31
+    assert r.statistic.values[30] == pytest.approx(-1.0) and r.statistic.dates[-1] == close_at(
+        r.bankruptcy.session
+    )
+
+
+def test_continue_keeps_the_full_statistic():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(on_bankrupt="continue").run()
+    assert len(r.statistic.values) == len(r.equity) and "after_bankruptcy" not in r.statistic.dropped
+
+
+def test_bankrupt_on_the_last_session_keeps_every_observation():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(crash_row=59).run()
+    assert r.bankruptcy.row == 59 and len(r.statistic.values) == 60
+    assert "after_bankruptcy" not in r.statistic.dropped
+
+
+def test_bankrupt_on_the_first_held_session_has_no_t():  # decision 0 fills at session 1: session 2 is held
+    from backtest_world import levered_crash_world
+
+    assert levered_crash_world(crash_row=1).run().bankruptcy is None  # not held yet
+    r = levered_crash_world(crash_row=2).run()
+    inf = registered_inference(r.result_inputs["sheet"], r, r.statistic)
+    assert r.bankruptcy.row == 2 and len(r.statistic.values) == 3
+    assert inf.reason == "not_enough_data" and math.isnan(inf.t)
+
+
+def test_alpha_pairs_cut_at_bankruptcy():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world()
+    alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
+    r = w.run(hypothesis=alpha)
+    s = r.statistic
+    assert s.dropped["after_bankruptcy"] > 0 and max(s.dates) <= close_at(r.bankruptcy.session)
+    inf = registered_inference(r.result_inputs["sheet"], r, s)  # the recomputed regression is cut alike
+    assert inf.n == len(s.values)
+
+
+def test_signal_link_and_its_null_plan_cut_at_bankruptcy():  # a decision series: decisions up to b's close
+    from backtest_world import crash_universe_world
+    from quant_lab.backtest import nulls
+
+    *_, real = crash_universe_world(quantity="signal_link", scores={"A": 5.0, "B": 4.0, "C": 1.0, "D": 2.0,
+                                                                         "E": 3.0})  # fmt: skip
+    b = close_at(real.bankruptcy.session)
+    after = sum(1 for d in real.decisions if d.at > b)
+    assert real.bankruptcy.row == 60 and after > 0
+    assert real.statistic.dropped["after_bankruptcy"] == after and max(real.statistic.dates) <= b
+    plan = nulls._ic_plan(real)
+    assert all(it is None for it, d in zip(plan, real.decisions, strict=True) if d.at > b)

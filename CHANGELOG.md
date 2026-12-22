@@ -270,6 +270,15 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`Bankruptcy`) and the disclosure `bankrupt` in both modes; `evaluation.ruin_level` flags a fall below the
   running peak (`BacktestResult.ruin`, `Ruin`, disclosure `ruin_level_reached`). Module `quant_lab.backtest.ruin`
   (`bankruptcy_row`, `ruin_row`, `floor_equity`).
+- **After a bankruptcy.** Under `stop` the registered series stops at the bankruptcy session (a decision series at
+  the decisions up to its close; `dropped["after_bankruptcy"]`), benchmark pairs at the earlier bankruptcy of the
+  two, and the metrics read the sessions up to and including it. The decision gains `degraded_reasons` (the
+  `not_enough_data` reasons, then `bankrupt` in either mode), `bankrupt` and `ruin`; a bankrupt run is not
+  attainable and `Evaluation.degraded` reads `degraded_reasons`. `backtest run` and `backtest dryrun` exit 3 on
+  any degraded reason, `[degraded_data]` for data reasons and `[bankrupt]` for a bankruptcy, and print
+  `degraded_reasons`. A null draw records `bankrupt` (`truncated`, `no_t`, `continued`); a draw bankrupt before
+  it has a t scores as the worst value in the tested direction (`nulls.WORST_VALUE`, `null_score`), never dropped;
+  `null_draws_bankrupt` counts them. `NULL_REVISION` is 2.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:
@@ -293,6 +302,9 @@ written against the development tree:
 - A run whose attribution equity reaches zero now has a floored equity frame by default (`on_bankrupt: stop`):
   its `equity.parquet`, the returns the ledger stores and every figure read from them stop at the bankruptcy
   session. `on_bankrupt: continue` gives the earlier frame.
+- `NULL_REVISION` 2: a null checkpoint written before it is refused by its head (a run directory's is moved
+  aside and the leg reruns); its draw lines lack `bankrupt`.
+- `decision["degraded_reasons"]` is what a client reads for exit 3 (`not_enough_data` alone misses a bankruptcy).
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
 

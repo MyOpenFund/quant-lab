@@ -692,6 +692,12 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     absent = len(a) + len(b) - 2 * len(common)
     if absent:
         dropped["benchmark_session_absent"] = absent
+    ends = [x.bankruptcy.session for x in (real, benchmark) if bankruptcy_cut(x) is not None]
+    if ends:  # cut at the earlier bankruptcy session of the two (each floored there)
+        keep = [s for s in common if s <= min(ends)]
+        if len(keep) < len(common):
+            dropped["after_bankruptcy"] = len(common) - len(keep)
+        common = keep
     uninvested = set(flags.uninvested)
     stale = set(flags.stale)
     cols = ("attribution_return", "cash_return")
@@ -743,6 +749,21 @@ def _dimson(y: np.ndarray, x: np.ndarray) -> np.ndarray | None:
 
 def _closes(cal: TradingCalendar, sessions) -> tuple[datetime, ...]:
     return tuple(cal.close_utc(s) for s in sessions)
+
+
+def bankruptcy_cut(real: BacktestResult) -> int | None:
+    """The equity row the statistics stop at: the bankruptcy row under ``on_bankrupt: stop``
+    (``real.bankruptcy``), else ``None`` (no cut)."""
+    bk = getattr(real, "bankruptcy", None)
+    return bk.row if bk is not None and bk.mode == "stop" else None
+
+
+def bankruptcy_close(real: BacktestResult) -> datetime | None:
+    """The close of the bankruptcy session under ``on_bankrupt: stop`` (``bankruptcy_cut``): a decision series
+    keeps the decisions at or before it."""
+    if bankruptcy_cut(real) is None:
+        return None
+    return _calendar(real, None).close_utc(real.bankruptcy.session)
 
 
 def _universe_entities(real: BacktestResult) -> set[str]:
@@ -814,7 +835,32 @@ def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
     reason)``; a hole inside the stretch (an unscored decision, or a window without a return) is
     ``series_hole`` (a time series is never compacted)."""
     entity, oe = _one_entity_inputs(real, cal)
-    return _one_entity_stretch(_one_entity_scores(real, entity), oe)
+    x = _one_entity_scores(real, entity)
+    n = live_decisions(real)
+    if n == x.size:
+        return _one_entity_stretch(x, oe)
+    cut = _OneEntity(*(None if a is None else a[:n] for a in (oe.returns, oe.spans_fill, oe.partial, oe.after,
+                                                              oe.delisted)))  # fmt: skip
+    xs, ys, k0, dropped, meta, reason = _one_entity_stretch(x[:n], cut)
+    return xs, ys, k0, {**dropped, "after_bankruptcy": int(x.size - n)}, meta, reason
+
+
+def metrics_cut(real: BacktestResult) -> tuple[pd.DataFrame, int]:
+    """What ``performance_metrics`` reads of a run: its equity rows up to and including the bankruptcy row under
+    ``on_bankrupt: stop`` (``bankruptcy_cut``; every row otherwise), and how many of its decisions (from the
+    first) enter the turnover (``live_decisions``)."""
+    b = bankruptcy_cut(real)
+    eq = real.equity if b is None else real.equity.iloc[: b + 1]
+    return eq, live_decisions(real)
+
+
+def live_decisions(real: BacktestResult) -> int:
+    """How many decisions (from the first) a decision series keeps: those at or before the close of the
+    bankruptcy session under ``on_bankrupt: stop`` (``bankruptcy_close``), else all."""
+    cut = bankruptcy_close(real)
+    if cut is None:
+        return len(real.decisions)
+    return sum(1 for d in real.decisions if d.at <= cut)
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -837,7 +883,11 @@ def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar)
         dropped[code] = dropped.get(code, 0) + 1
 
     last = len(real.decisions) - 1
+    cut = bankruptcy_close(real)
     for k, d in enumerate(real.decisions):
+        if cut is not None and d.at > cut:
+            drop("after_bankruptcy")
+            continue
         if k == last:  # its window ends with the run, not at a next fill: a truncated period
             drop("ic_last_window")
             continue
@@ -906,7 +956,13 @@ def statistic_series(
     if quantity == "excess_return":
         eq = real.equity
         values = eq["attribution_return"].to_numpy(dtype=float) - eq["cash_return"].to_numpy(dtype=float)
-        return StatisticSeries(quantity, "session", _closes(cal, eq["session"]), values, bname, {},
+        sessions = list(eq["session"])
+        dropped0: dict[str, int] = {}
+        b = bankruptcy_cut(real)
+        if b is not None and b + 1 < len(sessions):
+            dropped0["after_bankruptcy"] = len(sessions) - (b + 1)
+            values, sessions = values[: b + 1], sessions[: b + 1]
+        return StatisticSeries(quantity, "session", _closes(cal, sessions), values, bname, dropped0,
                                {"no_cash_rate": sheet.cash.rate is None})  # fmt: skip
     if quantity in ("alpha", "active_return"):
         p = _benchmark_pairs(real, _need_benchmark(benchmark, quantity))

@@ -161,6 +161,13 @@ equity) and disclose `bankrupt` ("bankrupt: the capital fell to zero on <date>; 
 <x>"). The booking side is unchanged: a decision whose booking equity is at or below zero still sends the book to
 cash (`equity_depleted`).
 
+Under `stop` every statistic stops at `b`: the registered series keeps the sessions up to `b` (a decision series,
+the signal link, the decisions at or before `b`'s close), counted in `dropped["after_bankruptcy"]`; the metrics
+read the sessions up to and including `b` ([the result](#the-result-and-the-run-directory)); a null draw is cut
+at its own bankruptcy ([nulls](#nulls)). In both modes the decision lists `bankrupt` in `degraded_reasons`
+(never in `not_enough_data`), the rule is not attainable and the command line exits 3 with `[bankrupt]`
+([evaluation](#evaluation)).
+
 `evaluation.ruin_level` (0, off; in [0, 1)) flags the first session whose attribution equity is at or below
 `(1 - ruin_level)` times its running peak, the peak starting at the initial equity (`ruin.ruin_row`):
 `BacktestResult.ruin` (`row`, `session`, `drawdown`, `level`) and the disclosure `ruin_level_reached`. A flag
@@ -788,9 +795,17 @@ beside it. The observed value is `registered_inference` on the real run's statis
   `greater` at a nominal 5 %, 2.25 % for `less` and two-sided (zero-drift worlds, null centred below 0).
 - A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
   per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
+- **Bankrupt draws.** Each rerun is floored on its own path ([bankruptcy](#bankruptcy)) and its statistic cut at
+  its own bankruptcy session; the draw records `bankrupt`: `truncated` (it keeps that cut statistic), `no_t` (it
+  went bankrupt too early to have a t, fewer than `INFERENCE_MIN_N` observations: the p scores it as the worst
+  value in the tested direction, `WORST_VALUE`, `-inf` for `greater`, `+inf` for `less`, 0 for the two-sided |t|,
+  on its compared and its gross statistic, so it never counts as at least as extreme as the observed value and is
+  never dropped) or `continued` (`on_bankrupt: continue`: the booked path, a draw without a t left out as any
+  other). The checkpoint line keeps what the draw computed (no t: null) and the report applies the score
+  (`null_score`). All three are counted in `null_draws_bankrupt`.
 - `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
   tail (`greater`: positive, `less`: negative, `two_sided`: absolute values), with its Monte Carlo SE; draws
-  without a t are left out (`null_draws_nan`). An observed statistic without a t runs no draw
+  without a t are left out (`null_draws_nan`), except a draw bankrupt before it has a t (above). An observed statistic without a t runs no draw
   (`not_enough_data`).
 - **Workers.** `workers > 1` runs the draws in a `ProcessPoolExecutor`: fork on Linux only, spawn elsewhere
   (`NULL_START_METHOD` [OURS]: macOS defaults to spawn, and fork there is unsafe with threads). The payload
@@ -1044,7 +1059,8 @@ units; the Sharpe form has `se_sharpe`, the Sharpe's standard error at SR₀, in
 
 **Decision** (`decision`): `rule` ("corrected analytic p < 0.05 and null p < 0.05"), `correction`,
 `analytic_p_corrected`, `dsr`, `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
-status, p, usable draws), `attainable`, `not_enough_data`, `disclosures`, `verdict: null` and `reason`
+status, p, usable draws), `attainable`, `not_enough_data`, `degraded_reasons`, `bankrupt`, `ruin`,
+`disclosures`, `verdict: null` and `reason`
 ("exploratory: no confirmatory gate yet"). `not_enough_data` names `rho_c_ge_1` (the Amihud–Hurvich ρ̂ᶜ at or above 1),
 `independent_shifts_below_20` (the time shift's ⌊T_d/g⌋ or its offsets below 20), `too_few_observations` (fewer
 than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing),
@@ -1062,8 +1078,11 @@ registered direction: no null p, so not attainable, pending a ruling on the fall
 names why: the DSR's reason or the registered inference's), `no_hypothesis`; `random_text_off`,
 `analytic_leg_unavailable`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. The
 module's constants are reached with `importlib.import_module("quant_lab.backtest.evaluate")` (the package's
-`evaluate` is the function). `Evaluation.degraded` is true when
-`not_enough_data` is not empty.
+`evaluate` is the function). `degraded_reasons` is the `not_enough_data` list followed by `bankrupt` when the
+run's attribution equity reached zero ([bankruptcy](#bankruptcy), in either `on_bankrupt` mode): a bankruptcy is
+its own reason, never a `not_enough_data` one, and the rule is not attainable. `bankrupt` is `{session, mode,
+raw_final_attribution}` or `None`; `ruin` is `{session, drawdown, level}` or `None` (`evaluation.ruin_level`: a
+flag, not a degraded reason). `Evaluation.degraded` is true when `degraded_reasons` is not empty.
 
 ## The dry run
 
@@ -1145,7 +1164,11 @@ run's fields and the positions booked at each close, and it builds the journal w
   costs, financing and borrow paid and interest earned over the initial equity (the cash legs of the run's
   intervals, from decision 0). A quantity that is undefined is `None`: a ratio of a flat curve (a standard
   deviation at or below `ZERO_SD_TOL`), a dispersion of one session, CAGR and Calmar once the attribution equity
-  has reached zero or below (disclosed `equity_not_positive`).
+  has reached zero or below (disclosed `equity_not_positive`). Under `on_bankrupt: stop` the metrics read the
+  sessions up to and including the bankruptcy session `b` (`inference.metrics_cut`): `sessions` is `b + 1`,
+  `max_drawdown` -1, `cagr` and `calmar` `None`, the volatility and the Sharpe ratios on the returns up to `b`
+  (its -1 included), the turnover on the decisions at or before `b`'s close; the cash legs stay the run's
+  totals (the book's own accounts). The baselines' metrics are cut the same way.
 - **Inference** is the EWC t of the mean excess return per session (`hac_mean`: mean, t, p, estimator, nu, n)
   and both Sharpe ratios, an indication only.
 - **Card split.** The same inference on the sessions on or before a cutoff and on those after it. The cutoff is
@@ -1373,19 +1396,21 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   default criteria into `DIR`, by default `runs/dryrun/<sheet id>/` next to the sheet ([OURS]), `--workers` as
   for `run` (`min(4, os.cpu_count())` by default), `--ledger` as for `run` (the real run's search ledger). It
   prints `dir`, `files`, `sheet` (`id`, `sheet_hash`), `data_fingerprint`, `verdict`, `failing`, `legs` (each
-  leg's status), `criteria`, `workers`, `not_enough_data` (the real run's decision list), `ledger` (`recorded`,
+  leg's status), `criteria`, `workers`, `not_enough_data` (the real run's decision list), `degraded_reasons`
+  (likewise), `ledger` (`recorded`,
   `run_id`, `kind_of_run` and `dir` as `run` shows it) and `timings`. A `DIR` holding a run's files beside its
   status (`journal.jsonl`, `result.json`, ...: a run directory, not a dry run's) is `[bad_out_dir]`, nothing
   removed. A `suspect` verdict exits `1` with `[dryrun_suspect]`
-  (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists
-  `not_enough_data` exits `3` with `[degraded_data]`, as `run` does: the data cannot answer, which is not a
+  (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists degraded
+  reasons exits `3` with `[degraded_data]` and `[bankrupt]` as `run` does: the run cannot answer, which is not a
   success; else `0`.
 - `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
   folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
   `sheet_hash`), `data_fingerprint`, `decisions`, `workers`, `not_enough_data` (the decision's list, empty
-  when the data can answer), `lookahead` (the status), `lookahead_box`, `journal`
+  when the data can answer), `degraded_reasons` (the decision's list: `not_enough_data`, then `bankrupt`),
+  `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
   the hash of the run's completion entry), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
@@ -1427,10 +1452,12 @@ written journal that does not check (`[journal_check_failed]`); or a journal che
 (`[journal_check_failed]`; a journal with an unreadable line, cut or edited, fails the check `readable`). A
 `vacuous` look-ahead test exits `0` with `quant-lab: warning [lookahead_vacuous] ...` on stderr.
 
-`3` (`EXIT_DEGRADED`, as in phase 1): a complete run whose decision lists `not_enough_data` (see
-[the decision rule's components](#evaluation): too few observations, ρ̂ᶜ at or above 1, fewer than 20
-independent shifts or usable draws), exploratory runs included. The run directory is written and the summary
-printed first, then `quant-lab: [degraded_data] the data cannot answer: [...]` goes to stderr.
+`3` (`EXIT_DEGRADED`, as in phase 1): a complete run whose decision lists degraded reasons (`degraded_reasons`,
+see [the decision rule's components](#evaluation): too few observations, ρ̂ᶜ at or above 1, fewer than 20
+independent shifts or usable draws, and `bankrupt`), exploratory runs included. The run directory is written and
+the summary printed first, then `quant-lab: [degraded_data] the data cannot answer: [...]` goes to stderr for the
+data reasons and `quant-lab: [bankrupt] the capital fell to zero on <date> ...` for a bankruptcy (both when both
+apply).
 "The data cannot answer" is not a success: an exit `0` would let a client, or an LLM driving the command, read
 a run that could never have shown the effect as one that looked and found an answer; the reasons are in the
 result's `decision` and the summary's `not_enough_data` [OURS]. A failed look-ahead test or journal check
@@ -1544,7 +1571,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
 | relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (pending a ruling) |
 | null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision (over the decisions with a scored name), K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
-| null revision | 1, bound by every checkpoint head with numpy's version; bumped on any change to what a draw computes | `nulls.NULL_REVISION` | [OURS] |
+| null revision | 2 (bankrupt draws floored and cut on their own path), bound by every checkpoint head with numpy's version; bumped on any change to what a draw computes | `nulls.NULL_REVISION` | [OURS] |
+| null draw bankrupt before a t | the worst value in the tested direction (`-inf` for `greater`, `+inf` for `less`, 0 for the two-sided abs t) on the compared and the gross statistic, never dropped; counted with the cut draws in `null_draws_bankrupt`; under `on_bankrupt: continue` a draw without a t is dropped as before | `nulls.WORST_VALUE`, `nulls.null_score` | [OURS] |
+| statistics after a bankruptcy | under `on_bankrupt: stop`: session series up to the bankruptcy session, decision series the decisions at or before its close (`dropped["after_bankruptcy"]`); benchmark pairs cut at the earlier bankruptcy of the strategy and the benchmark; the time shift's scored span and the one-entity series likewise | `inference.bankruptcy_cut`, `inference.live_decisions`, `inference.statistic_series` | the specification; the pairs' earlier cut [OURS] |
+| metrics after a bankruptcy | sessions up to and including the bankruptcy session, turnover on the decisions up to its close; the cash legs stay the run's totals | `inference.metrics_cut` | the specification; turnover and cash legs [OURS] |
+| bankrupt degraded reason | `bankrupt`, after the `not_enough_data` reasons in `degraded_reasons`; not attainable; exit 3 with `[bankrupt]` | `evaluate.BANKRUPT_REASON`, `cli.BANKRUPT_CODE` | the specification |
 | net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
@@ -1613,7 +1644,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % power, t form; the Sharpe form for DSR-governed hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |
-| attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the corrected analytic leg is missing (`analytic_leg_unavailable`) or the null p is NaN | `evaluate.evaluate` | [OURS] |
+| attainable | false when a null leg did not run, was refused or lacks data, `degraded_reasons` is not empty (a bankruptcy included), there is no hypothesis, the corrected analytic leg is missing (`analytic_leg_unavailable`) or the null p is NaN | `evaluate.evaluate` | [OURS] |
 | null draws in the decision | a leg with fewer than 20 usable draws is `null_draws_below_20` | `evaluate.NULL_DRAWS_MIN_P` | from the empirical p |
 | result timings | the null reports in `result.json` leave out `seconds` and `workers` (the `Evaluation` keeps them) | `result` | [OURS] |
 | stale null checkpoint in a run directory | moved to `nulls/<kind>.stale.jsonl`, the leg rerun, `null_checkpoint_discarded` (also a head that differs only in the observed value, or a file the leg refuses with `[bad_checkpoint]`: rerun once); an explicit `checkpoint=` stays `[bad_checkpoint]` | `evaluate.STALE_SUFFIX` | [OURS] |

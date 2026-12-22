@@ -58,6 +58,7 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -126,10 +127,11 @@ per worker."""
 
 NULL_CHECKPOINT_SCHEMA = "quant-lab/backtest-null-checkpoint/v1"
 """The head of a backtest null checkpoint (distinct from the study runner's ``quant-lab/null-checkpoint/v1``)."""
-NULL_REVISION = 1
+NULL_REVISION = 2
 """The revision of the null's draws, bound by checkpoint heads [OURS]. Bump it on any change to what a draw
 computes (the maps, the seeding, the shift, the random text, the statistic of a draw), so that a resume never
-mixes draws of two revisions."""
+mixes draws of two revisions. Revision 2: a draw's rerun is floored and its statistic cut at its own bankruptcy
+(``evaluation.on_bankrupt: stop``), and a draw records ``bankrupt``."""
 NULL_DRAW_SCHEMA = "quant-lab/null-draw/v1"
 """The schema of a checkpoint's draw line (after the ``NULL_CHECKPOINT_SCHEMA`` head)."""
 
@@ -326,6 +328,17 @@ def _shift_span(
     return (min(scored), max(scored)) if scored else None
 
 
+def _scored_span(real: BacktestResult) -> tuple[int, int] | None:
+    """``_shift_span`` of the real run on the decisions a decision series keeps (``inference.live_decisions``:
+    those at or before the close of the bankruptcy session under ``on_bankrupt: stop``)."""
+    from quant_lab.backtest.inference import bankruptcy_cut, live_decisions
+
+    if bankruptcy_cut(real) is None:
+        return _shift_span(real.predictions, _skipped(real))
+    n = live_decisions(real)
+    return _shift_span({d: p for d, p in real.predictions.items() if d < n}, _skipped(real))
+
+
 def _source(d: int, span: tuple[int, int], offset: int) -> int:
     s0, s1 = span
     return s0 + (d - s0 - offset) % (s1 - s0 + 1)
@@ -362,10 +375,7 @@ def shift_predictions(real: BacktestResult, offset: int) -> dict[int, Prediction
     uncertainties move with the scores."""
     if isinstance(offset, bool) or not isinstance(offset, int | np.integer):
         raise QuantLabError("bad_option", f"offset must be an integer, got {offset!r}")
-    skipped = _skipped(real)
-    return _shift(
-        real.predictions, _universes(real), skipped, _shift_span(real.predictions, skipped), int(offset)
-    )
+    return _shift(real.predictions, _universes(real), _skipped(real), _scored_span(real), int(offset))
 
 
 def _mask_differs(predictions, universes, skipped, span, offsets) -> tuple[int, int, int]:
@@ -608,8 +618,12 @@ class NullDraw:
     ``random-text:<b>``, the draw's input variant), the registered t (``NULL_STATISTIC``), the raw estimate, the
     gross t (``gross_returns``; ``None`` without a rerun or for ``signal_link``), the null run's turnover (likewise)
     and the number of decisions whose skip differs from the real run's. ``same_as_real``: the draw's predictions
-    equal the real run's at every decision (a random-text draw that never reached the text). ``seconds`` (the
-    draw's wall time) does not enter equality: draws are compared by what they computed."""
+    equal the real run's at every decision (a random-text draw that never reached the text). ``bankrupt`` is
+    ``None`` for a draw whose rerun never reached zero equity, else ``truncated`` (floored under ``on_bankrupt:
+    stop``, its statistics cut at its own bankruptcy session), ``no_t`` (likewise, with no t left: the report scores
+    it as the worst value in the tested direction, ``null_score``) or ``continued`` (``on_bankrupt: continue``:
+    the booked path kept). The draw holds what was computed (NaN without a t), as its checkpoint line does.
+    ``seconds`` (the draw's wall time) does not enter equality: draws are compared by what they computed."""
 
     draw: int
     label: str
@@ -619,6 +633,7 @@ class NullDraw:
     turnover: float | None
     skipped_differ: int
     same_as_real: bool = False
+    bankrupt: Literal["truncated", "no_t", "continued"] | None = None
     seconds: float = field(default=0.0, compare=False)
 
 
@@ -738,10 +753,15 @@ def _payload(
                        for it in pl.ic if it is not None and len(it[2]) >= IC_MIN_NAMES}  # fmt: skip
     if kind == "time_shift":
         pl.universes = _universes(real)
-        pl.span = _shift_span(real.predictions, skipped)
-    if one:
-        entity, pl.one = _one_entity_inputs(real, _calendar(real, None))
-        pl.one_x = _one_entity_scores(real, entity)
+        pl.span = _scored_span(real)
+    if one:  # cut at the decisions a decision series keeps, as the observed series is (``_one_entity_xy``)
+        from quant_lab.backtest.inference import _OneEntity, live_decisions
+
+        n = live_decisions(real)
+        entity, oe = _one_entity_inputs(real, _calendar(real, None))
+        pl.one = _OneEntity(*(None if a is None else a[:n] for a in (oe.returns, oe.spans_fill, oe.partial,
+                                                                     oe.after, oe.delisted)))  # fmt: skip
+        pl.one_x = _one_entity_scores(real, entity)[:n]
     return pl
 
 
@@ -783,10 +803,11 @@ def _stat(sheet, res, bench) -> tuple[float, float]:
 
 def _ic_plan(real: BacktestResult, by_universe: bool = False) -> list:
     """Per decision, the names entering the rank IC and their next-period returns, as ``_ic_series`` selects them
-    (a selection by name only); ``None`` for a decision without an IC. The names are those with a finite real
-    score (the relabelling keeps the real NaN mask), or with ``by_universe`` every name of the decision's
-    universe (the time shift moves the mask: ``_ic_stat`` drops the names whose null score is NaN)."""
-    from quant_lab.backtest.inference import _calendar, _windows
+    (a selection by name only); ``None`` for a decision without an IC, a decision after the close of the
+    bankruptcy session included. The names are those with a finite real score (the relabelling keeps the real NaN
+    mask), or with ``by_universe`` every name of the decision's universe (the time shift moves the mask:
+    ``_ic_stat`` drops the names whose null score is NaN)."""
+    from quant_lab.backtest.inference import _calendar, _windows, bankruptcy_close
 
     w = _windows(real, _calendar(real, None))
     cols = {e: j for j, e in enumerate(w.names)}
@@ -794,9 +815,10 @@ def _ic_plan(real: BacktestResult, by_universe: bool = False) -> list:
     skipped = {d for d, s in _skipped(real).items() if s}
     plan: list = []
     last = len(real.decisions) - 1
+    cut = bankruptcy_close(real)  # the decisions after the bankruptcy session leave, as in ``_ic_series``
     for k, d in enumerate(real.decisions):
         p = real.predictions.get(d.index)
-        if k == last or d.index in skipped or p is None:
+        if k == last or d.index in skipped or p is None or (cut is not None and d.at > cut):
             plan.append(None)
             continue
         names, rets = [], []
@@ -982,7 +1004,7 @@ def _shift_draw(pl: _Payload, o: int) -> NullDraw:
             x = pl.one_x.copy()
             x[s0 : s1 + 1] = np.roll(pl.one_x[s0 : s1 + 1], o)
             for d, why in pl.skipped.items():
-                if why:
+                if why and d < x.size:
                     x[d] = math.nan
             t, est = _one_entity_t(pl, x)
             return NullDraw(o, label, t, est, None, None, 0)
@@ -1031,7 +1053,32 @@ def _rerun_draw(
     null_skipped = _skipped(res)
     differ = sum(1 for d in set(null_skipped) | set(pl.skipped) if null_skipped.get(d) != pl.skipped.get(d))
     same = inputs is not None and _same_scores(res.predictions, pl.predictions)
-    return NullDraw(b, label, t, est, tg, turnover, differ, same)
+    return NullDraw(b, label, t, est, tg, turnover, differ, same, _bankrupt_kind(res, t))
+
+
+def _bankrupt_kind(res: BacktestResult, t: float) -> str | None:
+    """``NullDraw.bankrupt`` of a draw's rerun ``res`` with registered t ``t``."""
+    bk = res.bankruptcy
+    if bk is None:
+        return None
+    if bk.mode == "continue":
+        return "continued"
+    return "no_t" if math.isnan(t) else "truncated"
+
+
+WORST_VALUE = {"positive": -math.inf, "negative": math.inf, "abs": 0.0}
+"""The statistic a draw bankrupt before it has a t takes, by tail [OURS]: the worst value in the tested direction
+(``-inf`` for ``greater``, ``+inf`` for ``less``, 0 for the two-sided |t|), so it never counts as at least as
+extreme as the observed value in favour of the strategy, and it is never dropped as a NaN draw."""
+
+
+def null_score(draw: NullDraw, tail: str) -> NullDraw:
+    """``draw`` as the p reads it: a draw bankrupt with no t (``bankrupt == "no_t"``) takes ``WORST_VALUE[tail]``
+    as its statistic and, when it has one, its gross statistic; any other draw is returned as it is."""
+    if draw.bankrupt != "no_t":
+        return draw
+    w = WORST_VALUE[tail]
+    return replace(draw, statistic=w, statistic_gross=None if draw.statistic_gross is None else w)
 
 
 def _same_scores(a: Mapping[int, Prediction], b: Mapping[int, Prediction]) -> bool:
@@ -1113,9 +1160,10 @@ def _is_num(v: Any, none: bool = False) -> bool:
 
 def _typed(x: Mapping[str, Any]) -> bool:
     """A draw line's types: ``draw`` and ``skipped_differ`` integers, ``label`` a string, ``same_as_real`` a
-    boolean, the statistics numbers or null (NaN is written as null)."""
+    boolean, ``bankrupt`` null or one of its codes, the statistics numbers or null (NaN is written as null)."""
     return (_is_int(x["draw"]) and _is_int(x["skipped_differ"]) and isinstance(x["label"], str)
             and isinstance(x["same_as_real"], bool) and _is_num(x["seconds"])
+            and x["bankrupt"] in (None, "truncated", "no_t", "continued")
             and all(_is_num(x[k], none=True) for k in ("statistic", "estimate", "statistic_gross", "turnover")))  # fmt: skip
 
 
@@ -1375,7 +1423,7 @@ def _run_null(
         disclosures.append(Disclosure("stationarity_assumed", "the time shift compares the real alignment of scores "
                                       "and returns with circularly shifted ones: it assumes the joint process is "
                                       "stationary, so that every offset is a draw of the same law"))  # fmt: skip
-        span = _shift_span(real.predictions, skipped)
+        span = _scored_span(real)
         if span is not None:
             t_d = span[1] - span[0] + 1
             g = shift_gap(sheet, real).g_decisions
@@ -1383,7 +1431,8 @@ def _run_null(
             if span != (0, len(real.decisions) - 1):
                 out = len(real.decisions) - t_d
                 disclosures.append(Disclosure("shift_span", f"{out} decision(s) outside the scored span (before "
-                                              "the first or after the last finite score) are not shifted",
+                                              "the first or after the last finite score, or after the bankruptcy "
+                                              "session) are not shifted",
                                               out))  # fmt: skip
             offsets = list(shift_offsets(g, t_d))
             if n_independent >= TIME_SHIFT_MIN_INDEPENDENT and len(offsets) >= TIME_SHIFT_MIN_INDEPENDENT:
@@ -1391,6 +1440,7 @@ def _run_null(
     total = len(keys)
 
     def report(status: str, detail: list[NullDraw], used_workers: int) -> NullReport:
+        detail = [null_score(d, tail) for d in detail]
         stats = [d.statistic for d in detail]
         p, n_used, n_nan = _empirical(stats, observed, tail) if detail else (math.nan, 0, 0)
         p_gross = None
@@ -1405,6 +1455,22 @@ def _run_null(
             disc.append(
                 Disclosure("null_draws_nan", f"{n_nan} null draw(s) gave no t: left out of the p", n_nan)
             )
+        bk = Counter(d.bankrupt for d in detail if d.bankrupt is not None)
+        if bk:
+            parts = (
+                [f"{bk['truncated']} kept their statistic cut at their own bankruptcy"]
+                if bk["truncated"]
+                else []
+            )
+            if bk["no_t"]:
+                parts.append(
+                    f"{bk['no_t']} had no t left and count as the worst value in the tested direction"
+                )
+            if bk["continued"]:
+                parts.append(f"{bk['continued']} kept their booked path (on_bankrupt continue)")
+            n_bk = sum(bk.values())
+            disc.append(Disclosure("null_draws_bankrupt", f"{n_bk} null draw(s) went bankrupt: "
+                                   + "; ".join(parts), n_bk))  # fmt: skip
         details: dict[str, Any] = {}
         if kind == "time_shift" and detail:
             moved, lost, cells = _mask_differs(real.predictions, _universes(real), skipped, span,

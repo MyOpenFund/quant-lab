@@ -41,8 +41,11 @@ observed t is missing), ``zero_variance`` (a null whose observed t is missing be
 ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
 ``null_net_anticonservative`` (a leg whose net p is no test: no null p, not attainable),
 ``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
-``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
-``not_enough_data`` is not empty. See docs/BACKTEST.md (Evaluation).
+``degraded_reasons`` (the ``not_enough_data`` reasons, then ``bankrupt`` for a run whose attribution equity
+reached zero, in either ``on_bankrupt`` mode: not attainable), ``bankrupt`` (``{session, mode,
+raw_final_attribution}`` or ``None``), ``ruin`` (``{session, drawdown, level}`` or ``None``: a flag, no
+degradation), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when ``degraded_reasons`` is not
+empty. See docs/BACKTEST.md (Evaluation).
 """
 
 from __future__ import annotations
@@ -65,6 +68,7 @@ from quant_lab.backtest.inference import (
     RegisteredInference,
     benchmark_risk,
     benchmark_run,
+    metrics_cut,
     registered_inference,
     statistic_series,
 )
@@ -253,9 +257,11 @@ def baseline_sheet(sheet: StrategySheet, which: str) -> StrategySheet:
 
 def _run_metrics(res: BacktestResult) -> dict[str, float | None]:
     """``performance_metrics`` as the result computes it: the journal's turnover (``sum |target - held|`` per
-    decision) and the intervals' cash legs, without building the journal."""
+    decision) and the intervals' cash legs, without building the journal; up to the bankruptcy session under
+    ``on_bankrupt: stop`` (``inference.metrics_cut``; the cash legs stay the run's totals)."""
+    eq, n_decisions = metrics_cut(res)
     turnover = []
-    for dl in res.decision_lines:
+    for dl in res.decision_lines[:n_decisions]:
         tg = res.targets.get(dl["decision"])
         turnover.append(_exposure_and_turnover(None if tg is None else dict(tg.weights), dl["held"])[2])
     legs: dict[str, float] = {}
@@ -263,7 +269,7 @@ def _run_metrics(res: BacktestResult) -> dict[str, float | None]:
         for k, v in rec.cash_legs.items():
             legs[k] = legs.get(k, 0.0) + float(v)
     return performance_metrics(
-        res.equity,
+        eq,
         initial_equity=float(res.result_inputs["initial_equity"]),
         turnover=turnover,
         cash_legs=legs,
@@ -425,8 +431,9 @@ class Evaluation:
 
     @property
     def degraded(self) -> bool:
-        """The data cannot answer: ``decision["not_enough_data"]`` is not empty."""
-        return bool(self.decision["not_enough_data"])
+        """The run cannot answer: ``decision["degraded_reasons"]`` (the ``not_enough_data`` reasons, then
+        ``bankrupt``) is not empty."""
+        return bool(self.decision["degraded_reasons"])
 
     def to_dict(self) -> dict[str, Any]:
         def notes(xs):
@@ -586,7 +593,7 @@ def _analytic_unavailable(registered: RegisteredInference, correction: str, corr
 
 
 def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr: DSRResult | None,
-              nulls: NullsBlock) -> dict[str, Any]:  # fmt: skip
+              nulls: NullsBlock, real: BacktestResult | None = None) -> dict[str, Any]:  # fmt: skip
     legs = [r for r in (nulls.main, nulls.random_text) if r is not None]
     notes: list[str] = []
     if nulls.main is None:
@@ -616,17 +623,30 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         notes.append("analytic_leg_unavailable")
     ran = [r for r in legs if r.status != "not_run"]
     null_p = combined_null_p(*legs) if legs else math.nan
+    bk = None if real is None else real.bankruptcy
+    ruin = None if real is None else real.ruin
+    degraded = reasons + ([BANKRUPT_REASON] if bk is not None else [])
     attainable = (
-        bool(ran) and all(r.status == "done" for r in ran) and not reasons and correction != "none"
+        bool(ran) and all(r.status == "done" for r in ran) and not degraded and correction != "none"
         and math.isfinite(null_p) and analytic is None
     )  # fmt: skip
     return json_safe({
         "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
         "dsr": None if dsr is None else dsr.dsr, "null_p": null_p,
         "null_legs": [{"kind": r.kind, "status": r.status, "p": r.p, "n_used": r.n_used} for r in legs],
-        "attainable": attainable, "not_enough_data": reasons, "disclosures": list(dict.fromkeys(notes)),
-        "verdict": None, "reason": EXPLORATORY_REASON,
+        "attainable": attainable, "not_enough_data": reasons, "degraded_reasons": degraded,
+        "bankrupt": None if bk is None else {"session": bk.session.isoformat(), "mode": bk.mode,
+                                             "raw_final_attribution": bk.raw_final_attribution},
+        "ruin": None if ruin is None else {"session": ruin.session.isoformat(), "drawdown": ruin.drawdown,
+                                           "level": ruin.level},
+        "disclosures": list(dict.fromkeys(notes)), "verdict": None, "reason": EXPLORATORY_REASON,
     })  # fmt: skip
+
+
+BANKRUPT_REASON = "bankrupt"
+"""The degraded reason of a run whose attribution equity reached zero (``BacktestResult.bankruptcy``, in either
+``on_bankrupt`` mode): listed in ``decision["degraded_reasons"]`` after the ``not_enough_data`` reasons, never
+among them; the rule is not attainable."""
 
 
 STALE_SUFFIX = ".stale.jsonl"
@@ -834,7 +854,7 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
     nulls = NullsBlock(main, text)
-    decision = _decision(registered, correction, corrected_p, dsr, nulls)
+    decision = _decision(registered, correction, corrected_p, dsr, nulls, real)
     analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
     if analytic is not None:
         disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "

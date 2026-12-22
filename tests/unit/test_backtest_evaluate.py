@@ -890,3 +890,93 @@ def test_runs_reruns_and_serial_null_draws_hold_one_blas_thread(monkeypatch, wor
         assert _blas_threads() == {2}  # the caller's limit is given back
     assert set(seen) == {"_run", "_draw_chunk", "_cut_failures"}
     assert all(v == {1} for v in seen.values()), seen
+
+
+# --- bankruptcy: metrics, the decision -----------------------------------------------------------------------
+
+
+def _crash_returns_up_to_30() -> np.ndarray:
+    from backtest_world import levered_crash_world
+
+    eq = levered_crash_world(on_bankrupt="continue").run().equity
+    r = eq["attribution_return"].to_numpy(dtype=float)[:31].copy()
+    r[30] = -1.0  # the fall to zero
+    return r
+
+
+def test_metrics_up_to_bankruptcy():  # pinned on the crash fixture: the result's and the baselines' metrics
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    evaluate_mod = importlib.import_module("quant_lab.backtest.evaluate")
+    vol = np.std(_crash_returns_up_to_30(), ddof=1) * math.sqrt(252)
+    for m in (dict(r.result.metrics), evaluate_mod._run_metrics(r)):
+        assert m["sessions"] == 31 and m["max_drawdown"] == -1.0 and m["cagr"] is None and m["calmar"] is None
+        assert m["volatility"] == pytest.approx(vol, rel=1e-12)
+    full = levered_crash_world(on_bankrupt="continue").run()
+    t_before = [dl for dl in r.decision_lines if dl["decision"] <= 30]
+    assert (
+        len(t_before) == 31
+        and evaluate_mod._run_metrics(r)["turnover_per_decision"]
+        != evaluate_mod._run_metrics(full)["turnover_per_decision"]
+    )  # the decisions after the bankruptcy session leave the turnover
+
+
+def test_metrics_continue_keep_every_session():
+    from backtest_world import levered_crash_world
+
+    m = levered_crash_world(on_bankrupt="continue").run().result.metrics
+    m = m.model_dump() if hasattr(m, "model_dump") else m
+    assert m["sessions"] == 60
+
+
+def test_bankrupt_is_its_own_reason_not_not_enough_data():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world()
+    d = w.run().evaluation.decision
+    assert d["degraded_reasons"] == ["bankrupt"] and "bankrupt" not in d["not_enough_data"]
+    assert d["attainable"] is False
+    assert d["bankrupt"] == {"session": w.sessions[30].isoformat(), "mode": "stop",
+                             "raw_final_attribution": pytest.approx(d["bankrupt"]["raw_final_attribution"])}  # fmt: skip
+    assert d["bankrupt"]["raw_final_attribution"] < 0 and d["ruin"] is None
+
+
+def test_continue_is_flagged_bankrupt():
+    from backtest_world import levered_crash_world
+
+    ev = levered_crash_world(on_bankrupt="continue").run().evaluation
+    assert ev.decision["degraded_reasons"] == ["bankrupt"] and ev.decision["bankrupt"]["mode"] == "continue"
+    assert ev.degraded and ev.to_dict()["degraded"] is True
+
+
+def test_bankrupt_too_early_lists_both_reasons():
+    from backtest_world import levered_crash_world
+
+    d = levered_crash_world(crash_row=5).run().evaluation.decision
+    assert d["degraded_reasons"] == ["too_few_observations", "bankrupt"]
+    assert d["not_enough_data"] == ["too_few_observations"]
+
+
+def test_never_bankrupt_is_not_degraded():
+    from backtest_world import levered_crash_world
+
+    ev = levered_crash_world(crash_row=None).run().evaluation
+    assert ev.decision["degraded_reasons"] == [] and ev.decision["bankrupt"] is None and not ev.degraded
+
+
+def test_ruin_flag_is_not_degraded():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9)
+    d = w.run().evaluation.decision
+    assert d["ruin"] == {"session": w.sessions[30].isoformat(), "drawdown": pytest.approx(d["ruin"]["drawdown"]),
+                         "level": 0.9}  # fmt: skip
+    assert d["ruin"]["drawdown"] < -0.9 and d["degraded_reasons"] == [] and d["bankrupt"] is None
+
+
+def test_result_carries_the_bankrupt_decision():
+    from backtest_world import levered_crash_world
+
+    res = levered_crash_world().run().result
+    assert res.decision["degraded_reasons"] == ["bankrupt"] and res.decision["bankrupt"]["mode"] == "stop"

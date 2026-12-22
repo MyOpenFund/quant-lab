@@ -865,3 +865,39 @@ def test_dryrun_ledger_reaches_the_dry_run(folder, tmp_path, monkeypatch, arg, e
                            "--ledger", ledger])  # fmt: skip
     assert code == EXIT_ERROR and "stopped by the test" in stderr
     assert seen["ledger"] == (False if expected is False else tmp_path / "L")
+
+
+# --- bankruptcy ---------------------------------------------------------------------------------------------
+
+
+def test_cli_bankrupt_exits_3(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world().write(tmp_path / "crash")
+    out = tmp_path / "run"
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off"])
+    assert code == EXIT_DEGRADED, stderr
+    assert "quant-lab: [bankrupt] " in stderr and "[degraded_data]" not in stderr
+    assert scrub_paths(stderr) == stderr
+    body = assert_clean_json(stdout, tmp_path)
+    assert body["degraded_reasons"] == ["bankrupt"] and body["not_enough_data"] == []
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result["decision"]["degraded_reasons"] == ["bankrupt"]
+
+
+def test_cli_bankrupt_and_too_few_print_both_lines(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world(crash_row=5).write(tmp_path / "crash")
+    code, _, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    assert code == EXIT_DEGRADED
+    assert "quant-lab: [degraded_data] " in stderr and "quant-lab: [bankrupt] " in stderr
+
+
+def test_cli_ruin_flag_alone_exits_0(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9).write(tmp_path / "ruin")
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    assert code == EXIT_OK, stderr
+    assert json.loads(stdout)["degraded_reasons"] == []

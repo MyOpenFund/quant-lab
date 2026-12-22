@@ -430,8 +430,11 @@ def build_strategy_result(res) -> StrategyResult:
     for rec in res.intervals:
         for k, v in rec.cash_legs.items():
             legs[k] = legs.get(k, 0.0) + float(v)
+    from quant_lab.backtest.inference import metrics_cut
+
+    eq_m, n_decisions = metrics_cut(res)  # up to the bankruptcy session under on_bankrupt: stop
     metrics = performance_metrics(
-        eq, initial_equity=initial, turnover=[x.turnover for x in lines], cash_legs=legs
+        eq_m, initial_equity=initial, turnover=[x.turnover for x in lines[:n_decisions]], cash_legs=legs
     )
     disclosures = [Notice(code=d.code, message=d.message, count=d.count) for d in res.disclosures]
     warnings: list[Notice] = []
