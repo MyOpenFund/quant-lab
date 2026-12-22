@@ -5,7 +5,8 @@ a lint finding) or a usage error, with ``quant-lab: [code] message`` on stderr; 
 run finished and wrote its result, but its plain answer is ``not enough data`` (a primary test without
 a decision or an estimate, too few events or periods after an encoder's cutoff for inference, power
 below the floor at the declared effect, or too many skipped periods). A missing power computation alone
-is not degraded data (panel methods have none): the report lists it under limitations.
+is not degraded data (panel methods have none): the report lists it under limitations. ``backtest run``
+exits ``3`` too, after writing the run directory, when the run's decision lists ``not_enough_data``.
 
 A study or pre-registration argument may be a file or a folder (its ``prereg.yaml`` when present, else
 its ``study.yaml``); a file is recognised by its ``schema``. Relative paths in the study's source configs
@@ -54,6 +55,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -489,6 +491,10 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 # A journal file with an unreadable line (cut, edited into invalid JSON) is a failed check, named
 # ``readable`` [OURS: a client gets one signal for a journal that does not check].
 UNREADABLE_CHECK = "readable"
+# A complete run whose decision lists ``not_enough_data`` (exploratory runs included) exits ``EXIT_DEGRADED``
+# with ``quant-lab: [degraded_data] ...`` on stderr (phase 1's line) after every file is written: "the data cannot answer" is not a success [OURS]. An error
+# exit (a failed look-ahead test or journal check) takes precedence.
+DEGRADED_CODE = "degraded_data"
 
 
 # ``--ledger off`` records nothing; any other value is the ledger directory (``./off`` names a folder "off").
@@ -497,6 +503,26 @@ LEDGER_OFF = "off"
 
 def _ledger_arg(text: str) -> Path | Literal[False]:
     return False if text == LEDGER_OFF else Path(text)
+
+
+# ``backtest run --workers`` defaults to this many processes at most, fewer on a smaller machine; the library's
+# ``RunOptions.workers`` stays 1 [OURS: the null budget of 200 draws in 10 minutes is stated at 4 workers].
+DEFAULT_MAX_WORKERS = 4
+
+
+def default_workers() -> int:
+    """``min(DEFAULT_MAX_WORKERS, os.cpu_count())``, 1 when the count is unknown."""
+    return min(DEFAULT_MAX_WORKERS, os.cpu_count() or 1)
+
+
+def _workers_arg(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be an integer of at least 1, got {text!r}")
+    return n
 
 
 def _ledger_shown(arg: Path | Literal[False] | None, base: Path) -> str:
@@ -567,11 +593,15 @@ def _backtest_run(args: argparse.Namespace) -> int:
     except BaseException as e:
         _failed_before_run(out, e)
         raise
-    options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger)
+    workers = default_workers() if args.workers is None else args.workers
+    options = RunOptions(
+        out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger, workers=workers
+    )
     res = run_backtest(sheet, catalog, options=options)
     result = res.result
     check = check_journal(out)  # the files as written: result.json binds journal.jsonl
     lookahead = res.lookahead
+    not_enough = list((result.decision or {}).get("not_enough_data") or [])
     _print_json(
         {
             "run_dir": _shown(out, base),
@@ -582,6 +612,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
             "sheet": {"id": sheet.id, "sheet_hash": res.sheet_hash},
             "data_fingerprint": res.data_fingerprint,
             "decisions": len(res.decision_lines),
+            "workers": workers,
+            "not_enough_data": not_enough,
             "lookahead": lookahead.status,
             "lookahead_box": lookahead.box_text(),
             "journal": {
@@ -614,10 +646,15 @@ def _backtest_run(args: argparse.Namespace) -> int:
         print(f"{PROG}: {scrub_paths(str(e))}", file=sys.stderr)
     if failed:
         raise failed[-1]
+    code = EXIT_OK
     if lookahead.status == "vacuous":
         _warn("lookahead_vacuous", lookahead.box_text())
-        return VACUOUS_LOOKAHEAD_EXIT
-    return EXIT_OK
+        code = VACUOUS_LOOKAHEAD_EXIT
+    if not_enough:
+        msg = f"the data cannot answer: {not_enough} (see the result's decision)"
+        print(f"{PROG}: [{DEGRADED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+        code = EXIT_DEGRADED
+    return code
 
 
 def _backtest_validate(args: argparse.Namespace) -> int:
@@ -844,6 +881,13 @@ def _parser() -> argparse.ArgumentParser:
         metavar="PATH|off",
         help="search ledger directory, or 'off' to record nothing (default: QUANT_LAB_LEDGER, else "
         "~/.quant-lab/ledger/)",
+    )
+    sp.add_argument(
+        "--workers",
+        type=_workers_arg,
+        default=None,
+        metavar="N",
+        help=f"processes for the null draws (default: min({DEFAULT_MAX_WORKERS}, the CPU count))",
     )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))

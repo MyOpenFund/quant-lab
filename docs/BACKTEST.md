@@ -1130,11 +1130,12 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
   `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
   for approval before `run`.
-- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off]` runs the sheet on the catalog it builds
+- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
   folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
-  `sheet_hash`), `data_fingerprint`, `decisions`, `lookahead` (the status), `lookahead_box`, `journal`
+  `sheet_hash`), `data_fingerprint`, `decisions`, `workers`, `not_enough_data` (the decision's list, empty
+  when the data can answer), `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
   the hash of the run's completion entry), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
@@ -1142,7 +1143,9 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
   (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
   records nothing and the result discloses `not_recorded` (`./off` names a folder called `off`); without it
-  the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`.
+  the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--workers N` (at least 1, `[usage]`
+  otherwise) is `RunOptions.workers`, the processes of the null draws; the command's default is
+  `min(4, os.cpu_count())` (`cli.default_workers`), the library's stays 1. The draws do not depend on it.
   A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
   the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
   earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
@@ -1172,8 +1175,16 @@ scrubbed (`[validate_failed]`, `[explain_failed]` for the other two). `validate`
 writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
 written journal that does not check (`[journal_check_failed]`); or a journal check that fails
 (`[journal_check_failed]`; a journal with an unreadable line, cut or edited, fails the check `readable`). A
-`vacuous` look-ahead test exits `0` with `quant-lab: warning [lookahead_vacuous] ...` on stderr. Code `3` is not
-used by the backtest commands.
+`vacuous` look-ahead test exits `0` with `quant-lab: warning [lookahead_vacuous] ...` on stderr.
+
+`3` (`EXIT_DEGRADED`, as in phase 1): a complete run whose decision lists `not_enough_data` (see
+[the decision rule's components](#evaluation): too few observations, ρ̂ᶜ at or above 1, fewer than 20
+independent shifts or usable draws), exploratory runs included. The run directory is written and the summary
+printed first, then `quant-lab: [degraded_data] the data cannot answer: [...]` goes to stderr.
+"The data cannot answer" is not a success: an exit `0` would let a client, or an LLM driving the command, read
+a run that could never have shown the effect as one that looked and found an answer; the reasons are in the
+result's `decision` and the summary's `not_enough_data` [OURS]. A failed look-ahead test or journal check
+still exits `1`; with a vacuous look-ahead test as well, the code is `3` and both lines are printed.
 
 ## Examples
 
