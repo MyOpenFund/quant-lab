@@ -567,16 +567,23 @@ timing.
 shifted circularly by an offset o (in decisions) while the returns stay where they are. The null score of entity
 e at decision d is its real score at decision (d − o) mod T_d, kept for the names of d's universe; a name absent
 or unscored at the source decision gets NaN, so the NaN mask moves with the scores (`shift_mask_differs` counts
-the offsets whose mask is not the real one). Expected returns and uncertainties move with the scores.
+the offsets whose mask is not the real one, and `shift_nan_cells` the cells with a finite real score that get a
+NaN shifted one, over all offsets, with their share in the report's `details`). Expected returns and
+uncertainties move with the scores.
 
 - **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `TIME_SHIFT_MARGIN_SESSIONS` (20,
   spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
-  g = ⌈g_sessions / sessions_per_decision⌉ decisions, at least 1. Momentum with lookback 126 on weekly decisions
-  gives ⌈146 / 5⌉ = 30; a monthly model with lookback and horizon 0 gives 1 (so the one-entity calibration's
-  T counts decisions).
+  g = max(1, ⌈g_sessions / sessions_per_decision⌉) + `TIME_SHIFT_EXTRA_PERIODS` decisions. The extra decision
+  period is [OURS] and conservative: the registered statistic pairs a decision's score with the return of the
+  period after it, from the fill after the decision to the next fill, so the gap also covers that window, fill
+  lag included. Monthly decisions with lookback and horizon 0 show why: ⌈20 / 21⌉ = 1, and with g = 1 the nearest
+  wrapped offset (T_d − 1) gives decision k the score of decision k + 1, made inside k's return window (before
+  the fill that ends it) at every decision; with g = 2 never (a unit test). Momentum with lookback 126 on weekly
+  decisions gives ⌈146 / 5⌉ + 1 = 31.
 - **The offsets**: every o in [g, T_d − g] (`shift_offsets`), each a draw labelled `offset:<o>`. With
-  n_independent = ⌊T_d / g⌋ below `TIME_SHIFT_MIN_INDEPENDENT` (20, spec), or no offset, the leg is
-  `not_enough_data` and runs nothing.
+  n_independent = ⌊T_d / g⌋ below `TIME_SHIFT_MIN_INDEPENDENT` (20, spec), or fewer offsets than that, the leg
+  is `not_enough_data` and runs nothing; fewer than 20 offsets with a finite t also give `not_enough_data`
+  (`shift_too_few_finite`), with no p.
 - **The scored span** [OURS]: T_d counts the decisions from the first with a finite score to the last; the
   decisions outside it (a model's warm-up, or skips at the end) keep their real predictions and are not shifted
   (`shift_span` counts them). Shifting a warm-up of NaN scores into the middle would break every one-entity
@@ -695,10 +702,12 @@ stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 52
 
 The time shift reruns every offset for a strategy-return quantity. On a 5-entity copy of the perf world (20 years
 daily, weekly momentum, excess return; `test_time_shift_small_universe_budget`, bound 600 s at 4 workers [OURS],
-the spec's budget applied to the enumerated count), momentum with lookback 126 so that g = 30 and 933 offsets
-(T_d 992, 33 independent shifts): 860 s at 2 fork workers (0.92 s an offset) on a 4-core Linux machine shared
-with other jobs (load about 6). The 4-worker budget has not been measured on an idle machine; at 2 workers it is
-missed. A one-entity `signal_link` offset is one
+the spec's budget applied to the enumerated count), momentum with lookback 126 (measured with g = 30 before the
+extra decision period, 933 offsets on 992 decisions; with it, g = 31 and 931 offsets). Measured: a serial cost of
+about 1 CPU-s an offset (0.98–1.18 s); 860 s at 2 fork workers (0.92 s an offset) on a 4-core Linux machine
+shared with other jobs (load about 6). Extrapolated, about 250–300 s at 4 idle workers. **The 4-worker budget is
+unverified**: the test skips its assertion below 4 workers (`budget stated at 4 workers`), and the relabelling
+budget test does the same. A one-entity `signal_link` offset is one
 Amihud–Hurvich fit (about 0.5 ms): 260 offsets take about 0.13 s.
 
 **Calibration** (`tests/calibration/test_backtest_null_size.py`, 199 draws, size over all worlds with "not
@@ -721,8 +730,8 @@ Measured (2026-12-22, seed 20261222):
 
 **Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
 measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
-scores, monthly decisions with lookback and horizon 0, so g = 1 and every offset in [1, T] is a draw. The
-statistic is the Amihud–Hurvich t; both tails come from the same draws. "U" is the rate over all worlds (a world
+scores, monthly decisions with lookback and horizon 0; the test sets g = 1 (`shift_gap` now gives 2 with the
+extra decision period) and every offset in [1, T] is a draw. The statistic is the Amihud–Hurvich t; both tails come from the same draws. "U" is the rate over all worlds (a world
 without an observed t, ρ̂ᶜ ≥ 1, counted as no rejection), "C" over the tested worlds.
 
 | Case (T = 260 unless said) | tested | shift `greater` U / C | shift `less` U / C | conjunction `greater` U / C | conjunction `less` U | bounds |
@@ -739,7 +748,9 @@ corr −0.9, β planted at 2.8 × √((1 − ρ²)/T): the conjunction rejects 8
 alone 88.1 % and 91.0 %; bound > 50 %). The `slow` copy runs the same code on 400 worlds (power 200) with the
 bounds moved out by 3 Monte Carlo SE. The five-name cost-bearing calibration (threshold rule, 10 bp, excess
 return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %,
-`less` tail 5.5 %.
+`less` tail 5.5 %. These worlds (constant model, weekly) were run with g = 4, before the extra decision period;
+the gap is now 5 (offsets 5 to T_d − 5 instead of 4 to T_d − 4), and the rates have not been rerun. The
+one-entity cases set g = 1 themselves (`GAP` in the test) and are unchanged.
 
 ## The result and the run directory
 
@@ -1018,8 +1029,8 @@ used by the backtest commands.
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
 | relabelling donor map | an unscored receiver loses its entry; receivers in id order take the free donor of highest priority; a skipped real decision replays `Prediction({})` and keeps the map | `nulls.relabel_step`, `nulls.relabel_predictions` | the algorithm from the spec; these three rules [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
-| time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median [OURS] |
-| time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋) give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
+| time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
+| time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
 | time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
 | time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |

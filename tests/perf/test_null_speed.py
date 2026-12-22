@@ -12,7 +12,7 @@ from test_engine_speed import make_world, world  # noqa: F401 (the fixture)
 
 from quant_lab.backtest import parse_sheet
 from quant_lab.backtest.engine import RunOptions, run_backtest
-from quant_lab.backtest.nulls import NULL_START_METHOD, run_null
+from quant_lab.backtest.nulls import NULL_START_METHOD, run_null, shift_gap
 
 pytestmark = pytest.mark.perf
 
@@ -35,7 +35,9 @@ def test_relabel_200_draws_budget(world):  # noqa: F811
     print(f"\nrelabel excess: serial {serial:.2f} s/draw; 200 draws {rep.seconds:.1f} s at {workers} workers "
           f"({NULL_START_METHOD}), {rep.seconds / 200:.2f} s/draw; p {rep.p:.3f}")  # fmt: skip
     assert one.draws_detail == rep.draws_detail[:2]
-    assert rep.seconds < 600 or workers < 4  # 2 cores may miss the budget, stated at 4 workers
+    if workers < 4:  # the timing is printed above; the budget is not asserted on fewer workers
+        pytest.skip(f"budget stated at 4 workers; {workers} available")
+    assert rep.seconds < 600
 
 
 def test_signal_link_200_draws(world):  # noqa: F811
@@ -48,8 +50,8 @@ def test_signal_link_200_draws(world):  # noqa: F811
 
 
 def test_time_shift_small_universe_budget():
-    """5 entities, 20 years daily, weekly momentum (lookback 126, so g = 30 decisions and about 930 offsets; the perf
-    sheet's 252-session lookback gives g = 55 and fewer than 20 independent shifts), excess return: every offset in
+    """5 entities, 20 years daily, weekly momentum (lookback 126, so g = 31 decisions and about 930 offsets; the perf
+    sheet's 252-session lookback gives g = 56 and fewer than 20 independent shifts), excess return: every offset in
     [g, T_d - g] reruns."""
     sheet, cat = make_world(5)
     s = _with(sheet, {"quantity": "excess_return", "direction": "greater"})
@@ -60,8 +62,12 @@ def test_time_shift_small_universe_budget():
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     workers = min(4, cpus)  # the CPUs this process may use
     rep = run_null(s, cat, real, kind="time_shift", workers=workers)
-    print(f"\ntime shift excess, 5 entities: {rep.draws} offsets (T_d {len(real.decisions)}, n_independent "
+    g = shift_gap(s, real).g_decisions
+    print(f"\ntime shift excess, 5 entities: {rep.draws} offsets ({len(real.decisions)} decisions, g {g}, T_d "
+          f"{rep.draws + 2 * g - 1}, n_independent "
           f"{rep.n_independent}) {rep.seconds:.1f} s at {workers} workers ({NULL_START_METHOD}), "
           f"{rep.seconds / max(rep.draws, 1):.2f} s an offset; p {rep.p:.3f}")  # fmt: skip
     assert rep.status == "done" and rep.reruns
-    assert rep.seconds < 600 or workers < 4  # stated at 4 workers, as the relabelling budget
+    if workers < 4:  # the timing is printed above; the budget is not asserted on fewer workers
+        pytest.skip(f"budget stated at 4 workers; {workers} available")
+    assert rep.seconds < 600

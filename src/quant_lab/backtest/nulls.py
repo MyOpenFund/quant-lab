@@ -77,6 +77,7 @@ __all__ = [
     "NULL_STATISTIC",
     "RANDOM_TEXT_INPUTS",
     "RELABEL_MIN_SCORED",
+    "TIME_SHIFT_EXTRA_PERIODS",
     "TIME_SHIFT_MARGIN_SESSIONS",
     "TIME_SHIFT_MIN_INDEPENDENT",
     "NullDraw",
@@ -119,6 +120,11 @@ TIME_SHIFT_MARGIN_SESSIONS = 20
 
 TIME_SHIFT_MIN_INDEPENDENT = 20
 """Fewer independent shifts (``T_d // g``) than this give ``not_enough_data`` (the specification's 20)."""
+
+TIME_SHIFT_EXTRA_PERIODS = 1
+"""Decision periods added to the time shift's gap [OURS]: the registered statistic pairs a decision's score with
+the return of the period after it (from the fill after the decision to the next fill), so the gap also covers that
+window, fill lag included. Conservative: it removes offsets, never adds one."""
 
 NULL_KINDS = ("relabel", "time_shift", "random_text")
 
@@ -215,7 +221,8 @@ def relabel_predictions(real: BacktestResult, draw: int, seed: int) -> dict[int,
 class ShiftGap:
     """The time shift's gap: ``g_sessions = lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` (the sheet's model
     ``ModelInfo``), ``sessions_per_decision`` the median count of sessions from one decision session to the next
-    [OURS], and ``g_decisions = ceil(g_sessions / sessions_per_decision)``, at least 1."""
+    [OURS], and ``g_decisions = max(1, ceil(g_sessions / sessions_per_decision)) + TIME_SHIFT_EXTRA_PERIODS``
+    (the statistic's own return window, one decision period [OURS])."""
 
     g_sessions: int
     g_decisions: int
@@ -233,7 +240,7 @@ def shift_gap(sheet: StrategySheet, real: BacktestResult) -> ShiftGap:
     sess = [d.session for d in real.decisions]
     steps = [cal.sessions_strictly_between(a, b) + 1 for a, b in itertools.pairwise(sess)]
     spd = max(float(np.median(steps)), 1.0) if steps else 1.0
-    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)), spd)
+    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)) + TIME_SHIFT_EXTRA_PERIODS, spd)
 
 
 def shift_offsets(g: int, t_d: int) -> range:
@@ -501,7 +508,9 @@ class NullReport:
     statistic has no t; for the time shift also too few independent shifts). ``p`` is the empirical p of
     ``observed`` against the draws (Phipson and Smyth, the tail of the registered direction), ``mc_se`` its Monte
     Carlo SE (``None`` for the time shift's enumeration); ``p_gross`` the same on gross returns. ``reruns`` says
-    whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``."""
+    whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``.
+    ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
+    ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets)."""
 
     kind: Literal["relabel", "time_shift", "random_text"]
     status: Literal["done", "not_run", "refused", "not_enough_data"]
@@ -522,6 +531,7 @@ class NullReport:
     reruns: bool
     disclosures: tuple[Disclosure, ...] = ()
     draws_detail: list[NullDraw] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = {k: getattr(self, k) for k in (
@@ -532,6 +542,7 @@ class NullReport:
             {"code": x.code, "message": x.message, "count": x.count} for x in self.disclosures
         ]
         d["draws_detail"] = [asdict(x) for x in self.draws_detail]
+        d["details"] = dict(self.details)
         return json_safe(d)
 
 
@@ -898,7 +909,7 @@ def run_null(
     ``kind="relabel"`` takes ``draws`` draws, seeded by their index (``sheet.seed``, ``RELABEL_STREAM``).
     ``kind="time_shift"`` enumerates every offset in ``[g, T_d - g]`` (``shift_gap``, ``shift_offsets``), each a
     draw labelled ``offset:<o>``, so ``draws`` stays ``None``; ``n_independent = T_d // g`` below
-    ``TIME_SHIFT_MIN_INDEPENDENT``, or no offset, gives ``not_enough_data``; ``p`` is the enumeration's
+    ``TIME_SHIFT_MIN_INDEPENDENT``, fewer offsets than that, or fewer offsets with a t, give ``not_enough_data``; ``p`` is the enumeration's
     ``(1 + #{at least as extreme}) / (1 + |O|)`` with no Monte Carlo SE (``mc_se`` None).
     The relabelling and the time shift:
 
@@ -1023,7 +1034,7 @@ def run_null(
                                               "the first or after the last finite score) are not shifted",
                                               out))  # fmt: skip
             offsets = list(shift_offsets(g, t_d))
-            if n_independent >= TIME_SHIFT_MIN_INDEPENDENT:
+            if n_independent >= TIME_SHIFT_MIN_INDEPENDENT and len(offsets) >= TIME_SHIFT_MIN_INDEPENDENT:
                 keys = offsets
     total = len(keys)
 
@@ -1042,21 +1053,31 @@ def run_null(
             disc.append(
                 Disclosure("null_draws_nan", f"{n_nan} null draw(s) gave no t: left out of the p", n_nan)
             )
+        details: dict[str, Any] = {}
         if kind == "time_shift" and detail:
-            moved = _mask_differs(
-                real.predictions, _universes(real), skipped, span, [d.draw for d in detail]
-            )[0]
+            moved, lost, cells = _mask_differs(real.predictions, _universes(real), skipped, span,
+                                               [d.draw for d in detail])  # fmt: skip
+            share = lost / cells if cells else 0.0
+            details.update(shift_mask_differs=moved, shift_nan_cells=lost, shift_nan_share=share)
             if moved:
                 disc.append(Disclosure("shift_mask_differs", f"{moved} offset(s) give another NaN mask than the "
                                        "real scores (a name absent or unscored at the source decision gets NaN)",
                                        moved))  # fmt: skip
+            if lost:
+                disc.append(Disclosure("shift_nan_cells", f"{share:.1%} of the (decision, name) cells with a finite "
+                                       "real score get a NaN shifted score, over all offsets (the name is absent or "
+                                       "unscored at the source decision)", lost))  # fmt: skip
+        if kind == "time_shift" and status == "done" and n_used < TIME_SHIFT_MIN_INDEPENDENT:
+            status, p, p_gross = "not_enough_data", math.nan, None if p_gross is None else math.nan
+            disc.append(Disclosure("shift_too_few_finite", f"only {n_used} offset(s) gave a t: fewer than "
+                                   f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
         n_draws = len(keys) if kind == "time_shift" else draws
         se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(
             kind, status, n_draws, n_used, n_nan, observed, observed_gross, p, p_gross, se, tail, real_turnover,
             float(np.mean(turns)) if turns else None, n_independent, time.perf_counter() - t0, used_workers, reruns,
-            tuple(disc), detail,
+            tuple(disc), detail, details,
         )  # fmt: skip
 
     if math.isnan(observed) or (kind == "time_shift" and not keys):

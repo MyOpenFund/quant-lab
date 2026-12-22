@@ -16,6 +16,7 @@ from null_world import no_effect_world, one_entity_world
 from quant_lab.backtest import Prediction, RunOptions, nulls, run_backtest
 from quant_lab.backtest.inference import registered_inference, statistic_series
 from quant_lab.backtest.nulls import (
+    TIME_SHIFT_EXTRA_PERIODS,
     TIME_SHIFT_MARGIN_SESSIONS,
     TIME_SHIFT_MIN_INDEPENDENT,
     ShiftGap,
@@ -50,7 +51,7 @@ def ic6():
 
 @pytest.fixture(scope="module")
 def excess5():
-    w = no_effect_world(5, 1.6, seed=22, cost_bp=10.0, hypothesis=EXCESS,
+    w = no_effect_world(5, 2.2, seed=22, cost_bp=10.0, hypothesis=EXCESS,
                         portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}})  # fmt: skip
     return w, w.real()
 
@@ -76,7 +77,7 @@ def spy_run(monkeypatch):
 # --- the gap --------------------------------------------------------------------------------------------------
 
 
-def test_gap_in_decisions():  # momentum lookback 126, horizon 0, weekly: (126 + 20) / 5 sessions -> 30
+def test_gap_in_decisions():  # momentum lookback 126, horizon 0, weekly: (126 + 20) / 5 sessions -> 30, + 1
     w = World(("A", "B", "C"), start=date(2024, 1, 2), end=date(2024, 12, 31))
     for d in CAL.sessions_in_range(date(2023, 1, 3), date(2024, 12, 31)):
         for i, e in enumerate("ABC"):
@@ -86,13 +87,35 @@ def test_gap_in_decisions():  # momentum lookback 126, horizon 0, weekly: (126 +
     real = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
     g = shift_gap(s, real)
     assert isinstance(g, ShiftGap) and TIME_SHIFT_MARGIN_SESSIONS == 20
-    assert (g.g_sessions, g.sessions_per_decision, g.g_decisions) == (146, 5.0, 30)
+    assert TIME_SHIFT_EXTRA_PERIODS == 1  # ceil(146 / 5) = 30, plus the statistic's own period
+    assert (g.g_sessions, g.sessions_per_decision, g.g_decisions) == (146, 5.0, 31)
 
 
-def test_gap_monthly_one_entity_is_one_decision(one):  # Decision 15: lookback 0, horizon 0, monthly
+def test_gap_monthly_one_entity(one):  # lookback 0, horizon 0, monthly: ceil(20 / 21) = 1, + 1
     w, real = one
     g = shift_gap(w.sheet, real)
-    assert g.g_sessions == 20 and 20 <= g.sessions_per_decision <= 23 and g.g_decisions == 1
+    assert g.g_sessions == 20 and 20 <= g.sessions_per_decision <= 23 and g.g_decisions == 2
+
+
+def test_gap_covers_the_statistics_return_window(one):
+    """Monthly, lookback 0: the nearest wrapped offset T_d - g gives decision k the score of decision k + g. The
+    return the statistic pairs with decision k runs from its fill f_k to the next fill f_{k+1}; with g = 1 the
+    source decision k + 1 falls inside that window (before f_{k+1}: fill lag) at every decision, with the extra
+    period never."""
+    from quant_lab.backtest.inference import _calendar, _fill_sessions
+
+    w, real = one
+    cal = _calendar(real, None)
+    t = [d.session for d in real.decisions]
+    f = _fill_sessions(real, cal)
+    D = len(t)
+
+    def overlaps(g: int) -> int:  # the source score's session at or before the end of the return window
+        return sum(1 for k in range(D - 1 - g) if t[k + g] <= f[k + 1])
+
+    g = shift_gap(w.sheet, real).g_decisions
+    assert overlaps(g - TIME_SHIFT_EXTRA_PERIODS) == D - 1 - (g - TIME_SHIFT_EXTRA_PERIODS)  # every decision
+    assert overlaps(g) == 0
 
 
 def test_shift_offsets():
@@ -125,6 +148,25 @@ def test_shift_is_circular_and_universe_restricted(ic6):
     assert left > 0  # some names of the source decision are outside the target's universe
 
 
+def test_shift_is_circular_over_a_partial_span():
+    """Several names, the first 3 decisions without any score (a warm-up): the shift runs over the span."""
+    w = no_effect_world(6, 2, seed=24, churn=0.2)
+    w.scores[:3] = np.nan
+    real = w.real()
+    s0, s1 = 3, len(real.decisions) - 1
+    L = s1 - s0 + 1
+    universe = {dl["decision"]: set(dl["universe"]) for dl in real.decision_lines}
+    p = shift_predictions(real, 4)
+    for d, pd_ in p.items():
+        if d < s0:
+            assert pd_ == real.predictions[d]
+            continue
+        src = real.predictions[s0 + (d - s0 - 4) % L].scores
+        assert set(pd_.scores) == universe[d]
+        for e, v in pd_.scores.items():
+            assert (v == src[e]) if e in src and math.isfinite(src[e]) else math.isnan(v)
+
+
 def test_one_entity_shift_is_a_roll(one):
     _w, real = one
     x = np.array([real.predictions[d].scores["A"] for d in range(len(real.decisions))])
@@ -147,7 +189,8 @@ def test_shift_span_excludes_the_warm_up():
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     disc = {x.code: x for x in rep.disclosures}
     assert disc["shift_span"].count == 6
-    assert [d.label for d in rep.draws_detail] == [f"offset:{o}" for o in range(1, D - 6)]
+    g = shift_gap(w.sheet, real).g_decisions
+    assert [d.label for d in rep.draws_detail] == [f"offset:{o}" for o in range(g, D - 6 - g + 1)]
     assert rep.n_nan == 0  # no draw got a hole from the warm-up
 
 
@@ -207,14 +250,55 @@ def test_offsets_enumerated_and_bounded(ic6):
     json.dumps(rep.to_dict(), allow_nan=False)
 
 
-def test_not_enough_independent_shifts():  # weekly, 1 year: T_d about 52, g = 4 -> 13 < 20
+def test_not_enough_independent_shifts():  # weekly, 1 year: T_d about 52, g = 5 -> 10 < 20
     w = no_effect_world(10, 1, seed=23)
     real = w.real()
     g = shift_gap(w.sheet, real).g_decisions
-    assert g == 4 and len(real.decisions) // g < TIME_SHIFT_MIN_INDEPENDENT
+    assert g == 5 and len(real.decisions) // g < TIME_SHIFT_MIN_INDEPENDENT
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     assert rep.status == "not_enough_data" and rep.draws_detail == [] and math.isnan(rep.p)
     assert rep.n_independent == len(real.decisions) // g
+
+
+def test_too_few_offsets_with_a_t(one, monkeypatch):  # M1: the enumeration needs 20 finite draws
+    w, real = one
+    orig = nulls._shift_draw
+
+    def mostly_nan(pl, o):
+        x = orig(pl, o)
+        return x if o < 2 + 19 else replace(x, statistic=math.nan)  # offsets 2..20: 19 finite
+
+    monkeypatch.setattr(nulls, "_shift_draw", mostly_nan)
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
+    assert rep.n_used == 19 and rep.status == "not_enough_data" and math.isnan(rep.p)
+    assert {x.code: x.count for x in rep.disclosures}["shift_too_few_finite"] == 19
+
+
+def test_too_few_offsets(monkeypatch):  # M2: T_d 20 and g 1 give 20 independent shifts but 19 offsets
+    w = one_entity_world(2, seed=5, lead_nan=4)
+    real = w.real()
+    assert len(real.decisions) == 24
+    monkeypatch.setattr(nulls, "shift_gap", lambda s, r: ShiftGap(20, 1, 21.0))
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
+    assert rep.n_independent == 20 and rep.status == "not_enough_data" and rep.draws_detail == []
+
+
+def test_run_null_uses_shift_gap(
+    tmp_path, ic6, monkeypatch
+):  # M5: no offset below g, in the report or checkpoint
+    w, real = ic6
+    g = shift_gap(w.sheet, real).g_decisions
+    assert g > 1
+    ck = tmp_path / "a.jsonl"
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift", checkpoint=ck)
+    drawn = [json.loads(x)["draw"] for x in ck.read_text().splitlines()[1:]]
+    assert min(d.draw for d in rep.draws_detail) == g and min(drawn) == g
+    monkeypatch.setattr(nulls, "shift_gap", lambda s, r: ShiftGap(15, 3, 5.0))  # another g: the one used
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
+    assert (
+        min(d.draw for d in rep.draws_detail) == 3
+        and max(d.draw for d in rep.draws_detail) == len(real.decisions) - 3
+    )
 
 
 def test_one_entity_signal_link_uses_ah_without_rerun(one, spy_run):
@@ -222,7 +306,8 @@ def test_one_entity_signal_link_uses_ah_without_rerun(one, spy_run):
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     real_ah_t = registered_inference(w.sheet, real, real.statistic).t
     assert spy_run.calls == 0 and rep.reruns is False and rep.observed == real_ah_t
-    assert rep.status == "done" and rep.n_used == len(real.decisions) - 1
+    g = shift_gap(w.sheet, real).g_decisions
+    assert rep.status == "done" and rep.n_used == len(real.decisions) - 2 * g + 1
     # each offset is the AH t of the run whose scores are the shifted ones
     for d in rep.draws_detail[::11]:
         fake = replace(real, predictions=shift_predictions(real, d.draw))
@@ -283,6 +368,7 @@ def test_shifted_runs_are_internal(excess5, monkeypatch):
 
     monkeypatch.setattr(nulls, "run_backtest", spy)
     monkeypatch.setattr(nulls, "shift_offsets", lambda g, n: range(g, g + 3))
+    monkeypatch.setattr(nulls, "TIME_SHIFT_MIN_INDEPENDENT", 2)  # three offsets are enough here
     eq, preds, stat = real.equity.copy(), dict(real.predictions), real.statistic.values.copy()
     run_null(w.sheet, w.catalog, real, kind="time_shift")
     assert len(seen) == 3
@@ -299,6 +385,7 @@ def test_workers_do_not_change_offsets(which, request, monkeypatch):
     w, real = request.getfixturevalue(which)
     if which == "excess5":
         monkeypatch.setattr(nulls, "shift_offsets", lambda g, n: range(g, g + 6))
+        monkeypatch.setattr(nulls, "TIME_SHIFT_MIN_INDEPENDENT", 2)
     a = run_null(w.sheet, w.catalog, real, kind="time_shift", workers=1)
     b = run_null(w.sheet, w.catalog, real, kind="time_shift", workers=2)
     assert a.draws_detail == b.draws_detail and (a.p, a.p_gross) == (b.p, b.p_gross) and b.workers == 2

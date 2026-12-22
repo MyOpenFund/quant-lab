@@ -2,7 +2,8 @@
 
 **One entity** (``signal_link``, the Amihud-Hurvich t as the statistic). The worlds are Stambaugh's
 (``predictive_world``): ``T`` returns after ``T + 1`` scores, so ``T_d = T + 1`` decisions; monthly decisions with
-lookback 0 and horizon 0 give a gap of one decision (Decision 15), and every offset in ``[1, T]`` is a draw. A world
+lookback 0 and horizon 0 give a gap of one decision before ``TIME_SHIFT_EXTRA_PERIODS`` (``GAP`` is set here;
+``shift_gap`` now gives 2), and every offset in ``[1, T]`` is a draw. A world
 runs the null's own draw code (``nulls._one_draw`` on a one-entity payload, ``nulls.shift_offsets``,
 ``nulls._one_entity_t`` for the observed t) on the world's arrays, without an engine run; that the engine path
 gives the same numbers is ``tests/unit/test_backtest_time_shift.py``. Both tails come from the same draws.
