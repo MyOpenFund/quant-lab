@@ -3,84 +3,8 @@
   "confirmatory": false,
   "checked_catalog": true,
   "errors": [],
-  "warnings": [
-    {
-      "path": "evaluation.baselines",
-      "code": "baseline_missing",
-      "message": "no equal_weight baseline (the equal-weight portfolio of the universe)",
-      "fix": "add equal_weight"
-    },
-    {
-      "path": "evaluation.nulls.draws",
-      "code": "nulls_off",
-      "message": "no null runs: the null leg is not_run",
-      "fix": "set draws (at least 200 for a confirmatory run)"
-    }
-  ],
+  "warnings": [],
   "questions": [
-    {
-      "id": "hypothesis",
-      "field": "hypothesis",
-      "question": "What must this strategy show to count as working?",
-      "why": "Without a hypothesis the run reports every quantity with its inference and registers no test: an indication only. A confirmatory run refuses a sheet without one.",
-      "options": [
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "excess_return",
-              "direction": "greater",
-              "threshold": 0.0
-            }
-          },
-          "consequence": "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio (needs cash.rate)"
-        },
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "alpha",
-              "direction": "greater",
-              "benchmark": {
-                "instrument": "stock",
-                "entity": "<benchmark entity id>"
-              }
-            }
-          },
-          "consequence": "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return and one lag), judged by the deflated Sharpe ratio (needs cash.rate)"
-        },
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "active_return",
-              "direction": "less",
-              "benchmark": {
-                "instrument": "stock",
-                "entity": "<benchmark entity id>"
-              }
-            }
-          },
-          "consequence": "the mean return minus the benchmark's, here in the direction 'less' (stay below it, e.g. a hedge); 'greater' tests beating it"
-        },
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "signal_link",
-              "direction": "greater"
-            }
-          },
-          "consequence": "only the scores' link to the next-period returns: the mean rank IC across entities, or the Amihud-Hurvich slope on one entity; the portfolio's returns are not tested"
-        },
-        {
-          "value": {
-            "hypothesis": null
-          },
-          "consequence": "no test: every quantity reported as an indication; refused by a confirmatory run"
-        }
-      ],
-      "default": {
-        "hypothesis": null
-      },
-      "default_consequence": "no hypothesis: an exploratory run with no registered test"
-    },
     {
       "id": "delisting_return",
       "field": "universe.delisting.delisting_return",

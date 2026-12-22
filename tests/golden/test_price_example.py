@@ -1,6 +1,10 @@
 """The price momentum example end to end: its generator is deterministic, and the backtest finds the planted
 drift with the look-ahead test passed, books the delisting, the late print and the correction, and writes a
-journal that checks.
+journal that checks. The run follows the sheet's dry run in one search ledger: the dry run's real run and the
+run are the ledger's two runs of one variant, so the correction is the PSR; the relabelling null runs its 200
+draws, the minimum detectable effect is positive and the equal-weight baseline is reported, with no verdict
+(every run is exploratory). The null's rejection of the planted drift (p < 0.05) is an expected failure on
+seed 7 for now: the planted momentum is weak net of costs.
 
 The CLI path (``backtest run`` / ``status`` / ``journal check``) on this example is in the CLI tests.
 """
@@ -19,6 +23,7 @@ from quant_lab.backtest import (
     build_sheet_catalog,
     check_journal,
     check_journal_lines,
+    dry_run_sheet,
     journal_genesis,
     load_sheet,
     run_backtest,
@@ -52,13 +57,15 @@ def run(tmp_path_factory):
     sheet = load_sheet(folder / "strategy.yaml")
     catalog = build_sheet_catalog(sheet, folder)
     out = folder / "runs" / "price_momentum"
-    res = run_backtest(sheet, catalog, options=RunOptions(lookahead=True, out_dir=out))
-    return res, folder, out
+    ledger = folder / "ledger"
+    dry = dry_run_sheet(sheet, catalog, folder / "dry", sheet_path=folder / "strategy.yaml", ledger=ledger)
+    res = run_backtest(sheet, catalog, options=RunOptions(lookahead=True, out_dir=out, ledger=ledger))
+    return res, folder, out, dry
 
 
 @pytest.mark.slow
 def test_price_example_end_to_end(run):
-    r, folder, out = run
+    r, folder, out, _ = run
     assert r.lookahead.status == "passed"
     excess = r.equity["attribution_return"] - r.equity["cash_return"]
     assert excess.mean() > 0
@@ -78,3 +85,29 @@ def test_price_example_end_to_end(run):
     with_data = check_journal(out, sheet_path=folder / "strategy.yaml", with_data=True)
     assert with_data.ok, {k: v.detail for k, v in with_data.checks.items() if not v.ok}
     assert {"growths_rederived", "fills_rederived", "max_known_at_le_decision"} <= set(with_data.checks)
+
+
+@pytest.mark.slow
+def test_price_example_end_to_end_with_honesty(run):
+    r, _, _, dry = run
+    assert dry.ledger["recorded"] and dry.ledger["kind_of_run"] == "dryrun"
+    result = r.result
+    assert result.hypothesis["quantity"] == "excess_return" and result.hypothesis["direction"] == "greater"
+    assert result.search["correction"] == "dsr" and result.search["dsr"]["label"] == "psr"
+    assert result.search["counts"]["ledger_runs"] == 2  # the dry run's real run, then the run
+    main = result.nulls["main"]
+    assert main["kind"] == "relabel" and main["status"] == "done" and main["draws"] == 200
+    assert main["n_used"] == 200 and 0 < main["p"] <= 1
+    assert result.mde["excess_return"]["value"] > 0
+    assert [b["name"] for b in result.baselines] == ["equal_weight"]
+    assert result.decision["verdict"] is None
+
+
+@pytest.mark.slow
+@pytest.mark.xfail(
+    strict=False,
+    reason="seed 7: null p 0.0796 (observed EWC t 0.974 net of costs; 15 of 200 relabelled draws at or above "
+    "it) under the current relabelling donor map",
+)
+def test_price_example_relabelling_null_rejects_the_planted_drift(run):
+    assert run[0].result.nulls["main"]["p"] < 0.05

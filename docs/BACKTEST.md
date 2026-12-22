@@ -1277,8 +1277,12 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
   6 s each with the look-ahead test. On seed 7 the planted effect is modest: the mean excess return is
   3.5e-4 a session (EWC t 1.76, p 0.09, 502 sessions) for `strategy.yaml` and 4.2e-4 (t 2.20) for the twin,
   whose split gives t 2.35 before the cutoff and 0.97 after it; the per-decision rank IC of the term scores
-  averages 0.088 over 90 decisions (14 with fewer than 3 scored names dropped). The hypothesis, baselines and
-  nulls are added once the null legs land.
+  averages 0.088 over 90 decisions (14 with fewer than 3 scored names dropped). `strategy.yaml` registers
+  `signal_link`, `greater`, with the `equal_weight` baseline, 200 relabelling draws and 20 random-text draws
+  (`random_text_draws`, below the confirmatory 200 to keep CI short); on seed 7 its relabelling null p is
+  0.080 and its random-text p 0.143, and its dry run is clean. The price example registers `excess_return`,
+  `greater`, with the `equal_weight` baseline and 200 relabelling draws; on seed 7 the planted momentum is
+  weak net of costs (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p is 0.080.
 
 ## Parameters register
 

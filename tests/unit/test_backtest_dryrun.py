@@ -519,6 +519,7 @@ def _text_sheet(folder: Path, name: str, *, model=None, hypothesis=None, nulls=N
     d = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
     if model is not None:
         d["signal"]["model"] = model
+    d.pop("hypothesis", None)  # the example's own hypothesis and evaluation are replaced
     if hypothesis is not None:
         d["hypothesis"] = hypothesis
     d["evaluation"] = {

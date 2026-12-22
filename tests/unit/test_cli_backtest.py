@@ -303,7 +303,8 @@ def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(
     assert first.startswith("quant-lab: [run_failed] RuntimeError: boom in <path>")
     err = assert_clean_json(rest, folder, run_copy)
     assert err["code"] == "run_failed" and "/home/" not in stderr
-    assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]  # the completed run's files are gone
+    left = sorted(p.name for p in run_copy.iterdir())
+    assert left == ["nulls", "status.json"]  # the completed run's files are gone; its null checkpoints stay
     code, stdout, stderr = cli(["backtest", "status", run_copy])
     assert code == EXIT_OK and json.loads(stdout)["state"] == "failed"
     code, stdout, stderr = cli(["backtest", "journal", "check", run_copy])
@@ -338,7 +339,7 @@ def test_an_error_before_the_run_writes_a_failed_status_in_the_out_dir(run_copy,
     err = assert_clean_json(rest, dest, run_copy, tmp_path)
     st = read_status(run_copy)
     assert st["state"] == "failed" and st["error"].startswith(f"[{err['code']}]")
-    assert sorted(p.name for p in run_copy.iterdir()) == ["status.json"]
+    assert sorted(p.name for p in run_copy.iterdir()) == ["nulls", "status.json"]  # null checkpoints stay
     assert str(tmp_path) not in (run_copy / "status.json").read_text(encoding="utf-8")
 
 
@@ -360,11 +361,15 @@ def test_a_run_into_the_sheet_folder_never_deletes_the_input_sheet(folder, tmp_p
     assert not (dest / "status.json").exists()
 
 
+def _files(folder: Path) -> dict[str, bytes]:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
 def test_a_rerun_from_the_run_dirs_own_sheet_into_it_is_refused(run_copy):
-    before = {p.name: p.read_bytes() for p in run_copy.iterdir()}
+    before = _files(run_copy)
     code, _, stderr = cli(["backtest", "run", run_copy / "sheet.yaml", "--out", run_copy, "--no-lookahead"])
     assert code == EXIT_ERROR and stderr.startswith("quant-lab: [bad_out_dir]")
-    assert {p.name: p.read_bytes() for p in run_copy.iterdir()} == before
+    assert _files(run_copy) == before
 
 
 def test_a_model_error_naming_a_path_leaves_no_path_on_stderr(folder, tmp_path):
@@ -574,12 +579,12 @@ def text_example(tmp_path_factory) -> Path:
     return materialise("text_novelty", tmp_path_factory.mktemp("cli_text"))
 
 
-def test_validate_prints_the_validation_and_exits_0_on_warnings_only(price_example):
+def test_validate_prints_the_validation_and_exits_0_without_errors(price_example):
     code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
     assert code == EXIT_OK and stderr == ""
     body = assert_clean_json(stdout, price_example)
     assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
-    assert body["ok"] and body["warnings"] and not body["errors"] and body["checked_catalog"]
+    assert body["ok"] and body["questions"] and not body["errors"] and body["checked_catalog"]
     q = body["questions"][0]
     assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
     assert all(set(o) == {"value", "consequence"} for o in q["options"])
@@ -617,6 +622,13 @@ def test_validate_an_unparseable_sheet_lists_its_problems(price_example):
 
 def test_validate_confirmatory_adds_the_confirmatory_errors(price_example):
     code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--confirmatory"])
+    assert code == EXIT_OK, stderr  # the example has a hypothesis, a cash rate, costs and null draws
+    assert json.loads(stdout)["confirmatory"]
+    body = yaml.safe_load((price_example / "strategy.yaml").read_text(encoding="utf-8"))
+    del body["hypothesis"]
+    path = price_example / "no_hypothesis.yaml"
+    path.write_text(yaml.safe_dump(body, sort_keys=False), encoding="utf-8")
+    code, stdout, stderr = cli(["backtest", "validate", path, "--confirmatory"])
     assert code == EXIT_ERROR and "[sheet_invalid]" in stderr
     body = assert_clean_json(stdout, price_example)
     assert body["confirmatory"] and "hypothesis_required" in {e["code"] for e in body["errors"]}

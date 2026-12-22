@@ -1,7 +1,7 @@
 {
   "ok": true,
   "confirmatory": false,
-  "checked_catalog": false,
+  "checked_catalog": true,
   "errors": [],
   "warnings": [
     {
@@ -9,154 +9,9 @@
       "code": "baseline_missing",
       "message": "no encoder_free baseline (the encoder-free sibling of a text signal)",
       "fix": "add {encoder_free: {measure: <an encoder-free measure>, measure_params: {...}}}"
-    },
-    {
-      "path": "evaluation.baselines",
-      "code": "baseline_missing",
-      "message": "no equal_weight baseline (the equal-weight portfolio of the universe)",
-      "fix": "add equal_weight"
-    },
-    {
-      "path": "instruments",
-      "code": "no_costs",
-      "message": "no class books a cost: returns are gross of costs",
-      "fix": "set cost_bp on each class (one way, bp of the traded value)"
-    },
-    {
-      "path": "sources",
-      "code": "catalog_not_checked",
-      "message": "no catalog or base directory given: the data was not checked",
-      "fix": "pass the sheet's path, base_dir or a catalog"
     }
   ],
   "questions": [
-    {
-      "id": "hypothesis",
-      "field": "hypothesis",
-      "question": "What must this strategy show to count as working?",
-      "why": "Without a hypothesis the run reports every quantity with its inference and registers no test: an indication only. A confirmatory run refuses a sheet without one.",
-      "options": [
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "excess_return",
-              "direction": "greater",
-              "threshold": 0.0
-            }
-          },
-          "consequence": "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio (needs cash.rate)"
-        },
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "alpha",
-              "direction": "greater",
-              "benchmark": {
-                "instrument": "stock",
-                "entity": "<benchmark entity id>"
-              }
-            }
-          },
-          "consequence": "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return and one lag), judged by the deflated Sharpe ratio (needs cash.rate)"
-        },
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "active_return",
-              "direction": "less",
-              "benchmark": {
-                "instrument": "stock",
-                "entity": "<benchmark entity id>"
-              }
-            }
-          },
-          "consequence": "the mean return minus the benchmark's, here in the direction 'less' (stay below it, e.g. a hedge); 'greater' tests beating it"
-        },
-        {
-          "value": {
-            "hypothesis": {
-              "quantity": "signal_link",
-              "direction": "greater"
-            }
-          },
-          "consequence": "only the scores' link to the next-period returns: the mean rank IC across entities, or the Amihud-Hurvich slope on one entity; the portfolio's returns are not tested"
-        },
-        {
-          "value": {
-            "hypothesis": null
-          },
-          "consequence": "no test: every quantity reported as an indication; refused by a confirmatory run"
-        }
-      ],
-      "default": {
-        "hypothesis": null
-      },
-      "default_consequence": "no hypothesis: an exploratory run with no registered test"
-    },
-    {
-      "id": "costs",
-      "field": "instruments.stock.cost_bp",
-      "question": "What does a trade cost, one way, in basis points of the traded value (stock)?",
-      "why": "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is free, which flatters a strategy that trades often.",
-      "options": [
-        {
-          "value": {
-            "instruments.stock.cost_bp": 5.0
-          },
-          "consequence": "about the cost of liquid large-cap equities"
-        },
-        {
-          "value": {
-            "instruments.stock.cost_bp": 10.0
-          },
-          "consequence": "a mid-cap or a broader market"
-        },
-        {
-          "value": {
-            "instruments.stock.cost_bp": 25.0
-          },
-          "consequence": "small caps or less liquid names"
-        },
-        {
-          "value": {
-            "instruments.stock.cost_bp": 0.0
-          },
-          "consequence": "frictionless on purpose: results stay gross of costs and the no_costs warning stays"
-        }
-      ],
-      "default": {
-        "instruments.stock.cost_bp": null
-      },
-      "default_consequence": "no cost booked: returns gross of costs (disclosed no_costs)"
-    },
-    {
-      "id": "cash",
-      "field": "cash.rate",
-      "question": "Which series is the cash rate (the return of holding cash)?",
-      "why": "Without cash.rate, cash earns nothing, negative cash pays only the financing spread, and excess returns are raw returns; excess_return and alpha cannot be tested in a confirmatory run.",
-      "options": [
-        {
-          "value": {
-            "cash.rate": {
-              "source": "mkt",
-              "series_id": "<rate series id>",
-              "units": "percent"
-            }
-          },
-          "consequence": "cash accrues that rate (actual/365); financing and borrow are charged over it; excess returns are over it (units: percent or decimal)"
-        },
-        {
-          "value": {
-            "cash.rate": null
-          },
-          "consequence": "no rate: cash earns nothing (disclosed no_cash_rate)"
-        }
-      ],
-      "default": {
-        "cash.rate": null
-      },
-      "default_consequence": "cash earns nothing and excess returns are raw returns (disclosed no_cash_rate)"
-    },
     {
       "id": "delisting_return",
       "field": "universe.delisting.delisting_return",

@@ -1,4 +1,4 @@
-"""Golden ``validate_sheet`` outputs: a bare sheet, the price example with its data, a text sheet and a
+"""Golden ``validate_sheet`` outputs: a bare sheet, the price example and the text example with their data, and a
 confirmatory sheet with problems. Each ``to_dict()`` must equal its file in ``expected/``; regenerate them only
 with ``python tests/golden/make_golden.py --backtest``, then review the diff."""
 
@@ -15,7 +15,6 @@ import pytest
 from backtest_world import World, sheet_dict
 from examples_util import materialise
 from quant_lab.backtest import validate_sheet
-from text_world import TERMS
 
 EXPECTED = Path(__file__).resolve().parent / "expected"
 
@@ -31,13 +30,9 @@ def _price_example() -> dict:
 
 
 def _text() -> dict:
-    d = sheet_dict(
-        signal={"model": {"name": "measure_score", "version": "1", "params": dict(TERMS)}},
-        universe={"members": {"source": "mkt", "series_id": "members"}},
-        evaluation={"nulls": {"draws": 50, "random_text": "auto"}},
-    )
-    d["sources"]["text"] = {"kind": "files", "name": "documents", "config": {"path": "documents.jsonl"}}
-    return validate_sheet(d).to_dict()
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = materialise("text_novelty", Path(tmp) / "text")
+        return validate_sheet(folder / "strategy.yaml").to_dict()
 
 
 def _confirmatory() -> dict:

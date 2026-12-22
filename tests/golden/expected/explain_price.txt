@@ -51,14 +51,15 @@ Negative cash pays that rate plus 50 bp a year (default); short positions pay 25
 The run starts with equity 1 (default).
 
 Hypothesis
-No hypothesis: every quantity is reported as an indication, not a test.
+Judged on whether its return above cash is greater than 0 a session.
+The test uses the EWC t of the mean; the decision rule asks for a deflated Sharpe ratio above 0.95 over the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 
 Evaluation
 Every performance metric is reported (default).
-No baseline declared.
-No null draws: no null is run, and the result reports nulls: not_run.
+Baselines beside the strategy: equal weight (the same universe, equally weighted).
+200 null draws.
 Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
-Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with no draws while the null is not run (default).
+Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with as many draws as the null (default).
 Standard error of a one-entity signal_link slope: ols (default) (the paper's OLS part).
 No reporting benchmark.
 After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.

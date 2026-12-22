@@ -599,6 +599,8 @@ SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
         "schedule": {"weekly": "tue"},
         "signal": {"model": {"name": "momentum", "version": "1", "params": {"lookback": 126, "skip": 21}}},
         "portfolio": {"quantile": {"n": 5, "long": "top", "short": "bottom"}},
+        "hypothesis": {"quantity": "excess_return", "direction": "greater"},
+        "evaluation": {"baselines": ["equal_weight"], "nulls": {"draws": 200}},
     },
     {
         "schema": "quant-lab/strategy/v1",

@@ -1,11 +1,11 @@
 Header
-Strategy text-novelty (Filing novelty).
-Question: Do firms whose filings change most beat those whose filings change least?
+Strategy text-novelty (Synthetic filing novelty).
+Question: Do the entities whose latest filing changed most beat those whose filing changed least over the next week?
 No family declared: the multiple-testing correction counts every variant in the search ledger.
 Seed 7: every random draw of the run derives from it.
 
 Period
-Decisions from 2023-03-01 to 2023-06-30.
+Decisions from 2023-01-01 to 2024-12-31.
 Data as known at 2025-06-30T00:00:00Z: nothing that became known later is read, and booking runs on to that instant.
 
 Universe
@@ -43,9 +43,9 @@ A price known at or after 16:00 local time (default) (or the session close when 
 Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision is cancelled and replaced.
 
 Cash and costs
-No cost declared: results are gross of costs.
-No cash rate declared: cash earns nothing, and the run discloses no_cash_rate.
-Negative cash pays the rate (0 here) plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
+Trades in class idx cost 5 bp of the traded value.
+Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in percent, accrued actual/365 over calendar days at the rate known then.
+Negative cash pays that rate plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
 The run starts with equity 1 (default).
 
 Hypothesis
@@ -54,10 +54,10 @@ The test uses the EWC t of the mean rank correlation per decision; the decision 
 
 Evaluation
 Every performance metric is reported (default).
-Baselines beside the strategy: equal weight (the same universe, equally weighted); the encoder-free sibling (the same strategy scored by measure novelty.terms with no parameters).
+Baselines beside the strategy: equal weight (the same universe, equally weighted).
 200 null draws.
 Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
-Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with as many draws as the null (default).
+Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with 20 draws.
 Standard error of a one-entity signal_link slope: ols (default) (the paper's OLS part).
 No reporting benchmark.
 After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.

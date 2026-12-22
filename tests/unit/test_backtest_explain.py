@@ -34,8 +34,8 @@ from quant_lab.backtest.explain import BLOCKS, EXPLORATORY_SENTENCE, fmt_number
 # The sheet hashes of the fixtures, computed before the fields carried descriptions (commit bb1a66c): a
 # description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "13d0fa0abf31f31805b1d1b978521d78d9c558334c0c200517a3197692fc8e8e",
-    "text": "4138f8337df847a96ac5d4fd8381d3de7016d1ccae0c214b454c9498c243cbc7",
+    "price": "3c1a04cb695e3be37dca4ec382c273ecdd7142505a47b08334ca8aea35e01909",
+    "text": "16137f3e41709dc5c59392f483cc778b5fad74bd7fb3f73c77a7989791ab59a8",
     "alpha": "1db7d0e3754e2f74ef228f1248cd940883632b2b493fa99a7f561e245f84b473",
     "less": "2aa95ad43b74662974fdb85d8f61b48ef6728b4cb20d9fcaf2b0694b09a34505",
     "one_entity": "9492649cc345efec12b9205f23b7e7d9fba809b227bfa750151db97a42015c10",
@@ -373,6 +373,8 @@ def test_price_example_file_hash_unchanged():
     assert sheet_hash(load_sheet(PRICE_EXAMPLE)) == GOLDEN_HASHES["price"]
 
 
-def test_text_fixture_parses_with_its_encoder_free_baseline():
-    assert parse_sheet(text_dict()).evaluation.baselines[1].encoder_free.measure == "novelty.terms"
+def test_text_example_parses_with_an_encoder_free_baseline_added():
+    d = text_dict()
+    d["evaluation"]["baselines"].append({"encoder_free": {"measure": "novelty.terms", "measure_params": {}}})
+    assert parse_sheet(d).evaluation.baselines[1].encoder_free.measure == "novelty.terms"
     assert parse_sheet(alpha_dict()).hypothesis.quantity == "alpha"

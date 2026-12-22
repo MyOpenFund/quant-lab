@@ -2,7 +2,9 @@
 the cash rate and the hashing encoder's vectors to the panel data; the backtest of each sheet (``strategy.yaml``,
 encoder-free; ``strategy_embedding.yaml``, its encoder-based twin) passes the look-ahead test, serves measure
 values from the cache and writes a journal that checks with the data; the encoder-based run splits the sessions
-on both sides of the encoder's training cutoff and discloses the encoder.
+on both sides of the encoder's training cutoff and discloses the encoder. ``strategy.yaml`` goes through the
+whole path (validate, explain, dry run, run, journal check): the dry run is clean, the registered rank IC is
+positive and the random-text leg is done, within ``TEXT_EXAMPLE_BOUND_S``.
 """
 
 from __future__ import annotations
@@ -10,17 +12,28 @@ from __future__ import annotations
 import hashlib
 import json
 import runpy
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from examples_util import EXAMPLES, materialise
-from quant_lab.backtest import RunOptions, build_sheet_catalog, check_journal, load_sheet, run_backtest
+from quant_lab.backtest import (
+    RunOptions,
+    build_sheet_catalog,
+    check_journal,
+    dry_run_sheet,
+    explain_sheet,
+    load_sheet,
+    run_backtest,
+    validate_sheet,
+)
 from quant_lab.encode.store import load_embedding_set
 
 EXAMPLE = "text_novelty"
 SHEETS = ("strategy.yaml", "strategy_embedding.yaml")
+TEXT_EXAMPLE_BOUND_S = 150.0  # [OURS] the whole path of strategy.yaml: twice its first measured time (74 s)
 
 
 def _module() -> dict:
@@ -91,22 +104,60 @@ def test_generated_incidents_and_encoder(tmp_path):
 
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory):
-    folder = materialise(EXAMPLE, tmp_path_factory.mktemp("text"))
+    """Each sheet's run with the look-ahead test; ``strategy.yaml`` after its validation, explanation and dry
+    run, all in one search ledger of the fixture's own, the path timed."""
+    tmp = tmp_path_factory.mktemp("text")
+    folder = materialise(EXAMPLE, tmp)
+    ledger = tmp / "ledger"
     out = {}
     for name in SHEETS:
-        sheet = load_sheet(folder / name)
+        t0 = time.perf_counter()
+        path = folder / name
+        sheet = load_sheet(path)
+        catalog = build_sheet_catalog(sheet, folder)
+        steps = {}
+        if name == "strategy.yaml":
+            steps["validation"] = validate_sheet(path, catalog=catalog)
+            steps["explanation"] = explain_sheet(sheet)
+            steps["dry"] = dry_run_sheet(sheet, catalog, folder / "dry", sheet_path=path, ledger=ledger)
         run_dir = folder / "runs" / Path(name).stem
-        res = run_backtest(
-            sheet, build_sheet_catalog(sheet, folder), options=RunOptions(lookahead=True, out_dir=run_dir)
-        )
-        out[name] = (res, folder / name, run_dir)
+        res = run_backtest(sheet, catalog, options=RunOptions(lookahead=True, out_dir=run_dir, ledger=ledger))
+        steps["journal"] = check_journal(run_dir, sheet_path=path, with_data=True)
+        steps["seconds"] = time.perf_counter() - t0
+        out[name] = (res, path, run_dir, steps)
     return out
+
+
+@pytest.mark.slow
+def test_text_example_validate_explain_dryrun_run(runs):
+    r, _, _, steps = runs["strategy.yaml"]
+    assert steps["validation"].ok, steps["validation"].to_dict()["errors"]
+    assert steps["explanation"].text.endswith("\n")
+    dry = steps["dry"]
+    assert dry.verdict == "clean", dry.failing
+    assert dry.ledger["recorded"] and dry.ledger["kind_of_run"] == "dryrun"
+    result = r.result
+    assert result.lookahead_test["status"] == "passed"
+    assert result.hypothesis["quantity"] == "signal_link"
+    assert result.registered["quantity"] == "signal_link" and result.registered["estimate"] > 0
+    assert result.nulls["main"]["status"] == "done" and result.nulls["main"]["draws"] == 200
+    rt = result.nulls["random_text"]
+    assert rt["status"] == "done" and rt["draws"] == 20
+    assert [b["name"] for b in result.baselines] == ["equal_weight"]
+    assert result.decision["verdict"] is None
+    assert result.search["counts"]["ledger_runs"] == 2  # the dry run's real run, then the run
+    assert steps["journal"].ok, {k: v.detail for k, v in steps["journal"].checks.items() if not v.ok}
+    print(
+        f"text example path: {steps['seconds']:.1f} s; null p {result.nulls['main']['p']:.4f}, "
+        f"random text p {rt['p']:.4f}, dry run legs {[(k, v['status']) for k, v in dry.legs.items()]}"
+    )
+    assert steps["seconds"] < TEXT_EXAMPLE_BOUND_S
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("name", SHEETS)
 def test_text_example_end_to_end(runs, name):
-    r, sheet_path, run_dir = runs[name]
+    r, sheet_path, run_dir, _ = runs[name]
     assert r.lookahead.status == "passed"
     assert r.cache_stats["enabled"] and r.cache_stats["hits"] > 0
     excess = r.equity["attribution_return"] - r.equity["cash_return"]

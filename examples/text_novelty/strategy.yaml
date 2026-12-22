@@ -42,3 +42,7 @@ signal:
       doc_type: filing
 portfolio:
   quantile: {n: 3, long: top, short: bottom}
+hypothesis: {quantity: signal_link, direction: greater}
+evaluation:
+  baselines: [equal_weight]
+  nulls: {draws: 200, random_text_draws: 20}

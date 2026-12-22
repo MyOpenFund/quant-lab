@@ -1,9 +1,8 @@
-"""Sheets for the ``explain`` tests: the price example, a text sheet, and variants that set every optional field
+"""Sheets for the ``explain`` tests: the price example, the text example, and variants that set every optional field
 (alpha, ``less``, one-entity ``signal_link``)."""
 
 from __future__ import annotations
 
-import copy
 from pathlib import Path
 
 import yaml
@@ -13,13 +12,7 @@ from quant_lab.backtest import parse_sheet
 
 ROOT = Path(__file__).resolve().parents[1]
 PRICE_EXAMPLE = ROOT / "examples" / "price_momentum" / "strategy.yaml"
-
-TEXT_PARAMS = {
-    "measure": "novelty.terms",
-    "measure_params": {"part": "text"},
-    "text_source": "text",
-    "doc_type": "filing",
-}
+TEXT_EXAMPLE = ROOT / "examples" / "text_novelty" / "strategy.yaml"
 
 
 def price_dict() -> dict:
@@ -27,31 +20,7 @@ def price_dict() -> dict:
 
 
 def text_dict() -> dict:
-    return {
-        "schema": "quant-lab/strategy/v1",
-        "id": "text-novelty",
-        "label": "Filing novelty",
-        "question": "Do firms whose filings change most beat those whose filings change least?",
-        "seed": 7,
-        "period": {"start": "2023-03-01", "end": "2023-06-30", "as_of": "2025-06-30T00:00:00Z"},
-        "sources": {
-            "mkt": {"kind": "files", "name": "series", "config": {"path": "data/series.csv"}},
-            "text": {"kind": "files", "name": "documents", "config": {"path": "data/documents.jsonl"}},
-        },
-        "instruments": {"idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "tr"}},
-        "universe": {"members": {"source": "mkt", "series_id": "members"}},
-        "schedule": {"weekly": "tue"},
-        "signal": {"model": {"name": "measure_score", "version": "1", "params": copy.deepcopy(TEXT_PARAMS)}},
-        "portfolio": {"quantile": {"n": 3, "long": "top", "short": "bottom"}},
-        "hypothesis": {"quantity": "signal_link", "direction": "greater"},
-        "evaluation": {
-            "baselines": [
-                "equal_weight",
-                {"encoder_free": {"measure": "novelty.terms", "measure_params": {}}},
-            ],
-            "nulls": {"draws": 200},
-        },
-    }
+    return yaml.safe_load(TEXT_EXAMPLE.read_text(encoding="utf-8"))
 
 
 def alpha_dict() -> dict:
