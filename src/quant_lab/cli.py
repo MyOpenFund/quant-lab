@@ -6,7 +6,9 @@ run finished and wrote its result, but its plain answer is ``not enough data`` (
 a decision or an estimate, too few events or periods after an encoder's cutoff for inference, power
 below the floor at the declared effect, or too many skipped periods). A missing power computation alone
 is not degraded data (panel methods have none): the report lists it under limitations. ``backtest run``
-exits ``3`` too, after writing the run directory, when the run's decision lists ``not_enough_data``.
+exits ``3`` too, after writing the run directory, when the run's decision lists ``not_enough_data``, and so does
+``backtest dryrun`` (its real run's decision) when its verdict is ``clean``; a ``suspect`` dry run exits ``1``
+(``[dryrun_suspect]``) after writing ``dryrun.json``.
 
 A study or pre-registration argument may be a file or a folder (its ``prereg.yaml`` when present, else
 its ``study.yaml``); a file is recognised by its ``schema``. Relative paths in the study's source configs
@@ -39,7 +41,7 @@ Subcommands (``quant-lab <command> --help`` for the options):
 - ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
   prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
   ``schema`` prints every one;
-- ``backtest run|status|journal check|validate|explain``: strategy backtests (see "Strategy backtests" in
+- ``backtest run|status|journal check|validate|explain|dryrun``: strategy backtests (see "Strategy backtests" in
   ``docs/BACKTEST.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
@@ -69,6 +71,7 @@ from quant_lab.backtest import (
     SheetError,
     build_sheet_catalog,
     check_journal,
+    dry_run_sheet,
     explain_sheet,
     load_sheet,
     read_status,
@@ -657,6 +660,45 @@ def _backtest_run(args: argparse.Namespace) -> int:
     return code
 
 
+def _backtest_dryrun(args: argparse.Namespace) -> int:
+    """``dry_run_sheet`` into ``--out`` (default ``runs/dryrun/<sheet id>/`` next to the sheet) with the default
+    criteria; a summary as JSON. Exit 1 (``[dryrun_suspect]``) on a suspect verdict, after ``dryrun.json`` is
+    written; else 3 (``[degraded_data]``) when the real run's decision lists ``not_enough_data``; else 0."""
+    from quant_lab.backtest import load_strategy_result
+
+    base = args.sheet.parent
+    sheet = load_sheet(args.sheet)
+    out = args.out if args.out is not None else base / "runs" / "dryrun" / sheet.id
+    catalog = build_sheet_catalog(sheet, base)
+    workers = default_workers() if args.workers is None else args.workers
+    d = dry_run_sheet(sheet, catalog, out, sheet_path=args.sheet, workers=workers)
+    result = load_strategy_result(out / "run" / "result.json")
+    not_enough = list((result.decision or {}).get("not_enough_data") or [])
+    _print_json(
+        {
+            "dir": _shown(out, base),
+            "files": ["dryrun.json", "status.json", "run/"],
+            "sheet": {"id": sheet.id, "sheet_hash": d.sheet_hash},
+            "data_fingerprint": d.data_fingerprint,
+            "verdict": d.verdict,
+            "failing": [scrub_paths(f) for f in d.failing],
+            "legs": {k: v["status"] for k, v in d.legs.items()},
+            "criteria": d.criteria,
+            "workers": workers,
+            "not_enough_data": not_enough,
+            "ledger": d.ledger,
+            "timings": d.timings,
+        }
+    )
+    if d.verdict == "suspect":
+        raise QuantLabError("dryrun_suspect", "the dry run is suspect: " + "; ".join(d.failing))
+    if not_enough:
+        msg = f"the data cannot answer: {not_enough} (see the run's decision)"
+        print(f"{PROG}: [{DEGRADED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+        return EXIT_DEGRADED
+    return EXIT_OK
+
+
 def _backtest_validate(args: argparse.Namespace) -> int:
     """``validate_sheet`` as JSON on stdout (paths scrubbed); with errors, then ``[sheet_invalid]``."""
     v = validate_sheet(args.sheet, confirmatory=args.confirmatory)
@@ -862,7 +904,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=_compare)
 
     bt = sub.add_parser(
-        "backtest", help="strategy backtests: run, status, journal check, validate, explain"
+        "backtest", help="strategy backtests: run, status, journal check, validate, explain, dryrun"
     ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
@@ -915,6 +957,21 @@ def _parser() -> argparse.ArgumentParser:
     fmt.add_argument("--json", action="store_true", help="the default: JSON with the text and its sections")
     fmt.add_argument("--text", action="store_true", help="print the plain text alone")
     sp.set_defaults(fn=_json_errors(_backtest_explain, unexpected="explain_failed"))
+    sp = bt.add_parser("dryrun", help="the dry run of a sheet; writes dryrun.json; exit 1 when suspect")
+    sp.add_argument("sheet", type=Path)
+    sp.add_argument(
+        "--out", type=Path, default=None, help="dry-run directory (default: runs/dryrun/<sheet id>/)"
+    )
+    sp.add_argument(
+        "--workers",
+        type=_workers_arg,
+        default=None,
+        metavar="N",
+        help=f"processes for the look-ahead reruns and the null draws (default: min({DEFAULT_MAX_WORKERS}, the "
+        "CPU count))",
+    )
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_dryrun, unexpected="dryrun_failed"))
     return p
 
 

@@ -1192,6 +1192,14 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
   `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
   for approval before `run`.
+- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N]` runs `dry_run_sheet` with the default criteria
+  into `DIR`, by default `runs/dryrun/<sheet id>/` next to the sheet ([OURS]), `--workers` as for `run`
+  (`min(4, os.cpu_count())` by default). It prints `dir`, `files`, `sheet` (`id`, `sheet_hash`),
+  `data_fingerprint`, `verdict`, `failing`, `legs` (each leg's status), `criteria`, `workers`, `not_enough_data`
+  (the real run's decision list), `ledger` and `timings`. A `suspect` verdict exits `1` with `[dryrun_suspect]`
+  (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists
+  `not_enough_data` exits `3` with `[degraded_data]`, as `run` does: the data cannot answer, which is not a
+  success; else `0`.
 - `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
@@ -1379,6 +1387,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | dry-run look-ahead cuts | 20 stratified cuts, or the sheet's `lookahead_cuts` when larger | `dryrun.DRYRUN_LOOKAHEAD_CUTS` | spec |
 | dry-run finite-draw floor | the location criterion is untestable (a failure) with fewer than 20 finite draws on a side | `dry_run_sheet(min_finite_draws=)`, `sheet.NULL_DRAWS_MIN` | [OURS] |
 | dry-run rank IC comparison | median universe per decision of at least 3 names (`IC_MIN_NAMES`), else the gross t | `dryrun._compared` | [OURS] |
+| dry-run criteria and file | `DEFAULT_CRITERIA`: 20 cuts, 3 fast-path draws, 20 random-text draws, 200 null draws, z 3.29, 20 finite draws; recorded in `dryrun.json` (`DRYRUN_SCHEMA`, `quant-lab/backtest-dryrun/v1`) as used | `dryrun.DEFAULT_CRITERIA`, `dryrun.DRYRUN_SCHEMA` | the cuts and z from the spec and phase 1; the draw counts [OURS] |
 | dry-run real run threads | one BLAS thread (`threadpool_limits(1)`) | `dryrun.dry_run_sheet` | [OURS] |
 | dry-run real run | recorded in the search ledger (`kind_of_run: "dryrun"`); its own look-ahead test off (the dry run's replaces it) | `dryrun.dry_run_sheet` | the record from the spec; the test off [OURS] |
 | dry-run fast path | 3 draws of the main null, prepared replay equal to a replay without it (equity frame, journal lines but `replayed` and the hashes); offsets spread evenly, from 1 when too few, the real predictions when there is none | `dryrun.DRYRUN_FAST_PATH_DRAWS` | [OURS] |

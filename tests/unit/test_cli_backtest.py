@@ -759,3 +759,77 @@ def test_validate_accepts_json(price_example):
     code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
     assert code == EXIT_OK, stderr
     assert "questions" in json.loads(stdout)
+
+
+# --- dryrun -------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def small_dryrun(monkeypatch):
+    """The dry run's own null draws cut to 20 (the CLI takes the default criteria otherwise)."""
+    from quant_lab.backtest import dryrun
+
+    monkeypatch.setattr(dryrun, "DRYRUN_NULL_DRAWS", 20)
+
+
+def test_dryrun_writes_and_exits_0(folder, tmp_path, small_dryrun):
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", out, "--workers", "1",
+                                "--json"])  # fmt: skip
+    assert code == EXIT_OK, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert (out / "dryrun.json").exists() and (out / "run" / "result.json").exists()
+    on_disk = json.loads((out / "dryrun.json").read_text(encoding="utf-8"))
+    assert body["verdict"] == on_disk["verdict"] == "clean" and body["failing"] == []
+    assert body["dir"] == _shown_rel(out, folder) and body["workers"] == 1
+    assert body["legs"] == {k: v["status"] for k, v in on_disk["legs"].items()}
+    assert body["ledger"]["recorded"] is True and body["not_enough_data"] == []
+
+
+def _shown_rel(out: Path, base: Path) -> str:
+    try:
+        return out.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return out.name
+
+
+def test_dryrun_default_out_is_next_to_the_sheet(folder, tmp_path, small_dryrun):
+    dest = tmp_path / "copy"
+    shutil.copytree(folder, dest)
+    code, stdout, stderr = cli(["backtest", "dryrun", dest / "strategy.yaml", "--workers", "1"])
+    assert code == EXIT_OK, stderr
+    sheet_id = yaml.safe_load((dest / "strategy.yaml").read_text(encoding="utf-8"))["id"]
+    assert (dest / "runs" / "dryrun" / sheet_id / "dryrun.json").exists()
+    assert json.loads(stdout)["dir"] == f"runs/dryrun/{sheet_id}"
+
+
+def test_dryrun_suspect_exits_1_after_writing(folder, tmp_path, small_dryrun):
+    """A model that peeks 30 days ahead: the dry run's look-ahead leg fails, the verdict is suspect."""
+    peek = edit_sheet(
+        folder, "peek_dry.yaml", signal={"model": {"name": "cli_peek", "version": "1", "params": {}}}
+    )
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(["backtest", "dryrun", peek, "--out", out, "--workers", "1"])
+    assert code == EXIT_ERROR
+    assert "[dryrun_suspect]" in stderr and "lookahead: failed" in stderr and scrub_paths(stderr) == stderr
+    assert json.loads((out / "dryrun.json").read_text(encoding="utf-8"))["verdict"] == "suspect"
+    assert assert_clean_json(stdout, folder, tmp_path)["verdict"] == "suspect"
+
+
+def test_dryrun_on_data_that_cannot_answer_exits_3(folder, tmp_path, small_dryrun):
+    short = edit_sheet(
+        folder, "short_dry.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"}
+    )
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(["backtest", "dryrun", short, "--out", out, "--workers", "1"])
+    assert code == EXIT_DEGRADED, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["verdict"] == "clean" and body["not_enough_data"] == ["too_few_observations"]
+    assert stderr.startswith("quant-lab: [degraded_data] ") and (out / "dryrun.json").exists()
+
+
+@pytest.mark.parametrize("bad", ["0", "two"])
+def test_dryrun_workers_below_1_is_a_usage_error(folder, tmp_path, bad):
+    code, stdout, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", tmp_path / "d", "--workers",
+                                bad])  # fmt: skip
+    assert code == EXIT_ERROR and stdout == "" and "[usage]" in stderr

@@ -166,7 +166,9 @@ registered quantity, the benchmark run, the search ledger, the nulls, the evalua
   sheet's id and hash, or the plain text), and `--ledger PATH|off` and `--workers N` on `backtest run` (its
   summary gains `ledger`, `workers` and `not_enough_data`; the command's default is `min(4, os.cpu_count())`
   workers, the library's 1). A run whose decision lists `not_enough_data` exits 3 with `[degraded_data]` on
-  stderr after writing its files, exploratory runs included.
+  stderr after writing its files, exploratory runs included. `quant-lab backtest dryrun SHEET [--out DIR]
+  [--workers N]` writes the dry run (default `runs/dryrun/<sheet id>/`) and exits 1 with `[dryrun_suspect]` on a
+  suspect verdict, 3 with `[degraded_data]` when its real run cannot answer, else 0.
 - **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `NullReport`,
   `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A persistent donor map (an
   unscored receiver loses its entry, so the map stays a bijection) reassigns each date's real scores; the
