@@ -528,7 +528,7 @@ def _skip_world():
     return s, cat, real
 
 
-def test_null_skip_paths_counted():  # Review Focus 1
+def test_null_skip_paths_counted():  # a null run that skips other decisions than the real run is counted
     s, cat, real = _skip_world()
     assert real.counters.get("skipped_equity_depleted", 0) > 0
     rep = run_null(s, cat, real, kind="relabel", draws=12)
@@ -610,8 +610,7 @@ def test_null_identity_refusals():
     replay = {dl["decision"]: Prediction({"A": 1.0, "B": math.nan}) for dl in first.decision_lines}
     real = run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False))
     assert RELABEL_MIN_SCORED == 2
-    with pytest.raises(QuantLabError, match="null_identity"):
-        run_null(s, cat, real, kind="relabel", draws=10)
+    _assert_identity_refused(run_null(s, cat, real, kind="relabel", draws=10))
     # one entity
     w1 = World(("A",), start=date(2024, 1, 2), end=date(2024, 3, 28))
     for d in CAL.sessions_in_range(date(2023, 12, 1), date(2024, 3, 28)):
@@ -619,8 +618,13 @@ def test_null_identity_refusals():
     s1 = w1.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}}, portfolio={"score": {}},
                   evaluation={"lookahead_check": "off"})  # fmt: skip
     r1 = run_backtest(s1, w1.catalog(), options=RunOptions(ledger=False))
-    with pytest.raises(QuantLabError, match="null_identity"):
-        run_null(s1, w1.catalog(), r1, kind="relabel", draws=10)
+    _assert_identity_refused(run_null(s1, w1.catalog(), r1, kind="relabel", draws=10))
+
+
+def _assert_identity_refused(rep):
+    """The relabelling's identity is a refused leg (as the random text's), not an exception: no draw, no p."""
+    assert rep.status == "refused" and rep.draws_detail == [] and math.isnan(rep.p)
+    assert "null_identity" in {x.code for x in rep.disclosures}
 
 
 def test_timing_rule_disclosed():

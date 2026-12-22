@@ -579,7 +579,19 @@ decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one e
 `timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
 timing.
 
-**The time shift** (spec §6.3) tests the timing of the scores against the returns: each name's score path is
+**A non-zero threshold (a question for Marc).** Every leg compares the registered t, taken on
+`estimate − threshold`, with the same t on draws that carry no effect at all: the null leg tests against 0, not
+against the threshold. Nothing is refused; every leg's report discloses `null_tests_zero_not_threshold` with the
+threshold. Testing against the threshold would need draws that carry the threshold's effect.
+
+**Refusals and the run lock.** A relabelling that is the identity (one entity, or every decision with fewer than
+`RELABEL_MIN_SCORED` scored names) returns a refused report (`status="refused"`, disclosure `null_identity`), as a
+random-text leg whose draws equal the real run does. With `out_dir`, `run_null` holds the run directory's lock
+(`jobs.run_lock`) while it writes there; a caller already holding it (a run writing its directory) passes
+`lock_held=True`, since the lock is not re-entrant. After a leg's own failed or killed status (its phase,
+`failed` or `running`), a rerun ends with `completed`/`done` rather than writing that stale status back.
+
+**The time shift** tests the timing of the scores against the returns: each name's score path is
 shifted circularly by an offset o (in decisions) while the returns stay where they are. The null score of entity
 e at decision d is its real score at decision (d − o) mod T_d, kept for the names of d's universe; a name absent
 or unscored at the source decision gets NaN, so the NaN mask moves with the scores (`shift_mask_differs` counts
@@ -655,7 +667,8 @@ beside it. The observed value is `registered_inference` on the real run's statis
 - **Status.** With `out_dir`, the time shift writes the status phase `time_shift` (`running`, done/total) as
   offsets finish and writes back the earlier status at the end, as the random-text leg does; an offset that
   raises writes `failed`. Its checkpoint head carries the model code version, and a torn last line is healed.
-- **Checkpoint.** `checkpoint` (a file) keeps a head (`quant-lab/null-checkpoint/v1`: sheet hash, data
+- **Checkpoint.** `checkpoint` (a file) keeps a head (`quant-lab/backtest-null-checkpoint/v1`, distinct from the study
+  runner's `quant-lab/null-checkpoint/v1`: sheet hash, data
   fingerprint, model code version, the real predictions' hash (`search.replay_hash`), kind, statistic, the
   observed value, and for the relabelling its map) and one `quant-lab/null-draw/v1` line per finished draw; a
   rerun on the same head reuses its draws. A torn last line (a write cut by a kill) is cut off and its draw
@@ -699,7 +712,7 @@ with `random_text_not_applicable` (or `random_text_off`). Its draw count is `ran
   a strategy-return quantity also gets the gross t and the turnover. The relabelling's identity refusals do not
   apply (one entity is tested).
 - **Background job.** One draw costs about one text run, so `out_dir` (the run directory) keeps a checkpoint
-  at `nulls/random_text.jsonl` (the `quant-lab/null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
+  at `nulls/random_text.jsonl` (the `quant-lab/backtest-null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
   line per draw: draw, label, statistic, estimate, gross t, turnover, skips, `same_as_real`, seconds) and
   writes the status phase `random_text` (`running`, done/total) as draws finish. The head carries the model's
   code version (`model_code_version`), so a checkpoint written by other model code is `[bad_checkpoint]`, as is an

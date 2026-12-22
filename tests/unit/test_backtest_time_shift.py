@@ -260,7 +260,7 @@ def test_not_enough_independent_shifts():  # weekly, 1 year: T_d about 52, g = 5
     assert rep.n_independent == len(real.decisions) // g
 
 
-def test_too_few_offsets_with_a_t(one, monkeypatch):  # M1: the enumeration needs 20 finite draws
+def test_too_few_offsets_with_a_t(one, monkeypatch):  # the enumeration needs 20 finite draws
     w, real = one
     orig = nulls._shift_draw
 
@@ -274,7 +274,7 @@ def test_too_few_offsets_with_a_t(one, monkeypatch):  # M1: the enumeration need
     assert {x.code: x.count for x in rep.disclosures}["shift_too_few_finite"] == 19
 
 
-def test_too_few_offsets(monkeypatch):  # M2: T_d 20 and g 1 give 20 independent shifts but 19 offsets
+def test_too_few_offsets(monkeypatch):  # T_d 20 and g 1 give 20 independent shifts but 19 offsets
     w = one_entity_world(2, seed=5, lead_nan=4)
     real = w.real()
     assert len(real.decisions) == 24
@@ -285,7 +285,7 @@ def test_too_few_offsets(monkeypatch):  # M2: T_d 20 and g 1 give 20 independent
 
 def test_run_null_uses_shift_gap(
     tmp_path, ic6, monkeypatch
-):  # M5: no offset below g, in the report or checkpoint
+):  # no offset below g, in the report or checkpoint
     w, real = ic6
     g = shift_gap(w.sheet, real).g_decisions
     assert g > 1

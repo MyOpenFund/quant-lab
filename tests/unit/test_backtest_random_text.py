@@ -1,5 +1,5 @@
 """The random-text null leg: per-draw inputs (variant, fresh cache), prepared booking, the runner's random-text path,
-its checkpoint and status, the unigram pool shared with phase 1, and the combined null p (Decision 5)."""
+its checkpoint and status, the unigram pool shared with phase 1, and the combined null p (the larger of the two legs' p)."""
 
 from __future__ import annotations
 
@@ -144,7 +144,7 @@ def test_each_draw_has_its_variant_and_a_fresh_cache(s_text, cat, real, spy_cach
     assert all(c.stats["hits"] + c.stats["misses"] > 0 for c in spy_cache)
 
 
-def test_null_never_served_real_values(s_text, cat):  # Review Focus 6: ONE cache for the real run and 2 draws
+def test_null_never_served_real_values(s_text, cat):  # ONE cache for the real run and 2 draws: keys distinct
     cache = MeasureCache(catalog_fingerprint(cat))
     real = run_backtest(s_text, cat, options=RunOptions(inputs=InputServices(cache=cache), ledger=False))
     real_keys = set(cache.keys())
@@ -236,8 +236,8 @@ def test_one_entity_is_not_refused(cat):  # the identity refusal is the relabell
     s = sheet(TERMS, *SPAN, hypothesis=IC, universe={"static": {"entities": ["E01"]}},
               portfolio={"threshold": {"long_above": 0.0}})  # fmt: skip
     real = run_backtest(s, cat, options=RunOptions(ledger=False))
-    with pytest.raises(QuantLabError, match="null_identity"):
-        run_null(s, cat, real, kind="relabel", draws=2)
+    rel = run_null(s, cat, real, kind="relabel", draws=2)
+    assert rel.status == "refused" and "null_identity" in {x.code for x in rel.disclosures}
     rep = run_null(s, cat, real, kind="random_text", draws=2)
     assert rep.kind == "random_text" and rep.status == "done" and rep.n_used == 2
 
@@ -468,7 +468,7 @@ def _rep(kind, status, p) -> NullReport:
     )
 
 
-def test_combined_null_p():  # Decision 5: both legs must pass, so the larger p
+def test_combined_null_p():  # both legs must pass, so the larger p
     assert combined_null_p(_rep("relabel", "done", 0.01), _rep("random_text", "done", 0.04)) == 0.04
     assert combined_null_p(_rep("relabel", "done", 0.03), _rep("random_text", "not_run", math.nan)) == 0.03
     assert math.isnan(

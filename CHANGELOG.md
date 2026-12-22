@@ -149,9 +149,14 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
   `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun
   and is computed in batches. Draws are seeded by index, run in a process pool (`workers`, fork on Linux, spawn
-  elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. Calibrated on
-  factor worlds with persistent means and permanent score components. `TradingCalendar.close_utc` is memoised
-  per calendar.
+  elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. On factor worlds with
+  persistent means and permanent score components, the rank-IC size is in its band (4.0 % at the attainable 4.5 %)
+  with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
+  anti-conservative (its reassignments add turnover), so that calibration is a strict expected failure and the
+  fallback to gross waits for a ruling (`null_net_anticonservative` disclosed). A relabelling that is the
+  identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The checkpoint
+  head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind.
+  `TradingCalendar.close_utc` is memoised per calendar.
 - **Time-shift null** (`run_null(kind="time_shift")`, `shift_gap`, `shift_offsets`, `shift_predictions`): each
   name's score path shifted circularly over the scored span, every offset in [g, T_d − g] enumerated (g the
   model's lookback and horizon plus 20 sessions, in decisions, plus one decision period), `not_enough_data` below

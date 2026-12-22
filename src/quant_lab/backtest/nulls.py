@@ -57,7 +57,7 @@ import multiprocessing as mp
 import sys
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -67,7 +67,7 @@ from scipy.stats import rankdata
 
 from quant_lab.backtest.engine import RELABEL_STREAM, BacktestResult, RunOptions, run_backtest
 from quant_lab.backtest.instruments import Disclosure
-from quant_lab.backtest.jobs import PHASES, read_status, write_status
+from quant_lab.backtest.jobs import PHASES, read_status, run_lock, write_status
 from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
 from quant_lab.backtest.sheet import StrategySheet, sheet_hash
 from quant_lab.errors import QuantLabError
@@ -114,7 +114,8 @@ NULL_START_METHOD = "fork" if sys.platform.startswith("linux") else "spawn"
 fork there is unsafe with threads); under spawn the worker payload, the ``PreparedRun`` included, is pickled once
 per worker."""
 
-NULL_CHECKPOINT_SCHEMA = "quant-lab/null-checkpoint/v1"
+NULL_CHECKPOINT_SCHEMA = "quant-lab/backtest-null-checkpoint/v1"
+"""The head of a backtest null checkpoint (distinct from the study runner's ``quant-lab/null-checkpoint/v1``)."""
 NULL_DRAW_SCHEMA = "quant-lab/null-draw/v1"
 """The schema of a checkpoint's draw line (after the ``NULL_CHECKPOINT_SCHEMA`` head)."""
 
@@ -336,7 +337,7 @@ def shift_predictions(real: BacktestResult, offset: int) -> dict[int, Prediction
     )
 
 
-def _mask_differs(predictions, universes, skipped, span, offsets) -> int:
+def _mask_differs(predictions, universes, skipped, span, offsets) -> tuple[int, int, int]:
     """On the non-skipped decisions of the span: the number of offsets whose shifted finite-score mask differs from
     the real one, the (decision, name, offset) cells with a finite real score and a NaN shifted one, and the cells
     with a finite real score times the number of offsets."""
@@ -1089,7 +1090,7 @@ def _empirical(values: list[float], observed: float, tail: str) -> tuple[float, 
     return monte_carlo_p(np.asarray(values, dtype=float), observed, tail)
 
 
-def run_null(
+def _run_null(
     sheet: StrategySheet,
     catalog,
     real: BacktestResult,
@@ -1131,8 +1132,9 @@ def run_null(
     before (``completed``/``done`` when there was none); a draw that raises writes ``failed`` and re-raises. A
     random-text draw whose scores equal the real run's at every decision refuses the leg (``status="refused"``,
     disclosure ``null_identity``): the model does not read the text through the input services. ``shared_cache`` is a test hook: the
-    random-text draws use that cache (serial only). Refused: ``[null_identity]`` (relabelling: one entity, or
-    every decision with fewer than ``RELABEL_MIN_SCORED`` scored names), ``[random_text_no_source]`` (a text model
+    random-text draws use that cache (serial only). The relabelling of one entity, or where every decision has
+    fewer than ``RELABEL_MIN_SCORED`` scored names, is the identity: ``status="refused"``, disclosure
+    ``null_identity``, as the random text's. Refused: ``[random_text_no_source]`` (a text model
     naming no ``text_source`` or ``vector_source``), ``[not_yet_supported]`` (another
     kind), ``[bad_option]`` (a run of another sheet, a cut run, ``workers`` below 1, ``draws`` below 1 for the
     relabelling and the random text, ``draws`` given for the time shift, a shared cache with ``workers > 1`` or
@@ -1162,6 +1164,11 @@ def run_null(
     text = kind == "random_text"
     reruns = strategy or text
     disclosures: list[Disclosure] = []
+    threshold = float(sheet.hypothesis.threshold) if sheet.hypothesis is not None else 0.0
+    if threshold != 0.0:
+        disclosures.append(Disclosure("null_tests_zero_not_threshold", f"the hypothesis' threshold is {threshold:g}: "
+                                      "the null draws carry no effect at all, so the null leg tests against 0, not "
+                                      "against the threshold (an open question)"))  # fmt: skip
     sizes: list[int] = []
     if text:
         if not needs_random_text(sheet):
@@ -1171,22 +1178,22 @@ def run_null(
                    else "the model reads no text (documents or vectors)")  # fmt: skip
             return NullReport(kind, "not_run", draws, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None,
                               None, None, time.perf_counter() - t0, 1, False,
-                              (Disclosure(code, f"no random-text leg: {why}"),))  # fmt: skip
+                              (*disclosures, Disclosure(code, f"no random-text leg: {why}")))  # fmt: skip
         text_spec = _random_text_spec(sheet, catalog)  # [random_text_no_source] before any work
     else:
         text_spec = None
     if kind == "relabel":
         universe = {e for dl in real.decision_lines for e in dl["universe"]}
-        if len(universe) <= 1:
-            raise QuantLabError(
-                "null_identity", "one entity: the relabelling null is the identity (use time_shift)"
-            )
         sizes = [sum(1 for v in p.scores.values() if _finite(v)) for p in real.predictions.values()]
-        if not sizes or max(sizes) < RELABEL_MIN_SCORED:
-            raise QuantLabError(
-                "null_identity",
-                f"every decision has fewer than {RELABEL_MIN_SCORED} scored names: the relabelling is the identity",
-            )
+        why = None
+        if len(universe) <= 1:
+            why = "one entity: the relabelling null is the identity (use time_shift)"
+        elif not sizes or max(sizes) < RELABEL_MIN_SCORED:
+            why = f"every decision has fewer than {RELABEL_MIN_SCORED} scored names: the relabelling is the identity"
+        if why is not None:  # refused as the random text's identity is: a report, no draw, no p
+            return NullReport(kind, "refused", draws, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None,
+                              None, None, time.perf_counter() - t0, 1, False,
+                              (*disclosures, Disclosure("null_identity", f"{why} (refused)")))  # fmt: skip
     bench = None
     if quantity in ("alpha", "active_return"):
         from quant_lab.backtest.inference import benchmark_run
@@ -1330,7 +1337,8 @@ def run_null(
     def restore() -> None:
         if status_phase is None:
             return
-        if before is None:
+        if before is None or before["phase"] == status_phase:
+            # nothing to give back, or a status this leg left itself (a failed or killed run of it): stale
             write_status(out_dir, "completed", "done", total, total)
         else:
             write_status(
@@ -1353,11 +1361,14 @@ def run_null(
         else:
             ctx = mp.get_context(NULL_START_METHOD)
             with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
+                # one chunk a task (one draw for the rerun kinds), taken as it completes: a finished draw reaches
+                # the checkpoint and the status then, not with a batch; the report is ordered by draw at the end
+                futures = [ex.submit(_worker_chunk, c) for c in chunks]
                 try:
-                    for xs in ex.map(_worker_chunk, chunks, chunksize=max(1, len(chunks) // (8 * used))):
-                        for x in xs:
+                    for f in as_completed(futures):
+                        for x in f.result():
                             finished(x)
-                except _SameAsReal:
+                except BaseException:
                     ex.shutdown(cancel_futures=True)
                     raise
     except _SameAsReal as same:
@@ -1376,6 +1387,40 @@ def run_null(
         disclosures.append(Disclosure("random_text_draws_differ", "every random-text draw's predictions differ "
                                       "from the real run's at some decision (checked per draw)"))  # fmt: skip
     return report("done", [done[b] for b in keys], used)
+
+
+def run_null(
+    sheet: StrategySheet,
+    catalog,
+    real: BacktestResult,
+    *,
+    kind: str,
+    draws: int | None = None,
+    workers: int = 1,
+    progress: Callable[[int, int], None] | None = None,
+    checkpoint: Path | None = None,
+    out_dir: Path | None = None,
+    shared_cache=None,
+    lock_held: bool = False,
+) -> NullReport:
+    if out_dir is None or lock_held:
+        return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
+                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache)  # fmt: skip
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    with run_lock(out_dir):
+        return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
+                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache)  # fmt: skip
+
+
+run_null.__doc__ = (
+    (_run_null.__doc__ or "")
+    + """
+
+    With ``out_dir``, the leg holds the run directory's lock (``jobs.run_lock``: a directory another run holds is
+    ``[run_in_progress]``) while it writes there; a caller that already holds it (a run writing its directory)
+    passes ``lock_held=True``. A non-zero ``hypothesis.threshold`` is disclosed on every leg
+    (``null_tests_zero_not_threshold``): the draws carry no effect, so the null tests against 0."""
+)
 
 
 class _SameAsReal(Exception):
