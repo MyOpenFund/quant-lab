@@ -37,7 +37,7 @@ Statistics* 36(4), checked against the accepted manuscript:
   `degenerate_lrv` and no p, rather than an astronomically large t.
 
 `lrv` selects the estimator per test: `ewc` (default), `nw` (Newey–West with S = ⌈1.3·T^(1/2)⌉ (eq. (3)),
-Bartlett weights 1 − j/S, fixed-b p-values; at least 8 observations), or `nw_legacy` (the phase 1 method
+Bartlett weights 1 − j/S, fixed-b p-values; at least 8 observations), or `nw_legacy` (the legacy method
 below, with `nw_lags` and `p_dist`; kept to reproduce earlier results). Results record `lrv` and `nu`.
 
 **Size of a nominal 5 % two-sided test** (`tests/calibration/test_har_size.py`, seed 20261221, 20,000 draws
@@ -54,7 +54,7 @@ per cell for means, 40,000 for slopes):
 The t of a mean — Fama–MacBeth slopes, sort spreads, and later the backtest's returns — keeps its size
 from 12 periods on. An OLS slope with the unrestricted estimator is oversized in short samples, mostly
 from the estimated residuals (about 7.6 % at T = 12 even with independent x and u), and more with
-controls: with two AR(1) 0.3 controls, 8.0 % at T = 24, 6.7 % at 60, 6.0 % at 120 (the final review measured
+controls: with two AR(1) 0.3 controls, 8.0 % at T = 24, 6.7 % at 60, 6.0 % at 120 (an independent check measured
 10.3 % at T = 12 with two controls and 13.1 % with four). Every `ols_hac` test below 60 rows is therefore
 flagged `analytic_p_oversized`, whatever its `lrv`. The calibration replicates the paper's own Table 1
 anchor (6.2 % at T = 200 with ρ_x = ρ_u = √0.3) exactly. The
@@ -67,10 +67,10 @@ values. `quant_lab/stats/data/fixed_b_bartlett.json` tabulates them by simulatio
 the t of a mean on 200,000 i.i.d. N(0, 1) series of length 2,000, Bartlett weights 1 − j/S, S = round(b·n),
 b = 0.005 … 0.5, seed 20261221). p is interpolated from the table (quantile rows in b, then log α in |t|);
 beyond its smallest level, 0.001, p is clipped and `p_bound` is True (carried by Fama–MacBeth, sorts and
-test results; reports print "≤ 0.001"). An independent check in the review
+test results; reports print "≤ 0.001"). An independent check
 (exact tail probabilities of the limiting quadratic form) gives 4.99–5.07 % at the table's 5 % quantiles.
 
-### The Newey–West size problem (phase 1 method, `lrv: nw_legacy`)
+### The Newey–West size problem (the legacy method, `lrv: nw_legacy`)
 
 With 6 lags, the Newey–West t of a mean over few periods rejects far more often than its nominal level.
 Simulated true size of a nominal 5 % two-sided test (independent series, 6 lags, 100,000 draws):
@@ -214,12 +214,16 @@ the null's persistence is lower than the real run's wherever the scored set move
 p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
 draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
 the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
-reassignments add turnover, which makes it anti-conservative on net returns.
+reassignments add turnover, which lowers its net t: on net returns it is anti-conservative for `greater` (9.50 %
+at a nominal 5 % on the calibration worlds) and conservative for `less` and two-sided (2.25 %); the report
+discloses the side that applies (`null_net_anticonservative`, which the combined null p reads as NaN pending a
+ruling, or `null_net_conservative`).
 
 A per-date shuffle (an independent permutation of the scores at every date) is not this null: it breaks the
 persistence of the scores, so on worlds where a name's score has a permanent component and its mean return
 is persistent, a chance correlation of the two survives the whole sample in the real run but not in the
-shuffled ones, and the shuffle's null is too narrow. The calibration uses it as a negative control.
+shuffled ones, and the shuffle's null is too narrow. The calibration uses it as a negative control; on its
+worlds the shuffle did not over-reject (4.8 %), so that control is a strict expected failure, not a pass.
 
 ## The random-text null
 

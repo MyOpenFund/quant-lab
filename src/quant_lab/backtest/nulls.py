@@ -40,7 +40,7 @@ independent shifts (``T_d // g``) give ``not_enough_data``. ``signal_link`` need
 Amihud-Hurvich t of the shifted score path) or several (the rank IC); a strategy-return quantity replays each
 offset.
 
-The random-text null (phase 1's ``random_text_lookups``) recomputes the predictions with the text
+The random-text null (the study runner's ``random_text_lookups``) recomputes the predictions with the text
 replaced by noise: draw ``b`` reads random unit vectors (the vector source's dimension) and random tokens drawn
 from the unigram pool of the model's text sources at ``period.as_of`` (``unigram_pool``), seeded by
 ``(sheet.seed, b)``. Each draw has its own input variant (``random-text:<b>``) and a fresh measure cache, so it
@@ -505,7 +505,7 @@ def _random_text_services(
     from quant_lab.stats.random_null import random_text_lookups
 
     vectors, tokens, _ = random_text_lookups(seed, draw, dim=dim, vocabulary=pool)
-    if pool is None:  # a token measure would otherwise meet phase 1's generic "pass a vocabulary"
+    if pool is None:  # a token measure would otherwise meet the study runner's generic "pass a vocabulary"
 
         def tokens(text, chunk_id=None):
             raise QuantLabError(

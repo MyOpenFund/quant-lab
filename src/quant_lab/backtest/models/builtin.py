@@ -36,7 +36,7 @@ __all__ = [
     "measure_score_lookback",
 ]
 
-# The newest document older than this many days is no item (the phase 1 novelty gap window).
+# The newest document older than this many days is no item (the core's novelty gap window).
 MEASURE_SCORE_MAX_AGE_DAYS = 400
 # ``max_age_days`` and ``window_days`` above this many days (a century) are refused [OURS: a bound, so that no
 # window reaches before the calendar].
@@ -209,7 +209,7 @@ class MeasureScore(_Base):
     score; ``combine: mean_window`` averages the non-NaN values of the documents known in
     ``(at - window_days, at]``. No document (or no non-NaN value) gives NaN. Each value is the measure in the
     view at ``eval_at``: the document's ``known_at`` (``evaluate_at: document``, the default: computed once per
-    run) or the decision (``decision``); the phase 1 measure contract makes the two equal. Values go through
+    run) or the decision (``decision``); the core's measure contract makes the two equal. Values go through
     ``ctx.inputs.cache`` (a ``MeasureCache``) when there is one, keyed with ``ctx.inputs.variant``; vectors and
     tokens come from ``ctx.inputs`` when substituted. ``meta["items"]`` names each member's item (a list of
     them with ``mean_window``)."""

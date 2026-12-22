@@ -2,7 +2,7 @@
 
 ## 0.2.0 (unreleased)
 
-Phase 2b-1: the backtest engine, its command line and a price example.
+The backtest engine, its command line and a price example.
 
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
@@ -154,10 +154,14 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. On factor worlds with
   persistent means and permanent score components, the rank-IC size is in its band (4.0 % at the attainable 4.5 %)
   with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
-  anti-conservative (its reassignments add turnover), so that calibration is a strict expected failure and the
-  fallback to gross waits for a ruling (`null_net_anticonservative` disclosed). A relabelling that is the
-  identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The checkpoint
-  head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind.
+  anti-conservative for `greater` (its reassignments add turnover), so that calibration is a strict expected
+  failure and the fallback to gross is pending a ruling. The net bias is disclosed by the registered direction
+  (`null_net_anticonservative`, for which `combined_null_p` gives NaN, or `null_net_conservative`). A relabelling
+  that is the identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The
+  checkpoint head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind, the null's
+  revision (`NULL_REVISION`) and numpy's version; a checkpoint is checked whole (UTF-8, every line, no draw
+  written twice with other values) before a torn tail is healed. Forked pool workers do not keep the run lock and
+  exit when their parent dies. `relabel_step` refuses an image that is not a permutation covering the scored set.
   `TradingCalendar.close_utc` is memoised per calendar.
 - **Time-shift null** (`run_null(kind="time_shift")`, `shift_gap`, `shift_offsets`, `shift_predictions`): each
   name's score path shifted circularly over the scored span, every offset in [g, T_d − g] enumerated (g the
@@ -178,9 +182,9 @@ Phase 2b-1: the backtest engine, its command line and a price example.
 
 ## 0.1.0 (unreleased)
 
-Phase 1: the generic, point-in-time core, tested on synthetic data only.
+The generic, point-in-time core, tested on synthetic data only.
 
-- **Changed before release (phase 2a): long-run variance.** Every HAC test (`ols_hac`, `fama_macbeth`,
+- **Changed before release: long-run variance.** Every HAC test (`ols_hac`, `fama_macbeth`,
   `quantile_sorts`, new `hac_mean`) defaults to the EWC estimator of Lazarus, Lewis, Stock and Watson (2018)
   with Student's t(ν) p-values, ν = ⌊0.4·T^(2/3)⌋: the size of the t of a mean is 4.8–5.8 % from 12 to 120
   periods (it was 19.6 % at 12 periods with Newey–West 6 lags). New `lrv` option and study key: `ewc`, `nw`

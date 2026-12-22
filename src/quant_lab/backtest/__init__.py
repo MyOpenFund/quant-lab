@@ -1,4 +1,4 @@
-"""quant-lab backtest engine (phase 2): strategy sheets, the decision-date engine, journals and results.
+"""quant-lab backtest engine: strategy sheets, the decision-date engine, journals and results.
 
 Public names live here; ``quant_lab`` does not re-export them. See docs/BACKTEST.md.
 """
