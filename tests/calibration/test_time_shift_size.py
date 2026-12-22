@@ -188,16 +188,21 @@ def _five_world(i: int) -> tuple[float, float, float]:
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     if rep.status != "done":
         return math.nan, math.nan, math.nan
-    less = monte_carlo_p([d.statistic for d in rep.draws_detail], rep.observed, "negative")[0]
-    return rep.p, rep.p_gross, less
+    scored = [
+        nulls.null_score(d, rep.tail) for d in rep.draws_detail
+    ]  # a draw bankrupt with no t: the worst value
+    less = monte_carlo_p([d.statistic_gross for d in scored], rep.observed, "negative")[0]
+    return rep.p_net, rep.p, less
 
 
 @pytest.mark.calibration
 def test_small_universe_cost_bearing_size():
     """200 worlds: 5 names, factor world, threshold rule, 10 bp costs, excess return, weekly over 5 years, every
-    offset rerun."""
+    offset rerun. The acceptance is on the compared p (gross returns, ``nulls.NULL_COMPARED_ON``); the net rate is
+    recorded beside it. Measured before the legs compared on gross: net 5.0 %, gross 6.0 % (bound 8 %): the move to
+    gross is one rule across the legs, not a calibration gain."""
     p, pg, pl = (np.asarray(v, dtype=float) for v in zip(*_pool_map(_five_world, range(200)), strict=True))
-    ok = np.isfinite(p)
+    ok = np.isfinite(pg)  # tested: the compared p exists
 
     def rate(x, cond=False):
         r = np.nan_to_num(x, nan=1.0) < ALPHA
@@ -205,6 +210,6 @@ def test_small_universe_cost_bearing_size():
 
     r = {"tested": float(ok.mean()), "net_unconditional": rate(p), "net_conditional": rate(p, True),
          "gross_unconditional": rate(pg), "gross_conditional": rate(pg, True),
-         "net_less_unconditional": rate(pl), "net_less_conditional": rate(pl, True)}  # fmt: skip
+         "gross_less_unconditional": rate(pl), "gross_less_conditional": rate(pl, True)}  # fmt: skip
     _record("time shift 5 names, 10 bp, excess return (200 worlds)", r)
-    assert r["net_unconditional"] <= 0.08
+    assert r["gross_unconditional"] <= 0.08

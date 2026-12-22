@@ -31,7 +31,8 @@ threshold, or, for a DSR-governed hypothesis, the Sharpe ``SR0 + (z_{DSR_LEVEL} 
 (``stats.mde_sharpe``) times the series' standard deviation [OURS].
 
 ``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p, or ``1 - DSR``), ``dsr``,
-``null_p`` (``nulls.combined_null_p``: the larger p of the legs run), ``null_legs``, ``attainable`` (false
+``null_p`` (``nulls.combined_null_p``: the larger p of the legs run, each compared on gross returns for a
+strategy-return quantity, ``nulls.NULL_COMPARED_ON``; a net-bias disclosure bears on the net p beside it only), ``null_legs``, ``attainable`` (false
 without a hypothesis, ``no_hypothesis``, or without a finite corrected p, and for the DSR route a finite DSR,
 ``analytic_leg_unavailable``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``,
 ``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason, or a null whose
@@ -39,7 +40,6 @@ observed t is missing), ``zero_variance`` (a null whose observed t is missing be
 ``null_draws_below_20`` (also a time shift with enough offsets but fewer than 20 finite ones,
 ``shift_too_few_finite``), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level)),
 ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
-``null_net_anticonservative`` (a leg whose net p is no test: no null p, not attainable),
 ``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
 ``degraded_reasons`` (the ``not_enough_data`` reasons, then ``bankrupt`` for a run whose attribution equity
 reached zero, in either ``on_bankrupt`` mode: not attainable), ``bankrupt`` (``{session, mode,
@@ -76,7 +76,6 @@ from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.journal import _exposure_and_turnover
 from quant_lab.backtest.metrics import performance_metrics
 from quant_lab.backtest.nulls import (
-    NET_ANTICONSERVATIVE,
     RANDOM_TEXT_INPUTS,
     NullReport,
     _checkpoint_head,
@@ -603,8 +602,6 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
             notes.extend(d.code for d in r.disclosures)
         if r.status == "refused":
             notes.append("null_refused")
-        if any(d.code == NET_ANTICONSERVATIVE for d in r.disclosures):
-            notes.append(NET_ANTICONSERVATIVE)  # its p is no test: combined_null_p gives NaN
     if correction == "none":
         notes.append("no_hypothesis")
     reasons: list[str] = []

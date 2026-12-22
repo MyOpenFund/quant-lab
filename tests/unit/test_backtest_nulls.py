@@ -370,11 +370,12 @@ def test_identity_draw_reproduces_the_real_statistic(monkeypatch, ic_world, exce
     for w, real in (ic_world, excess_world):
         rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
         expected = registered_inference(w.sheet, real, real.statistic).t
-        assert rep.observed == pytest.approx(expected, abs=1e-12)
-        assert all(d.statistic == pytest.approx(rep.observed, abs=1e-12) for d in rep.draws_detail)
+        net = rep.observed if rep.compared_on == "signal" else rep.observed_net
+        assert net == pytest.approx(expected, abs=1e-12)
+        assert all(d.statistic == pytest.approx(net, abs=1e-12) for d in rep.draws_detail)
     w, real = excess_world
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=1)
-    assert rep.draws_detail[0].statistic_gross == pytest.approx(rep.observed_gross, abs=1e-12)
+    assert rep.draws_detail[0].statistic_gross == pytest.approx(rep.observed, abs=1e-12)
     assert rep.draws_detail[0].turnover == pytest.approx(rep.real_turnover, abs=1e-12)
     assert rep.draws_detail[0].skipped_differ == 0
 
@@ -422,7 +423,7 @@ def test_signal_link_null_needs_no_rerun(monkeypatch, ic_world):
     monkeypatch.setattr(nulls, "run_backtest", lambda *a, **k: calls.append(1))
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=50)
     assert calls == [] and rep.reruns is False and rep.n_used == 50
-    assert rep.observed_gross is None and rep.real_turnover is None
+    assert rep.observed_net is None and rep.p_net is None and rep.real_turnover is None
     assert all(d.statistic_gross is None and d.turnover is None for d in rep.draws_detail)
 
 
@@ -472,7 +473,7 @@ def test_workers_do_not_change_draws(which, ic_world, excess_world):
     one = run_null(w.sheet, w.catalog, real, kind="relabel", draws=n, workers=1)
     two = run_null(w.sheet, w.catalog, real, kind="relabel", draws=n, workers=2)
     assert one.draws_detail == two.draws_detail and two.workers == 2 and one.workers == 1
-    assert (one.p, one.p_gross, one.null_turnover_mean) == (two.p, two.p_gross, two.null_turnover_mean)
+    assert (one.p, one.p_net, one.null_turnover_mean) == (two.p, two.p_net, two.null_turnover_mean)
     if which == "ic":  # a draw's value does not depend on the batch it is computed in
         alone = [
             run_null(w.sheet, w.catalog, real, kind="relabel", draws=b + 1).draws_detail[b] for b in (0, 61)
@@ -492,9 +493,9 @@ def test_workers_spawn_payload(monkeypatch, ic_world, excess_world):
 def test_gross_and_turnover_reported(excess_world):  # costs 10 bp
     w, real = excess_world
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=8)
-    assert rep.observed_gross > rep.observed and rep.null_turnover_mean > 0 and rep.real_turnover > 0
+    assert rep.observed > rep.observed_net and rep.null_turnover_mean > 0 and rep.real_turnover > 0
     assert all(d.statistic_gross > d.statistic for d in rep.draws_detail)
-    assert rep.p_gross is not None and "null_gross_from_net" in {x.code for x in rep.disclosures}
+    assert rep.p_net is not None and "null_gross_from_net" in {x.code for x in rep.disclosures}
     # gross_returns: the net attribution return plus the session's costs over the previous attribution equity
     g = gross_returns(real)
     eq = real.equity
@@ -543,10 +544,10 @@ def test_p_and_mc_se(excess_world):
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=9)
     stats = [d.statistic for d in rep.draws_detail]
     assert rep.tail == "positive"
-    assert rep.p == monte_carlo_p(stats, rep.observed, "positive")[0]
-    assert rep.mc_se == pytest.approx(mc_se(rep.p, rep.n_used))
     gross = [d.statistic_gross for d in rep.draws_detail]
-    assert rep.p_gross == monte_carlo_p(gross, rep.observed_gross, "positive")[0]
+    assert rep.p == monte_carlo_p(gross, rep.observed, "positive")[0]
+    assert rep.mc_se == pytest.approx(mc_se(rep.p, rep.n_used))
+    assert rep.p_net == monte_carlo_p(stats, rep.observed_net, "positive")[0]
     d = rep.to_dict()
     json.dumps(d, allow_nan=False)
     assert d["statistic"] == "t" and len(d["draws_detail"]) == 9 and d["kind"] == "relabel"
@@ -681,7 +682,7 @@ def test_benchmark_quantity_null(quantity):
     real = w.real()
     assert real.benchmark is not None
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=3)
-    assert rep.observed == registered_inference(w.sheet, real, real.statistic, benchmark=real.benchmark).t
+    assert rep.observed_net == registered_inference(w.sheet, real, real.statistic, benchmark=real.benchmark).t
     res = run_backtest(w.sheet, w.catalog, options=RunOptions(
         replay=relabel_predictions(real, 1, w.sheet.seed), prepared=real.prepared, lookahead=False, ledger=False,
         statistic=False))  # fmt: skip
@@ -934,7 +935,7 @@ def test_net_disclosure_follows_the_direction(direction, null_turnover, code):
     assert code in codes and other not in codes
     msg = {x.code: x.message for x in rep.disclosures}[code]
     assert "0.500" in msg and f"{null_turnover:.3f}" in msg and direction in msg
-    assert math.isnan(nulls.combined_null_p(rep)) == (code == "null_net_anticonservative")
+    assert math.isfinite(nulls.combined_null_p(rep))  # a net-bias disclosure bears on p_net only
 
 
 def test_signal_link_has_no_net_disclosure(ic_world):

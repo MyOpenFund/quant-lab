@@ -213,12 +213,14 @@ when its earlier donor is still scored. The real run keeps every name's own scor
 the null's persistence is lower than the real run's wherever the scored set moves. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
 p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
 draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
-the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
-reassignments add turnover, which lowers its net t: on net returns it is anti-conservative for `greater` (9.50 %
+the cached predictions; the rank IC (`signal_link`) needs no rerun. Every leg compares on gross returns for a
+strategy-return quantity, with the net p beside it (`p_net`): the null's reassignments add turnover, which lowers
+its net t: on net returns it is anti-conservative for `greater` (9.50 %
 at a nominal 5 % on the calibration worlds) and conservative for `less` (2.25 %); two-sided follows the
 null's centre (2.25 % on the zero-drift worlds, anti-conservative when the extra costs pull the null toward 0); the report
-discloses the side that applies (`null_net_anticonservative`, which the combined null p reads as NaN pending a
-ruling, or `null_net_conservative`).
+discloses the side that applies to the net p (`null_net_anticonservative` or `null_net_conservative`), as
+information beside the compared gross p. On gross returns the relabelling's size is 3.50 % (`greater`) and 6.00 %
+(`less`) on the same worlds.
 
 A per-date shuffle (an independent permutation of the scores at every date) is not this null: it breaks the
 persistence of the scores, so on worlds where a name's score has a permanent component and its mean return

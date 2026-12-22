@@ -80,6 +80,7 @@ from quant_lab.backtest.models import (
 from quant_lab.backtest.models.contract import check_model
 from quant_lab.backtest.nulls import (
     NULL_CHECKPOINT_SCHEMA,
+    NULL_COMPARED_ON,
     NULL_DRAW_SCHEMA,
     NULL_LEVEL,
     NULL_START_METHOD,
@@ -162,6 +163,7 @@ __all__ = [
     "LEDGER_SCHEMA",
     "NO_HYPOTHESIS",
     "NULL_CHECKPOINT_SCHEMA",
+    "NULL_COMPARED_ON",
     "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
     "NULL_START_METHOD",

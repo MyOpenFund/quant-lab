@@ -5,6 +5,7 @@ disclosure of a non-zero threshold."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 
@@ -365,12 +366,15 @@ def test_early_bankrupt_draw_is_the_worst_value(direction):  # bankrupt at its 4
     early = [d for d in rep.draws_detail if d.bankrupt == "no_t"]
     assert early and rep.n_nan == 0 and rep.n_used == rep.draws == 20
     for d in early:
-        assert d.statistic == _WORST[direction] and d.statistic_gross == _WORST[direction]
+        # the report holds what was computed (NaN without a t); the p scores it as the worst value
+        assert math.isnan(d.statistic) and math.isnan(d.statistic_gross)
+        assert nulls.null_score(d, rep.tail).statistic == _WORST[direction] == nulls.WORST_VALUE[rep.tail]
     assert {d.code: d for d in rep.disclosures}["null_draws_bankrupt"].count == len(early)
-    stats = [d.statistic for d in rep.draws_detail]
     from quant_lab.stats._common import monte_carlo_p
 
-    assert rep.p == monte_carlo_p(stats, rep.observed, rep.tail)[0]
+    scored = [nulls.null_score(d, rep.tail) for d in rep.draws_detail]
+    assert rep.p == monte_carlo_p([d.statistic_gross for d in scored], rep.observed, rep.tail)[0]
+    assert rep.p_net == monte_carlo_p([d.statistic for d in scored], rep.observed_net, rep.tail)[0]
     json.dumps(rep.to_dict(), allow_nan=False)
 
 
@@ -400,3 +404,115 @@ def test_continue_keeps_an_early_bankrupt_draw_out_of_the_p():  # the earlier be
 
 def test_null_revision_is_2():
     assert nulls.NULL_REVISION == 2
+
+
+# --- what a leg compares --------------------------------------------------------------------------------------
+
+
+def _leg_world(kind: str, tmp_path_factory=None):
+    """A cost-bearing excess-return world for each leg (50 bp a trade): a several-name relabelling, a one-entity
+    time shift, the panel's text model."""
+    from null_world import one_entity_world
+
+    if kind == "relabel":
+        w = no_effect_world(8, 1, seed=41, cost_bp=50.0, hypothesis=EXCESS)
+        return w.sheet, w.catalog, w.real(), {"draws": 20}
+    if kind == "time_shift":
+        w = one_entity_world(5, seed=42, cost_bp=50.0, hypothesis=EXCESS)
+        return w.sheet, w.catalog, w.real(), {}
+    cat = panel_catalog(panel_data(tmp_path_factory.mktemp("panel50")))
+    inst = {"idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "tr", "cost_bp": 50.0}}
+    s = sheet(TERMS, *SPAN, hypothesis=EXCESS, instruments=inst)
+    return s, cat, run_backtest(s, cat, options=RunOptions(ledger=False)), {"draws": 3}
+
+
+@pytest.mark.parametrize("kind", ["relabel", "time_shift", "random_text"])
+def test_every_leg_compares_on_gross(kind, tmp_path_factory):
+    from quant_lab.stats._common import monte_carlo_p
+
+    s, cat, real, kw = _leg_world(kind, tmp_path_factory)
+    rep = run_null(s, cat, real, kind=kind, **kw)
+    assert rep.status == "done" and rep.compared_on == "gross" == nulls.NULL_COMPARED_ON
+    gross = [d.statistic_gross for d in rep.draws_detail]
+    net = [d.statistic for d in rep.draws_detail]
+    assert rep.observed > rep.observed_net  # costs lower the net t: the compared one is gross
+    assert rep.p == monte_carlo_p(gross, rep.observed, rep.tail)[0]
+    assert rep.p_net == monte_carlo_p(net, rep.observed_net, rep.tail)[0]
+    d = rep.to_dict()
+    assert d["compared_on"] == "gross" and d["p_net"] == rep.p_net and "p_gross" not in d
+    assert "observed_gross" not in d and d["observed_net"] == rep.observed_net
+
+
+def test_signal_link_compares_on_the_signal(ic6):
+    w, real = ic6
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=20)
+    assert rep.compared_on == "signal" and rep.p_net is None and rep.observed_net is None
+
+
+def test_anticonservative_net_no_longer_blocks():
+    import math
+    import unittest.mock as um
+
+    w = no_effect_world(8, 1, seed=12, cost_bp=10.0, hypothesis=EXCESS)
+    real = w.real()
+    with um.patch.object(nulls, "_turnover", side_effect=lambda res: 0.5 if res is real else 1.0):
+        rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=20)
+    d = {x.code: x for x in rep.disclosures}
+    assert "null_net_anticonservative" in d and math.isfinite(nulls.combined_null_p(rep))
+    assert "p_net" in d["null_net_anticonservative"].message
+    assert "the decision compares on gross returns" in d["null_net_anticonservative"].message
+    assert "pending a ruling" not in d["null_net_anticonservative"].message
+
+
+def test_nan_gross_draw_counts_in_n_nan(monkeypatch, excess8):
+    """A draw whose gross t is NaN and net t finite counts in the compared statistic's n_nan, not the net one's."""
+    from dataclasses import replace
+
+    w, real = excess8
+    orig = nulls._draw_chunk
+
+    def one_nan(pl, chunk):
+        return [replace(x, statistic_gross=float("nan")) if x.draw == 0 else x for x in orig(pl, chunk)]
+
+    monkeypatch.setattr(nulls, "_draw_chunk", one_nan)
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=20)
+    assert rep.n_nan == 1 and rep.n_used == 19
+    assert {x.code: x for x in rep.disclosures}["null_draws_nan"].count == 1
+    from quant_lab.stats._common import monte_carlo_p
+
+    assert monte_carlo_p([d.statistic for d in rep.draws_detail], rep.observed_net, rep.tail)[1] == 20
+
+
+def test_threshold_text_says_what_each_leg_tests():
+    w = no_effect_world(6, 2, seed=33, hypothesis={**EXCESS, "threshold": 0.0001})
+    rep = run_null(w.sheet, w.catalog, w.real(), kind="relabel", draws=20)
+    d = {x.code: x for x in rep.disclosures}["null_tests_zero_not_threshold"]
+    assert "signal exists" in d.message and "analytic leg tests the threshold 0.0001" in d.message
+    assert "open question" not in d.message
+
+
+@pytest.mark.parametrize("direction", ["greater", "less", "two_sided"])
+def test_p_recomputes_from_the_written_report(direction):
+    """A reader of the written report (``to_dict``, JSON) recomputes the p: a draw with ``bankrupt == "no_t"``
+    counts as ``WORST_VALUE[tail]``, any other draw by its compared statistic (null for NaN: left out)."""
+    from backtest_world import crash_universe_world
+    from quant_lab.stats._common import monte_carlo_p
+
+    s, cat, real = crash_universe_world(jump_row=3, direction=direction)
+    rep = run_null(s, cat, real, kind="relabel", draws=20)
+    d = json.loads(json.dumps(rep.to_dict(), allow_nan=False))
+    assert any(x["bankrupt"] == "no_t" for x in d["draws_detail"])
+    worst = nulls.WORST_VALUE[d["tail"]]
+
+    def value(x, key):
+        if x["bankrupt"] == "no_t":
+            return worst
+        return math.nan if x[key] is None else x[key]
+
+    assert (
+        monte_carlo_p([value(x, "statistic_gross") for x in d["draws_detail"]], d["observed"], d["tail"])[0]
+        == d["p"]
+    )
+    net = [value(x, "statistic") for x in d["draws_detail"]]
+    assert monte_carlo_p(net, d["observed_net"], d["tail"])[0] == d["p_net"]
+    assert d["p"] == rep.p

@@ -345,7 +345,7 @@ def test_strategy_return_reruns_every_offset(excess5, spy_run):
     w, real = excess5
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     assert rep.status == "done" and rep.reruns is True and spy_run.calls == rep.draws
-    assert rep.p_gross is not None and rep.null_turnover_mean > 0
+    assert rep.p_net is not None and rep.null_turnover_mean > 0
     assert "null_gross_from_net" in codes(rep.disclosures) and "timing_not_tested" not in codes(
         rep.disclosures
     )
@@ -388,7 +388,7 @@ def test_workers_do_not_change_offsets(which, request, monkeypatch):
         monkeypatch.setattr(nulls, "TIME_SHIFT_MIN_INDEPENDENT", 2)
     a = run_null(w.sheet, w.catalog, real, kind="time_shift", workers=1)
     b = run_null(w.sheet, w.catalog, real, kind="time_shift", workers=2)
-    assert a.draws_detail == b.draws_detail and (a.p, a.p_gross) == (b.p, b.p_gross) and b.workers == 2
+    assert a.draws_detail == b.draws_detail and (a.p, a.p_net) == (b.p, b.p_net) and b.workers == 2
 
 
 def test_checkpoint_keyed_by_offset(tmp_path, ic6):

@@ -307,6 +307,12 @@ written against the development tree:
 - `NULL_REVISION` 2: a null checkpoint written before it is refused by its head (a run directory's is moved
   aside and the leg reruns); its draw lines lack `bankrupt`.
 - `decision["degraded_reasons"]` is what a client reads for exit 3 (`not_enough_data` alone misses a bankruptcy).
+- Every null leg (relabelling, time shift, random text) now compares on gross returns for a strategy-return
+  quantity (`nulls.NULL_COMPARED_ON`), the net p beside it. `NullReport` gains `compared_on`, `observed_net` and
+  `p_net`; `observed_gross` and `p_gross` are gone (they are `observed` and `p` now), so `nulls.*.p` and
+  `decision["null_p"]` are the compared p. `combined_null_p` no longer gives NaN for a leg disclosing
+  `null_net_anticonservative`, and the decision's disclosures no longer list it. A `no_t` bankrupt draw stays NaN
+  in `draws_detail`; the p scores it `nulls.WORST_VALUE[tail]`.
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
 

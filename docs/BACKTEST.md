@@ -713,10 +713,10 @@ decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one e
 `timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
 timing.
 
-**A non-zero threshold (an open question).** Every leg compares the registered t, taken on
-`estimate − threshold`, with the same t on draws that carry no effect at all: the null leg tests against 0, not
-against the threshold. Nothing is refused; every leg's report discloses `null_tests_zero_not_threshold` with the
-threshold. Testing against the threshold would need draws that carry the threshold's effect.
+**A non-zero threshold.** The two legs test different things: the null leg tests that a signal exists (its draws
+carry no effect at all, so its null is an effect of 0), and the analytic leg tests the threshold. Nothing is
+refused; every leg's report discloses `null_tests_zero_not_threshold` with the threshold. Testing the threshold
+under the null would need draws that carry the threshold's effect.
 
 **Refusals and the run lock.** A relabelling that is the identity (one entity, or every decision with fewer than
 `RELABEL_MIN_SCORED` scored names) returns a refused report (`status="refused"`, disclosure `null_identity`), as a
@@ -780,20 +780,30 @@ beside it. The observed value is `registered_inference` on the real run's statis
   (the names entering each decision's IC are selected as `statistic_series` selects them, by name only, so the
   null keeps them). A draw is a relabelling plus one Spearman per decision; the draws are computed in batches of
   `IC_BATCH` (50) on name indices, each draw's value independent of its batch (a test).
+- **Every leg compares on gross returns** (`NULL_COMPARED_ON = "gross"`) for a strategy-return quantity: the
+  relabelling, the time shift and the random text compute their p (`p`, with `n_used`, `n_nan`, `mc_se`) on the
+  HAR t of the real run's gross returns (`observed`) against each draw's gross t (`statistic_gross`); the same on
+  net returns is reported beside it (`observed_net`, `p_net`, each draw's `statistic`). The report says which
+  (`compared_on`: `gross`, or `signal` for `signal_link`, whose `observed_net` and `p_net` are `None`). A draw
+  whose gross t is NaN counts in `n_nan` of the compared p (`null_draws_nan`). Why each leg: the relabelling is
+  calibrated on gross (3.5 % `greater`, 6.0 % `less` over 400 worlds, against 9.50 % on net); the time shift moves
+  to gross for one rule across the legs, not for a calibration gain (its five-name cost-bearing calibration
+  measured net 5.0 % and gross 6.0 %, bound 8 %); the random text's draws trade differently from the real run by
+  the same mechanism, so it follows, and its cost-bearing size on gross is unmeasured (its calibration is on the
+  rank IC). Costs are judged by the analytic leg on net returns.
 - **Gross under the null** (`gross_returns`) is the net attribution return plus that session's trading costs
   over the previous attribution equity [OURS]: the net path's gross return, not a zero-cost rerun, which would
-  double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). `p_gross` compares
-  the gross observed t with the gross draws; the real and the mean null turnovers (one-way, per decision) are
-  reported beside them. Reassignments change the turnover under the null, and costs lower a net t: a null that
+  double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). The real and the mean
+  null turnovers (one-way, per decision) are reported beside the p. Reassignments change the turnover under the null, and costs lower a net t: a null that
   turns over more than the real run sits below the observed t on net returns, which makes its net p
   anti-conservative for `greater` and conservative for `less`; a null that turns over less flips both.
   `two_sided` tests the uncentred |t|, so its side follows the null's centre (its mean net t): the shift is
   anti-conservative when it moves the null toward 0 (more turnover and a centre above 0, as a long-only sheet
   whose null draws still earn the market, or less turnover and a centre below 0), and an unknown centre counts
   as anti-conservative. A turnover gap within `NET_TURNOVER_RTOL` (1 %) is not disclosed. The report discloses the side that applies to the registered
-  direction, with both turnovers: `null_net_anticonservative` (the net p is not to be trusted, pending a ruling
-  on the fallback to gross; `combined_null_p` gives NaN for such a leg) or `null_net_conservative` (the net p
-  loses power, not size). Measured on the calibration worlds (null 0.552 against real 0.408): 9.50 % for
+  direction, with both turnovers: `null_net_anticonservative` (the net p beside it, `p_net`, is not to be
+  trusted) or `null_net_conservative` (`p_net` loses power, not size). Either is information on `p_net`: the
+  leg's p compares on gross returns, and `combined_null_p` reads it. Measured on the calibration worlds (null 0.552 against real 0.408): 9.50 % for
   `greater` at a nominal 5 %, 2.25 % for `less` and two-sided (zero-drift worlds, null centred below 0).
 - A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
   per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
@@ -801,11 +811,15 @@ beside it. The observed value is `registered_inference` on the real run's statis
   its own bankruptcy session; the draw records `bankrupt`: `truncated` (it keeps that cut statistic), `no_t` (it
   went bankrupt too early to have a t, fewer than `INFERENCE_MIN_N` observations: the p scores it as the worst
   value in the tested direction, `WORST_VALUE`, `-inf` for `greater`, `+inf` for `less`, 0 for the two-sided |t|,
-  on its compared and its gross statistic, so it never counts as at least as extreme as the observed value and is
+  on its compared and its net statistic, so it never counts as at least as extreme as the observed value and is
   never dropped) or `continued` (`on_bankrupt: continue`: the booked path, a draw without a t left out as any
-  other). The checkpoint line keeps what the draw computed (no t: null) and the report applies the score
-  (`null_score`). All three are counted in `null_draws_bankrupt`.
-- `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
+  other). The checkpoint line and the report's `draws_detail` (in `result.json` too) keep what the draw computed
+  (no t: NaN, written as null); only the p applies the score (`null_score`). A reader recomputing a leg's p from
+  `result.json` takes `WORST_VALUE[tail]` for a draw with `bankrupt: no_t`, the compared statistic
+  (`statistic_gross` for a strategy-return quantity, `statistic` for `signal_link`) for any other, and leaves out a
+  null. All three are counted in `null_draws_bankrupt`.
+- `p` is the empirical p (Phipson and Smyth) of the observed compared t (gross for a strategy-return quantity)
+  against the draws' compared t, in the registered direction's
   tail (`greater`: positive, `less`: negative, `two_sided`: absolute values), with its Monte Carlo SE; draws
   without a t are left out (`null_draws_nan`), except a draw bankrupt before it has a t (above). An observed statistic without a t runs no draw
   (`not_enough_data`).
@@ -883,8 +897,8 @@ with `random_text_not_applicable` (or `random_text_off`). Its draw count is `ran
   phases]; a draw that raises writes `failed` with the error (paths scrubbed), then the error is raised.
 - **Two legs** [OURS]: a text sheet has two null legs (relabelling or shift, and random text); the null leg
   of the decision rule is the larger of the two p values, so both must pass (`combined_null_p`; a leg
-  `not_run` is left out, a leg refused or without data gives NaN, and so does a leg disclosing
-  `null_net_anticonservative`, pending a ruling on the fallback to gross).
+  `not_run` is left out, a leg refused or without data gives NaN; each leg's p is its compared one, on gross
+  returns for a strategy-return quantity, and a net-bias disclosure bears on `p_net` only).
 
 Cost (`tests/perf/test_text_speed.py`, 100 entities, 10 years of monthly documents, 470 weekly decisions,
 measured 2026-12-22 on a loaded 4-core machine): a draw takes 93-95 s against 99 s for the real text run (the
@@ -960,8 +974,11 @@ on persistence; the persistence tests and the measured shares above are the evid
 them on a coverage-0.8 mask: about 2/3 and 5/6 on an infinite cycle, 0.8 × 5/6 and 0.8 / 0.96, a little more with
 short cycles).
 
-**Net excess return, 400 worlds** (10 bp, quantile 5 long-short; band [2.42 %, 6.58 %], the recentred 4.5 % ± 2 MC
-SE, rather than [2.8 %, 7.2 %] centred at 5 %). `first_return`: the registered (`greater`) tail rejects **9.50 %** (MC SE 1.5 %), outside the band; `less` 2.25 %,
+**Excess return, 400 worlds** (10 bp, quantile 5 long-short; band [2.42 %, 6.58 %], the recentred 4.5 % ± 2 MC
+SE, rather than [2.8 %, 7.2 %] centred at 5 %). The acceptance is now on the compared p, on gross returns
+(`test_relabel_size_on_excess_return`: the `greater` tail inside the band, the `less` tail at most its top, a rate
+above it a stop, never a widening), with the net rates recorded beside it; the rates below were measured on the
+same worlds and draws before the legs compared on gross, and the test is rerun with the full calibration. `first_return`: the registered (`greater`) tail rejects **9.50 %** (MC SE 1.5 %), outside the band; `less` 2.25 %,
 two-sided 2.25 %, every world tested; on gross returns 3.50 % (`greater`), 6.00 % (`less`), 4.75 % (two-sided). The
 null turns over 0.552 one-way a decision against 0.408 for the real run (mean null net t −1.81 against −1.44
 observed): less than the earlier revision, still anti-conservative on net. The earlier `permutation` revision:
@@ -969,13 +986,12 @@ the registered (`greater`) tail rejects **14.75 %** (MC SE 1.8 %), far outside t
 two-sided 0.5 %, every world tested. On gross returns the same draws reject 3.25 % (`greater`), 6.75 % (`less`)
 and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per decision against 0.408 for the
 real run; the mean null net t is −2.08 against −1.44 observed), so on net returns the null is anti-conservative,
-as the specification expects. The test is kept as a strict expected failure; comparing on gross returns with net
-beside it (the fallback to gross) is pending a ruling, and nothing switches silently. Under the null the gross
+as the specification expects; hence the legs compare on gross returns, net beside it. Under the null the gross
 rates are asymmetric (`permutation`: 6.75 % in the `less` tail, 3.25 % in `greater`; `first_return`: 6.00 % and
 3.50 %), which suggests that the gross statistic of the null's own path is not centred where the real run's is.
 That is weak evidence: at 400 worlds the Monte Carlo SE of a rate near 5 % is about 1.1 %, so the gaps (3.5 and
 2.5 points) are about 2.2 and 1.6 SE of a difference, treating the two tails as independent (`first_return`'s two rates are both
-inside the band, `permutation`'s 6.75 % just above it); it does not settle whether falling back to gross is sound.
+inside the band, `permutation`'s 6.75 % just above it); the `less` tail is watched for that reason.
 
 **Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
 measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
@@ -1074,9 +1090,7 @@ registered reason `zero_variance`), `null_draws_below_20` (a leg with fewer than
 run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the null p is NaN, or
 the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR) [OURS: a rule
 without its null leg or its corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`,
-`random_text_off`, `null_refused`, `null_net_anticonservative` (a leg whose net p is anti-conservative in the
-registered direction: no null p, so not attainable, pending a ruling on the fallback to gross),
-`analytic_leg_unavailable` (the corrected analytic leg is missing; the evaluation's disclosure of that code
+`random_text_off`, `null_refused`, `analytic_leg_unavailable` (the corrected analytic leg is missing; the evaluation's disclosure of that code
 names why: the DSR's reason or the registered inference's), `no_hypothesis`; `random_text_off`,
 `analytic_leg_unavailable`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. The
 module's constants are reached with `importlib.import_module("quant_lab.backtest.evaluate")` (the package's
@@ -1578,11 +1592,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (pending a ruling) |
 | null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision (over the decisions with a scored name), K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
 | null revision | 2 (bankrupt draws floored and cut on their own path), bound by every checkpoint head with numpy's version; bumped on any change to what a draw computes | `nulls.NULL_REVISION` | [OURS] |
-| null draw bankrupt before a t | the worst value in the tested direction (`-inf` for `greater`, `+inf` for `less`, 0 for the two-sided abs t) on the compared and the gross statistic, never dropped; counted with the cut draws in `null_draws_bankrupt`; under `on_bankrupt: continue` a draw without a t is dropped as before | `nulls.WORST_VALUE`, `nulls.null_score` | [OURS] |
+| null draw bankrupt before a t | the worst value in the tested direction (`-inf` for `greater`, `+inf` for `less`, 0 for the two-sided abs t) on the compared and the net statistic when the p is computed, never dropped (the report's `draws_detail` keeps what was computed, NaN, with `bankrupt: no_t`, so a reader recomputing the p applies the same rule); counted with the cut draws in `null_draws_bankrupt`; under `on_bankrupt: continue` a draw without a t is dropped as before | `nulls.WORST_VALUE`, `nulls.null_score` | [OURS] |
 | statistics after a bankruptcy | under `on_bankrupt: stop`: session series up to the bankruptcy session, decision series the decisions at or before its close (`dropped["after_bankruptcy"]`); benchmark pairs cut at the earlier bankruptcy of the strategy and the benchmark; the time shift's scored span and the one-entity series likewise | `inference.bankruptcy_cut`, `inference.live_decisions`, `inference.statistic_series` | the specification; the pairs' earlier cut [OURS] |
 | metrics after a bankruptcy | sessions up to and including the bankruptcy session, turnover on the decisions up to its close; the cash legs stay the run's totals | `inference.metrics_cut` | the specification; turnover and cash legs [OURS] |
 | bankrupt degraded reason | `bankrupt`, after the `not_enough_data` reasons in `degraded_reasons`; not attainable; exit 3 with `[bankrupt]` | `evaluate.BANKRUPT_REASON`, `cli.BANKRUPT_CODE` | the specification |
-| net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
+| net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t; information on `p_net` only (the leg compares on gross) | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
 | time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
@@ -1591,7 +1605,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun); 0 after a bankruptcy under `on_bankrupt: stop` | `nulls.gross_returns` | [OURS] |
 | signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
 | random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
-| combined null p | the larger of the relabelling (or shift) p and the random-text p; a leg not run is left out | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
+| null comparison | every leg (relabelling, time shift, random text) compares the gross HAR t for a strategy-return quantity, the net p beside it (`p_net`); `signal_link` compares the signal (`compared_on`) | `nulls.NULL_COMPARED_ON` | the ruling on the null's turnover; the time shift for one rule across legs (net 5.0 %, gross 6.0 %: no calibration gain); the random text for one rule (its cost-bearing size on gross unmeasured) |
+| combined null p | the larger of the relabelling (or shift) p and the random-text p, each its compared (gross) p; a leg not run is left out; a net-bias disclosure does not block a leg | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
 | null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version, the real predictions' hash, the observed value, and for the relabelling its map), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
 | null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
