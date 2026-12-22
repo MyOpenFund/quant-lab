@@ -1,25 +1,27 @@
 """Null distributions of the registered statistic, built from the real run's cached predictions.
 
-The relabelling null [OURS] keeps each date's scores as a set and reassigns them across names with
-a donor map that persists while donor and receiver both stay scored. For draw ``b``:
+The relabelling null [OURS] keeps each date's scores as a set and reassigns them across names with a map drawn
+once per draw and applied afresh at each decision (stateless). The generator of draw ``b`` is
+``default_rng([seed, RELABEL_STREAM, b])`` over the sorted ids of every entity with a finite real score at some
+decision; at each decision the scored set ``S_d`` holds the names with a finite real score, and a receiver's null
+score is its donor's real score at ``d`` (expected returns and uncertainties follow the same map). Two maps
+(``RELABEL_MAP``):
 
-1. a priority ``sigma_b`` is a permutation, drawn from ``default_rng([seed, RELABEL_STREAM, b])``, of the
-   sorted ids of every entity with a finite real score at some decision;
-2. the donor map (receiver -> donor) starts empty;
-3. at each decision, the scored set ``S_d`` holds the names with a finite real score. First the entry of every
-   receiver outside ``S_d`` is deleted: a receiver that leaves the scored set gives up its donor and comes back
-   without one [OURS: the specification is silent; without this step two receivers can hold one donor after a
-   return].
-   Then every receiver of ``S_d`` without a donor, or whose donor is not in ``S_d``, takes, receivers in id
-   order, the free donor of ``S_d`` of highest ``sigma_b`` priority ("free": held by no receiver of ``S_d``)
-   [OURS: ordering receivers by ``sigma_b`` as well, as the specification reads, would make the first map the
-   identity];
-4. a receiver's null score is its donor's real score at ``d`` (expected returns and uncertainties follow the
-   same map).
+- ``permutation`` (the default): a global permutation ``pi_b`` and a second priority ``rho_b`` (the generator's
+  first and second permutations). A scored receiver ``r`` takes ``pi_b(r)`` when it is scored; the remaining
+  receivers, in id order, take the remaining scored donors in ``rho_b`` order. Where every name is scored the
+  map is the uniform permutation ``pi_b``;
+- ``circular``: ``pi_b`` read as a circular order; a scored receiver's donor is the next scored name after it
+  (the last one's is the first). A single cycle through ``S_d``: no name is its own donor, so, like any
+  derangement, the null's mean leans against the observed value (about ``-1 / (|S_d| - 1)`` of it).
 
 Each decision's map is a bijection of ``S_d`` onto itself, so the null scores are a permutation of the real
-scores with the real NaN mask. A decision the real run skipped replays ``Prediction({})`` and leaves the map
-unchanged [OURS].
+scores with the real NaN mask. A decision the real run skipped replays ``Prediction({})``.
+
+[OURS: the specification's stateful map (a free donor of highest priority for each receiver without one) drifts
+toward the identity: a name that enters or returns is both the receiver without a donor and the free donor, so
+it becomes its own donor, and self-donor pairs outlive the others and accumulate; the null then shares the real
+run's assignment in part, which made it conservative and cost power.]
 
 ``run_null`` reruns only construction and accounting: the null predictions replay through the real run's
 ``PreparedRun`` (``RunOptions(replay=..., prepared=real.prepared)``), as internal runs (no look-ahead test, no
@@ -37,7 +39,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -53,12 +55,15 @@ from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
     "NULL_CHECKPOINT_SCHEMA",
+    "NULL_LEVEL",
     "NULL_START_METHOD",
     "NULL_STATISTIC",
+    "RELABEL_MAP",
     "RELABEL_MIN_SCORED",
     "NullDraw",
     "NullReport",
     "gross_returns",
+    "null_p_floor",
     "relabel_predictions",
     "relabel_step",
     "run_null",
@@ -79,6 +84,24 @@ per worker."""
 
 NULL_CHECKPOINT_SCHEMA = "quant-lab/null-checkpoint/v1"
 
+RELABEL_MAP = "permutation"
+"""The relabelling map [OURS] (see the module docstring): ``permutation`` (a global permutation, patched where its
+image is unscored) or ``circular`` (the next scored name in a circular order, a derangement)."""
+
+NULL_LEVEL = 0.05
+"""The level the null leg is read at (the decision rule's null p < 0.05): ``null_p_floor_above_level`` is
+disclosed when the null cannot reach below it."""
+
+
+def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
+    """The smallest p a relabelling null can give [OURS]: ``1 / (1 + min(draws, K))`` with ``K`` the distinct maps
+    on ``n`` scored names, ``n!`` permutations (``permutation``) or ``(n - 1)!`` circular orders (``circular``):
+    at most ``K`` distinct null values to exceed. ``mode`` defaults to ``RELABEL_MAP``."""
+    m = n_names if (mode or RELABEL_MAP) == "permutation" else n_names - 1
+    k = math.factorial(m) if 0 <= m <= 20 else math.inf
+    return 1.0 / (1.0 + min(draws, k))
+
+
 _TAIL = {"greater": "positive", "less": "negative", "two_sided": "abs"}
 _TIMING_RULES = ("threshold", "score")
 
@@ -86,19 +109,23 @@ _TIMING_RULES = ("threshold", "score")
 # --- the relabelling ------------------------------------------------------------------------------------------
 
 
-def relabel_step(donors: Mapping[str, str], scored: frozenset, rank: Mapping[str, int]) -> dict[str, str]:
-    """One decision of the donor map (receiver -> donor; see the module docstring): the entries of receivers
-    outside ``scored`` are deleted, then every receiver of ``scored`` without a donor in ``scored`` takes, in id
-    order, the free donor of ``scored`` of lowest ``rank`` (highest priority). Pure: ``donors`` is not
-    changed."""
-    kept = {r: d for r, d in donors.items() if r in scored}
-    held = {d for d in kept.values() if d in scored}
-    need = sorted(r for r in scored if kept.get(r) not in scored)
-    if need:
-        free = sorted((d for d in scored if d not in held), key=rank.__getitem__)
-        for r, d in zip(need, free, strict=True):
-            kept[r] = d
-    return kept
+def relabel_step(
+    scored: frozenset, rank: Mapping[str, int], image: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """One decision's donor map (receiver -> donor; see the module docstring). With ``image`` (the draw's global
+    permutation, receiver -> donor), the ``permutation`` map: a receiver keeps its image when it is scored, the
+    others, in id order, take the remaining scored names in ``rank`` order (the second priority). Without, the
+    ``circular`` map: the names of ``scored`` in ``rank`` order, each taking the next one's score."""
+    if image is None:
+        order = sorted(scored, key=rank.__getitem__)
+        m = len(order)
+        return {order[i]: order[(i + 1) % m] for i in range(m)}
+    out = {r: image[r] for r in scored if image[r] in scored}
+    used = set(out.values())
+    rest = sorted(r for r in scored if r not in out)
+    free = sorted((d for d in scored if d not in used), key=rank.__getitem__)
+    out.update(zip(rest, free, strict=True))
+    return out
 
 
 def _finite(v: Any) -> bool:
@@ -109,9 +136,11 @@ def _scored_names(predictions: Mapping[int, Prediction]) -> list[str]:
     return sorted({e for p in predictions.values() for e, v in p.scores.items() if _finite(v)})
 
 
-def _priority(names: list[str], seed: int, draw: int) -> dict[str, int]:
-    perm = np.random.default_rng([seed, RELABEL_STREAM, draw]).permutation(len(names))
-    return {names[j]: i for i, j in enumerate(perm.tolist())}
+def _orders(n: int, seed: int, draw: int) -> tuple[np.ndarray, np.ndarray]:
+    """The draw's global permutation (index ``i`` -> ``perm[i]``; read as a circular order by ``circular``) and
+    its second priority (indices by priority)."""
+    rng = np.random.default_rng([seed, RELABEL_STREAM, draw])
+    return rng.permutation(n), rng.permutation(n)
 
 
 def _skipped(res: BacktestResult) -> dict[int, str | None]:
@@ -120,19 +149,22 @@ def _skipped(res: BacktestResult) -> dict[int, str | None]:
 
 def _donor_maps(
     predictions: Mapping[int, Prediction], skipped: Mapping[int, str | None], names: list[str], seed: int,
-    draw: int,
+    draw: int, mode: str | None = None,
 ):  # fmt: skip
-    """Yield ``(decision, scored set, donor map)`` in decision order; a skipped decision yields ``None`` maps
-    and leaves the map unchanged."""
-    rank = _priority(names, seed, draw)
-    donors: dict[str, str] = {}
+    """Yield ``(decision, scored set, donor map)`` in decision order; a skipped decision yields ``None``.
+    ``mode`` is the map (default ``RELABEL_MAP``)."""
+    perm, prio = _orders(len(names), seed, draw)
+    if (mode or RELABEL_MAP) == "circular":
+        rank, image = {names[j]: i for i, j in enumerate(perm.tolist())}, None
+    else:
+        rank = {names[j]: i for i, j in enumerate(prio.tolist())}
+        image = {names[i]: names[j] for i, j in enumerate(perm.tolist())}
     for d in sorted(predictions):
         if skipped.get(d):
             yield d, None, None
             continue
         scored = frozenset(e for e, v in predictions[d].scores.items() if _finite(v))
-        donors = relabel_step(donors, scored, rank)
-        yield d, scored, donors
+        yield d, scored, relabel_step(scored, rank, image)
 
 
 def _apply(p: Prediction, scored: frozenset, donors: Mapping[str, str]) -> Prediction:
@@ -150,9 +182,11 @@ def _apply(p: Prediction, scored: frozenset, donors: Mapping[str, str]) -> Predi
     return Prediction(scores, move(p.expected_return), move(p.uncertainty), dict(p.meta))
 
 
-def _relabel(predictions, skipped, names, seed: int, draw: int) -> dict[int, Prediction]:
+def _relabel(
+    predictions, skipped, names, seed: int, draw: int, mode: str | None = None
+) -> dict[int, Prediction]:
     out: dict[int, Prediction] = {}
-    for d, scored, donors in _donor_maps(predictions, skipped, names, seed, draw):
+    for d, scored, donors in _donor_maps(predictions, skipped, names, seed, draw, mode):
         out[d] = Prediction({}) if scored is None else _apply(predictions[d], scored, donors)
     return out
 
@@ -280,6 +314,11 @@ class _Payload:
     quantity: str
     benchmark: BacktestResult | None
     ic: list | None  # the signal-link path's precomputed decisions
+    ic_arrays: tuple | None = None  # the signal-link path's score matrix, scored masks and skip flags
+    ic_index: dict | None = None  # row -> (instant, name indices, centred return ranks, their square sum)
+    relabel_map: str = (
+        "permutation"  # RELABEL_MAP when the payload was built (a spawned worker reads no global)
+    )
 
 
 _G: dict[str, Any] = {}
@@ -287,10 +326,19 @@ _G: dict[str, Any] = {}
 
 def _payload(sheet, catalog, real: BacktestResult, quantity: str, bench: BacktestResult | None) -> _Payload:
     """The signal-link path carries no ``PreparedRun`` (it never reruns), only the precomputed IC decisions."""
+    from quant_lab.backtest.inference import IC_MIN_NAMES
+
     ic = quantity == "signal_link"
+    plan = arrays = index = None
+    if ic:
+        plan = _ic_plan(real)
+        S, mask, skip, row, col = _ic_arrays(real)
+        arrays = (S, mask, skip)
+        index = {row[it[0]]: (it[1], np.array([col[e] for e in it[2]], dtype=np.intp), it[3], it[4])
+                 for it in plan if it is not None and len(it[2]) >= IC_MIN_NAMES}  # fmt: skip
     return _Payload(sheet, catalog, None if ic else real.prepared, dict(real.predictions), _skipped(real),
-                    _scored_names(real.predictions), int(sheet.seed), quantity, bench,
-                    _ic_plan(real) if ic else None)  # fmt: skip
+                    _scored_names(real.predictions), int(sheet.seed), quantity, bench, plan, arrays,
+                    index, RELABEL_MAP)  # fmt: skip
 
 
 def _init(payload: _Payload) -> None:
@@ -346,6 +394,62 @@ def _ic_plan(real: BacktestResult) -> list:
     return plan
 
 
+def _ic_arrays(real: BacktestResult) -> tuple:
+    """The real scores as a matrix (decisions in order x the sorted scored names, NaN where absent), the scored
+    masks, the skip flags and each decision's row."""
+    names = _scored_names(real.predictions)
+    col = {e: j for j, e in enumerate(names)}
+    order = sorted(real.predictions)
+    S = np.full((len(order), len(names)), np.nan)
+    for k, d in enumerate(order):
+        for e, v in real.predictions[d].scores.items():
+            if _finite(v):
+                S[k, col[e]] = float(v)
+    skipped = _skipped(real)
+    skip = np.array([bool(skipped.get(d)) for d in order], dtype=bool)
+    return S, np.isfinite(S), skip, {d: k for k, d in enumerate(order)}, col
+
+
+def _donor_arrays(
+    mask: np.ndarray, skip: np.ndarray, perms: np.ndarray, prios: np.ndarray, mode: str | None = None
+):
+    """``_donor_maps`` on name indices for several draws at once (rows of ``perms`` and ``prios``: the draws'
+    ``_orders``; names sorted, so index order is id order): yields ``(row, donor)`` per decision not skipped,
+    ``donor[b, r]`` the donor of scored receiver ``r`` in draw ``b`` (-1 for an unscored name)."""
+    B, n = perms.shape
+    rows = np.arange(B)[:, None]
+    circular = (mode or RELABEL_MAP) == "circular"
+    if circular:
+        pos = np.empty_like(perms)
+        np.put_along_axis(pos, perms, np.broadcast_to(np.arange(n), (B, n)), axis=1)
+    for k in range(mask.shape[0]):
+        if skip[k]:
+            continue
+        m = mask[k]
+        donor = np.full((B, n), -1, dtype=np.intp)
+        if circular:
+            cols = np.flatnonzero(m)
+            if cols.size:
+                ordered = cols[
+                    np.argsort(pos[:, cols], axis=1)
+                ]  # the scored names in circular order, per draw
+                donor[rows, ordered] = np.roll(ordered, -1, axis=1)
+            yield k, donor
+            continue
+        ok = m[None, :] & m[perms]  # a scored receiver whose image is scored keeps it
+        donor[ok] = perms[ok]
+        need = m[None, :] & ~ok
+        if need.any():
+            used = np.zeros((B, n), dtype=bool)
+            ob, orr = np.nonzero(ok)
+            used[ob, perms[ob, orr]] = True
+            free = np.take_along_axis(m[None, :] & ~used, prios, axis=1)  # free, in priority order
+            first = np.take_along_axis(prios, np.argsort(~free, axis=1, kind="stable"), axis=1)
+            nb, nr = np.nonzero(need)
+            donor[nb, nr] = first[nb, (np.cumsum(need, axis=1) - 1)[nb, nr]]
+        yield k, donor
+
+
 def _avg_ranks(x: np.ndarray) -> np.ndarray:
     """``scipy.stats.rankdata(x, method="average")``, value for value (ranks are integers or halves: exact)."""
     n = x.size
@@ -358,6 +462,18 @@ def _avg_ranks(x: np.ndarray) -> np.ndarray:
     edges = np.append(np.flatnonzero(new), n)
     out = np.empty(n)
     out[order] = (0.5 * (edges[:-1] + edges[1:] + 1))[group]
+    return out
+
+
+def _avg_ranks_rows(x: np.ndarray) -> np.ndarray:
+    """``_avg_ranks`` of each row (a row with ties takes ``_avg_ranks`` itself)."""
+    B, m = x.shape
+    order = np.argsort(x, axis=1, kind="mergesort")
+    xs = np.take_along_axis(x, order, axis=1)
+    out = np.empty((B, m))
+    np.put_along_axis(out, order, np.broadcast_to(np.arange(1.0, m + 1.0), (B, m)), axis=1)
+    for b in np.flatnonzero((xs[:, 1:] == xs[:, :-1]).any(axis=1)):
+        out[b] = _avg_ranks(x[b])
     return out
 
 
@@ -385,6 +501,38 @@ def _ic_stat(pl: _Payload, null_scores: Callable[[int, list[str]], np.ndarray]) 
     return _t(pl.sheet, None, series, None)  # a multi-entity rank IC reads the series only
 
 
+def _ic_draws(pl: _Payload, bs: list[int]) -> list[tuple[float, float]]:
+    """The signal-link draws ``bs`` on arrays: ``_donor_arrays`` (``relabel_step``'s map on name indices, all
+    draws at once) and ``_ic_stat``'s arithmetic, without building predictions."""
+    from quant_lab.backtest.inference import StatisticSeries
+
+    S, mask, skip = pl.ic_arrays
+    n = len(pl.names)
+    orders = [_orders(n, pl.seed, b) for b in bs]
+    perms = np.array([o[0] for o in orders], dtype=np.intp).reshape(len(bs), n)
+    prios = np.array([o[1] for o in orders], dtype=np.intp).reshape(len(bs), n)
+    idx = pl.ic_index
+    vals: dict[int, np.ndarray] = {}
+    for k, donor in _donor_arrays(mask, skip, perms, prios, pl.relabel_map):
+        item = idx.get(k)
+        if item is None:
+            continue
+        _at, e_idx, rb, rbb = item
+        ra = _avg_ranks_rows(S[k][donor[:, e_idx]])
+        ra -= ra.mean(axis=1, keepdims=True)
+        den = np.sqrt(np.einsum("ij,ij->i", ra, ra) * rbb)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vals[k] = np.where(den > 0.0, np.einsum("ij,j->i", ra, rb) / den, np.nan)  # per row: no BLAS
+    keys = sorted(vals)
+    out = []
+    for j in range(len(bs)):
+        v = np.array([vals[k][j] for k in keys])
+        ok = np.isfinite(v)
+        dates = tuple(idx[k][0] for k, f in zip(keys, ok, strict=True) if f)
+        out.append(_t(pl.sheet, None, StatisticSeries("signal_link", "decision", dates, v[ok]), None))
+    return out
+
+
 def _replayed_scores(predictions: Mapping[int, Prediction]) -> Callable[[int, list[str]], np.ndarray]:
     return lambda d, names: np.array([float(predictions[d].scores[e]) for e in names])
 
@@ -392,17 +540,9 @@ def _replayed_scores(predictions: Mapping[int, Prediction]) -> Callable[[int, li
 def _one_draw(pl: _Payload, b: int) -> NullDraw:
     label = f"relabel:{b}"
     if pl.quantity == "signal_link":
-        maps = {
-            d: m for d, s, m in _donor_maps(pl.predictions, pl.skipped, pl.names, pl.seed, b) if s is not None
-        }
-
-        def null_scores(d: int, names: list[str]) -> np.ndarray:
-            sc, m = pl.predictions[d].scores, maps[d]
-            return np.array([float(sc[m[e]]) for e in names])
-
-        t, est = _ic_stat(pl, null_scores)
+        ((t, est),) = _ic_draws(pl, [b])
         return NullDraw(b, label, t, est, None, None, 0)
-    replay = _relabel(pl.predictions, pl.skipped, pl.names, pl.seed, b)
+    replay = _relabel(pl.predictions, pl.skipped, pl.names, pl.seed, b, pl.relabel_map)
     return _rerun_draw(pl, b, label, replay)
 
 
@@ -416,35 +556,69 @@ def _rerun_draw(pl: _Payload, b: int, label: str, replay: Mapping[int, Predictio
     return NullDraw(b, label, t, est, tg, _turnover(res), differ)
 
 
-def _worker_draw(b: int) -> NullDraw:
-    return _one_draw(_G["payload"], b)
+IC_BATCH = 50
+"""Signal-link draws computed together (a speed setting: a draw's value does not depend on its batch)."""
+
+
+def _draw_chunk(pl: _Payload, bs: list[int]) -> list[NullDraw]:
+    if pl.quantity == "signal_link":
+        return [NullDraw(b, f"relabel:{b}", t, est, None, None, 0) for b, (t, est) in zip(bs, _ic_draws(pl, bs),
+                                                                                             strict=True)]  # fmt: skip
+    return [_one_draw(pl, b) for b in bs]
+
+
+def _worker_chunk(bs: list[int]) -> list[NullDraw]:
+    return _draw_chunk(_G["payload"], bs)
 
 
 # --- the checkpoint -------------------------------------------------------------------------------------------
 
 
-def _checkpoint_head(sheet, real: BacktestResult, kind: str) -> dict:
-    return {"schema": NULL_CHECKPOINT_SCHEMA, "sheet_hash": sheet_hash(sheet), "kind": kind,
-            "data_fingerprint": real.data_fingerprint, "statistic": NULL_STATISTIC}  # fmt: skip
+def _checkpoint_head(sheet, real: BacktestResult, kind: str, observed: float) -> dict:
+    """The header binding a checkpoint: the sheet, the data, the real predictions (``search.replay_hash``), the
+    null, its statistic and the observed value, as JSON reads them back."""
+    from quant_lab.backtest.search import replay_hash
+
+    head = {"schema": NULL_CHECKPOINT_SCHEMA, "sheet_hash": sheet_hash(sheet), "kind": kind,
+            "data_fingerprint": real.data_fingerprint, "predictions_sha256": replay_hash(real.predictions),
+            "statistic": NULL_STATISTIC, "map": RELABEL_MAP, "observed": observed}  # fmt: skip
+    return json.loads(json.dumps(json_safe(head), sort_keys=True))
 
 
-def _read_checkpoint(path: Path, head: dict) -> dict[int, NullDraw]:
+_DRAW_KEYS = frozenset(f.name for f in fields(NullDraw))
+
+
+def _bad_checkpoint(path: Path, why: str) -> QuantLabError:
+    return QuantLabError("bad_checkpoint", f"the checkpoint {path.name!r} {why}: remove it")
+
+
+def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
+    """The draws a checkpoint holds. Refused (``[bad_checkpoint]``): a header that is cut, or of another sheet,
+    data, real run or null; a draw line with missing or extra keys, or whose label is not its draw's. A last line
+    cut by a kill (not JSON) is dropped: that draw reruns."""
     if not path.exists():
         return {}
     lines = path.read_text(encoding="utf-8").splitlines()
     if not lines:
         return {}
-    if json.loads(lines[0]) != head:
-        raise QuantLabError(
-            "bad_checkpoint",
-            f"the checkpoint {path.name!r} belongs to another sheet, data or null: remove it",
-        )
+    try:
+        got = json.loads(lines[0])
+    except json.JSONDecodeError:
+        raise _bad_checkpoint(path, "has a cut header") from None
+    if got != head:
+        raise _bad_checkpoint(path, "belongs to another sheet, data, real run or null")
     out: dict[int, NullDraw] = {}
-    for ln in lines[1:]:
+    for n, ln in enumerate(lines[1:], start=2):
+        if not ln.strip():
+            continue
         try:
             x = json.loads(ln)
         except json.JSONDecodeError:  # a line cut by a kill: that draw reruns
             continue
+        if not isinstance(x, dict) or set(x) != _DRAW_KEYS:
+            raise _bad_checkpoint(path, f"line {n} is not a null draw")
+        if x["label"] != f"{kind}:{x['draw']}":
+            raise _bad_checkpoint(path, f"line {n} labels draw {x['draw']} {x['label']!r}")
         for k in ("statistic", "estimate"):
             x[k] = math.nan if x[k] is None else x[k]
         out[int(x["draw"])] = NullDraw(**x)
@@ -452,8 +626,14 @@ def _read_checkpoint(path: Path, head: dict) -> dict[int, NullDraw]:
 
 
 def _write_checkpoint_line(path: Path, obj: dict) -> None:
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(json_safe(obj), sort_keys=True) + "\n")
+    """Append one line; a file not ending with a newline (a line cut by a kill) gets one first."""
+    with path.open("a+b") as f:
+        f.seek(0, 2)
+        if f.tell():
+            f.seek(-1, 2)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        f.write((json.dumps(json_safe(obj), sort_keys=True) + "\n").encode("utf-8"))
 
 
 # --- the runner -----------------------------------------------------------------------------------------------
@@ -543,6 +723,11 @@ def run_null(
         disclosures.append(Disclosure("relabel_identity_decisions", f"{degenerate} decision(s) with fewer than "
                                       f"{RELABEL_MIN_SCORED} scored names: the relabelling is the identity there",
                                       degenerate))  # fmt: skip
+    floor = null_p_floor(len(_scored_names(real.predictions)), draws)
+    if floor >= NULL_LEVEL:
+        disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is {floor:.3g} "
+                                      f"(at most {draws} draws over the distinct maps of the scored names), not "
+                                      f"below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
     if reruns:
         disclosures.append(Disclosure("null_gross_from_net", "the null's gross statistic adds each session's costs "
                                       "back to the net run's return; it is not a zero-cost rerun (sizing on the "
@@ -577,8 +762,8 @@ def run_null(
     head = None
     if checkpoint is not None:
         checkpoint = Path(checkpoint)
-        head = _checkpoint_head(sheet, real, kind)
-        done = {b: x for b, x in _read_checkpoint(checkpoint, head).items() if b < draws}
+        head = _checkpoint_head(sheet, real, kind, observed)
+        done = {b: x for b, x in _read_checkpoint(checkpoint, head, kind).items() if b < draws}
         if not checkpoint.exists() or not checkpoint.read_text(encoding="utf-8").strip():
             _write_checkpoint_line(checkpoint, head)
     todo = [b for b in range(draws) if b not in done]
@@ -590,13 +775,17 @@ def run_null(
         if progress is not None:
             progress(len(done), draws)
 
-    used = min(workers, max(len(todo), 1))
+    size = IC_BATCH if quantity == "signal_link" else 1
+    chunks = [todo[i : i + size] for i in range(0, len(todo), size)]
+    used = min(workers, max(len(chunks), 1))
     if used <= 1:
-        for b in todo:
-            finished(_one_draw(payload, b))
+        for c in chunks:
+            for x in _draw_chunk(payload, c):
+                finished(x)
     else:
         ctx = mp.get_context(NULL_START_METHOD)
         with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
-            for x in ex.map(_worker_draw, todo, chunksize=max(1, len(todo) // (8 * used))):
-                finished(x)
+            for xs in ex.map(_worker_chunk, chunks, chunksize=max(1, len(chunks) // (8 * used))):
+                for x in xs:
+                    finished(x)
     return report("done", [done[b] for b in range(draws)], used)

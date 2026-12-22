@@ -203,9 +203,11 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
 ## The relabelling null of a backtest
 
 The null leg of a cross-sectional backtest (`run_null`, see [BACKTEST.md](BACKTEST.md#nulls)) reassigns each
-date's real scores across names with a persistent donor map, so the null keeps the score's persistence per
-name, the scored set and the NaN mask of every date, and breaks only the link between a name and its own
-scores. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
+date's real scores across names with a map drawn once per draw and applied afresh at each date: by default a
+global permutation, patched where its image is unscored. The null keeps the scored set and the NaN mask of every
+date, and a receiver keeps its donor, so the donor's score path, while both stay scored; it breaks the link
+between a name and its own scores except where the permutation has a fixed point, as a uniform permutation does.
+The persistence of a receiver's null scores is its donors' persistence, broken at each reassignment. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
 p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
 draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
 the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
@@ -412,7 +414,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 
 | Parameter | Default |
 |---|---|
-| relabelling null | the registered HAR t as the statistic [OURS]; donor map with unscored receivers losing their entry and receivers in id order [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
+| relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation patched where its image is unscored (`RELABEL_MAP`) [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |

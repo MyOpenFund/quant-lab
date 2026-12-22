@@ -532,30 +532,35 @@ This version runs the relabelling null (`kind="relabel"`); the time shift and th
 (`[not_yet_supported]`).
 
 **The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
-as a set, and a donor map, persistent while donor and receiver both stay scored, reassigns them. For draw `b`:
+as a set, and a map drawn once per draw and applied afresh at each decision (stateless) reassigns them. Draw `b`
+uses the generator `default_rng([seed, RELABEL_STREAM, b])` over the sorted ids of every entity with a finite
+real score at some decision. At each decision the scored set S_d holds the names with a finite real score; a
+receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same map;
+`meta` is kept). `RELABEL_MAP` picks the map:
 
-1. a priority σ_b is a permutation, drawn from `default_rng([seed, RELABEL_STREAM, b])`, of the sorted ids of
-   every entity with a finite real score at some decision;
-2. the donor map (receiver to donor) starts empty;
-3. at each decision the scored set S_d holds the names with a finite real score. First the entry of every
-   receiver outside S_d is deleted: a receiver that leaves the scored set gives up its donor, and on return it
-   is without one. Then every receiver of S_d without a donor, or whose donor is not in S_d, takes the free
-   donor of S_d of highest σ_b priority ("free": held by no receiver of S_d), receivers in id order;
-4. a receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same
-   map; `meta` is kept).
+- **`permutation`** (the default): the generator's first permutation π_b and second permutation ρ_b. A scored
+  receiver r takes π_b(r) when π_b(r) is scored; the remaining scored receivers, in id order, take the remaining
+  scored donors in ρ_b order. Where every name is scored, the map is the uniform permutation π_b, fixed points
+  included (one name on average is its own donor, as under any uniform permutation);
+- **`circular`**: π_b read as a circular order, a scored receiver's donor the next scored name after it. A single
+  cycle through S_d, so no name is its own donor; like any derangement, its mean leans against the observed
+  value (the expected null IC is about −1/(|S_d| − 1) of the observed one).
 
 Each decision's map is a bijection of S_d onto itself, so its null scores are a permutation of its real scores
-with the real NaN mask (a property test). Two rules are ours, where the specification is silent or reads
-otherwise:
+with the real NaN mask (a property test). Under `permutation` a receiver keeps its donor while both stay scored.
 
-- **a receiver that leaves the scored set loses its entry.** Read literally, it would keep its donor while
-  that donor is handed to another receiver; on its return two receivers would hold one donor and the map
-  would no longer be a bijection (the three-name return case in the tests);
-- **receivers are processed in id order, donors taken by σ_b priority.** Ordering both by σ_b, as the
-  specification reads, makes the first map the identity (the receiver of highest priority takes itself, and
-  so on), so the null would equal the real run until the first entry or exit.
+**Why not the specification's map** [OURS, a Decision for Marc; the first implementation followed it]. The specification's map is stateful: a donor map
+kept across decisions, where each receiver without a donor takes the free donor of highest priority. That map
+drifts toward the identity. A name that enters or returns is both the receiver without a donor and a free
+donor; when it is the only one, it becomes its own donor, and self-donor pairs outlive the others and
+accumulate (97 % of the names their own donor by the last decision at coverage 0.99; 13.6 % on average on the
+calibration worlds, against 4.2 % for a uniform map). The null then shares part of the real assignment: the
+mean null t followed the observed t (slope +0.119 across worlds), the size fell to about 3.1 % and the power at
+coverage 0.99 to 0.46 (0.92 for a correct null). Both stateless maps have no state to drift, so the rules the
+stateful map needed (deleting the entry of a receiver that leaves the scored set, so that the map stays a
+bijection after a return; a skipped decision leaving the map unchanged) have no object and are gone.
 
-A decision the real run skipped replays `Prediction({})` and leaves the map unchanged [OURS]. A decision with
+A decision the real run skipped replays `Prediction({})` [OURS]. A decision with
 zero or one scored name is the identity there (`relabel_identity_decisions` counts them); a null where every
 decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one entity, is refused
 (`[null_identity]`). For the `threshold` and `score` rules, which also time the market, the report discloses
@@ -573,7 +578,8 @@ beside it. The observed value is `registered_inference` on the real run's statis
   return draws pair with the real run's benchmark run. Nothing is written and the real result is not changed.
 - `signal_link` needs no rerun: the rank IC depends only on the scores and the real run's next-period returns
   (the names entering each decision's IC are selected as `statistic_series` selects them, by name only, so the
-  null keeps them). A draw is a relabelling plus one Spearman per decision.
+  null keeps them). A draw is a relabelling plus one Spearman per decision; the draws are computed in batches of
+  `IC_BATCH` (50) on name indices, each draw's value independent of its batch (a test).
 - **Gross under the null** (`gross_returns`) is the net attribution return plus that session's trading costs
   over the previous attribution equity [OURS]: the net path's gross return, not a zero-cost rerun, which would
   double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). `p_gross` compares
@@ -590,34 +596,58 @@ beside it. The observed value is `registered_inference` on the real run's statis
   (`NULL_START_METHOD` [OURS]: macOS defaults to spawn, and fork there is unsafe with threads). The payload
   (sheet, catalog, `PreparedRun`, predictions, benchmark run) goes to each worker once, through its
   initializer (under spawn, one pickle of the `PreparedRun` per worker), and BLAS is limited to one thread per
-  worker. Draws are seeded by their index and returned in order: the report does not depend on `workers` (a
+  worker. Fork from a parent that runs threads (a test runner, BLAS pools) is what Python warns about: a child
+  inherits locks held by other threads and could deadlock on them; the workers take no lock the parent's threads
+  hold during a draw, and spawn (`NULL_START_METHOD`) is the remedy where that cannot be assumed. Draws are seeded
+  by their index and returned in order: the report does not depend on `workers` (a
   test). The library default is 1.
 - **Checkpoint.** `checkpoint` (a file) keeps a header (`quant-lab/null-checkpoint/v1`: sheet hash, data
-  fingerprint, kind, statistic) and one line per finished draw; a rerun on the same header reuses its draws (a
-  line cut by a kill reruns), another header is `[bad_checkpoint]`.
+  fingerprint, the real predictions' hash (`search.replay_hash`), kind, statistic and the observed value) and one
+  line per finished draw; a rerun on the same header reuses its draws. A line cut by a kill reruns its draw (the
+  next line starts on a new line); a cut or other header, a draw line with missing keys or a label that is not
+  its draw's is `[bad_checkpoint]`.
+- **Tiny universes.** With n names there are at most n! permutations ((n − 1)! circular orders), so at most that
+  many distinct null values: the smallest p is `null_p_floor(n, draws)` = 1 / (1 + min(draws, n!)) [OURS], and
+  `null_p_floor_above_level` is disclosed when it is not below `NULL_LEVEL` (0.05): three names or fewer (four
+  under `circular`), or fewer than 20 draws.
 
 **Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
 weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
 takes 3.9 s serially; 200 draws took 227 s at 4 fork workers (1.14 s a draw), within the budget. The budget is
-stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 52 s at 1 worker (no rerun).
+stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 8.9 s at 1 worker (no rerun; 52 s
+before the draws were batched).
 
 **Calibration** (`tests/calibration/test_backtest_null_size.py`, 199 draws, size over all worlds with "not
 enough data" counted as no rejection). The worlds (`tests/null_world.py`) carry no effect but the structure a
 wrong null mistakes for one: a common factor, heterogeneous betas and persistent means, scores with a permanent
 per-entity component (AR 0.95 noise around it), a members universe with 10 % churn a year and 80 % coverage.
-Measured (2026-12-22, seed 20261222):
+With 199 draws, p < 0.05 means at most 8 draws at least as extreme, so an exact null rejects 9/200 = 4.5 %: the
+size band is 4.5 % ± 2 Monte Carlo SE for the number of worlds ([3.19 %, 5.81 %] at 1,000), a correction of the
+plan's band centred at 5 %, not a widening. A null that shares part of the real assignment follows the observed
+t, so the tests also regress the mean null t on the observed t across worlds (|slope| < 0.04, or within 2 SE of
+0). Measured (2026-12-22, seed 20261222, 2 processes):
 
-- **IC path, 1,000 worlds** (30 names, 5 years weekly): the relabelling null rejects 3.5 % at 5 % (35 of 1,000,
-  every world tested), below its acceptance band [3.6 %, 6.4 %] (5 % ± 2 Monte Carlo SE): the null is
-  conservative on these worlds. This is an open point, not a passed calibration; the band is not widened.
-- **The per-date shuffle does not separate from it on this world**: on the same worlds and statistic it rejects
-  4.8 %, not above 10 %. The studentised statistic (the HAR t) and the size of the persistent part (a mean
-  of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave the chance correlation of
-  permanent scores and persistent means too small to show; the world is not changed to force it
-  (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome).
-- Reduced copies under `slow`: 120 smaller worlds (20 names, 3 years) reject 1.7 % (band [1 %, 11 %]); with a
-  planted IC of about 0.05 (measured mean 0.047), 60 worlds of the full size reject 88 % (bound > 70 %).
-- The net excess-return calibration (400 worlds, 10 bp, quantile 5 long-short) has not been run yet.
+| test | `permutation` (default) | `circular` | the specification's stateful map | bound |
+|---|---|---|---|---|
+| IC size, 1,000 worlds (30 names, 5 years weekly) | 4.30 % | 4.60 % | 3.5 % | [3.19 %, 5.81 %] |
+| slope of the mean null t on the observed t | −0.0045 (SE 0.0024) | −0.0466 (SE 0.0023) | +0.119 | < 0.04 or within 2 SE |
+| power, coverage 0.99, planted IC about 0.05, 200 worlds | 94.0 % | 95.5 % | 46 % (review) | ≥ 80 % |
+| power, coverage 0.8, planted IC about 0.05, 60 worlds | 95.0 % | 93.3 % | 88.3 % | > 70 % |
+| smoke size, 120 worlds (20 names, 3 years) | 2.5 % | 3.3 % | 1.7 % | [1 %, 11 %] |
+
+The circular order fails the slope: a derangement's mean leans against the observed value (−1/(|S_d| − 1), about
+−0.04 with 24 scored names), so it is not the default. The per-date shuffle did not separate from the first map
+on these worlds (4.8 %, measured once with the stateful map): the studentised statistic and the small persistent
+part (a mean of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave too little to show; the
+world is not changed to force it (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome).
+
+**Net excess return, 400 worlds** (10 bp, quantile 5 long-short, `permutation`; band [2.8 %, 7.2 %] as planned):
+the registered (`greater`) tail rejects **14.75 %** (MC SE 1.8 %), far outside the band; the `less` tail 0.5 %,
+two-sided 0.5 %, every world tested. On gross returns the same draws reject 3.25 % (`greater`), 6.75 % (`less`)
+and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per decision against 0.408 for the
+real run; the mean null net t is −2.08 against −1.44 observed), so on net returns the null is anti-conservative,
+as the specification expects. The test is kept as a strict expected failure; comparing on gross returns with net
+beside it (the planned fallback) waits for a ruling, and nothing switches silently.
 
 ## The result and the run directory
 
@@ -894,9 +924,11 @@ used by the backtest commands.
 | benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
 | booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
-| relabelling donor map | an unscored receiver loses its entry; receivers in id order take the free donor of highest priority; a skipped real decision replays `Prediction({})` and keeps the map | `nulls.relabel_step`, `nulls.relabel_predictions` | the algorithm from the spec; these three rules [OURS] |
+| relabelling donor map | stateless; `permutation` (default): a global permutation where its image is scored, the rest matched in id order to the remaining donors by a second priority; `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (a Decision for Marc) |
+| null p floor | `1 / (1 + min(draws, K))`, K = n! (`permutation`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
+| signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
 | null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
 | session closes | memoised per calendar name | `pit.calendar.TradingCalendar.close_utc` | [OURS] (speed; same values) |

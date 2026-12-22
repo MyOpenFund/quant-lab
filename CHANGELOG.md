@@ -142,15 +142,16 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
   A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
   discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
-- **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `NullReport`,
-  `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A persistent donor map (an
-  unscored receiver loses its entry, so the map stays a bijection) reassigns each date's real scores; the
-  statistic is the registered HAR t, gross and net, with the null's turnover. Strategy-return quantities replay
-  through the real run's `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written);
-  `signal_link` needs no rerun. Draws are seeded by index, run in a process pool (`workers`, fork on Linux,
-  spawn elsewhere) independent of the worker count, and resume from a checkpoint. Calibrated on factor worlds
-  with persistent means and permanent score components, with a per-date shuffle as the negative control.
-  `TradingCalendar.close_utc` is memoised per calendar.
+- **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `null_p_floor`,
+  `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
+  reassigns each date's real scores (a global permutation, patched where its image is unscored; or a circular
+  order, `RELABEL_MAP`), replacing the specification's stateful donor map, which drifts toward the identity; the statistic is the registered HAR t,
+  gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
+  `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun
+  and is computed in batches. Draws are seeded by index, run in a process pool (`workers`, fork on Linux, spawn
+  elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. Calibrated on
+  factor worlds with persistent means and permanent score components. `TradingCalendar.close_utc` is memoised
+  per calendar.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

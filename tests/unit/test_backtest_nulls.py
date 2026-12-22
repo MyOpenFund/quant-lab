@@ -45,6 +45,7 @@ def _finite(s: dict) -> dict:
 
 
 NAMES = list("ABCDEF")
+MODES = ("permutation", "circular")
 
 
 @st.composite
@@ -71,8 +72,18 @@ def prediction_paths(draw):
 @settings(max_examples=200, deadline=None)
 @given(prediction_paths(), st.integers(0, 50))
 def test_relabel_is_a_bijection_of_real_scores(path, draw):
-    out = relabel_predictions(_fake(path), draw=draw, seed=1)
-    assert set(out) == set(path)
+    real = _fake(path)
+    names = nulls._scored_names(real.predictions)
+    for mode in MODES:
+        out = nulls._relabel(real.predictions, nulls._skipped(real), names, 1, draw, mode)
+        assert set(out) == set(path)
+        _check_bijection(path, out)
+    assert relabel_predictions(real, draw=draw, seed=1) == nulls._relabel(
+        real.predictions, nulls._skipped(real), names, 1, draw, "permutation"
+    )
+
+
+def _check_bijection(path, out):
     for d, p in out.items():
         real = path[d]
         assert set(p.scores) == set(real)  # the keys and the NaN mask are the real ones
@@ -82,22 +93,59 @@ def test_relabel_is_a_bijection_of_real_scores(path, draw):
         assert sorted(_finite(p.scores).values()) == sorted(_finite(real).values())
 
 
-def test_relabel_return_case_three_names():  # B2: a receiver that leaves the scored set and comes back
-    rank = {"A": 0, "B": 1, "C": 2}
-    d0 = {"A": "B", "B": "C", "C": "A"}  # receiver -> donor
-    d1 = relabel_step(d0, frozenset("AC"), rank)  # B unscored: its entry is deleted, A loses donor B
-    assert d1 == {"A": "C", "C": "A"}
-    d2 = relabel_step(d1, frozenset("ABC"), rank)  # B returns without a donor and takes the only free one
-    assert d2 == {"A": "C", "B": "B", "C": "A"} and len(set(d2.values())) == 3
-    assert d0 == {"A": "B", "B": "C", "C": "A"}  # pure
+@settings(max_examples=200, deadline=None)
+@given(prediction_paths(), st.integers(0, 50), st.sets(st.integers(0, 9), max_size=3))
+def test_donor_arrays_equal_the_donor_map(path, draw, skipped):
+    """The signal-link draws' array map (name indices) is relabel_step's map, decision for decision."""
+    real = _fake(path, skipped=skipped)
+    names = nulls._scored_names(real.predictions)
+    if not names:
+        return
+    _s, mask, skip, row, _col = nulls._ic_arrays(real)
+    orders = [nulls._orders(len(names), 1, b) for b in (draw + 7, draw, draw + 3)]
+    perms = np.array([o[0] for o in orders])
+    prios = np.array([o[1] for o in orders])
+    for mode in MODES:
+        arrays = {
+            k: d[1].copy() for k, d in nulls._donor_arrays(mask, skip, perms, prios, mode)
+        }  # in a batch
+        maps = {d: m for d, sc, m in nulls._donor_maps(real.predictions, nulls._skipped(real), names, 1, draw, mode)
+                if sc is not None}  # fmt: skip
+        assert {row[d] for d in maps} == set(arrays)
+        for d, m in maps.items():
+            a = arrays[row[d]]
+            assert {names[r]: names[a[r]] for r in np.flatnonzero(a >= 0)} == m
 
 
-def test_relabel_step_priority_and_id_order():
-    rank = {"A": 2, "B": 0, "C": 1}
-    # an empty map: receivers in id order take the free donors by priority (B, then C, then A)
-    assert relabel_step({}, frozenset("ABC"), rank) == {"A": "B", "B": "C", "C": "A"}
-    # a donor that leaves: its receiver takes the highest-priority free donor
-    assert relabel_step({"A": "B", "B": "C", "C": "A"}, frozenset("AB"), rank) == {"A": "B", "B": "A"}
+def test_relabel_return_case_three_names():  # a name that leaves the scored set and comes back
+    rank = {"A": 0, "B": 1, "C": 2}  # the draw's circular order A, B, C
+    assert relabel_step(frozenset("ABC"), rank) == {"A": "B", "B": "C", "C": "A"}
+    assert relabel_step(frozenset("AC"), rank) == {"A": "C", "C": "A"}  # B unscored: A takes the next, C
+    back = relabel_step(frozenset("ABC"), rank)  # B returns: the map is the full cycle again, B not its own
+    assert back == {"A": "B", "B": "C", "C": "A"} and len(set(back.values())) == 3
+    image = {"A": "B", "B": "A", "C": "C"}
+    assert relabel_step(frozenset("AC"), rank, image) == {"C": "C", "A": "A"}  # A's image unscored
+    back = relabel_step(frozenset("ABC"), rank, image)  # B returns: the global permutation again
+    assert back == image and len(set(back.values())) == 3
+
+
+def test_relabel_step_permutation():
+    image = {"A": "C", "B": "A", "C": "B", "D": "D"}  # the draw's global permutation
+    rank = {"A": 1, "B": 3, "C": 0, "D": 2}  # the second priority: C, A, D, B
+    assert relabel_step(frozenset("ABCD"), rank, image) == image  # every name scored: the permutation itself
+    # C unscored: B keeps A and D keeps D; A (image C unscored) takes the one free donor, B
+    assert relabel_step(frozenset("ABD"), rank, image) == {"B": "A", "D": "D", "A": "B"}
+    out = relabel_step(frozenset("AB"), rank, image)  # B keeps A; A takes the one free donor, B
+    assert out == {"B": "A", "A": "B"}
+    assert relabel_step(frozenset(), rank, image) == {}
+
+
+def test_relabel_step_circular_order():
+    rank = {"A": 2, "B": 0, "C": 1}  # circular order B, C, A
+    assert relabel_step(frozenset("ABC"), rank) == {"B": "C", "C": "A", "A": "B"}
+    assert relabel_step(frozenset("AB"), rank) == {"B": "A", "A": "B"}
+    assert relabel_step(frozenset("A"), rank) == {"A": "A"}  # one scored name: the identity there
+    assert relabel_step(frozenset(), rank) == {}
 
 
 def _donors(real_path, null_preds) -> dict[int, dict[str, str]]:
@@ -108,26 +156,94 @@ def _donors(real_path, null_preds) -> dict[int, dict[str, str]]:
     return out
 
 
-def test_donor_persists_while_both_scored():
-    rng = np.random.default_rng(3)
+def _random_path(n_dates: int, names, coverage: float, seed: int) -> dict:
+    rng = np.random.default_rng(seed)
     path, k = {}, 0
-    for d in range(40):
+    for d in range(n_dates):
         s = {}
-        for e in NAMES:
-            if rng.random() < 0.8:
+        for e in names:
+            if rng.random() < coverage:
                 k += 1
                 s[e] = float(k)
         path[d] = s
+    return path
+
+
+def test_donor_persists_while_nothing_between_changes(monkeypatch):
+    monkeypatch.setattr(nulls, "RELABEL_MAP", "circular")
+    path = _random_path(40, NAMES, 0.8, 3)
     m = _donors(path, relabel_predictions(_fake(path), draw=4, seed=2))
-    changes = 0
+    perm, _ = nulls._orders(len(NAMES), 2, 4)
+    order = [sorted(NAMES)[j] for j in perm]
+    kept = changes = 0
     for d in range(1, 40):
         for r, dn in m[d].items():
             prev = m[d - 1].get(r)
-            if prev is not None and prev in path[d] and r in path[d - 1]:
-                assert dn == prev  # receiver and donor both scored at d-1 and d: the donor stays
-            elif prev != dn:
+            if prev is None or prev not in path[d] or len(path[d]) < 2:
+                continue
+            i, j = order.index(r), order.index(prev)
+            between = {order[(i + t) % len(order)] for t in range(1, (j - i) % len(order))}
+            if not (between & (set(path[d]) ^ set(path[d - 1]))):
+                assert dn == prev  # neither left and no name between them entered or left: the donor stays
+                kept += 1
+            elif dn != prev:
                 changes += 1
-    assert changes > 0  # entries and exits do reassign
+    assert kept > 0 and changes > 0
+
+
+def test_no_self_donors_on_a_high_coverage_path(monkeypatch):
+    monkeypatch.setattr(nulls, "RELABEL_MAP", "circular")
+    """The stateless circular order never makes a name its own donor once two names are scored (the stateful map
+    drifted toward the identity: entering names became their own donors and accumulated)."""
+    names = [f"N{i:02d}" for i in range(30)]
+    path = _random_path(200, names, 0.99, 5)
+    for b in range(10):
+        m = _donors(path, relabel_predictions(_fake(path), b, 3))
+        last = m[199]
+        assert sum(1 for r, dn in last.items() if r == dn) <= 2 / len(names) * len(last)
+        assert all(r != dn for d in m for r, dn in m[d].items() if len(m[d]) >= 2)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_name_back_from_a_one_date_gap_is_not_its_own_donor(monkeypatch, mode):
+    """The stateful map made a returning name its own donor in every draw; here it is so only as a uniform
+    permutation makes any name (1/6 of the draws on six names), and never under the circular order."""
+    monkeypatch.setattr(nulls, "RELABEL_MAP", mode)
+    path = {d: {e: float(10 * d + i) for i, e in enumerate(NAMES)} for d in range(6)}
+    path[3] = {e: v for e, v in path[3].items() if e != "C"}  # C unscored at decision 3 only
+    own = 0
+    for b in range(120):
+        m = _donors(path, relabel_predictions(_fake(path), b, 9))
+        assert m[4] == m[2]  # the full set again: the same map
+        own += m[4]["C"] == "C"
+    assert own == 0 if mode == "circular" else 0 < own < 40
+
+
+def test_permutation_self_donor_share_at_high_coverage():
+    """At coverage 0.99, the share of names their own donor at the last decision stays at a uniform
+    permutation's (one name on average): at most 2/n averaged over draws (the stateful map reached 97 %)."""
+    names = [f"N{i:02d}" for i in range(30)]
+    path = _random_path(200, names, 0.99, 5)
+    shares = []
+    for b in range(40):
+        last = _donors(path, relabel_predictions(_fake(path), b, 3))[199]
+        shares.append(sum(1 for r, dn in last.items() if r == dn) / len(last))
+    assert np.mean(shares) <= 2 / len(names)
+
+
+def test_permutation_donor_is_the_image_while_both_scored():
+    path = _random_path(40, NAMES, 0.8, 3)
+    perm, _ = nulls._orders(len(NAMES), 2, 4)
+    names = sorted(NAMES)
+    image = {names[i]: names[j] for i, j in enumerate(perm)}
+    m = _donors(path, relabel_predictions(_fake(path), draw=4, seed=2))
+    hits = 0
+    for d in range(40):
+        for r in path[d]:
+            if image[r] in path[d]:
+                assert m[d][r] == image[r]
+                hits += 1
+    assert hits > 0
 
 
 def test_relabel_first_map_is_a_drawn_permutation():
@@ -145,8 +261,8 @@ def test_relabel_is_seeded_by_draw():
     assert relabel_predictions(r, 1, 7) != relabel_predictions(r, 1, 8)
     names = sorted(NAMES)
     perm = np.random.default_rng([7, RELABEL_STREAM, 1]).permutation(len(names))
-    first = names[perm[0]]  # the receiver A takes the donor of highest priority
-    assert relabel_predictions(r, 1, 7)[0].scores["A"] == path[0][first]
+    image_a = names[perm[names.index("A")]]  # every name scored: A's donor is its image
+    assert relabel_predictions(r, 1, 7)[0].scores["A"] == path[0][image_a]
 
 
 def test_relabel_degenerate_decisions():  # one scored name per decision: the identity there
@@ -166,7 +282,7 @@ def test_skipped_decision_replays_empty_and_keeps_the_map():
     out = relabel_predictions(_fake(path, skipped={1}), 5, 0)
     assert out[1] == Prediction({})
     m = _donors(path, out)
-    assert m[0] == m[2]  # the skip left the map as it was
+    assert m[0] == m[2]  # the map is stateless: the same scored set gives the same map
 
 
 def test_expected_return_and_uncertainty_follow_the_map():
@@ -176,6 +292,11 @@ def test_expected_return_and_uncertainty_follow_the_map():
     for e in "ABC":
         assert out.expected_return[e] == pytest.approx(out.scores[e] / 10)
     assert out.uncertainty is None and out.meta == {"k": 1}
+    p1 = Prediction({"A": 1.0, "B": 2.0, "C": 3.0}, None, {"A": 10.0, "B": 20.0, "C": 30.0})
+    out = relabel_predictions(SimpleNamespace(predictions={0: p1}, decision_lines=[]), 3, 1)[0]
+    assert out.scores != p1.scores and out.expected_return is None
+    for e in "ABC":
+        assert out.uncertainty[e] == pytest.approx(out.scores[e] * 10)
 
 
 # --- worlds ---------------------------------------------------------------------------------------------------
@@ -194,7 +315,7 @@ def excess_world():
 
 
 def test_identity_draw_reproduces_the_real_statistic(monkeypatch, ic_world, excess_world):
-    def identity_maps(predictions, skipped, names, seed, draw):
+    def identity_maps(predictions, skipped, names, seed, draw, mode=None):
         for d in sorted(predictions):
             if skipped.get(d):
                 yield d, None, None
@@ -202,7 +323,13 @@ def test_identity_draw_reproduces_the_real_statistic(monkeypatch, ic_world, exce
             s = frozenset(e for e, v in predictions[d].scores.items() if math.isfinite(v))
             yield d, s, {e: e for e in s}
 
+    def identity_arrays(mask, skip, perms, prios, mode=None):
+        for k in range(mask.shape[0]):
+            if not skip[k]:
+                yield k, np.tile(np.arange(mask.shape[1]), (perms.shape[0], 1))
+
     monkeypatch.setattr(nulls, "_donor_maps", identity_maps)
+    monkeypatch.setattr(nulls, "_donor_arrays", identity_arrays)
     for w, real in (ic_world, excess_world):
         rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
         expected = registered_inference(w.sheet, real, real.statistic).t
@@ -304,10 +431,16 @@ def test_null_runs_write_nothing(tmp_path, monkeypatch):
 @pytest.mark.parametrize("which", ["ic", "excess"])
 def test_workers_do_not_change_draws(which, ic_world, excess_world):
     w, real = ic_world if which == "ic" else excess_world
-    one = run_null(w.sheet, w.catalog, real, kind="relabel", draws=6, workers=1)
-    two = run_null(w.sheet, w.catalog, real, kind="relabel", draws=6, workers=2)
+    n = 120 if which == "ic" else 6  # the signal-link draws go in batches of IC_BATCH: several batches
+    one = run_null(w.sheet, w.catalog, real, kind="relabel", draws=n, workers=1)
+    two = run_null(w.sheet, w.catalog, real, kind="relabel", draws=n, workers=2)
     assert one.draws_detail == two.draws_detail and two.workers == 2 and one.workers == 1
     assert (one.p, one.p_gross, one.null_turnover_mean) == (two.p, two.p_gross, two.null_turnover_mean)
+    if which == "ic":  # a draw's value does not depend on the batch it is computed in
+        alone = [
+            run_null(w.sheet, w.catalog, real, kind="relabel", draws=b + 1).draws_detail[b] for b in (0, 61)
+        ]
+        assert alone == [one.draws_detail[0], one.draws_detail[61]]
 
 
 def test_workers_spawn_payload(monkeypatch, ic_world, excess_world):
@@ -363,7 +496,7 @@ def test_null_skip_paths_counted():  # Review Focus 1
     assert real.counters.get("skipped_equity_depleted", 0) > 0
     rep = run_null(s, cat, real, kind="relabel", draws=12)
     assert any(d.skipped_differ for d in rep.draws_detail)
-    assert any(d.skipped_differ == 0 for d in rep.draws_detail)  # the identity draws skip as the real run
+    assert any(d.skipped_differ == 0 for d in rep.draws_detail)  # draws whose permutation is the identity
     disc = {x.code: x for x in rep.disclosures}
     assert disc["null_skips_differ"].count == sum(1 for d in rep.draws_detail if d.skipped_differ)
 
@@ -409,14 +542,14 @@ def test_progress_and_checkpoint(tmp_path, ic_world):
     assert len(lines) == 6 and json.loads(lines[0])["schema"] == nulls.NULL_CHECKPOINT_SCHEMA
     ck.write_text("\n".join(lines[:4]) + "\n" + lines[4][:10] + "\n")  # draws 0-2 kept, draw 3 cut by a kill
     calls = []
-    orig = nulls._one_draw
+    orig = nulls._draw_chunk
     import unittest.mock as um
 
-    def counted(pl, b):
-        calls.append(b)
-        return orig(pl, b)
+    def counted(pl, bs):
+        calls.extend(bs)
+        return orig(pl, bs)
 
-    with um.patch.object(nulls, "_one_draw", counted):
+    with um.patch.object(nulls, "_draw_chunk", counted):
         b = run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
     assert calls == [3, 4] and b.draws_detail == a.draws_detail
     other = no_effect_world(10, 1, seed=99)
@@ -481,3 +614,164 @@ def test_not_enough_data_runs_no_draw(monkeypatch, ic_world):
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=5)
     assert isinstance(rep, NullReport) and rep.status == "not_enough_data" and rep.draws_detail == []
     assert math.isnan(rep.p) and rep.n_used == 0
+
+
+# --- review items ---------------------------------------------------------------------------------------------
+
+
+def test_excess_draws_equal_their_own_rerun(excess_world):
+    """Each strategy-return draw is the registered t of its own relabelled replay; the draws differ."""
+    from quant_lab.backtest.inference import statistic_series
+
+    w, real = excess_world
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=4)
+    for b in (0, 3):
+        res = run_backtest(w.sheet, w.catalog, options=RunOptions(
+            replay=relabel_predictions(real, b, w.sheet.seed), prepared=real.prepared, lookahead=False,
+            ledger=False, statistic=False))  # fmt: skip
+        inf = registered_inference(w.sheet, res, statistic_series(w.sheet, res, benchmark=None))
+        assert rep.draws_detail[b].statistic == inf.t and rep.draws_detail[b].estimate == inf.estimate
+    assert len({d.statistic for d in rep.draws_detail}) == 4
+
+
+@pytest.mark.parametrize("quantity", ["active_return", "alpha"])
+def test_benchmark_quantity_null(quantity):
+    from quant_lab.backtest.inference import statistic_series
+
+    hyp = {"quantity": quantity, "direction": "greater", "benchmark": {"instrument": "idx", "entity": "BM"}}
+    w = no_effect_world(8, 1, seed=21, hypothesis=hyp, benchmark=True)
+    real = w.real()
+    assert real.benchmark is not None
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=3)
+    assert rep.observed == registered_inference(w.sheet, real, real.statistic, benchmark=real.benchmark).t
+    res = run_backtest(w.sheet, w.catalog, options=RunOptions(
+        replay=relabel_predictions(real, 1, w.sheet.seed), prepared=real.prepared, lookahead=False, ledger=False,
+        statistic=False))  # fmt: skip
+    s = statistic_series(w.sheet, res, benchmark=real.benchmark)
+    assert rep.draws_detail[1].statistic == registered_inference(w.sheet, res, s, benchmark=real.benchmark).t
+    assert all(math.isfinite(d.statistic) for d in rep.draws_detail)
+
+
+def test_nan_draw_left_out(monkeypatch, ic_world):
+    w, real = ic_world
+    orig = nulls._draw_chunk
+
+    def chunk(pl, bs):
+        return [replace(x, statistic=math.nan) if x.draw == 2 else x for x in orig(pl, bs)]
+
+    monkeypatch.setattr(nulls, "_draw_chunk", chunk)
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=20)
+    assert (rep.n_used, rep.n_nan) == (19, 1) and 0.0 < rep.p < 1.0
+    stats = [d.statistic for d in rep.draws_detail]
+    assert rep.p == monte_carlo_p(stats, rep.observed, "positive")[0]
+    assert rep.mc_se == pytest.approx(mc_se(rep.p, 19)) and rep.mc_se != pytest.approx(mc_se(rep.p, 20))
+    assert {x.code: x.count for x in rep.disclosures}["null_draws_nan"] == 1
+
+
+def test_turnover_values(excess_world):
+    """The real turnover is the journal's: the mean over decisions of half of sum |target - held|."""
+    w, real = excess_world
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=1)
+    lines = [ln for ln in real.journal if ln.target is not None]
+    assert rep.real_turnover == pytest.approx(np.mean([ln.turnover for ln in lines]) / 2, rel=1e-12)
+    res = run_backtest(w.sheet, w.catalog, options=RunOptions(
+        replay=relabel_predictions(real, 0, w.sheet.seed), prepared=real.prepared, lookahead=False, ledger=False,
+        statistic=False))  # fmt: skip
+    lines = [ln for ln in res.journal if ln.target is not None]
+    assert rep.draws_detail[0].turnover == pytest.approx(
+        np.mean([ln.turnover for ln in lines]) / 2, rel=1e-12
+    )
+
+
+def test_ic_fast_path_drops_small_decisions():
+    """Decisions with fewer than IC_MIN_NAMES names are left out on the fast path as statistic_series leaves
+    them out (a low-coverage world on 4 names)."""
+    from quant_lab.backtest.inference import IC_MIN_NAMES, statistic_series
+
+    w = no_effect_world(4, 1, seed=23, coverage=0.7)
+    real = w.real()
+    assert real.statistic.dropped.get("ic_too_few_names", 0) > 0 and IC_MIN_NAMES == 3
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=3)
+    for b in range(3):
+        fake = replace(real, predictions=relabel_predictions(real, b, w.sheet.seed))
+        inf = registered_inference(w.sheet, fake, statistic_series(w.sheet, fake, benchmark=None))
+        assert rep.draws_detail[b].statistic == pytest.approx(inf.t, rel=1e-12, abs=1e-12)
+
+
+def _ck_lines(ck):
+    return ck.read_text().splitlines()
+
+
+def test_checkpoint_bound_to_each_header_key(tmp_path, ic_world):
+    w, real = ic_world
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    good = _ck_lines(ck)
+    head = json.loads(good[0])
+    assert {"sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic"} <= set(
+        head
+    )
+    for key in ("sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic"):
+        bad = dict(head, **{key: "x"})
+        ck.write_text("\n".join([json.dumps(bad), *good[1:]]) + "\n")
+        with pytest.raises(QuantLabError, match="bad_checkpoint"):
+            run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    for broken in (good[0][:15], json.dumps({k: v for k, v in head.items() if k != "observed"})):
+        ck.write_text("\n".join([broken, *good[1:]]) + "\n")
+        with pytest.raises(QuantLabError, match="bad_checkpoint"):
+            run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+
+
+def test_checkpoint_of_other_predictions_refused(tmp_path):
+    """Two real runs of one sheet on one catalog with other predictions: the checkpoint of one is refused."""
+    w = no_effect_world(8, 1, seed=24)
+    first = run_backtest(w.sheet, w.catalog, options=RunOptions(ledger=False, statistic=False))
+    reals = []
+    for shift in (0.0, 1.0):
+        col = {e: j for j, e in enumerate(w.names)}
+        replay = {dl["decision"]: Prediction({e: float(w.scores[dl["decision"], col[e]]) * (1 + shift * (e < "N004"))
+                                              for e in dl["universe"]}) for dl in first.decision_lines}  # fmt: skip
+        reals.append(run_backtest(w.sheet, w.catalog, options=RunOptions(replay=replay, prepared=first.prepared,
+                                                                         ledger=False)))  # fmt: skip
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, reals[0], kind="relabel", draws=2, checkpoint=ck)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, reals[1], kind="relabel", draws=2, checkpoint=ck)
+
+
+def test_checkpoint_lines_checked(tmp_path, ic_world):
+    w, real = ic_world
+    ck = tmp_path / "n.jsonl"
+    full = run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
+    good = _ck_lines(ck)
+    # fewer draws than the checkpoint holds: only the first ones are reported
+    assert (
+        run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck).draws_detail
+        == (full.draws_detail[:3])
+    )
+    x = json.loads(good[2])
+    for bad in (dict(x, label="relabel:99"), {k: v for k, v in x.items() if k != "turnover"}):
+        ck.write_text("\n".join([good[0], good[1], json.dumps(bad)]) + "\n")
+        with pytest.raises(QuantLabError, match="bad_checkpoint"):
+            run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
+    # a last line cut by a kill, without its newline: the next line starts on a line of its own
+    ck.write_text("\n".join(good[:3]) + "\n" + good[3][:12])
+    again = run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
+    assert again.draws_detail == full.draws_detail
+    lines = _ck_lines(ck)
+    assert lines[3] == good[3][:12] and all(json.loads(ln) for ln in lines[4:]) and len(lines) == 7
+
+
+def test_p_floor_disclosed_on_tiny_universes():
+    from quant_lab.backtest import NULL_LEVEL, null_p_floor
+
+    assert null_p_floor(3, 199) == pytest.approx(1 / 7) and null_p_floor(4, 199) == pytest.approx(1 / 25)
+    assert null_p_floor(4, 199, "circular") == pytest.approx(1 / 7)
+    assert null_p_floor(5, 199, "circular") == pytest.approx(1 / 25)
+    assert null_p_floor(30, 19) == pytest.approx(0.05) and null_p_floor(30, 199) == pytest.approx(1 / 200)
+    s, cat, real = _skip_world()  # two names: two permutations
+    rep = run_null(s, cat, real, kind="relabel", draws=20)
+    assert "null_p_floor_above_level" in {x.code for x in rep.disclosures} and NULL_LEVEL == 0.05
+    w = no_effect_world(10, 1, seed=11)
+    rep = run_null(w.sheet, w.catalog, w.real(), kind="relabel", draws=20)
+    assert "null_p_floor_above_level" not in {x.code for x in rep.disclosures}
