@@ -530,3 +530,17 @@ def test_a_large_long_short_book_through_zero_equity_runs():
     res = run_backtest(s, w.catalog())
     eq = float(res.equity.loc[res.equity.session == date(2024, 1, 24), "booking"].iloc[0])
     assert abs(eq) < 1e-3
+
+
+def test_a_return_on_no_equity_is_nan_not_infinite():
+    """An attribution return off an equity of exactly zero is undefined: NaN (left out of the statistic and the
+    ledger's moments), never an infinite value that refuses the run."""
+    from quant_lab.backtest.engine import _attribution_returns
+
+    r = _attribution_returns(np.array([110.0, 0.0, 5.0, -2.0, 3.0]), 100.0)
+    assert r[0] == pytest.approx(0.10)
+    assert r[1] == pytest.approx(-1.0)  # down to zero: a total loss, a valid return
+    assert np.isnan(r[2])  # off 0
+    assert r[3] == pytest.approx(-1.4)  # off a positive equity into a negative one: a loss beyond the equity
+    assert r[4] == pytest.approx(3.0 / -2.0 - 1.0)  # off a negative equity: the formula (an open question)
+    assert not np.isinf(r).any()

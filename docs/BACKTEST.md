@@ -1080,7 +1080,9 @@ answers "indication, not a test". It is built on first access (a look-ahead reru
 run's fields and the positions booked at each close, and it builds the journal whose last hash it binds.
 
 - **Metrics** (`performance_metrics`) are computed on the attribution curve, whose return at session `s` is
-  `attribution_pnl[s] / E_attr(s - 1)` with `E_attr` before the first session the initial equity. The excess
+  `attribution_pnl[s] / E_attr(s - 1)` with `E_attr` before the first session the initial equity, and NaN when
+  `E_attr(s - 1)` is exactly zero [OURS: the division is undefined; a return off a negative equity keeps the
+  formula, an open question]. The excess
   return is the attribution return minus the cash return; without a cash rate it is the raw return, and the
   result discloses `excess_is_raw`. CAGR `(E_T/E_0)^(P/T) - 1` with `P` = 252; volatility `sd sqrt(P)`; Sharpe
   naive `mean(x)/sd(x) sqrt(P)` and Lo `mean(x)/sqrt(ewc_lrv(x - mean, ewc_nu(T))) sqrt(P)`; Sortino against 0;
@@ -1460,6 +1462,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
 | relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (pending a ruling) |
 | null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision (over the decisions with a scored name), K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
+| null revision | 1, bound by every checkpoint head with numpy's version; bumped on any change to what a draw computes | `nulls.NULL_REVISION` | [OURS] |
 | net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |

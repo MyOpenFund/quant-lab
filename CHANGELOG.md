@@ -191,6 +191,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   written twice with other values) before a torn tail is healed. Forked pool workers do not keep the run lock and
   exit when their parent dies. `relabel_step` refuses an image that is not a permutation covering the scored set.
   `TradingCalendar.close_utc` is memoised per calendar.
+- **Attribution returns off a zero equity** are NaN, not infinite: a book that goes through zero equity no longer
+  refuses its statistic and its ledger entry.
 - **Time-shift null** (`run_null(kind="time_shift")`, `shift_gap`, `shift_offsets`, `shift_predictions`): each
   name's score path shifted circularly over the scored span, every offset in [g, T_d − g] enumerated (g the
   model's lookback and horizon plus 20 sessions, in decisions, plus one decision period), `not_enough_data` below

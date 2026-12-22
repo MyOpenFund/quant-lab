@@ -930,6 +930,16 @@ def _journal_inputs(res: BacktestResult, sheet, system_tables, price_tables) -> 
     }
 
 
+def _attribution_returns(lv: np.ndarray, initial: float) -> np.ndarray:
+    """Each session's attribution return, ``lv / previous - 1``; NaN where the previous equity is exactly zero
+    [OURS]: the division is undefined there, and an infinite return would refuse every statistic downstream. A
+    return off a negative equity keeps the formula (its meaning is an open question)."""
+    prev = np.concatenate([[initial], lv[:-1]])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = lv / prev - 1.0
+    return np.where(prev != 0, r, np.nan)
+
+
 def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd.DataFrame:
     if not exposures:
         return pd.DataFrame(columns=["session", "booking", "attribution", "attribution_return", "cash_return",
@@ -944,13 +954,12 @@ def _equity_frame(ledger: Ledger, exposures, cash_returns, initial: float) -> pd
     # entries attributed after the last sampled session (late entries for the last sessions) join the last row
     if len(cum):
         lv[-1] = initial + cum[-1]
-    prev = np.concatenate([[initial], lv[:-1]])
     df = pd.DataFrame(
         {
             "session": sessions,
             "booking": booking,
             "attribution": lv,
-            "attribution_return": lv / prev - 1.0,
+            "attribution_return": _attribution_returns(lv, initial),
             "cash_return": np.asarray(cash_returns[: len(sessions)], dtype=float),
             "gross_exposure": [g for _, g, _ in exposures],
             "net_exposure": [x for _, _, x in exposures],
