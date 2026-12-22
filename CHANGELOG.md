@@ -116,7 +116,7 @@ registered quantity, the benchmark run, the search ledger, the nulls, the evalua
   `active_return` or `signal_link` (`metric` and `hypothesis.metric` are refused `not_yet_supported`; a
   `signal_link` with a benchmark is `[benchmark_unused]`). `evaluation.nulls` gains `kind` (`auto`, `relabel`,
   `time_shift`), `random_text` (`auto`, `off`) and `random_text_draws`; draws are at least 20 when set
-  (`[null_draws_too_few]`, was 1), and `random_text_draws` that no leg can use is
+  (`[null_draws_too_few]`, was 1; a YAML bool is `[int_type]`), and `random_text_draws` that no leg can use is
   `[random_text_draws_unused]`. `evaluation.baselines` takes `equal_weight` and
   `{encoder_free: {measure, measure_params}}` (was a list of names; a repeat is `[duplicate_baseline]`);
   `evaluation.predictive_se` (`ols`, `ewc`) and `evaluation.benchmark` (runs without a hypothesis;
@@ -131,7 +131,8 @@ registered quantity, the benchmark run, the search ledger, the nulls, the evalua
   (a `SourceSpec` with descriptions).
 - **Benchmark run** (`benchmark_run`, `benchmark_sheet`, `benchmark_session_flags`): the sheet's benchmark
   run through the engine alone in its class at zero cost, held long at gross 1, so it is booked first release
-  as the strategy is; `[benchmark_missing]`, `[benchmark_absent]`, `[benchmark_delisted]` (a print gap reaching
+  as the strategy is; `[benchmark_missing]`, `[benchmark_absent]` (both refused before a recorded run starts,
+  so no ledger entry), `[benchmark_delisted]` (a print gap reaching
   the stale check would book the delisting return), `[benchmark_never_held]`, `[benchmark_return_gap]`; the
   stale, catch-up and uninvested sessions and the first fill given per session, counted and disclosed
   (`benchmark_stale_sessions`, `benchmark_held_late`).
@@ -141,15 +142,16 @@ registered quantity, the benchmark run, the search ledger, the nulls, the evalua
   per decision on first-release booked returns, a name's window starting at its first print after the fill and
   taking the delisting return once, in the window of the delisting; the Amihud-Hurvich z series on one entity), dated at aware
   UTC instants, with what was dropped counted; its EWC, Dimson or Amihud-Hurvich t in the registered direction
-  and threshold, `not_enough_data` below 20 observations; beta and correlation to the benchmark. A complete
+  and threshold, `not_enough_data` below 20 observations (an alpha or one-entity `signal_link` series that is not
+  the run's own is `[bad_option]`); beta and correlation to the benchmark. A complete
   top-level run carries `BacktestResult.statistic` and, when a benchmark is declared, `BacktestResult.benchmark`
   (`RunOptions.statistic`, on by default; internal reruns pass `False` with `ledger=False`; the search ledger stores this series).
 - **Search ledger** `quant-lab/ledger/v1` (`quant_lab.backtest`): every top-level `run_backtest` is recorded
   (`RunOptions.ledger`: a path, else `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`; `False` records nothing
   and discloses `not_recorded`) with a start entry before its first booking window, then a completion with its
   stored attribution returns and statistic series, or a failure. Entries are hash-chained and written under an
-  exclusive lock (`[ledger_locked]` after 30 s); `check_ledger` finds an edit, a missing or changed series file
-  and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
+  exclusive lock (`[ledger_locked]` after 30 s; a directory that cannot be written is `[ledger_unwritable]`);
+  `check_ledger` finds an edit, a missing or changed series file and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
   `ledger_prefix` and `effective_trials` (N, comparable variants, ρ̄ of the statistic series over pairs with at
   least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
   A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
@@ -160,7 +162,7 @@ registered quantity, the benchmark run, the search ledger, the nulls, the evalua
   (`no_costs`, `nulls_off`, `baseline_missing`, `lookahead_off`, `random_text_without_text`,
   `delisting_return_favourable`, `static_never_leaves`, `members_never_leave`, `catalog_not_checked`); the
   eight questions with their options as sheet patches; and with `confirmatory` what the gate will require.
-- **Command line** (2b-2): `quant-lab schema strategy` (the bare `schema` prints every schema),
+- **Command line**: `quant-lab schema strategy` (the bare `schema` prints every schema),
   `quant-lab backtest validate SHEET [--confirmatory]` (the validation as JSON, exit 1 with `[sheet_invalid]`
   on an error, 0 with warnings and questions only), `quant-lab backtest explain SHEET [--text]` (JSON with the
   sheet's id and hash, or the plain text), and `--ledger PATH|off` and `--workers N` on `backtest run` (its
@@ -169,14 +171,20 @@ registered quantity, the benchmark run, the search ledger, the nulls, the evalua
   stderr after writing its files, exploratory runs included. `quant-lab backtest dryrun SHEET [--out DIR]
   [--workers N]` writes the dry run (default `runs/dryrun/<sheet id>/`) and exits 1 with `[dryrun_suspect]` on a
   suspect verdict, 3 with `[degraded_data]` when its real run cannot answer, else 0.
-- **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `NullReport`,
-  `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A persistent donor map (an
-  unscored receiver loses its entry, so the map stays a bijection) reassigns each date's real scores; the
-  statistic is the registered HAR t, gross and net, with the null's turnover. Strategy-return quantities replay
-  through the real run's `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written);
-  `signal_link` needs no rerun. Draws are seeded by index, run in a process pool (`workers`, fork on Linux,
-  spawn elsewhere) independent of the worker count, and resume from a checkpoint. Calibrated on factor worlds
-  with persistent means and permanent score components, with a per-date shuffle as the negative control.
+- **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `null_p_floor`,
+  `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
+  reassigns each date's real scores (a global permutation contracted to each date's scored set; or a circular
+  order, `RELABEL_MAP`), replacing the specification's stateful donor map, which drifts toward the identity; the statistic is the registered HAR t,
+  gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
+  `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun
+  and is computed in batches. Draws are seeded by index, run in a process pool (`workers`, fork on Linux, spawn
+  elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. On factor worlds with
+  persistent means and permanent score components, the rank-IC size is in its band (4.0 % at the attainable 4.5 %)
+  with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
+  anti-conservative (its reassignments add turnover), so that calibration is a strict expected failure and the
+  fallback to gross waits for a ruling (`null_net_anticonservative` disclosed). A relabelling that is the
+  identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The checkpoint
+  head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind.
   `TradingCalendar.close_utc` is memoised per calendar.
 - **Time-shift null** (`run_null(kind="time_shift")`, `shift_gap`, `shift_offsets`, `shift_predictions`): each
   name's score path shifted circularly over the scored span, every offset in [g, T_d − g] enumerated (g the

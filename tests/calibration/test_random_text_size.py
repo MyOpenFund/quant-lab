@@ -1,4 +1,4 @@
-"""Size of the random-text null leg on uninformative text worlds (spec §8, "each null"), opt-in (marker
+"""Size of the random-text null leg on uninformative text worlds (each null leg is calibrated), opt-in (marker
 ``calibration``, QUANT_LAB_CALIBRATION=1); there is no reduced ``slow`` copy: one draw is a full text run.
 
 The world draws its text the way the null does (i.i.d. words from one vocabulary), so the real run is

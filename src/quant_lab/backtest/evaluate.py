@@ -616,7 +616,12 @@ def _fresh_checkpoint(
     if not first.strip():
         return []
     try:
-        same = json.loads(first) == _checkpoint_head(sheet, real, kind)
+        found = json.loads(first)
+        want = _checkpoint_head(sheet, real, kind, math.nan)
+        # the observed value follows from the rest of the head (sheet, data, predictions), so it is not compared
+        same = isinstance(found, dict) and {k: v for k, v in found.items() if k != "observed"} == {
+            k: v for k, v in want.items() if k != "observed"
+        }
     except ValueError:
         same = False
     if same:
@@ -646,11 +651,13 @@ def evaluate(
     workers: int = 1,
     out_dir: str | Path | None = None,
     progress: Callable[[str, int, int], None] | None = None,
+    lock_held: bool = False,
 ) -> Evaluation:
     """The ``Evaluation`` of ``real``, a complete run of ``sheet`` on ``catalog`` (see the module docstring).
     ``workers`` goes to the null legs; ``out_dir`` (the run directory) keeps their checkpoints in ``nulls/``
     and lets the random-text and time-shift legs write their status phases; ``progress(phase, done, total)``
-    is called at the phases ``baselines``, ``nulls`` and ``random_text``. Refused: ``[bad_option]`` (a run of
+    is called at the phases ``baselines``, ``nulls`` and ``random_text``. Each null leg takes the run directory's
+    lock (``jobs.run_lock``) unless ``lock_held`` says the caller already holds it, as ``run_backtest`` does. Refused: ``[bad_option]`` (a run of
     another sheet, or a cut run), ``[ledger_prefix_mismatch]`` (the ledger no longer holds the run's
     completion entry as written)."""
     _check_real(sheet, real)
@@ -745,7 +752,7 @@ def evaluate(
         disclosures.extend(_fresh_checkpoint(out, sheet, real, kind))
         try:
             main = run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, out_dir=out,
-                            progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
+                            lock_held=lock_held, progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
         except QuantLabError as e:
             if e.code != "null_identity":
                 raise
@@ -758,7 +765,7 @@ def evaluate(
                 phase("random_text", 0, rt_draws)
                 disclosures.extend(_fresh_checkpoint(out, sheet, real, "random_text"))
             text = run_null(sheet, catalog, real, kind="random_text", draws=rt_draws, workers=workers,
-                            out_dir=out)  # fmt: skip
+                            out_dir=out, lock_held=lock_held)  # fmt: skip
             if run_text:
                 phase("random_text", rt_draws, rt_draws)
             disclosures.extend(d for d in text.disclosures if d.code == "random_text_off")

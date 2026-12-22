@@ -1,4 +1,4 @@
-"""The strategy sheet quant-lab/strategy/v1 (plan 2b-1, Task 2)."""
+"""The strategy sheet quant-lab/strategy/v1."""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def test_build_sheet_catalog_resolves_relative_paths(tmp_path):
     assert build_sheet_catalog(parse_sheet(sheet_dict(mkt_path="data/p.csv")), tmp_path).names() == ["mkt"]
 
 
-# ---------------------------------------------------------------- Task 2-3 review fixes
+# ---------------------------------------------------------------- error paths, YAML spellings, edge values
 
 
 def test_paths_through_the_instruments_union_and_user_names():
@@ -279,6 +279,9 @@ def test_twenty_null_draws_accepted():
     [
         ({"draws": "many"}, "evaluation.nulls.draws", "int_parsing"),
         ({"draws": 200.5}, "evaluation.nulls.draws", "int_from_float"),
+        ({"draws": True}, "evaluation.nulls.draws", "int_type"),
+        ({"draws": 200, "random_text_draws": True}, "evaluation.nulls.random_text_draws", "int_type"),
+        ({"draws": False}, "evaluation.nulls.draws", "int_type"),
         ({"kind": "shuffle"}, "evaluation.nulls.kind", "literal_error"),
         ({"random_text": "on"}, "evaluation.nulls.random_text", "literal_error"),
         ({"random_text": True}, "evaluation.nulls.random_text", "literal_error"),

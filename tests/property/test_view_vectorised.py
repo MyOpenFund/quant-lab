@@ -1,4 +1,4 @@
-"""The fast series paths equal the naive reference on random bitemporal tables (plan 2b-1, Task 1)."""
+"""The fast series paths equal the naive reference on random bitemporal tables."""
 
 from __future__ import annotations
 

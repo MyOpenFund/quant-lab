@@ -378,7 +378,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                 from quant_lab.backtest.evaluate import evaluate
 
                 res.__dict__["evaluation"] = evaluate(
-                    sheet, catalog, res, workers=opts.workers, out_dir=out, progress=phase
+                    sheet, catalog, res, workers=opts.workers, out_dir=out, progress=phase, lock_held=True
                 )  # the lazy property's slot: the result reads it
             phase("writing", 0, 4)
             jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
@@ -653,6 +653,15 @@ def _run(
         tracker_counts.update(dict(window_counts[-1]))
         return items
 
+    h = sheet.hypothesis
+    with_statistic = opts.statistic and opts.stop_after is None and opts.stop_at is None
+    with_benchmark = (h is not None and h.benchmark is not None) or sheet.evaluation.benchmark is not None
+    if with_statistic and with_benchmark:
+        from quant_lab.backtest.inference import benchmark_sheet
+
+        # a benchmark that names no class or no known price is refused before the ledger records a trial;
+        # what only its run finds (delisted, never held, a return gap) is refused after the run
+        benchmark_sheet(sheet, catalog)
     if on_start is not None:  # the search ledger's start entry, before the first booking window
         on_start(fingerprint, mdl)
     prev_t: datetime | None = None
@@ -844,12 +853,13 @@ def _run(
         from quant_lab.backtest.lookahead import LookaheadReport
 
         res.lookahead = LookaheadReport.not_run(len(decisions_run))
-    if opts.statistic and opts.stop_after is None and opts.stop_at is None:
+    if with_statistic:
         from quant_lab.backtest.inference import benchmark_run, series_disclosures, statistic_series
 
-        h = sheet.hypothesis
-        if (h is not None and h.benchmark is not None) or sheet.evaluation.benchmark is not None:
+        if with_benchmark:
             res.benchmark = benchmark_run(sheet, catalog, real=res)
+            # the benchmark's own problems (a gap, a late hold) are the result's: the generic ones are its own
+            res.disclosures.extend(d for d in res.benchmark.disclosures if d.code.startswith("benchmark_"))
         res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
         res.disclosures.extend(series_disclosures(res.statistic))
     return res

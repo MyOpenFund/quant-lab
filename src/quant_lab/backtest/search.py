@@ -14,7 +14,7 @@ A ledger is a directory (``resolve_ledger``: the argument, then ``QUANT_LAB_LEDG
 - ``ledger.lock``: every read and write takes an exclusive lock on it (``fcntl.flock`` on POSIX,
   ``msvcrt.locking`` on Windows), waiting at most ``LOCK_TIMEOUT_S`` (``[ledger_locked]``). A lock call that
   fails for another reason than "held elsewhere" is ``[ledger_lock_unsupported]``: the ledger needs a
-  filesystem with working locks.
+  filesystem with working locks. A directory that cannot be created or written is ``[ledger_unwritable]``.
 
 Entries are hash-chained as the journal is: ``hash`` is the sha256 of the entry's canonical JSON without
 ``hash`` (sorted keys, no whitespace, UTF-8), ``prev_hash`` the previous entry's ``hash`` (the first entry's is
@@ -100,7 +100,7 @@ COMMON_DATES_MIN = 252
 """The fewest common dates a pair of statistic series needs to enter the average correlation."""
 
 NO_HYPOTHESIS_QUANTITY = "excess_return"
-"""The registered quantity of a run without a hypothesis, for comparability [OURS; the spec's default series]."""
+"""The registered quantity of a run without a hypothesis, for comparability [OURS: the default series]."""
 
 _WINDOWS = os.name == "nt"
 _HELD_ERRNOS = {errno.EAGAIN, errno.EACCES, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)}
@@ -305,10 +305,29 @@ def _unlock(fd: int) -> None:
     fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _unwritable(e: OSError) -> QuantLabError:
+    return QuantLabError(
+        "ledger_unwritable",
+        f"the search ledger's directory cannot be written ({errno.errorcode.get(e.errno, e.errno)}: "
+        f"{e.strerror or e}): point {LEDGER_ENV}, RunOptions(ledger=) or --ledger PATH at a writable directory, "
+        "or record nothing with RunOptions(ledger=False) or --ledger off",
+    )
+
+
+@contextmanager
+def _ledger_io() -> Iterator[None]:
+    """A filesystem error on the ledger's own files is ``[ledger_unwritable]``."""
+    try:
+        yield
+    except OSError as e:
+        raise _unwritable(e) from None
+
+
 @contextmanager
 def _locked(root: Path, timeout: float | None = None) -> Iterator[None]:
-    root.mkdir(parents=True, exist_ok=True)
-    fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    with _ledger_io():
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         limit = LOCK_TIMEOUT_S if timeout is None else timeout
         deadline = time.monotonic() + limit
@@ -480,7 +499,7 @@ class SearchLedger:
         self.lock_timeout = lock_timeout
 
     def _append(self, payload: dict[str, Any], check=None) -> LedgerEntry:
-        with _locked(self.path, self.lock_timeout):
+        with _locked(self.path, self.lock_timeout), _ledger_io():
             lines = _read_lines(self.path)
             p = self.path / ENTRIES_FILE
             last = None
@@ -575,14 +594,15 @@ class SearchLedger:
         df = _series_frame(returns, statistic)
         rel = series_file_of(run_id)
         target = self.path / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".parquet.tmp")
-        df.to_parquet(tmp, index=False)
-        with open(tmp, "rb+") as f:
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
-        _fsync_dir(target.parent)
-        digest = _sha(target.read_bytes())
+        with _ledger_io():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".parquet.tmp")
+            df.to_parquet(tmp, index=False)
+            with open(tmp, "rb+") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            _fsync_dir(target.parent)
+            digest = _sha(target.read_bytes())
         stat = df["statistic"].to_numpy(dtype=float)
         m = sharpe_moments(stat)
         finite = stat[np.isfinite(stat)]

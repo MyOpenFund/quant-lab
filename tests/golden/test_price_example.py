@@ -107,8 +107,8 @@ def test_price_example_end_to_end_with_honesty(run):
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="planted momentum weak net of costs (analytic p 0.168, null p 0.0796 under the patched permutation "
-    "map, seed 7); rerun under the first-return map; strengthening DRIFT is an open question",
+    reason="planted momentum weak net of costs (seed 7: analytic p 0.168, relabelling null p 0.0896 under the "
+    "first-return map, 0.0796 under the earlier patched map); strengthening DRIFT is an open question",
 )
 def test_price_example_relabelling_null_rejects_the_planted_drift(run):
     assert run[0].result.nulls["main"]["p"] < 0.05

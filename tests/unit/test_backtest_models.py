@@ -1,4 +1,4 @@
-"""Model protocol, registry, market reader and price built-ins (plan 2b-1, Task 8)."""
+"""Model protocol, registry, market reader and price built-ins."""
 
 from __future__ import annotations
 

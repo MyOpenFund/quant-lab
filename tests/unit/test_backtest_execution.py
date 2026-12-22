@@ -1,4 +1,4 @@
-"""Orders and the next_close executor (plan 2b-1, Task 7)."""
+"""Orders and the next_close executor."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def test_unknown_executor_refused():
     assert isinstance(get_executor("default", AvailabilityRule()), DefaultExecutor)
 
 
-# ---------------------------------------------------------------- Task 7 review fixes
+# ---------------------------------------------------------------- edge cases
 
 
 def test_lag_sessions_skip_the_next_session():

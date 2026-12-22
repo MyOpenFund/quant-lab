@@ -534,7 +534,8 @@ the sheet's cash and the same fills. The benchmark is `hypothesis.benchmark`, el
 Refusals:
 
 - `[benchmark_absent]`: the benchmark entity has no price row (close, level or return) known at `period.as_of`,
-  or its class lists `entities` without it.
+  or its class lists `entities` without it. A complete run checks this (and `[benchmark_missing]`) before its
+  start entry, so a typo costs no ledger trial; the refusals below need the benchmark's run.
 - `[benchmark_delisted]`: the run booked a delisting. The stale check runs at each close on the marks booked by
   then, so the length of gap that delists depends on when prints become known: at least `stale_sessions`
   sessions strictly between the newest booked print and a close. With prints known at their close and the
@@ -621,37 +622,65 @@ relabelling null (`kind="relabel"`, `draws` draws, from the real run's cached pr
 leg (`kind="random_text"`, predictions recomputed on random text).
 
 **The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
-as a set, and a donor map, persistent while donor and receiver both stay scored, reassigns them. For draw `b`:
+as a set, and a map drawn once per draw and applied afresh at each decision (stateless) reassigns them. Draw `b`
+uses the generator `default_rng([seed, RELABEL_STREAM, b])` over the sorted ids of every entity with a finite
+real score at some decision. At each decision the scored set S_d holds the names with a finite real score; a
+receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same map;
+`meta` is kept). `RELABEL_MAP` picks the map:
 
-1. a priority σ_b is a permutation, drawn from `default_rng([seed, RELABEL_STREAM, b])`, of the sorted ids of
-   every entity with a finite real score at some decision;
-2. the donor map (receiver to donor) starts empty;
-3. at each decision the scored set S_d holds the names with a finite real score. First the entry of every
-   receiver outside S_d is deleted: a receiver that leaves the scored set gives up its donor, and on return it
-   is without one. Then every receiver of S_d without a donor, or whose donor is not in S_d, takes the free
-   donor of S_d of highest σ_b priority ("free": held by no receiver of S_d), receivers in id order;
-4. a receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same
-   map; `meta` is kept).
+- **`first_return`** (the default): the generator's permutation π_b contracted to S_d. A scored receiver r's
+  donor is its first return π_b^k(r), the smallest k ≥ 1 with π_b^k(r) in S_d: the next scored name along its
+  cycle. The map is uniform on the permutations of S_d (one name on average is its own donor, as under any
+  uniform permutation) and is π_b itself where every name is scored;
+- **`circular`**: π_b read as a circular order, a scored receiver's donor the next scored name after it. A single
+  cycle through S_d, so no name is its own donor; like any derangement, its mean leans against the observed
+  value (the expected null IC is about −1/(|S_d| − 1) of the observed one).
 
 Each decision's map is a bijection of S_d onto itself, so its null scores are a permutation of its real scores
-with the real NaN mask (a property test). Two rules are ours, where the specification is silent or reads
-otherwise:
+with the real NaN mask (a property test). Under `first_return` a receiver keeps its donor while both stay scored
+and no name between them on the cycle returns; a receiver whose image leaves takes the next scored name of the
+cycle and keeps it while both stay scored. Measured persistence on a coverage-0.8 calibration world (30 names, 5
+years, 20 draws): a receiver scored at two consecutive decisions keeps its donor 68 % of the time (`circular`
+67 %), 84 % when its earlier donor is still scored (`circular` 83 %); the real run keeps every name's own score
+path (100 %).
 
-- **a receiver that leaves the scored set loses its entry.** Read literally, it would keep its donor while
-  that donor is handed to another receiver; on its return two receivers would hold one donor and the map
-  would no longer be a bijection (the three-name return case in the tests);
-- **receivers are processed in id order, donors taken by σ_b priority.** Ordering both by σ_b, as the
-  specification reads, makes the first map the identity (the receiver of highest priority takes itself, and
-  so on), so the null would equal the real run until the first entry or exit.
+An earlier revision (`permutation`) took π_b(r) where it was scored and matched the remaining receivers, in id
+order, to the remaining donors by a second priority. It passed the IC calibration (below) but reassigned the
+patched receivers at almost every decision on a world whose NaNs move every date, which lowers persistence and
+raises the null's turnover on the net path (0.63 one-way a decision against 0.41 for the real run). Checkpoint
+heads bind the map's name, so a checkpoint of that revision is refused.
 
-A decision the real run skipped replays `Prediction({})` and leaves the map unchanged [OURS]. A decision with
+**Why not the specification's map** [OURS, a Decision for Marc; the first implementation followed it]. The specification's map is stateful: a donor map
+kept across decisions, where each receiver without a donor takes the free donor of highest priority. That map
+drifts toward the identity. A name that enters or returns is both the receiver without a donor and a free
+donor; when it is the only one, it becomes its own donor, and self-donor pairs outlive the others and
+accumulate (97 % of the names their own donor by the last decision at coverage 0.99; 13.6 % on average on the
+calibration worlds, against 4.2 % for a uniform map). The null then shares part of the real assignment: the
+mean null t followed the observed t (slope +0.119 across worlds), the size fell to about 3.1 % and the power at
+coverage 0.99 to 0.46 (0.92 for a correct null). Both stateless maps have no state to drift, so the rules the
+stateful map needed (deleting the entry of a receiver that leaves the scored set, so that the map stays a
+bijection after a return; a skipped decision leaving the map unchanged) have no object and are gone.
+
+A decision the real run skipped replays `Prediction({})` [OURS]. A decision with
 zero or one scored name is the identity there (`relabel_identity_decisions` counts them); a null where every
 decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one entity, is refused
 (`[null_identity]`). For the `threshold` and `score` rules, which also time the market, the report discloses
 `timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
 timing.
 
-**The time shift** (spec §6.3) tests the timing of the scores against the returns: each name's score path is
+**A non-zero threshold (a question for Marc).** Every leg compares the registered t, taken on
+`estimate − threshold`, with the same t on draws that carry no effect at all: the null leg tests against 0, not
+against the threshold. Nothing is refused; every leg's report discloses `null_tests_zero_not_threshold` with the
+threshold. Testing against the threshold would need draws that carry the threshold's effect.
+
+**Refusals and the run lock.** A relabelling that is the identity (one entity, or every decision with fewer than
+`RELABEL_MIN_SCORED` scored names) returns a refused report (`status="refused"`, disclosure `null_identity`), as a
+random-text leg whose draws equal the real run does. With `out_dir`, `run_null` holds the run directory's lock
+(`jobs.run_lock`) while it writes there; a caller already holding it (a run writing its directory) passes
+`lock_held=True`, since the lock is not re-entrant. After a leg's own failed or killed status (its phase,
+`failed` or `running`), a rerun ends with `completed`/`done` rather than writing that stale status back.
+
+**The time shift** tests the timing of the scores against the returns: each name's score path is
 shifted circularly by an offset o (in decisions) while the returns stay where they are. The null score of entity
 e at decision d is its real score at decision (d − o) mod T_d, kept for the names of d's universe; a name absent
 or unscored at the source decision gets NaN, so the NaN mask moves with the scores (`shift_mask_differs` counts
@@ -700,13 +729,15 @@ beside it. The observed value is `registered_inference` on the real run's statis
   return draws pair with the real run's benchmark run. Nothing is written and the real result is not changed.
 - `signal_link` needs no rerun: the rank IC depends only on the scores and the real run's next-period returns
   (the names entering each decision's IC are selected as `statistic_series` selects them, by name only, so the
-  null keeps them). A draw is a relabelling plus one Spearman per decision.
+  null keeps them). A draw is a relabelling plus one Spearman per decision; the draws are computed in batches of
+  `IC_BATCH` (50) on name indices, each draw's value independent of its batch (a test).
 - **Gross under the null** (`gross_returns`) is the net attribution return plus that session's trading costs
   over the previous attribution equity [OURS]: the net path's gross return, not a zero-cost rerun, which would
   double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). `p_gross` compares
   the gross observed t with the gross draws; the real and the mean null turnovers (one-way, per decision) are
   reported beside them. Reassignments add turnover under the null, which makes it anti-conservative on net
-  returns.
+  returns: when the mean null turnover is above the real one, the report discloses
+  `null_net_anticonservative` with both turnovers, and the net p is not to be trusted until a ruling.
 - A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
   per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
 - `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
@@ -717,14 +748,28 @@ beside it. The observed value is `registered_inference` on the real run's statis
   (`NULL_START_METHOD` [OURS]: macOS defaults to spawn, and fork there is unsafe with threads). The payload
   (sheet, catalog, `PreparedRun`, predictions, benchmark run) goes to each worker once, through its
   initializer (under spawn, one pickle of the `PreparedRun` per worker), and BLAS is limited to one thread per
-  worker. Draws are seeded by their index and returned in order: the report does not depend on `workers` (a
+  worker. Fork from a parent that runs threads (a test runner, BLAS pools) is what Python warns about: a child
+  inherits locks held by other threads and could deadlock on them; the workers take no lock the parent's threads
+  hold during a draw, and spawn (`NULL_START_METHOD`) is the remedy where that cannot be assumed. Draws are seeded
+  by their index and returned in order: the report does not depend on `workers` (a
   test). The library default is 1.
 - **Status.** With `out_dir`, the time shift writes the status phase `time_shift` (`running`, done/total) as
   offsets finish and writes back the earlier status at the end, as the random-text leg does; an offset that
   raises writes `failed`. Its checkpoint head carries the model code version, and a torn last line is healed.
-- **Checkpoint.** `checkpoint` (a file) keeps a header (`quant-lab/null-checkpoint/v1`: sheet hash, data
-  fingerprint, kind, statistic) and one line per finished draw; a rerun on the same header reuses its draws (a
-  line cut by a kill reruns), another header is `[bad_checkpoint]`.
+- **Checkpoint.** `checkpoint` (a file) keeps a head (`quant-lab/backtest-null-checkpoint/v1`, distinct from the study
+  runner's `quant-lab/null-checkpoint/v1`: sheet hash, data
+  fingerprint, model code version, the real predictions' hash (`search.replay_hash`), kind, statistic, the
+  observed value, and for the relabelling its map) and one `quant-lab/null-draw/v1` line per finished draw; a
+  rerun on the same head reuses its draws. A torn last line (a write cut by a kill) is cut off and its draw
+  reruns. For every kind, an unreadable or other head, a draw line without every field, and a label that is not
+  its draw's (`relabel:<b>`, `offset:<o>`, `random-text:<b>`) are `[bad_checkpoint]`.
+- **Tiny universes.** With n names scored at a decision (the median over decisions) there are n! maps of that
+  set ((n − 1)! circular orders). `null_p_floor(n, draws)` = 1/K + 1/(1 + draws) [OURS] approximates the smallest
+  p reachable: 1/(1 + draws) is the Monte Carlo floor, and 1/K is the chance that a draw repeats the most extreme
+  map, so on small sets the draws tie in clusters. `null_p_floor_above_level` is disclosed when it is not below
+  `NULL_LEVEL` (0.05): three names or fewer (four under `circular`; four names at 199 draws give 0.0467), or
+  fewer than 20 draws. It is an approximation, not a bound: the scored set changes across decisions, which adds
+  distinct null values.
 
 **The random-text leg** (the specification's random-text null) tests whether the text carries the signal: the predictions are recomputed
 with the text replaced by noise, as phase 1's random-text null does (`random_text_lookups`). It applies when the
@@ -756,7 +801,7 @@ with `random_text_not_applicable` (or `random_text_off`). Its draw count is `ran
   a strategy-return quantity also gets the gross t and the turnover. The relabelling's identity refusals do not
   apply (one entity is tested).
 - **Background job.** One draw costs about one text run, so `out_dir` (the run directory) keeps a checkpoint
-  at `nulls/random_text.jsonl` (the `quant-lab/null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
+  at `nulls/random_text.jsonl` (the `quant-lab/backtest-null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
   line per draw: draw, label, statistic, estimate, gross t, turnover, skips, `same_as_real`, seconds) and
   writes the status phase `random_text` (`running`, done/total) as draws finish. The head carries the model's
   code version (`model_code_version`), so a checkpoint written by other model code is `[bad_checkpoint]`, as is an
@@ -797,7 +842,8 @@ per-draw checkpoint. The measured costs follow.
 **Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
 weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
 takes 3.9 s serially; 200 draws took 227 s at 4 fork workers (1.14 s a draw), within the budget. The budget is
-stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 52 s at 1 worker (no rerun).
+stated at 4 workers: a 2-core machine may miss it. 200 signal-link draws took 8.9 s at 1 worker (no rerun; 52 s
+before the draws were batched).
 
 The time shift reruns every offset for a strategy-return quantity. On a 5-entity copy of the perf world (20 years
 daily, weekly momentum, excess return; `test_time_shift_small_universe_budget`, bound 600 s at 4 workers [OURS],
@@ -813,19 +859,43 @@ Amihud–Hurvich fit (about 0.5 ms): 260 offsets take about 0.13 s.
 enough data" counted as no rejection). The worlds (`tests/null_world.py`) carry no effect but the structure a
 wrong null mistakes for one: a common factor, heterogeneous betas and persistent means, scores with a permanent
 per-entity component (AR 0.95 noise around it), a members universe with 10 % churn a year and 80 % coverage.
-Measured (2026-12-22, seed 20261222):
+With 199 draws, p < 0.05 means at most 8 draws at least as extreme, so an exact null rejects 9/200 = 4.5 %: the
+size band is 4.5 % ± 2 Monte Carlo SE for the number of worlds ([3.19 %, 5.81 %] at 1,000), a correction of the
+plan's band centred at 5 %, not a widening. A null that shares part of the real assignment follows the observed
+t, so the tests also regress the mean null t on the observed t across worlds: |slope| ≤ max(3 SE, 0.01) (3 SE
+for a false alarm near 0.3 %, the floor so that a slope too small to matter does not fail a precise estimate; the
+smoke checks |slope| ≤ 0.15). Measured (2026-12-22, seed 20261222, 2 processes):
 
-- **IC path, 1,000 worlds** (30 names, 5 years weekly): the relabelling null rejects 3.5 % at 5 % (35 of 1,000,
-  every world tested), below its acceptance band [3.6 %, 6.4 %] (5 % ± 2 Monte Carlo SE): the null is
-  conservative on these worlds. This is an open point, not a passed calibration; the band is not widened.
-- **The per-date shuffle does not separate from it on this world**: on the same worlds and statistic it rejects
-  4.8 %, not above 10 %. The studentised statistic (the HAR t) and the size of the persistent part (a mean
-  of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave the chance correlation of
-  permanent scores and persistent means too small to show; the world is not changed to force it
-  (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome).
-- Reduced copies under `slow`: 120 smaller worlds (20 names, 3 years) reject 1.7 % (band [1 %, 11 %]); with a
-  planted IC of about 0.05 (measured mean 0.047), 60 worlds of the full size reject 88 % (bound > 70 %).
-- The net excess-return calibration (400 worlds, 10 bp, quantile 5 long-short) has not been run yet.
+| test | `first_return` (default) | `permutation` (earlier revision) | `circular` | the specification's stateful map | bound |
+|---|---|---|---|---|---|
+| IC size, 1,000 worlds (30 names, 5 years weekly) | 4.00 % | 4.30 % | 4.60 % | 3.5 % | [3.19 %, 5.81 %] |
+| slope of the mean null t on the observed t | −0.0019 (SE 0.0023) | −0.0045 (SE 0.0024) | −0.0466 (SE 0.0023) | +0.119 | ≤ max(3 SE, 0.01) |
+| power, coverage 0.99, planted IC about 0.05, 200 worlds | 95.0 % | 94.0 % | 95.5 % | 46 % (review) | ≥ 80 % |
+| power, coverage 0.8, planted IC about 0.05, 60 worlds | 91.7 % | 95.0 % | 93.3 % | 88.3 % | > 70 % |
+| smoke size, 120 worlds (20 names, 3 years); slope | 2.5 %; −0.0000 (SE 0.0074) | 2.5 % | 3.3 % | 1.7 % | [1 %, 11 %] |
+
+The circular order fails the slope: a derangement's mean leans against the observed value (−1/(|S_d| − 1), about
+−0.04 with 24 scored names), so it is not the default. The per-date shuffle did not separate from the first map
+on these worlds (4.8 %, measured once with the stateful map): the studentised statistic and the small persistent
+part (a mean of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave too little to show; the
+world is not changed to force it (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome). So this world
+cannot detect a loss of persistence: with `SHUFFLE_INDISTINGUISHABLE` True, a null that kept no persistence at
+all would pass the IC size here too, and the IC size says nothing on persistence; the persistence tests and the
+measured shares above are the evidence for it.
+
+**Net excess return, 400 worlds** (10 bp, quantile 5 long-short; band [2.42 %, 6.58 %], the recentred 4.5 % ± 2 MC
+SE; the plan's [2.8 %, 7.2 %] centred at 5 %). `first_return`: the registered (`greater`) tail rejects **9.50 %** (MC SE 1.5 %), outside the band; `less` 2.25 %,
+two-sided 2.25 %, every world tested; on gross returns 3.50 % (`greater`), 6.00 % (`less`), 4.75 % (two-sided). The
+null turns over 0.552 one-way a decision against 0.408 for the real run (mean null net t −1.81 against −1.44
+observed): less than the earlier revision, still anti-conservative on net. The earlier `permutation` revision:
+the registered (`greater`) tail rejects **14.75 %** (MC SE 1.8 %), far outside the band; the `less` tail 0.5 %,
+two-sided 0.5 %, every world tested. On gross returns the same draws reject 3.25 % (`greater`), 6.75 % (`less`)
+and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per decision against 0.408 for the
+real run; the mean null net t is −2.08 against −1.44 observed), so on net returns the null is anti-conservative,
+as the specification expects. The test is kept as a strict expected failure; comparing on gross returns with net
+beside it (the planned fallback) waits for a ruling, and nothing switches silently. Under the null the gross
+rates are asymmetric (`permutation`: 6.75 % in the `less` tail, 3.25 % in `greater`): the gross statistic of the
+null's own path is not centred where the real run's is, which weakens falling back to gross as it stands.
 
 **Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
 measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
@@ -846,10 +916,10 @@ conjunction of the two brings the rate back under 5 % over all worlds. Power, on
 corr −0.9, β planted at 2.8 × √((1 − ρ²)/T): the conjunction rejects 85.1 % at T = 260 and 88.9 % at 520 (shift
 alone 88.1 % and 91.0 %; bound > 50 %). The `slow` copy runs the same code on 400 worlds (power 200) with the
 bounds moved out by 3 Monte Carlo SE. The five-name cost-bearing calibration (threshold rule, 10 bp, excess
-return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %,
-`less` tail 5.5 %. These worlds (constant model, weekly) were run with g = 4, before the extra decision period;
-the gap is now 5 (offsets 5 to T_d − 5 instead of 4 to T_d − 4), and the rates have not been rerun. The
-one-entity cases set g = 1 themselves (`GAP` in the test) and are unchanged.
+return, every offset rerun; bound: net size over all worlds ≤ 8 %), 200 worlds, all tested, g = 5 (the
+extra decision period included): net 5.5 %, gross 6.0 %, `less` tail 6.5 % (measured 2026-12-22; with g = 4,
+before the extra period, the same worlds gave 5.0 %, 6.0 % and 5.5 %). The one-entity cases set g = 1 themselves
+(`GAP` in the test).
 
 ## Evaluation
 
@@ -1088,10 +1158,11 @@ test writes to the home directory and no test's runs change another's counts.
 **Integrity.**
 - Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
   waiting at most 30 s while another process holds it (`[ledger_locked]`). Any other lock failure is
-  `[ledger_lock_unsupported]` at once. The ledger needs a filesystem whose locks work across every process
-  that writes to it: a local disk. On NFS mounted with `nolock`, locks are local to each client, so two hosts
-  writing to one ledger are not serialised and can break the chain; give each host its own ledger, or use a
-  mount with working locks.
+  `[ledger_lock_unsupported]` at once. A ledger directory that cannot be created or written is
+  `[ledger_unwritable]` (point `QUANT_LAB_LEDGER` or `RunOptions(ledger=)` elsewhere, or pass `ledger=False`).
+  The ledger needs a filesystem whose locks work across every process that writes to it: a local disk. On NFS
+  mounted with `nolock`, locks are local to each client, so two hosts writing to one ledger are not serialised
+  and can break the chain; give each host its own ledger, or use a mount with working locks.
 - Entries are hash-chained as the journal is: `hash` is the sha256 of the entry's canonical JSON without
   `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first). Deleting the ledger cannot be
   prevented; editing an entry breaks the chain. A full rewrite (entries removed and every hash recomputed) is
@@ -1361,16 +1432,18 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
 | booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
-| relabelling donor map | an unscored receiver loses its entry; receivers in id order take the free donor of highest priority; a skipped real decision replays `Prediction({})` and keeps the map | `nulls.relabel_step`, `nulls.relabel_predictions` | the algorithm from the spec; these three rules [OURS] |
+| relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (a Decision for Marc) |
+| null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision, K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
 | time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
 | time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
 | time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
+| signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
 | random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
 | combined null p | the larger of the relabelling (or shift) p and the random-text p; a leg not run is left out | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
-| null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
+| null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version, the real predictions' hash, the observed value, and for the relabelling its map), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
 | null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
 | session closes | memoised per calendar name | `pit.calendar.TradingCalendar.close_utc` | [OURS] (speed; same values) |
@@ -1462,6 +1535,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
 | trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |
 | lock failure other than held | `[ledger_lock_unsupported]` at once (a local disk is needed; NFS `nolock` locks per client) | `search._try_lock` | [OURS] |
+| ledger directory not writable | `[ledger_unwritable]` at once, naming `QUANT_LAB_LEDGER` and `ledger=False` | `search._ledger_io` | [OURS] |
 | interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
 | private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
 | `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |

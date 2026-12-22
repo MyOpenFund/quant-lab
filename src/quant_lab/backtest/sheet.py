@@ -494,7 +494,13 @@ def _enough_draws(v: int) -> int:
     return v
 
 
-Draws = Annotated[int, AfterValidator(_enough_draws)]
+def _no_bool(v: Any) -> Any:
+    if isinstance(v, bool):  # pydantic reads true as 1: a YAML bool is not a count
+        raise PydanticCustomError("int_type", "a count must be a whole number, not {value}", {"value": v})
+    return v
+
+
+Draws = Annotated[int, BeforeValidator(_no_bool), AfterValidator(_enough_draws)]
 
 
 class NullsSpec(_Strict):
@@ -739,6 +745,7 @@ _FIXES = {
     "too_short": "add at least one item",
     "int_parsing": "use a whole number",
     "int_from_float": "use a whole number",
+    "int_type": "use a whole number",
     "string_too_short": "use a non-empty name",
     "null_draws_too_few": f"use at least {NULL_DRAWS_MIN} draws (200 for a confirmatory run), or remove the key",
 }

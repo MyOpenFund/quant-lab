@@ -319,7 +319,8 @@ IC_MIN_NAMES = 3
 
 ALPHA_MATCH_TOL = 1e-10
 """``registered_inference`` refuses an alpha series whose mean is further from the recomputed Dimson alpha than
-this (relative to ``max(1, |alpha|)``) [OURS: rounding only]."""
+this (relative to ``max(1, |alpha|)``), and a one-entity ``signal_link`` series with a value further from the
+recomputed one than this (absolute plus relative) [OURS: rounding only]."""
 
 INFERENCE_MIN_N = 20
 """A registered statistic series with fewer observations gives ``not_enough_data`` (no t, no p) [OURS: as
@@ -926,20 +927,25 @@ def statistic_series(
         meta.update(beta0=float(b[1]), beta1=float(b[2]))
         return StatisticSeries(quantity, "session", _closes(cal, p.sessions[1:]), u, bname, dropped, meta)
     if len(_universe_entities(real)) == 1:
-        x, y, k0, dropped, extra_meta, reason = _one_entity_xy(real, cal)
-        meta = {"one_entity": True, **extra_meta}
-        if reason is None and y.size < INFERENCE_MIN_N:
-            reason = "not_enough_data"
-        if reason is not None:
-            meta["reason"] = reason
-            return StatisticSeries(quantity, "decision", (), np.zeros(0), None, dropped, meta)
-        z = ah_statistic_series(y, x)
-        if np.isnan(z).all():
-            meta["reason"] = "zero_variance"
-            return StatisticSeries(quantity, "decision", (), np.zeros(0), None, dropped, meta)
-        dates = tuple(d.at for d in real.decisions[k0 : k0 + y.size])
-        return StatisticSeries(quantity, "decision", dates, z, None, dropped, meta)
+        return _one_entity_series(real, _one_entity_xy(real, cal))
     return _ic_series(sheet, real, cal)
+
+
+def _one_entity_series(real: BacktestResult, xy) -> StatisticSeries:
+    """The one-entity ``signal_link`` series of ``statistic_series`` from ``_one_entity_xy``'s result ``xy``."""
+    x, y, k0, dropped, extra_meta, reason = xy
+    meta = {"one_entity": True, **extra_meta}
+    if reason is None and y.size < INFERENCE_MIN_N:
+        reason = "not_enough_data"
+    if reason is not None:
+        meta["reason"] = reason
+        return StatisticSeries("signal_link", "decision", (), np.zeros(0), None, dropped, meta)
+    z = ah_statistic_series(y, x)
+    if np.isnan(z).all():
+        meta["reason"] = "zero_variance"
+        return StatisticSeries("signal_link", "decision", (), np.zeros(0), None, dropped, meta)
+    dates = tuple(d.at for d in real.decisions[k0 : k0 + y.size])
+    return StatisticSeries("signal_link", "decision", dates, z, None, dropped, meta)
 
 
 def series_disclosures(series: StatisticSeries) -> tuple[Disclosure, ...]:
@@ -1002,6 +1008,26 @@ def _ah_leg(sheet: StrategySheet, x: np.ndarray, y: np.ndarray, hole: str | None
                       extra, disc)  # fmt: skip
 
 
+def _check_one_entity_series(series: StatisticSeries, expected: StatisticSeries) -> None:
+    """``[bad_option]`` unless ``series`` is the one-entity ``signal_link`` series recomputed from the run."""
+    v, z = np.asarray(series.values, dtype=float), np.asarray(expected.values, dtype=float)
+    if not series.meta.get("one_entity"):
+        what = "it is a series of several entities, the run holds one"
+    elif v.size != z.size:
+        what = f"it has {v.size} values, the recomputed series {z.size}"
+    elif tuple(series.dates) != expected.dates:
+        what = "its dates differ from the recomputed series'"
+    elif not np.allclose(v, z, rtol=ALPHA_MATCH_TOL, atol=ALPHA_MATCH_TOL, equal_nan=True):
+        what = "its values differ from the recomputed series'"
+    else:
+        return
+    raise QuantLabError(
+        "bad_option",
+        f"the signal_link series does not match this one-entity run ({what}): pass the series "
+        "statistic_series gave for the run",
+    )
+
+
 def registered_inference(
     sheet: StrategySheet,
     real: BacktestResult,
@@ -1014,7 +1040,7 @@ def registered_inference(
     - ``excess_return``, ``active_return`` and the multi-entity ``signal_link``: the EWC t of the series' mean
       (``hac_mean``), on ``values - threshold``, referred to t(nu) (``ewc_mean``);
     - ``alpha``: ``ols_hac(y, [1, x, x_lag], lrv="ewc")`` on the strategy's and the benchmark's excess returns
-      (the spec's restricted Dimson form, one lag), t on ``alpha - threshold`` (``dimson_ewc``); ``extra``
+      (the restricted Dimson form, one lag), t on ``alpha - threshold`` (``dimson_ewc``); ``extra``
       ``beta0``, ``beta1``, ``beta_sum``, ``raw_active_mean``; ``benchmark`` defaults to ``real.benchmark``;
     - the one-entity ``signal_link``: ``amihud_hurvich(y, x, se=evaluation.predictive_se)`` with t on
       ``beta_c - threshold`` referred to N(0, 1) (``amihud_hurvich``); ``extra`` ``rho_c``, ``phi``,
@@ -1057,8 +1083,11 @@ def registered_inference(
         reason = None if math.isfinite(se) else "degenerate_lrv"
         return _inference(quantity, direction, threshold, float(r.params[0]), se, r.nu, n, "dimson_ewc", reason,
                           extra)  # fmt: skip
-    if quantity == "signal_link" and series.meta.get("one_entity"):
-        x, y, _, _, _, hole = _one_entity_xy(real, _calendar(real, None))
+    one = series.meta.get("one_entity") or (real is not None and len(_universe_entities(real)) == 1)
+    if quantity == "signal_link" and one:
+        xy = _one_entity_xy(real, _calendar(real, None))
+        _check_one_entity_series(series, _one_entity_series(real, xy))
+        x, y, _, _, _, hole = xy
         return _ah_leg(sheet, x, y, hole, series_disclosures(series))
     v = np.asarray(series.values, dtype=float)
     n = int(v.size)

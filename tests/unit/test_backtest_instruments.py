@@ -1,4 +1,4 @@
-"""Instruments, input refusals and the mark tracker (plan 2b-1, Task 4)."""
+"""Instruments, input refusals and the mark tracker."""
 
 from __future__ import annotations
 
@@ -237,7 +237,7 @@ def test_back_adjusted_series_rewritten_after_split():  # spec §8: a vendor re-
         _check(_rebase_world(30))
 
 
-# ---------------------------------------------------------------- Task 4 review fixes
+# ---------------------------------------------------------------- edge cases
 
 
 def _late_div_delta(w: World) -> float:

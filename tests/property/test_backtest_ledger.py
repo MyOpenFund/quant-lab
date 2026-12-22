@@ -1,4 +1,4 @@
-"""Ledger identity and batch path (plan 2b-1, Task 6)."""
+"""Ledger identity and batch path."""
 
 from __future__ import annotations
 
