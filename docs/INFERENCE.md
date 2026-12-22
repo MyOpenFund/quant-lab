@@ -204,10 +204,13 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
 
 The null leg of a cross-sectional backtest (`run_null`, see [BACKTEST.md](BACKTEST.md#nulls)) reassigns each
 date's real scores across names with a map drawn once per draw and applied afresh at each date: by default a
-global permutation, patched where its image is unscored. The null keeps the scored set and the NaN mask of every
-date, and a receiver keeps its donor, so the donor's score path, while both stay scored; it breaks the link
-between a name and its own scores except where the permutation has a fixed point, as a uniform permutation does.
-The persistence of a receiver's null scores is its donors' persistence, broken at each reassignment. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
+global permutation contracted to each date's scored set (a receiver takes the next scored name along its
+cycle). The null keeps the scored set and the NaN mask of every date and is uniform on its permutations; a
+receiver keeps its donor, so the donor's score path, while both stay scored and no name between them on the cycle
+returns, and the link between a name and its own scores is broken except at fixed points, as under any uniform
+permutation. Measured on a coverage-0.8 world: a receiver scored at two consecutive dates keeps its donor 68 % of the time, 84 %
+when its earlier donor is still scored. The real run keeps every name's own score path, so
+the null's persistence is lower than the real run's wherever the scored set moves. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
 p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
 draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
 the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
@@ -414,7 +417,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 
 | Parameter | Default |
 |---|---|
-| relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation patched where its image is unscored (`RELABEL_MAP`) [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
+| relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation contracted to each date's scored set (`RELABEL_MAP` `first_return`) [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |

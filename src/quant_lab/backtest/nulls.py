@@ -7,10 +7,11 @@ decision; at each decision the scored set ``S_d`` holds the names with a finite 
 score is its donor's real score at ``d`` (expected returns and uncertainties follow the same map). Two maps
 (``RELABEL_MAP``):
 
-- ``permutation`` (the default): a global permutation ``pi_b`` and a second priority ``rho_b`` (the generator's
-  first and second permutations). A scored receiver ``r`` takes ``pi_b(r)`` when it is scored; the remaining
-  receivers, in id order, take the remaining scored donors in ``rho_b`` order. Where every name is scored the
-  map is the uniform permutation ``pi_b``;
+- ``first_return`` (the default): the generator's permutation ``pi_b``, contracted to ``S_d``. A scored receiver
+  ``r``'s donor is its first return ``pi_b^k(r)``, the smallest ``k >= 1`` with ``pi_b^k(r)`` in ``S_d`` (the
+  next scored name along its cycle). The map is uniform on the permutations of ``S_d`` and is ``pi_b`` itself
+  where every name is scored; a receiver keeps its donor while both stay scored and no name between them on the
+  cycle returns;
 - ``circular``: ``pi_b`` read as a circular order; a scored receiver's donor is the next scored name after it
   (the last one's is the first). A single cycle through ``S_d``: no name is its own donor, so, like any
   derangement, the null's mean leans against the observed value (about ``-1 / (|S_d| - 1)`` of it).
@@ -133,9 +134,10 @@ window, fill lag included. Conservative: it removes offsets, never adds one."""
 
 NULL_KINDS = ("relabel", "time_shift", "random_text")
 
-RELABEL_MAP = "permutation"
-"""The relabelling map [OURS] (see the module docstring): ``permutation`` (a global permutation, patched where its
-image is unscored) or ``circular`` (the next scored name in a circular order, a derangement)."""
+RELABEL_MAP = "first_return"
+"""The relabelling map [OURS] (see the module docstring): ``first_return`` (a global permutation contracted to each
+date's scored set) or ``circular`` (the next scored name in a circular order, a derangement). Checkpoint heads bind
+it (an earlier revision, ``permutation``, patched unscored images by a second priority)."""
 
 NULL_LEVEL = 0.05
 """The level the null leg is read at (the decision rule's null p < 0.05): ``null_p_floor_above_level`` is
@@ -143,12 +145,14 @@ disclosed when the null cannot reach below it."""
 
 
 def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
-    """The smallest p a relabelling null can give [OURS]: ``1 / (1 + min(draws, K))`` with ``K`` the distinct maps
-    on ``n`` scored names, ``n!`` permutations (``permutation``) or ``(n - 1)!`` circular orders (``circular``):
-    at most ``K`` distinct null values to exceed. ``mode`` defaults to ``RELABEL_MAP``."""
-    m = n_names if (mode or RELABEL_MAP) == "permutation" else n_names - 1
+    """An approximate floor of the relabelling null's p [OURS]: ``1 / K + 1 / (1 + draws)``, with ``n`` the median
+    scored names per decision and ``K`` the maps of one decision's scored set, ``n!`` (``first_return``) or
+    ``(n - 1)!`` (``circular``). ``1 / (1 + draws)`` is the Monte Carlo floor; ``1 / K`` is the chance that a draw
+    repeats the map of the most extreme one, so draws tie in clusters when ``K`` is small. ``mode`` defaults to
+    ``RELABEL_MAP``."""
+    m = n_names if (mode or RELABEL_MAP) == "first_return" else n_names - 1
     k = math.factorial(m) if 0 <= m <= 20 else math.inf
-    return 1.0 / (1.0 + min(draws, k))
+    return 1.0 / k + 1.0 / (1.0 + draws)
 
 
 _TAIL = {"greater": "positive", "less": "negative", "two_sided": "abs"}
@@ -162,18 +166,19 @@ def relabel_step(
     scored: frozenset, rank: Mapping[str, int], image: Mapping[str, str] | None = None
 ) -> dict[str, str]:
     """One decision's donor map (receiver -> donor; see the module docstring). With ``image`` (the draw's global
-    permutation, receiver -> donor), the ``permutation`` map: a receiver keeps its image when it is scored, the
-    others, in id order, take the remaining scored names in ``rank`` order (the second priority). Without, the
-    ``circular`` map: the names of ``scored`` in ``rank`` order, each taking the next one's score."""
+    permutation, receiver -> donor), the ``first_return`` map: each scored receiver's first return along its
+    cycle (``rank`` unused). Without, the ``circular`` map: the names of ``scored`` in ``rank`` order, each taking
+    the next one's score."""
     if image is None:
         order = sorted(scored, key=rank.__getitem__)
         m = len(order)
         return {order[i]: order[(i + 1) % m] for i in range(m)}
-    out = {r: image[r] for r in scored if image[r] in scored}
-    used = set(out.values())
-    rest = sorted(r for r in scored if r not in out)
-    free = sorted((d for d in scored if d not in used), key=rank.__getitem__)
-    out.update(zip(rest, free, strict=True))
+    out = {}
+    for r in scored:
+        d = image[r]
+        while d not in scored:  # ends: r is on its own cycle
+            d = image[d]
+        out[r] = d
     return out
 
 
@@ -185,11 +190,9 @@ def _scored_names(predictions: Mapping[int, Prediction]) -> list[str]:
     return sorted({e for p in predictions.values() for e, v in p.scores.items() if _finite(v)})
 
 
-def _orders(n: int, seed: int, draw: int) -> tuple[np.ndarray, np.ndarray]:
-    """The draw's global permutation (index ``i`` -> ``perm[i]``; read as a circular order by ``circular``) and
-    its second priority (indices by priority)."""
-    rng = np.random.default_rng([seed, RELABEL_STREAM, draw])
-    return rng.permutation(n), rng.permutation(n)
+def _orders(n: int, seed: int, draw: int) -> np.ndarray:
+    """The draw's global permutation (index ``i`` -> ``perm[i]``; read as a circular order by ``circular``)."""
+    return np.random.default_rng([seed, RELABEL_STREAM, draw]).permutation(n)
 
 
 def _skipped(res: BacktestResult) -> dict[int, str | None]:
@@ -202,12 +205,11 @@ def _donor_maps(
 ):  # fmt: skip
     """Yield ``(decision, scored set, donor map)`` in decision order; a skipped decision yields ``None``.
     ``mode`` is the map (default ``RELABEL_MAP``)."""
-    perm, prio = _orders(len(names), seed, draw)
+    perm = _orders(len(names), seed, draw)
     if (mode or RELABEL_MAP) == "circular":
         rank, image = {names[j]: i for i, j in enumerate(perm.tolist())}, None
     else:
-        rank = {names[j]: i for i, j in enumerate(prio.tolist())}
-        image = {names[i]: names[j] for i, j in enumerate(perm.tolist())}
+        rank, image = {}, {names[i]: names[j] for i, j in enumerate(perm.tolist())}
     for d in sorted(predictions):
         if skipped.get(d):
             yield d, None, None
@@ -544,7 +546,11 @@ class NullReport:
     Carlo SE (``None`` for the time shift's enumeration); ``p_gross`` the same on gross returns. ``reruns`` says
     whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``.
     ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
-    ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets)."""
+    ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets).
+
+    On net returns the p of a rerun quantity is not to be trusted until a ruling: the null's reassignments add
+    turnover, so its draws pay more costs than the real run and the net p is anti-conservative (disclosed as
+    ``null_net_anticonservative`` when the mean null turnover is above the real one; ``p_gross`` beside it)."""
 
     kind: Literal["relabel", "time_shift", "random_text"]
     status: Literal["done", "not_run", "refused", "not_enough_data"]
@@ -599,7 +605,7 @@ class _Payload:
     ic: list | None  # the signal-link path's precomputed decisions
     ic_arrays: tuple | None = None  # the signal-link path's score matrix, scored masks and skip flags
     ic_index: dict | None = None  # row -> (instant, name indices, centred return ranks, their square sum)
-    relabel_map: str = "permutation"  # RELABEL_MAP when built (a spawned worker reads no global)
+    relabel_map: str = "first_return"  # RELABEL_MAP when built (a spawned worker reads no global)
     kind: str = "relabel"
     universes: dict[int, tuple] | None = None
     span: tuple[int, int] | None = None
@@ -725,12 +731,10 @@ def _ic_arrays(real: BacktestResult) -> tuple:
     return S, np.isfinite(S), skip, {d: k for k, d in enumerate(order)}, col
 
 
-def _donor_arrays(
-    mask: np.ndarray, skip: np.ndarray, perms: np.ndarray, prios: np.ndarray, mode: str | None = None
-):
-    """``_donor_maps`` on name indices for several draws at once (rows of ``perms`` and ``prios``: the draws'
-    ``_orders``; names sorted, so index order is id order): yields ``(row, donor)`` per decision not skipped,
-    ``donor[b, r]`` the donor of scored receiver ``r`` in draw ``b`` (-1 for an unscored name)."""
+def _donor_arrays(mask: np.ndarray, skip: np.ndarray, perms: np.ndarray, mode: str | None = None):
+    """``_donor_maps`` on name indices for several draws at once (rows of ``perms``: the draws' ``_orders``; names
+    sorted, so index order is id order): yields ``(row, donor)`` per decision not skipped, ``donor[b, r]`` the
+    donor of scored receiver ``r`` in draw ``b`` (-1 for an unscored name)."""
     B, n = perms.shape
     rows = np.arange(B)[:, None]
     circular = (mode or RELABEL_MAP) == "circular"
@@ -751,17 +755,15 @@ def _donor_arrays(
                 donor[rows, ordered] = np.roll(ordered, -1, axis=1)
             yield k, donor
             continue
-        ok = m[None, :] & m[perms]  # a scored receiver whose image is scored keeps it
-        donor[ok] = perms[ok]
-        need = m[None, :] & ~ok
-        if need.any():
-            used = np.zeros((B, n), dtype=bool)
-            ob, orr = np.nonzero(ok)
-            used[ob, perms[ob, orr]] = True
-            free = np.take_along_axis(m[None, :] & ~used, prios, axis=1)  # free, in priority order
-            first = np.take_along_axis(prios, np.argsort(~free, axis=1, kind="stable"), axis=1)
-            nb, nr = np.nonzero(need)
-            donor[nb, nr] = first[nb, (np.cumsum(need, axis=1) - 1)[nb, nr]]
+        cols = np.flatnonzero(m)
+        if cols.size:
+            d = perms[:, cols].copy()  # each scored receiver's image, then followed along the cycle
+            open_ = ~m[d]
+            while open_.any():  # ends: every receiver is on its own cycle
+                bi, ci = np.nonzero(open_)
+                d[bi, ci] = perms[bi, d[bi, ci]]
+                open_[bi, ci] = ~m[d[bi, ci]]
+            donor[:, cols] = d
         yield k, donor
 
 
@@ -833,12 +835,10 @@ def _ic_draws(pl: _Payload, bs: list[int]) -> list[tuple[float, float]]:
 
     S, mask, skip = pl.ic_arrays
     n = len(pl.names)
-    orders = [_orders(n, pl.seed, b) for b in bs]
-    perms = np.array([o[0] for o in orders], dtype=np.intp).reshape(len(bs), n)
-    prios = np.array([o[1] for o in orders], dtype=np.intp).reshape(len(bs), n)
+    perms = np.array([_orders(n, pl.seed, b) for b in bs], dtype=np.intp).reshape(len(bs), n)
     idx = pl.ic_index
     vals: dict[int, np.ndarray] = {}
-    for k, donor in _donor_arrays(mask, skip, perms, prios, pl.relabel_map):
+    for k, donor in _donor_arrays(mask, skip, perms, pl.relabel_map):
         item = idx.get(k)
         if item is None:
             continue
@@ -999,6 +999,22 @@ _DRAW_KEYS = frozenset(f.name for f in fields(NullDraw)) | {"schema"}
 _LABELS = {"relabel": "relabel:{}", "time_shift": "offset:{}", "random_text": "random-text:{}"}
 
 
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v: Any, none: bool = False) -> bool:
+    return (v is None and none) or (isinstance(v, int | float) and not isinstance(v, bool))
+
+
+def _typed(x: Mapping[str, Any]) -> bool:
+    """A draw line's types: ``draw`` and ``skipped_differ`` integers, ``label`` a string, ``same_as_real`` a
+    boolean, the statistics numbers or null (NaN is written as null)."""
+    return (_is_int(x["draw"]) and _is_int(x["skipped_differ"]) and isinstance(x["label"], str)
+            and isinstance(x["same_as_real"], bool) and _is_num(x["seconds"])
+            and all(_is_num(x[k], none=True) for k in ("statistic", "estimate", "statistic_gross", "turnover")))  # fmt: skip
+
+
 def _bad_checkpoint(path: Path, why: str) -> QuantLabError:
     return QuantLabError("bad_checkpoint", f"the checkpoint {path.name!r} {why}: remove it")
 
@@ -1032,7 +1048,12 @@ def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
             x = json.loads(ln)
         except json.JSONDecodeError:  # a line cut by a kill: that draw reruns
             continue
-        if not isinstance(x, dict) or set(x) != _DRAW_KEYS or x["schema"] != NULL_DRAW_SCHEMA:
+        if (
+            not isinstance(x, dict)
+            or set(x) != _DRAW_KEYS
+            or x["schema"] != NULL_DRAW_SCHEMA
+            or not _typed(x)
+        ):
             raise _bad_checkpoint(path, f"line {n} is not a null draw")
         if x["label"] != _LABELS[kind].format(x["draw"]):
             raise _bad_checkpoint(path, f"line {n} labels draw {x['draw']} {x['label']!r}")
@@ -1188,11 +1209,11 @@ def run_null(
                                       f"{RELABEL_MIN_SCORED} scored names: the relabelling is the identity there",
                                       degenerate))  # fmt: skip
     if kind == "relabel":
-        floor = null_p_floor(len(_scored_names(real.predictions)), draws)
+        floor = null_p_floor(int(np.median(sizes)), draws)
         if floor >= NULL_LEVEL:
             disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is "
-                                          f"{floor:.3g} (at most {draws} draws over the distinct maps of the "
-                                          f"scored names), not below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
+                                          f"about {floor:.3g} ({draws} draws, a median of {int(np.median(sizes))} "
+                                          f"scored names a decision), not below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
     if strategy:
         disclosures.append(Disclosure("null_gross_from_net", "the null's gross statistic adds each session's costs "
                                       "back to the net run's return; it is not a zero-cost rerun (sizing on the "
@@ -1255,11 +1276,17 @@ def run_null(
             disc.append(Disclosure("shift_too_few_finite", f"only {n_used} offset(s) gave a t: fewer than "
                                    f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
+        null_turn = float(np.mean(turns)) if turns else None
+        if null_turn is not None and real_turnover is not None and null_turn > real_turnover:
+            disc.append(Disclosure("null_net_anticonservative", f"the null runs turn over {null_turn:.3f} a decision "
+                                   f"(one-way) against {real_turnover:.3f} for the real run: on net returns the "
+                                   "null pays more costs than the real run, so its net p is anti-conservative and "
+                                   "not to be trusted until a ruling (gross p beside it)"))  # fmt: skip
         n_draws = len(keys) if kind == "time_shift" else draws
         se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(
             kind, status, n_draws, n_used, n_nan, observed, observed_gross, p, p_gross, se, tail, real_turnover,
-            float(np.mean(turns)) if turns else None, n_independent, time.perf_counter() - t0, used_workers, reruns,
+            null_turn, n_independent, time.perf_counter() - t0, used_workers, reruns,
             tuple(disc), detail, details,
         )  # fmt: skip
 

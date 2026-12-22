@@ -144,7 +144,7 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
 - **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `null_p_floor`,
   `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
-  reassigns each date's real scores (a global permutation, patched where its image is unscored; or a circular
+  reassigns each date's real scores (a global permutation contracted to each date's scored set; or a circular
   order, `RELABEL_MAP`), replacing the specification's stateful donor map, which drifts toward the identity; the statistic is the registered HAR t,
   gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
   `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun

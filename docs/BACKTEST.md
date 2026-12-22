@@ -539,16 +539,27 @@ real score at some decision. At each decision the scored set S_d holds the names
 receiver's null score is its donor's real score at d (expected returns and uncertainties follow the same map;
 `meta` is kept). `RELABEL_MAP` picks the map:
 
-- **`permutation`** (the default): the generator's first permutation π_b and second permutation ρ_b. A scored
-  receiver r takes π_b(r) when π_b(r) is scored; the remaining scored receivers, in id order, take the remaining
-  scored donors in ρ_b order. Where every name is scored, the map is the uniform permutation π_b, fixed points
-  included (one name on average is its own donor, as under any uniform permutation);
+- **`first_return`** (the default): the generator's permutation π_b contracted to S_d. A scored receiver r's
+  donor is its first return π_b^k(r), the smallest k ≥ 1 with π_b^k(r) in S_d: the next scored name along its
+  cycle. The map is uniform on the permutations of S_d (one name on average is its own donor, as under any
+  uniform permutation) and is π_b itself where every name is scored;
 - **`circular`**: π_b read as a circular order, a scored receiver's donor the next scored name after it. A single
   cycle through S_d, so no name is its own donor; like any derangement, its mean leans against the observed
   value (the expected null IC is about −1/(|S_d| − 1) of the observed one).
 
 Each decision's map is a bijection of S_d onto itself, so its null scores are a permutation of its real scores
-with the real NaN mask (a property test). Under `permutation` a receiver keeps its donor while both stay scored.
+with the real NaN mask (a property test). Under `first_return` a receiver keeps its donor while both stay scored
+and no name between them on the cycle returns; a receiver whose image leaves takes the next scored name of the
+cycle and keeps it while both stay scored. Measured persistence on a coverage-0.8 calibration world (30 names, 5
+years, 20 draws): a receiver scored at two consecutive decisions keeps its donor 68 % of the time (`circular`
+67 %), 84 % when its earlier donor is still scored (`circular` 83 %); the real run keeps every name's own score
+path (100 %).
+
+An earlier revision (`permutation`) took π_b(r) where it was scored and matched the remaining receivers, in id
+order, to the remaining donors by a second priority. It passed the IC calibration (below) but reassigned the
+patched receivers at almost every decision on a world whose NaNs move every date, which lowers persistence and
+raises the null's turnover on the net path (0.63 one-way a decision against 0.41 for the real run). Checkpoint
+heads bind the map's name, so a checkpoint of that revision is refused.
 
 **Why not the specification's map** [OURS, a Decision for Marc; the first implementation followed it]. The specification's map is stateful: a donor map
 kept across decisions, where each receiver without a donor takes the free donor of highest priority. That map
@@ -624,7 +635,8 @@ beside it. The observed value is `registered_inference` on the real run's statis
   double the reruns; sizing differs by the costs' path dependence (`null_gross_from_net`). `p_gross` compares
   the gross observed t with the gross draws; the real and the mean null turnovers (one-way, per decision) are
   reported beside them. Reassignments add turnover under the null, which makes it anti-conservative on net
-  returns.
+  returns: when the mean null turnover is above the real one, the report discloses
+  `null_net_anticonservative` with both turnovers, and the net p is not to be trusted until a ruling.
 - A null run whose skipped decisions differ from the real run's (equity depleted on another path) is counted
   per draw (`skipped_differ`) and disclosed (`null_skips_differ`), never refused.
 - `p` is the empirical p (Phipson and Smyth) of the observed t against the draws, in the registered direction's
@@ -649,10 +661,13 @@ beside it. The observed value is `registered_inference` on the real run's statis
   rerun on the same head reuses its draws. A torn last line (a write cut by a kill) is cut off and its draw
   reruns. For every kind, an unreadable or other head, a draw line without every field, and a label that is not
   its draw's (`relabel:<b>`, `offset:<o>`, `random-text:<b>`) are `[bad_checkpoint]`.
-- **Tiny universes.** With n names there are at most n! permutations ((n − 1)! circular orders), so at most that
-  many distinct null values: the smallest p is `null_p_floor(n, draws)` = 1 / (1 + min(draws, n!)) [OURS], and
-  `null_p_floor_above_level` is disclosed when it is not below `NULL_LEVEL` (0.05): three names or fewer (four
-  under `circular`), or fewer than 20 draws.
+- **Tiny universes.** With n names scored at a decision (the median over decisions) there are n! maps of that
+  set ((n − 1)! circular orders). `null_p_floor(n, draws)` = 1/K + 1/(1 + draws) [OURS] approximates the smallest
+  p reachable: 1/(1 + draws) is the Monte Carlo floor, and 1/K is the chance that a draw repeats the most extreme
+  map, so on small sets the draws tie in clusters. `null_p_floor_above_level` is disclosed when it is not below
+  `NULL_LEVEL` (0.05): three names or fewer (four under `circular`; four names at 199 draws give 0.0467), or
+  fewer than 20 draws. It is an approximation, not a bound: the scored set changes across decisions, which adds
+  distinct null values.
 
 **The random-text leg** (the specification's random-text null) tests whether the text carries the signal: the predictions are recomputed
 with the text replaced by noise, as phase 1's random-text null does (`random_text_lookups`). It applies when the
@@ -734,30 +749,37 @@ per-entity component (AR 0.95 noise around it), a members universe with 10 % chu
 With 199 draws, p < 0.05 means at most 8 draws at least as extreme, so an exact null rejects 9/200 = 4.5 %: the
 size band is 4.5 % ± 2 Monte Carlo SE for the number of worlds ([3.19 %, 5.81 %] at 1,000), a correction of the
 plan's band centred at 5 %, not a widening. A null that shares part of the real assignment follows the observed
-t, so the tests also regress the mean null t on the observed t across worlds (|slope| < 0.04, or within 2 SE of
-0). Measured (2026-12-22, seed 20261222, 2 processes):
+t, so the tests also regress the mean null t on the observed t across worlds: |slope| ≤ max(3 SE, 0.01) (3 SE
+for a false alarm near 0.3 %, the floor so that a slope too small to matter does not fail a precise estimate; the
+smoke checks |slope| ≤ 0.15). Measured (2026-12-22, seed 20261222, 2 processes):
 
-| test | `permutation` (default) | `circular` | the specification's stateful map | bound |
-|---|---|---|---|---|
-| IC size, 1,000 worlds (30 names, 5 years weekly) | 4.30 % | 4.60 % | 3.5 % | [3.19 %, 5.81 %] |
-| slope of the mean null t on the observed t | −0.0045 (SE 0.0024) | −0.0466 (SE 0.0023) | +0.119 | < 0.04 or within 2 SE |
-| power, coverage 0.99, planted IC about 0.05, 200 worlds | 94.0 % | 95.5 % | 46 % (review) | ≥ 80 % |
-| power, coverage 0.8, planted IC about 0.05, 60 worlds | 95.0 % | 93.3 % | 88.3 % | > 70 % |
-| smoke size, 120 worlds (20 names, 3 years) | 2.5 % | 3.3 % | 1.7 % | [1 %, 11 %] |
+| test | `first_return` (default) | `permutation` (earlier revision) | `circular` | the specification's stateful map | bound |
+|---|---|---|---|---|---|
+| IC size, 1,000 worlds (30 names, 5 years weekly) | 4.00 % | 4.30 % | 4.60 % | 3.5 % | [3.19 %, 5.81 %] |
+| slope of the mean null t on the observed t | −0.0019 (SE 0.0023) | −0.0045 (SE 0.0024) | −0.0466 (SE 0.0023) | +0.119 | ≤ max(3 SE, 0.01) |
+| power, coverage 0.99, planted IC about 0.05, 200 worlds | 95.0 % | 94.0 % | 95.5 % | 46 % (review) | ≥ 80 % |
+| power, coverage 0.8, planted IC about 0.05, 60 worlds | 91.7 % | 95.0 % | 93.3 % | 88.3 % | > 70 % |
+| smoke size, 120 worlds (20 names, 3 years); slope | 2.5 %; −0.0000 (SE 0.0074) | 2.5 % | 3.3 % | 1.7 % | [1 %, 11 %] |
 
 The circular order fails the slope: a derangement's mean leans against the observed value (−1/(|S_d| − 1), about
 −0.04 with 24 scored names), so it is not the default. The per-date shuffle did not separate from the first map
 on these worlds (4.8 %, measured once with the stateful map): the studentised statistic and the small persistent
 part (a mean of sd 0.002 a period against a cross-sectional dispersion near 0.03) leave too little to show; the
-world is not changed to force it (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome).
+world is not changed to force it (`SHUFFLE_INDISTINGUISHABLE` in the test records the outcome). So this world
+cannot detect a loss of persistence: with `SHUFFLE_INDISTINGUISHABLE` True, a null that kept no persistence at
+all would pass the IC size here too, and the IC size says nothing on persistence; the persistence tests and the
+measured shares above are the evidence for it.
 
-**Net excess return, 400 worlds** (10 bp, quantile 5 long-short, `permutation`; band [2.8 %, 7.2 %] as planned):
+**Net excess return, 400 worlds** (10 bp, quantile 5 long-short; band [2.42 %, 6.58 %], the recentred 4.5 % ± 2 MC
+SE; the plan's [2.8 %, 7.2 %] centred at 5 %). `first_return`: not measured yet (running). The earlier `permutation` revision:
 the registered (`greater`) tail rejects **14.75 %** (MC SE 1.8 %), far outside the band; the `less` tail 0.5 %,
 two-sided 0.5 %, every world tested. On gross returns the same draws reject 3.25 % (`greater`), 6.75 % (`less`)
 and 6.25 % (two-sided). The null's reassignments add turnover (0.631 one-way per decision against 0.408 for the
 real run; the mean null net t is −2.08 against −1.44 observed), so on net returns the null is anti-conservative,
 as the specification expects. The test is kept as a strict expected failure; comparing on gross returns with net
-beside it (the planned fallback) waits for a ruling, and nothing switches silently.
+beside it (the planned fallback) waits for a ruling, and nothing switches silently. Under the null the gross
+rates are asymmetric (`permutation`: 6.75 % in the `less` tail, 3.25 % in `greater`): the gross statistic of the
+null's own path is not centred where the real run's is, which weakens falling back to gross as it stands.
 
 **Time-shift calibration** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222,
 measured 2026-12-22). The one-entity worlds are Stambaugh's (`tests/predictive_world.py`): T returns after T + 1
@@ -1058,8 +1080,8 @@ used by the backtest commands.
 | benchmark stale sessions in the statistic | merged into the catch-up session, the strategy's return compounded over the same sessions; trailing ones dropped | `inference._benchmark_pairs` | [OURS] |
 | booked entity returns | first-release growths placed as the attribution curve places them, whether held or not; no delisting return | `inference.booked_entity_returns` | first release from the spec; held or not [OURS] |
 | null statistic | the registered HAR t; the raw estimate stored per draw | `nulls.NULL_STATISTIC` | [OURS] |
-| relabelling donor map | stateless; `permutation` (default): a global permutation where its image is scored, the rest matched in id order to the remaining donors by a second priority; `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (a Decision for Marc) |
-| null p floor | `1 / (1 + min(draws, K))`, K = n! (`permutation`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
+| relabelling donor map | stateless; `first_return` (default): a global permutation contracted to each date's scored set (a receiver's next scored name along its cycle); `circular`: the next scored name in a circular order; a skipped real decision replays `Prediction({})` | `nulls.RELABEL_MAP`, `nulls.relabel_step`, `nulls.relabel_predictions` | [OURS], replacing the spec's stateful map, which drifts toward the identity (a Decision for Marc) |
+| null p floor | `1/K + 1/(1 + draws)`, n the median scored names a decision, K = n! (`first_return`) or (n − 1)! (`circular`), disclosed (`null_p_floor_above_level`) when not below 0.05 | `nulls.null_p_floor`, `nulls.NULL_LEVEL` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
 | time-shift gap | lookback + horizon + 20 sessions, over the median sessions between decisions, rounded up, at least 1 decision, plus 1 decision period (the statistic's own return window, fill lag included) | `nulls.TIME_SHIFT_MARGIN_SESSIONS`, `nulls.TIME_SHIFT_EXTRA_PERIODS`, `nulls.shift_gap` | the 20 sessions and the rounding from the spec; the median and the extra period [OURS] |
 | time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |

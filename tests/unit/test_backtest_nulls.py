@@ -45,7 +45,7 @@ def _finite(s: dict) -> dict:
 
 
 NAMES = list("ABCDEF")
-MODES = ("permutation", "circular")
+MODES = ("first_return", "circular")
 
 
 @st.composite
@@ -79,7 +79,7 @@ def test_relabel_is_a_bijection_of_real_scores(path, draw):
         assert set(out) == set(path)
         _check_bijection(path, out)
     assert relabel_predictions(real, draw=draw, seed=1) == nulls._relabel(
-        real.predictions, nulls._skipped(real), names, 1, draw, "permutation"
+        real.predictions, nulls._skipped(real), names, 1, draw, "first_return"
     )
 
 
@@ -102,13 +102,9 @@ def test_donor_arrays_equal_the_donor_map(path, draw, skipped):
     if not names:
         return
     _s, mask, skip, row, _col = nulls._ic_arrays(real)
-    orders = [nulls._orders(len(names), 1, b) for b in (draw + 7, draw, draw + 3)]
-    perms = np.array([o[0] for o in orders])
-    prios = np.array([o[1] for o in orders])
+    perms = np.array([nulls._orders(len(names), 1, b) for b in (draw + 7, draw, draw + 3)])
     for mode in MODES:
-        arrays = {
-            k: d[1].copy() for k, d in nulls._donor_arrays(mask, skip, perms, prios, mode)
-        }  # in a batch
+        arrays = {k: d[1].copy() for k, d in nulls._donor_arrays(mask, skip, perms, mode)}  # in a batch
         maps = {d: m for d, sc, m in nulls._donor_maps(real.predictions, nulls._skipped(real), names, 1, draw, mode)
                 if sc is not None}  # fmt: skip
         assert {row[d] for d in maps} == set(arrays)
@@ -124,20 +120,25 @@ def test_relabel_return_case_three_names():  # a name that leaves the scored set
     back = relabel_step(frozenset("ABC"), rank)  # B returns: the map is the full cycle again, B not its own
     assert back == {"A": "B", "B": "C", "C": "A"} and len(set(back.values())) == 3
     image = {"A": "B", "B": "A", "C": "C"}
-    assert relabel_step(frozenset("AC"), rank, image) == {"C": "C", "A": "A"}  # A's image unscored
+    assert relabel_step(frozenset("AC"), rank, image) == {
+        "C": "C",
+        "A": "A",
+    }  # A's image unscored, (A B) its cycle
     back = relabel_step(frozenset("ABC"), rank, image)  # B returns: the global permutation again
     assert back == image and len(set(back.values())) == 3
 
 
-def test_relabel_step_permutation():
-    image = {"A": "C", "B": "A", "C": "B", "D": "D"}  # the draw's global permutation
-    rank = {"A": 1, "B": 3, "C": 0, "D": 2}  # the second priority: C, A, D, B
+def test_relabel_step_first_return():
+    image = {"A": "C", "C": "B", "B": "D", "D": "A"}  # the draw's global permutation: one cycle A C B D
+    rank = {}
     assert relabel_step(frozenset("ABCD"), rank, image) == image  # every name scored: the permutation itself
-    # C unscored: B keeps A and D keeps D; A (image C unscored) takes the one free donor, B
-    assert relabel_step(frozenset("ABD"), rank, image) == {"B": "A", "D": "D", "A": "B"}
-    out = relabel_step(frozenset("AB"), rank, image)  # B keeps A; A takes the one free donor, B
-    assert out == {"B": "A", "A": "B"}
+    # C unscored: A's first return along the cycle is B (A -> C -> B); the others keep their images
+    assert relabel_step(frozenset("ABD"), rank, image) == {"A": "B", "B": "D", "D": "A"}
+    assert relabel_step(frozenset("AD"), rank, image) == {"A": "D", "D": "A"}
+    assert relabel_step(frozenset("A"), rank, image) == {"A": "A"}  # alone in its cycle: its own donor
     assert relabel_step(frozenset(), rank, image) == {}
+    two = {"A": "B", "B": "A", "C": "C"}  # two cycles: (A B) and (C)
+    assert relabel_step(frozenset("AC"), rank, two) == {"A": "A", "C": "C"}
 
 
 def test_relabel_step_circular_order():
@@ -173,7 +174,7 @@ def test_donor_persists_while_nothing_between_changes(monkeypatch):
     monkeypatch.setattr(nulls, "RELABEL_MAP", "circular")
     path = _random_path(40, NAMES, 0.8, 3)
     m = _donors(path, relabel_predictions(_fake(path), draw=4, seed=2))
-    perm, _ = nulls._orders(len(NAMES), 2, 4)
+    perm = nulls._orders(len(NAMES), 2, 4)
     order = [sorted(NAMES)[j] for j in perm]
     kept = changes = 0
     for d in range(1, 40):
@@ -219,31 +220,67 @@ def test_a_name_back_from_a_one_date_gap_is_not_its_own_donor(monkeypatch, mode)
     assert own == 0 if mode == "circular" else 0 < own < 40
 
 
-def test_permutation_self_donor_share_at_high_coverage():
-    """At coverage 0.99, the share of names their own donor at the last decision stays at a uniform
-    permutation's (one name on average): at most 2/n averaged over draws (the stateful map reached 97 %)."""
+def test_first_return_self_donor_share_at_high_coverage():
+    """At coverage 0.99 the number of names their own donor at the last decision is a uniform permutation's (one
+    on average, a share of about 1/|S|; the stateful map reached 97 %)."""
     names = [f"N{i:02d}" for i in range(30)]
     path = _random_path(200, names, 0.99, 5)
-    shares = []
-    for b in range(40):
+    counts = []
+    for b in range(200):
         last = _donors(path, relabel_predictions(_fake(path), b, 3))[199]
-        shares.append(sum(1 for r, dn in last.items() if r == dn) / len(last))
-    assert np.mean(shares) <= 2 / len(names)
+        counts.append(sum(1 for r, dn in last.items() if r == dn))
+    assert abs(np.mean(counts) - 1.0) < 0.25  # 200 draws: the mean of a Poisson(1) count within 3.5 SE
+    assert np.mean(counts) / len(path[199]) <= 2 / len(names)
 
 
-def test_permutation_donor_is_the_image_while_both_scored():
+def test_first_return_is_uniform_on_the_scored_set():
+    """The map induced on a scored set is a uniform permutation of it: on 3 of 5 names, the 6 maps appear about
+    equally often."""
+    from collections import Counter
+
+    path = {0: {"A": 1.0, "C": 2.0, "E": 3.0, "B": math.nan, "D": math.nan}}
+    seen = Counter(
+        tuple(sorted(_donors(path, relabel_predictions(_fake(path), b, 4))[0].items())) for b in range(1200)
+    )
+    assert len(seen) == 6 and all(150 <= c <= 250 for c in seen.values())
+
+
+def _first_return(image, r, scored):
+    d = image[r]
+    while d not in scored:
+        d = image[d]
+    return d
+
+
+def test_first_return_donor_while_both_scored():
+    """A receiver's donor is its first return along its cycle of the global permutation: its image while that
+    is scored, else the next scored name of the cycle."""
     path = _random_path(40, NAMES, 0.8, 3)
-    perm, _ = nulls._orders(len(NAMES), 2, 4)
     names = sorted(NAMES)
-    image = {names[i]: names[j] for i, j in enumerate(perm)}
+    image = {names[i]: names[j] for i, j in enumerate(nulls._orders(len(NAMES), 2, 4))}
     m = _donors(path, relabel_predictions(_fake(path), draw=4, seed=2))
-    hits = 0
     for d in range(40):
         for r in path[d]:
-            if image[r] in path[d]:
-                assert m[d][r] == image[r]
-                hits += 1
-    assert hits > 0
+            assert m[d][r] == _first_return(image, r, set(path[d]))
+
+
+def test_patched_receiver_keeps_its_contracted_donor():
+    """A name whose image exits keeps the contracted donor (the image's image) at every decision while both stay
+    scored, and takes its image back when it returns."""
+    names = sorted(NAMES)
+    for b in range(50):
+        image = {names[i]: names[j] for i, j in enumerate(nulls._orders(len(names), 1, b))}
+        r = "A"
+        gone = image[r]
+        nxt = image[gone]
+        if gone == r or nxt == r:
+            continue
+        path = {d: {e: float(10 * d + i) for i, e in enumerate(names) if not (1 <= d <= 4 and e == gone)}
+                for d in range(6)}  # fmt: skip
+        m = _donors(path, relabel_predictions(_fake(path), b, 1))
+        assert [m[d][r] for d in range(6)] == [gone, nxt, nxt, nxt, nxt, gone]
+        return
+    raise AssertionError("no draw with a three-name path from A")
 
 
 def test_relabel_first_map_is_a_drawn_permutation():
@@ -323,7 +360,7 @@ def test_identity_draw_reproduces_the_real_statistic(monkeypatch, ic_world, exce
             s = frozenset(e for e, v in predictions[d].scores.items() if math.isfinite(v))
             yield d, s, {e: e for e in s}
 
-    def identity_arrays(mask, skip, perms, prios, mode=None):
+    def identity_arrays(mask, skip, perms, mode=None):
         for k in range(mask.shape[0]):
             if not skip[k]:
                 yield k, np.tile(np.arange(mask.shape[1]), (perms.shape[0], 1))
@@ -708,7 +745,9 @@ def test_checkpoint_bound_to_each_header_key(tmp_path, ic_world):
     assert {"sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic"} <= set(
         head
     )
-    for key in ("sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic"):
+    assert head["map"] == "first_return"
+    for key in ("sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic", "map",
+                "model_code_version"):  # fmt: skip
         bad = dict(head, **{key: "x"})
         ck.write_text("\n".join([json.dumps(bad), *good[1:]]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
@@ -747,7 +786,9 @@ def test_checkpoint_lines_checked(tmp_path, ic_world):
         == (full.draws_detail[:3])
     )
     x = json.loads(good[2])
-    for bad in (dict(x, label="relabel:99"), {k: v for k, v in x.items() if k != "turnover"}):
+    typed = (dict(x, draw="2"), dict(x, draw=True), dict(x, statistic="1.0"), dict(x, turnover=[0.1]),
+             dict(x, skipped_differ=0.5), dict(x, same_as_real=1), dict(x, label=2))  # fmt: skip
+    for bad in (dict(x, label="relabel:99"), {k: v for k, v in x.items() if k != "turnover"}, *typed):
         ck.write_text("\n".join([good[0], good[1], json.dumps(bad)]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
             run_null(w.sheet, w.catalog, real, kind="relabel", draws=5, checkpoint=ck)
@@ -762,13 +803,38 @@ def test_checkpoint_lines_checked(tmp_path, ic_world):
 def test_p_floor_disclosed_on_tiny_universes():
     from quant_lab.backtest import NULL_LEVEL, null_p_floor
 
-    assert null_p_floor(3, 199) == pytest.approx(1 / 7) and null_p_floor(4, 199) == pytest.approx(1 / 25)
-    assert null_p_floor(4, 199, "circular") == pytest.approx(1 / 7)
-    assert null_p_floor(5, 199, "circular") == pytest.approx(1 / 25)
-    assert null_p_floor(30, 19) == pytest.approx(0.05) and null_p_floor(30, 199) == pytest.approx(1 / 200)
+    assert null_p_floor(4, 199) < NULL_LEVEL <= null_p_floor(3, 199)
     s, cat, real = _skip_world()  # two names: two permutations
     rep = run_null(s, cat, real, kind="relabel", draws=20)
     assert "null_p_floor_above_level" in {x.code for x in rep.disclosures} and NULL_LEVEL == 0.05
     w = no_effect_world(10, 1, seed=11)
     rep = run_null(w.sheet, w.catalog, w.real(), kind="relabel", draws=20)
     assert "null_p_floor_above_level" not in {x.code for x in rep.disclosures}
+
+
+def test_net_anticonservative_disclosed(excess_world):
+    """A rerun quantity whose null turnover is above the real one discloses it: the net p is not to be trusted."""
+    w, real = excess_world
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=4)
+    disc = {x.code: x for x in rep.disclosures}
+    if rep.null_turnover_mean > rep.real_turnover:
+        msg = disc["null_net_anticonservative"].message
+        assert f"{rep.null_turnover_mean:.3f}" in msg and f"{rep.real_turnover:.3f}" in msg
+    else:
+        assert "null_net_anticonservative" not in disc
+    w2, real2 = excess_world
+    import unittest.mock as um
+
+    with um.patch.object(nulls, "_turnover", side_effect=lambda res: 1.0 if res is not real2 else 0.5):
+        rep = run_null(w2.sheet, w2.catalog, real2, kind="relabel", draws=2)
+    assert "null_net_anticonservative" in {x.code for x in rep.disclosures}
+
+
+def test_p_floor_reads_the_median_scored_count():
+    from quant_lab.backtest import null_p_floor
+
+    # K = n! maps per decision (first_return), (n - 1)! (circular); the floor is 1/K + 1/(1 + draws)
+    assert null_p_floor(4, 199) == pytest.approx(1 / 24 + 1 / 200)
+    assert null_p_floor(3, 199) == pytest.approx(1 / 6 + 1 / 200)
+    assert null_p_floor(5, 199, "circular") == pytest.approx(1 / 24 + 1 / 200)
+    assert null_p_floor(30, 19) == pytest.approx(0.05, abs=1e-12)

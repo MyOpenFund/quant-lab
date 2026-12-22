@@ -34,7 +34,12 @@ WORLD_PROCESSES = max(
 )
 SEED0 = 20261222
 EXCESS = {"quantity": "excess_return", "direction": "greater"}
-SLOPE_MAX = 0.04  # |slope| of the mean null t on the observed t, across worlds (or within 2 SE of 0)
+SLOPE_FLOOR = 0.01
+"""The slope rule: |slope| <= max(3 SE, SLOPE_FLOOR). The slope of a correct null is 0; 3 SE keeps a false alarm
+near 0.3 % on one calibration, and the floor keeps a slope too small to matter (0.01: the null's mean moves by a
+hundredth of the observed t) from failing a very precise estimate. A derangement sits near -1/(|S| - 1), about
+-0.04 at 24 names; the stateful map measured +0.119."""
+SMOKE_SLOPE_MAX = 0.15  # the smoke's wide bound on |slope| (120 small worlds)
 
 SHUFFLE_INDISTINGUISHABLE = True
 """The per-date shuffle did not over-reject on these worlds (4.8 % on the 1,000 IC worlds, measured with the first
@@ -123,7 +128,7 @@ def test_relabel_size_on_ic():
     print(f"\nrelabel IC size {rate:.4f} (band [{lo:.4f}, {hi:.4f}], tested {int(np.isfinite(p).sum())}/1000); "
           f"slope of the null mean on the observed t {slope:+.4f} (SE {se:.4f})")  # fmt: skip
     assert lo <= rate <= hi
-    assert abs(slope) < SLOPE_MAX or abs(slope) <= 2.0 * se
+    assert abs(slope) <= max(3.0 * se, SLOPE_FLOOR)
 
 
 @pytest.mark.calibration
@@ -149,12 +154,13 @@ def test_relabel_power_at_high_coverage():
 @pytest.mark.calibration
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="measured outside the band (14.75 % over 400 worlds, 2026-12-22): the null's reassignments add turnover "
     "(null 0.631 against real 0.408 one-way per decision), so on net returns it is anti-conservative; "
     "the gross rate is in range. Comparing on gross with net beside it (the planned fallback) waits for a ruling",
 )
 def test_relabel_size_on_net_excess_return():
-    """400 factor worlds, 10 bp costs, quantile 5 long-short (the acceptance on net returns, band as planned);
+    """400 factor worlds, 10 bp costs, quantile 5 long-short (the acceptance on net returns, in the recentred band);
     the other tail, the two-sided rate and the gross rate are recorded beside it."""
     out = _pool_map(_excess_world, [(SEED0 + 5000 + i, 30, 5) for i in range(400)])
     tested = [x for x in out if x is not None]
@@ -171,16 +177,21 @@ def test_relabel_size_on_net_excess_return():
     rt = np.nanmean([x[4] for x in tested])
     nt = np.nanmean([x[5] for x in tested])
     print(f"turnover real {rt:.4f}, null {nt:.4f}")
-    assert 0.028 <= rates[("net", "positive")][0] <= 0.072
+    lo, hi = size_band(400)
+    assert lo <= rates[("net", "positive")][0] <= hi
 
 
 @pytest.mark.slow
 def test_relabel_size_smoke():
     """120 factor worlds (20 names, 3 years) on the IC path, fixed seed."""
-    p, _, _, _ = _ic(120, 20, 3, seed0=SEED0 + 9000)
+    p, _, obs, mean = _ic(120, 20, 3, seed0=SEED0 + 9000)
     rate = _rate(p)
-    print(f"\nrelabel IC size smoke {rate:.4f} (tested {int(np.isfinite(p).sum())}/120)")
+    slope, se = _slope(obs, mean)
+    print(
+        f"\nrelabel IC size smoke {rate:.4f} (tested {int(np.isfinite(p).sum())}/120); slope {slope:+.4f} (SE {se:.4f})"
+    )
     assert 0.01 <= rate <= 0.11
+    assert abs(slope) <= SMOKE_SLOPE_MAX
 
 
 @pytest.mark.slow
