@@ -189,7 +189,7 @@ def test_active_return_is_strategy_minus_benchmark():
 
 
 def test_statistic_series_drops_and_counts_holes():
-    """Review Focus 5: two sessions without a benchmark print are merged into the catch-up session, on both
+    """Two sessions without a benchmark print are merged into the catch-up session, on both
     sides (the strategy's return compounded over the same sessions), never filled with zero."""
     days = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 4, 30))
     gap = (days[40], days[41])
@@ -563,7 +563,7 @@ def test_statistic_dates_are_aware_utc_instants():
     assert all(isinstance(d, datetime) and d.tzinfo == UTC for d in res.statistic.dates)
 
 
-# --- review fixes ----------------------------------------------------------------------------------------------
+# --- edge cases ------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(("end", "n_decisions"), [(date(2024, 1, 12), 2), (date(2024, 1, 19), 3),
@@ -735,6 +735,31 @@ def test_ah_threshold_shifts_the_t():
     assert inf.estimate == base.estimate and inf.se == base.se
     assert inf.t == pytest.approx((inf.estimate - 0.001) / inf.se, rel=1e-12)
     assert inf.p_one_sided == pytest.approx(norm.sf(inf.t), rel=1e-12)
+
+
+def test_one_entity_series_must_match_the_run():
+    """The one-entity leg reads the run: a series that is not the one recomputed from it is refused."""
+    s, res, _ = _one_entity_run()
+    st = res.statistic
+    shifted = StatisticSeries(
+        "signal_link", "decision", st.dates, st.values + 1e-3, None, st.dropped, st.meta
+    )
+    with pytest.raises(QuantLabError, match=r"\[bad_option\].*values differ"):
+        registered_inference(s, res, shifted)
+    short = StatisticSeries("signal_link", "decision", st.dates[1:], st.values[1:], None, st.dropped, st.meta)
+    with pytest.raises(QuantLabError, match=r"\[bad_option\].*has \d+ values"):
+        registered_inference(s, res, short)
+    moved = StatisticSeries(
+        "signal_link", "decision", (*st.dates[1:], st.dates[0]), st.values, None, st.dropped, st.meta
+    )
+    with pytest.raises(QuantLabError, match=r"\[bad_option\].*dates differ"):
+        registered_inference(s, res, moved)
+    several = StatisticSeries(
+        "signal_link", "decision", st.dates, st.values, None, st.dropped, {**st.meta, "one_entity": False}
+    )
+    with pytest.raises(QuantLabError, match=r"\[bad_option\].*several entities"):
+        registered_inference(s, res, several)
+    assert registered_inference(s, res, st).method == "amihud_hurvich"
 
 
 def _one_entity_scores(x_override):

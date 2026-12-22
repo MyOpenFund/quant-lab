@@ -190,7 +190,7 @@ def test_rerun_of_a_hash_is_a_run_not_a_variant():
     assert (c.ledger_runs, c.ledger_variants, c.killed_or_failed) == (2, 1, 0)
 
 
-def test_evaluation_only_edit_adds_a_variant():  # Decision 18
+def test_evaluation_only_edit_adds_a_variant():
     s1 = sheet()
     s2 = sheet(evaluation={"lookahead_check": "off", "nulls": {"draws": 20}})
     assert sheet_hash(s1) != sheet_hash(s2)
@@ -295,7 +295,7 @@ def _writer(path: str, k: int, n: int) -> None:
 
 
 def test_concurrent_writers_keep_the_chain(tmp_path):
-    """Review Focus 3: two processes, 20 runs each (start and complete), interleaved under the lock."""
+    """Two processes, 20 runs each (start and complete), interleaved under the lock."""
     ctx = mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
     procs = [ctx.Process(target=_writer, args=(str(tmp_path), k, 20)) for k in range(2)]
     for p in procs:
@@ -605,7 +605,7 @@ def test_n_eff_unreliable_when_trials_exceed_observations():
     assert t.n_comparable == 5 and t.n_eff_unreliable and t.n_eff == 5.0 and t.pairs_used == 0
 
 
-def test_dryrun_real_run_is_recorded_as_a_run():  # Decision 13, B3
+def test_dryrun_real_run_is_recorded_as_a_run():
     s = sheet()
     led = SearchLedger()
     record(led, s, np.ones(5), kind="dryrun")
@@ -616,7 +616,7 @@ def test_dryrun_real_run_is_recorded_as_a_run():  # Decision 13, B3
 
 
 def test_near_identical_variants_do_not_pass_dsr():
-    """Spec §8: momentum 126 versus 127 days, a modest true Sharpe: V about 0 and N_eff about 1 must not let
+    """Momentum 126 versus 127 days, a modest true Sharpe: V about 0 and N_eff about 1 must not let
     the DSR pass, the 1/T floor applies and SR0 is never negative."""
     rng = np.random.default_rng(13)
     base = 0.0003 + rng.normal(0, 0.01, 1000)
@@ -631,7 +631,7 @@ def test_near_identical_variants_do_not_pass_dsr():
     assert r.floor_applied and r.sr0 >= 0.0 and r.dsr <= psr(m, 0.0) and math.isfinite(r.dsr)
 
 
-# --- review fixes: variants, chain, series, lock ------------------------------------------------------------
+# --- variants, chain, series, lock -----------------------------------------------------------------------
 
 
 def rechain(p, entries) -> list:
@@ -647,7 +647,7 @@ def rechain(p, entries) -> list:
 
 
 def test_replays_are_variants_and_disclosed():
-    """C1: a recorded replay of other predictions is another trial, not the sheet's own variant."""
+    """A recorded replay of other predictions is another trial, not the sheet's own variant."""
     w = world()
     s = run_sheet(w)
     r0 = run_backtest(s, w.catalog())
@@ -717,7 +717,7 @@ def test_latest_completed_run_stands_for_its_variant():
 
 
 def test_unmeasured_variant_does_not_inherit_rho():
-    """I1: A and B almost identical, C never overlaps 252 dates with either: N_eff about 2, not 1."""
+    """A and B almost identical, C never overlaps 252 dates with either: N_eff about 2, not 1."""
     rng = np.random.default_rng(22)
     x = rng.normal(size=600)
     led = SearchLedger()
@@ -761,7 +761,7 @@ def test_reruns_of_a_variant_are_one_trial():
 
 
 def test_evaluation_checks_the_chain():
-    """I2: an edited entry (a family moved) breaks the chain; effective_trials refuses to count on it."""
+    """An edited entry (a family moved) breaks the chain; effective_trials refuses to count on it."""
     led = SearchLedger()
     record(led, sheet(seed=0), np.ones(10))
     rid = record(led, sheet(seed=1), np.ones(10))
@@ -772,7 +772,7 @@ def test_evaluation_checks_the_chain():
 
 
 def test_deleting_series_files_keeps_the_trial_variance():
-    """I3: V comes from the chained completion entries; only rho_bar needs the files."""
+    """V comes from the chained completion entries; only rho_bar needs the files."""
     rng = np.random.default_rng(26)
     led = SearchLedger()
     for k in range(5):
@@ -791,7 +791,7 @@ def test_deleting_series_files_keeps_the_trial_variance():
 
 
 def test_truncated_ledger_leaves_orphan_series(tmp_path):
-    """I4: removing the last run's lines passes the chain, but its series file is an orphan."""
+    """Removing the last run's lines passes the chain, but its series file is an orphan."""
     led = SearchLedger(tmp_path)
     record(led, sheet(seed=0), np.ones(5))
     record(led, sheet(seed=1), np.ones(5))
@@ -811,7 +811,7 @@ def test_killed_run_series_is_not_an_orphan(tmp_path):
 
 
 def test_stripped_newline_is_not_laundered(tmp_path):
-    """I4: a whole last entry without its newline is refused, never deleted as a partial line."""
+    """A whole last entry without its newline is refused, never deleted as a partial line."""
     led = SearchLedger(tmp_path)
     record(led, sheet(), np.ones(5))
     p = tmp_path / "entries.jsonl"
@@ -826,7 +826,7 @@ def test_stripped_newline_is_not_laundered(tmp_path):
 
 
 def test_lock_unsupported_is_not_locked(tmp_path, monkeypatch):
-    """I5: a lock error other than "held elsewhere" (NFS without locks: ENOLCK) is raised at once."""
+    """A lock error other than "held elsewhere" (NFS without locks: ENOLCK) is raised at once."""
     import fcntl
 
     def no_locks(fd, op):
@@ -838,6 +838,20 @@ def test_lock_unsupported_is_not_locked(tmp_path, monkeypatch):
     with pytest.raises(QuantLabError, match="ledger_lock_unsupported"):
         led.start(sheet(), data_fingerprint="fp", model_code_version={})
     assert time.monotonic() - t0 < 1.0
+
+
+def test_unwritable_ledger_is_a_coded_error(tmp_path):
+    """A ledger directory that cannot be created (its parent is a file, so even root cannot) is
+    [ledger_unwritable], naming QUANT_LAB_LEDGER and ledger=False; a run records nothing and raises it."""
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    led = SearchLedger(blocker / "ledger")
+    with pytest.raises(QuantLabError, match="ledger_unwritable") as e:
+        led.start(sheet(), data_fingerprint="fp", model_code_version={})
+    assert "QUANT_LAB_LEDGER" in str(e.value) and "ledger=False" in str(e.value)
+    w = world()
+    with pytest.raises(QuantLabError, match="ledger_unwritable"):
+        run_backtest(run_sheet(w), w.catalog(), options=RunOptions(ledger=blocker / "ledger"))
 
 
 def test_lock_held_errnos_wait(tmp_path, monkeypatch):
@@ -856,7 +870,7 @@ def test_lock_held_errnos_wait(tmp_path, monkeypatch):
 
 
 def test_check_hashes_series_outside_the_lock(tmp_path, monkeypatch):
-    """I6: the series files are hashed after the lock is released, so a long check never blocks writers."""
+    """The series files are hashed after the lock is released, so a long check never blocks writers."""
     from quant_lab.backtest import search
 
     led = SearchLedger(tmp_path)

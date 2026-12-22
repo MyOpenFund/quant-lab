@@ -110,7 +110,7 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   `active_return` or `signal_link` (`metric` and `hypothesis.metric` are refused `not_yet_supported`; a
   `signal_link` with a benchmark is `[benchmark_unused]`). `evaluation.nulls` gains `kind` (`auto`, `relabel`,
   `time_shift`), `random_text` (`auto`, `off`) and `random_text_draws`; draws are at least 20 when set
-  (`[null_draws_too_few]`, was 1), and `random_text_draws` that no leg can use is
+  (`[null_draws_too_few]`, was 1; a YAML bool is `[int_type]`), and `random_text_draws` that no leg can use is
   `[random_text_draws_unused]`. `evaluation.baselines` takes `equal_weight` and
   `{encoder_free: {measure, measure_params}}` (was a list of names; a repeat is `[duplicate_baseline]`);
   `evaluation.predictive_se` (`ols`, `ewc`) and `evaluation.benchmark` (runs without a hypothesis;
@@ -119,7 +119,8 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   so no hash was published.
 - **Benchmark run** (`benchmark_run`, `benchmark_sheet`, `benchmark_session_flags`): the sheet's benchmark
   run through the engine alone in its class at zero cost, held long at gross 1, so it is booked first release
-  as the strategy is; `[benchmark_missing]`, `[benchmark_absent]`, `[benchmark_delisted]` (a print gap reaching
+  as the strategy is; `[benchmark_missing]`, `[benchmark_absent]` (both refused before a recorded run starts,
+  so no ledger entry), `[benchmark_delisted]` (a print gap reaching
   the stale check would book the delisting return), `[benchmark_never_held]`, `[benchmark_return_gap]`; the
   stale, catch-up and uninvested sessions and the first fill given per session, counted and disclosed
   (`benchmark_stale_sessions`, `benchmark_held_late`).
@@ -129,15 +130,16 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   per decision on first-release booked returns, a name's window starting at its first print after the fill and
   taking the delisting return once, in the window of the delisting; the Amihud-Hurvich z series on one entity), dated at aware
   UTC instants, with what was dropped counted; its EWC, Dimson or Amihud-Hurvich t in the registered direction
-  and threshold, `not_enough_data` below 20 observations; beta and correlation to the benchmark. A complete
+  and threshold, `not_enough_data` below 20 observations (an alpha or one-entity `signal_link` series that is not
+  the run's own is `[bad_option]`); beta and correlation to the benchmark. A complete
   top-level run carries `BacktestResult.statistic` and, when a benchmark is declared, `BacktestResult.benchmark`
   (`RunOptions.statistic`, on by default; internal reruns pass `False` with `ledger=False`; the search ledger stores this series).
 - **Search ledger** `quant-lab/ledger/v1` (`quant_lab.backtest`): every top-level `run_backtest` is recorded
   (`RunOptions.ledger`: a path, else `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`; `False` records nothing
   and discloses `not_recorded`) with a start entry before its first booking window, then a completion with its
   stored attribution returns and statistic series, or a failure. Entries are hash-chained and written under an
-  exclusive lock (`[ledger_locked]` after 30 s); `check_ledger` finds an edit, a missing or changed series file
-  and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
+  exclusive lock (`[ledger_locked]` after 30 s; a directory that cannot be written is `[ledger_unwritable]`);
+  `check_ledger` finds an edit, a missing or changed series file and an interrupted write. `search_counts` (runs, variants, family, killed or failed, first entry),
   `ledger_prefix` and `effective_trials` (N, comparable variants, ρ̄ of the statistic series over pairs with at
   least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
   A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay

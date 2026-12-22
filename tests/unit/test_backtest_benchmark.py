@@ -241,7 +241,7 @@ def _gap(n: int) -> tuple[date, ...]:
 
 
 def test_benchmark_gap_refused_not_delisted():
-    """Review Focus 8: six sessions without a print reach stale_sessions (5) sessions strictly between the mark
+    """Six sessions without a print reach stale_sessions (5) sessions strictly between the mark
     and a close, which would book the -30 % delisting return to the benchmark."""
     w = world(skip=_gap(6))
     with pytest.raises(QuantLabError, match="benchmark_delisted"):
@@ -314,7 +314,7 @@ def test_benchmark_run_records_nothing(tmp_path, monkeypatch):
     assert b.lookahead.status == "not_run" and list(tmp_path.iterdir()) == []
 
 
-# --- review fixes: never held, held late, the session flags, return gaps, timing ----------------------------
+# --- never held, held late, the session flags, return gaps, timing ----------------------------------------
 
 LONG = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 6, 28))
 MONTHLY = {"monthly": "last"}
@@ -485,4 +485,20 @@ def test_the_benchmark_run_records_nothing_in_the_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(ledger))
     w = world()
     benchmark_run(sheet(w), w.catalog())
+    assert not ledger.exists() or SearchLedger(ledger).entries() == []
+
+
+def test_an_absent_benchmark_is_refused_before_the_ledger_records_the_run(tmp_path):
+    """A typo in the benchmark entity is found before the run starts: the ledger holds no entry for it."""
+    from quant_lab.backtest.search import SearchLedger
+
+    ledger = tmp_path / "ledger"
+    w = world()
+    s = sheet(w, bench={"instrument": "idx", "entity": "SPXX"})
+    with pytest.raises(QuantLabError, match="benchmark_absent"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=ledger))
+    assert not ledger.exists() or SearchLedger(ledger).entries() == []
+    s = sheet(w, bench={"instrument": "idx", "entity": "SPXX"}, where="evaluation")
+    with pytest.raises(QuantLabError, match="benchmark_absent"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=ledger))
     assert not ledger.exists() or SearchLedger(ledger).entries() == []

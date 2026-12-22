@@ -446,7 +446,8 @@ the sheet's cash and the same fills. The benchmark is `hypothesis.benchmark`, el
 Refusals:
 
 - `[benchmark_absent]`: the benchmark entity has no price row (close, level or return) known at `period.as_of`,
-  or its class lists `entities` without it.
+  or its class lists `entities` without it. A complete run checks this (and `[benchmark_missing]`) before its
+  start entry, so a typo costs no ledger trial; the refusals below need the benchmark's run.
 - `[benchmark_delisted]`: the run booked a delisting. The stale check runs at each close on the marks booked by
   then, so the length of gap that delists depends on when prints become known: at least `stale_sessions`
   sessions strictly between the newest booked print and a close. With prints known at their close and the
@@ -851,10 +852,11 @@ test writes to the home directory and no test's runs change another's counts.
 **Integrity.**
 - Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
   waiting at most 30 s while another process holds it (`[ledger_locked]`). Any other lock failure is
-  `[ledger_lock_unsupported]` at once. The ledger needs a filesystem whose locks work across every process
-  that writes to it: a local disk. On NFS mounted with `nolock`, locks are local to each client, so two hosts
-  writing to one ledger are not serialised and can break the chain; give each host its own ledger, or use a
-  mount with working locks.
+  `[ledger_lock_unsupported]` at once. A ledger directory that cannot be created or written is
+  `[ledger_unwritable]` (point `QUANT_LAB_LEDGER` or `RunOptions(ledger=)` elsewhere, or pass `ledger=False`).
+  The ledger needs a filesystem whose locks work across every process that writes to it: a local disk. On NFS
+  mounted with `nolock`, locks are local to each client, so two hosts writing to one ledger are not serialised
+  and can break the chain; give each host its own ledger, or use a mount with working locks.
 - Entries are hash-chained as the journal is: `hash` is the sha256 of the entry's canonical JSON without
   `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first). Deleting the ledger cannot be
   prevented; editing an entry breaks the chain. A full rewrite (entries removed and every hash recomputed) is
@@ -1093,6 +1095,7 @@ used by the backtest commands.
 | N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
 | trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |
 | lock failure other than held | `[ledger_lock_unsupported]` at once (a local disk is needed; NFS `nolock` locks per client) | `search._try_lock` | [OURS] |
+| ledger directory not writable | `[ledger_unwritable]` at once, naming `QUANT_LAB_LEDGER` and `ledger=False` | `search._ledger_io` | [OURS] |
 | interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
 | private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
 | `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |
