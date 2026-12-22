@@ -41,6 +41,7 @@ from quant_lab.backtest.search import (
     resolve_ledger,
     rho_bar_matrix,
     search_counts,
+    statistic_key,
     variant_key,
 )
 from quant_lab.backtest.sheet import sheet_hash, variant_hash
@@ -336,9 +337,9 @@ def test_a282090_ledger_still_chains(tmp_path, monkeypatch):  # bytes written be
     stored = {e.run_id: e.sheet_hash for e in starts}[last.run_id]
     monkeypatch.setattr(sheet_module, "sheet_hash", lambda _s: stored)
     t = effective_trials(entries, s, current_run_id=last.run_id, path=led)
-    # a rerun of one sheet, and another sheet hash. The three stored series are identical: once identical
-    # series merge into one trial, n here becomes 1 (the identical-series change updates this assertion)
-    assert t.n == 2 and t.n_comparable == 2
+    # a rerun of one sheet, and another sheet hash: two variants. Their stored series are identical, so they
+    # are one trial
+    assert (t.n, t.n_comparable, t.merged_identical, t.n_eff) == (1, 1, 1, 1.0)
     c = search_counts(entries, s)
     assert (c.ledger_runs, c.ledger_variants, c.family, c.family_variants) == (3, 2, "momentum-test", 2)
 
@@ -352,8 +353,10 @@ def test_appending_to_a282090_ledger_keeps_the_chain(tmp_path):
     entries = SearchLedger(led).entries()
     assert entries[-1].run_id == r.ledger["run_id"] and entries[-2].variant_hash == variant_hash(s)
     # the old starts key by their sheet hash, the new one by its variant hash: one more variant
+    assert search_counts(entries, s).family_variants == 3
+    # the three variants stored the same series: one trial
     t = effective_trials(entries, s, current_run_id=r.ledger["run_id"], path=led)
-    assert t.n == 3
+    assert (t.n, t.merged_identical) == (1, 2)
 
 
 def test_dump_omits_absent_variant_hash():
@@ -413,14 +416,14 @@ def test_rho_bar_uses_statistic_series_not_returns():
 
 
 def test_pairs_need_252_common_dates():
-    """Fewer than COMMON_DATES_MIN common dates: no pair, rho_bar 0, every variant independent."""
+    """Fewer than 252 common sessions: no pair, rho_bar 0, every variant independent."""
     rng = np.random.default_rng(3)
     x = rng.normal(size=600)
     led = SearchLedger()
     record(led, sheet(seed=0), x[:400], dates=DATES[:400])
     rid = record(led, sheet(seed=1), x[200:], dates=DATES[200:])  # 200 common dates, identical values
     t = effective_trials(led.entries(), sheet(seed=1), current_run_id=rid, path=led.path)
-    assert COMMON_DATES_MIN == 252
+    assert COMMON_DATES_MIN["session"] == 252
     assert t.pairs_used == 0 and t.rho_bar == 0.0 and t.n_eff == 2.0 and not t.rho_clipped
 
 
@@ -725,7 +728,7 @@ def _pairwise_rho(cols: list[pd.Series]) -> float:
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):
             both = pd.concat([cols[i], cols[j]], axis=1).dropna()
-            if len(both) >= COMMON_DATES_MIN:
+            if len(both) >= COMMON_DATES_MIN["session"]:
                 rs.append(float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]))
     return min(1.0, max(0.0, float(np.mean(rs)))) if rs else 0.0
 
@@ -872,7 +875,7 @@ def test_cut_run_does_not_replace_the_full_series():
     # a cut run alone stands for its variant
     led2 = SearchLedger(led.path.parent / "only-cut")
     record(led2, s0, x, stop_at=datetime(2024, 1, 5, tzinfo=UTC))
-    rid = record(led2, s1, x)
+    rid = record(led2, s1, x + 0.1 * rng.normal(size=600))
     assert effective_trials(led2.entries(), s1, current_run_id=rid, path=led2.path).pairs_used == 1
 
 
@@ -1168,7 +1171,7 @@ def test_rho_matrix_random_partial_overlaps_match_the_oracle():
         for i in range(k):
             for j in range(i + 1, k):
                 both = pd.concat([cols[i], cols[j]], axis=1).dropna()
-                if len(both) >= COMMON_DATES_MIN:
+                if len(both) >= COMMON_DATES_MIN["session"]:
                     rs.append(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1])
         got = rho_bar_matrix(df)
         assert got.pairs_used == len(rs)
@@ -1251,3 +1254,171 @@ def test_only_an_absent_variant_hash_falls_back_to_the_sheet_hash():
     assert (
         variant_key(e.model_copy(update={"variant_hash": ""}))[0] == ""
     )  # set, even if empty: never the sheet's
+
+
+# --- N_eff: the common-dates minimum per frequency, identical series --------------------------------------------
+
+IC = {"quantity": "signal_link", "direction": "greater"}
+MONTHS = tuple(pd.date_range("2010-01-29", periods=240, freq="BME").date)
+
+
+def near_identical(led: SearchLedger, k: int, length: int, *, noise: float, frequency: str, dates=None,
+                   evaluation=None) -> tuple[str, object]:  # fmt: skip
+    """``k`` variants of one common series plus independent noise of sd ``noise``; the last run id and sheet."""
+    rng = np.random.default_rng([k, length])
+    f = rng.normal(size=length)
+    dates = dates if dates is not None else (MONTHS if frequency == "decision" else DATES)
+    hyp = IC if frequency == "decision" else None
+    rid = s = None
+    for j in range(k):
+        s = sheet(seed=j, hypothesis=hyp, evaluation=evaluation)
+        rid = record(led, s, f + noise * rng.normal(size=length), dates=dates, frequency=frequency)
+    return rid, s
+
+
+def trials_of(led: SearchLedger, rid: str, s):
+    return effective_trials(led.entries(), s, current_run_id=rid, path=led.path)
+
+
+def test_monthly_ic_variants_pair_from_60_decisions():  # 20 near-identical monthly IC variants over 10 years
+    led = SearchLedger()
+    rid, s = near_identical(led, 20, 120, noise=0.05, frequency="decision")
+    t = trials_of(led, rid, s)
+    assert t.n == 20 and t.merged_identical == 0
+    assert t.pairs_used > 0 and t.n_eff < 3.0  # 20 with a 252-date minimum
+
+
+def test_session_series_keep_252():  # 200 sessions in common: no pair
+    led = SearchLedger()
+    rid, s = near_identical(led, 5, 200, noise=0.05, frequency="session")
+    t = trials_of(led, rid, s)
+    assert t.pairs_used == 0 and t.n_eff == 5.0
+
+
+def test_under_60_common_decisions_stay_independent():
+    led = SearchLedger()
+    rid, s = near_identical(led, 5, 50, noise=0.05, frequency="decision")
+    assert trials_of(led, rid, s).n_eff == 5.0
+
+
+def test_sheet_search_parameters_set_the_minimum():
+    led = SearchLedger()
+    ev = {"lookahead_check": "off", "search": {"common_dates_decision": 40}}
+    rid, s = near_identical(led, 5, 50, noise=0.05, frequency="decision", evaluation=ev)
+    assert trials_of(led, rid, s).pairs_used == 10
+    led2 = SearchLedger(led.path.parent / "other")
+    ev = {"lookahead_check": "off", "search": {"common_dates_session": 300}}
+    rid, s = near_identical(led2, 3, 280, noise=0.05, frequency="session", evaluation=ev)
+    assert trials_of(led2, rid, s).pairs_used == 0
+
+
+def test_unknown_frequency_takes_the_larger_minimum():
+    led = SearchLedger()
+    rid, s = near_identical(led, 3, 100, noise=0.05, frequency="weekly", dates=DATES)
+    t = trials_of(led, rid, s)
+    assert t.n_comparable == 3 and t.pairs_used == 0 and t.n_eff == 3.0
+
+
+def test_common_dates_min_are_the_sheet_defaults():
+    spec = sheet_module.SearchSpec()
+    assert COMMON_DATES_MIN == {"session": spec.common_dates_session, "decision": spec.common_dates_decision}
+    assert COMMON_DATES_MIN == {"session": 252, "decision": 60}
+
+
+def same_ic_two_portfolios(led: SearchLedger) -> tuple[str, object]:
+    """Two portfolio rules on one signal: their IC series are the same, their sheets two variants."""
+    ic = np.random.default_rng(31).normal(0.02, 0.1, 120)
+    ic[[3, 40]] = np.nan
+    rid = s = None
+    for n in (5, 10):
+        s = sheet(seed=n, hypothesis=IC)  # the seed stands for the portfolio rule
+        rid = record(led, s, ic, dates=MONTHS, frequency="decision")
+    return rid, s
+
+
+def test_identical_series_are_one_trial():
+    led = SearchLedger()
+    rid, s = same_ic_two_portfolios(led)
+    t = trials_of(led, rid, s)
+    assert (t.n, t.merged_identical, t.trial_var_n) == (1, 1, 1)
+    assert t.n_comparable == 1 and t.n_eff == 1.0 and t.pairs_used == 0
+
+
+def test_identical_series_leave_the_trial_variance():  # 3 variants, two identical: 2 Sharpes in V
+    led = SearchLedger()
+    rng = np.random.default_rng(32)
+    x, y = rng.normal(0.01, 1, 300), rng.normal(0.2, 1, 300)
+    record(led, sheet(seed=0), x)
+    record(led, sheet(seed=1), y)
+    rid = record(led, sheet(seed=2), x)
+    t = trials_of(led, rid, sheet(seed=2))
+    assert (t.n, t.n_comparable, t.merged_identical, t.trial_var_n) == (2, 2, 1, 2)
+    sh = [e.sharpe for e in led.entries() if e.kind == "complete"][:2]
+    assert t.trial_sharpe_var == pytest.approx(float(np.var(sh, ddof=1)))
+
+
+def test_missing_file_never_merges():  # a variant without a readable series is independent
+    led = SearchLedger()
+    rid, s = same_ic_two_portfolios(led)
+    first = next(e for e in led.entries() if e.kind == "complete")
+    (led.path / first.series_file).unlink()
+    t = trials_of(led, rid, s)
+    assert t.n == 2 and t.merged_identical == 0 and t.not_comparable["series_missing"] == 1
+    assert t.trial_var_n == 2
+
+
+def test_changed_file_never_merges():
+    led = SearchLedger()
+    rid, s = same_ic_two_portfolios(led)
+    first = next(e for e in led.entries() if e.kind == "complete")
+    f = led.path / first.series_file
+    f.write_bytes(f.read_bytes() + b"\0")
+    t = trials_of(led, rid, s)
+    assert t.n == 2 and t.merged_identical == 0 and t.not_comparable["series_hash"] == 1
+
+
+def test_series_without_a_finite_value_never_merge():
+    led = SearchLedger()
+    record(led, sheet(seed=0), np.full(10, np.nan))
+    rid = record(led, sheet(seed=1), np.full(10, np.nan))
+    t = trials_of(led, rid, sheet(seed=1))
+    assert t.n == 2 and t.merged_identical == 0
+
+
+def test_shifted_dates_are_not_identical():
+    led = SearchLedger()
+    x = np.random.default_rng(33).normal(size=300)
+    record(led, sheet(seed=0), x, dates=DATES[:300])
+    rid = record(led, sheet(seed=1), x, dates=DATES[1:301])
+    assert trials_of(led, rid, sheet(seed=1)).merged_identical == 0
+
+
+def test_statistic_key_ignores_nan():
+    d3 = np.array([date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)], dtype=object)
+    assert statistic_key(d3, np.array([0.1, np.nan, 0.2])) == statistic_key(d3[[0, 2]], np.array([0.1, 0.2]))
+    iso = np.array([d.isoformat() for d in d3], dtype=object)  # as the series file stores them
+    assert statistic_key(iso, np.array([0.1, 0.0, 0.2])) == statistic_key(d3, np.array([0.1, -0.0, 0.2]))
+    assert statistic_key(d3[::-1], np.array([0.2, 0.0, 0.1])) == statistic_key(d3, np.array([0.1, 0.0, 0.2]))
+    assert statistic_key(d3, np.array([0.1, 0.0, 0.2])) != statistic_key(
+        d3, np.array([0.1, 0.0, 0.2 + 1e-16])
+    )
+    assert statistic_key(d3, np.array([0.1, 0.0, 0.2])) != statistic_key(d3, np.array([0.1, 0.0, np.inf]))
+
+
+def test_draws_edit_on_short_signal_link_does_not_double_n_eff():  # an evaluation-only edit
+    w = world()
+    ev = {"lookahead_check": "off", "nulls": {"draws": 20}}
+    run_backtest(run_sheet(w, hypothesis=IC, evaluation=ev), w.catalog())
+    ev = {"lookahead_check": "off", "nulls": {"draws": 200}}
+    r = run_backtest(run_sheet(w, hypothesis=IC, evaluation=ev), w.catalog())
+    assert r.evaluation.search.trials.n == 1 and r.evaluation.search.trials.n_eff == 1.0
+
+
+def test_search_parameters_disclosed():
+    w = world()
+    ev = {"lookahead_check": "off", "search": {"common_dates_decision": 40}}
+    r = run_backtest(run_sheet(w, hypothesis=IC, evaluation=ev), w.catalog())
+    d = next(x for x in r.evaluation.disclosures if x.code == "search_parameters_changed")
+    assert "common_dates_decision 40" in d.message
+    plain = run_backtest(run_sheet(w, hypothesis=IC), w.catalog())
+    assert "search_parameters_changed" not in codes(plain.evaluation.disclosures)

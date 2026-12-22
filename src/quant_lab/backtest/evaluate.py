@@ -101,6 +101,7 @@ from quant_lab.backtest.sheet import (
     HypothesisSpec,
     ModelRef,
     PortfolioSpec,
+    SearchSpec,
     StrategySheet,
     _Empty,
     sheet_hash,
@@ -496,6 +497,18 @@ def _search(sheet: StrategySheet, real: BacktestResult) -> tuple[SearchCounts | 
     return counts, trials, _prefix_check(SearchLedger(path).path, prefix)
 
 
+def _search_changed(sheet: StrategySheet) -> str:
+    """The ``evaluation.search`` fields at a non-default value, as ``name value`` pairs; empty at the defaults."""
+    spec, default = sheet.evaluation.search, SearchSpec()
+    return ", ".join(f"{k} {getattr(spec, k)}" for k in SearchSpec.model_fields
+                     if getattr(spec, k) != getattr(default, k))  # fmt: skip
+
+
+def _search_defaults() -> str:
+    d = SearchSpec()
+    return ", ".join(f"{k} {getattr(d, k)}" for k in SearchSpec.model_fields)
+
+
 def _prefix_check(root: Path, prefix) -> LedgerCheck:
     """The ledger check restricted to the run's prefix [OURS]: its hash chain, and the series file of each
     completion in it present with its sha256. Entries written after the run, a partial line or orphan series
@@ -772,6 +785,10 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
     if counts is not None and sheet.family is None and counts.family is not None:
         disclosures.append(Disclosure("family_defaulted", f"the family is the sheet id {sheet.id}: the ledger holds "
                                       f"{counts.ledger_variants} variants in all"))  # fmt: skip
+    changed = _search_changed(sheet)
+    if changed:
+        disclosures.append(Disclosure("search_parameters_changed", f"the search ledger's correlations use "
+                                      f"{changed} (evaluation.search; the defaults are {_search_defaults()})"))  # fmt: skip
     if counts is not None and trials.n_eff_unreliable:
         disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable variants for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "

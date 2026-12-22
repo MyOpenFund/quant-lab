@@ -414,13 +414,16 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   four digits.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
   variants in the run's ledger prefix and ρ̄ the mean correlation of the comparable variants' statistic series
-  over pairs with at least 252 common dates. A variant that no qualifying pair measures counts as independent
+  over pairs with at least 252 common sessions or 60 common decisions (the sheet's `evaluation.search`),
+  comparable variants with identical stored series counting as one trial. A variant that no qualifying pair
+  measures counts as independent
   and does not inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the variants in at least one pair [OURS;
   equal to eq. (9) when every variant is measured]. `n_eff_unreliable` compares the comparable variants with the
-  run's observation count. V is the ddof = 1 variance of the comparable variants' non-annualised statistic
-  Sharpes. The corrected p is 1 − DSR when DSR governs, else the Šidák p of the one-sided p (the two-sided p for
-  `two_sided`). Per-decision series (an IC per weekly or monthly decision) reach 252 common dates only after
-  about 5 or 21 years, so ρ̄ is usually 0 for them and N_eff = N: conservative.
+  run's observation count. V is the ddof = 1 variance of the comparable trials' non-annualised statistic
+  Sharpes, one per trial (a duplicate would shrink V and lower the hurdle). The corrected p is 1 − DSR when DSR governs, else the Šidák p of the one-sided p (the two-sided p for
+  `two_sided`). Per-decision series (an IC per weekly or monthly decision) would reach 252 common dates only after
+  about 5 or 21 years, so their minimum is 60 decisions [OURS]; below it a pair does not qualify and N_eff counts
+  its variants as independent: conservative.
 
 ## Minimum detectable effect
 

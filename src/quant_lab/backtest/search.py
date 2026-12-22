@@ -88,6 +88,7 @@ __all__ = [
     "resolve_ledger",
     "rho_bar_matrix",
     "search_counts",
+    "statistic_key",
     "variant_key",
 ]
 
@@ -103,8 +104,11 @@ LOCK_TIMEOUT_S = 30.0
 LOCK_POLL_S = 0.01
 """The lock's retry interval [OURS]."""
 
-COMMON_DATES_MIN = 252
-"""The fewest common dates a pair of statistic series needs to enter the average correlation."""
+COMMON_DATES_MIN: dict[str, int] = {"session": 252, "decision": 60}
+"""The fewest common dates a pair of statistic series needs to enter the average correlation, by the series'
+frequency: 252 sessions (spec), 60 decisions [OURS: about 5 years of monthly or 14 months of weekly decisions]. The
+defaults of the sheet's ``evaluation.search`` (``common_dates_session``, ``common_dates_decision``), which a run
+reads; a frequency with no minimum of its own takes the larger of the two [OURS: fewer pairs, a larger N_eff]."""
 
 FAMILY_DEFAULT: Literal["id", "ledger"] = "id"
 """The family of a sheet that declares none: ``"id"``, its sheet id (a start entry without a family belongs to
@@ -869,13 +873,17 @@ def ledger_prefix(entries: Sequence[LedgerEntry], run_id: str) -> list[LedgerEnt
 class TrialSet:
     """The trials behind a run's correction, on its ledger prefix and within its family.
 
-    - ``n``: the variants (``variant_key``) of the family.
-    - ``n_comparable``: those comparable to the run (same quantity, benchmark, currency and frequency, from
-      their chained completion entry), the run's own included; ``trial_sharpe_var`` is the ddof = 1 variance
-      of their ``trial_var_n`` non-annualised statistic Sharpes (None below 2).
-    - ``rho_bar``: the mean correlation of the comparable statistic series over the ``pairs_used`` pairs with
-      at least ``COMMON_DATES_MIN`` common dates (0 without such a pair), clipped to [0, 1]
-      (``rho_clipped``); ``n_measured`` the variants in at least one such pair.
+    - ``n``: the trials of the family: its variants (``variant_key``), comparable variants whose stored
+      statistic series are identical (``statistic_key`` of a read, hash-checked file with at least one finite
+      value) counting once; ``merged_identical`` counts the variants merged into another.
+    - ``n_comparable``: the trials comparable to the run (same quantity, benchmark, currency and frequency,
+      from their chained completion entry), the run's own included; ``trial_sharpe_var`` is the ddof = 1
+      variance of their ``trial_var_n`` non-annualised statistic Sharpes, one per trial (None below 2).
+    - ``rho_bar``: the mean correlation of the comparable statistic series, one per trial, over the
+      ``pairs_used`` pairs with at least the sheet's common-dates minimum for the run's frequency
+      (``evaluation.search``: ``common_dates_session``, ``common_dates_decision``; ``COMMON_DATES_MIN``)
+      (0 without such a pair), clipped to [0, 1] (``rho_clipped``); ``n_measured`` the trials in at least
+      one such pair.
     - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured)``: a variant no pair measured counts as
       independent; ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
     - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
@@ -894,6 +902,7 @@ class TrialSet:
     n_measured: int = 0
     not_comparable: dict[str, int] = field(default_factory=dict)
     drives: str = "n_eff"
+    merged_identical: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -906,7 +915,7 @@ class RhoBar(NamedTuple):
     n_measured: int
 
 
-def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN) -> RhoBar:
+def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["session"]) -> RhoBar:
     """The mean pairwise-complete Pearson correlation of the columns of ``frame`` (dates x variants, NaN where
     absent) over pairs with at least ``min_common`` common finite values and non-zero variance on them,
     clipped to [0, 1]; 0 without such a pair. ``n_measured`` counts the columns in at least one such pair.
@@ -942,6 +951,29 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN) -> R
     return RhoBar(min(1.0, max(0.0, raw)), used, clipped, measured)
 
 
+def statistic_key(dates: np.ndarray, values: np.ndarray) -> str:
+    """The sha256 of the canonical JSON of a statistic series' finite pairs ``[[iso date, repr float], ...]``
+    in date order: two series with the same key are the same series. A date is a date, an aware instant or
+    the ISO string the series file stores; ``-0.0`` reads as ``0.0``."""
+    vals = np.asarray(values, dtype=float)
+    if len(dates) != vals.size:
+        raise QuantLabError("ledger_bad_series", "the statistic series has as many dates as values")
+    pairs = sorted(
+        [d if isinstance(d, str) else _key(d), repr(float(v) + 0.0)]
+        for d, v in zip(dates, vals, strict=True)
+        if math.isfinite(v)
+    )
+    return _sha(_dumps(pairs))
+
+
+def _common_dates_min(sheet, frequency: str | None) -> int:
+    """The fewest common dates a pair of ``frequency`` series needs, from the sheet's ``evaluation.search``;
+    another frequency takes the larger minimum."""
+    spec = sheet.evaluation.search
+    by = {"session": spec.common_dates_session, "decision": spec.common_dates_decision}
+    return by.get(frequency, max(by.values()))
+
+
 def _grid(cols: dict[str, tuple[np.ndarray, np.ndarray]]) -> pd.DataFrame:
     """Keys x variants on the union key grid, NaN where a variant has no value."""
     if not cols:
@@ -966,8 +998,9 @@ def effective_trials(
     """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)``, within the
     sheet's family (``effective_family``). The prefix's hash chain is verified first
     (``[ledger_chain_broken]``). Each variant is its latest completed uncut run in the prefix (its latest cut
-    run only when it has no uncut one); a variant without a completion counts as independent. ``path`` is the
-    ledger holding the series files."""
+    run only when it has no uncut one); a variant without a completion counts as independent. Comparable
+    variants whose series files are read, hash-checked and identical (``statistic_key``) are one trial; a
+    variant without a readable series is never merged. ``path`` is the ledger holding the series files."""
     from quant_lab.backtest.sheet import sheet_hash
 
     root = resolve_ledger(path)
@@ -1004,6 +1037,8 @@ def effective_trials(
     reasons: dict[str, int] = {}
     comparable: list[LedgerEntry] = []
     cols: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    seen: set[str] = set()  # the statistic keys of the trials with a read series
+    merged = 0
     for v in order:
         c = latest.get(v)
         if c is None:
@@ -1016,21 +1051,31 @@ def effective_trials(
         if why is not None:
             reasons[why] = reasons.get(why, 0) + 1
             continue
-        comparable.append(c)  # its Sharpe is in the chained entry: it enters V whatever its file
         f = root / c.series_file
         if not f.is_file():
             reasons["series_missing"] = reasons.get("series_missing", 0) + 1
+            comparable.append(c)  # its Sharpe is in the chained entry: it enters V whatever its file
             continue
         raw = f.read_bytes()
         if _sha(raw) != c.series_sha256:
             reasons["series_hash"] = reasons.get("series_hash", 0) + 1
+            comparable.append(c)
             continue
         df = pd.read_parquet(
             io.BytesIO(raw), columns=["date", "statistic"]
         )  # the bytes whose hash was checked
-        cols[c.run_id] = (df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float))
-    n, n_c = len(order), len(comparable)
-    rb = rho_bar_matrix(_grid(cols)) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
+        dates, values = df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float)
+        if np.isfinite(values).any():  # a series without a finite value is never merged
+            sk = statistic_key(dates, values)
+            if sk in seen:  # the same series as an earlier trial: the same trial
+                merged += 1
+                continue
+            seen.add(sk)
+        comparable.append(c)
+        cols[c.run_id] = (dates, values)
+    n, n_c = len(order) - merged, len(comparable)
+    min_common = _common_dates_min(sheet, cur_c.frequency)
+    rb = rho_bar_matrix(_grid(cols), min_common) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
     t_obs = int(cur_c.n)
     if rb.n_measured >= 2:
         with warnings.catch_warnings():  # the flag carries the warning
@@ -1043,5 +1088,5 @@ def effective_trials(
     return TrialSet(
         n=n, n_comparable=n_c, rho_bar=rb.rho_bar, pairs_used=rb.pairs_used, rho_clipped=rb.clipped,
         n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
-        n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())),
+        n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())), merged_identical=merged,
     )  # fmt: skip
