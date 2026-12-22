@@ -750,8 +750,9 @@ def test_checkpoint_bound_to_each_header_key(tmp_path, ic_world):
         head
     )
     assert head["map"] == "first_return"
+    assert head["null_revision"] == nulls.NULL_REVISION and head["numpy"] == np.__version__
     for key in ("sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic", "map",
-                "model_code_version"):  # fmt: skip
+                "model_code_version", "null_revision", "numpy"):  # fmt: skip
         bad = dict(head, **{key: "x"})
         ck.write_text("\n".join([json.dumps(bad), *good[1:]]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
@@ -760,6 +761,81 @@ def test_checkpoint_bound_to_each_header_key(tmp_path, ic_world):
         ck.write_text("\n".join([broken, *good[1:]]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
             run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+
+
+@pytest.mark.parametrize("kind", ["relabel", "time_shift"])
+def test_checkpoint_bound_to_the_null_code_and_numpy(tmp_path, monkeypatch, ic_world, kind):
+    """A resume under another null revision (a change to the draws' semantics) or another numpy (whose generator
+    draws the permutations) is refused."""
+    if kind == "relabel":
+        (w, real), kw = ic_world, {"draws": 3}
+    else:
+        w = no_effect_world(6, 2, seed=21, churn=0.2)  # enough offsets for the time shift
+        real, kw = w.real(), {}
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind=kind, checkpoint=ck, **kw)
+    before = ck.read_bytes()
+    monkeypatch.setattr(nulls, "NULL_REVISION", nulls.NULL_REVISION + 1)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind=kind, checkpoint=ck, **kw)
+    monkeypatch.undo()
+    monkeypatch.setattr(np, "__version__", "0.0.0")
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind=kind, checkpoint=ck, **kw)
+    assert ck.read_bytes() == before
+
+
+def test_foreign_checkpoint_refused_untouched(tmp_path, ic_world):
+    """A checkpoint of another run with a torn last line is refused before anything is healed: its bytes stay."""
+    w, real = ic_world
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    good = _ck_lines(ck)
+    foreign = (
+        "\n".join([json.dumps(dict(json.loads(good[0]), sheet_hash="x")), *good[1:]]) + "\n" + good[1][:9]
+    )
+    ck.write_text(foreign)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    assert ck.read_text() == foreign
+    ck.write_text('{"schema": "something else')  # a torn head that is not this null's: not erased
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    assert ck.read_text() == '{"schema": "something else'
+    ck.write_text(good[0][:20])  # this null's own head, torn: healed, the leg starts afresh
+    run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    assert _ck_lines(ck) == good[:1] + _ck_lines(ck)[1:] and len(_ck_lines(ck)) == 4
+
+
+def test_checkpoint_bytes_refused(tmp_path, ic_world):
+    """Invalid UTF-8, a malformed line before the last, or one draw written twice with other values is
+    ``[bad_checkpoint]``; an unreadable last line (a write cut by a kill) is cut off and its draw reruns."""
+    w, real = ic_world
+    ck = tmp_path / "n.jsonl"
+    full = run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    good = _ck_lines(ck)
+    x = json.loads(good[2])
+    other = json.dumps(dict(x, statistic=x["statistic"] + 1.0), sort_keys=True)
+    for body in (
+        (good[0] + "\n").encode() + b"\xff\xfe\n",
+        b"\xff" + (good[0] + "\n").encode(),
+        ("\n".join([good[0], good[1], good[2][:15], good[3]]) + "\n").encode(),
+        ("\n".join([good[0], good[1], good[2], other]) + "\n").encode(),
+    ):
+        ck.write_bytes(body)
+        with pytest.raises(QuantLabError, match="bad_checkpoint"):
+            run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+        assert ck.read_bytes() == body
+    ck.write_text("\n".join([good[0], good[1], good[2], good[2]]) + "\n")  # the same draw twice: harmless
+    assert run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck).draws_detail == (
+        full.draws_detail
+    )
+    ck.write_text("\n".join([good[0], good[1], good[2][:15]]) + "\n")  # unreadable last line, newline kept
+    assert run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck).draws_detail == (
+        full.draws_detail
+    )
+    lines = _ck_lines(ck)
+    assert len(lines) == 4 and all(json.loads(ln) for ln in lines)
 
 
 def test_checkpoint_of_other_predictions_refused(tmp_path):
@@ -817,7 +893,8 @@ def test_p_floor_disclosed_on_tiny_universes():
 
 
 def test_net_anticonservative_disclosed(excess_world):
-    """A rerun quantity whose null turnover is above the real one discloses it: the net p is not to be trusted."""
+    """A rerun quantity whose null turnover is above the real one discloses it for `greater`: the net p is not to
+    be trusted, and the message carries both turnovers."""
     w, real = excess_world
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=4)
     disc = {x.code: x for x in rep.disclosures}
@@ -834,6 +911,38 @@ def test_net_anticonservative_disclosed(excess_world):
     assert "null_net_anticonservative" in {x.code for x in rep.disclosures}
 
 
+@pytest.mark.parametrize(
+    ("direction", "null_turnover", "code"),
+    [
+        ("greater", 1.0, "null_net_anticonservative"),  # more costs push the null t down: small p for greater
+        ("less", 1.0, "null_net_conservative"),
+        ("greater", 0.2, "null_net_conservative"),  # the side flips with fewer null costs
+        ("less", 0.2, "null_net_anticonservative"),
+    ],  # two_sided depends on the null's centre: test_net_disclosure_two_sided_follows_the_null_centre
+)
+def test_net_disclosure_follows_the_direction(direction, null_turnover, code):
+    import unittest.mock as um
+
+    w = no_effect_world(
+        8, 1, seed=12, cost_bp=10.0, hypothesis={"quantity": "excess_return", "direction": direction}
+    )
+    real = w.real()
+    with um.patch.object(nulls, "_turnover", side_effect=lambda res: 0.5 if res is real else null_turnover):
+        rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
+    codes = {x.code for x in rep.disclosures}
+    other = ({"null_net_anticonservative", "null_net_conservative"} - {code}).pop()
+    assert code in codes and other not in codes
+    msg = {x.code: x.message for x in rep.disclosures}[code]
+    assert "0.500" in msg and f"{null_turnover:.3f}" in msg and direction in msg
+    assert math.isnan(nulls.combined_null_p(rep)) == (code == "null_net_anticonservative")
+
+
+def test_signal_link_has_no_net_disclosure(ic_world):
+    w, real = ic_world
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
+    assert not {"null_net_anticonservative", "null_net_conservative"} & {x.code for x in rep.disclosures}
+
+
 def test_p_floor_reads_the_median_scored_count():
     from quant_lab.backtest import null_p_floor
 
@@ -842,3 +951,85 @@ def test_p_floor_reads_the_median_scored_count():
     assert null_p_floor(3, 199) == pytest.approx(1 / 6 + 1 / 200)
     assert null_p_floor(5, 199, "circular") == pytest.approx(1 / 24 + 1 / 200)
     assert null_p_floor(30, 19) == pytest.approx(0.05, abs=1e-12)
+
+
+def test_p_floor_median_skips_decisions_without_a_score(monkeypatch):
+    """The median scored count is taken over the decisions with a scored name: a run whose decisions are mostly
+    unscored (a warm-up, skips) is not read as a tiny universe."""
+    w = no_effect_world(10, 1, seed=11)
+    first = run_backtest(w.sheet, w.catalog, options=RunOptions(ledger=False, statistic=False))
+    col = {e: j for j, e in enumerate(w.names)}
+    lines = first.decision_lines
+    cut = int(0.6 * len(lines))
+    replay = {dl["decision"]: Prediction({e: (math.nan if k < cut else float(w.scores[dl["decision"], col[e]]))
+                                          for e in dl["universe"]}) for k, dl in enumerate(lines)}  # fmt: skip
+    real = run_backtest(
+        w.sheet, w.catalog, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False)
+    )
+    assert sum(1 for p in real.predictions.values() if not _finite(p.scores)) == cut
+    seen = []
+    orig = nulls.null_p_floor
+    monkeypatch.setattr(
+        nulls, "null_p_floor", lambda n, draws, mode=None: seen.append(n) or orig(n, draws, mode)
+    )
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=20)
+    full = [sum(1 for v in p.scores.values() if math.isfinite(v)) for p in real.predictions.values()]
+    assert seen == [int(np.median([n for n in full if n]))] and seen[0] >= 5
+    assert "null_p_floor_above_level" not in {x.code for x in rep.disclosures}
+
+
+def test_relabel_step_refuses_an_image_that_is_not_a_permutation():
+    """A public relabel_step with an image that is not a bijection covering the scored names would never end:
+    refused."""
+    for image in ({"A": "B", "B": "B"}, {"A": "B"}, {"A": "B", "B": "C", "C": "A"} | {"D": "A"}):
+        with pytest.raises(QuantLabError, match="bad_option"):
+            relabel_step(frozenset("AB"), {}, image)
+    with pytest.raises(QuantLabError, match="bad_option"):
+        relabel_step(frozenset("AB"), {"A": 0})  # circular: a scored name without a rank
+    assert relabel_step(frozenset("AB"), {}, {"A": "B", "B": "A", "C": "C"}) == {"A": "B", "B": "A"}
+
+
+def test_first_return_donor_persistence_at_coverage_08():
+    """The persistence the docs quote: on 30 names whose scores are present at rate 0.8 each date (the calibration
+    worlds' mask), a receiver scored at two consecutive decisions keeps its donor about 68 % of the time, 84 % when
+    its earlier donor is still scored. On an infinite cycle these are 0.8 x 5/6 = 2/3 and 0.8 / 0.96 = 5/6 (the
+    names between receiver and donor stay unscored); short cycles add a little. The tolerance 0.02 is the spread
+    across mask and draw seeds (0.669-0.678 and 0.834-0.839 over three seeds, an SD near 0.005), not a binomial SE:
+    the ~100,000 pairs are correlated within a draw's permutation."""
+    names = [f"N{i:02d}" for i in range(30)]
+    path = _random_path(260, names, 0.8, 0)
+    kept = pairs = kept_c = pairs_c = 0
+    for b in range(20):
+        m = _donors(path, relabel_predictions(_fake(path), b, 0))
+        for d in range(1, 260):
+            for r in set(path[d]) & set(path[d - 1]):
+                same = m[d][r] == m[d - 1][r]
+                kept, pairs = kept + same, pairs + 1
+                if m[d - 1][r] in path[d]:
+                    kept_c, pairs_c = kept_c + same, pairs_c + 1
+    assert abs(kept / pairs - 0.68) <= 0.02
+    assert abs(kept_c / pairs_c - 0.84) <= 0.02
+    assert kept / pairs > 2 / 3 - 0.01 and kept_c / pairs_c > 5 / 6 - 0.01
+
+
+@pytest.mark.parametrize(
+    ("direction", "null_turn", "centre", "code"),
+    [
+        ("two_sided", 0.55, 1.4, "null_net_anticonservative"),  # more costs pull a positive null toward 0
+        ("two_sided", 0.55, -1.4, "null_net_conservative"),  # ... and push a negative one away from 0
+        ("two_sided", 0.30, -1.4, "null_net_anticonservative"),  # fewer costs pull a negative null toward 0
+        ("two_sided", 0.30, 1.4, "null_net_conservative"),
+        ("two_sided", 0.55, math.nan, "null_net_anticonservative"),  # an unknown centre is not trusted
+        ("greater", 0.55, -1.4, "null_net_anticonservative"),  # one-sided: the centre does not matter
+        ("less", 0.55, 1.4, "null_net_conservative"),
+    ],
+)
+def test_net_disclosure_two_sided_follows_the_null_centre(direction, null_turn, centre, code):
+    d = nulls._net_disclosure(null_turn, 0.41, direction, centre)
+    assert d is not None and d.code == code
+
+
+def test_net_disclosure_ignores_a_rounding_gap():
+    assert nulls._net_disclosure(0.41 * (1 + 1e-9), 0.41, "greater", 0.0) is None
+    assert nulls._net_disclosure(0.41 * (1 + nulls.NET_TURNOVER_RTOL / 2), 0.41, "greater", 0.0) is None
+    assert nulls._net_disclosure(0.41 * (1 + 2 * nulls.NET_TURNOVER_RTOL), 0.41, "greater", 0.0) is not None

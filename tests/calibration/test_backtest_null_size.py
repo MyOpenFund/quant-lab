@@ -39,16 +39,14 @@ SLOPE_FLOOR = 0.01
 near 0.3 % on one calibration, and the floor keeps a slope too small to matter (0.01: the null's mean moves by a
 hundredth of the observed t) from failing a very precise estimate. A derangement sits near -1/(|S| - 1), about
 -0.04 at 24 names; the stateful map measured +0.119."""
-SMOKE_SLOPE_MAX = 0.15  # the smoke's wide bound on |slope| (120 small worlds)
+SMOKE_SLOPE_MAX = 0.05
+"""The smoke's bound on |slope| (120 small worlds). Its measured SE is 0.0074 (slope -0.0000), so 0.05 is about 7 SE
+from a correct null's 0 (no false alarm in practice) and still fails the stateful map (+0.119) and the circular
+order on 20 names (about -1/(|S| - 1), near -0.07)."""
 
-SHUFFLE_INDISTINGUISHABLE = True
-"""The per-date shuffle did not over-reject on these worlds (4.8 % on the 1,000 IC worlds, measured with the first
-donor map): the world does not separate the two nulls, as docs/BACKTEST.md (Nulls) records. The world is not
-changed to force it."""
-
-
-def documented_indistinguishable() -> bool:
-    return SHUFFLE_INDISTINGUISHABLE
+TESTED_MIN = 0.95
+"""The least share of the IC worlds with an observed t: an untested world counts as no rejection, so many of them
+would lower the size without the null being right (every world was tested in a 30-world check)."""
 
 
 def size_band(worlds: int) -> tuple[float, float]:
@@ -127,18 +125,28 @@ def test_relabel_size_on_ic():
     slope, se = _slope(obs, mean)
     print(f"\nrelabel IC size {rate:.4f} (band [{lo:.4f}, {hi:.4f}], tested {int(np.isfinite(p).sum())}/1000); "
           f"slope of the null mean on the observed t {slope:+.4f} (SE {se:.4f})")  # fmt: skip
+    assert np.isfinite(p).mean() >= TESTED_MIN
     assert lo <= rate <= hi
+    assert se <= SLOPE_FLOOR / 3.0  # precise enough that the floor, not 3 SE, sets the bound
     assert abs(slope) <= max(3.0 * se, SLOPE_FLOOR)
 
 
 @pytest.mark.calibration
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the per-date shuffle did not over-reject on these worlds (4.8 % on 1,000 IC worlds, measured with the "
+    "stateful map): they do not separate it from the relabelling, so this negative control has no power here; the "
+    "world is not changed to force it",
+)
 def test_per_date_shuffle_is_a_negative_control():
     """The per-date shuffle on the same worlds and statistic: it breaks the persistence of the scores, so on
-    worlds whose structure shows it, its null is too narrow and it over-rejects."""
+    worlds whose structure shows it, its null is too narrow and it over-rejects. A strict expected failure: the
+    rate is printed, and a pass (the worlds now separate the two nulls) fails the run so the docs are revisited."""
     _, q, _, _ = _ic(1000, 30, 5, shuffle=True)
     shuffle_rate = _rate(q)
     print(f"\nper-date shuffle {shuffle_rate:.4f}")
-    assert shuffle_rate > 0.10 or documented_indistinguishable()
+    assert shuffle_rate > 0.10
 
 
 @pytest.mark.calibration
@@ -157,7 +165,7 @@ def test_relabel_power_at_high_coverage():
     raises=AssertionError,
     reason="measured outside the band (9.50 % over 400 worlds with first_return, 2026-12-22): the null's reassignments "
     "add turnover (null 0.552 against real 0.408 one-way per decision), so on net returns it is anti-conservative; "
-    "the gross rate is in range. Comparing on gross with net beside it (the planned fallback) waits for a ruling",
+    "the gross rate is in range. The fallback to gross (net beside it) is pending a ruling",
 )
 def test_relabel_size_on_net_excess_return():
     """400 factor worlds, 10 bp costs, quantile 5 long-short (the acceptance on net returns, in the recentred band);

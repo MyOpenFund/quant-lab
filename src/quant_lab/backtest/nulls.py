@@ -40,7 +40,7 @@ independent shifts (``T_d // g``) give ``not_enough_data``. ``signal_link`` need
 Amihud-Hurvich t of the shifted score path) or several (the rank IC); a strategy-return quantity replays each
 offset.
 
-The random-text null (phase 1's ``random_text_lookups``) recomputes the predictions with the text
+The random-text null (the study runner's ``random_text_lookups``) recomputes the predictions with the text
 replaced by noise: draw ``b`` reads random unit vectors (the vector source's dimension) and random tokens drawn
 from the unigram pool of the model's text sources at ``period.as_of`` (``unigram_pool``), seeded by
 ``(sheet.seed, b)``. Each draw has its own input variant (``random-text:<b>``) and a fresh measure cache, so it
@@ -54,7 +54,9 @@ import itertools
 import json
 import math
 import multiprocessing as mp
+import os
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -74,9 +76,11 @@ from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
+    "NET_TURNOVER_RTOL",
     "NULL_CHECKPOINT_SCHEMA",
     "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
+    "NULL_REVISION",
     "NULL_START_METHOD",
     "NULL_STATISTIC",
     "RANDOM_TEXT_INPUTS",
@@ -116,6 +120,10 @@ per worker."""
 
 NULL_CHECKPOINT_SCHEMA = "quant-lab/backtest-null-checkpoint/v1"
 """The head of a backtest null checkpoint (distinct from the study runner's ``quant-lab/null-checkpoint/v1``)."""
+NULL_REVISION = 1
+"""The revision of the null's draws, bound by checkpoint heads [OURS]. Bump it on any change to what a draw
+computes (the maps, the seeding, the shift, the random text, the statistic of a draw), so that a resume never
+mixes draws of two revisions."""
 NULL_DRAW_SCHEMA = "quant-lab/null-draw/v1"
 """The schema of a checkpoint's draw line (after the ``NULL_CHECKPOINT_SCHEMA`` head)."""
 
@@ -147,7 +155,7 @@ disclosed when the null cannot reach below it."""
 
 def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
     """An approximate floor of the relabelling null's p [OURS]: ``1 / K + 1 / (1 + draws)``, with ``n`` the median
-    scored names per decision and ``K`` the maps of one decision's scored set, ``n!`` (``first_return``) or
+    scored names per decision (``run_null`` takes it over the decisions with at least one scored name) and ``K`` the maps of one decision's scored set, ``n!`` (``first_return``) or
     ``(n - 1)!`` (``circular``). ``1 / (1 + draws)`` is the Monte Carlo floor; ``1 / K`` is the chance that a draw
     repeats the map of the most extreme one, so draws tie in clusters when ``K`` is small. ``mode`` defaults to
     ``RELABEL_MAP``."""
@@ -169,7 +177,24 @@ def relabel_step(
     """One decision's donor map (receiver -> donor; see the module docstring). With ``image`` (the draw's global
     permutation, receiver -> donor), the ``first_return`` map: each scored receiver's first return along its
     cycle (``rank`` unused). Without, the ``circular`` map: the names of ``scored`` in ``rank`` order, each taking
-    the next one's score."""
+    the next one's score. ``[bad_option]``: an ``image`` that is not a permutation of its keys or does not cover
+    ``scored`` (its cycles would not return), or, without one, a scored name that ``rank`` does not rank."""
+    if image is None:
+        if not scored <= rank.keys():
+            raise QuantLabError("bad_option", "relabel_step: every scored name needs a rank (circular map)")
+    elif (
+        not scored <= image.keys()
+        or len(set(image.values())) != len(image)
+        or set(image.values()) != image.keys()
+    ):
+        raise QuantLabError(
+            "bad_option", "relabel_step: image must be a permutation of names covering the scored set"
+        )
+    return _step(scored, rank, image)
+
+
+def _step(scored: frozenset, rank: Mapping[str, int], image: Mapping[str, str] | None) -> dict[str, str]:
+    """``relabel_step`` without its checks (the draws' own permutations)."""
     if image is None:
         order = sorted(scored, key=rank.__getitem__)
         m = len(order)
@@ -177,7 +202,7 @@ def relabel_step(
     out = {}
     for r in scored:
         d = image[r]
-        while d not in scored:  # ends: r is on its own cycle
+        while d not in scored:  # ends: image is a permutation, so r is on its own cycle
             d = image[d]
         out[r] = d
     return out
@@ -216,7 +241,7 @@ def _donor_maps(
             yield d, None, None
             continue
         scored = frozenset(e for e, v in predictions[d].scores.items() if _finite(v))
-        yield d, scored, relabel_step(scored, rank, image)
+        yield d, scored, _step(scored, rank, image)
 
 
 def _apply(p: Prediction, scored: frozenset, donors: Mapping[str, str]) -> Prediction:
@@ -481,7 +506,7 @@ def _random_text_services(
     from quant_lab.stats.random_null import random_text_lookups
 
     vectors, tokens, _ = random_text_lookups(seed, draw, dim=dim, vocabulary=pool)
-    if pool is None:  # a token measure would otherwise meet phase 1's generic "pass a vocabulary"
+    if pool is None:  # a token measure would otherwise meet the study runner's generic "pass a vocabulary"
 
         def tokens(text, chunk_id=None):
             raise QuantLabError(
@@ -502,15 +527,62 @@ def random_text_inputs(sheet: StrategySheet, catalog, draw: int) -> InputService
     return _random_text_services(int(sheet.seed), int(draw), *_random_text_spec(sheet, catalog))
 
 
+NET_ANTICONSERVATIVE = "null_net_anticonservative"
+"""The disclosure of a leg whose net p is anti-conservative in the registered direction (``_net_disclosure``):
+``combined_null_p`` gives NaN for it."""
+
+
+NET_TURNOVER_RTOL = 0.01
+"""[OURS] The relative gap between the null's mean turnover and the real run's below which no net-bias disclosure is
+made: a gap of a rounding error says nothing about costs, and would otherwise block the leg."""
+
+
+def _net_disclosure(
+    null_turn: float, real_turn: float, direction: str, null_centre: float
+) -> Disclosure | None:
+    """The net p's bias from the null's own turnover [OURS]. Costs lower a net t, so a null that turns over more
+    than the real run sits below where it would on net returns: anti-conservative for ``greater``, conservative for
+    ``less``; a null that turns over less flips both. ``two_sided`` tests the uncentred |t|, so the side depends
+    on the null's centre ``null_centre`` (its mean net t): the shift is anti-conservative when it moves the null
+    toward 0 (more turnover and a centre above 0, or less and a centre below 0), and an unknown centre counts as
+    anti-conservative. Measured on the zero-drift calibration worlds (null 0.552 against real 0.408 one-way):
+    9.50 % for ``greater`` at a nominal 5 %, 2.25 % for ``less`` and two-sided. None when the gap is within
+    ``NET_TURNOVER_RTOL``."""
+    if abs(null_turn - real_turn) <= NET_TURNOVER_RTOL * max(abs(real_turn), 1e-12):
+        return None
+    more = null_turn > real_turn
+    if direction == "greater":
+        anti = more
+    elif direction == "less":
+        anti = not more
+    else:
+        anti = not math.isfinite(null_centre) or (null_centre > 0 if more else null_centre < 0)
+    head = (f"the null runs turn over {null_turn:.3f} a decision (one-way) against {real_turn:.3f} for the real "
+            f"run: on net returns the null pays {'more' if more else 'fewer'} costs than the real run, which moves "
+            f"its net t {'down' if more else 'up'} (null centre {null_centre:.2f}); for the registered direction "
+            f"({direction}) the net p is ")  # fmt: skip
+    if anti:
+        return Disclosure(NET_ANTICONSERVATIVE, head + "anti-conservative and not to be trusted, pending a ruling "
+                          "on the fallback to gross (p_gross beside it; combined_null_p gives NaN)")  # fmt: skip
+    return Disclosure("null_net_conservative", head + "conservative (it loses power, not size); the other side "
+                      "would be anti-conservative (p_gross beside it)")  # fmt: skip
+
+
 def combined_null_p(*reports: NullReport) -> float:
     """The null leg's p of the decision rule [OURS]: the largest p of the legs run (both must pass).
     A leg ``not_run`` (not applicable, or off in the sheet) is left out; a leg ``refused`` or
-    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass)."""
+    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass). A leg that discloses
+    ``null_net_anticonservative`` (its net p is anti-conservative in the registered direction: the null's
+    turnover moves its net t away from the tested tail) also gives NaN: its p is not a valid test, and whether to
+    fall back to the gross p is pending a ruling, so nothing switches silently. A consumer tests the result with
+    ``math.isfinite(p) and p <= level``: a NaN compares false both ways."""
     ps = []
     for r in reports:
         if r.status == "not_run":
             continue
         if r.status != "done" or not math.isfinite(r.p):
+            return math.nan
+        if any(d.code == NET_ANTICONSERVATIVE for d in r.disclosures):
             return math.nan
         ps.append(float(r.p))
     return max(ps) if ps else math.nan
@@ -549,9 +621,11 @@ class NullReport:
     ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
     ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets).
 
-    On net returns the p of a rerun quantity is not to be trusted until a ruling: the null's reassignments add
-    turnover, so its draws pay more costs than the real run and the net p is anti-conservative (disclosed as
-    ``null_net_anticonservative`` when the mean null turnover is above the real one; ``p_gross`` beside it)."""
+    On net returns the p of a rerun quantity carries the null's own turnover: the null's reassignments usually add
+    turnover, so its draws pay more costs than the real run and its net t sits lower. The bias is disclosed with
+    both turnovers, by the registered direction: ``null_net_anticonservative`` where it makes the net p
+    anti-conservative (``greater`` with more null turnover; ``less`` or ``two_sided`` with less), which
+    ``combined_null_p`` reads as NaN pending a ruling, else ``null_net_conservative``; ``p_gross`` beside it."""
 
     kind: Literal["relabel", "time_shift", "random_text"]
     status: Literal["done", "not_run", "refused", "not_enough_data"]
@@ -660,11 +734,28 @@ def _payload(
     return pl
 
 
-def _init(payload: _Payload) -> None:
+WORKER_ORPHAN_POLL = 0.5
+"""Seconds between a pool worker's checks that its parent is alive (``_init``): a worker whose parent died (a
+SIGKILL leaves no time to stop the pool) exits within about this delay."""
+
+
+def _exit_when_orphaned(parent: int) -> None:
+    while os.getppid() == parent:
+        time.sleep(WORKER_ORPHAN_POLL)
+    os._exit(1)
+
+
+def _init(payload: _Payload, parent: int | None = None) -> None:
+    """A pool worker's initializer: the payload, one BLAS thread, and a daemon thread that ends the worker when its
+    parent dies [OURS: a forked worker would otherwise run its draw to the end; it no longer holds the run lock,
+    ``jobs.run_lock``, either way]."""
     from threadpoolctl import threadpool_limits
 
     _G["payload"] = payload
     _G["limits"] = threadpool_limits(1)  # one BLAS thread per worker
+    # the parent's pid comes from the parent: read here, a parent killed before this runs would give the reaper's
+    threading.Thread(target=_exit_when_orphaned, args=(os.getppid() if parent is None else parent,),
+                     daemon=True).start()  # fmt: skip
 
 
 def _t(sheet, res, series, bench) -> tuple[float, float]:
@@ -982,8 +1073,8 @@ def _worker_chunk(bs: list[int]) -> list[NullDraw]:
 
 def _checkpoint_head(sheet, real: BacktestResult, kind: str, observed: float) -> dict:
     """The head binding a checkpoint: the sheet, the data, the model code, the real predictions
-    (``search.replay_hash``), the null (and for the relabelling its map), its statistic and the observed value, as
-    JSON reads them back."""
+    (``search.replay_hash``), the null (and for the relabelling its map), its statistic, the observed value, the
+    null's own revision (``NULL_REVISION``) and numpy's version, as JSON reads them back."""
     from quant_lab.backtest.search import replay_hash
 
     m = sheet.signal.model
@@ -993,6 +1084,8 @@ def _checkpoint_head(sheet, real: BacktestResult, kind: str, observed: float) ->
             "predictions_sha256": replay_hash(real.predictions), "observed": observed}  # fmt: skip
     if kind == "relabel":
         head["map"] = RELABEL_MAP
+    head["null_revision"] = NULL_REVISION
+    head["numpy"] = np.__version__  # its generator draws the permutations and the random text
     return json.loads(json.dumps(json_safe(head), sort_keys=True))
 
 
@@ -1020,49 +1113,82 @@ def _bad_checkpoint(path: Path, why: str) -> QuantLabError:
     return QuantLabError("bad_checkpoint", f"the checkpoint {path.name!r} {why}: remove it")
 
 
+def _head_line(head: dict) -> bytes:
+    """The head as ``_write_checkpoint_line`` writes it (without its newline)."""
+    return json.dumps(json_safe(head), sort_keys=True).encode("utf-8")
+
+
 def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
-    """The draws of a checkpoint whose head is ``head``. A torn last line (no newline: a write cut by a kill) is
-    cut off the file first, so the next line is appended on a line of its own; an unreadable draw line is skipped
-    (that draw reruns). Refused (``[bad_checkpoint]``): an unreadable head, or one of another sheet, data, model
-    code, real run or null; a draw line that is not a ``quant-lab/null-draw/v1`` line with every field, or whose
-    label is not its draw's (``relabel:<b>``, ``offset:<o>``, ``random-text:<b>``)."""
+    """The draws of a checkpoint whose head is ``head``. Refused (``[bad_checkpoint]``), the file left as it is: an
+    unreadable head (not UTF-8, not JSON), or one of another sheet, data, model code, real run, null or null
+    revision (``NULL_REVISION``, numpy); bytes that are not UTF-8; a draw line that is not a
+    ``quant-lab/null-draw/v1`` line with every field, or whose label is not its draw's (``relabel:<b>``,
+    ``offset:<o>``, ``random-text:<b>``); an unreadable line before the last; one draw written twice with other
+    values. Only once the whole file is checked is a write cut by a kill healed: a torn last line (no newline) or
+    an unreadable last line is cut off the file, so the next line is appended on a line of its own, and that draw
+    reruns. A file holding only a torn copy of this head is emptied (the leg starts afresh)."""
     if not path.exists():
         return {}
     raw = path.read_bytes()
-    if raw and not raw.endswith(b"\n"):
-        raw = raw[: raw.rfind(b"\n") + 1]
-        path.write_bytes(raw)
-    lines = raw.decode("utf-8", errors="replace").splitlines()
-    if not lines:
+    keep = raw[: raw.rfind(b"\n") + 1]  # the complete lines; the rest is a torn last line
+    if not keep:
+        if raw and not _head_line(head).startswith(raw):
+            raise _bad_checkpoint(path, "has an unreadable head")
+        if raw:
+            os.truncate(path, 0)
         return {}
+    try:
+        text = keep.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _bad_checkpoint(path, "is not UTF-8 text") from None
+    lines = text.splitlines()
     try:
         first = json.loads(lines[0])
     except json.JSONDecodeError:
         raise _bad_checkpoint(path, "has an unreadable head") from None
     if first != head:
-        raise _bad_checkpoint(path, "belongs to another sheet, data, model code, real run or null")
+        raise _bad_checkpoint(
+            path, "belongs to another sheet, data, model code, real run, null or null revision"
+        )
     out: dict[int, NullDraw] = {}
-    for n, ln in enumerate(lines[1:], start=2):
+    last = max((n for n, ln in enumerate(lines) if ln.strip()), default=0)
+    for n, ln in enumerate(lines[1:], start=1):
         if not ln.strip():
             continue
         try:
             x = json.loads(ln)
-        except json.JSONDecodeError:  # a line cut by a kill: that draw reruns
-            continue
+        except json.JSONDecodeError:
+            if n == last:  # a line cut by a kill: cut off below, and that draw reruns
+                keep = keep[: keep.rfind(ln.encode("utf-8"))]
+                continue
+            raise _bad_checkpoint(path, f"line {n + 1} is unreadable (not the last line)") from None
         if (
             not isinstance(x, dict)
             or set(x) != _DRAW_KEYS
             or x["schema"] != NULL_DRAW_SCHEMA
             or not _typed(x)
         ):
-            raise _bad_checkpoint(path, f"line {n} is not a null draw")
+            raise _bad_checkpoint(path, f"line {n + 1} is not a null draw")
         if x["label"] != _LABELS[kind].format(x["draw"]):
-            raise _bad_checkpoint(path, f"line {n} labels draw {x['draw']} {x['label']!r}")
+            raise _bad_checkpoint(path, f"line {n + 1} labels draw {x['draw']} {x['label']!r}")
         x.pop("schema")
         for k in ("statistic", "estimate"):
             x[k] = math.nan if x[k] is None else x[k]
-        out[int(x["draw"])] = NullDraw(**x)
+        draw = NullDraw(**x)
+        seen = out.get(draw.draw)
+        if seen is not None and not _same_draw(seen, draw):
+            raise _bad_checkpoint(path, f"line {n + 1} writes draw {draw.draw} again with other values")
+        out[draw.draw] = draw
+    if keep != raw:  # keep is a prefix of raw: a truncate, so a kill while healing loses no kept line
+        os.truncate(path, len(keep))
     return out
+
+
+def _same_draw(a: NullDraw, b: NullDraw) -> bool:
+    """Equal draws, NaN equal to NaN (``seconds`` aside)."""
+    return json.dumps(json_safe(asdict(replace(a, seconds=0.0))), sort_keys=True) == json.dumps(
+        json_safe(asdict(replace(b, seconds=0.0))), sort_keys=True
+    )
 
 
 def _write_checkpoint_line(path: Path, obj: dict) -> None:
@@ -1218,10 +1344,13 @@ def _run_null(
                                       f"{RELABEL_MIN_SCORED} scored names: the relabelling is the identity there",
                                       degenerate))  # fmt: skip
     if kind == "relabel":
-        floor = null_p_floor(int(np.median(sizes)), draws)
+        median = int(
+            np.median([n for n in sizes if n])
+        )  # over the decisions with a score (not skips, warm-up)
+        floor = null_p_floor(median, draws)
         if floor >= NULL_LEVEL:
             disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is "
-                                          f"about {floor:.3g} ({draws} draws, a median of {int(np.median(sizes))} "
+                                          f"about {floor:.3g} ({draws} draws, a median of {median} "
                                           f"scored names a decision), not below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
     if strategy:
         disclosures.append(Disclosure("null_gross_from_net", "the null's gross statistic adds each session's costs "
@@ -1286,11 +1415,12 @@ def _run_null(
                                    f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
         null_turn = float(np.mean(turns)) if turns else None
-        if null_turn is not None and real_turnover is not None and null_turn > real_turnover:
-            disc.append(Disclosure("null_net_anticonservative", f"the null runs turn over {null_turn:.3f} a decision "
-                                   f"(one-way) against {real_turnover:.3f} for the real run: on net returns the "
-                                   "null pays more costs than the real run, so its net p is anti-conservative and "
-                                   "not to be trusted until a ruling (gross p beside it)"))  # fmt: skip
+        if null_turn is not None and real_turnover is not None:
+            stats_ = [d.statistic for d in detail if d.statistic is not None and math.isfinite(d.statistic)]
+            centre = float(np.mean(stats_)) if stats_ else math.nan
+            nd = _net_disclosure(null_turn, real_turnover, direction, centre)
+            if nd is not None:
+                disc.append(nd)
         n_draws = len(keys) if kind == "time_shift" else draws
         se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(
@@ -1311,7 +1441,7 @@ def _run_null(
         head = _checkpoint_head(sheet, real, kind, observed)
         wanted = set(keys)
         done = {b: x for b, x in _read_checkpoint(checkpoint, head, kind).items() if b in wanted}
-        if not checkpoint.exists() or not checkpoint.read_text(encoding="utf-8").strip():
+        if not checkpoint.exists() or not checkpoint.stat().st_size:
             _write_checkpoint_line(checkpoint, head)
     todo = [b for b in keys if b not in done]
     status_phase = kind if out_dir is not None and kind in PHASES else None
@@ -1362,7 +1492,9 @@ def _run_null(
                     finished(x)
         else:
             ctx = mp.get_context(NULL_START_METHOD)
-            with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
+            with ProcessPoolExecutor(
+                used, mp_context=ctx, initializer=_init, initargs=(payload, os.getpid())
+            ) as ex:
                 # one chunk a task (one draw for the rerun kinds), taken as it completes: a finished draw reaches
                 # the checkpoint and the status then, not with a batch; the report is ordered by draw at the end
                 futures = [ex.submit(_worker_chunk, c) for c in chunks]
@@ -1421,7 +1553,9 @@ run_null.__doc__ = (
 
     With ``out_dir``, the leg holds the run directory's lock (``jobs.run_lock``: a directory another run holds is
     ``[run_in_progress]``) while it writes there; a caller that already holds it (a run writing its directory)
-    passes ``lock_held=True``. A non-zero ``hypothesis.threshold`` is disclosed on every leg
+    passes ``lock_held=True``, which is taken on trust (not checked: the lock is not re-entrant, so it cannot be
+    probed from the holder's process). A ``checkpoint`` given without ``out_dir`` takes no lock: two legs on one
+    checkpoint file at once are the caller's to prevent. A non-zero ``hypothesis.threshold`` is disclosed on every leg
     (``null_tests_zero_not_threshold``): the draws carry no effect, so the null tests against 0."""
 )
 

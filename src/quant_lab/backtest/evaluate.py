@@ -34,7 +34,8 @@ without a hypothesis, ``no_hypothesis``), ``not_enough_data`` (``rho_c_ge_1``, `
 ``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason),
 ``null_draws_below_20`` (also a time shift with enough offsets but fewer than 20 finite ones,
 ``shift_too_few_finite``)), ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``,
-``null_refused``, ``no_hypothesis``), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
+``null_refused``, ``null_net_anticonservative`` (a leg whose net p is no test: no null p, not attainable),
+``no_hypothesis``), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
 ``not_enough_data`` is not empty. See docs/BACKTEST.md (Evaluation).
 """
 
@@ -65,6 +66,7 @@ from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.journal import _exposure_and_turnover
 from quant_lab.backtest.metrics import performance_metrics
 from quant_lab.backtest.nulls import (
+    NET_ANTICONSERVATIVE,
     RANDOM_TEXT_INPUTS,
     NullReport,
     _checkpoint_head,
@@ -570,6 +572,8 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
             notes.extend(d.code for d in r.disclosures)
         if r.status == "refused":
             notes.append("null_refused")
+        if any(d.code == NET_ANTICONSERVATIVE for d in r.disclosures):
+            notes.append(NET_ANTICONSERVATIVE)  # its p is no test: combined_null_p gives NaN
     if correction == "none":
         notes.append("no_hypothesis")
     reasons: list[str] = []
@@ -584,8 +588,11 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         reasons.extend(_leg_reasons(r))
     reasons = list(dict.fromkeys(reasons))
     ran = [r for r in legs if r.status != "not_run"]
-    attainable = bool(ran) and all(r.status == "done" for r in ran) and not reasons and correction != "none"
     null_p = combined_null_p(*legs) if legs else math.nan
+    attainable = (
+        bool(ran) and all(r.status == "done" for r in ran) and not reasons and correction != "none"
+        and math.isfinite(null_p)
+    )  # fmt: skip
     return json_safe({
         "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
         "dsr": None if dsr is None else dsr.dsr, "null_p": null_p,

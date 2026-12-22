@@ -1,6 +1,6 @@
 """Portfolio construction: a prediction's scores become target weights.
 
-Rules (on scores without NaN): ``quantile`` (the phase 1 bucket ``floor(n (rank - 0.5) / m)`` on average
+Rules (on scores without NaN): ``quantile`` (the core's bucket ``floor(n (rank - 0.5) / m)`` on average
 ranks; long the top / bottom bucket as declared), ``rank`` (weights proportional to demeaned average ranks;
 the ranks themselves when long only), ``top_k`` / ``short_k`` (largest and smallest scores; names tied at the
 boundary enter together or not at all), ``threshold`` (long above ``long_above``, short below

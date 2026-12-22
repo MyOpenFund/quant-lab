@@ -744,3 +744,24 @@ def test_benchmark_run_once_per_evaluation(monkeypatch, world, cat):
     monkeypatch.setattr(evaluate_mod, "benchmark_run", spy)
     e = evaluate(sh, cat, real)
     assert len(calls) == 1 and [b.name for b in e.baselines] == ["equal_weight", "benchmark"]
+
+
+def test_an_anticonservative_net_leg_makes_the_rule_unattainable():
+    """A leg whose net p is anti-conservative in the registered direction gives no null p (NaN) and so no
+    attainable rule; the decision names why."""
+    from dataclasses import replace as dc_replace
+
+    from quant_lab.backtest.inference import RegisteredInference
+    from quant_lab.backtest.instruments import Disclosure
+    from quant_lab.backtest.nulls import NullReport
+
+    r = RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, 5.0, None, 1e-6, 2e-6, 500,
+                            "ewc_mean", None)  # fmt: skip
+    leg = NullReport("relabel", "done", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4, 0.55, None,
+                     0.0, 1, False)  # fmt: skip
+    ok = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert ok["attainable"] and ok["null_p"] == 0.01
+    bad = dc_replace(leg, disclosures=(Disclosure("null_net_anticonservative", "x"),))
+    d = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(bad, None))
+    assert d["null_p"] is None and not d["attainable"]  # NaN is written as null
+    assert "null_net_anticonservative" in d["disclosures"]

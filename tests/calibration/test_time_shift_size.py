@@ -91,8 +91,8 @@ def _payload(y: np.ndarray, x: np.ndarray) -> nulls._Payload:
     of the period after decision ``t - 1`` (the last decision has none)."""
     D = x.size
     one = _OneEntity(np.append(y, np.nan), None, None, None, None)
-    return nulls._Payload(_sheet(), None, None, {}, {}, [], 0, "signal_link", None, None, "time_shift", None,
-                          (0, D - 1), one, x)  # fmt: skip
+    return nulls._Payload(_sheet(), None, None, {}, {}, [], 0, "signal_link", None, None, kind="time_shift",
+                          span=(0, D - 1), one=one, one_x=x)  # fmt: skip
 
 
 def _one_world(args) -> tuple[float, float, float]:
