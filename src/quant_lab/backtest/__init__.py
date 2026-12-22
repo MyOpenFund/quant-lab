@@ -7,6 +7,13 @@ from __future__ import annotations
 
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
+from quant_lab.backtest.dryrun import (
+    DEFAULT_CRITERIA,
+    DRYRUN_SCHEMA,
+    BacktestDryRun,
+    dry_run_sheet,
+    dry_run_verdict,
+)
 from quant_lab.backtest.engine import BacktestResult, PreparedRun, RunOptions, run_backtest
 from quant_lab.backtest.evaluate import (
     BaselineResult,
@@ -126,6 +133,8 @@ from quant_lab.backtest.sheet import (
 from quant_lab.backtest.validate import Option, Question, Validation, validate_sheet
 
 __all__ = [
+    "DEFAULT_CRITERIA",
+    "DRYRUN_SCHEMA",
     "EXPLAIN_SILENT",
     "HYPOTHESIS_TEMPLATES",
     "IC_MIN_NAMES",
@@ -146,6 +155,7 @@ __all__ = [
     "TIME_SHIFT_EXTRA_PERIODS",
     "TIME_SHIFT_MARGIN_SESSIONS",
     "TIME_SHIFT_MIN_INDEPENDENT",
+    "BacktestDryRun",
     "BacktestResult",
     "BaselineResult",
     "BenchmarkSessions",
@@ -201,6 +211,8 @@ __all__ = [
     "check_ledger",
     "check_model",
     "combined_null_p",
+    "dry_run_sheet",
+    "dry_run_verdict",
     "effective_trials",
     "evaluate",
     "explain_sheet",

@@ -138,7 +138,8 @@ class RunOptions:
     benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
     ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the evaluation's
-    null legs (``evaluate.evaluate``); the result does not depend on it."""
+    null legs (``evaluate.evaluate``); the result does not depend on it. ``kind_of_run`` is the ledger entry's
+    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -152,11 +153,16 @@ class RunOptions:
     statistic: bool = True
     ledger: str | Path | None | Literal[False] = None
     workers: int = 1
+    kind_of_run: Literal["run", "dryrun"] = "run"
 
     def __post_init__(self) -> None:
         w = self.workers
         if isinstance(w, bool) or not isinstance(w, int) or w < 1:
             raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {w!r}")
+        if self.kind_of_run not in ("run", "dryrun"):
+            raise QuantLabError(
+                "bad_option", f"kind_of_run must be 'run' or 'dryrun', got {self.kind_of_run!r}"
+            )
 
 
 @dataclass
@@ -405,7 +411,7 @@ def _recorded_run(
     def on_start(fingerprint: str, mdl) -> None:
         run_id.append(
             book.start(sheet, data_fingerprint=fingerprint, model_code_version=model_code_version(mdl),
-                       replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
+                       kind_of_run=opts.kind_of_run, replay_sha256=replayed, stop_after=opts.stop_after, stop_at=opts.stop_at,
                        prepared=opts.prepared is not None)
         )  # fmt: skip
 

@@ -198,6 +198,16 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   `search` (no ledger path), `baselines`, `nulls` (without timings), `mde` and `decision`; the plain box gains
   `n_variants`, `mde_text` and `confidence`. With a run directory the status passes through `baselines`, `nulls`
   and `random_text` before `writing`, and the null checkpoints go to `nulls/`.
+- **Dry run** (`dry_run_sheet`, `BacktestDryRun`, `dry_run_verdict`, `DEFAULT_CRITERIA`; `RunOptions.kind_of_run`,
+  `lookahead_test(workers=, progress=)`): the rehearsal of a sheet into a directory: the real run into `run/`,
+  recorded in the search ledger as `kind_of_run: "dryrun"` (a run, not a variant), then the look-ahead test with
+  20 cuts plus the refit and universe-change decisions (at most 10, stratified), the journal check with data,
+  the null fast path (3 draws of the main null replayed with and without the `PreparedRun`, equal), the
+  random-text location criterion on the rank IC t (or the gross t) and an information-only leg on the null's
+  first draw taken as real; `verdict` `clean` or `suspect` with one `failing` line per cause, in `dryrun.json`
+  (`quant-lab/backtest-dryrun/v1`, no path). The look-ahead cuts run in the null runner's process pool and the
+  report does not depend on the worker count. Status phases `dryrun_run`, `dryrun_lookahead`, `dryrun_nulls`,
+  `dryrun_journal`.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
