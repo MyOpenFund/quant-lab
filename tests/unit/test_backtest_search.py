@@ -1251,3 +1251,15 @@ def test_only_an_absent_variant_hash_falls_back_to_the_sheet_hash():
     assert (
         variant_key(e.model_copy(update={"variant_hash": ""}))[0] == ""
     )  # set, even if empty: never the sheet's
+
+
+def test_ledger_statistic_fallback_is_cut_at_bankruptcy():
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.search import ledger_statistic
+
+    r = levered_crash_world().run(options=RunOptions(ledger=False, statistic=False))
+    assert r.statistic is None
+    s = ledger_statistic(r)
+    assert len(s.values) == len(s.dates) == 31 and s.values[30] == pytest.approx(-1.0)
+    cont = levered_crash_world(on_bankrupt="continue").run(options=RunOptions(ledger=False, statistic=False))
+    assert len(ledger_statistic(cont).values) == 60

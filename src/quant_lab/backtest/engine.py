@@ -245,6 +245,9 @@ class BacktestResult:
     benchmark: BacktestResult | None = field(default=None, repr=False)  # the benchmark run, when declared
     bankruptcy: Bankruptcy | None = None  # the first session at or below zero equity (``ruin.bankruptcy_of``)
     ruin: Ruin | None = None  # the ruin flag (``evaluation.ruin_level``; ``ruin.ruin_of``)
+    # the attribution equity as booked, before the floor (``None`` when the frame was not floored): the result's
+    # curve gaps and ``equity_not_positive`` read it, so the floor never shows as a correction
+    raw_attribution: np.ndarray | None = field(default=None, repr=False)
     ledger: dict[str, Any] = field(
         default_factory=lambda: {"run_id": None, "recorded": False, "prefix_hash": None}
     )
@@ -849,6 +852,7 @@ def _run(
     res.bankruptcy = bankruptcy_of(res.equity, sheet.evaluation.on_bankrupt)
     res.ruin = ruin_of(res.equity, sheet.cash.initial_equity, sheet.evaluation.ruin_level)
     if res.bankruptcy is not None and res.bankruptcy.mode == "stop":
+        res.raw_attribution = res.equity["attribution"].to_numpy(dtype=float).copy()
         res.equity = floor_equity(res.equity, res.bankruptcy.row)
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
@@ -877,9 +881,10 @@ def _run(
         disc.append(Disclosure("bankrupt", f"bankrupt: the capital fell to zero on {bk.session.isoformat()}; raw "
                                f"final attribution equity {bk.raw_final_attribution:.6g} ({how})"))  # fmt: skip
     if res.ruin is not None:
-        disc.append(Disclosure("ruin_level_reached", f"the attribution equity fell {-res.ruin.drawdown:.1%} below "
-                               f"its running peak on {res.ruin.session.isoformat()} (ruin_level "
-                               f"{res.ruin.level:g}): a flag only"))  # fmt: skip
+        fall = (f"fell {-res.ruin.drawdown:.1%} below its running peak" if res.ruin.drawdown >= -1.0
+                else "fell below zero: it lost more than its running peak")  # fmt: skip
+        disc.append(Disclosure("ruin_level_reached", f"the attribution equity {fall} on "
+                               f"{res.ruin.session.isoformat()} (ruin_level {res.ruin.level:g}): a flag only"))  # fmt: skip
     if counters.get("skipped_universe_too_small"):
         disc.append(Disclosure("universe_too_small", f"{counters['skipped_universe_too_small']} decision(s) skipped "
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",

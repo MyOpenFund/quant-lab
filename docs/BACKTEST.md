@@ -40,7 +40,9 @@ makes the search ledger count another trial: the sha256 of `{"revision": VARIANT
 over the canonical sheet's leaves that differ from their own field's default, at every depth (inside a
 declared hypothesis, rule or rate block too), as dotted paths; a declared block without a leaf of its own, as
 `rank: {}`, counts as present (`path: {}`). `variant_fields(sheet)` returns that mapping. It leaves out the
-subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `evaluation.nulls.draws`,
+subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `family` (the counts are scoped by family when
+the ledger is read: declaring the default family, or moving a sheet to `*` and back, is not another trial; the
+`id` stays hashed), `evaluation.nulls.draws`,
 `nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
 `lookahead_cuts`, `ruin_level` and `metrics`. They change the wording, a result's precision or what is shown
 beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice. Every other field
@@ -154,8 +156,9 @@ The **bankruptcy session** `b` is the first row of the equity frame whose attrib
   draws, baselines, look-ahead and dry-run reruns) is floored on its own path: from `b` the attribution equity is
   0, its return is -1 at `b` (the fall to zero, also when the equity lands exactly on zero) and 0 after, and the
   null's gross return (`nulls.gross_returns`) is 0 after `b`. The booking curve, the cash returns, the exposures,
-  the journal and the decision lines keep their booked values (the book's own accounts do not change), so the gap
-  between the two curves at `period.as_of` is the raw loss beyond zero;
+  the journal and the decision lines keep their booked values (the book's own accounts do not change). The
+  attribution as booked stays in `BacktestResult.raw_attribution`: the result's curve gaps (booking and first
+  release) and its `equity_not_positive` count read it, so the floor never shows as a correction;
 - `continue`: the frame keeps the booked path (returns off a negative equity keep their formula).
 
 Both modes record `BacktestResult.bankruptcy` (`row`, `session`, `mode`, the raw final and minimum attribution
@@ -165,14 +168,18 @@ cash (`equity_depleted`).
 
 Under `stop` every statistic stops at `b`: the registered series keeps the sessions up to `b` (a decision series,
 the signal link, the decisions at or before `b`'s close), counted in `dropped["after_bankruptcy"]`; the metrics
-read the sessions up to and including `b` ([the result](#the-result-and-the-run-directory)); a null draw is cut
-at its own bankruptcy ([nulls](#nulls)). In both modes the decision lists `bankrupt` in `degraded_reasons`
-(never in `not_enough_data`), the rule is not attainable and the command line exits 3 with `[bankrupt]`
-([evaluation](#evaluation)).
+read the sessions up to and including `b`, and so do the result's inference and card split ([the
+result](#the-result-and-the-run-directory)); the search ledger stores the cut series; a null draw is cut at its
+own bankruptcy ([nulls](#nulls)). A benchmark that went bankrupt before the strategy cuts the paired series at
+its own session and is disclosed (`benchmark_bankrupt`, not a degraded reason). In both modes the decision lists
+`bankrupt` in `degraded_reasons` (never in `not_enough_data`), the rule is not attainable and the command line
+exits 3 with `[bankrupt]` ([evaluation](#evaluation)). A bankrupt run is never attainable: the null's worst value
+for draws bankrupt before they have a t leans towards the strategy, and is sound only because of this.
 
 `evaluation.ruin_level` (0, off; in [0, 1)) flags the first session whose attribution equity is at or below
 `(1 - ruin_level)` times its running peak, the peak starting at the initial equity (`ruin.ruin_row`):
-`BacktestResult.ruin` (`row`, `session`, `drawdown`, `level`) and the disclosure `ruin_level_reached`. A flag
+`BacktestResult.ruin` (`row`, `session`, `drawdown`, `level`) and the disclosure `ruin_level_reached` (a fall past
+zero, a drawdown below -1, is worded "lost more than its running peak"). A flag
 only: nothing is floored.
 
 ## Fills
@@ -832,7 +839,7 @@ beside it. The observed value is `registered_inference` on the real run's statis
   went bankrupt too early to have a t, fewer than `INFERENCE_MIN_N` observations: the p scores it as the worst
   value in the tested direction, `WORST_VALUE`, `-inf` for `greater`, `+inf` for `less`, 0 for the two-sided |t|,
   on its compared and its net statistic, so it never counts as at least as extreme as the observed value and is
-  never dropped) or `continued` (`on_bankrupt: continue`: the booked path, a draw without a t left out as any
+  never dropped; sound because a bankrupt real run is never attainable, so the rule never rests on it) or `continued` (`on_bankrupt: continue`: the booked path, a draw without a t left out as any
   other). The checkpoint line and the report's `draws_detail` (in `result.json` too) keep what the draw computed
   (no t: NaN, written as null); only the p applies the score (`null_score`). A reader recomputing a leg's p from
   `result.json` takes `WORST_VALUE[tail]` for a draw with `bankrupt: no_t`, the compared statistic
@@ -1203,8 +1210,11 @@ run's fields and the positions booked at each close, and it builds the journal w
   has reached zero or below (disclosed `equity_not_positive`). Under `on_bankrupt: stop` the metrics read the
   sessions up to and including the bankruptcy session `b` (`inference.metrics_cut`): `sessions` is `b + 1`,
   `max_drawdown` -1, `cagr` and `calmar` `None`, the volatility and the Sharpe ratios on the returns up to `b`
-  (its -1 included), the turnover on the decisions at or before `b`'s close; the cash legs stay the run's
-  totals (the book's own accounts). The baselines' metrics are cut the same way.
+  (its -1 included), the turnover on the decisions strictly before `b`'s close (a decision at that close trades
+  after the fall) and the cash legs on their intervals (decision `i` to `i + 1`), up to the one holding `b`'s
+  close (at the schedule's grain: a weekly schedule's last interval may book a few sessions after `b`). The
+  result's inference and card split read the same sessions; the curve gaps read the attribution as booked
+  ([bankruptcy](#bankruptcy)). The baselines' metrics are cut the same way.
 - **Inference** is the EWC t of the mean excess return per session (`hac_mean`: mean, t, p, estimator, nu, n)
   and both Sharpe ratios, an indication only.
 - **Card split.** The same inference on the sessions on or before a cutoff and on those after it. The cutoff is
@@ -1614,7 +1624,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | null revision | 2 (bankrupt draws floored and cut on their own path), bound by every checkpoint head with numpy's version; bumped on any change to what a draw computes | `nulls.NULL_REVISION` | [OURS] |
 | null draw bankrupt before a t | the worst value in the tested direction (`-inf` for `greater`, `+inf` for `less`, 0 for the two-sided abs t) on the compared and the net statistic when the p is computed, never dropped (the report's `draws_detail` keeps what was computed, NaN, with `bankrupt: no_t`, so a reader recomputing the p applies the same rule); counted with the cut draws in `null_draws_bankrupt`; under `on_bankrupt: continue` a draw without a t is dropped as before | `nulls.WORST_VALUE`, `nulls.null_score` | [OURS] |
 | statistics after a bankruptcy | under `on_bankrupt: stop`: session series up to the bankruptcy session, decision series the decisions at or before its close (`dropped["after_bankruptcy"]`); benchmark pairs cut at the earlier bankruptcy of the strategy and the benchmark; the time shift's scored span and the one-entity series likewise | `inference.bankruptcy_cut`, `inference.live_decisions`, `inference.statistic_series` | the specification; the pairs' earlier cut [OURS] |
-| metrics after a bankruptcy | sessions up to and including the bankruptcy session, turnover on the decisions up to its close; the cash legs stay the run's totals | `inference.metrics_cut` | the specification; turnover and cash legs [OURS] |
+| metrics after a bankruptcy | sessions up to and including the bankruptcy session (the result's inference and card split too); turnover on the decisions strictly before its close and the cash legs on their intervals up to the one holding it; curve gaps and `equity_not_positive` on the attribution as booked | `inference.metrics_cut`, `BacktestResult.raw_attribution` | the specification; turnover, cash legs and gaps [OURS] |
+| benchmark bankrupt first | the pairs stop at the benchmark's bankruptcy session; disclosed `benchmark_bankrupt`, not a degraded reason | `inference.statistic_series` | [OURS] |
 | bankrupt degraded reason | `bankrupt`, after the `not_enough_data` reasons in `degraded_reasons`; not attainable; exit 3 with `[bankrupt]` | `evaluate.BANKRUPT_REASON`, `cli.BANKRUPT_CODE` | the specification |
 | net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t; information on `p_net` only (the leg compares on gross) | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
@@ -1641,7 +1652,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family`, `sheet.FAMILY_WHOLE_LEDGER` (`"*"`) | [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
-| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
+| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
 | equal-weight exposure | `realised_mean`, `declared`, or a number within ±10 | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |

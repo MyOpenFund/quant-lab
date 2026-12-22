@@ -256,7 +256,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `nulls.time_shift` (`min_independent` 20, `margin_sessions` 20, `max_offsets` 500), with their blocks
   `EqualWeightSpec`, `NetLegSpec`, `SearchSpec` and `TimeShiftSpec`. `variant_hash` (with
   `VARIANT_HASH_EXCLUDED`, `VARIANT_REVISION` and `variant_fields`) hashes the sheet's leaves that differ from
-  their own field's default, at every depth, without the question's wording and the fields that change only a
+  their own field's default, at every depth, without the question's wording, the family and the fields that change only a
   result's precision or display (null and random-text draws, `max_offsets`, baselines, the equal-weight
   baseline's `exposure`, look-ahead cuts, `ruin_level`, metrics). Every sheet hash changes once (the new fields have
   defaults, and defaults are hashed); the goldens carrying one are regenerated.
@@ -280,7 +280,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   any degraded reason, `[degraded_data]` for data reasons and `[bankrupt]` for a bankruptcy, and print
   `degraded_reasons`. A null draw records `bankrupt` (`truncated`, `no_t`, `continued`); a draw bankrupt before
   it has a t scores as the worst value in the tested direction (`nulls.WORST_VALUE`, `null_score`), never dropped;
-  `null_draws_bankrupt` counts them. `NULL_REVISION` is 2.
+  `null_draws_bankrupt` counts them. `NULL_REVISION` is 2. The result's inference and card split, the
+  turnover (decisions strictly before the bankruptcy session's close), the cash legs (their intervals up to it)
+  and the ledger's fallback series stop there too; the curve gaps and `equity_not_positive` read the attribution
+  as booked (`BacktestResult.raw_attribution`). A benchmark bankrupt first is disclosed `benchmark_bankrupt`.
+  `cash_below`, `exposure_threshold` and `ruin_level` refuse a quoted number.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:
@@ -299,6 +303,9 @@ written against the development tree:
 - A search ledger written before the variant hash keeps its chain and counts its entries by sheet hash; a
   sheet rerun after it is one more variant there: start a fresh ledger, or declare a family. An earlier install
   refuses a ledger with entries that carry a variant hash: do not share a ledger between versions.
+- `family` leaves the variant hash: a ledger start entry of a sheet that declared a family, written before this
+  change, carries another variant hash than a rerun of the same sheet now (one more variant there); start a
+  fresh ledger.
 - A sheet without `family` is now counted in its sheet id's family, not the whole ledger
   (`search.FAMILY_DEFAULT`).
 - A run whose attribution equity reaches zero now has a floored equity frame by default (`on_bankrupt: stop`):

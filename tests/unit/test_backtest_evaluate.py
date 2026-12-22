@@ -975,3 +975,77 @@ def test_result_carries_the_bankrupt_decision():
 
     res = levered_crash_world().run().result
     assert res.decision["degraded_reasons"] == ["bankrupt"] and res.decision["bankrupt"]["mode"] == "stop"
+
+
+# --- after a bankruptcy: the result's other blocks, the cash legs, the turnover, attainability ----------------
+
+
+def test_result_blocks_after_bankruptcy_read_the_session_up_to_b():
+    from backtest_world import levered_crash_world
+
+    stop, cont = levered_crash_world().run(), levered_crash_world(on_bankrupt="continue").run()
+    rs, rc = stop.result, cont.result
+    # the gaps are on the raw attribution curve: the floor is not a correction
+    assert rs.curves.gap == rc.curves.gap and abs(rs.curves.gap.final) < 1e-9
+    assert rs.curves.first_release_gap == rc.curves.first_release_gap  # was +0.2115 against the floored curve
+    assert rs.curves.first_release_gap.final == pytest.approx(-0.0013446805738142054, rel=1e-9)
+    assert rs.curves.attribution_final == 0.0 and rs.curves.booking_final == rc.curves.booking_final
+    assert rs.inference.excess_return.n == 31 and rc.inference.excess_return.n == 60
+    count = {d.code: d.count for d in rs.disclosures}["equity_not_positive"]
+    assert count == {d.code: d.count for d in rc.disclosures}["equity_not_positive"] == 30  # raw rows
+
+
+def test_card_split_after_bankruptcy_reads_the_sessions_up_to_b(monkeypatch):
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest import result as result_mod
+
+    w = levered_crash_world()
+    monkeypatch.setattr(
+        result_mod, "_card_cutoff", lambda mdl, catalog: (w.sessions[10], "model_training_cutoff", None)
+    )
+    split = w.run().result.card_split
+    assert (split.before.n, split.after.n) == (11, 20)
+
+
+def test_cash_legs_and_turnover_stop_at_the_bankruptcy_session():
+    from backtest_world import close_at, levered_crash_world
+
+    stop, cont = levered_crash_world().run(), levered_crash_world(on_bankrupt="continue").run()
+    cut = close_at(stop.bankruptcy.session)
+    n = sum(1 for d in stop.decisions if d.at < cut)  # the decision at b's close trades after the bankruptcy
+    assert n == 30
+    financing = sum(rec.cash_legs["financing"] for rec in cont.intervals[:n])
+    turnover = [x.turnover for x in cont.journal[:n]]
+    evaluate_mod = importlib.import_module("quant_lab.backtest.evaluate")
+    for m in (dict(stop.result.metrics), evaluate_mod._run_metrics(stop)):
+        assert m["financing"] == pytest.approx(-financing, rel=1e-12) and m["financing"] > 0
+        assert m["turnover_per_decision"] == pytest.approx(np.mean(turnover) / 2, rel=1e-12)
+    assert dict(cont.result.metrics)["financing"] > dict(stop.result.metrics)["financing"]
+
+
+@pytest.mark.parametrize("mode", ["stop", "continue"])
+def test_a_bankruptcy_alone_makes_the_rule_unattainable(mode):
+    """Everything else passes (a done leg with null p 0.01, a corrected p, a hypothesis): the bankruptcy alone
+    flips attainable. The worst-value rule for null draws relies on this."""
+    from types import SimpleNamespace
+
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    nulls = evaluate_mod.NullsBlock(_leg(), None)
+    clean = SimpleNamespace(bankruptcy=None, ruin=None)
+    assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls, clean)["attainable"]
+    bk = Bankruptcy(30, date(2024, 2, 14), mode, -0.2, -0.3)
+    d = evaluate_mod._decision(
+        _inference(), "sidak", 0.001, None, nulls, SimpleNamespace(bankruptcy=bk, ruin=None)
+    )
+    assert not d["attainable"] and d["degraded_reasons"] == ["bankrupt"] and d["not_enough_data"] == []
+    assert d["bankrupt"]["mode"] == mode
+
+
+def test_ruin_text_when_the_fall_exceeds_the_peak():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(ruin_level=0.5).run()
+    assert r.ruin.drawdown < -1.0
+    msg = {d.code: d for d in r.disclosures}["ruin_level_reached"].message
+    assert "more than its running peak" in msg and "%" not in msg.split("(")[0]

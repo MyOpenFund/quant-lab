@@ -372,8 +372,18 @@ def test_early_bankrupt_draw_is_the_worst_value(direction):  # bankrupt at its 4
     assert {d.code: d for d in rep.disclosures}["null_draws_bankrupt"].count == len(early)
     from quant_lab.stats._common import monte_carlo_p
 
+    others = [
+        d.statistic_gross for d in rep.draws_detail if d.bankrupt != "no_t"
+    ]  # by hand, on the compared (gross) t: the early ones never count
+    obs = rep.observed
+    if direction == "greater":
+        k = sum(1 for x in others if x >= obs)
+    elif direction == "less":
+        k = sum(1 for x in others if x <= obs)
+    else:
+        k = sum(1 for x in others if abs(x) >= abs(obs))
+    assert rep.p == pytest.approx((1 + k) / (1 + 20), rel=1e-12)
     scored = [nulls.null_score(d, rep.tail) for d in rep.draws_detail]
-    assert rep.p == monte_carlo_p([d.statistic_gross for d in scored], rep.observed, rep.tail)[0]
     assert rep.p_net == monte_carlo_p([d.statistic for d in scored], rep.observed_net, rep.tail)[0]
     json.dumps(rep.to_dict(), allow_nan=False)
 
@@ -516,3 +526,13 @@ def test_p_recomputes_from_the_written_report(direction):
     net = [value(x, "statistic") for x in d["draws_detail"]]
     assert monte_carlo_p(net, d["observed_net"], d["tail"])[0] == d["p_net"]
     assert d["p"] == rep.p
+
+
+def test_time_shift_on_a_bankrupt_real_run():  # the scored span stops at the bankruptcy session
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    rep = run_null(r.result_inputs["sheet"], r.result_inputs["catalog"], r, kind="time_shift")
+    disc = {d.code: d for d in rep.disclosures}
+    assert rep.status == "not_enough_data" and rep.n_independent == 1 and not rep.draws_detail
+    assert disc["shift_span"].count == 30  # the decisions from the bankruptcy session's close on

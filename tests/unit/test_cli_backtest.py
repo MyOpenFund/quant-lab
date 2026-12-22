@@ -901,3 +901,25 @@ def test_cli_ruin_flag_alone_exits_0(tmp_path):
     code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
     assert code == EXIT_OK, stderr
     assert json.loads(stdout)["degraded_reasons"] == []
+
+
+def test_degraded_reasons_of_an_older_decision():
+    from quant_lab.cli import _degraded_reasons
+
+    assert _degraded_reasons({"not_enough_data": ["too_few_observations"]}) == ["too_few_observations"]
+    assert _degraded_reasons({"not_enough_data": [], "degraded_reasons": ["bankrupt"]}) == ["bankrupt"]
+    assert _degraded_reasons(None) == []
+
+
+def test_dryrun_bankrupt_exits_3(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world().write(tmp_path / "crash")
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(
+        ["backtest", "dryrun", sheet, "--out", out, "--workers", "1", "--ledger", "off"]
+    )
+    assert code == EXIT_DEGRADED, stderr
+    body = assert_clean_json(stdout, tmp_path)
+    assert body["verdict"] == "clean" and body["degraded_reasons"] == ["bankrupt"]
+    assert "quant-lab: [bankrupt] " in stderr and (out / "dryrun.json").exists()
