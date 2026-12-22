@@ -53,8 +53,8 @@ from scipy.stats import rankdata
 
 from quant_lab.backtest.engine import RELABEL_STREAM, BacktestResult, RunOptions, run_backtest
 from quant_lab.backtest.instruments import Disclosure
-from quant_lab.backtest.jobs import PHASES, write_status
-from quant_lab.backtest.models import InputServices, Prediction, build_model
+from quant_lab.backtest.jobs import PHASES, read_status, write_status
+from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
 from quant_lab.backtest.sheet import StrategySheet, sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
@@ -232,6 +232,13 @@ def _model_info(sheet: StrategySheet):
     return build_model(m.name, m.version, m.params).info
 
 
+def _model_params(sheet: StrategySheet) -> dict[str, Any]:
+    """The model's parameters as validated (defaults filled), as a mapping."""
+    m = sheet.signal.model
+    p = build_model(m.name, m.version, m.params).params
+    return p.model_dump() if hasattr(p, "model_dump") else dict(m.params)
+
+
 def _named_sources(params: Mapping[str, Any], key: str) -> list[str]:
     """The sources the model's parameters name under ``key``, at the top level or in ``measure_params``."""
     out = []
@@ -250,28 +257,55 @@ def needs_random_text(sheet: StrategySheet) -> bool:
     return any(i in RANDOM_TEXT_INPUTS for i in _model_info(sheet).inputs)
 
 
-def _random_text_spec(sheet: StrategySheet, catalog) -> tuple[int | None, dict[str, int] | None]:
-    """The draws' vector dimension (the model's vector source's encoder, ``None`` without one) and unigram pool
-    (the model's text sources at ``period.as_of``, ``None`` without one)."""
+def _random_text_spec(
+    sheet: StrategySheet, catalog
+) -> tuple[int | None, dict[str, int] | None, tuple[str, ...]]:
+    """The draws' vector dimension (the model's vector source's encoder, ``None`` without one), unigram pool (the
+    model's text sources at ``period.as_of``, ``None`` without a token) and text sources. The sources are found
+    under the parameter names ``text_source`` and ``vector_source`` (``_named_sources``): a model that reads text
+    and names neither is refused (``[random_text_no_source]``: its leg would be void), a named vector source that
+    is not one is ``[bad_model_params]``."""
     from quant_lab.pit.view import PointInTimeView
     from quant_lab.stats.random_null import unigram_pool
 
-    params = sheet.signal.model.params
+    params = _model_params(sheet)
     vector_sources = _named_sources(params, "vector_source")
-    dims = {catalog.get(v).encoder.dim for v in vector_sources}
-    if len(dims) > 1:
-        raise QuantLabError("bad_option", f"the model reads vector sources of different dimensions: {dims}")
     text_sources = _named_sources(params, "text_source")
+    if not vector_sources and not text_sources:
+        raise QuantLabError(
+            "random_text_no_source", f"the model {sheet.signal.model.name!r} reads text but names no "
+            "text_source or vector_source parameter: the random-text null cannot replace its text",
+        )  # fmt: skip
+    dims = set()
+    for v in vector_sources:
+        try:
+            dims.add(int(catalog.get(v).encoder.dim))
+        except (AttributeError, KeyError, TypeError, QuantLabError):
+            raise QuantLabError(
+                "bad_model_params", f"vector_source {v!r} is not a vector source of the catalog (no encoder)"
+            ) from None
+    if len(dims) > 1:
+        raise QuantLabError(
+            "bad_model_params", f"the model reads vector sources of different dimensions: {dims}"
+        )
     pool = unigram_pool(PointInTimeView(catalog, sheet.period.as_of), text_sources) if text_sources else None
-    return (dims.pop() if dims else None), pool
+    return (dims.pop() if dims else None), pool, tuple(text_sources)
 
 
 def _random_text_services(
-    seed: int, draw: int, dim: int | None, pool: dict[str, int] | None
+    seed: int, draw: int, dim: int | None, pool: dict[str, int] | None, text_sources: tuple[str, ...] = ()
 ) -> InputServices:
     from quant_lab.stats.random_null import random_text_lookups
 
     vectors, tokens, _ = random_text_lookups(seed, draw, dim=dim, vocabulary=pool)
+    if pool is None:  # a token measure would otherwise meet phase 1's generic "pass a vocabulary"
+
+        def tokens(text, chunk_id=None):
+            raise QuantLabError(
+                "random_text_empty_pool", f"the text sources {list(text_sources)!r} hold no token at the sheet's "
+                "as_of: the random-text null has no unigram pool to draw tokens from",
+            )  # fmt: skip
+
     return InputServices(
         cache=None, variant=f"random-text:{draw}", vectors=lambda _view: vectors, tokens=tokens
     )
@@ -307,8 +341,9 @@ class NullDraw:
     """One null draw: its index, a label (``relabel:<b>``, or ``random-text:<b>``, the draw's input variant), the
     registered t (``NULL_STATISTIC``), the raw estimate, the gross t (``gross_returns``; ``None`` without a rerun or
     for ``signal_link``), the null run's turnover (likewise) and the number of decisions whose skip differs from
-    the real run's. ``seconds`` (the draw's wall
-    time) does not enter equality: draws are compared by what they computed."""
+    the real run's. ``same_as_real``: the draw's predictions equal the real run's at every decision (a random-text
+    draw that never reached the text). ``seconds`` (the draw's wall time) does not enter equality: draws are
+    compared by what they computed."""
 
     draw: int
     label: str
@@ -317,6 +352,7 @@ class NullDraw:
     statistic_gross: float | None
     turnover: float | None
     skipped_differ: int
+    same_as_real: bool = False
     seconds: float = field(default=0.0, compare=False)
 
 
@@ -377,7 +413,7 @@ class _Payload:
     benchmark: BacktestResult | None
     ic: list | None  # the signal-link path's precomputed decisions
     kind: str = "relabel"
-    text: tuple | None = None  # the random-text path's (dim, unigram pool)
+    text: tuple | None = None  # the random-text path's (dim, unigram pool, text sources)
     shared_cache: Any = None  # a test hook: the random-text draws use this cache (serial runs only)
 
 
@@ -386,13 +422,14 @@ _G: dict[str, Any] = {}
 
 def _payload(
     sheet, catalog, real: BacktestResult, quantity: str, bench: BacktestResult | None, kind: str = "relabel",
-    shared_cache=None,
+    shared_cache=None, text_spec: tuple | None = None,
 ) -> _Payload:  # fmt: skip
     """The relabelling's signal-link path carries no ``PreparedRun`` (it never reruns), only the precomputed IC
     decisions; the random-text path carries the ``PreparedRun`` and the draws' text spec (computed once)."""
     if kind == "random_text":
-        return _Payload(sheet, catalog, real.prepared, {}, _skipped(real), [], int(sheet.seed), quantity, bench,
-                        None, kind, _random_text_spec(sheet, catalog), shared_cache)  # fmt: skip
+        return _Payload(sheet, catalog, real.prepared, dict(real.predictions), _skipped(real), [], int(sheet.seed),
+                        quantity, bench,
+                        None, kind, text_spec or _random_text_spec(sheet, catalog), shared_cache)  # fmt: skip
     ic = quantity == "signal_link"
     return _Payload(sheet, catalog, None if ic else real.prepared, dict(real.predictions), _skipped(real),
                     _scored_names(real.predictions), int(sheet.seed), quantity, bench,
@@ -530,7 +567,23 @@ def _rerun_draw(
         turnover = _turnover(res)
     null_skipped = _skipped(res)
     differ = sum(1 for d in set(null_skipped) | set(pl.skipped) if null_skipped.get(d) != pl.skipped.get(d))
-    return NullDraw(b, label, t, est, tg, turnover, differ)
+    same = inputs is not None and _same_scores(res.predictions, pl.predictions)
+    return NullDraw(b, label, t, est, tg, turnover, differ, same)
+
+
+def _same_scores(a: Mapping[int, Prediction], b: Mapping[int, Prediction]) -> bool:
+    """Whether two runs' scores are equal at every decision (NaN equal to NaN)."""
+    if a.keys() != b.keys():
+        return False
+    for d, p in a.items():
+        x, y = p.scores, b[d].scores
+        if x.keys() != y.keys():
+            return False
+        for e, v in x.items():
+            w = y[e]
+            if not (v == w or (v is not None and w is not None and math.isnan(v) and math.isnan(w))):
+                return False
+    return True
 
 
 def _random_text_draw(pl: _Payload, b: int) -> NullDraw:
@@ -550,20 +603,36 @@ def _worker_draw(b: int) -> NullDraw:
 
 
 def _checkpoint_head(sheet, real: BacktestResult, kind: str) -> dict:
+    m = sheet.signal.model
+    code = json_safe(model_code_version(build_model(m.name, m.version, m.params)))
     return {"schema": NULL_CHECKPOINT_SCHEMA, "sheet_hash": sheet_hash(sheet), "kind": kind,
-            "data_fingerprint": real.data_fingerprint, "statistic": NULL_STATISTIC}  # fmt: skip
+            "data_fingerprint": real.data_fingerprint, "statistic": NULL_STATISTIC,
+            "model_code_version": code}  # fmt: skip
 
 
 def _read_checkpoint(path: Path, head: dict) -> dict[int, NullDraw]:
+    """The draws of a checkpoint whose head is ``head`` (``[bad_checkpoint]`` on another head or an unreadable
+    one). A torn last line (no newline: a write cut by a kill) is cut off the file first, so the next line is
+    appended on a line of its own; an unreadable draw line is skipped (that draw reruns)."""
     if not path.exists():
         return {}
-    lines = path.read_text(encoding="utf-8").splitlines()
+    raw = path.read_bytes()
+    if raw and not raw.endswith(b"\n"):
+        raw = raw[: raw.rfind(b"\n") + 1]
+        path.write_bytes(raw)
+    lines = raw.decode("utf-8", errors="replace").splitlines()
     if not lines:
         return {}
-    if json.loads(lines[0]) != head:
+    try:
+        first = json.loads(lines[0])
+    except json.JSONDecodeError:
+        raise QuantLabError(
+            "bad_checkpoint", f"the checkpoint {path.name!r} has an unreadable head: remove it"
+        ) from None
+    if first != head:
         raise QuantLabError(
             "bad_checkpoint",
-            f"the checkpoint {path.name!r} belongs to another sheet, data or null: remove it",
+            f"the checkpoint {path.name!r} belongs to another sheet, data, model code or null: remove it",
         )
     out: dict[int, NullDraw] = {}
     for ln in lines[1:]:
@@ -628,9 +697,13 @@ def run_null(
     ``progress(done, total)`` is called as draws finish; ``checkpoint`` (a file) keeps one line per finished
     draw, and a rerun on the same sheet, data and null reuses them. ``out_dir`` (a run directory) puts the
     checkpoint at ``nulls/<kind>.jsonl`` unless ``checkpoint`` is given, and, for ``random_text``, writes the
-    status (``running``, phase ``random_text``, done/total) as draws finish. ``shared_cache`` is a test hook: the
+    status (``running``, phase ``random_text``, done/total) as draws finish, then writes back the status found
+    before (``completed``/``done`` when there was none); a draw that raises writes ``failed`` and re-raises. A
+    random-text draw whose scores equal the real run's at every decision refuses the leg (``status="refused"``,
+    disclosure ``null_identity``): the model does not read the text through the input services. ``shared_cache`` is a test hook: the
     random-text draws use that cache (serial only). Refused: ``[null_identity]`` (relabelling: one entity, or
-    every decision with fewer than ``RELABEL_MIN_SCORED`` scored names), ``[not_yet_supported]`` (another
+    every decision with fewer than ``RELABEL_MIN_SCORED`` scored names), ``[random_text_no_source]`` (a text model
+    naming no ``text_source`` or ``vector_source``), ``[not_yet_supported]`` (another
     kind), ``[bad_option]`` (a run of another sheet, a cut run, ``draws`` or ``workers`` below 1, a shared cache
     with ``workers > 1`` or with the relabelling)."""
     t0 = time.perf_counter()
@@ -666,7 +739,9 @@ def run_null(
             return NullReport(kind, "not_run", draws, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None,
                               None, None, time.perf_counter() - t0, 1, False,
                               (Disclosure(code, f"no random-text leg: {why}"),))  # fmt: skip
+        text_spec = _random_text_spec(sheet, catalog)  # [random_text_no_source] before any work
     else:
+        text_spec = None
         universe = {e for dl in real.decision_lines for e in dl["universe"]}
         if len(universe) <= 1:
             raise QuantLabError(
@@ -728,7 +803,7 @@ def run_null(
 
     if math.isnan(observed):
         return report("not_enough_data", [], 1)
-    payload = _payload(sheet, catalog, real, quantity, bench, kind, shared_cache)
+    payload = _payload(sheet, catalog, real, quantity, bench, kind, shared_cache, text_spec)
     if out_dir is not None and checkpoint is None:
         checkpoint = Path(out_dir) / "nulls" / f"{kind}.jsonl"
     done: dict[int, NullDraw] = {}
@@ -741,6 +816,12 @@ def run_null(
             _write_checkpoint_line(checkpoint, head)
     todo = [b for b in range(draws) if b not in done]
     status_phase = kind if out_dir is not None and kind in PHASES else None
+    before = None
+    if status_phase is not None:
+        try:
+            before = read_status(out_dir)
+        except QuantLabError:  # no status yet (or not one of ours): "completed"/"done" when the leg ends
+            before = None
 
     def status() -> None:
         if status_phase is not None:
@@ -753,15 +834,58 @@ def run_null(
         status()
         if progress is not None:
             progress(len(done), draws)
+        if x.same_as_real:
+            raise _SameAsReal(x.draw)
 
-    status()
+    def restore() -> None:
+        if status_phase is None:
+            return
+        if before is None:
+            write_status(out_dir, "completed", "done", draws, draws)
+        else:
+            write_status(
+                out_dir, before["state"], before["phase"], before["done"], before["total"], before["error"]
+            )
+
     used = min(workers, max(len(todo), 1))
-    if used <= 1:
-        for b in todo:
-            finished(_one_draw(payload, b))
-    else:
-        ctx = mp.get_context(NULL_START_METHOD)
-        with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
-            for x in ex.map(_worker_draw, todo, chunksize=max(1, len(todo) // (8 * used))):
-                finished(x)
+    try:
+        status()
+        for x in [done[b] for b in sorted(done)]:  # a resumed draw equal to the real run refuses as well
+            if x.same_as_real:
+                raise _SameAsReal(x.draw)
+        if used <= 1:
+            for b in todo:
+                finished(_one_draw(payload, b))
+        else:
+            ctx = mp.get_context(NULL_START_METHOD)
+            with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(payload,)) as ex:
+                try:
+                    for x in ex.map(_worker_draw, todo, chunksize=max(1, len(todo) // (8 * used))):
+                        finished(x)
+                except _SameAsReal:
+                    ex.shutdown(cancel_futures=True)
+                    raise
+    except _SameAsReal as same:
+        restore()
+        disclosures.append(Disclosure("null_identity", f"random-text draw {same.draw} gave the real run's "
+                                      "predictions at every decision: the model does not read the text through "
+                                      "the input services, so the leg tests nothing (refused)"))  # fmt: skip
+        out = report("refused", [done[b] for b in sorted(done)], used)
+        return replace(out, p=math.nan, mc_se=math.nan, p_gross=None if out.p_gross is None else math.nan)
+    except BaseException as e:
+        if status_phase is not None:
+            write_status(out_dir, "failed", status_phase, len(done), draws, error=f"{type(e).__name__}: {e}")
+        raise
+    restore()
+    if text:
+        disclosures.append(Disclosure("random_text_draws_differ", "every random-text draw's predictions differ "
+                                      "from the real run's at some decision (checked per draw)"))  # fmt: skip
     return report("done", [done[b] for b in range(draws)], used)
+
+
+class _SameAsReal(Exception):
+    """A random-text draw whose predictions equal the real run's: the leg is refused."""
+
+    def __init__(self, draw: int) -> None:
+        super().__init__(draw)
+        self.draw = draw

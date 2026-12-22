@@ -14,7 +14,7 @@ from null_world import no_effect_world
 from quant_lab.backtest import nulls
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.engine import RunOptions, run_backtest
-from quant_lab.backtest.jobs import read_status
+from quant_lab.backtest.jobs import read_status, write_status
 from quant_lab.backtest.models import InputServices
 from quant_lab.backtest.nulls import (
     NullReport,
@@ -275,10 +275,10 @@ def test_checkpoint_lines(tmp_path, s_text, cat, real):
     )
     assert all(r["seconds"] > 0 for r in rows)
     assert seen == [(1, 3), (2, 3), (3, 3)]
-    st = read_status(tmp_path)
-    assert (st["phase"], st["done"], st["total"], st["state"]) == ("random_text", 3, 3, "running")
-    # a resume after a kill: draws 0 and 1 kept, draw 2 cut mid-line
-    path.write_text("\n".join(lines[:3]) + "\n" + lines[3][:12] + "\n")
+    st = read_status(tmp_path)  # no status before: done when the leg ends
+    assert (st["state"], st["phase"], st["done"], st["total"]) == ("completed", "done", 3, 3)
+    # a resume after a kill: draws 0 and 1 kept, draw 2 cut mid-line without its newline (a torn tail)
+    path.write_text("\n".join(lines[:3]) + "\n" + lines[3][:12])
     calls = []
     orig = nulls._one_draw
 
@@ -291,9 +291,141 @@ def test_checkpoint_lines(tmp_path, s_text, cat, real):
     with um.patch.object(nulls, "_one_draw", counted):
         b = run_null(s_text, cat, real, kind="random_text", draws=3, out_dir=tmp_path)
     assert calls == [2] and b.draws_detail == a.draws_detail
+    healed = path.read_text().splitlines()  # the torn tail was cut before the new line was appended
+    assert len(healed) == 4 and all(json.loads(x) for x in healed)
     # a relabelling checkpoint is not a random-text one
     with pytest.raises(QuantLabError, match="bad_checkpoint"):
         run_null(s_text, cat, real, kind="relabel", draws=2, checkpoint=path)
+
+
+def test_status_restored_after_the_leg(tmp_path, s_text, cat, real):
+    write_status(tmp_path, "running", "lookahead", 2, 5)
+    seen = []
+    run_null(s_text, cat, real, kind="random_text", draws=2, out_dir=tmp_path,
+             progress=lambda i, n: seen.append(read_status(tmp_path)["phase"]))  # fmt: skip
+    assert seen == ["random_text", "random_text"]
+    st = read_status(tmp_path)
+    assert (st["state"], st["phase"], st["done"], st["total"]) == ("running", "lookahead", 2, 5)
+
+
+def test_a_failing_draw_writes_failed_status(monkeypatch, tmp_path, s_text, cat, real):
+    def boom(pl, b):
+        raise RuntimeError(f"draw {b} broke in /home/x/y")
+
+    monkeypatch.setattr(nulls, "_random_text_draw", boom)
+    with pytest.raises(RuntimeError, match="draw 0 broke"):
+        run_null(s_text, cat, real, kind="random_text", draws=2, out_dir=tmp_path)
+    st = read_status(tmp_path)
+    assert (st["state"], st["phase"], st["done"], st["total"]) == ("failed", "random_text", 0, 2)
+    assert "draw 0 broke" in st["error"] and "/home" not in st["error"]
+
+
+def test_checkpoint_head_carries_the_model_code_version(monkeypatch, tmp_path, s_text, cat, real):
+    ck = tmp_path / "ck.jsonl"
+    run_null(s_text, cat, real, kind="random_text", draws=1, checkpoint=ck)
+    head = json.loads(ck.read_text().splitlines()[0])
+    assert head["model_code_version"]["source_sha256"]
+    monkeypatch.setattr(nulls, "model_code_version", lambda m: {"source_sha256": "other"})
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(s_text, cat, real, kind="random_text", draws=1, checkpoint=ck)
+
+
+def test_unreadable_checkpoint_head_is_refused(tmp_path, s_text, cat, real):
+    ck = tmp_path / "ck.jsonl"
+    ck.write_text('{"schema": "quant-lab/null-chec\n')
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(s_text, cat, real, kind="random_text", draws=1, checkpoint=ck)
+
+
+# --- a leg that would be void ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def plugin_models(monkeypatch):
+    """Two test models that declare text inputs: ``test.named_source`` (its source under ``source``) and
+    ``test.reads_view`` (``text_source``, but it reads the view's documents and ignores the input services)."""
+    from pydantic import BaseModel
+
+    from quant_lab.backtest.models import ModelInfo, Prediction, base
+
+    monkeypatch.setattr(base, "_REGISTRY", {k: dict(v) for k, v in base._REGISTRY.items()})
+
+    class SourceP(BaseModel):
+        source: str = "text"
+
+    class TextP(BaseModel):
+        text_source: str = "text"
+
+    class _M:
+        def __init__(self, params):
+            self.params = params
+
+        def fit(self, ctx, labels):
+            return ""
+
+        def predict(self, ctx):
+            src = getattr(self.params, "source", None) or self.params.text_source
+            n = {}
+            for d in ctx.view.documents(src):
+                n[d.entity.value] = n.get(d.entity.value, 0) + len(d.parts["text"])
+            return Prediction({e: float(n.get(e, 0)) for e in ctx.universe})
+
+    @base.model
+    class NamedSource(_M):
+        info = ModelInfo("test.named_source", "1", SourceP, 0, 0, ("documents",))
+
+    @base.model
+    class ReadsView(_M):
+        info = ModelInfo("test.reads_view", "1", TextP, 0, 0, ("documents",))
+
+    return NamedSource, ReadsView
+
+
+def _plugin_sheet(name):
+    return sheet({}, *SPAN, hypothesis=IC, signal={"model": {"name": name, "version": "1", "params": {}}})
+
+
+def test_text_model_without_a_named_source_is_refused(plugin_models, cat):
+    s = _plugin_sheet("test.named_source")
+    real = run_backtest(s, cat, options=RunOptions(ledger=False))
+    assert needs_random_text(s)
+    with pytest.raises(QuantLabError, match="random_text_no_source"):
+        run_null(s, cat, real, kind="random_text", draws=2)
+    with pytest.raises(QuantLabError, match="random_text_no_source"):
+        random_text_inputs(s, cat, 0)
+
+
+def test_a_draw_equal_to_the_real_run_refuses_the_leg(plugin_models, cat):
+    s = _plugin_sheet("test.reads_view")
+    real = run_backtest(s, cat, options=RunOptions(ledger=False))
+    rep = run_null(s, cat, real, kind="random_text", draws=3)
+    assert rep.status == "refused" and math.isnan(rep.p) and len(rep.draws_detail) == 1
+    assert "null_identity" in {x.code for x in rep.disclosures}
+
+
+def test_draws_that_differ_are_checked_and_disclosed(s_text, cat, real):
+    rep = run_null(s_text, cat, real, kind="random_text", draws=2)
+    assert rep.status == "done" and not any(d.same_as_real for d in rep.draws_detail)
+
+
+def test_a_named_vector_source_that_is_not_one_is_refused(cat):
+    bad = {**EMB, "measure_params": {"part": "text", "vector_source": "text"}}  # a text source
+    s = sheet(bad, *SPAN, hypothesis=IC)
+    with pytest.raises(QuantLabError, match="bad_model_params") as e:
+        random_text_inputs(s, cat, 0)
+    assert "'text'" in str(e.value) and "vector source" in str(e.value)
+
+
+def test_an_empty_pool_names_itself(cat):
+    from quant_lab.sources.registry import Catalog
+    from text_world import MemText
+
+    empty = Catalog({"text": MemText([]), "mkt": cat.get("mkt"), "vec": cat.get("vec")})
+    s = sheet(TERMS, *SPAN, hypothesis=IC)
+    inp = random_text_inputs(s, empty, 0)
+    with pytest.raises(QuantLabError, match="random_text_empty_pool") as e:
+        inp.tokens("a b", "c1")
+    assert "'text'" in str(e.value)
 
 
 def test_null_draw_seconds_do_not_enter_equality(s_text, cat, real):

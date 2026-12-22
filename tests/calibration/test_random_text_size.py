@@ -1,12 +1,17 @@
 """Size of the random-text null leg on uninformative text worlds (spec §8, "each null"), opt-in (marker
 ``calibration``, QUANT_LAB_CALIBRATION=1); there is no reduced ``slow`` copy: one draw is a full text run.
 
+The world draws its text the way the null does (i.i.d. words from one vocabulary), so the real run is
+exchangeable with the draws: this validates the leg's machinery (inputs, variants, booking, p), not its
+robustness to a per-name persistent vocabulary, which the relabelling leg covers through the max rule.
+
 A world: 10 names, monthly documents whose words are drawn i.i.d. from one Zipf vocabulary (each name with its
 own permanent document length, so lengths carry a per-name component the null keeps), daily returns with a
 common factor, heterogeneous betas and no link to the text; weekly decisions over 2 years, ``measure_score`` with
 ``novelty.terms``, the rank IC (``signal_link``). 99 draws per world (the largest attainable p below 0.05 is 0.04),
 150 worlds. Size is P(p < 0.05) over all worlds, "not enough data" counted as no rejection; the bound is the
-attainable 4 % plus 2 Monte Carlo SE at 150 worlds: 0.075. The worlds run in a process pool
+attainable 4 % plus 2 Monte Carlo SE at 150 worlds: 0.075; the rate must also be at least 0.01, at least 90 % of
+the worlds tested, and the mean p in [0.4, 0.6]. The worlds run in a process pool
 (``WORLD_PROCESSES``, override with QUANT_LAB_CALIBRATION_PROCESSES); the rate depends on the seeds only.
 """
 
@@ -24,6 +29,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from calibration_record import record
 from quant_lab.backtest import parse_sheet
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.nulls import run_null
@@ -161,6 +167,8 @@ def test_random_text_size_on_an_uninformative_text_world():
     tested = ps[~np.isnan(ps)]
     rate = float(np.sum(np.nan_to_num(ps, nan=1.0) < ALPHA) / ps.size)
     conditional = float(np.mean(tested < ALPHA)) if tested.size else math.nan
-    print(f"\nrandom_text_size: {rate:.3f} over {ps.size} worlds ({tested.size} tested, {conditional:.3f} of them); "
-          f"mean p {np.mean(tested):.3f}; bound {BOUND}")  # fmt: skip
-    assert rate <= BOUND
+    record("random_text_size", rate, worlds=int(ps.size), tested=int(tested.size), conditional=conditional,
+           mean_p=float(np.mean(tested)) if tested.size else math.nan, draws=DRAWS, seed0=SEED0)  # fmt: skip
+    assert tested.size >= 0.9 * WORLDS  # the leg tests almost every world
+    assert 0.4 <= float(np.mean(tested)) <= 0.6  # p roughly uniform under the null
+    assert 0.01 <= rate <= BOUND  # neither oversized nor dead
