@@ -133,11 +133,31 @@ def read_status(directory: str | Path) -> dict[str, Any]:
     return body
 
 
+_HELD_LOCKS: set[int] = set()
+"""The descriptors of the run locks this process holds (``run_lock``)."""
+
+
+def _drop_inherited_locks() -> None:
+    """In a forked child: close the copies of the parent's lock descriptors. An ``flock`` belongs to the open file
+    description, so a child that kept a copy would hold the lock after its parent died; closing the copy leaves
+    the parent's lock as it is."""
+    for fd in list(_HELD_LOCKS):
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _HELD_LOCKS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_inherited_locks)
+
+
 @contextlib.contextmanager
 def run_lock(directory: str | Path) -> Iterator[None]:
     """Hold the run directory's exclusive lock (``LOCK_FILE``, removed on release); a directory another run
     holds is ``[run_in_progress]``. With ``fcntl``, an ``flock`` that the system releases when its process
-    dies; without it, a file created exclusively [OURS: a lock left by a killed process is removed by hand]."""
+    dies; without it, a file created exclusively [OURS: a lock left by a killed process is removed by hand]. A
+    process forked while the lock is held does not hold it (its copy of the descriptor is closed in the child,
+    ``os.register_at_fork``), so forked workers that outlive a killed parent do not keep the directory locked."""
     d = Path(directory)
     path = d / LOCK_FILE
     busy = QuantLabError(
@@ -160,9 +180,11 @@ def run_lock(directory: str | Path) -> Iterator[None]:
         except (BlockingIOError, FileNotFoundError):
             os.close(fd)
             raise busy from None
+    _HELD_LOCKS.add(fd)
     try:
         yield
     finally:
+        _HELD_LOCKS.discard(fd)
         with contextlib.suppress(OSError):
             path.unlink()
         os.close(fd)

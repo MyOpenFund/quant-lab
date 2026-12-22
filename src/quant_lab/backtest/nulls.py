@@ -54,7 +54,9 @@ import itertools
 import json
 import math
 import multiprocessing as mp
+import os
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -660,11 +662,26 @@ def _payload(
     return pl
 
 
+WORKER_ORPHAN_POLL = 0.5
+"""Seconds between a pool worker's checks that its parent is alive (``_init``): a worker whose parent died (a
+SIGKILL leaves no time to stop the pool) exits within about this delay."""
+
+
+def _exit_when_orphaned(parent: int) -> None:
+    while os.getppid() == parent:
+        time.sleep(WORKER_ORPHAN_POLL)
+    os._exit(1)
+
+
 def _init(payload: _Payload) -> None:
+    """A pool worker's initializer: the payload, one BLAS thread, and a daemon thread that ends the worker when its
+    parent dies [OURS: a forked worker would otherwise run its draw to the end; it no longer holds the run lock,
+    ``jobs.run_lock``, either way]."""
     from threadpoolctl import threadpool_limits
 
     _G["payload"] = payload
     _G["limits"] = threadpool_limits(1)  # one BLAS thread per worker
+    threading.Thread(target=_exit_when_orphaned, args=(os.getppid(),), daemon=True).start()
 
 
 def _t(sheet, res, series, bench) -> tuple[float, float]:

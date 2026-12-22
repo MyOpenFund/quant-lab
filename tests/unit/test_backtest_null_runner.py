@@ -5,6 +5,8 @@ disclosure of a non-zero threshold."""
 from __future__ import annotations
 
 import json
+import os
+import sys
 
 import pytest
 
@@ -218,3 +220,97 @@ def test_non_zero_threshold_disclosed(kind):
     w0 = no_effect_world(6, 2, seed=33, hypothesis=EXCESS)
     rep0 = run_null(w0.sheet, w0.catalog, w0.real(), kind=kind, **({"draws": 2} if kind == "relabel" else {}))
     assert "null_tests_zero_not_threshold" not in {x.code for x in rep0.disclosures}
+
+
+_FORK_PARENT = r"""
+import os, sys, time
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
+from quant_lab.backtest import nulls
+from quant_lab.backtest.jobs import run_lock
+
+def hold(_):
+    time.sleep(120)
+
+with run_lock(sys.argv[1]):
+    ex = ProcessPoolExecutor(2, mp_context=mp.get_context("fork"), initializer=nulls._init, initargs=(None,))
+    fs = [ex.submit(hold, i) for i in range(2)]
+    time.sleep(1.0)
+    print(" ".join(str(p) for p in ex._processes), flush=True)
+    time.sleep(120)
+"""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(") ")[-1][:1] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="fork workers on Linux only")
+def test_a_killed_parent_does_not_leave_the_lock_to_its_workers(tmp_path):
+    """Forked workers do not keep the run lock: after the parent is killed (SIGKILL, no cleanup), the lock is free
+    within seconds, and the orphaned workers exit on their own."""
+    import signal
+    import subprocess
+    import time
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    parent = subprocess.Popen([sys.executable, "-c", _FORK_PARENT, str(tmp_path)], stdout=subprocess.PIPE,
+                              env=env, text=True)  # fmt: skip
+    pids: list[int] = []
+    try:
+        pids = [int(x) for x in parent.stdout.readline().split()]
+        assert len(pids) == 2
+        with pytest.raises(QuantLabError, match="run_in_progress"), run_lock(tmp_path):
+            pass
+        parent.send_signal(signal.SIGKILL)
+        parent.wait(10)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                with run_lock(tmp_path):
+                    break
+            except QuantLabError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.1)
+        deadline = time.monotonic() + 5.0
+        while any(_alive(p) for p in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not any(_alive(p) for p in pids)
+    finally:
+        parent.kill()
+        for p in pids:
+            if _alive(p):
+                os.kill(p, signal.SIGKILL)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_closes_its_copy_of_the_lock(tmp_path):
+    """The child of a fork made while the lock is held has no copy of its descriptor (the lock stays the
+    parent's): a worker that outlives its parent cannot keep the directory locked, watchdog or not."""
+    from quant_lab.backtest import jobs
+
+    with run_lock(tmp_path):
+        (fd,) = jobs._HELD_LOCKS
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # the child: report whether the descriptor is still open, then leave without cleanup
+            try:
+                os.fstat(fd)
+                kept = b"1"
+            except OSError:
+                kept = b"0"
+            os.write(w, kept + (b"1" if jobs._HELD_LOCKS else b"0"))
+            os._exit(0)
+        os.close(w)
+        out = os.read(r, 2)
+        os.close(r)
+        os.waitpid(pid, 0)
+        assert out == b"00"
+        with pytest.raises(QuantLabError, match="run_in_progress"), run_lock(tmp_path):
+            pass
+    assert not jobs._HELD_LOCKS
