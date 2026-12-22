@@ -838,7 +838,9 @@ def test_a_run_dir_checkpoint_with_another_observed_is_discarded_not_fatal(tmp_p
     res = run_backtest(sh, cat, options=RunOptions(out_dir=out))
     assert res.evaluation.nulls.main.status == "done"
     assert (out / "nulls" / "relabel.stale.jsonl").read_text() == edited
-    assert "null_checkpoint_discarded" in {d["code"] for d in _result_json(out)["disclosures"]}
+    msg = {d["code"]: d["message"] for d in _result_json(out)["disclosures"]}["null_checkpoint_discarded"]
+    assert "belongs to" in msg  # the checkpoint's own refusal is named
+    assert str(tmp_path) not in msg
     assert jobs.read_status(out)["state"] == "completed"
 
 

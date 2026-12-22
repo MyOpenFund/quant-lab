@@ -88,16 +88,38 @@ _BLAS = {"depth": 0, "limits": None}
 _BLAS_LOCK = threading.Lock()
 
 
+def _free_blas_control() -> None:
+    """Let any thread change the BLAS limit: threadpoolctl lets only the thread that first set a pthreads OpenBLAS
+    limit change it again, and only its ``with`` form gives that control back."""
+    import threadpoolctl
+
+    ctl = getattr(threadpoolctl, "OpenBLASController", None)
+    if ctl is not None and hasattr(ctl, "clear_controlling_thread"):
+        ctl.clear_controlling_thread(force=True)
+
+
+def _reset_blas_after_fork() -> None:  # a forked worker starts with no block open and a free lock
+    global _BLAS_LOCK
+    _BLAS_LOCK = threading.Lock()
+    _BLAS["depth"], _BLAS["limits"] = 0, None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_blas_after_fork)
+
+
 @contextlib.contextmanager
 def one_blas_thread():
-    """Hold BLAS (and OpenMP) to one thread inside the block (``threadpoolctl.threadpool_limits(1)``). Re-entrant:
-    only the outermost block sets the limit and gives the earlier one back, so the reruns nested in a run cost
-    nothing more."""
+    """Hold BLAS to one thread inside the block (``threadpool_limits(limits=1, user_api="blas")``; OpenMP, which
+    a text encoder may use, is left alone) [OURS]. Re-entrant and safe across threads: only the outermost block,
+    whichever thread enters or leaves it, sets the limit and gives the earlier one back, so the reruns nested in a
+    run cost nothing more. A forked worker starts afresh and sets its own limit."""
     from threadpoolctl import threadpool_limits
 
     with _BLAS_LOCK:
         if _BLAS["depth"] == 0:
-            _BLAS["limits"] = threadpool_limits(1)
+            _free_blas_control()
+            _BLAS["limits"] = threadpool_limits(limits=1, user_api="blas")
         _BLAS["depth"] += 1
     try:
         yield
@@ -106,7 +128,9 @@ def one_blas_thread():
             _BLAS["depth"] -= 1
             if _BLAS["depth"] == 0:
                 limits, _BLAS["limits"] = _BLAS["limits"], None
+                _free_blas_control()
                 limits.restore_original_limits()
+                _free_blas_control()
 
 
 @dataclass(frozen=True)

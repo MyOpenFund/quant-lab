@@ -713,9 +713,13 @@ def _run_leg(sheet, catalog, real, out: Path | None, disclosures: list[Disclosur
         path = None if out is None else out / "nulls" / f"{kind}.jsonl"
         if e.code != "bad_checkpoint" or path is None or not path.is_file():
             raise
+        from quant_lab.backtest.jobs import scrub_paths
+
+        why = scrub_paths(e.message)
     os.replace(path, path.with_name(f"{kind}{STALE_SUFFIX}"))
     disclosures.append(Disclosure("null_checkpoint_discarded", f"the run directory's {kind} checkpoint could not be "
-                                  f"read back for this run: moved to nulls/{kind}{STALE_SUFFIX}, the leg ran afresh"))  # fmt: skip
+                                  f"read back for this run ({why}): moved to nulls/{kind}{STALE_SUFFIX}, the leg ran "
+                                  "afresh"))  # fmt: skip
     return run_null(sheet, catalog, real, kind=kind, out_dir=out, **kw)
 
 

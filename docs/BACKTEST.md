@@ -1042,7 +1042,7 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
 - **The real run is recorded.** It is a look at the real result, so it enters the search ledger like any
   top-level run, its start entry marked `kind_of_run: "dryrun"` (`RunOptions.kind_of_run`): with the same sheet
   hash it adds a run, not a variant. Its result discloses `lookahead_in_dryrun` (its look-ahead test is the dry
-  run's). The whole dry run holds one BLAS thread (`engine.one_blas_thread`, `threadpool_limits(1)`), as the
+  run's). The whole dry run holds one BLAS thread (`engine.one_blas_thread`, `threadpool_limits(limits=1, user_api="blas")`; OpenMP is left alone), as the
   reruns compared with it exactly do, so a prediction cannot differ in the last bit. A `sheet_path` holding another sheet is refused before the run
   (`[bad_option]`). `dryrun.json`'s `ledger` gives the real run's `recorded`, `run_id` and `kind_of_run`. Every
   other run of the dry run is internal (no ledger entry, no statistic, no look-ahead test, nothing written).
@@ -1521,7 +1521,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | dry-run finite-draw floor | the location criterion is untestable (a failure) with fewer than 20 finite draws on a side | `dry_run_sheet(min_finite_draws=)`, `sheet.NULL_DRAWS_MIN` | [OURS] |
 | dry-run rank IC comparison | median universe per decision of at least 3 names (`IC_MIN_NAMES`), else the gross t | `dryrun._compared` | [OURS] |
 | dry-run criteria and file | `DEFAULT_CRITERIA`: 20 cuts, 3 fast-path draws, 20 random-text draws, 200 null draws, z 3.29, 20 finite draws; recorded in `dryrun.json` (`DRYRUN_SCHEMA`, `quant-lab/backtest-dryrun/v1`) as used | `dryrun.DEFAULT_CRITERIA`, `dryrun.DRYRUN_SCHEMA` | the cuts and z from the spec and phase 1; the draw counts [OURS] |
-| run, rerun and evaluation threads | one BLAS thread (`threadpool_limits(1)`) for a whole run, its evaluation, the look-ahead test, a null leg and a dry run; one per pool worker | `engine.one_blas_thread` | [OURS] |
+| run, rerun and evaluation threads | one BLAS thread (`threadpool_limits(limits=1, user_api="blas")`, OpenMP left alone, safe across threads) for a whole run, its evaluation, the look-ahead test, a null leg and a dry run; one per pool worker | `engine.one_blas_thread` | [OURS] |
 | dry-run real run | recorded in the search ledger (`kind_of_run: "dryrun"`); its own look-ahead test off (the dry run's replaces it) | `dryrun.dry_run_sheet` | the record from the spec; the test off [OURS] |
 | dry-run fast path | 3 draws of the main null, prepared replay equal to a replay without it (equity frame, journal lines but `replayed` and the hashes); offsets spread evenly, from 1 when too few, the real predictions when there is none | `dryrun.DRYRUN_FAST_PATH_DRAWS` | [OURS] |
 | dry-run random-text location | 20 random-text draws against the main null (the sheet's draws, else 200); compared on the rank IC t for ranking sheets of several names or `signal_link`, the gross t for other strategy returns, the registered t for one-entity `signal_link`; z 3.29 | `dryrun.DRYRUN_RANDOM_TEXT_DRAWS`, `dryrun.DRYRUN_NULL_DRAWS`, `dryrun.Z_LOCATION`, `dryrun.location_check` | phase 1's `null_location`; the statistic choice and the draw counts [OURS] |
@@ -1547,7 +1547,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % power, t form; the Sharpe form for DSR-governed hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |
-| attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | `evaluate.evaluate` | [OURS] |
+| attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the corrected analytic leg is missing (`analytic_leg_unavailable`) or the null p is NaN | `evaluate.evaluate` | [OURS] |
 | null draws in the decision | a leg with fewer than 20 usable draws is `null_draws_below_20` | `evaluate.NULL_DRAWS_MIN_P` | from the empirical p |
 | result timings | the null reports in `result.json` leave out `seconds` and `workers` (the `Evaluation` keeps them) | `result` | [OURS] |
 | stale null checkpoint in a run directory | moved to `nulls/<kind>.stale.jsonl`, the leg rerun, `null_checkpoint_discarded` (also a head that differs only in the observed value, or a file the leg refuses with `[bad_checkpoint]`: rerun once); an explicit `checkpoint=` stays `[bad_checkpoint]` | `evaluate.STALE_SUFFIX` | [OURS] |
