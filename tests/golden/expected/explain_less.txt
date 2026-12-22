@@ -1,7 +1,7 @@
 Header
 Strategy momentum-test (Momentum test).
 Question: Do past winners keep winning?
-No family declared: the multiple-testing correction counts every variant in the search ledger.
+No family declared: the multiple-testing correction counts the variants of the sheet id momentum-test, and the whole search ledger's count is printed beside it.
 Seed 7: every random draw of the run derives from it.
 
 Period

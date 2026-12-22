@@ -7,23 +7,29 @@ import json
 import math
 import multiprocessing as mp
 import os
+import shutil
 import socket
 import sys
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from backtest_world import World
+from quant_lab.backtest import search
+from quant_lab.backtest import sheet as sheet_module
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.models import ModelInfo, Prediction, model
 from quant_lab.backtest.search import (
     COMMON_DATES_MIN,
     LEDGER_SCHEMA,
+    LedgerEntry,
     SearchLedger,
     _dumps,
     _locked,
@@ -35,8 +41,9 @@ from quant_lab.backtest.search import (
     resolve_ledger,
     rho_bar_matrix,
     search_counts,
+    variant_key,
 )
-from quant_lab.backtest.sheet import sheet_hash
+from quant_lab.backtest.sheet import sheet_hash, variant_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.stats.sharpe import deflated_sharpe, psr, sharpe_moments
@@ -190,15 +197,31 @@ def test_rerun_of_a_hash_is_a_run_not_a_variant():
     assert (c.ledger_runs, c.ledger_variants, c.killed_or_failed) == (2, 1, 0)
 
 
-def test_evaluation_only_edit_adds_a_variant():
-    s1 = sheet()
-    s2 = sheet(evaluation={"lookahead_check": "off", "nulls": {"draws": 20}})
-    assert sheet_hash(s1) != sheet_hash(s2)
+def test_draws_edit_is_one_variant_two_runs():  # 20 then 200 draws, everything else the same
+    s1 = sheet(evaluation={"lookahead_check": "off", "nulls": {"draws": 20}})
+    s2 = sheet(evaluation={"lookahead_check": "off", "nulls": {"draws": 200}})
+    assert sheet_hash(s1) != sheet_hash(s2) and variant_hash(s1) == variant_hash(s2)
+    w = world()
+    run_backtest(s1, w.catalog())
+    r2 = run_backtest(s2, w.catalog())
+    entries = SearchLedger().entries()
+    c = search_counts(ledger_prefix(entries, r2.ledger["run_id"]), s2)
+    assert (c.ledger_runs, c.ledger_variants, c.family_runs, c.family_variants) == (2, 1, 2, 1)
+    starts = [e for e in entries if e.kind == "start"]
+    assert [e.variant_hash for e in starts] == [variant_hash(s1)] * 2
+    assert [e.sheet_hash for e in starts] == [sheet_hash(s1), sheet_hash(s2)]  # the record keeps the sheet
+    t = effective_trials(entries, s2, current_run_id=r2.ledger["run_id"], path=SearchLedger().path)
+    assert t.n == 1
+
+
+def test_kind_edit_is_two_variants():
+    s1 = sheet(evaluation={"lookahead_check": "off", "nulls": {"kind": "relabel"}})
+    s2 = sheet(evaluation={"lookahead_check": "off", "nulls": {"kind": "time_shift"}})
     led = SearchLedger()
     record(led, s1, np.ones(10))
     rid = record(led, s2, np.ones(10))
     c = search_counts(ledger_prefix(led.entries(), rid), s2)
-    assert (c.ledger_runs, c.ledger_variants) == (2, 2)
+    assert (c.ledger_runs, c.ledger_variants, c.family_variants) == (2, 2, 2)
 
 
 def test_family_narrows_and_both_counts_shown():
@@ -216,8 +239,157 @@ def test_family_narrows_and_both_counts_shown():
     assert c.first_entry_at == led.entries()[0].at
     t = effective_trials(led.entries(), sx, current_run_id=led.entries()[-1].run_id, path=led.path)
     assert t.n == 2
+    # undeclared: the family is the sheet id, and the starts that declared family x are not in it
+    by_id = search_counts(led.entries(), sheet(seed=0))
+    assert by_id.family == "momentum-test" and (by_id.family_runs, by_id.ledger_runs) == (3, 6)
+    # a declared family equal to an id gathers that id's undeclared starts too: both read as one family
+    same = search_counts(led.entries(), sheet(seed=0, family="momentum-test"))
+    assert (same.family, same.family_runs) == ("momentum-test", 3)
+
+
+def test_family_default_ledger_counts_the_whole_ledger(monkeypatch):
+    monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
+    led = SearchLedger()
+    rng = np.random.default_rng(1)
+    record(led, sheet(seed=0), rng.normal(size=50))
+    record(led, sheet(seed=1, family="x"), rng.normal(size=50))
     whole = search_counts(led.entries(), sheet(seed=0))
-    assert whole.family is None and whole.family_runs == whole.ledger_runs == 6
+    assert whole.family is None and whole.family_runs == whole.ledger_runs == 2
+    assert search_counts(led.entries(), sheet(seed=1, family="x")).family_runs == 1
+
+
+def test_effective_family():
+    assert search.effective_family(sheet()) == "momentum-test"
+    assert search.effective_family(sheet(family="x")) == "x"
+    assert search.FAMILY_DEFAULT == "id"
+
+
+def test_unknown_family_default_is_refused(monkeypatch):
+    monkeypatch.setattr(search, "FAMILY_DEFAULT", "project")
+    with pytest.raises(QuantLabError, match="bad_option"):
+        search.effective_family(sheet())
+
+
+def unrelated(led: SearchLedger, n: int) -> None:
+    """``n`` completed variants of other strategies (other sheet ids, no family)."""
+    rng = np.random.default_rng(5)
+    for k in range(n):
+        record(led, run_sheet(world(), id=f"other-{k}"), rng.normal(size=30))
+
+
+def test_family_defaults_to_the_id_and_is_disclosed():  # 30 unrelated variants elsewhere in the ledger
+    unrelated(SearchLedger(), 30)
+    w = world()
+    r = run_backtest(run_sheet(w, id="mom"), w.catalog())
+    s = r.evaluation.search
+    assert (s.counts.family, s.counts.family_variants, s.counts.ledger_variants) == ("mom", 1, 31)
+    assert s.trials.n == 1
+    d = next(x for x in r.evaluation.disclosures if x.code == "family_defaulted")
+    assert "mom" in d.message and "31 variants" in d.message
+
+
+def test_declared_family_is_not_disclosed_as_defaulted():
+    w = world()
+    r = run_backtest(run_sheet(w, id="mom", family="mom"), w.catalog())
+    assert "family_defaulted" not in codes(r.evaluation.disclosures)
+
+
+def test_family_default_ledger_option(monkeypatch):
+    monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
+    unrelated(SearchLedger(), 30)
+    w = world()
+    r = run_backtest(run_sheet(w, id="mom"), w.catalog())
+    c = r.evaluation.search.counts
+    assert c.family is None and c.family_variants == 31 and r.evaluation.search.trials.n == 31
+    assert "family_defaulted" not in codes(r.evaluation.disclosures)
+
+
+# --- the variant hash in the ledger, and a ledger written before it ----------------------------------------
+
+LEDGER_A282090 = Path(__file__).resolve().parents[1] / "fixtures" / "ledger_a282090"
+
+
+def copy_fixture(tmp_path) -> Path:
+    dst = tmp_path / "ledger"
+    shutil.copytree(LEDGER_A282090, dst, ignore=shutil.ignore_patterns("README"))
+    return dst
+
+
+def legacy_start_entry(sheet_hash: str = "a" * 64) -> LedgerEntry:
+    """A start entry as the code before the variant hash wrote it (no ``variant_hash``)."""
+    e = LedgerEntry(kind="start", run_id="r", at=datetime(2024, 1, 2, tzinfo=UTC), prev_hash=ledger_genesis(),
+                    sheet_id="s", sheet_hash=sheet_hash, data_fingerprint="fp", model_code_version={},
+                    kind_of_run="run", prepared=False)  # fmt: skip
+    return e.model_copy(update={"hash": entry_hash(e)})
+
+
+def test_a282090_ledger_still_chains(tmp_path, monkeypatch):  # bytes written before the variant hash
+    led = copy_fixture(tmp_path)
+    assert check_ledger(led).ok
+    entries = SearchLedger(led).entries()
+    starts = [e for e in entries if e.kind == "start"]
+    assert len(starts) == 3 and all(e.variant_hash is None for e in starts)
+    assert [_dumps(e.dump()) for e in entries] == (led / "entries.jsonl").read_text().splitlines()
+    last = entries[-1]
+    s = run_sheet(world(), evaluation={"lookahead_check": "off", "nulls": {"draws": 20}})
+    # the sheet hash of that run predates the evaluation parameters: bind the record check to the stored one
+    stored = {e.run_id: e.sheet_hash for e in starts}[last.run_id]
+    monkeypatch.setattr(sheet_module, "sheet_hash", lambda _s: stored)
+    t = effective_trials(entries, s, current_run_id=last.run_id, path=led)
+    assert t.n == 2 and t.n_comparable == 2  # a rerun of one sheet, and another sheet hash
+    c = search_counts(entries, s)
+    assert (c.ledger_runs, c.ledger_variants, c.family, c.family_variants) == (3, 2, "momentum-test", 2)
+
+
+def test_appending_to_a282090_ledger_keeps_the_chain(tmp_path):
+    led = copy_fixture(tmp_path)
+    w = world()
+    s = run_sheet(w)
+    r = run_backtest(s, w.catalog(), options=RunOptions(ledger=led))
+    assert check_ledger(led).ok
+    entries = SearchLedger(led).entries()
+    assert entries[-1].run_id == r.ledger["run_id"] and entries[-2].variant_hash == variant_hash(s)
+    # the old starts key by their sheet hash, the new one by its variant hash: one more variant
+    t = effective_trials(entries, s, current_run_id=r.ledger["run_id"], path=led)
+    assert t.n == 3
+
+
+def test_dump_omits_absent_variant_hash():
+    e = legacy_start_entry()
+    assert "variant_hash" not in e.dump() and "variant_hash" not in e.dump(with_hash=False)
+    with_vh = LedgerEntry(**{**e.dump(), "at": e.at, "variant_hash": "b" * 64, "hash": ""})
+    assert with_vh.dump()["variant_hash"] == "b" * 64 and entry_hash(with_vh) != entry_hash(e)
+
+
+def test_entry_without_variant_hash_keys_by_sheet_hash():
+    assert variant_key(legacy_start_entry(sheet_hash="a" * 64))[0] == "a" * 64
+    led = SearchLedger()
+    s = sheet()
+    led.start(s, data_fingerprint="fp", model_code_version={})
+    start = led.entries()[0]
+    assert start.variant_hash == variant_hash(s) and variant_key(start)[0] == variant_hash(s)
+
+
+@pytest.mark.parametrize("kind", ["complete", "fail"])
+def test_variant_hash_only_on_start(kind):
+    fields = {
+        "complete": {"series_file": "series/r.parquet", "series_sha256": "x", "n": 1, "frequency": "session",
+                     "quantity": "excess_return"},
+        "fail": {"error_code": "x"},
+    }[kind]  # fmt: skip
+    base = {"kind": kind, "run_id": "r", "at": datetime(2024, 1, 2, tzinfo=UTC), "prev_hash": "p", **fields}
+    assert LedgerEntry(**base).variant_hash is None
+    with pytest.raises(ValidationError, match="variant_hash"):
+        LedgerEntry(**base, variant_hash="x")
+
+
+def test_effective_trials_still_checks_the_sheet_hash():  # the record identity is unchanged
+    w = world()
+    s20 = sheet(evaluation={"lookahead_check": "off", "nulls": {"draws": 20}})
+    s200 = sheet(evaluation={"lookahead_check": "off", "nulls": {"draws": 200}})
+    r = run_backtest(s20, w.catalog())
+    with pytest.raises(QuantLabError, match="ledger_sheet_mismatch"):
+        effective_trials(SearchLedger().entries(), s200, current_run_id=r.ledger["run_id"])
 
 
 def test_rho_bar_uses_statistic_series_not_returns():

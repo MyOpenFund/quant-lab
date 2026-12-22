@@ -749,7 +749,10 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
     if counts is None:
         disclosures.append(Disclosure("search_not_recorded", "the run is not in a search ledger: the correction "
                                       "counts it as the only trial (N_eff = 1)"))  # fmt: skip
-    elif trials.n_eff_unreliable:
+    if counts is not None and sheet.family is None and counts.family is not None:
+        disclosures.append(Disclosure("family_defaulted", f"the family is the sheet id {sheet.id}: the ledger holds "
+                                      f"{counts.ledger_variants} variants in all"))  # fmt: skip
+    if counts is not None and trials.n_eff_unreliable:
         disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable variants for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "
                                       "with more trials than observations"))  # fmt: skip

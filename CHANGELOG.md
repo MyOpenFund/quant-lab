@@ -259,6 +259,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   that change only a result's precision or display (null and random-text draws, `max_offsets`, baselines,
   `equal_weight`, look-ahead cuts, `ruin_level`, metrics). Every sheet hash changes once (the new fields have
   defaults, and defaults are hashed); the goldens carrying one are regenerated.
+- **Search ledger variants.** A start entry records `variant_hash`; `variant_key` reads it (the sheet hash
+  for an entry written before it), so an evaluation-only edit of a precision field is the same variant run
+  again. `LedgerEntry.dump()` leaves an absent `variant_hash` out, so older ledgers keep their chain. A sheet
+  without a `family` is counted in the family of its sheet id (`search.FAMILY_DEFAULT = "id"`, `"ledger"` for
+  the whole ledger; `effective_family`), disclosed `family_defaulted`; both counts are printed.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:
@@ -274,6 +279,11 @@ written against the development tree:
 - Every sheet hash changes once more with the evaluation parameters (`on_bankrupt`, `ruin_level`,
   `equal_weight`, `net_leg`, `search`, `nulls.time_shift`): a run directory written before it is bound to its old
   sheet hash; rerun the sheet.
+- A search ledger written before the variant hash keeps its chain and counts its entries by sheet hash; a
+  sheet rerun after it is one more variant there: start a fresh ledger, or declare a family. An earlier install
+  refuses a ledger with entries that carry a variant hash: do not share a ledger between versions.
+- A sheet without `family` is now counted in its sheet id's family, not the whole ledger
+  (`search.FAMILY_DEFAULT`).
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
 

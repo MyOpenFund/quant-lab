@@ -1195,7 +1195,8 @@ fresh directory per test (`tests/conftest.py`; module- and session-scoped fixtur
 test writes to the home directory and no test's runs change another's counts.
 
 **What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet` and `ledger.lock`.
-- A `start` entry is written before the run's first booking window: run id, sheet id and hash, `family`, the
+- A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
+  variant hash, the declared `family` (`None` when undeclared), the
   hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
   version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
   `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
@@ -1223,7 +1224,8 @@ test writes to the home directory and no test's runs change another's counts.
   mounted with `nolock`, locks are local to each client, so two hosts writing to one ledger are not serialised
   and can break the chain; give each host its own ledger, or use a mount with working locks.
 - Entries are hash-chained as the journal is: `hash` is the sha256 of the entry's canonical JSON without
-  `hash`, `prev_hash` the previous entry's (`ledger_genesis()` first). Deleting the ledger cannot be
+  `hash` (a field added later, `variant_hash`, is written only when set), `prev_hash` the previous entry's
+  (`ledger_genesis()` first). Deleting the ledger cannot be
   prevented; editing an entry breaks the chain. A full rewrite (entries removed and every hash recomputed) is
   caught only against a hash kept elsewhere: `check_ledger(path, expect_hash=<a result's prefix_hash>)`.
 - A crash inside a write leaves a partial last line: readers ignore it, `check_ledger` reports it, and the next
@@ -1237,14 +1239,35 @@ test writes to the home directory and no test's runs change another's counts.
   open, the trace of removed entries), `expect_found`, `n_entries`, `first_at` and `detail`. It reads the lines
   under the lock and hashes the series files after releasing it.
 
-**Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: sheet hash, data fingerprint,
-model code version and replay hash. A rerun of the same sheet on the same data and code adds a run, not a
-variant; the same sheet on other data, with changed model code, or replaying other predictions is another trial
-(a recorded replay also discloses `replayed_run_recorded`). The sheet hash covers `hypothesis` and
-`evaluation`, so an edit of the evaluation alone (null draws, baselines) makes a new variant: N can only grow.
-`search_counts` gives the runs and variants of the whole ledger and of the sheet's `family` (the whole ledger
-when the sheet names none; both counts are printed, so renaming hides nothing), the family's runs killed or
-failed (runs still in flight when the entries were read count there too), and the first entry's date.
+**Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: variant hash
+([the strategy sheet](#the-strategy-sheet)), data fingerprint, model code version and replay hash. A rerun of
+the same sheet on the same data and code adds a run, not a variant; so does an edit of a field the variant hash
+leaves out (20 and then 200 null draws, a baseline added); the same sheet on other data, with changed model
+code, or replaying other predictions is another trial (a recorded replay also discloses
+`replayed_run_recorded`), and so is an edit of any other field (`nulls.kind`, `predictive_se`,
+`on_bankrupt`, ...). The start entry also keeps the sheet hash: the run directory, the journal, the null
+checkpoints and `effective_trials`' check that the run ran the sheet given (`[ledger_sheet_mismatch]`) still
+bind the full sheet. `search_counts` gives the runs and variants of the whole ledger and of the sheet's family,
+the family's runs killed or failed (runs still in flight when the entries were read count there too), and the
+first entry's date.
+
+**The family.** `effective_family(sheet)` is the sheet's `family`, else, under `FAMILY_DEFAULT = "id"` (the
+default), its sheet id; under `"ledger"` an undeclared family is the whole ledger. A start entry belongs to its
+declared `family`, else to its sheet id's family under `"id"`. The effective family is computed at read time
+(the start entry keeps the declared `family`, `None` when undeclared), so changing `FAMILY_DEFAULT` re-reads old
+ledgers consistently. Both counts are printed, the family's and the whole ledger's; a run whose family came from
+the default discloses `family_defaulted` ("the family is the sheet id <id>: the ledger holds <n> variants in
+all"). Renaming the sheet id for each variant escapes the family count, which `validate` cannot see: keep one
+`family` name across every variant of an idea.
+
+**Older ledgers.** A start entry written before entries carried a variant hash has none and keys by its sheet
+hash; `LedgerEntry.dump()` leaves an absent `variant_hash` out of the canonical JSON, so every older line
+re-hashes to its stored `hash` and an older ledger keeps a valid chain when new entries are appended
+(`tests/fixtures/ledger_a282090/`, written by the earlier code, is checked). A sheet rerun after the change
+is a new variant of an older ledger (its start carries a variant hash, and the sheet hash covered other fields):
+start a fresh ledger, or declare a family, for work begun after it. The reverse does not hold: an earlier
+install refuses a ledger with entries that carry a variant hash (`extra="forbid"`), so do not share a ledger
+between versions.
 
 **The run's prefix.** `ledger_prefix(entries, run_id)` is the ledger up to and including the run's completion
 entry; every count and trial set of a run is computed on it, so its numbers do not move when later runs are
@@ -1519,6 +1542,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
 | statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
+| family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family` | the sheet id from a review ruling; the choice between the two is open [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
 | variant hash | the non-default leaves of the canonical sheet without `VARIANT_HASH_EXCLUDED` (null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | draws, baselines and cuts from a review ruling; `max_offsets`, `equal_weight`, `ruin_level` and metrics [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | review ruling |

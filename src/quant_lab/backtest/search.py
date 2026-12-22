@@ -26,10 +26,15 @@ aside to ``entries.partial-<instant>`` before appending (its run counts as kille
 newline that is a whole entry continuing the chain is not a crash: the next write refuses it
 (``[ledger_partial_line_valid]``). Entries carry no absolute path and no host name.
 
-A **variant** is a distinct ``(sheet hash, data fingerprint, model code version, replay hash)``: the same sheet
-on other data, with other model code, or replaying other predictions is another trial. Counts and trials of a
-run are computed on its **prefix** (``ledger_prefix``): the entries up to and including its own completion
-entry, so they do not move when later runs are recorded.
+A **variant** is a distinct ``(variant hash, data fingerprint, model code version, replay hash)``
+(``variant_key``): the same sheet on other data, with other model code, or replaying other predictions is
+another trial, while an edit of a field the variant hash leaves out (``sheet.VARIANT_HASH_EXCLUDED``: null
+draws, baselines, ...) is the same trial run again. A start entry written before entries carried a variant
+hash keys by its sheet hash. Optional fields absent from an entry (``variant_hash``) are left out of its
+canonical JSON, so an older line re-hashes to its stored ``hash``. Counts and trials of a run are computed on
+its **prefix** (``ledger_prefix``): the entries up to and including its own completion entry, so they do not
+move when later runs are recorded, and within its **family** (``effective_family``): the sheet's ``family``,
+else its id (``FAMILY_DEFAULT``), read at read time from each start entry's declared family and sheet id.
 """
 
 from __future__ import annotations
@@ -61,6 +66,7 @@ from quant_lab.stats.sharpe import sharpe_moments
 
 __all__ = [
     "COMMON_DATES_MIN",
+    "FAMILY_DEFAULT",
     "LEDGER_ENV",
     "LEDGER_SCHEMA",
     "LOCK_TIMEOUT_S",
@@ -72,6 +78,7 @@ __all__ = [
     "SearchLedger",
     "TrialSet",
     "check_ledger",
+    "effective_family",
     "effective_trials",
     "entry_hash",
     "ledger_genesis",
@@ -98,6 +105,11 @@ LOCK_POLL_S = 0.01
 
 COMMON_DATES_MIN = 252
 """The fewest common dates a pair of statistic series needs to enter the average correlation."""
+
+FAMILY_DEFAULT: Literal["id", "ledger"] = "id"
+"""The family of a sheet that declares none: ``"id"``, its sheet id (a start entry without a family belongs to
+its sheet id's family), or ``"ledger"``, the whole ledger [OURS]. Read at read time, so changing it re-reads
+old ledgers consistently; the ledger-wide counts are printed beside the family's either way."""
 
 NO_HYPOTHESIS_QUANTITY = "excess_return"
 """The registered quantity of a run without a hypothesis, for comparability [OURS: the default series]."""
@@ -126,7 +138,8 @@ _COMPLETE = ("series_file", "series_sha256", "n", "frequency", "quantity")
 
 
 class LedgerEntry(_Strict):
-    """One ledger line. ``start``: the variant (sheet id and hash, family, hypothesis, currency), the data
+    """One ledger line. ``start``: the variant (sheet id, sheet hash and ``variant_hash``, which entries written
+    before it lack, the declared family, hypothesis, currency), the data
     fingerprint, the model code version, ``kind_of_run`` (``run`` or ``dryrun``), and how the run was driven:
     ``replay_sha256`` (the hash of the replayed predictions, or null), ``stop_after`` or ``stop_at`` (a cut
     run) and ``prepared`` (a prepared rerun). ``complete``: the series file (exactly
@@ -143,6 +156,7 @@ class LedgerEntry(_Strict):
     # start
     sheet_id: str | None = None
     sheet_hash: str | None = None
+    variant_hash: str | None = None
     family: str | None = None
     hypothesis: LedgerHypothesis | None = None
     currency: str | None = None
@@ -180,6 +194,8 @@ class LedgerEntry(_Strict):
                 raise ValueError(f"{f} must be finite or null")
         if self.kind == "complete" and self.series_file != series_file_of(self.run_id):
             raise ValueError(f"series_file must be {series_file_of(self.run_id)!r}")
+        if self.kind != "start" and self.variant_hash is not None:
+            raise ValueError("variant_hash is written on start entries only")
         return self
 
     @property
@@ -188,7 +204,16 @@ class LedgerEntry(_Strict):
         return self.stop_after is not None or self.stop_at is not None
 
     def dump(self, *, with_hash: bool = True) -> dict:
-        return json.loads(self.model_dump_json(by_alias=True, exclude=None if with_hash else {"hash"}))
+        """The entry's canonical mapping; an absent optional field (``_OMIT_WHEN_NONE``) is left out, so an
+        entry written before the field existed re-hashes to its stored ``hash``."""
+        exclude = {f for f in _OMIT_WHEN_NONE if getattr(self, f) is None}
+        if not with_hash:
+            exclude.add("hash")
+        return json.loads(self.model_dump_json(by_alias=True, exclude=exclude or None))
+
+
+_OMIT_WHEN_NONE = ("variant_hash",)
+"""Fields added to the entry after the ledger format was first written: dumped only when set."""
 
 
 def series_file_of(run_id: str) -> str:
@@ -230,9 +255,30 @@ def _finite_or_none(x: float) -> float | None:
 
 
 def variant_key(start: LedgerEntry) -> tuple:
-    """What makes a start entry's run another trial: the sheet hash, the data fingerprint, the model code
-    version and the replay hash."""
-    return (start.sheet_hash, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
+    """What makes a start entry's run another trial: the variant hash (the sheet hash for an entry written
+    before it), the data fingerprint, the model code version and the replay hash."""
+    return (start.variant_hash or start.sheet_hash, start.data_fingerprint, _dumps(start.model_code_version),
+            start.replay_sha256)  # fmt: skip
+
+
+def effective_family(sheet) -> str | None:
+    """The family a sheet's counts and trials are taken in: its ``family``, else its id under
+    ``FAMILY_DEFAULT = "id"``, else ``None`` (the whole ledger, ``"ledger"``)."""
+    family = getattr(sheet, "family", None)
+    if family is not None:
+        return family
+    if FAMILY_DEFAULT == "id":
+        return sheet.id
+    if FAMILY_DEFAULT == "ledger":
+        return None
+    raise QuantLabError("bad_option", f"FAMILY_DEFAULT is {FAMILY_DEFAULT!r}: use 'id' or 'ledger'")
+
+
+def _entry_family(start: LedgerEntry) -> str | None:
+    """A start entry's family, read as ``effective_family`` reads a sheet's."""
+    if start.family is not None:
+        return start.family
+    return start.sheet_id if FAMILY_DEFAULT == "id" else None
 
 
 def replay_hash(replay: Mapping[int, Any] | None) -> str | None:
@@ -554,12 +600,13 @@ class SearchLedger:
         prepared: bool = False,
     ) -> str:
         """Record a run's start; returns its run id."""
-        from quant_lab.backtest.sheet import sheet_hash
+        from quant_lab.backtest.sheet import sheet_hash, variant_hash
 
         run_id = f"{_now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:16]}"
         self._append(
             {
                 "kind": "start", "run_id": run_id, "sheet_id": sheet.id, "sheet_hash": sheet_hash(sheet),
+                "variant_hash": variant_hash(sheet),
                 "family": sheet.family, "hypothesis": _hypothesis(sheet), "currency": _currency(sheet),
                 "data_fingerprint": data_fingerprint,
                 "model_code_version": {str(k): (None if v is None else str(v)) for k, v in model_code_version.items()},
@@ -761,8 +808,9 @@ def check_ledger(path: str | Path | None = None, *, expect_hash: str | None = No
 @dataclass(frozen=True)
 class SearchCounts:
     """Runs (start entries) and variants (distinct ``variant_key``) in the whole ledger and in the sheet's
-    family (the whole ledger when the sheet names none, ``family`` None); ``killed_or_failed`` counts the
-    family's runs without a completion, runs still in flight when the entries were read included;
+    family (``effective_family``: its ``family``, else its id, ``None`` for the whole ledger);
+    ``killed_or_failed`` counts the family's runs without a completion, runs still in flight when the entries
+    were read included;
     ``first_entry_at`` the ledger's first entry (both counts and the first date are printed)."""
 
     ledger_runs: int
@@ -780,14 +828,14 @@ class SearchCounts:
 
 
 def _family_starts(entries: Sequence[LedgerEntry], family: str | None) -> list[LedgerEntry]:
-    return [e for e in entries if e.kind == "start" and (family is None or e.family == family)]
+    return [e for e in entries if e.kind == "start" and (family is None or _entry_family(e) == family)]
 
 
 def search_counts(entries: Sequence[LedgerEntry], sheet) -> SearchCounts:
     """The counts of ``entries`` (pass a run's ``ledger_prefix`` to bind them to the run)."""
     starts = [e for e in entries if e.kind == "start"]
     done = {e.run_id for e in entries if e.kind == "complete"}
-    family = getattr(sheet, "family", None)
+    family = effective_family(sheet)
     fam = _family_starts(entries, family)
     return SearchCounts(
         ledger_runs=len(starts),
@@ -911,9 +959,10 @@ def effective_trials(
     entries: Sequence[LedgerEntry], sheet, *, current_run_id: str, path: str | Path | None = None
 ) -> TrialSet:
     """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)``, within the
-    sheet's family. The prefix's hash chain is verified first (``[ledger_chain_broken]``). Each variant is
-    its latest completed uncut run in the prefix (its latest cut run only when it has no uncut one); a variant
-    without a completion counts as independent. ``path`` is the ledger holding the series files."""
+    sheet's family (``effective_family``). The prefix's hash chain is verified first
+    (``[ledger_chain_broken]``). Each variant is its latest completed uncut run in the prefix (its latest cut
+    run only when it has no uncut one); a variant without a completion counts as independent. ``path`` is the
+    ledger holding the series files."""
     from quant_lab.backtest.sheet import sheet_hash
 
     root = resolve_ledger(path)
@@ -932,7 +981,7 @@ def effective_trials(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )
     cur_c = prefix[-1]
-    family = getattr(sheet, "family", None)
+    family = effective_family(sheet)
     order: list[tuple] = []
     fam_ids = set()
     for s in _family_starts(prefix, family):

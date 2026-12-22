@@ -23,6 +23,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.search import effective_family
 from quant_lab.backtest.sheet import STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
 
 __all__ = [
@@ -198,7 +199,14 @@ def _one_entity(s: StrategySheet) -> bool:
 
 def _header(s: StrategySheet, d: _Defaults) -> list[str]:
     out = [f"Strategy {s.id}" + (f" ({s.label})." if s.label else "."), f"Question: {s.question}"]
-    if s.family is None:
+    if s.family is None and effective_family(s) is not None:
+        out.append(
+            "No family declared"
+            + d.note(s, "family", "family")
+            + f": the multiple-testing correction counts the variants of the sheet id {s.id}, and the whole "
+            "search ledger's count is printed beside it."
+        )
+    elif s.family is None:
         out.append(
             "No family declared"
             + d.note(s, "family", "family")

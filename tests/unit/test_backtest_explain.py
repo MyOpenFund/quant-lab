@@ -379,3 +379,13 @@ def test_text_example_parses_with_an_encoder_free_baseline_added():
     d["evaluation"]["baselines"].append({"encoder_free": {"measure": "novelty.terms", "measure_params": {}}})
     assert parse_sheet(d).evaluation.baselines[1].encoder_free.measure == "novelty.terms"
     assert parse_sheet(alpha_dict()).hypothesis.quantity == "alpha"
+
+
+def test_family_sentence_follows_the_family_default(monkeypatch):
+    from quant_lab.backtest import search
+
+    s = example_sheet("price")
+    assert s.family is None
+    assert "counts the variants of the sheet id price-momentum" in explain_sheet(s).text
+    monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
+    assert "counts every variant in the search ledger" in explain_sheet(s).text

@@ -776,8 +776,8 @@ class StrategySheet(_Strict):
     question: str = Field(description="The question the strategy asks, in plain words.")
     family: str | None = Field(
         default=None,
-        description="The search family whose variants the multiple-testing correction counts; none: the whole "
-        "search ledger.",
+        description="The search family whose variants the multiple-testing correction counts; none: the sheet "
+        "id (the whole ledger's count is printed beside it).",
     )
     seed: int = Field(default=0, ge=0, description="The seed every random draw of the run derives from.")
     description: str | None = Field(default=None, description="Free text; not part of the sheet hash.")
