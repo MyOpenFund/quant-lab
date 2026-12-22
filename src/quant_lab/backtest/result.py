@@ -629,8 +629,10 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         c = s.counts
         since = "" if c.first_entry_at is None else f" since {c.first_entry_at.date().isoformat()}"
         fam = "the whole ledger" if c.family is None else repr(c.family)
+        k = s.trials.merged_identical if s.trials is not None else 0
+        merged = f"; {k} identical series merged" if k else ""
         n_variants = (f"{c.ledger_variants} variants tried{since}; {c.family_variants} in family {fam} "
-                      f"(N_eff {_num(s.n_eff)})")  # fmt: skip
+                      f"(N_eff {_num(s.n_eff)}{merged})")  # fmt: skip
     q = ev.registered.quantity
     m = ev.mde.get(q) or {}
     if m.get("value") is None:

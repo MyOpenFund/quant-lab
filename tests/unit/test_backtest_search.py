@@ -354,9 +354,10 @@ def test_appending_to_a282090_ledger_keeps_the_chain(tmp_path):
     assert entries[-1].run_id == r.ledger["run_id"] and entries[-2].variant_hash == variant_hash(s)
     # the old starts key by their sheet hash, the new one by its variant hash: one more variant
     assert search_counts(entries, s).family_variants == 3
-    # the three variants stored the same series: one trial
+    # the three variants stored the same series; the old two merge on their hypothesis, the new one carries an
+    # inference hash they lack, so it stays a trial of its own
     t = effective_trials(entries, s, current_run_id=r.ledger["run_id"], path=led)
-    assert (t.n, t.merged_identical) == (1, 2)
+    assert (t.n, t.merged_identical) == (2, 1)
 
 
 def test_dump_omits_absent_variant_hash():
@@ -1405,7 +1406,8 @@ def test_statistic_key_ignores_nan():
     assert statistic_key(d3, np.array([0.1, 0.0, 0.2])) != statistic_key(d3, np.array([0.1, 0.0, np.inf]))
 
 
-def test_draws_edit_on_short_signal_link_does_not_double_n_eff():  # an evaluation-only edit
+def test_draws_edit_on_short_signal_link_does_not_double_n_eff():
+    """Guards the variant hash's exclusion of the draws (one variant run twice), not the identical-series merge."""
     w = world()
     ev = {"lookahead_check": "off", "nulls": {"draws": 20}}
     run_backtest(run_sheet(w, hypothesis=IC, evaluation=ev), w.catalog())
@@ -1419,6 +1421,124 @@ def test_search_parameters_disclosed():
     ev = {"lookahead_check": "off", "search": {"common_dates_decision": 40}}
     r = run_backtest(run_sheet(w, hypothesis=IC, evaluation=ev), w.catalog())
     d = next(x for x in r.evaluation.disclosures if x.code == "search_parameters_changed")
-    assert "common_dates_decision 40" in d.message
+    assert "common_dates_decision 40" in d.message and "this run's pairs need 40 common dates" in d.message
+    assert r.evaluation.search.trials.min_common == 40
     plain = run_backtest(run_sheet(w, hypothesis=IC), w.catalog())
     assert "search_parameters_changed" not in codes(plain.evaluation.disclosures)
+    off = run_backtest(
+        run_sheet(w, hypothesis=IC, evaluation=ev), w.catalog(), options=RunOptions(ledger=False)
+    )
+    assert "search_parameters_changed" not in codes(off.evaluation.disclosures)
+
+
+def test_other_frequency_parameter_says_it_does_not_apply():
+    w = world()
+    ev = {"lookahead_check": "off", "search": {"common_dates_decision": 40}}
+    r = run_backtest(run_sheet(w, evaluation=ev), w.catalog())  # a per-session series
+    d = next(x for x in r.evaluation.disclosures if x.code == "search_parameters_changed")
+    assert "this run's pairs need 252 common dates" in d.message
+
+
+def test_min_common_is_recorded():
+    led = SearchLedger()
+    rid, s = near_identical(led, 2, 70, noise=0.05, frequency="decision")
+    assert trials_of(led, rid, s).min_common == 60
+    led2 = SearchLedger(led.path.parent / "sessions")
+    rid, s = near_identical(led2, 2, 70, noise=0.05, frequency="session")
+    assert trials_of(led2, rid, s).min_common == 252
+
+
+# --- a merge needs the same test as well as the same series ---------------------------------------------------
+
+
+def one_series_two_tests(led: SearchLedger, first: dict, second: dict) -> tuple[str, object]:
+    """Two variants storing one IC series, with the sheet fields ``first`` and ``second`` (``hypothesis`` and
+    ``evaluation`` overrides)."""
+    ic = np.random.default_rng(34).normal(0.02, 0.1, 120)
+    rid = s = None
+    for k, over in enumerate((first, second)):
+        hyp = {**IC, **over.get("hypothesis", {})}
+        ev = {"lookahead_check": "off", **over.get("evaluation", {})}
+        s = sheet(seed=k, hypothesis=hyp, evaluation=ev)
+        rid = record(led, s, ic, dates=MONTHS, frequency="decision")
+    return rid, s
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({"hypothesis": {"direction": "greater"}}, {"hypothesis": {"direction": "less"}}),
+        ({"hypothesis": {"threshold": 0.0}}, {"hypothesis": {"threshold": 0.05}}),
+        ({"evaluation": {"predictive_se": "ols"}}, {"evaluation": {"predictive_se": "ewc"}}),
+        ({"evaluation": {"nulls": {"kind": "relabel"}}}, {"evaluation": {"nulls": {"kind": "time_shift"}}}),
+        ({}, {"evaluation": {"search": {"common_dates_decision": 40}}}),
+    ],
+)
+def test_same_series_another_test_is_another_trial(first, second):
+    led = SearchLedger()
+    rid, s = one_series_two_tests(led, first, second)
+    t = trials_of(led, rid, s)
+    assert (t.n, t.merged_identical) == (2, 0)
+
+
+def test_same_series_same_test_is_one_trial():
+    led = SearchLedger()
+    rid, s = one_series_two_tests(led, {"evaluation": {"nulls": {"draws": 20}}}, {})
+    assert (trials_of(led, rid, s).n, trials_of(led, rid, s).merged_identical) == (1, 1)
+
+
+def test_start_entry_records_the_inference_hash():
+    led = SearchLedger()
+    s = sheet(hypothesis=IC)
+    led.start(s, data_fingerprint="fp", model_code_version={})
+    e = led.entries()[0]
+    assert e.inference_hash == search.inference_hash(s)
+    assert search.inference_hash(sheet(seed=5, hypothesis=IC)) == e.inference_hash  # the seed is not the test
+    other = sheet(hypothesis={**IC, "direction": "less"})
+    assert search.inference_hash(other) != e.inference_hash
+
+
+def test_dump_omits_absent_inference_hash():
+    e = legacy_start_entry()
+    assert "inference_hash" not in e.dump()
+    with_ih = LedgerEntry(**{**e.dump(), "at": e.at, "inference_hash": "c" * 64, "hash": ""})
+    assert with_ih.dump()["inference_hash"] == "c" * 64 and entry_hash(with_ih) != entry_hash(e)
+    with pytest.raises(ValidationError, match="inference_hash"):
+        LedgerEntry(kind="fail", run_id="r", at=e.at, prev_hash="p", error_code="x", inference_hash="c" * 64)
+
+
+def test_entries_without_inference_hash_merge_on_direction_and_threshold(monkeypatch):
+    monkeypatch.setattr(search, "inference_hash", lambda _s: None)  # entries as written before it
+    led = SearchLedger()
+    rid, s = one_series_two_tests(
+        led, {"hypothesis": {"direction": "greater"}}, {"hypothesis": {"direction": "less"}}
+    )
+    assert trials_of(led, rid, s).n == 2
+    led2 = SearchLedger(led.path.parent / "legacy-same")
+    rid, s = one_series_two_tests(
+        led2, {"evaluation": {"predictive_se": "ols"}}, {"evaluation": {"predictive_se": "ewc"}}
+    )
+    assert trials_of(led2, rid, s).n == 1  # the older entries cannot tell these apart
+
+
+def test_constant_series_never_merge():  # e.g. two strategies that never trade
+    led = SearchLedger()
+    record(led, sheet(seed=0), np.zeros(300))
+    rid = record(led, sheet(seed=1), np.zeros(300))
+    assert trials_of(led, rid, sheet(seed=1)).n == 2
+    led2 = SearchLedger(led.path.parent / "one-value")
+    one = np.full(300, np.nan)
+    one[7] = 0.3
+    record(led2, sheet(seed=0), one)
+    rid = record(led2, sheet(seed=1), one)
+    assert trials_of(led2, rid, sheet(seed=1)).n == 2
+
+
+def test_merge_is_disclosed_and_in_the_plain_box():
+    w = world()
+    run_backtest(run_sheet(w, seed=11), w.catalog())  # a model that draws nothing: the same series
+    r = run_backtest(run_sheet(w), w.catalog())
+    assert r.evaluation.search.trials.merged_identical == 1
+    d = next(x for x in r.evaluation.disclosures if x.code == "identical_series_merged")
+    assert d.count == 1 and "1 variant" in d.message
+    assert "1 identical series merged" in r.result.plain.n_variants

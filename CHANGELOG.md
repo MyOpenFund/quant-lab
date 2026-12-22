@@ -270,8 +270,13 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   frequency: `evaluation.search.common_dates_session` (252) or `common_dates_decision` (60), so monthly and weekly
   decision series pair; `search.COMMON_DATES_MIN` is now `{"session": 252, "decision": 60}` (was 252), and a
   non-default `evaluation.search` is disclosed `search_parameters_changed`. Comparable variants whose read,
-  hash-checked statistic series are identical (`statistic_key`) are one trial in N, ρ̄ and the DSR trial-Sharpe
-  variance; `TrialSet.merged_identical` counts the merges; a variant without a readable series never merges.
+  hash-checked statistic series are identical (`statistic_key`, exact equality, at least 2 distinct finite
+  values) and that are put to the same test are one trial in N, ρ̄ and the DSR trial-Sharpe variance, disclosed
+  `identical_series_merged` and named on the plain box's N_eff line; a variant without a readable series never
+  merges. A start entry records `inference_hash` (the hypothesis and evaluation fields of the variant hash,
+  `search.inference_hash`), left out of the dump when absent; an older entry merges only on the same direction
+  and threshold. `result.json`'s `search.trials` gains `merged_identical` and `min_common` (the minimum used).
+  `evaluation.search` minimums are at least `COMMON_DATES_FLOOR` (30).
 - **Bankruptcy.** Under `evaluation.on_bankrupt: stop` the engine floors the equity frame at the first session
   whose attribution equity is at or below zero (attribution 0, its return -1 there and 0 after; the null's gross
   return 0 after it), on every run and rerun; `continue` keeps the booked path. `BacktestResult.bankruptcy`

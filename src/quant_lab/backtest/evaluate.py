@@ -786,11 +786,17 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         disclosures.append(Disclosure("family_defaulted", f"the family is the sheet id {sheet.id}: the ledger holds "
                                       f"{counts.ledger_variants} variants in all"))  # fmt: skip
     changed = _search_changed(sheet)
-    if changed:
-        disclosures.append(Disclosure("search_parameters_changed", f"the search ledger's correlations use "
-                                      f"{changed} (evaluation.search; the defaults are {_search_defaults()})"))  # fmt: skip
+    if counts is not None and changed:
+        disclosures.append(Disclosure("search_parameters_changed", f"evaluation.search sets {changed} (the "
+                                      f"defaults are {_search_defaults()}): this run's pairs need "
+                                      f"{trials.min_common} common dates"))  # fmt: skip
+    if counts is not None and trials.merged_identical:
+        k = trials.merged_identical
+        disclosures.append(Disclosure("identical_series_merged", f"{k} variant{'s' if k > 1 else ''} stored the "
+                                      "same series as an earlier one, put to the same test: merged into it "
+                                      f"({trials.n} trials)", k))  # fmt: skip
     if counts is not None and trials.n_eff_unreliable:
-        disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable variants for "
+        disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable trials for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "
                                       "with more trials than observations"))  # fmt: skip
     n_eff = float(trials.n_eff) if trials is not None else 1.0
