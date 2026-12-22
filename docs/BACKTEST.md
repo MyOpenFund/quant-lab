@@ -28,13 +28,65 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 
 `random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
 or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
-`random_text_draws` on a model that reads no text parses; `backtest validate` warns about it.
+`random_text_draws` on a model that reads no text parses; `validate_sheet` warns about it
+(`random_text_without_text`).
 
 `sheet_hash` identifies the variant: the canonical JSON of the sheet with its defaults filled, without `label`,
 `description` and the sources' `config` (a host path never identifies a variant; the data fingerprint
 identifies the data). It covers `hypothesis` and `evaluation`, so an edit of the null draws or the baselines
 alone is a new variant. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
+
+## Validate
+
+`validate_sheet(source, *, catalog=None, base_dir=None, confirmatory=False)` reads a sheet (a YAML path, a raw
+mapping or a `StrategySheet`) and returns a `Validation`: `errors`, `warnings` (each a `SheetProblem`:
+path, code, message, fix), `questions`, `checked_catalog` and `confirmatory`; `to_dict()` is its JSON form, with
+`ok` (no error). It never raises on a bad sheet. Errors and warnings are sorted by (path, code, message), so
+the output is deterministic.
+
+**Errors** stop a run.
+- Every sheet problem, in one list: later-version features first, then the schema (a problem that only
+  restates a later feature is dropped), then the cross checks. When the schema fails, the source references
+  of the raw mapping are still checked. `parse_sheet` raises the same list in one `SheetError`; an unset
+  `${ENV}` is `missing_env` at `sources.<name>.config` (`parse_sheet` still raises `[missing_env]`).
+- The model that cannot be built: `unknown_model`, `model_version_mismatch`, `bad_model_params` (unknown
+  parameters included), at `signal.model.name`, `.version` or `.params`.
+- A `text_source` or `measure_params.vector_source` the model reads but the sheet does not declare
+  (`unknown_source`).
+- With a catalog (given, or built from the sources against `base_dir`, by default the sheet's folder): a
+  source the catalog lacks (`unknown_source`), a class, rate or members series it lacks (`unknown_series`),
+  and an entity of `instruments.<class>.entities`, `universe.static.entities` or `cash.rate.entity` with no row
+  known at `period.as_of` (`unknown_entity`).
+- With `confirmatory` (what the confirmatory gate will require): `hypothesis_required`; `cash_rate_required`
+  for `excess_return` and `alpha`; `null_draws_too_few` below `MIN_CONFIRMATORY_NULL_DRAWS` (200) null draws,
+  or random-text draws, on a text model; `baseline_missing` per required baseline; `lookahead_off`; and
+  `benchmark_absent` when the named benchmark has no price known at `period.as_of` (its class's main series,
+  within the class's `entities` when listed).
+
+The required baselines are `equal_weight` on a cross-sectional universe (a members universe, or a static one
+of two entities or more) and an `encoder_free` sibling for a model that reads text (`documents` in its
+`ModelInfo.inputs`).
+
+**Warnings** are accepted and disclosed: `no_costs` (every `cost_bp` none or 0), `nulls_off`,
+`baseline_missing` and `lookahead_off` (exploratory), `random_text_without_text` (`random_text_draws` on a
+model that reads no text), `delisting_return_favourable` (a long return above 0 or a short return below 0),
+`static_never_leaves` and `members_never_leave` (with the catalog, over a period longer than
+`UNIVERSE_TURNOVER_MIN_YEARS` years: no static entity's last print is stale against the latest one, by the
+sheet's stale rule, or no members row is 0 or below), and `catalog_not_checked` (the sheet has errors, no
+catalog or base directory was given, or the sources cannot be built or read; the message names the error
+code, never a path).
+
+**Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
+`hypothesis`, `costs` (no class declares `cost_bp`), `cash` (no `cash.rate`), `selected_at` (a static universe),
+`delisting_return` (a members universe), `benchmark` (the named benchmark absent from the catalog),
+`fill_time` (`schedule.time` or `execution.availability.cutoff_local` not declared) and `model_card` (a model
+whose `ModelInfo.card` is none). A question is open while its field is not declared in the sheet: writing any
+answer, the default or an explicit null included, closes it. Each `Question` has `id`, `field` (the sheet
+path), `question`, `why`, `options` (each an `Option(value, consequence)`), `default` and
+`default_consequence`. An option's `value` and the `default` are patches: a mapping of dotted sheet paths to
+the value to write (the `costs` answer writes every class); a string in angle brackets (`<rate series id>`)
+is a placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
 
 ## Clocks
 
@@ -817,6 +869,13 @@ used by the backtest commands.
 | look-ahead cold cache | the rerun's input services (or a factory's) with `cache=None`, so its engine makes a fresh `MeasureCache` | `lookahead._fresh_inputs` | cold cache from the spec; the route [OURS] |
 | `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
 | `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
+| validate questions | the eight questions, their wording, options and consequences; open while the field is not declared | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
+| validate answers | an option and the default are patches of dotted sheet paths; `<...>` strings are placeholders | `validate.Option`, `validate.Question` | [OURS] |
+| universe that never changes | warned over a period longer than 5 years; a static entity leaves when its last print is stale against the latest one (the sheet's `stale_sessions`), a members entity when a row is 0 or below | `validate.UNIVERSE_TURNOVER_MIN_YEARS` | 5 years from the spec; the leave rules [OURS] |
+| benchmark question options | the first 5 entities of the class with a price known at `period.as_of`, sorted | `validate.BENCHMARK_CANDIDATES_MAX` | [OURS] |
+| `selected_at` answer | midnight of `period.start` in the calendar's time zone, in UTC | `validate` | [OURS] |
+| required baselines | `equal_weight` on a members universe or a static one of 2 entities or more; `encoder_free` for a model whose inputs hold `documents` | `validate` | baselines from the spec; the cross-sectional rule [OURS] |
+| confirmatory null draws | at least 200, null and random-text draws | `study.validate.MIN_CONFIRMATORY_NULL_DRAWS` | phase 1 |
 | `measure_score` entity match | the member's value, any scheme unless `entity_scheme` is set | `models.builtin.MeasureScoreParams` | [OURS] |
 | `measure_score` ties | later `known_at`, then later `released_at`, then larger `doc_id` | `models.builtin.MeasureScore` | [OURS] (as phase 1 `previous_event`) |
 | `measure_score` window | `mean_window` over `(t_d - window_days, t_d]`, NaN values dropped; `window_days` required, refused with `latest` | `models.builtin.MeasureScoreParams` | [OURS] |

@@ -81,9 +81,11 @@ from quant_lab.backtest.sheet import (
     build_sheet_catalog,
     canonical_sheet,
     load_sheet,
+    load_sheet_raw,
     parse_sheet,
     sheet_hash,
 )
+from quant_lab.backtest.validate import Option, Question, Validation, validate_sheet
 
 __all__ = [
     "IC_MIN_NAMES",
@@ -113,9 +115,11 @@ __all__ = [
     "Model",
     "ModelCard",
     "ModelInfo",
+    "Option",
     "PortfolioState",
     "Prediction",
     "PreparedRun",
+    "Question",
     "ReferenceFill",
     "RegisteredInference",
     "RunOptions",
@@ -127,6 +131,7 @@ __all__ = [
     "StrategyResult",
     "StrategySheet",
     "TrialSet",
+    "Validation",
     "benchmark_risk",
     "benchmark_run",
     "benchmark_session_flags",
@@ -146,6 +151,7 @@ __all__ = [
     "line_hash",
     "list_models",
     "load_sheet",
+    "load_sheet_raw",
     "load_strategy_result",
     "lookahead_test",
     "make_context",
@@ -167,6 +173,7 @@ __all__ = [
     "statistic_series",
     "stratified_cuts",
     "validate_prediction",
+    "validate_sheet",
     "write_journal",
     "write_status",
 ]

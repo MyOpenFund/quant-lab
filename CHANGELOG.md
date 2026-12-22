@@ -142,6 +142,12 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   least 252 common dates as one matrix product, N_eff, the trial-Sharpe variance), each on the run's own prefix.
   A variant is a distinct sheet hash, data fingerprint, model code version and replay hash (a recorded replay
   discloses `replayed_run_recorded`). Look-ahead reruns record nothing. Tests record in a ledger of their own.
+- **Validate** (`validate_sheet`, `Validation`, `Question`, `Option`, `load_sheet_raw`): a sheet's errors in one
+  list (`parse_sheet` too now raises later-version, schema and cross-check problems together), the model that
+  cannot be built, an undeclared text source, and with a catalog unknown series and entities; warnings
+  (`no_costs`, `nulls_off`, `baseline_missing`, `lookahead_off`, `random_text_without_text`,
+  `delisting_return_favourable`, `static_never_leaves`, `members_never_leave`, `catalog_not_checked`); the
+  eight questions with their options as sheet patches; and with `confirmatory` what the gate will require.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

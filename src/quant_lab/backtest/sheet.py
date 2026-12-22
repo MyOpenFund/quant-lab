@@ -51,7 +51,9 @@ __all__ = [
     "booking_hash",
     "build_sheet_catalog",
     "canonical_sheet",
+    "collect_sheet",
     "load_sheet",
+    "load_sheet_raw",
     "parse_sheet",
     "sheet_hash",
 ]
@@ -628,26 +630,103 @@ def _resolve_sources(raw: Mapping[str, Any]) -> dict:
     return raw
 
 
-def parse_sheet(raw: Mapping[str, Any], *, where: str = "sheet") -> StrategySheet:
-    """Validate a sheet given as a mapping (``${ENV}`` resolved in source configs)."""
+def _raw_source_refs(raw: Mapping[str, Any]) -> list[SheetProblem]:
+    """The source references of a sheet that failed its schema, read from the raw mapping, so a bad cross
+    reference is reported beside the schema problems."""
+    sources = raw.get("sources")
+    if not isinstance(sources, Mapping):
+        return []
+    refs = []
+    inst = raw.get("instruments")
+    if isinstance(inst, Mapping):
+        refs += [
+            (f"instruments.{n}.source", c.get("source")) for n, c in inst.items() if isinstance(c, Mapping)
+        ]
+    for path, block, key in (
+        ("cash.rate.source", "cash", "rate"),
+        ("universe.members.source", "universe", "members"),
+    ):
+        b = raw.get(block)
+        ref = b.get(key) if isinstance(b, Mapping) else None
+        if isinstance(ref, Mapping):
+            refs.append((path, ref.get("source")))
+    return [
+        _problem(path, "unknown_source", f"no source {src!r}", f"declare it under sources or use one of {sorted(sources)}")
+        for path, src in refs
+        if isinstance(src, str) and src and src not in sources
+    ]  # fmt: skip
+
+
+def _covered_by_later(p: SheetProblem, later: list[SheetProblem]) -> bool:
+    """A schema problem that only restates a later-version feature (the same key, or the union that refused
+    its ``kind``)."""
+    return any(
+        p.path == lp.path or (p.code.startswith("union_tag") and lp.path.startswith(p.path + "."))
+        for lp in later
+        if lp.path != "instruments"
+    )
+
+
+def collect_sheet(
+    raw: Any, *, env: Literal["raise", "collect"] = "raise"
+) -> tuple[StrategySheet | None, list[SheetProblem]]:
+    """The parsed sheet (``None`` when it has problems) and every problem in one list: later-version
+    features, then schema problems (those restating a later feature dropped), then cross checks (from the
+    parsed sheet, or the source references of the raw mapping when the schema failed). With
+    ``env="collect"`` an unset ``${ENV}`` is a ``missing_env`` problem; ``"raise"`` keeps the
+    ``[missing_env]`` error."""
     if not isinstance(raw, Mapping):
-        raise SheetError([SheetProblem("", "bad_type", "a sheet is a mapping of blocks")], where)
+        return None, [SheetProblem("", "bad_type", "a sheet is a mapping of blocks")]
     later = _later_features(raw)
-    if later:
-        raise SheetError(later, where)
-    raw = _resolve_sources(raw)
+    problems = list(later)
+    if env == "raise":
+        raw = _resolve_sources(raw)
+    else:
+        raw, missing = _resolve_sources_collect(raw)
+        problems += missing
     try:
         sheet = StrategySheet.model_validate(raw)
     except ValidationError as e:
-        raise SheetError(_problems(e, raw), where) from None
-    cross = _cross_checks(sheet)
-    if cross:
-        raise SheetError(cross, where)
+        problems += [p for p in _problems(e, raw) if not _covered_by_later(p, later)]
+        problems += _raw_source_refs(raw)
+        return None, problems
+    problems += _cross_checks(sheet)
+    return (None if problems else sheet), problems
+
+
+def _resolve_sources_collect(raw: Mapping[str, Any]) -> tuple[dict, list[SheetProblem]]:
+    raw = dict(raw)
+    out = []
+    sources = raw.get("sources")
+    if isinstance(sources, Mapping):
+        resolved = {}
+        for k, v in sources.items():
+            if isinstance(v, Mapping) and "config" in v:
+                try:
+                    v = {**v, "config": resolve_env(v["config"], f"source {k!r}")}
+                except QuantLabError as e:
+                    out.append(
+                        _problem(
+                            f"sources.{k}.config", e.code, e.message, "set the variable, or write the value"
+                        )
+                    )
+            resolved[k] = v
+        raw["sources"] = resolved
+    return raw, out
+
+
+def parse_sheet(raw: Mapping[str, Any], *, where: str = "sheet") -> StrategySheet:
+    """Validate a sheet given as a mapping (``${ENV}`` resolved in source configs). Every problem is raised
+    at once, in one ``SheetError``: later-version features first, then the schema, then the cross checks."""
+    sheet, problems = collect_sheet(raw)
+    if problems:
+        raise SheetError(problems, where)
     return sheet
 
 
-def load_sheet(path: str | Path) -> StrategySheet:
-    """Read a sheet YAML file (``yaml.safe_load``) and ``parse_sheet`` it."""
+def load_sheet_raw(path: str | Path) -> dict:
+    """The raw mapping of a sheet YAML file (``yaml.safe_load``; an empty file is ``{}``), unvalidated:
+    ``[bad_sheet]`` with ``unreadable`` when it cannot be read or parsed."""
     p = Path(path)
     try:
         raw = yaml.safe_load(p.read_text(encoding="utf-8"))
@@ -655,7 +734,12 @@ def load_sheet(path: str | Path) -> StrategySheet:
         raise SheetError(
             [SheetProblem("", "unreadable", f"cannot read {p.name!r}: {type(e).__name__}")]
         ) from None
-    return parse_sheet(raw if raw is not None else {}, where=p.name)
+    return raw if raw is not None else {}
+
+
+def load_sheet(path: str | Path) -> StrategySheet:
+    """Read a sheet YAML file (``yaml.safe_load``) and ``parse_sheet`` it."""
+    return parse_sheet(load_sheet_raw(path), where=Path(path).name)
 
 
 # --- hashes and catalog -------------------------------------------------------------------------------------

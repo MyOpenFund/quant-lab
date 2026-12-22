@@ -9,6 +9,7 @@ Run it only when a report or result change is intended, then review the diff::
 
     python tests/golden/make_golden.py                 # rerun the examples and render
     python tests/golden/make_golden.py --reports-only  # re-render the stored results
+    python tests/golden/make_golden.py --backtest      # only the backtest validate outputs
 """
 
 from __future__ import annotations
@@ -54,7 +55,21 @@ def render(example: str) -> None:
     )
 
 
+def backtest() -> None:
+    from test_backtest_validate_golden import CASES, render
+
+    for name, case in CASES.items():
+        (HERE / "expected" / f"validate_{name}.json").write_text(
+            render(case()), encoding="utf-8", newline="\n"
+        )
+        print(f"golden validate_{name} written")
+
+
 if __name__ == "__main__":
+    if "--backtest" in sys.argv:
+        sys.path.insert(0, str(HERE))
+        backtest()
+        sys.exit(0)
     for name in EXAMPLES:
         if "--reports-only" not in sys.argv:
             run(name)

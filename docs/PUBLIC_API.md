@@ -120,7 +120,8 @@ The backtest engine of phase 2 (see [BACKTEST.md](BACKTEST.md)); `quant_lab` doe
 | Name | What it is |
 |---|---|
 | `STRATEGY_SCHEMA`, `StrategySheet` | The strategy sheet `quant-lab/strategy/v1`: one frozen, strictly validated model per variant. Its `hypothesis` (`excess_return`, `alpha`, `active_return`, `signal_link`) and `evaluation` blocks (`baselines`: `equal_weight`, `{encoder_free: {measure, measure_params}}`; `nulls`: `draws`, `kind`, `random_text`, `random_text_draws`; `predictive_se`; `benchmark`) are listed in [BACKTEST.md](BACKTEST.md#the-strategy-sheet). |
-| `parse_sheet`, `load_sheet` | Validate a sheet from a mapping or a YAML file (`${ENV}` resolved in source configs only). |
+| `parse_sheet`, `load_sheet`, `load_sheet_raw` | Validate a sheet from a mapping or a YAML file (`${ENV}` resolved in source configs only), every problem raised at once in one `SheetError`; read a sheet file's raw mapping unvalidated (`[bad_sheet]` `unreadable`). |
+| `validate_sheet`, `Validation`, `Question`, `Option` | Every error, warning and open question of a sheet (path, mapping or `StrategySheet`), with an optional catalog (else built against `base_dir`) and the `confirmatory` checks; never raises on a bad sheet. A question names its sheet field, why it matters, its options (patches of dotted paths with their consequence) and the default (see [BACKTEST.md](BACKTEST.md#validate)). `to_dict()` is deterministic. |
 | `SheetError`, `SheetProblem` | `[bad_sheet]` with one problem per field: dotted path, code, message, fix. |
 | `canonical_sheet`, `sheet_hash`, `booking_hash` | The hashed content (no label, description or source configs) and the variant hash; the hash of the blocks that decide the booked event stream. |
 | `build_sheet_catalog` | Build the sheet's sources, relative paths against a base directory. |
