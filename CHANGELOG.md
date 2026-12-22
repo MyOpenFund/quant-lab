@@ -2,7 +2,7 @@
 
 ## 0.2.0 (unreleased)
 
-Phase 2b-1: the backtest engine (in progress).
+Phase 2b-1: the backtest engine, its command line and a price example.
 
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
@@ -10,8 +10,8 @@ Phase 2b-1: the backtest engine (in progress).
   field (path, code, message, fix), variant and booking hashes, decision schedule (daily, weekly with
   holiday roll, monthly first or last).
 - **Calendars** start in 1980 (was 1990), so a 40-year test from 1986 runs.
-- **Data identity.** `catalog_fingerprint` (in `quant_lab.data.snapshot`) identifies a catalog's data for
-  the journal genesis and prepared reruns; `build_sources` (in `quant_lab.study.catalog`) builds a sheet's
+- **Data identity.** `catalog_fingerprint` (in `quant_lab.data.snapshot`, with its pieces `collect_inputs`,
+  `inputs_snapshot_id` and `input_dict`) identifies a catalog's data for the journal genesis and prepared reruns; `build_sources` (in `quant_lab.study.catalog`) builds a sheet's
   or a study's sources against a base directory.
 - **Engine pieces** (`quant_lab.backtest`): instruments with raw closes plus corporate actions and a mark
   tracker (corrections, late prints, late actions and returns, re-based series refused), the point-in-time
@@ -30,14 +30,85 @@ Phase 2b-1: the backtest engine (in progress).
   the decision, the universe and prediction summaries, fills and cancellations inside their interval,
   weights, exposure and turnover, and positions, cash and equity recomputed from the lines; the journal does
   not depend on the hash seed.
+- **Journal check with data** (`check_journal`, `reference_growths`, `reference_fill`): a run directory's
+  journal checked with its genesis and bound last hash and, with the run's sheet and data, every growth and
+  fill re-derived through an independent reference path (`growths_rederived` within 1e-10,
+  `fills_rederived` exact, `max_known_at_le_decision`).
+- **Journal check with data, stronger.** Positions tied to their growths and trades without data; with data,
+  the schedule, the first tradable session, staleness and delistings re-derived, cut runs checked at their
+  root, a null last hash binding only an empty journal, and `data_dir` for a sheet copy.
+- **Look-ahead test** (`lookahead_test`, `stratified_cuts`, `LookaheadReport`, `LookaheadFailure`): on by
+  default (`evaluation.lookahead_check`, `RunOptions.lookahead`), at `k` cuts (3) stratified over the
+  informative decisions plus any extra ones, the engine reruns up to the cut on the catalog truncated there
+  and with future rows injected (vector sources wrapped alike), replaying earlier predictions and recomputing
+  the tested one with a fresh model and a cold cache, and once more through the cut to an instant inside its
+  interval (`RunOptions.stop_at`) to rebook its fills; it requires the same prediction, target, fit states,
+  decision equities, universes, held weights, booking curve and trades. `BacktestResult.lookahead` carries
+  the report ("look-ahead test passed on k of D decisions", with the informative count; `vacuous` when no
+  tested decision was informative); a run discloses `lookahead_not_run`, `lookahead_failed` or
+  `lookahead_vacuous`. A `replay` maps a decision to `None` to recompute it; a missing decision is refused.
+  The model protocol states its contract (state only through `fit`), and `validate_prediction` refuses a
+  `meta` that is not a mapping.
+- **`measure_score` and the measure cache.** The built-in `measure_score` model scores each member with a
+  registered measure of its latest document of a type within `max_age_days` (400), or the mean over a window
+  (`combine: mean_window`), computed at the document's clock (`evaluate_at: document`, default) or at the
+  decision; `check_model` checks the two clocks agree. Each run gets a fresh `MeasureCache` on its data
+  fingerprint (`MeasureKey`: measure, params, graph rule, encoder card, data, document, evaluation instant,
+  input variant); a hit re-logs the reads that computed the value, so the journal is the same with the cache on
+  and off; each look-ahead rerun gets a cold cache. `RunOptions.measure_cache=False` turns it off
+  (`measure_cache_off`, no longer `measure_cache_ignored`); `BacktestResult.cache_stats` counts hits and misses.
+  The engine sets `InputServices.data_fingerprint`, which the key takes; substituted vectors or tokens with a
+  cache need their own variant. `PointInTimeView.encoder_card` (metadata); documents and chunks are read
+  faster (the same refusals).
+- **Injected and truncated catalogs.** `Catalog.with_future_rows` injects into a table its source does not
+  list in `table_roles` (read as observations, as the view does; it used to be skipped) and adds rows
+  anchored on `t` (re-versions of each visible entity's last valid dates before `t` and a recent backfill);
+  its fingerprint digests the injected rows on top of the source's own fingerprint; both views are faster on
+  large tables.
 - **Disclosures.** A sheet without a cash rate discloses `no_cash_rate` (a data gap stays
-  `cash_rate_missing`); `RunOptions.out_dir`, `lookahead` and `measure_cache` are accepted but not used yet
-  and are disclosed (`lookahead_not_run`: look-ahead test not run in this version). The ledger identity is
+  `cash_rate_missing`); `RunOptions.measure_cache=False` is disclosed (`out_dir_ignored` is gone: `out_dir`
+  writes the run directory). The ledger identity is
   checked at every session close; the market reader gives a name with no mark the class whose price series has a row for it,
   refusing a name priced in two classes (`[ambiguous_class]`).
+- **Exploratory result and run directory.** `BacktestResult.result` is a `StrategyResult`
+  (`quant-lab/backtest-result/v1`, `load_strategy_result`): metrics on the attribution curve
+  (`performance_metrics`: CAGR, volatility, Sharpe naive and Lo with the EWC long-run variance, Sortino, max
+  drawdown, Calmar, hit rate, turnover, exposures, costs, financing, borrow, interest; `None` where undefined),
+  the EWC t of the mean excess return, the split before and after the model card's or the encoder's cutoff, the
+  booking, attribution and first-release gaps, the look-ahead report, the journal's last hash and check,
+  diagnostics (with the new `corrections_booked` counter and `delistings`), disclosures (`excess_is_raw`, `no_card_cutoff`, `card_split_one_sided`, `equity_not_positive`),
+  warnings (`all_decisions_skipped`, `most_orders_cancelled`) and a plain box answering "indication, not a
+  test". `RunOptions.out_dir` writes `RUN_FILES` (`status.json`, `journal.jsonl`, `result.json`,
+  `equity.parquet`, `sheet.yaml`) with no host or absolute path; `write_status` / `read_status` keep an atomic,
+  progress-only status (`quant-lab/backtest-status/v1`) through the phases (the look-ahead phase one step per
+  rerun), `failed` with the error when a run raises. The first-release curve keys positions by mark session, so
+  closes known after their close instant leave it aligned; look-ahead failure details and the
+  `first_release_gap_unavailable` note name no absolute path.
 - **Engine speed.** The marks of one instant are booked as a batch (array arithmetic equal to booking them one
   by one, to the bit) and fills of one instant in one ledger call; a prepared rerun with replayed predictions
   of 20 years x 500 entities takes about 5 s (was 24 s).
+- **Command line.** `quant-lab backtest run SHEET [--out DIR] [--no-lookahead]` writes the run directory
+  (default `runs/backtest/<sheet id>/` next to the sheet), checks the written journal and prints a JSON summary;
+  `backtest status DIR` prints the status file; `backtest journal check DIR [--with-data --sheet SHEET]`
+  prints the checks. Output is always JSON with no absolute path (`--json` is accepted). Exit 1 on an error
+  (with `{code, message, problems}` as JSON on stderr, a sheet error's problems included), and after writing
+  the outputs on a failed look-ahead test (`[lookahead_failed]`) or a journal that does not check
+  (`[journal_check_failed]`, an unreadable line included); a vacuous look-ahead test exits 0 with a warning.
+  A run removes an earlier run's files from its directory first, and an error before the run starts writes a
+  `failed` status into a known run directory, so a failed run never leaves older files that still check;
+  `check_journal` and `journal check` refuse a directory whose status is not `completed`
+  (`[run_not_completed]`), and bind `sheet.yaml` and `equity.parquet` (`sheet_bound`, `equity_bound`; the
+  result carries `curves.equity_sha256`). A run holds the directory's lock (`[run_in_progress]` for a second),
+  clears only a directory with no run file or a quant-lab status, and never an input sheet that is one of its
+  run files (`[bad_out_dir]`). An unexpected exception in `run` is `[run_failed]`; every stderr line of a
+  backtest command has its paths scrubbed; `--out` on a file is `[bad_out_dir]`.
+- **Price momentum example** (`examples/price_momentum`): 30 synthetic entities on XNYS from 2015 to 2019 with
+  a planted persistent drift, raw closes with dividends and splits, an entrant, a name that stops printing, a
+  late print, a correction and a cash rate; a weekly momentum sheet whose run passes the look-ahead test and
+  the journal check with data.
+- **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
+  input services, the journal and its checks, the look-ahead test, the result, the command line and the
+  parameters register.
 
 ## 0.1.0 (unreleased)
 

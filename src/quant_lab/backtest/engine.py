@@ -19,11 +19,14 @@ identity is checked at every session close and at every decision.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +34,14 @@ import numpy as np
 import pandas as pd
 
 from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
+from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, get_executor
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
     InstrumentBook,
     MarkBatch,
+    MarkCorrection,
     MarkTracker,
     NewMark,
 )
@@ -53,10 +58,11 @@ from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.schedule import decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
-from quant_lab.data.snapshot import catalog_fingerprint
+from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
 
 __all__ = ["DECISION_STREAM", "DUST_UNITS", "INJECTION_STREAM", "LOOKAHEAD_STREAM", "BacktestResult", "CloseInstant",
@@ -112,16 +118,25 @@ class PreparedRun:
 
 @dataclass(frozen=True)
 class RunOptions:
-    """``out_dir``, ``lookahead`` and ``measure_cache`` are accepted and not used yet: a run discloses them
-    (``out_dir_ignored``, ``lookahead_not_run``, ``measure_cache_ignored``)."""
+    """``lookahead`` runs the look-ahead test after the run (``None``: the sheet's
+    ``evaluation.lookahead_check``). ``replay`` maps every decision the run reaches to the prediction that
+    replaces ``predict`` there, or to ``None`` to call ``predict`` (a look-ahead rerun recomputes the decision
+    it tests); a missing decision is refused (``[bad_replay]``). ``stop_after=j`` ends the run at decision
+    ``j`` (its root view at ``t_j``); ``stop_at=u`` instead decides at every decision up to ``u`` and books
+    until ``u`` (its root view at ``u``, no curve point added at ``u``). ``measure_cache`` (on by default)
+    gives the run a fresh ``MeasureCache`` on its data fingerprint, unless ``inputs.cache`` holds one (it must
+    carry that fingerprint); off, no cache is used and the run discloses ``measure_cache_off``. ``out_dir`` writes
+    the run directory (``jobs.RUN_FILES``) and its status through the run's phases (see ``quant_lab.backtest.jobs``);
+    ``progress(done, total)`` is called after each decision."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
     inputs: InputServices | None = None
     measure_cache: bool = True
-    replay: Mapping[int, Prediction] | None = None
+    replay: Mapping[int, Prediction | None] | None = None
     prepared: PreparedRun | None = None
     stop_after: int | None = None
+    stop_at: datetime | None = None
     progress: Callable[[int, int], None] | None = None
 
 
@@ -145,8 +160,8 @@ class BacktestResult:
     cache_stats: dict[str, Any] = field(default_factory=dict)
     prepared: PreparedRun | None = None
     journal_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
-    lookahead: Any = None
-    result: Any = None
+    lookahead: Any = None  # a LookaheadReport
+    result_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @cached_property
     def journal(self) -> list[JournalLine]:
@@ -155,6 +170,41 @@ class BacktestResult:
         targets and fits taken when the run ended. Editing the result's fields, or ``dataclasses.replace``,
         never changes the journal: it is the run's."""
         return build_journal(**self.journal_inputs)
+
+    @cached_property
+    def result(self):
+        """The exploratory ``StrategyResult`` (``quant-lab/backtest-result/v1``), built on first access from the
+        run's fields and ``result_inputs`` (the sheet, catalog, root view, model and booked positions per mark
+        session), so a rerun that never reads it does not build the journal it binds. Its ``journal.last_hash``
+        is the last hash of ``journal``."""
+        from quant_lab.backtest.result import build_strategy_result
+
+        return build_strategy_result(self)
+
+    @cached_property
+    def first_release(self):
+        """The first-release curve (``result.first_release_curve``), or ``None`` without sessions."""
+        from quant_lab.backtest.result import first_release_curve
+
+        return first_release_curve(self)
+
+    @cached_property
+    def equity_parquet(self) -> bytes:
+        """``result_equity()`` as the bytes of ``equity.parquet`` (``result.curves.equity_sha256`` binds them)."""
+        buf = io.BytesIO()
+        self.result_equity().to_parquet(buf, index=False)
+        return buf.getvalue()
+
+    def result_equity(self) -> pd.DataFrame:
+        """The equity frame with the first-release curve (``first_release``), as ``equity.parquet`` holds it (NaN
+        where the curve cannot be built: the result discloses ``first_release_gap_unavailable``)."""
+        df = self.equity.copy()
+        try:
+            fr = self.first_release
+        except QuantLabError:
+            fr = np.full(len(df), np.nan)
+        df["first_release"] = fr if fr is not None else np.zeros(len(df))
+        return df
 
 
 def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
@@ -235,9 +285,76 @@ def _stream(
 
 
 def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> BacktestResult:
+    """Run ``sheet`` on ``catalog`` (see the module docstring and ``RunOptions``). With ``out_dir``, the run
+    writes its ``running`` status, then removes the other run files an earlier run left there (``RUN_FILES``);
+    the status follows the phases (``decisions``, ``lookahead``, ``writing``, ``done``); a run that raises writes ``failed`` with
+    the error (when the status can still be written), then raises. The run holds the directory's lock
+    (``jobs.run_lock``: a second run there is ``[run_in_progress]``). An ``out_dir`` that is a file, or that
+    holds run files without a quant-lab status, is ``[bad_out_dir]``."""
     opts = options or RunOptions()
+    if opts.out_dir is None:
+        return _run(sheet, catalog, opts)
+    from quant_lab.backtest import jobs
+
+    out = Path(opts.out_dir)
+    if os.path.lexists(out) and not out.is_dir():
+        raise QuantLabError("bad_out_dir", f"the run directory {out.name!r} is a file: give a directory")
+    total = len(decision_schedule(sheet))
+    where = {"phase": "decisions", "done": 0, "total": total}
+
+    def status(state: str = "running", error: str | None = None) -> None:
+        jobs.write_status(out, state, where["phase"], where["done"], where["total"], error)
+
+    def phase(name: str, done: int, n: int) -> None:
+        where.update(phase=name, done=done, total=n)
+        status()
+
+    user_progress = opts.progress
+
+    def progress(done: int, n: int) -> None:
+        phase("decisions", done, n)
+        if user_progress is not None:
+            user_progress(done, n)
+
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise QuantLabError(
+            "bad_out_dir", f"cannot make the run directory {out.name!r}: {type(e).__name__}"
+        ) from None
+    with jobs.run_lock(out):
+        jobs.check_clearable(out)
+        try:
+            phase("decisions", 0, total)  # the running status first, then the earlier run's other files go
+            jobs.clear_run_files(out, keep=(jobs.STATUS_FILE,))
+            res = _run(sheet, catalog, replace(opts, progress=progress), on_phase=phase)
+            phase("writing", 0, 4)
+            jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
+            phase("done", 1, 1)
+            status("completed")
+        except BaseException as e:
+            with contextlib.suppress(Exception):  # the run's error, not the status's, is the one raised
+                status("failed", f"{type(e).__name__}: {e}")
+            raise
+    return res
+
+
+def _run(
+    sheet, catalog, opts: RunOptions, on_phase: Callable[[str, int, int], None] | None = None
+) -> BacktestResult:
     decisions = decision_schedule(sheet)
-    if opts.stop_after is not None:
+    if opts.stop_at is not None:
+        stop_at = ensure_utc(opts.stop_at, "stop_at")
+        if opts.stop_after is not None:
+            raise QuantLabError("bad_option", "give stop_after or stop_at, not both")
+        if not decisions[0].at <= stop_at <= sheet.period.as_of:
+            raise QuantLabError(
+                "bad_option", f"stop_at must lie between the first decision ({decisions[0].at.isoformat()}) "
+                f"and period.as_of ({sheet.period.as_of.isoformat()})",
+            )  # fmt: skip
+        decisions_run = tuple(d for d in decisions if d.at <= stop_at)
+        root_at = stop_at
+    elif opts.stop_after is not None:
         if not 0 <= opts.stop_after < len(decisions):
             raise QuantLabError("bad_option", f"stop_after must be a decision index below {len(decisions)}")
         decisions_run = decisions[: opts.stop_after + 1]
@@ -247,7 +364,8 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         root_at = sheet.period.as_of
     root = PointInTimeView(catalog, root_at)
     book = InstrumentBook.from_sheet(sheet)
-    fingerprint = catalog_fingerprint(catalog)
+    snapshot_inputs = collect_inputs(catalog)
+    fingerprint = inputs_snapshot_id(snapshot_inputs)
     bhash = booking_hash(sheet)
     prepared = opts.prepared
     if prepared is not None and (prepared.data_fingerprint != fingerprint or prepared.booking_hash != bhash):
@@ -256,7 +374,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
             "universe, schedule, execution): rerun without prepared",
         )  # fmt: skip
     if prepared is not None and (
-        len(prepared.intervals) < len(decisions_run) or (opts.stop_after is None and not prepared.complete)
+        len(prepared.intervals) < len(decisions_run)
+        or (opts.stop_after is None and not prepared.complete)
+        or (opts.stop_at is not None and prepared.root_at != root_at)
     ):
         raise QuantLabError(
             "prepared_mismatch", f"the prepared run stops after decision {len(prepared.intervals) - 1}: it cannot "
@@ -292,12 +412,18 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
     policy = DelistingPolicy.from_sheet(sheet)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
-    inputs = opts.inputs or InputServices()
+    inputs = _run_inputs(opts, fingerprint)
+    cache = inputs.cache
+    cache_start = cache.stats if cache is not None else None
     rate = _rate_reader(sheet, root)
     counters: Counter = Counter()
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
     system_tables, price_tables = _table_sets(sheet, catalog)
     exposures: list[tuple[date, float, float]] = []
+    # positions by mark session: (sessions, codes, values) after each booking that set an entity's value at a
+    # session (its mark and the fills priced at it, a correction of it, a delisting), in booking order
+    mark_values: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    accrual_cash: list[float] = []  # per close, the cash the close's accrual earned on
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
     interval_trades: list = []
@@ -314,6 +440,31 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         if tr is not None:
             interval_trades.append(tr)
 
+    last_val = np.zeros(0)  # by code: the last value recorded (0 before any record)
+    last_day = np.zeros(0, dtype="datetime64[D]")  # by code: the session of that record
+
+    def keep(codes: np.ndarray, days: np.ndarray, vals: np.ndarray) -> np.ndarray:
+        """The records that change the carried value: a value other than the entity's last recorded one, or a
+        session before that record's (an entity never held, or held flat, adds nothing)."""
+        nonlocal last_val, last_day
+        n = len(ledger.entities)
+        if len(last_val) < n:
+            grow = n - len(last_val)
+            last_val = np.concatenate([last_val, np.zeros(grow)])
+            last_day = np.concatenate([last_day, np.full(grow, np.datetime64("1970-01-01", "D"))])
+        out = (vals != last_val[codes]) | (days < last_day[codes])
+        last_val[codes[out]] = vals[out]
+        last_day[codes[out]] = days[out]
+        return out
+
+    def record(entity: str, session: date, value: float | None = None) -> None:
+        i = ledger.code(entity)
+        v = np.array([ledger.values()[i] if value is None else value])
+        codes = np.array([i], dtype=np.intp)
+        days = np.array([session], dtype="datetime64[D]")
+        if keep(codes, days, v)[0]:
+            mark_values.append((days, codes, v))
+
     def book_stream(items) -> None:
         for it in items:
             kind = type(it)
@@ -328,10 +479,19 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                         where = it.index
                         for j in sorted(where[e] for e in pend if e in where):
                             fill(it.event(j))
+                codes_ = np.fromiter(
+                    map(ledger.codes().__getitem__, it.entities), dtype=np.intp, count=len(it)
+                )
+                vals = ledger.values()[codes_]
+                days = np.array(it.unique_sessions, dtype="datetime64[D]")[it.session_inverse]
+                sel = keep(codes_, days, vals)
+                if sel.any():
+                    mark_values.append((days[sel], codes_[sel], vals[sel]))
             elif kind is CloseInstant:
                 prev = last_accrued[0]
                 days = (it.session - prev).days if prev is not None else 0
                 r = it.rate
+                accrual_cash.append(ledger.cash)
                 ledger.accrue(it.session, it.at, days, r)
                 last_accrued[0] = it.session
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
@@ -342,6 +502,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
                         ledger.delist(names[i], it.at, it.session, policy)
+                        record(names[i], it.session)
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
                         if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
@@ -356,6 +517,9 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                     newest_mark[0] = it.known_at
                 if kind is NewMark:
                     fill(it)
+                    record(it.entity, it.session)
+                elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
+                    record(it.entity, it.session, ledger.exit_value(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []
@@ -422,16 +586,17 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         elif len(universe) < sheet.universe.min_size:
             skipped, target, pred = "universe_too_small", None, Prediction({})
         else:
-            if opts.replay is not None:
-                if d.index not in opts.replay:
-                    raise QuantLabError(
-                        "bad_replay",
-                        f"the replay has no prediction for decision {d.index} ({d.at.isoformat()})",
-                    )
-                pred = opts.replay[d.index]
-                replayed = True
-            else:
+            if opts.replay is not None and d.index not in opts.replay:
+                raise QuantLabError(
+                    "bad_replay",
+                    f"the replay has no entry for decision {d.index} ({d.at.isoformat()}): give its prediction, "
+                    "or None to predict",
+                )  # fmt: skip
+            pred = opts.replay[d.index] if opts.replay is not None else None
+            if pred is None:
                 pred = mdl.predict(ctx)
+            else:
+                replayed = True
             pred = validate_prediction(pred, universe)
             target = constructor.construct(ctx, pred)
         res.predictions[d.index] = pred
@@ -485,7 +650,7 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
         items = read_window(len(decisions_run), prev_t, root_at)
         book_stream(items)
         final_items = items
-        if not ledger.booking_curve or ledger.booking_curve[-1][0] < root_at:
+        if opts.stop_at is None and (not ledger.booking_curve or ledger.booking_curve[-1][0] < root_at):
             ledger.sample(root_at)  # what became known after the last close (late entries for the period)
     else:
         final_items = ()
@@ -522,24 +687,83 @@ def run_backtest(sheet, catalog, *, options: RunOptions | None = None) -> Backte
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
                                counters["skipped_universe_too_small"]))  # fmt: skip
     lookahead = opts.lookahead if opts.lookahead is not None else sheet.evaluation.lookahead_check == "on"
-    if lookahead:
-        disc.append(Disclosure("lookahead_not_run", "look-ahead test not run in this version"))
-    if opts.out_dir is not None:
-        disc.append(Disclosure("out_dir_ignored", "out_dir is not used in this version: nothing was written"))
+    if not lookahead:
+        disc.append(Disclosure("lookahead_not_run", "look-ahead test not run (evaluation.lookahead_check off, "
+                               "or RunOptions.lookahead=False)"))  # fmt: skip
     if not opts.measure_cache:
-        disc.append(Disclosure("measure_cache_ignored", "measure_cache is not used in this version"))
+        disc.append(
+            Disclosure("measure_cache_off", "the measure cache was off: every measure value was computed")
+        )
     res.disclosures = disc
     res.counters = dict(counters)
+    res.cache_stats = {"enabled": cache is not None, "hits": 0, "misses": 0}
+    if cache is not None:  # this run's hits and misses (a cache given in inputs may hold earlier ones)
+        res.cache_stats.update({k: v - cache_start[k] for k, v in cache.stats.items()})
     ex_post = list(prepared.booking_ex_post) if prepared is not None else []
     res.ex_post_metadata = ex_post + [x for x in root.ex_post_metadata if x not in ex_post]
     res.journal_inputs = _journal_inputs(res, sheet, system_tables, price_tables)
     res.prepared = prepared or PreparedRun(
         fingerprint, bhash, tuple(stream_out), tuple(universes), tuple(final_items), tuple(window_classes),
-        tuple(window_counts), complete=opts.stop_after is None, root_at=root_at,
+        tuple(window_counts), complete=opts.stop_after is None and opts.stop_at is None, root_at=root_at,
         input_disclosures=tuple(book.disclosures), universe_disclosures=rule_disclosures,
         booking_ex_post=tuple(booking_ex_post),
     )  # fmt: skip
+    res.result_inputs = {
+        "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
+        "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
+        "names": ledger.entities, "initial_equity": sheet.cash.initial_equity,
+    }  # fmt: skip
+    if lookahead:  # reruns on derived catalogs: they read the result, never write to it
+        from quant_lab.backtest.lookahead import lookahead_test
+
+        on_step = None if on_phase is None else partial(on_phase, "lookahead")
+        res.lookahead = lookahead_test(
+            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache, progress=on_step
+        )
+        if res.lookahead.status in ("failed", "vacuous"):
+            res.disclosures.append(Disclosure(f"lookahead_{res.lookahead.status}", res.lookahead.box_text(),
+                                              len(res.lookahead.tested)))  # fmt: skip
+    else:
+        from quant_lab.backtest.lookahead import LookaheadReport
+
+        res.lookahead = LookaheadReport.not_run(len(decisions_run))
     return res
+
+
+def _run_inputs(opts: RunOptions, fingerprint: str) -> InputServices:
+    """The run's input services, with the run's data fingerprint (another one given is
+    ``[cache_fingerprint_mismatch]``). With the measure cache on, a fresh ``MeasureCache`` on the run's data
+    unless ``inputs`` holds one (``[cache_fingerprint_mismatch]`` when it carries other data; anything else than
+    a ``MeasureCache`` is ``[bad_option]``), and substituted vectors or tokens under the variant ``"real"`` are
+    ``[bad_option]``; off, no cache."""
+    inputs = opts.inputs or InputServices()
+    if inputs.data_fingerprint not in (None, fingerprint):
+        raise QuantLabError(
+            "cache_fingerprint_mismatch",
+            "the input services name other data than the run's catalog: leave data_fingerprint to the engine",
+        )
+    inputs = replace(inputs, data_fingerprint=fingerprint)
+    if not opts.measure_cache:
+        return replace(inputs, cache=None)
+    substituted = inputs.vectors is not None or inputs.tokens is not None
+    if substituted and inputs.variant == "real":
+        raise QuantLabError(
+            "bad_option", "substituted vectors or tokens with the measure cache on need their own variant (not "
+            "'real'): the variant is the cache's name for the inputs",
+        )  # fmt: skip
+    if inputs.cache is None:
+        return replace(inputs, cache=MeasureCache(fingerprint))
+    if not isinstance(inputs.cache, MeasureCache):
+        raise QuantLabError(
+            "bad_option",
+            f"InputServices.cache must be a MeasureCache or None, got {type(inputs.cache).__name__}",
+        )
+    if inputs.cache.data_fingerprint != fingerprint:
+        raise QuantLabError(
+            "cache_fingerprint_mismatch",
+            "the measure cache given in inputs was built on other data: a cache serves one run's data",
+        )
+    return inputs
 
 
 def _journal_inputs(res: BacktestResult, sheet, system_tables, price_tables) -> dict[str, Any]:

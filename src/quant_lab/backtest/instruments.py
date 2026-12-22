@@ -503,6 +503,7 @@ class MarkTracker:
             if v == old:
                 return []
             st.mark_value = v
+            self.counts["corrections_booked"] += 1
             return [MarkCorrection(e, k, s, v / old)]
         if s < st.mark:
             seen = s in st.prices

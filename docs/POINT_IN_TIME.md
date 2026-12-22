@@ -49,6 +49,9 @@ an encoder whose effective cutoff is on or after the date of `as_of` (refused in
 `[after_as_of]`); its disclosures are added to the parent view's. `view.at(t, track=True)` also keeps a
 `tree_access_log`: its own records and those of every view derived from it, so a decision's reads through
 child views (a measure computed at a document's own instant, for example) are all accounted for.
+A measure cache that serves a stored value re-logs, through an internal path of the view, the reads and
+disclosures that computed it, so the logs are the same as on a computation. `view.encoder_card(source)` returns a
+vector source's encoder card; like `table_role`, it is metadata and is not logged.
 
 **Fast series paths (phase 2).** A view family (a root view and every view derived from it with `at`) shares
 one sorted index per table, built at the first read, so repeated reads at many instants cost no per-row

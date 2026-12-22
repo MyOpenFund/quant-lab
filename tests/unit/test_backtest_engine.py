@@ -439,17 +439,34 @@ def test_identity_is_checked_at_every_session_close(monkeypatch):
     assert len(calls) >= len(res.equity) + len(res.decisions)
 
 
-def test_ignored_options_and_the_lookahead_test_are_disclosed(tmp_path):
+def test_options_and_the_lookahead_test_are_disclosed(tmp_path):
     w = flat_world()
     off = run_backtest(constant_sheet(w), w.catalog())
-    assert not {"lookahead_not_run", "out_dir_ignored", "measure_cache_ignored"} & set(codes(off.disclosures))
+    msg = {x.code: x.message for x in off.disclosures}
+    assert msg["lookahead_not_run"] == (
+        "look-ahead test not run (evaluation.lookahead_check off, or RunOptions.lookahead=False)"
+    )
+    assert not {"out_dir_ignored", "measure_cache_off"} & set(msg)
     on = run_backtest(constant_sheet(w, evaluation={}), w.catalog())
-    msg = {x.code: x.message for x in on.disclosures}
-    assert msg["lookahead_not_run"] == "look-ahead test not run in this version"
+    assert "lookahead_not_run" not in codes(on.disclosures) and on.lookahead.status == "passed"
     opts = RunOptions(out_dir=tmp_path, lookahead=True, measure_cache=False)
     got = set(codes(run_backtest(constant_sheet(w), w.catalog(), options=opts).disclosures))
-    assert {"lookahead_not_run", "out_dir_ignored", "measure_cache_ignored"} <= got
-    assert list(tmp_path.iterdir()) == []
+    assert "measure_cache_off" in got and not {"lookahead_not_run", "out_dir_ignored"} & got
+    assert (tmp_path / "result.json").exists()  # out_dir writes the run directory
+
+
+def test_a_replay_says_which_decisions_to_recompute():
+    """``None`` in a replay asks for ``predict`` at that decision; a missing decision is refused, even the last."""
+    w = flat_world()
+    s = constant_sheet(w)
+    base = run_backtest(s, w.catalog())
+    replay = {**{i: base.predictions[i] for i in range(3)}, 3: None}
+    cut = run_backtest(s, w.catalog(), options=RunOptions(replay=replay, stop_after=3))
+    assert cut.predictions[3] == base.predictions[3] and not cut.decision_lines[3]["replayed"]
+    assert cut.decision_lines[2]["replayed"]
+    with pytest.raises(QuantLabError, match="bad_replay"):
+        run_backtest(s, w.catalog(), options=RunOptions(replay={i: base.predictions[i] for i in range(3)},
+                                                        stop_after=3))  # fmt: skip
 
 
 def test_no_cash_rate_declared_is_not_a_data_gap():

@@ -44,6 +44,16 @@ class TradingCalendar:
         self._cal = _load(name)
 
     @property
+    def first_session(self) -> date:
+        """The calendar's first session."""
+        return self._cal.first_session.date()
+
+    @property
+    def last_session(self) -> date:
+        """The calendar's last session (about two years ahead, or the calendar's own bound)."""
+        return self._cal.last_session.date()
+
+    @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(str(self._cal.tz))
 

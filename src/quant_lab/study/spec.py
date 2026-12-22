@@ -94,6 +94,7 @@ __all__ = [
     "analysis_hash",
     "canonical_analysis",
     "load_study",
+    "resolve_env",
 ]
 
 SCHEMA = "quant-lab/study/v1"
@@ -486,7 +487,9 @@ class StudySpec(_Strict):
 # --- loading and hashing ---------------------------------------------------------------------------
 
 
-def _resolve_env(value: Any, where: str) -> Any:
+def resolve_env(value: Any, where: str) -> Any:
+    """``value`` with every ``${NAME}`` in its strings replaced by the environment variable (nested dicts and
+    lists too); an unset variable is ``[missing_env]`` naming ``where``."""
     if isinstance(value, str):
 
         def sub(m: re.Match) -> str:
@@ -497,9 +500,9 @@ def _resolve_env(value: Any, where: str) -> Any:
 
         return _ENV.sub(sub, value)
     if isinstance(value, dict):
-        return {k: _resolve_env(v, where) for k, v in value.items()}
+        return {k: resolve_env(v, where) for k, v in value.items()}
     if isinstance(value, list):
-        return [_resolve_env(v, where) for v in value]
+        return [resolve_env(v, where) for v in value]
     return value
 
 
@@ -517,7 +520,7 @@ def load_study(path: str | Path) -> StudySpec:
         raw = dict(raw)
         raw["sources"] = {
             k: (
-                {**v, "config": _resolve_env(v["config"], f"source {k!r}")}
+                {**v, "config": resolve_env(v["config"], f"source {k!r}")}
                 if isinstance(v, dict) and "config" in v
                 else v
             )

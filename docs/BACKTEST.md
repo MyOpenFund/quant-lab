@@ -1,7 +1,115 @@
 # Backtest engine
 
-The decision-date engine of `quant_lab.backtest`. This page grows with the engine; the sheet reference,
-clocks, marks and fills, the ledger, the look-ahead test and the input services are added with the CLI.
+The decision-date engine of `quant_lab.backtest`: the strategy sheet, the clocks, marks and fills, the ledger,
+the input services, the journal and its checks, the look-ahead test, the result and the run directory, the
+command line, and the parameters register.
+
+## The strategy sheet
+
+A strategy variant is one YAML file, schema `quant-lab/strategy/v1` (`StrategySheet`, `load_sheet`). Unknown
+keys are refused at every level; each refusal is a `SheetError` (`[bad_sheet]`) with one `SheetProblem` per
+field (dotted path, code, message, fix), and a feature of a later version is refused with `not_yet_supported`.
+`examples/price_momentum/strategy.yaml` is a complete sheet.
+
+| Block | Keys (default) |
+|---|---|
+| top level | `schema`, `id`, `label`, `question`, `family`, `seed` (0), `description` |
+| `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
+| `sources` | the phase 1 source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
+| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`) |
+| `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
+| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0) |
+| `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`"16:00"` local) |
+| `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
+| `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
+| `execution` | `availability` (`cutoff_local` `"16:00"`, `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`) |
+| `hypothesis` | `quantity`, `benchmark`, `direction`, `threshold`, `metric` (recorded; an exploratory run judges nothing) |
+| `evaluation` | `metrics`, `baselines`, `nulls`, `lookahead_check` (`on`), `lookahead_cuts` (3) |
+
+`sheet_hash` identifies the variant: the canonical JSON of the sheet with its defaults filled, without `label`,
+`description` and the sources' `config` (a host path never identifies a variant; the data fingerprint
+identifies the data). `booking_hash` covers the blocks that decide the booked event stream (period, sources,
+instruments, cash, universe, schedule, execution).
+
+## Clocks
+
+- **Decisions.** Each decision is a session of the schedule; its instant `t_d` is `schedule.time` (16:00 local
+  by default) on that date in the calendar's time zone. A weekly day that is not a session rolls to the next
+  session (`roll: next`). A schedule whose last instant is after `period.as_of` is refused.
+- **Prices.** A price row is known at its session close (`known_at`; 13:00 local on early-close days) and
+  observed then (`observed_at`). The lag lives in `AvailabilityRule`: a row known at or after the cutoff
+  (`cutoff_local`, or the close when earlier) is usable from the next session, plus `lag_sessions`.
+- **Views.** The model sees `view.at(t_d)`: every row with `known_at <= t_d`. The root view is at
+  `period.as_of`, and every per-run structure (entity codes, classes, refusals) is built from what it can see.
+- **Booking.** Between two decisions the engine books, in instant order, every session close and every row
+  that became known in `(t_{d-1}, t_d]`; after the last decision it books on to `period.as_of`.
+
+## Marks, corrections and the two curves
+
+Each entity has a **mark**: the last session whose price is booked. The mark tracker turns the rows that
+became known into data events (within one instant, actions first, then prices in session and entity order):
+
+- a first price is a `FirstMark` (the entity gets its code then); a price for a newer session is a `NewMark`
+  with the total-return growth from the mark (price: raw close with splits and dividends of the segment;
+  index: level ratio; return: `1 + r`);
+- a new value for the mark's own session is a `MarkCorrection` (`ratio = new / old`): the value held into the
+  mark is revalued, a fill at the mark stands at its first price;
+- a first print for an older session is a `LatePrint` and a revision of an older session an
+  `OlderCorrection`: both are counted and book nothing (the next growth uses the corrected chain);
+- an action known (or revised) after its ex-date was booked, and a return row below the mark, are a
+  `SegmentDelta`, booked to cash grown to the current mark (see [booking notes](#booking-notes)).
+
+Raw closes are never re-based: a series where one `known_at` rewrites at least `rebase_min_sessions` past
+sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known,
+rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed with `non_session_rows:
+drop`) and impossible prices (`[bad_price]`).
+
+The run keeps **two curves**. The **booking** curve is the equity as booked at each instant: a correction or a
+late entry moves it when it becomes known. The **attribution** curve adds every P&L entry to the session it
+belongs to (a late dividend to its ex-date session), so its returns are the strategy's per-session returns;
+metrics and inference use it. Both end at the same equity at `period.as_of` (up to rounding; the result
+reports their gap). The first-release gap ([the result](#the-result-and-the-run-directory)) shows how much revisions
+moved the attribution curve.
+
+## Fills
+
+The executor `next_close` (`execution.fill`) applies the fill rule: an order placed at `t_d` fills at the
+first price that becomes known after `t_d`, for a session newer than the entity's mark, on or after
+`AvailabilityRule.first_tradable_session(t_d)`, with `observed_at` strictly after `t_d`; it is booked at that
+price's `known_at`, after the session's growth. A row known exactly at `t_d` is seen by the decision but cannot
+fill it. Orders are sized `w E(t_d) / L_e - u_e` (target weight, booking equity, synthetic level, units held);
+orders below `DUST_UNITS` are not placed. An order still unfilled at the next decision is cancelled and replaced
+(`unfilled_orders`); an order on a stale or delisted entity is cancelled. Costs are `cost_bp` of the traded
+value; a sheet without costs discloses `no_costs`.
+
+## The ledger
+
+One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 at the first mark) and units
+`u = V / L`:
+
+- a mark grows `V` and `L` by the growth; a correction revalues the value held into the mark;
+- a trade of `units` costs `tau = units L` plus `|tau| cost_bp / 1e4` from cash;
+- at each session close, before that close's events, cash accrues on the balances carried into it over
+  calendar days (actual/365): positive cash earns the rate known then, negative cash pays the rate plus
+  `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
+- an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
+  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
+- at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
+  equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings.
+
+A separate tally adds every P&L entry, and the ledger identity `cash + sum V = tally` is checked at every
+session close and every decision (`[ledger_identity]` is a ledger bug).
+
+## Input services
+
+A model reads the view and, beside it, `ctx.market` (a `MarketReader`: total returns in the sheet's
+instrument conventions as known at `t_d`) and `ctx.inputs` (`InputServices`): the run's `MeasureCache`, the
+`variant` naming the inputs (`"real"`), substituted `vectors` and `tokens` lookups, and the
+`data_fingerprint` the engine sets. Substituted lookups are how a random-text null reruns a text model on
+noise; the variant enters the cache key, so a value computed on other inputs is never served. The cache
+key and why (fingerprint, `eval_at`) is enough are in
+[`measure_score` and the measure cache](#measure_score-and-the-measure-cache); a look-ahead rerun always starts
+with a cold cache.
 
 ## The journal
 
@@ -80,10 +188,12 @@ alone and returns a `JournalCheck` with one `CheckItem` per check; a detail name
 | `universe_and_prediction` | a listed universe has `count` names and the hash of those names; a universe of up to 500 names is listed; `0 <= nan_count <= count`; no more top or bottom names than finite scores; no more scores or target names than the universe has; top and bottom names are in the listed universe, sorted (score down, score up, ties by entity), and no bottom score is above the top one |
 | `fills_after_decisions` | each trade belongs to its line's decision and fills, and is observed, strictly after it and no later than the next decision; its session is not before the decision date (no upper bound: a print may be known before its session's UTC date); a decision without a target has no trade; no name is both filled and cancelled; an `unfilled` cancellation is at the next decision, a `stale` one inside the interval, an `end_of_run` one on the last line |
 | `weights_reconcile` | target weights plus cash sum to 1 within 1e-12; only a skipped decision has no target; target names are in the listed universe; exposure and turnover recompute from the target and the positions' starts over `equity_at_decision` |
-| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity) |
+| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity); a held position takes every booked growth in order, a `t` step follows the mark of its trade's session, a flat one takes none |
 | `cash_recomputes` | `end = start + legs - trade values + delisted values`; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs the costs leg, and no cost is negative |
 | `equity_recomputes` | positions plus cash equal `equity_end` and, at the start, `equity_at_decision`; the next line's `equity_at_decision` equals `equity_end` |
 | `last_hash_bound` | the last hash (the genesis for an empty journal) equals `last_hash`, when given |
+| `sheet_bound` | `check_journal` only: the run directory's `sheet.yaml` loads and hashes to the result's `sheet.sheet_hash` |
+| `equity_bound` | `check_journal` only, when the result binds one: `equity.parquet` has the sha256 of `curves.equity_sha256` |
 
 Value checks pass within `1e-10` times a scale: `max(1, |V|)` for a position, `max(1, |start|, sum |legs|,
 sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash|`) for equity, so a large
@@ -91,6 +201,75 @@ book with little cash left checks as well as a small one. The check certifies bo
 look-ahead. Without the data it cannot re-derive the cash legs (interest, financing, borrow, late entries,
 delisting and reversals), a correction's P&L, a growth's value or a trade's `units x price`: it checks that
 they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`.
+
+### The check with data
+
+`check_journal(run_dir, *, sheet_path=None, data_dir=None, with_data=False)` checks a run directory: it reads
+`journal.jsonl` and, from `result.json`, the sheet hash (`sheet.sheet_hash`), the data fingerprint
+(`data_fingerprint`), the bound last hash (`journal.last_hash`) and the run's root instant
+(`period.root_as_of`; `period.as_of` when absent), and runs `check_journal_lines` with the genesis and the last
+hash. A null last hash binds an empty journal only (the genesis); with lines it fails `last_hash_bound`. A
+missing, unreadable or non-UTF-8 file is `[bad_run_dir]`.
+
+`positions_recompute` (without data) also ties each position to its own line: a held position takes every
+growth the line books for its entity, in order, and a flat one takes none; a trade step comes right after the
+mark of its trade's session (the fill books after that session's growth), one step per trade.
+
+With `with_data=True` it needs the run's sheet (`[sheet_required]`; a sheet whose hash is not the run's is
+`[sheet_mismatch]`). It builds the sheet's catalog with relative data paths resolved against `data_dir`, by
+default the sheet's own folder (so a copy of the sheet elsewhere, such as in the run directory, needs
+`data_dir`; the run directory's `sheet.yaml` has no source configs and cannot build a catalog); data with
+another fingerprint is `[data_mismatch]`. It builds one reference path at the run's root and adds five
+checks:
+
+| Check | What it requires |
+|---|---|
+| `decisions_on_schedule` | the lines are the sheet's schedule up to the run's root: as many lines as decisions at or before it, each with its decision's index and instant |
+| `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
+| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it |
+| `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then, with no mark of the entity known between its last booked step and that close; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
+| `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
+
+**The reference path** (`quant_lab.backtest.reference`) is a second, deliberately naive reading of the
+rules, written from their text and not from the engine's code, so that it can disagree with the engine. Of
+the backtest modules it imports only the decision schedule: none of the instruments, ledger, executor or
+engine modules (a test asserts it, relative imports included), nor the availability rule. It reads every row
+the root view can see through `PointInTimeView.series`:
+
+- rows of each class's series for the entities it admits, dated on or before the period's last session; a
+  non-session row is dropped (`non_session_rows: drop`) or refused (`[not_a_session]`); a re-based price or
+  level (one `known_at` rewriting at least `rebase_min_sessions` sessions by a common factor: the median
+  ratio, within `rebase_tolerance`) is refused with `[rebased_series]` by its own detection;
+- per entity, rows in `known_at` order, actions before prices within an instant, prices in session order; the
+  first price is the first mark, a price for a newer session is a new mark whose growth uses the latest
+  values known at its `known_at`; a print for the mark's session or an older one moves no mark;
+- `price` growth from `m` to `s`: one share at `m` walked through the ex-dates in `(m, s]` (a split multiplies
+  the shares, a dividend adds cash per share then, or per share at `m` with `dividend_basis: pre_split`, the
+  cash held to `s`), `(shares x raw(s) + cash) / raw(m)`; reinvesting at an ex-date close inside the gap
+  never applies, since a close known after `m` would itself be the mark; `index` `level(s)/level(m)`;
+  `return` `1 + r(s)`;
+- the first tradable session of `t_d`: the first session whose close and whose cutoff (`cutoff_local` that
+  day) are after `t_d`, then `lag_sessions` sessions later;
+- a fill is the first mark known after `t_d`, on or after that session, observed after `t_d`, at its
+  `known_at`; its price is the raw close, the level or the synthetic level of a `return` instrument (1 at the
+  first mark, times every growth since);
+- at a period session's close (up to the root), an entity is stale when at least `stale_sessions` sessions
+  lie strictly between its mark (the newest known at that close) and the session.
+
+`ReferencePath(catalog, sheet, root)` builds it once; `reference_growths(catalog, sheet, line)` and
+`reference_fill(catalog, sheet, trade)` take a prebuilt one as `path=`.
+
+The reference shares semantics with the engine, not code: the calendar's sessions and closes
+(`TradingCalendar`), the view's visibility (`known_at <= as_of`) and the sheet's defaults. It shares one piece
+of code: `decisions_on_schedule` and the intervals read the decision schedule from `decision_schedule`, the
+engine's own function, so a bug there reaches both. What stays unverified with the data: the cash legs other
+than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order
+sizing (units, the target, `equity_at_decision`), a trade's value against its units and price, the
+cancellation of an order that the journal does not list (orders are not journaled), and which close inside
+an interval a delisting happened at: a `d` step carries no instant, so the check requires a stale close
+after the position's last booked step with no mark of the entity in between, not the instant itself.
+The run's root (`period.root_as_of`) must be an aware instant from the first decision to `period.as_of`,
+else `[bad_run_dir]`.
 
 ## Booking notes
 
@@ -101,19 +280,294 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
   decision; a breach is `[ledger_identity]`, a ledger bug.
 - A sheet without a cash rate discloses `no_cash_rate` (cash earns nothing, negative cash pays the spread
   only); a declared rate with no value known on a day discloses `cash_rate_missing` with the day count.
-- `RunOptions.out_dir`, `lookahead` and `measure_cache` are accepted and not used yet. A run with the
-  look-ahead test on (the sheet's `evaluation.lookahead_check`, or `lookahead=True`) discloses
-  `lookahead_not_run` ("look-ahead test not run in this version"); `out_dir` discloses `out_dir_ignored`
-  and `measure_cache=False` discloses `measure_cache_ignored`.
+- `RunOptions.out_dir` writes the run directory (see [the result and the run directory](#the-result-and-the-run-directory)).
+
+## `measure_score` and the measure cache
+
+`measure_score` (version `"1"`, inputs documents and vectors) turns a registered measure into scores. At each
+decision `t_d`, for each member:
+
+- **Item.** The latest document of `doc_type` visible in the view (matched on the entity's value, and on its
+  scheme when `entity_scheme` is set) with `known_at >= t_d - max_age_days` (400 by default; the bound is
+  inclusive). Ties on `known_at` go to the later `released_at`, then the larger `doc_id`. A document known
+  exactly at `t_d` is used; one known after is not. No document gives NaN. Without `entity_scheme`, documents
+  of every scheme whose value matches the member are merged into one candidate set (a `code` and a `ticker`
+  document for `E01` compete as `E01`'s); set `entity_scheme` to keep one scheme. `max_age_days` and
+  `window_days` above `MEASURE_SCORE_MAX_DAYS` (36,500) are refused.
+- **Combine.** `latest` (default) scores the item. `mean_window` (needs `window_days`) scores the mean of the
+  non-NaN values of the documents known in `(t_d - window_days, t_d]`; none, or all NaN, gives NaN.
+- **Evaluation clock.** Each value is the measure in `view.at(eval_at)`: the document's `known_at`
+  (`evaluate_at: document`, the default) or `t_d` (`decision`). The phase 1 measure contract (a value depends
+  only on what was known at its item's clock) makes the two equal; `check_model` checks it for any model whose
+  params have `evaluate_at` (the predictions, the ex-post disclosures and the refusals, with and without
+  `strict_encoder`), and the tests check it for every phase 1 measure on the panel example. With `document`,
+  each document is computed once per run. At the decision clock, the encoder is held to the document's clock:
+  an encoder whose cutoff is on or after the date of the item's `known_at` is disclosed (refused under
+  `strict_encoder`) as at the document clock.
+- **Inputs.** Vectors and tokens come from `ctx.inputs` when substituted (the random-text null's route). The
+  variant names the inputs and enters the cache key: `"real"` is the real inputs, so substituted vectors or
+  tokens with a cache under the variant `"real"` are `[bad_option]` (in `measure_score` and when a run builds
+  its cache), and a substitution must carry its own variant (a draw's name). `Prediction.meta["items"]` names each member's item (`doc_id`, `known_at`; a
+  list with `mean_window`), so the look-ahead test compares the selection too.
+- **Info.** The declared look-back is `ceil(max(max_age_days, window_days) * 252 / 365)` sessions, the horizon
+  0. It covers the item selection only, not the measure's own reach: `novelty`'s `previous_event` reference
+  or a graph measure's `window_days` read further back. A null that shifts time by the look-back (a later version) must
+  add that reach. The card names the vector source when the measure reads vectors: the encoder card itself lives in the
+  catalog, so it is read in the view (`PointInTimeView.encoder_card`, metadata, not logged) and its hash
+  enters the cache key.
+- A source holding two documents under one id is refused (`[duplicate_doc_id]`): a revision is a new document,
+  known later, and becomes the item once it is known.
+
+**The cache.** A run gives the model a fresh `MeasureCache` on its data fingerprint (`RunOptions.measure_cache`,
+on by default; off, every value is computed and the run discloses `measure_cache_off`); `BacktestResult.cache_stats`
+holds `enabled`, `hits` and `misses` of the run. The engine sets `InputServices.data_fingerprint` from the
+catalog, and the key takes it: a cache on other data refuses the key (`[cache_fingerprint_mismatch]`), and so
+does a run given a cache or a data fingerprint of other data. Outside a run, a model given a cache without a
+data fingerprint is refused (`[bad_option]`); without a cache it computes. Each look-ahead rerun gets a cold
+cache on its own data.
+
+- **Key.** `MeasureKey(measure, params_hash, rule_hash, card_hash, data_fingerprint, source, doc_id, eval_at,
+  variant, basis, strict_encoder)`: the measure, the sha256 of its parameters' canonical JSON (a parameter with
+  no exact JSON form, such as NaN, a non-string key, a date or an array, is refused at `build_model`), the
+  graph rule hash (when the parameters name a rule), the encoder card hash (when they name a vector source and
+  the vectors are not substituted), the data, the document, the evaluation instant, the input variant, and the
+  evaluation view's basis and `strict_encoder`.
+- **Key equivalence.** Within one data fingerprint, the rows a computation can read are exactly those visible
+  at `eval_at`. So (fingerprint, `eval_at`) determines the (id, `known_at`) of every row the computation read,
+  from every table, and `eval_at` is the time dependence (`max_age`, windows) of the value. There is no
+  separate graph cache: a graph is built inside its measure, so caching the value caches the build.
+- **Reads on a hit.** A miss computes in a tracked child of the view at `eval_at` with its own disclosure list
+  and keeps the reads and every disclosure of the computation; the disclosures are merged into the view on the
+  miss, and the reads and disclosures re-logged into it on a hit (an internal path of the view; a
+  system-knowledge read, legitimately known after `eval_at`, is re-logged as read). A decision's reads, their
+  newest clocks, the access-log fingerprint, the ex-post disclosures and so the journal are the same with the
+  cache on and off, and from a cache another run filled (tested).
+
+## The look-ahead test
+
+A run with the test on (`RunOptions.lookahead`, else the sheet's `evaluation.lookahead_check`, on by
+default) ends with `lookahead_test(sheet, catalog, result)`; its `LookaheadReport` is `result.lookahead`.
+A run with it off carries a `not_run` report and discloses `lookahead_not_run`; a failed test discloses
+`lookahead_failed`, a vacuous one `lookahead_vacuous` (both with the box text).
+
+- **Cuts.** `stratified_cuts(D, k, rng)` draws one index uniformly in each block of
+  `np.array_split(range(D), k)`, every index when `k >= D`. The test draws among the run's informative
+  decisions (not skipped, at least one finite score; among all decisions when none is); `k` is
+  `evaluation.lookahead_cuts` (3), the rng `default_rng([seed, LOOKAHEAD_STREAM])`. `extra` adds decisions
+  (the dry run's refit and universe-change instants), informative or not; one out of range is `[bad_option]`.
+- **Three reruns per cut `j`**:
+  - `truncated`, with `stop_after=j` (its root view at `t_j`, so the entity codes, classes and input
+    refusals are built from what is known then), on `catalog.truncated(t_j)`;
+  - `future`, with `stop_after=j`, on `catalog.with_future_rows(t_j, default_rng([seed, INJECTION_STREAM,
+    j]), 20)`: extreme values, new versions and backfills, later dates and a new entity, all known after
+    `t_j`; rows anchored on `t_j` re-version the last valid dates before it of up to 50 entities visible
+    then and backfill one recent free date each, known within a week;
+  - the booking cut (variant `truncated`), with `stop_at=u` on `catalog.truncated(u)`: `u` is the close of
+    the first tradable session of decision `j` (`AvailabilityRule.first_tradable_session(t_j)`, where its
+    orders can first fill, whatever the lag), or just before the next decision (or the run's root) when that
+    comes first. It replays the predictions through `j`, so the fills of decision `j` are booked without what is
+    known after them. No injected variant: it would double the cost for the same reads.
+- **Vector sources.** In each rerun a vector source's `load()` serves only the chunks of documents the
+  truncated text sources serve (`truncated`), or every vector plus 20 junk vectors (`future`).
+- **What a rerun does.** The first two replay the real run's predictions before `j` and recompute
+  prediction `j` (the replay maps `j` to `None`), so a prediction is never read back from the run it tests.
+  Each rerun builds a fresh model; its input services are the run's (or new ones from a factory passed as
+  `inputs`) without their cache, so the rerun's engine gives it a cold `MeasureCache` on the rerun's data: a
+  poisoned real cache fails the test (tested). It does not run the look-ahead test itself, and it never writes to the real
+  result.
+- **What must be equal**, exactly (NaN equals NaN), field by field:
+  - `prediction`: prediction `j`, its scores, expected returns, uncertainties and `meta` (compared exactly:
+    a timing or a counter in `meta` fails);
+  - `target`: target `j`, or its absence on a skipped decision;
+  - `fit`: the fit states of decisions `0..j`;
+  - `equity`: the decision equities of `0..j` and the held weights at `j` (a decision off the close books
+    rows no curve point shows);
+  - `universe`: the universe hashes of `0..j`;
+  - `booking_curve`: every point up to `t_j` (at the booking cut, up to `u`);
+  - `trades`: at the booking cut, every trade filled up to `u`.
+
+  A difference is a `LookaheadFailure` with a detail naming the first one. A prediction failure ends with a
+  hint that state kept outside `fit` also shows there. A rerun that raises (the real run did not), or a
+  comparison that raises, is field `error`; the real result is kept.
+- **Status.** `passed`, `failed`, `vacuous` (nothing differed, but no tested decision was informative, so
+  there was nothing to compare) or `not_run`. The box says "look-ahead test passed on k of D decisions",
+  with "(m informative)" when some tested decisions were not; failed: "look-ahead test failed on m of k
+  tested decisions (D decisions)"; vacuous: "look-ahead test vacuous: none of the k tested of D decisions
+  had a finite score".
+- **What it catches.** A model or a fit that reads past `t_d` (a later view built on the view's catalog,
+  the raw source, the whole vector set) changes under truncation or injection; a model that reads rows by
+  valid date only sees the anchored re-versions; a booking step, a universe read or an executor that reads
+  past its instant changes the equities, the universe, the curve or the trades. A model drawing from an
+  unseeded generator differs between the run and the rerun; one drawing from the context's `rng` passes,
+  since its seed depends only on the sheet seed and the decision.
+- **The model contract.** A model keeps state only through `fit`: `predict` is a function of the context
+  and the latest fit state (see `Model`). A rerun builds a fresh instance and replays the earlier
+  predictions, so a `predict` that carries state from one call to the next fails the test, by design.
+- **What it is not.** It is evidence on the tested decisions, not a proof. It cannot see:
+  - state kept outside the run: module or class attributes (a model that memoises a peek in a global
+    replays it in the reruns and passes);
+  - files or services read outside the catalog;
+  - lookups the caller passes in `inputs` (`vectors`, `tokens`): they are passed to the reruns as they are;
+  - an executor peek made by an order still pending after its first tradable close (the booking cut ends
+    there).
+
+  Running each rerun in a fresh process would close the first gap; it is deferred.
+- **Cost.** A rerun cannot reuse the real run's prepared stream (its data differ by construction), so it
+  books from the start to its cut: the test costs about `3 x sum(j) / D` full runs. On 20 years x 500
+  entities x weekly decisions, the default test (cuts 171, 440, 781 of 992) takes about 200 s, after
+  a run of about 45 s.
+
+## The result and the run directory
+
+Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
+(`quant-lab/backtest-result/v1`) that reports each quantity with its inference and no verdict; its plain box
+answers "indication, not a test". It is built on first access (a look-ahead rerun never pays for it), from the
+run's fields and the positions booked at each close, and it builds the journal whose last hash it binds.
+
+- **Metrics** (`performance_metrics`) are computed on the attribution curve, whose return at session `s` is
+  `attribution_pnl[s] / E_attr(s - 1)` with `E_attr` before the first session the initial equity. The excess
+  return is the attribution return minus the cash return; without a cash rate it is the raw return, and the
+  result discloses `excess_is_raw`. CAGR `(E_T/E_0)^(P/T) - 1` with `P` = 252; volatility `sd sqrt(P)`; Sharpe
+  naive `mean(x)/sd(x) sqrt(P)` and Lo `mean(x)/sqrt(ewc_lrv(x - mean, ewc_nu(T))) sqrt(P)`; Sortino against 0;
+  max drawdown from a running peak that starts at `E_0`; Calmar; hit rate; one-way turnover per decision and
+  annualised (half the journal's `sum |target - held|`); mean gross and net exposure over the booking equity;
+  costs, financing and borrow paid and interest earned over the initial equity (the cash legs of the run's
+  intervals, from decision 0). A quantity that is undefined is `None`: a ratio of a flat curve (a standard
+  deviation at or below `ZERO_SD_TOL`), a dispersion of one session, CAGR and Calmar once the attribution equity
+  has reached zero or below (disclosed `equity_not_positive`).
+- **Inference** is the EWC t of the mean excess return per session (`hac_mean`: mean, t, p, estimator, nu, n)
+  and both Sharpe ratios, an indication only.
+- **Card split.** The same inference on the sessions on or before a cutoff and on those after it. The cutoff is
+  the model card's `training_cutoff`; for a model without one whose params name a
+  `measure_params.vector_source` (`measure_score` on an encoder), the encoder's effective cutoff (its training
+  cutoff, else its release date). A side without a session has `n = 0`, no numbers and a note, and the result
+  discloses `card_split_one_sided`; without a cutoff `card_split` is `None` and the result discloses
+  `no_card_cutoff`. Built-in rule models state no cutoff.
+- **Curves.** The final booking and attribution equity and their gap (final and largest absolute), and the
+  **first-release gap** [OURS diagnostic]: the attribution equity minus the equity of the same positions earning
+  the latest total returns (`MarketReader(root view).returns`) and the cash return. The positions are keyed by
+  mark session: an entity's value at the mark of session s, after the fills priced at s (a correction of that
+  mark or a delisting at s updates it), held until its next booking; the cash is the cash each close accrued on.
+  So closes known after their close instant (a lag in the price `known_at`) do not shift the positions.
+  A delisted holding's exit value, corrected while it is delisted, stands at its mark. It is near zero when
+  nothing was revised; first releases later corrected, costs, borrow, delistings, late entries and the
+  financing spread show in it (the spread is the part of the `financing` leg above the cash rate: the whole
+  leg only without a rate). `equity.parquet` carries the curve (`first_release`).
+- **Diagnostics.** The run's counters, the measure cache's hits and misses, the age of the newest price the model
+  read at each decision (min, median, max hours), the exits from the tradable universe, `corrections_booked`
+  (corrections of an entity's current mark that the tracker applied, held or not; a correction of an older
+  session is `older_corrections` and books nothing) and `delistings` (positions closed at the delisting return:
+  an entity with a non-zero position when its prices went stale; a stale entity not held is not counted).
+- **Warnings.** `all_decisions_skipped` when every decision was skipped; `most_orders_cancelled` when more than
+  `CANCELLED_WARN_SHARE` of the orders placed were cancelled unfilled.
+- **Plain box.** The question, the answer "indication, not a test", the look-ahead box, and what the run does not
+  show (a verdict, the variants tried, baselines, nulls and the minimum detectable effect, benchmark risk; costs
+  when none were declared; look-ahead when the test did not run).
+
+`RunOptions(out_dir=DIR)` writes `RUN_FILES` into `DIR`: `journal.jsonl` first, then `equity.parquet`,
+`sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
+written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
+(`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead` (one step per rerun: three per tested
+decision, `lookahead.RERUNS_PER_CUT`), `writing`
+(one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
+(absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
+total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then
+`os.replace`, so a crash while writing leaves the previous status and no temporary file. No file names a host or
+an absolute path.
+
+**Cost.** On 20 years x 500 entities x weekly momentum (992 decisions), the run takes about 50 s; with `out_dir`
+it takes 77-102 s over two measurements: the journal build 16-20 s, its check without data 10 s, the
+first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
+format is unchanged.
+
+## Command line
+
+The three backtest commands print JSON on stdout (`--json` is accepted and changes nothing) and name no
+absolute path.
+
+- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead]` runs the sheet on the catalog it builds
+  (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
+  sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
+  folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
+  `sheet_hash`), `data_fingerprint`, `decisions`, `lookahead` (the status), `lookahead_box`, `journal`
+  (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
+  `warnings` and `disclosures` (codes). `--no-lookahead` skips the look-ahead test (the result discloses
+  `lookahead_not_run`); without it the sheet's `evaluation.lookahead_check` decides.
+  A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
+  the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
+  earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
+  directory only when the directory holds no run file or a readable quant-lab `status.json`; run files without
+  one (files the run did not write) are `[bad_out_dir]` and nothing is removed. An error before the run starts
+  (a bad sheet, missing data) with the run directory known (`--out`, or the default once the sheet loads)
+  writes a `failed` status (phase `decisions`, `0` of `0`, the coded error) and removes them too, under the
+  same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
+  one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
+  `[bad_out_dir]` before anything is written.
+- `quant-lab backtest status DIR` prints `status.json` as written (`state` `running`, `completed` or
+  `failed`; `phase`, `done`, `total`, `error`, `updated_at`). An MCP launches `run` in the background and
+  polls it.
+- `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
+  `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
+  with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
+  running, or one that failed) is `[run_not_completed]`, from `check_journal` too; a directory without a
+  status (files written by `write_run_files` alone) is checked; a `status.json` without a known `state` and
+  `phase`, or a dangling link, is `[bad_status]`. The check also binds the other files: `sheet_bound` and
+  `equity_bound` fail on a directory that mixes two runs' files.
+
+**Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
+`{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); absolute
+paths are replaced by `<path>` on every stderr line of a backtest command, the coded line included. An unexpected exception in `run` is `[run_failed] <type>: <message>`, its paths
+scrubbed. Or, after
+writing the run directory and printing its summary, a failed look-ahead test (`[lookahead_failed]`) or a
+written journal that does not check (`[journal_check_failed]`); or a journal check that fails
+(`[journal_check_failed]`; a journal with an unreadable line, cut or edited, fails the check `readable`). A
+`vacuous` look-ahead test exits `0` with `quant-lab: warning [lookahead_vacuous] ...` on stderr. Code `3` is not
+used by the backtest commands.
 
 ## Parameters register
 
 | Parameter | Value | Where | Source |
 |---|---|---|---|
+| decision time | 16:00 local on the decision's session | `ScheduleSpec.time` | phase 1 availability [OURS] |
+| price `known_at` | the session close; the lag lives in `AvailabilityRule` (`cutoff_local` 16:00, `lag_sessions` 0): a close is usable from the next session | `AvailabilityBlock` | spec |
+| fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
+| holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
+| costs | none by default, disclosed `no_costs`; `cost_bp` of the traded value per class | `PriceClass.cost_bp` (every class) | [OURS] |
+| cash | a declared `rate` for excess returns (else `no_cash_rate`); borrow 25 bp, financing spread 50 bp, actual/365 on calendar days | `CashSpec` | [OURS] |
+| initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
+| yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
+| stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |
+| delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
+| price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
+| re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
+| rows not on a session | refused (`[not_a_session]`), or dropped and disclosed per class | `non_session_rows` | [OURS] |
+| unfilled orders | cancelled and replaced at the next decision | `execution` | [OURS] |
+| look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
+| performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
+| default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |
+| failed look-ahead test | the run directory is written, then exit 1 with `[lookahead_failed]` (a refusal) | `cli` | [OURS] |
+| vacuous look-ahead test | exit 0 with a `[lookahead_vacuous]` warning on stderr; the result discloses `lookahead_vacuous` | `cli.VACUOUS_LOOKAHEAD_EXIT` | [OURS] |
+| unreadable journal line | a failed check named `readable` (exit 1, `[journal_check_failed]`), not an error | `cli.UNREADABLE_CHECK` | [OURS] |
+| an error before the run starts | with the run directory known, its earlier run files are removed and a `failed` status is written; a bad sheet without `--out` writes nothing | `cli` | [OURS] |
+| an earlier run's files in the run directory | removed when a run starts there (`jobs.clear_run_files`) | `run_backtest` | [OURS] |
+| run lock | `.run.lock` in the run directory, `flock` (released by the system when the process ends), removed after the run; without `fcntl`, a file created exclusively (a lock left by a killed process is removed by hand); a second run is `[run_in_progress]` | `jobs.run_lock`, `jobs.LOCK_FILE` | [OURS] |
+| clearing a run directory | only with no run file in it, or a readable quant-lab `status.json`; else `[bad_out_dir]`, nothing removed; an input sheet among the run files is `[bad_out_dir]` | `jobs.check_clearable`, `cli` | [OURS] |
+| a run directory whose status is not `completed` | `[run_not_completed]` in `check_journal` and `journal check`; no status file is accepted | `jobs.require_completed` | [OURS] |
+| unexpected exception in `backtest run` | `[run_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
+| paths in CLI output | a run directory relative to the sheet's folder when inside it, else its name | `cli` | [OURS] |
 | journal entity listing | ≤ 500 | `journal.ENTITY_LISTING_MAX` | spec |
 | prediction names listed | top and bottom 5 (the v1 field names `top5`, `bottom5` carry it) | `journal.TOP_N` | spec |
 | weights reconcile (journal check and `Target`) | 1e-12 | `portfolio.WEIGHTS_TOL` (also `journal.WEIGHTS_TOL`) | [OURS] |
 | positions, cash and equity recompute | 1e-10 times a scale: `max(1, |V|)` for positions, `max(1, |start|, sum |legs|, sum |moves|)` for cash, the gross book for equity | `journal.VALUE_TOL` | 1e-10 from the spec; the scales [OURS] |
+| reference growth tolerance | a journal growth re-derives within `1e-10 * max(1, |R|)` (the reference sums in its own order) | `reference.GROWTH_TOL` | [OURS] (1e-10 as the value recompute) |
+| reference fills | session, fill instant, `observed_at` and price equal, exactly | `journal.check_journal` | [OURS] |
+| check with data on other data | refused (`[data_mismatch]`): the catalog the sheet builds must carry the run's data fingerprint | `journal.check_journal` | [OURS] |
+| unfilled orders re-derived | an `unfilled` or `end_of_run` cancellation fails when the reference fills the order at or before it | `journal.check_journal` | [OURS] |
+| reference staleness | at least `stale_sessions` sessions strictly between the mark known at a close and that close's session | `reference.ReferencePath.stale_closes` | `stale_sessions` from the sheet; the open interval [OURS], as the engine's register row |
+| reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, up to the calendar's last session, for a late decision's first tradable session (still missing: `[calendar_out_of_range]`) | `reference.SESSION_MARGIN_DAYS` | [OURS] |
+| delisting legs re-derived | within `1e-10` times the sum of the absolute exit, correction and reversal terms | `journal.check_journal` | [OURS] |
+| null last hash | binds an empty journal only (the genesis) | `journal.check_journal` | [OURS] |
+| reference re-base detection | the median of one instant's ratios; at least `rebase_min_sessions` ratios within `rebase_tolerance` of it, the median off 1 by more | `reference.ReferencePath` | thresholds from the spec; the median rule [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
@@ -126,3 +580,38 @@ they add up, not that they are right. Nor can it verify an unlisted universe (ov
 | `momentum` defaults | `lookback` 252, `skip` 21 sessions | `models.builtin.MomentumParams` | [OURS] |
 | `moving_average` defaults | `fast` 50, `slow` 200 sessions | `models.builtin.MAParams` | [OURS] |
 | seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2 | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM` | [OURS] |
+| look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
+| look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
+| look-ahead vacuous status | no failure and no informative tested decision | `LookaheadReport` | [OURS] |
+| look-ahead booking cut | the close of the decision's first tradable session (where its orders can first fill, any lag), or 1 µs before the next decision or the root; truncated only; reruns keep the run's `measure_cache` option | `lookahead.BOOKING_CUT_SESSIONS` | [OURS] |
+| look-ahead injected rows | 20 per observation table (`n_inject`), and 20 junk vectors per vector source | `lookahead_test(n_inject=20)` | the phase 1 `with_future_rows` default |
+| injected rows anchored on t | up to 50 visible entities (a sample when more), their last 3 valid dates re-versioned and 1 backfill in the 10 days before, known within 7 days | `registry.FUTURE_ANCHOR_ENTITIES`, `FUTURE_ANCHOR_DATES`, `FUTURE_BACKFILL_DAYS`, `FUTURE_ANCHOR_SECONDS` | [OURS] |
+| junk vectors | N(0, 1000) per coordinate | `lookahead.JUNK_VECTOR_SCALE` | [OURS] |
+| look-ahead failed and vacuous boxes | "look-ahead test failed on m of k tested decisions (D decisions)", "look-ahead test vacuous: none of the k tested of D decisions had a finite score" | `LookaheadReport.box_text` | passed text from the spec; the others [OURS] |
+| replay | every decision the run reaches has an entry: a prediction, or `None` to predict; a missing one is `[bad_replay]` | `engine.run_backtest` | [OURS] |
+| look-ahead cold cache | the rerun's input services (or a factory's) with `cache=None`, so its engine makes a fresh `MeasureCache` | `lookahead._fresh_inputs` | cold cache from the spec; the route [OURS] |
+| `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
+| `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
+| `measure_score` entity match | the member's value, any scheme unless `entity_scheme` is set | `models.builtin.MeasureScoreParams` | [OURS] |
+| `measure_score` ties | later `known_at`, then later `released_at`, then larger `doc_id` | `models.builtin.MeasureScore` | [OURS] (as phase 1 `previous_event`) |
+| `measure_score` window | `mean_window` over `(t_d - window_days, t_d]`, NaN values dropped; `window_days` required, refused with `latest` | `models.builtin.MeasureScoreParams` | [OURS] |
+| `measure_score` evaluation clock | `evaluate_at: document` (default) or `decision` | `models.builtin.MeasureScoreParams` | [OURS] (both equal by the phase 1 measure contract) |
+| `measure_score` look-back | `ceil(max(max_age_days, window_days) * 252 / 365)` sessions | `models.builtin.SESSIONS_PER_YEAR`, `DAYS_PER_YEAR`, `measure_score_lookback` | [OURS] |
+| measure cache key | (measure, params sha256, rule hash or empty, card hash or empty, data fingerprint, source, doc id, `eval_at`, variant, basis, `strict_encoder`); the visible set is (fingerprint, `eval_at`) | `cache.MeasureKey` | spec key by visible set; the equivalence [OURS] |
+| substituted inputs | need a variant other than `"real"` when a cache is used | `engine._run_inputs`, `MeasureScore` | the spec's key by draw; the refusal [OURS] |
+| measure cache lifetime | a fresh cache per run, on by default; a given cache must carry the run's fingerprint | `engine._run_inputs`, `RunOptions.measure_cache` | per run from the spec |
+| text-path benchmark bound | 120 s for 100 entities, monthly documents over 10 years, weekly decisions, `novelty.terms` | `tests/perf/test_text_speed.py` `BOUND_S` | [OURS] |
+| periods per year | 252 | `metrics.PERIODS_PER_YEAR` | [OURS] |
+| flat-curve threshold | a standard deviation (or the square root of the EWC long-run variance) at or below 1e-12 gives no ratio | `metrics.ZERO_SD_TOL` | [OURS] |
+| volatility and Sharpe dispersion | `ddof=1`; Sortino's downside deviation `sqrt(mean(min(x, 0)^2))` against 0 | `metrics.performance_metrics` | [OURS] |
+| turnover | one-way: half the journal's `sum |target - held|`, mean per decision and total per year of sessions | `metrics.performance_metrics` | [OURS] |
+| exposure | mean over sessions of gross and net exposure over the booking equity, sessions with booking equity at or below zero left out | `metrics.performance_metrics` | [OURS] |
+| costs, financing, borrow, interest | the cash legs of the run's intervals (from decision 0) over the initial equity; paid legs positive | `metrics.performance_metrics` | [OURS] |
+| most orders cancelled | warned when `unfilled_orders / orders_placed > 0.5` | `result.CANCELLED_WARN_SHARE` | [OURS] |
+| card split sides | before: sessions on or before the cutoff; after: sessions after it (as phase 1's encoder split) | `result.build_strategy_result` | [OURS] |
+| card split cutoff for a model without one | the encoder of `measure_params.vector_source`, its training cutoff else its release date | `result._card_cutoff` | spec (the encoder's effective cutoff); the lookup [OURS] |
+| first-release gap | the booked positions at each mark session earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
+| plain box wording | "indication, not a test" and the list of what the run does not show | `result.EXPLORATORY_ANSWER`, `result.DOES_NOT_SHOW` | the answer from the spec; the list [OURS] |
+| status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
+| status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
+| `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |

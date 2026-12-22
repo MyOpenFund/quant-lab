@@ -3,7 +3,7 @@
 import filecmp
 import json
 import shutil
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -359,10 +359,9 @@ def test_future_rows_are_injected_after_t_and_truncation_removes_them():
     assert {c_.doc_id for c_ in f.get("d").chunks([future[0].doc_id])} == {future[0].doc_id}
     lv = f.get("m").series("level").df
     base = c.get("m").series("level").df
-    assert (
-        len(lv) == len(base) + 20
-        and (lv["known_at"] > pd.Timestamp(T0)).sum() == (base["known_at"] > pd.Timestamp(T0)).sum() + 20
-    )
+    n_new = int((lv["known_at_basis"] == "adversarial_future_row").sum())  # n, plus the rows anchored on t
+    assert n_new > 20 and len(lv) == len(base) + n_new
+    assert (lv["known_at"] > pd.Timestamp(T0)).sum() == (base["known_at"] > pd.Timestamp(T0)).sum() + n_new
     assert len(f.get("m").series("catalogue").df) == len(c.get("m").series("catalogue").df)
     n_ev = sum(len(f.get("e").events(et)) for et in f.get("e").event_types())
     assert n_ev == 10 + 20 * len(c.get("e").event_types())  # n per event type, like n per table
@@ -373,6 +372,25 @@ def test_future_rows_are_injected_after_t_and_truncation_removes_them():
     assert tf.get("e").events("meeting") == tc.get("e").events("meeting")
     for name in ("d", "m", "e"):
         assert check_source(f.get(name)) == []
+
+
+def test_future_rows_reach_a_table_its_source_does_not_list():
+    """A source that lists only its system-knowledge tables in ``table_roles`` still gets future rows in the
+    others (the view reads an unlisted table as observations), with the base dtypes and fingerprints that tell
+    two injections apart."""
+    from backtest_world import MemSeries, row
+    from quant_lab.data.snapshot import catalog_fingerprint
+
+    base = Catalog({"m": MemSeries([row("close", "A", date(2024, 1, 2), 100.0)], name="m")})
+    f = base.with_future_rows(T0, np.random.default_rng(1), n=4)
+    df, bdf = f.get("m").series("close").df, base.get("m").series("close").df
+    # 4 rows, plus A's last date re-versioned and one recent backfill (anchored on t)
+    assert len(df) == 7 and df.dtypes.to_dict() == bdf.dtypes.to_dict()
+    other = base.with_future_rows(T0, np.random.default_rng(2), n=4)
+    fps = {catalog_fingerprint(x) for x in (base, f, other)}
+    assert len(fps) == 3
+    # the truncated view of the injected catalog is the base again
+    pd.testing.assert_frame_equal(f.truncated(T0).get("m").series("close").df, bdf)
 
 
 def test_future_rows_deterministic_for_a_seed():
@@ -526,7 +544,7 @@ def test_future_market_rows_add_new_keys_and_entities():
     base = c.get("m").series("level").df
     lv = f.get("m").series("level").df
     new = lv[lv["known_at_basis"] == "adversarial_future_row"]
-    assert len(new) == 20 and (new["known_at"] > pd.Timestamp(T0)).all()
+    assert len(new) > 20 and (new["known_at"] > pd.Timestamp(T0)).all()
     old_keys = set(zip(base["entity"], base["valid_date"], strict=True))
     new_keys = set(zip(new["entity"], new["valid_date"], strict=True))
     assert new_keys - old_keys and new_keys & old_keys  # both backfills/new dates and re-versions
@@ -534,6 +552,28 @@ def test_future_market_rows_add_new_keys_and_entities():
     pd.testing.assert_frame_equal(
         f.truncated(T0).get("m").series("level").df, c.truncated(T0).get("m").series("level").df
     )
+
+
+def test_future_rows_anchor_on_t():
+    """Every entity visible at t gets new versions of its last valid dates on or before t, and one backfill
+    of a free date just before t, all known within a week after t."""
+    from quant_lab.sources.registry import FUTURE_ANCHOR_DATES, FUTURE_ANCHOR_SECONDS, FUTURE_BACKFILL_DAYS
+
+    c = _catalog()
+    base = c.get("m").series("level").df
+    new = c.with_future_rows(T0, np.random.default_rng(5), n=20).get("m").series("level").df
+    new = new[new["known_at_basis"] == "adversarial_future_row"]
+    day, t = T0.date(), pd.Timestamp(T0)
+    vis = base[(base["known_at"] <= t) & (base["valid_date"] <= day)]
+    assert not vis.empty
+    near = new[new["known_at"] <= t + pd.Timedelta(seconds=FUTURE_ANCHOR_SECONDS)]
+    keys = set(zip(near["entity"], near["valid_date"], strict=True))
+    old = set(zip(base["entity"], base["valid_date"], strict=True))
+    for e, g in vis.groupby("entity"):
+        want = sorted(set(g["valid_date"]))[-FUTURE_ANCHOR_DATES:]
+        assert {(e, d) for d in want} <= keys
+        backfill = [d for (x, d) in keys - old if x == e]
+        assert backfill and all(day - timedelta(days=FUTURE_BACKFILL_DAYS) <= d <= day for d in backfill)
 
 
 def test_future_times_are_cheap():

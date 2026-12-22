@@ -6,7 +6,12 @@
   uncertainties, meta; NaN equals NaN) is the same on the catalog, the catalog truncated at the instant and
   the catalog with adversarial future rows, each run on a freshly built model with fresh ``InputServices``
   (``inputs`` is an ``InputServices``, copied for each run, or a factory called for each run: pass a
-  factory when the services hold a cache), and it is a valid prediction for the universe;
+  factory when the services hold a cache; a ``MeasureCache`` is never carried into a run: each gets none), and
+  it is a valid prediction for the universe;
+- a model whose params have an ``evaluate_at`` field (``measure_score``) predicts the same at each instant with
+  ``evaluate_at: document`` and ``evaluate_at: decision``: the measure is computed at the document's clock or at
+  the decision, and a measure that reads past its document's clock tells them apart; the ex-post disclosures
+  and the refusals (with and without ``strict_encoder``) must be the same too;
 - the model predicts, validly, at each instant on the same catalog with random prices (the rows, dates and
   clocks of every price, level and return series of the book kept, the values drawn at random);
 - refused: no instant (``[bad_contract_check]``) and a prediction with no finite score at every instant
@@ -21,10 +26,11 @@ from dataclasses import replace
 
 import numpy as np
 
+from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.models.base import InputServices, build_model, make_context, validate_prediction
 from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import QuantLabError
-from quant_lab.pit.invariance import assert_truncation_invariant
+from quant_lab.pit.invariance import assert_truncation_invariant, results_equal
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.sources.registry import Catalog
 
@@ -96,17 +102,18 @@ def check_model(
     if not instants:
         raise QuantLabError("bad_contract_check", "no instants: give at least one decision instant")
     universe = tuple(universe)
-    build_model(name, version, params)  # unknown model, version or params are refused up front
+    first = build_model(name, version, params)  # unknown model, version or params are refused up front
 
     def fresh_inputs() -> InputServices:
         if inputs is None:
             return InputServices()
-        if isinstance(inputs, InputServices):
-            return replace(inputs)
-        return inputs()
+        made = replace(inputs) if isinstance(inputs, InputServices) else inputs()
+        # a measure cache holds one catalog's values: carried into a truncated or injected run it would
+        # serve them there and hide a read past the instant
+        return replace(made, cache=None) if isinstance(made.cache, MeasureCache) else made
 
-    def predict(view):
-        m = build_model(name, version, params)
+    def predict(view, p=params):
+        m = build_model(name, version, p)
         ctx = make_context(view, view.as_of, universe, book, np.random.default_rng(0), fresh_inputs())
         p = validate_prediction(m.predict(ctx), universe)
         return {
@@ -127,6 +134,24 @@ def check_model(
             f"model {name!r} has no finite score at any of the {len(instants)} instant(s): the check would "
             "prove nothing; choose instants with enough history for its look-back",
         )
+    if "evaluate_at" in first.info.params.model_fields:
+        clocks = {c: {**dict(params or {}), "evaluate_at": c} for c in ("document", "decision")}
+
+        def outcome(t, p, strict):
+            view = PointInTimeView(catalog, t, strict_encoder=strict)
+            try:
+                return ("ok", predict(view, p), view.ex_post_metadata)
+            except Exception as e:  # noqa: BLE001 - a refusal is part of the outcome compared across clocks
+                return ("error", type(e).__name__, getattr(e, "code", None))
+
+        for t in instants:
+            for strict in (False, True):
+                got = {c: outcome(t, p, strict) for c, p in clocks.items()}
+                if not results_equal(got["document"], got["decision"]):
+                    raise AssertionError(
+                        f"evaluate_at is not equivalent at {t.isoformat()} (strict_encoder={strict}): document "
+                        f"{got['document']!r:.200}, decision {got['decision']!r:.200}"
+                    )
     random = _random_catalog(catalog, book, int(rng.integers(2**63 - 1)))
     for t in instants:
         predict(PointInTimeView(random, t))

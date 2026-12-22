@@ -46,10 +46,16 @@ __all__ = [
 
 @dataclass(frozen=True)
 class InputServices:
+    """What a model reads beside the view: ``cache`` (a ``MeasureCache`` or None), ``variant`` (the name of the
+    inputs: ``"real"`` for the real ones; substituted ``vectors`` or ``tokens`` with a cache need another name),
+    the substituted lookups, and ``data_fingerprint`` (the data the view serves, set by the engine; a cache is
+    only used when it is known)."""
+
     cache: Any = None
     variant: str = "real"
     vectors: Callable | None = None
     tokens: Callable | None = None
+    data_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,12 @@ class ModelInfo:
 
 
 class Model(Protocol):
+    """A model keeps state only through ``fit``: ``predict(ctx)`` is a function of the context and the latest
+    fit state. A rerun (the look-ahead test, a null) builds a fresh instance, calls ``fit`` where the run did and
+    replays or recomputes predictions, so a model that carries state from one ``predict`` to the next, or keeps
+    it in module or class attributes, or reads files outside the catalog, is outside the contract: a stateful
+    ``predict`` fails the look-ahead test by design."""
+
     info: ModelInfo
 
     def fit(self, ctx: DecisionContext, labels: LabelSet) -> str: ...
@@ -227,8 +239,11 @@ def _number(where: str, e: str, v: Any) -> float:
 def validate_prediction(p: Prediction, universe) -> Prediction:
     """``p`` with every value coerced with ``float``. Refused: keys outside the universe
     (``[prediction_outside_universe]``) and, in scores, expected returns and uncertainties, a value that is
-    not a real number (strings, complex, booleans, ``None``) or is infinite (``[bad_prediction]``). NaN is
-    allowed (no view on that member)."""
+    not a real number (strings, complex, booleans, ``None``) or is infinite (``[bad_prediction]``), and a
+    ``meta`` that is not a mapping (``[bad_prediction]``; it is copied, and compared exactly by the look-ahead
+    test). NaN is allowed (no view on that member)."""
+    if not isinstance(p.meta, Mapping):
+        raise QuantLabError("bad_prediction", f"meta must be a mapping, got {type(p.meta).__name__}")
     members = set(universe)
     out = {}
     for where, values in (("score", p.scores), ("expected_return", p.expected_return),
@@ -242,7 +257,7 @@ def validate_prediction(p: Prediction, universe) -> Prediction:
                 "prediction_outside_universe", f"{where} for entities outside the universe: {outside[:5]}"
             )
         out[where] = {e: _number(where, e, v) for e, v in values.items()}
-    return Prediction(out["score"], out["expected_return"], out["uncertainty"], p.meta)
+    return Prediction(out["score"], out["expected_return"], out["uncertainty"], dict(p.meta))
 
 
 def make_context(

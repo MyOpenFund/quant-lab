@@ -46,6 +46,8 @@ Subcommands (``quant-lab <command> --help`` for the options):
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import json
 import math
 import sys
@@ -55,6 +57,24 @@ from typing import Any, NoReturn
 import numpy as np
 import yaml
 
+from quant_lab.backtest import (
+    RUN_FILES,
+    RunOptions,
+    SheetError,
+    build_sheet_catalog,
+    check_journal,
+    load_sheet,
+    read_status,
+    run_backtest,
+)
+from quant_lab.backtest.jobs import (
+    STATUS_FILE,
+    check_clearable,
+    clear_run_files,
+    run_lock,
+    scrub_paths,
+    write_status,
+)
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -449,6 +469,184 @@ def _compare(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# --- backtest --------------------------------------------------------------------------------------------
+
+# A look-ahead test that compared nothing informative (every tested decision skipped or without a finite
+# score) exits 0 with a warning, not 1 [OURS: nothing read ahead was seen, but little was compared; the
+# result discloses lookahead_vacuous].
+VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
+# A journal file with an unreadable line (cut, edited into invalid JSON) is a failed check, named
+# ``readable`` [OURS: a client gets one signal for a journal that does not check].
+UNREADABLE_CHECK = "readable"
+
+
+def _warn(code: str, message: str) -> None:
+    print(f"{PROG}: warning [{code}] {scrub_paths(message)}", file=sys.stderr)
+
+
+def _shown(path: Path, base: Path) -> str:
+    """``path`` relative to ``base`` when inside it, else its name: no absolute path is printed."""
+    try:
+        return Path(path).resolve().relative_to(Path(base).resolve()).as_posix()
+    except ValueError:
+        return Path(path).name
+
+
+def _codes(notices) -> list[str]:
+    return sorted({n.code for n in notices})
+
+
+def _failed_before_run(out: Path, e: BaseException) -> None:
+    """An error before ``run_backtest`` starts, with the run directory known: under the directory's lock, write
+    a ``failed`` status, then remove an earlier run's other files. Nothing is written when another run holds
+    the directory, when it holds run files without a quant-lab status, or when the status cannot be written
+    (the error raised is the run's)."""
+    error = str(e) if isinstance(e, QuantLabError) else f"{type(e).__name__}: {e}"
+    with contextlib.suppress(Exception):
+        if not out.exists() or out.is_dir():
+            out.mkdir(parents=True, exist_ok=True)
+            with run_lock(out):
+                check_clearable(out)
+                write_status(out, "failed", "decisions", 0, 0, error)
+                clear_run_files(out, keep=(STATUS_FILE,))
+
+
+def _refuse_sheet_inside(sheet_path: Path, out: Path) -> None:
+    """``[bad_out_dir]`` when the input sheet is one of the run files of ``out``: the run would remove it."""
+    p = Path(sheet_path).resolve()
+    if p.parent == Path(out).resolve() and p.name in RUN_FILES:
+        raise QuantLabError(
+            "bad_out_dir", f"the sheet {p.name!r} is a run file of the run directory: a run there would remove "
+            "it; give another --out, or copy the sheet out of it",
+        )  # fmt: skip
+
+
+def _backtest_run(args: argparse.Namespace) -> int:
+    base = args.sheet.parent
+    out = args.out
+    if out is not None:
+        _refuse_sheet_inside(args.sheet, out)
+    try:
+        sheet = load_sheet(args.sheet)
+    except BaseException as e:
+        if out is not None:
+            _failed_before_run(out, e)
+        raise
+    if out is None:
+        out = base / "runs" / "backtest" / sheet.id
+        _refuse_sheet_inside(args.sheet, out)
+    try:
+        catalog = build_sheet_catalog(sheet, base)
+    except BaseException as e:
+        _failed_before_run(out, e)
+        raise
+    options = RunOptions(out_dir=out, lookahead=False if args.no_lookahead else None)
+    res = run_backtest(sheet, catalog, options=options)
+    result = res.result
+    check = check_journal(out)  # the files as written: result.json binds journal.jsonl
+    lookahead = res.lookahead
+    _print_json(
+        {
+            "run_dir": _shown(out, base),
+            "files": list(RUN_FILES),
+            "state": read_status(out)["state"],
+            "run_id": result.run_id,
+            "label": result.label,
+            "sheet": {"id": sheet.id, "sheet_hash": res.sheet_hash},
+            "data_fingerprint": res.data_fingerprint,
+            "decisions": len(res.decision_lines),
+            "lookahead": lookahead.status,
+            "lookahead_box": lookahead.box_text(),
+            "journal": {
+                "ok": check.ok,
+                "lines": check.n_lines,
+                "last_hash": check.last_hash,
+                "failed": sorted(k for k, v in check.checks.items() if not v.ok),
+            },
+            "answer": result.plain.answer,
+            "curves": {
+                "booking_final": _finite(result.curves.booking_final),
+                "attribution_final": _finite(result.curves.attribution_final),
+            },
+            "warnings": _codes(result.warnings),
+            "disclosures": _codes(result.disclosures),
+        }
+    )
+    failed = []
+    if lookahead.status == "failed":
+        failed.append(QuantLabError("lookahead_failed", lookahead.box_text()))
+    if not check.ok:
+        bad = sorted(k for k, v in check.checks.items() if not v.ok)
+        failed.append(QuantLabError("journal_check_failed", f"the written journal fails {bad}"))
+    for e in failed[:-1]:
+        print(f"{PROG}: {scrub_paths(str(e))}", file=sys.stderr)
+    if failed:
+        raise failed[-1]
+    if lookahead.status == "vacuous":
+        _warn("lookahead_vacuous", lookahead.box_text())
+        return VACUOUS_LOOKAHEAD_EXIT
+    return EXIT_OK
+
+
+def _backtest_status(args: argparse.Namespace) -> int:
+    _print_json(read_status(args.dir))
+    return EXIT_OK
+
+
+def _backtest_journal_check(args: argparse.Namespace) -> int:
+    if args.sheet is not None and not args.with_data:
+        raise QuantLabError("usage", "--sheet goes with --with-data")
+    try:
+        check = check_journal(args.dir, sheet_path=args.sheet, with_data=args.with_data)
+    except QuantLabError as e:
+        if e.code != "bad_journal":
+            raise
+        body = {
+            "ok": False,
+            "with_data": args.with_data,
+            "n_lines": None,
+            "last_hash": None,
+            "checks": {UNREADABLE_CHECK: {"ok": False, "detail": scrub_paths(str(e))}},
+            "failed": [UNREADABLE_CHECK],
+        }
+    else:
+        body = {
+            "ok": check.ok,
+            "with_data": args.with_data,
+            "n_lines": check.n_lines,
+            "last_hash": check.last_hash,
+            "checks": {k: v.model_dump(mode="json") for k, v in sorted(check.checks.items())},
+            "failed": sorted(k for k, v in check.checks.items() if not v.ok),
+        }
+    _print_json(body)
+    if not body["ok"]:
+        raise QuantLabError("journal_check_failed", f"the journal fails {body['failed']}")
+    return EXIT_OK
+
+
+def _json_errors(fn, unexpected: str | None = None):
+    """A backtest command: an error also prints ``{code, message, problems}`` as JSON on stderr (after the
+    coded line ``main`` prints), absolute paths replaced by ``<path>``. With ``unexpected``, an exception that
+    is not a ``QuantLabError`` becomes ``[<unexpected>] <type>: <message>``, its paths scrubbed."""
+
+    def wrapped(args: argparse.Namespace) -> int:
+        try:
+            try:
+                return fn(args)
+            except Exception as e:
+                if unexpected is None or isinstance(e, QuantLabError):
+                    raise
+                raise QuantLabError(unexpected, scrub_paths(f"{type(e).__name__}: {e}")) from e
+        except QuantLabError as e:
+            problems = [dataclasses.asdict(p) for p in e.problems] if isinstance(e, SheetError) else []
+            body = {"code": e.code, "message": e.message, "problems": problems}
+            e.json_detail = scrub_paths(json.dumps(body, indent=2, sort_keys=True, default=str))
+            e.coded_line = scrub_paths(str(e))
+            raise
+
+    return wrapped
+
+
 # --- the parser ------------------------------------------------------------------------------------
 
 
@@ -570,6 +768,35 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--frac", type=float, default=0.8)
     sp.add_argument("--seed", type=int, default=0)
     sp.set_defaults(fn=_compare)
+
+    bt = sub.add_parser("backtest", help="strategy backtests: run, status, journal check").add_subparsers(
+        dest="action", required=True, parser_class=_Parser
+    )
+
+    def json_flag(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+
+    sp = bt.add_parser("run", help="run a strategy sheet into a run directory")
+    sp.add_argument("sheet", type=Path)
+    sp.add_argument(
+        "--out", type=Path, default=None, help="run directory (default: runs/backtest/<sheet id>/)"
+    )
+    sp.add_argument("--no-lookahead", action="store_true", help="skip the look-ahead test")
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
+    sp = bt.add_parser("status", help="the status file of a run directory")
+    sp.add_argument("dir", type=Path)
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_status))
+    journal = bt.add_parser("journal", help="journal tools").add_subparsers(
+        dest="journal_action", required=True, parser_class=_Parser
+    )
+    sp = journal.add_parser("check", help="check a run directory's journal")
+    sp.add_argument("dir", type=Path)
+    sp.add_argument("--with-data", action="store_true", help="re-derive growths and fills from the data")
+    sp.add_argument("--sheet", type=Path, default=None, help="the run's sheet (with --with-data)")
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_journal_check))
     return p
 
 
@@ -594,7 +821,10 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as e:  # --help
         return int(e.code or 0) if isinstance(e.code, int | None) else EXIT_ERROR
     except QuantLabError as e:
-        print(f"{PROG}: {e}", file=sys.stderr)
+        print(f"{PROG}: {getattr(e, 'coded_line', None) or e}", file=sys.stderr)
+        detail = getattr(e, "json_detail", None)
+        if detail is not None:
+            print(detail, file=sys.stderr)
         return EXIT_ERROR
 
 
