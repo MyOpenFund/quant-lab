@@ -3,14 +3,7 @@
   "confirmatory": false,
   "checked_catalog": true,
   "errors": [],
-  "warnings": [
-    {
-      "path": "evaluation.baselines",
-      "code": "baseline_missing",
-      "message": "no encoder_free baseline (the encoder-free sibling of a text signal)",
-      "fix": "add {encoder_free: {measure: <an encoder-free measure>, measure_params: {...}}}"
-    }
-  ],
+  "warnings": [],
   "questions": [
     {
       "id": "delisting_return",

@@ -39,6 +39,7 @@ from quant_lab.pit.view import PointInTimeView
 SHEET_ID = "price-momentum"
 DATA_FROM = "2017-09-01"  # close, dividend and split rows before this are dropped; members and rate are kept
 PERIOD = {"start": "2018-05-01", "end": "2018-07-15", "as_of": "2018-07-16T23:00:00Z"}
+CLI_NULL_DRAWS = 20  # the minimum: the shipped example's 200 draws stay in its golden test
 
 
 class _NoParams(BaseModel):
@@ -139,7 +140,8 @@ def assert_clean_json(text: str, *roots: Path) -> dict:
 
 @pytest.fixture(scope="module")
 def folder(tmp_path_factory) -> Path:
-    """The shortened example: generated data cut before ``DATA_FROM`` and ``strategy.yaml`` on ``PERIOD``."""
+    """The shortened example: generated data cut before ``DATA_FROM`` and ``strategy.yaml`` on ``PERIOD``, with
+    ``CLI_NULL_DRAWS`` null draws (the command line's paths, not the example's 200 draws, are tested here)."""
     dest = materialise("price_momentum", tmp_path_factory.mktemp("cli_price"))
     path = dest / "data" / "series.csv"
     with path.open(encoding="utf-8", newline="") as f:
@@ -147,7 +149,9 @@ def folder(tmp_path_factory) -> Path:
     keep = [rows[0]] + [r for r in rows[1:] if r[0] in ("members", "rate") or r[2] >= DATA_FROM]
     with path.open("w", encoding="utf-8", newline="") as f:
         csv.writer(f, lineterminator="\n").writerows(keep)
-    edit_sheet(dest, "strategy.yaml", period=PERIOD)
+    body = yaml.safe_load((dest / "strategy.yaml").read_text(encoding="utf-8"))
+    evaluation = {**body["evaluation"], "nulls": {**body["evaluation"]["nulls"], "draws": CLI_NULL_DRAWS}}
+    edit_sheet(dest, "strategy.yaml", period=PERIOD, evaluation=evaluation)
     return dest
 
 

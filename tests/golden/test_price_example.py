@@ -105,9 +105,10 @@ def test_price_example_end_to_end_with_honesty(run):
 
 @pytest.mark.slow
 @pytest.mark.xfail(
-    strict=False,
-    reason="seed 7: null p 0.0796 (observed EWC t 0.974 net of costs; 15 of 200 relabelled draws at or above "
-    "it) under the current relabelling donor map",
+    strict=True,
+    raises=AssertionError,
+    reason="planted momentum weak net of costs (analytic p 0.168, null p 0.0796 under the patched permutation "
+    "map, seed 7); rerun under the first-return map; strengthening DRIFT is a question for Marc",
 )
 def test_price_example_relabelling_null_rejects_the_planted_drift(run):
     assert run[0].result.nulls["main"]["p"] < 0.05

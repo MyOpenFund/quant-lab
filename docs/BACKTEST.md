@@ -65,9 +65,10 @@ the output is deterministic.
   `benchmark_absent` when the named benchmark has no price known at `period.as_of` (its class's main series,
   within the class's `entities` when listed).
 
-The required baselines are `equal_weight` on a cross-sectional universe (a members universe, or a static one
-of two entities or more) and an `encoder_free` sibling for a model that reads text (`documents` in its
-`ModelInfo.inputs`).
+The required baselines are the evaluation's (`evaluate.required_baselines`, before a run), so `validate` and
+the run never disagree: `equal_weight` for a `rank`, `quantile` or `top_k` rule or a universe of at least 10
+names (a members universe counts), and an `encoder_free` sibling for an encoder-based measure; the benchmark
+baseline is never declared (the evaluation adds it).
 
 **Warnings** are accepted and disclosed: `no_costs` (every `cost_bp` none or 0), `nulls_off`,
 `baseline_missing` and `lookahead_off` (exploratory), `random_text_without_text` (`random_text_draws` on a
@@ -1425,7 +1426,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | N_eff of exploratory quantities | one N_eff, from the trials of the stored (excess-return) series, for every quantity of a run without a hypothesis | `evaluate.evaluate` | [OURS] |
 | ledger check in the result | the run's prefix only: chain and the prefix's series files | `evaluate._prefix_check` | [OURS] |
 | equal-weight gross | the sheet's gross, long only; above 1 disclosed `equal_weight_levered` | `evaluate.baseline_sheet` | [OURS] |
-| required baselines | `equal_weight` on a members universe or a static one of 2 entities or more; `encoder_free` for a model whose inputs hold `documents` | `validate` | baselines from the spec; the cross-sectional rule [OURS] |
+| required baselines | `validate` warns the baselines `evaluate.required_baselines` asks for (row above) and the sheet does not declare, the benchmark aside | `validate._required_baselines` | baselines from the spec; the rule [OURS] |
 | confirmatory null draws | at least 200, null and random-text draws | `study.validate.MIN_CONFIRMATORY_NULL_DRAWS` | phase 1 |
 | `measure_score` entity match | the member's value, any scheme unless `entity_scheme` is set | `models.builtin.MeasureScoreParams` | [OURS] |
 | `measure_score` ties | later `known_at`, then later `released_at`, then larger `doc_id` | `models.builtin.MeasureScore` | [OURS] (as phase 1 `previous_event`) |

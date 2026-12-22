@@ -32,7 +32,6 @@ import pandas as pd
 
 from quant_lab.backtest.models import build_model
 from quant_lab.backtest.sheet import (
-    EncoderFreeBaseline,
     SheetError,
     SheetProblem,
     StrategySheet,
@@ -412,24 +411,26 @@ def _text_source_checks(s: StrategySheet) -> list[SheetProblem]:
     return out
 
 
-def _cross_sectional(s: StrategySheet) -> bool:
-    return s.universe.members is not None or len(s.universe.static.entities) > 1
+BASELINE_HINTS = {
+    "equal_weight": ("the equal-weight portfolio of the universe", "add equal_weight"),
+    "encoder_free": (
+        "the encoder-free sibling of an encoder-based measure",
+        "add {encoder_free: {measure: <an encoder-free measure>, measure_params: {...}}}",
+    ),
+}
 
 
-def _required_baselines(s: StrategySheet, reads_text: bool) -> list[tuple[str, str, str]]:
-    have = s.evaluation.baselines
-    out = []
-    if _cross_sectional(s) and "equal_weight" not in have:
-        out.append(("equal_weight", "the equal-weight portfolio of the universe", "add equal_weight"))
-    if reads_text and not any(isinstance(b, EncoderFreeBaseline) for b in have):
-        out.append(
-            (
-                "encoder_free",
-                "the encoder-free sibling of a text signal",
-                "add {encoder_free: {measure: <an encoder-free measure>, measure_params: {...}}}",
-            )
-        )
-    return out
+def _required_baselines(s: StrategySheet) -> list[tuple[str, str, str]]:
+    """The baselines ``evaluate.required_baselines`` asks of ``s`` before a run that it does not declare (the
+    benchmark baseline is never declared: the evaluation adds it), so validate and the run never disagree."""
+    from quant_lab.backtest.evaluate import required_baselines  # the evaluation's rule, imported when used
+
+    have = {b if isinstance(b, str) else "encoder_free" for b in s.evaluation.baselines}
+    return [
+        (name, *BASELINE_HINTS[name])
+        for name in required_baselines(s)
+        if name != "benchmark" and name not in have
+    ]
 
 
 def _sheet_warnings(s: StrategySheet, reads_text: bool | None, confirmatory: bool) -> list[SheetProblem]:
@@ -463,7 +464,7 @@ def _sheet_warnings(s: StrategySheet, reads_text: bool | None, confirmatory: boo
             )
         )
     if reads_text is not None and not confirmatory:
-        for name, what, fix in _required_baselines(s, reads_text):
+        for name, what, fix in _required_baselines(s):
             out.append(_p("evaluation.baselines", "baseline_missing", f"no {name} baseline ({what})", fix))
     if reads_text is False and ev.nulls.random_text_draws is not None:
         out.append(
@@ -544,7 +545,7 @@ def _confirmatory_errors(s: StrategySheet, reads_text: bool | None) -> list[Shee
             )
         )
     if reads_text is not None:
-        for name, what, fix in _required_baselines(s, reads_text):
+        for name, what, fix in _required_baselines(s):
             out.append(
                 _p(
                     "evaluation.baselines",

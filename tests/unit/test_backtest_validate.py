@@ -8,7 +8,8 @@ from datetime import date, timedelta
 import pytest
 
 from backtest_world import World, sheet_dict
-from quant_lab.backtest import Validation, parse_sheet, validate_sheet
+from examples_util import materialise
+from quant_lab.backtest import Validation, load_sheet, parse_sheet, required_baselines, validate_sheet
 from quant_lab.backtest.validate import MIN_CONFIRMATORY_NULL_DRAWS, QUESTIONS
 from text_world import TERMS
 
@@ -57,6 +58,21 @@ def members_sheet(**over) -> dict:
 def text_sheet(**over) -> dict:
     d = sheet_dict(signal={"model": {"name": "measure_score", "version": "1", "params": dict(TERMS)}}, **over)
     d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
+    return d
+
+
+EMBEDDING = {
+    **TERMS,
+    "measure": "novelty.embedding",
+    "measure_params": {"part": "text", "vector_source": "vec"},
+}
+
+
+def embedding_sheet(d: dict) -> dict:
+    """``d`` scored by the encoder-based ``novelty.embedding`` over an in-memory vector source."""
+    d["signal"] = {"model": {"name": "measure_score", "version": "1", "params": dict(EMBEDDING)}}
+    d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
+    d["sources"]["vec"] = {"kind": "mem", "name": "mem", "config": {}}
     return d
 
 
@@ -198,13 +214,9 @@ def test_confirmatory_lookahead_off():
     assert "lookahead_off" in codes(validate_sheet(complete(evaluation=ev)).warnings)
 
 
-def test_confirmatory_text_model_needs_the_encoder_free_sibling_and_text_draws():
+def test_confirmatory_encoder_based_model_needs_the_encoder_free_sibling_and_text_draws():
     ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200, "random_text_draws": 50}}
-    d = complete(
-        signal={"model": {"name": "measure_score", "version": "1", "params": dict(TERMS)}}, evaluation=ev
-    )
-    d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
-    v = validate_sheet(d, confirmatory=True)
+    v = validate_sheet(embedding_sheet(complete(evaluation=ev)), confirmatory=True)
     got = sorted((p.path, p.code) for p in v.errors)
     assert got == [
         ("evaluation.baselines", "baseline_missing"),
@@ -213,9 +225,21 @@ def test_confirmatory_text_model_needs_the_encoder_free_sibling_and_text_draws()
     assert "encoder_free" in at(v.errors, "baseline_missing")[0].message
 
 
+def test_confirmatory_encoder_free_text_model_needs_no_encoder_free_sibling():
+    ev = {"baselines": ["equal_weight"], "nulls": {"draws": 200}}
+    d = complete(
+        signal={"model": {"name": "measure_score", "version": "1", "params": dict(TERMS)}}, evaluation=ev
+    )
+    d["sources"]["text"] = {"kind": "mem", "name": "mem", "config": {}}
+    assert validate_sheet(d, confirmatory=True).ok
+
+
 def test_one_entity_needs_no_equal_weight_baseline():
+    """A score rule on one entity is not cross-sectional (``evaluate.required_baselines``); a quantile rule
+    is, whatever the universe's size."""
     d = complete(
         universe={"static": {"entities": ["A"], "selected_at": "2020-01-01T00:00:00Z"}},
+        portfolio={"score": {}, "long_only": True},
         evaluation={"nulls": {"draws": 200}},
     )
     assert validate_sheet(d, confirmatory=True).ok
@@ -266,13 +290,35 @@ def test_favourable_delisting_return_warns(ret, path):
     assert [p.path for p in w] == [f"universe.delisting.delisting_return.{path}"]
 
 
+def _missing(v: Validation) -> set[str]:
+    return {p.message.split(" ")[1] for p in at(v.warnings, "baseline_missing")}
+
+
 def test_nulls_off_and_text_baseline_warnings():
     v = validate_sheet(text_sheet())
     assert "nulls_off" in codes(v.warnings)
-    assert {p.message.split(" ")[1] for p in at(v.warnings, "baseline_missing")} == {
-        "equal_weight",
-        "encoder_free",
-    }
+    assert _missing(v) == {"equal_weight"}  # novelty.terms is encoder-free: no encoder-free sibling asked
+    assert _missing(validate_sheet(embedding_sheet(sheet_dict()))) == {"equal_weight", "encoder_free"}
+
+
+@pytest.mark.parametrize(
+    ("example", "name", "expected"),
+    [
+        ("price_momentum", "strategy.yaml", set()),
+        ("text_novelty", "strategy.yaml", set()),
+        ("text_novelty", "strategy_embedding.yaml", {"equal_weight", "encoder_free"}),
+    ],
+)
+def test_validate_warns_the_baselines_the_evaluation_requires(tmp_path, example, name, expected):
+    """validate and the evaluation never disagree on the baselines a sheet misses (the benchmark baseline is
+    added by the evaluation itself, never declared)."""
+    path = materialise(example, tmp_path / example) / name
+    sheet = load_sheet(path)
+    declared = {b if isinstance(b, str) else "encoder_free" for b in sheet.evaluation.baselines}
+    required = set(required_baselines(sheet)) - {"benchmark"}
+    v = validate_sheet(path)
+    assert v.checked_catalog
+    assert _missing(v) == required - declared == expected
 
 
 # --- questions ----------------------------------------------------------------------------------------------
