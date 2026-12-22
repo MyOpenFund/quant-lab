@@ -803,6 +803,9 @@ def _run(
     if not lookahead:
         disc.append(Disclosure("lookahead_not_run", "look-ahead test not run (evaluation.lookahead_check off, "
                                "or RunOptions.lookahead=False)"))  # fmt: skip
+        if opts.kind_of_run == "dryrun":
+            disc.append(Disclosure("lookahead_in_dryrun", "this run is a dry run's: its look-ahead test is the dry "
+                                   "run's, with more cuts (dryrun.json, beside the run directory)"))  # fmt: skip
     if not opts.measure_cache:
         disc.append(
             Disclosure("measure_cache_off", "the measure cache was off: every measure value was computed")

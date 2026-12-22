@@ -69,7 +69,7 @@ def _write(w: World, folder: Path, **over) -> Path:
         "portfolio": {"quantile": {"n": 2, "long": "top", "short": "bottom"}},
         "universe": {"static": {"entities": list(w.entities)}},
         "hypothesis": IC,
-        "evaluation": {"lookahead_check": "off", "nulls": {"kind": "relabel"}},
+        "evaluation": {"lookahead_check": "off", "lookahead_cuts": 1, "nulls": {"kind": "relabel"}},
     }
     d.update(over)
     sheet = w.sheet(**d).model_dump(mode="json", by_alias=True)
@@ -183,6 +183,18 @@ def test_verdict_never_reads_the_information_leg():
     assert dry_run_verdict(legs)[0] == "clean"
 
 
+def test_verdict_accepts_not_applicable_only_on_random_text_and_causes_only_on_failures():
+    base = {n: _leg("pass") for n in ("lookahead", "journal", "null_fast_path")}
+    base |= {"random_text_effect": _leg("not_applicable"), "null_inputs": _leg("info")}
+    for name in ("lookahead", "journal", "null_fast_path"):
+        with pytest.raises(QuantLabError, match="bad_dryrun"):
+            dry_run_verdict({**base, name: _leg("not_applicable")})
+        with pytest.raises(QuantLabError, match="bad_dryrun"):
+            dry_run_verdict({**base, name: _leg("pass", [("x", "a cause on a pass")])})
+    with pytest.raises(QuantLabError, match="bad_dryrun"):
+        dry_run_verdict({**base, "random_text_effect": _leg("not_applicable", [("x", "y")])})
+
+
 def test_verdict_refuses_a_missing_or_unknown_leg():
     legs = {n: _leg("pass") for n in ("lookahead", "journal", "null_fast_path", "random_text_effect")}
     with pytest.raises(QuantLabError, match="bad_dryrun"):
@@ -210,6 +222,14 @@ def test_location_check_without_spread_compares_the_means():
     assert location_check(np.full(20, 0.5), np.full(20, 0.0), 3.29)["suspect"] is True
 
 
+def test_location_check_below_the_finite_floor_is_untestable():
+    rng = np.random.default_rng(1)
+    rt = np.append(rng.normal(0.0, 1.0, 19), [math.nan])
+    assert location_check(rt, rng.normal(0.0, 1.0, 200), 3.29, min_n=20)["suspect"] is None
+    assert location_check(rt[:19], rng.normal(0.0, 1.0, 19), 3.29, min_n=20)["suspect"] is None
+    assert location_check(rt[:19], rng.normal(0.0, 1.0, 200), 3.29, min_n=19)["suspect"] is False
+
+
 def test_location_check_with_too_few_draws_is_untestable():
     """NaN draws are left out; fewer than two finite on a side cannot be compared."""
     out = location_check(np.array([1.0, math.nan]), np.zeros(20), 3.29)
@@ -227,13 +247,23 @@ def test_extra_cuts_are_refits_and_universe_changes_stratified_when_too_many():
     available, tested = extra_cuts(many, seed=7)
     assert len(available) == 29 and len(tested) == DRYRUN_EXTRA_CUTS_MAX and set(tested) <= set(available)
     assert extra_cuts(many, seed=7) == (available, tested)  # seeded
+    refits = {k: "f" for k in (0, 3, 12, 25)}
+    mixed = SimpleNamespace(fits=refits, decision_lines=many.decision_lines)
+    available, tested = extra_cuts(mixed, seed=7)
+    assert {3, 12, 25} <= set(tested) and len(tested) == DRYRUN_EXTRA_CUTS_MAX  # every refit, then 7 changes
+    lots = SimpleNamespace(
+        fits={k: "f" for k in range(0, 30, 2)}, decision_lines=[{"universe_hash": "a"}] * 30
+    )
+    available, tested = extra_cuts(lots, seed=7)  # 14 refits: stratified among them
+    assert len(available) == 14 and len(tested) == DRYRUN_EXTRA_CUTS_MAX
+    available, tested = extra_cuts(many, seed=7)
     blocks = np.array_split(np.arange(29), DRYRUN_EXTRA_CUTS_MAX)
     assert [sum(available[i] in tested for i in b) for b in blocks] == [1] * DRYRUN_EXTRA_CUTS_MAX
 
 
 def test_default_criteria():
     assert DEFAULT_CRITERIA == {"lookahead_cuts": 20, "fast_path_draws": 3, "random_text_draws": 20,
-                                "null_draws": 200, "z_location": 3.29}  # fmt: skip
+                                "null_draws": 200, "z_location": 3.29, "min_finite_draws": 20}  # fmt: skip
 
 
 # --- the dry run on a price world -----------------------------------------------------------------------------
@@ -264,7 +294,9 @@ def test_dryrun_json_has_no_path(clean):
     body = json.loads(text)
     assert body["schema"] == DRYRUN_SCHEMA
     assert set(body) == {"schema", "sheet_hash", "data_fingerprint", "criteria", "legs", "verdict", "failing", "seed",
-                         "created_at", "timings"}  # fmt: skip
+                         "created_at", "timings", "ledger"}  # fmt: skip
+    assert body["ledger"]["recorded"] is True and body["ledger"]["kind_of_run"] == "dryrun"
+    assert isinstance(body["ledger"]["run_id"], str) and body["ledger"] == d.ledger
     assert body["criteria"] == {**DEFAULT_CRITERIA, **FAST} and body["verdict"] == "clean"
     assert body == json.loads(json.dumps(d.to_dict()))
     assert set(body["timings"]) == {"run", "lookahead", "nulls", "journal", "total"}
@@ -345,7 +377,7 @@ def test_fast_path_mismatch_is_suspect(tmp_path, monkeypatch):
 
 def test_fast_path_follows_the_time_shift(tmp_path):
     """A sheet whose main null is the time shift checks the fast path on shifted predictions."""
-    path = _write(_price_world(), tmp_path / "data", evaluation={"lookahead_check": "off",
+    path = _write(_price_world(), tmp_path / "data", evaluation={"lookahead_check": "off", "lookahead_cuts": 1,
                                                                  "nulls": {"kind": "time_shift"}})  # fmt: skip
     d = _dry(path, tmp_path / "dry", lookahead_cuts=1)
     assert d.legs["null_fast_path"]["status"] == "pass"
@@ -401,6 +433,7 @@ def test_extra_cuts_are_capped(tmp_path):
     assert la["extra_tested"] == 10 and la["extra_available"] == 43
     assert set(la["extra"]) <= changes | refits and set(la["extra"]) <= set(la["tested"])
     assert la["universe_changes"] == sorted(changes) and la["refits"] == sorted(refits)
+    assert refits <= set(la["extra"])  # the refits first, then the universe changes stratified
 
 
 def test_status_shows_the_dry_run_phases(tmp_path, monkeypatch):
@@ -442,20 +475,23 @@ def test_a_failing_dry_run_writes_failed_and_no_verdict(tmp_path, monkeypatch):
     assert not (out / "dryrun.json").exists()  # an earlier verdict never outlives a failed dry run
 
 
-def test_journal_leg_refusal_is_a_failure(tmp_path):
-    """A sheet file that is not the run's sheet: the journal check refuses (``[sheet_mismatch]``), a cause."""
+def test_a_sheet_file_of_another_sheet_is_refused_before_the_run(tmp_path):
+    """The journal check with data reads ``sheet_path``: a file of another sheet is refused up front, nothing run
+    or recorded."""
     path = _write(_price_world(), tmp_path / "data")
     other = _write(_price_world(), tmp_path / "other", seed=9)
     s, cat = _load(path)
-    d = dry_run_sheet(s, cat, tmp_path / "dry", sheet_path=other, **{**FAST, "lookahead_cuts": 1})
-    assert d.verdict == "suspect" and any(f.startswith("journal: sheet_mismatch (") for f in d.failing)
+    with pytest.raises(QuantLabError, match="bad_option"):
+        dry_run_sheet(s, cat, tmp_path / "dry", sheet_path=other, **FAST)
+    assert not (tmp_path / "dry" / "run").exists() and SearchLedger(resolve_ledger()).entries() == []
 
 
 def test_bad_options_are_refused(clean, tmp_path):
     path, _, _ = clean
     s, cat = _load(path)
     for bad in ({"workers": 0}, {"lookahead_cuts": 0}, {"null_draws": 19}, {"random_text_draws": 1},
-                {"fast_path_draws": 0}, {"z_location": 0.0}):  # fmt: skip
+                {"fast_path_draws": 0}, {"z_location": 0.0}, {"z_location": math.inf}, {"z_location": math.nan},
+                {"min_finite_draws": 1}):  # fmt: skip
         with pytest.raises(QuantLabError, match="bad_option"):
             dry_run_sheet(s, cat, tmp_path / "x", sheet_path=path, **{**FAST, **bad})
 
@@ -485,7 +521,11 @@ def _text_sheet(folder: Path, name: str, *, model=None, hypothesis=None, nulls=N
         d["signal"]["model"] = model
     if hypothesis is not None:
         d["hypothesis"] = hypothesis
-    d["evaluation"] = {"lookahead_check": "off", "nulls": {"kind": "relabel", **(nulls or {})}}
+    d["evaluation"] = {
+        "lookahead_check": "off",
+        "lookahead_cuts": 1,
+        "nulls": {"kind": "relabel", **(nulls or {})},
+    }
     path = folder / name
     path.write_text(yaml.safe_dump(d, sort_keys=False), encoding="utf-8")
     return path
@@ -566,3 +606,67 @@ def test_dry_run_legs_do_not_depend_on_workers(clean, tmp_path):
         d.failing,
         d.criteria,
     )
+
+
+def test_compared_statistic_needs_enough_names_per_decision(tmp_path):
+    """Two names ranked by ``quantile n=2``: a rank IC needs at least ``IC_MIN_NAMES`` names a decision, so the
+    comparison falls back on the gross t; the count is per decision, not the union over time."""
+    from quant_lab.backtest.inference import IC_MIN_NAMES
+
+    path = _write(
+        _price_world(2), tmp_path / "data", hypothesis={"quantity": "excess_return", "direction": "greater"}
+    )
+    s, _ = _load(path)
+    two = SimpleNamespace(decision_lines=[{"universe": ("E0", "E1")}] * 5)
+    assert IC_MIN_NAMES == 3 and dryrun._compared(s, two) == "gross_t"
+    moving = SimpleNamespace(
+        decision_lines=[{"universe": (f"A{k}", f"B{k}")} for k in range(5)]
+    )  # 10 over time
+    assert dryrun._compared(s, moving) == "gross_t"
+    three = SimpleNamespace(decision_lines=[{"universe": ("E0", "E1", "E2")}] * 5)
+    assert dryrun._compared(s, three) == "ic_t"
+
+
+def test_an_error_in_the_information_leg_does_not_abort(tmp_path, monkeypatch):
+    """The null draws cannot be built: the fast path fails with the error (suspect), the information leg records it,
+    and the dry run still writes its verdict."""
+
+    def boom(*a, **k):
+        raise RuntimeError("no draws")
+
+    monkeypatch.setattr(dryrun, "_draws", boom)
+    d = _dry(_write(_price_world(), tmp_path / "data"), tmp_path / "dry")
+    assert (
+        d.legs["null_inputs"]["status"] == "info"
+        and "RuntimeError: no draws" in d.legs["null_inputs"]["detail"]
+    )
+    assert d.legs["null_inputs"]["null_status"] == "error"
+    assert any(f.startswith("null_fast_path: error (") for f in d.failing)
+    assert (tmp_path / "dry" / "dryrun.json").exists()
+
+
+def test_no_verdict_outlives_an_error_after_it_is_written(tmp_path, monkeypatch):
+    from quant_lab.backtest import jobs
+
+    real = jobs.write_status
+
+    def fail_on_completed(directory, state, phase, done, total, error=None):
+        if state == "completed" and Path(directory) == tmp_path / "dry":
+            raise OSError("disk full")
+        return real(directory, state, phase, done, total, error)
+
+    monkeypatch.setattr(jobs, "write_status", fail_on_completed)
+    with pytest.raises(OSError, match="disk full"):
+        _dry(_write(_price_world(), tmp_path / "data"), tmp_path / "dry")
+    assert not (tmp_path / "dry" / "dryrun.json").exists()
+
+
+def test_run_result_points_at_the_dry_run_and_the_sheet_cuts_count(tmp_path):
+    """The real run's own look-ahead test is the dry run's: its result says so; a sheet asking for more cuts than
+    the dry run's gets them."""
+    path = _write(_price_world(), tmp_path / "data", evaluation={"lookahead_check": "off", "lookahead_cuts": 5,
+                                                                 "nulls": {"kind": "relabel"}})  # fmt: skip
+    d = _dry(path, tmp_path / "dry", lookahead_cuts=2)
+    assert d.criteria["lookahead_cuts"] == 5 and len(d.legs["lookahead"]["tested"]) == 5
+    body = json.loads((tmp_path / "dry" / "run" / "result.json").read_text(encoding="utf-8"))
+    assert "lookahead_in_dryrun" in json.dumps(body["disclosures"])

@@ -879,12 +879,16 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
 
 - **The real run is recorded.** It is a look at the real result, so it enters the search ledger like any
   top-level run, its start entry marked `kind_of_run: "dryrun"` (`RunOptions.kind_of_run`): with the same sheet
-  hash it adds a run, not a variant. Every other run of the dry run is internal (no ledger entry, no statistic,
-  no look-ahead test, nothing written).
-- **`lookahead`.** `lookahead_test` with `lookahead_cuts` (20) stratified cuts plus the extra ones (`extra_cuts`):
-  every refit decision (a fit after decision 0) and every decision whose universe hash differs from the
-  previous one's. More than `DRYRUN_EXTRA_CUTS_MAX` (10) are stratified down to 10 with `stratified_cuts` on
-  `default_rng([seed, DRYRUN_STREAM, 0])`; the leg records how many there were (`extra_available`), which were
+  hash it adds a run, not a variant. Its result discloses `lookahead_in_dryrun` (its look-ahead test is the dry
+  run's) and it runs with one BLAS thread (`threadpool_limits(1)`), as the reruns compared with it exactly do, so
+  a prediction cannot differ in the last bit. A `sheet_path` holding another sheet is refused before the run
+  (`[bad_option]`). `dryrun.json`'s `ledger` gives the real run's `recorded`, `run_id` and `kind_of_run`. Every
+  other run of the dry run is internal (no ledger entry, no statistic, no look-ahead test, nothing written).
+- **`lookahead`.** `lookahead_test` with `lookahead_cuts` (20, or the sheet's `evaluation.lookahead_cuts` when
+  larger) stratified cuts plus the extra ones (`extra_cuts`): every refit decision (a fit after decision 0) and
+  every decision whose universe hash differs from the previous one's. Beyond `DRYRUN_EXTRA_CUTS_MAX` (10), every
+  refit is kept first (stratified among them when they alone exceed 10) and the remaining places are stratified
+  among the universe changes, with `stratified_cuts` on `default_rng([seed, DRYRUN_STREAM, 0])`; the leg records how many there were (`extra_available`), which were
   tested (`extra`, `extra_tested`), the refits and the universe changes. It fails on `failed`, `vacuous` or
   `not_run`. The cuts run in the null runner's process pool (`workers`); the report does not depend on it.
 - **`journal`.** `check_journal(out_dir/run, sheet_path=sheet_path, with_data=True)`: one cause per failing
@@ -892,11 +896,13 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
 - **`null_fast_path`.** For `fast_path_draws` (3) draws of the main null (relabelling draws 0, 1, 2, or offsets
   spread evenly over `[g, T_d - g]`; any offset from 1 when there are too few), the replay through the real
   run's `PreparedRun` must equal the replay without it: equal equity frames, journal lines equal but for
-  `replayed` and the hashes. Every null draw and baseline books through that shortcut.
+  `replayed` and the hashes. Every null draw and baseline books through that shortcut. A `signal_link` null
+  reruns nothing (the rank IC of null scores on the real returns); its own shortcut is guarded by the null's
+  fast-equals-slow test, not by this leg.
 - **`random_text_effect`** (a model that reads text; `not_applicable` otherwise), phase 1's `null_location`
   criterion. `random_text_draws` (20) random-text draws and the main null (`null_draws`, the sheet's `draws`,
   else 200; the time shift's offsets) are compared on one statistic, `compared`: the rank IC t (`ic_t`) on a run
-  of several names that ranks them (`rank`, `quantile`, `top_k`) or registers `signal_link`, since no cost
+  whose median universe per decision holds at least `IC_MIN_NAMES` (3) names and that ranks them (`rank`, `quantile`, `top_k`) or registers `signal_link`, since no cost
   enters it and relabelling adds turnover random text does not; else the gross t (`gross_t`) for a
   strategy-return quantity; else the registered t (`t`, the one-entity slope). Suspect when
   `|mean_RT - mean_null| > z_location * sqrt(sd_RT^2 / R_RT + sd_null^2 / R_null)` (`location_check`,
@@ -904,17 +910,21 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
   the pipeline earns an effect without the text, through another channel (prices, a read of the documents
   outside the input services). The leg runs whatever the sheet's `random_text` setting, and reuses the real
   run's evaluation legs when they computed the compared statistic (the main null with as many draws, the random
-  text with at least as many). It fails on `location`, `untestable` (fewer than two finite draws on a side),
+  text with at least as many). It fails on `location`, `untestable` (fewer finite draws on a side than `min_finite_draws`, 20 by default; a gate
+  reads `legs.random_text_effect.rt.n` and `null.n`),
   `null_identity` (a random-text draw equal to the real predictions: the text is not read through the input
   services) and `no_comparison` (a leg refused or without enough data).
 - **`null_inputs`**, information only (`status: info`, `criterion: false`). The pipeline, its main null
   included, runs on the main null's first draw taken as the real predictions, and its null p is recorded. It
   never enters the verdict: that observed statistic is itself a null draw, exchangeable with the null it is
-  compared to, so it passes about 5 % of the time whatever the pipeline (phase 1's `passes_rule`).
-- **Verdict.** `suspect` when any of the first four legs fails, else `clean` (`dry_run_verdict`); `failing`
+  compared to, so it passes about 5 % of the time whatever the pipeline (phase 1's `passes_rule`). An error in
+  this leg is recorded (`null_status: error`) and never stops the dry run.
+- **Verdict.** `suspect` when any of the first four legs fails, else `clean` (`dry_run_verdict`: `pass` or `fail`,
+  `not_applicable` on `random_text_effect` only, causes on a failure only; anything else is `[bad_dryrun]`); `failing`
   holds one line per cause, `"<leg>: <code> (<detail>)"`, in leg order. `dryrun.json` holds `sheet_hash`,
   `data_fingerprint`, `criteria` (`lookahead_cuts`, `fast_path_draws`, `random_text_draws`, `null_draws`,
-  `z_location`), `legs`, `verdict`, `failing`, `seed`, `created_at` and `timings`. `DEFAULT_CRITERIA` holds the
+  `z_location`, `min_finite_draws`; the values used), `legs`, `verdict`, `failing`, `seed`, `created_at`, `timings`
+  and `ledger`. A dry run that raises leaves no `dryrun.json`. `DEFAULT_CRITERIA` holds the
   defaults; fewer cuts or draws, or a larger `z_location`, weaken a dry run.
 - **Cost.** About a minute a cut on 20 years x 500 entities x weekly decisions, so the 30 cuts at most take
   about half an hour serially; plus the null draws (the fast path's 6 reruns, the main null when it reruns, the
@@ -1309,8 +1319,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | look-ahead injected rows | 20 per observation table (`n_inject`), and 20 junk vectors per vector source | `lookahead_test(n_inject=20)` | the phase 1 `with_future_rows` default |
 | injected rows anchored on t | up to 50 visible entities (a sample when more), their last 3 valid dates re-versioned and 1 backfill in the 10 days before, known within 7 days | `registry.FUTURE_ANCHOR_ENTITIES`, `FUTURE_ANCHOR_DATES`, `FUTURE_BACKFILL_DAYS`, `FUTURE_ANCHOR_SECONDS` | [OURS] |
 | junk vectors | N(0, 1000) per coordinate | `lookahead.JUNK_VECTOR_SCALE` | [OURS] |
-| dry-run extra look-ahead cuts | the refits after decision 0 and the universe changes, at most 10, stratified on `default_rng([seed, DRYRUN_STREAM, 0])` | `dryrun.DRYRUN_EXTRA_CUTS_MAX`, `dryrun.extra_cuts` | the instants from the spec; the cap and the exclusion of the first fit [OURS] |
-| dry-run look-ahead cuts | 20 stratified cuts | `dryrun.DRYRUN_LOOKAHEAD_CUTS` | spec |
+| dry-run extra look-ahead cuts | the refits after decision 0 and the universe changes, at most 10: every refit first, the rest stratified among the changes on `default_rng([seed, DRYRUN_STREAM, 0])` | `dryrun.DRYRUN_EXTRA_CUTS_MAX`, `dryrun.extra_cuts` | the instants from the spec; the cap, the refits first and the exclusion of the first fit [OURS] |
+| dry-run look-ahead cuts | 20 stratified cuts, or the sheet's `lookahead_cuts` when larger | `dryrun.DRYRUN_LOOKAHEAD_CUTS` | spec |
+| dry-run finite-draw floor | the location criterion is untestable (a failure) with fewer than 20 finite draws on a side | `dry_run_sheet(min_finite_draws=)`, `sheet.NULL_DRAWS_MIN` | [OURS] |
+| dry-run rank IC comparison | median universe per decision of at least 3 names (`IC_MIN_NAMES`), else the gross t | `dryrun._compared` | [OURS] |
+| dry-run real run threads | one BLAS thread (`threadpool_limits(1)`) | `dryrun.dry_run_sheet` | [OURS] |
 | dry-run real run | recorded in the search ledger (`kind_of_run: "dryrun"`); its own look-ahead test off (the dry run's replaces it) | `dryrun.dry_run_sheet` | the record from the spec; the test off [OURS] |
 | dry-run fast path | 3 draws of the main null, prepared replay equal to a replay without it (equity frame, journal lines but `replayed` and the hashes); offsets spread evenly, from 1 when too few, the real predictions when there is none | `dryrun.DRYRUN_FAST_PATH_DRAWS` | [OURS] |
 | dry-run random-text location | 20 random-text draws against the main null (the sheet's draws, else 200); compared on the rank IC t for ranking sheets of several names or `signal_link`, the gross t for other strategy returns, the registered t for one-entity `signal_link`; z 3.29 | `dryrun.DRYRUN_RANDOM_TEXT_DRAWS`, `dryrun.DRYRUN_NULL_DRAWS`, `dryrun.Z_LOCATION`, `dryrun.location_check` | phase 1's `null_location`; the statistic choice and the draw counts [OURS] |

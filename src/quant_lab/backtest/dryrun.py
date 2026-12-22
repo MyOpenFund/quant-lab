@@ -2,19 +2,22 @@
 
 ``dry_run_sheet(sheet, catalog, out_dir, *, sheet_path, ...)`` makes the real run into ``out_dir/run/`` (a look at
 the real result, so it is recorded in the search ledger, its entry marked ``kind_of_run: "dryrun"``; with the same
-sheet hash it adds a run, not a variant; its own look-ahead test is off, the dry run's replaces it), then runs the
-legs below and writes ``out_dir/dryrun.json``. Every other run it makes is internal (no ledger entry, no statistic,
+sheet hash it adds a run, not a variant; its own look-ahead test is off, the dry run's replaces it, and its result
+discloses ``lookahead_in_dryrun``; it runs with one BLAS thread, as the reruns compared with it exactly), then runs
+the legs below and writes ``out_dir/dryrun.json``. A ``sheet_path`` holding another sheet is refused before the run
+(``[bad_option]``). Every other run it makes is internal (no ledger entry, no statistic,
 no look-ahead test, nothing written). ``out_dir/status.json`` follows the phases ``dryrun_run`` (the real run's
 decisions), ``dryrun_lookahead`` (the reruns), ``dryrun_nulls`` (the draws of the null sub-leg running),
 ``dryrun_journal`` and ``done``; a dry run that raises writes ``failed`` and leaves no ``dryrun.json``.
 
-The legs, each ``{"status": "pass" | "fail" | "not_applicable", "causes": [...], "detail": ...}`` with its own
-fields:
+The legs, each ``{"status": "pass" | "fail", "causes": [...], "detail": ...}`` with its own fields (causes only on
+a failure; ``not_applicable`` on ``random_text_effect`` only):
 
-1. ``lookahead``: ``lookahead_test`` with ``lookahead_cuts`` stratified cuts plus the extra cuts
-   (``extra_cuts``): every refit decision (a fit after decision 0) and every decision whose universe hash differs
-   from the previous decision's, stratified down to ``DRYRUN_EXTRA_CUTS_MAX`` [OURS] when there are more, with
-   ``stratified_cuts`` on ``default_rng([seed, DRYRUN_STREAM, 0])``. Fails on ``failed``, ``vacuous`` or
+1. ``lookahead``: ``lookahead_test`` with ``lookahead_cuts`` stratified cuts (the sheet's
+   ``evaluation.lookahead_cuts`` when it asks for more) plus the extra cuts (``extra_cuts``): every refit decision
+   (a fit after decision 0) and every decision whose universe hash differs from the previous decision's; when
+   there are more than ``DRYRUN_EXTRA_CUTS_MAX`` [OURS], every refit first, the rest stratified among the
+   universe changes with ``stratified_cuts`` on ``default_rng([seed, DRYRUN_STREAM, 0])`` [OURS]. Fails on ``failed``, ``vacuous`` or
    ``not_run``.
 2. ``journal``: ``check_journal(out_dir/run, sheet_path=sheet_path, with_data=True)``; one cause per failing
    check, or the refusal's code (``sheet_mismatch``, ``data_mismatch``, ...).
@@ -22,11 +25,13 @@ fields:
    evaluation picks it): relabelling draws ``0, 1, ...``, or time-shift offsets spread evenly over
    ``[g, T_d - g]`` (any offset from 1 when there are too few), the replay through the real run's
    ``PreparedRun`` must equal the replay without it: equal equity frames, and journal lines equal but for
-   ``replayed`` and the hashes. It guards the shortcut every null draw and baseline takes.
+   ``replayed`` and the hashes. It guards the shortcut every null draw and baseline takes. A ``signal_link``
+   null reruns nothing (the rank IC of null scores on the real returns): its own fast path is guarded by the
+   null's fast-equals-slow test, not by this leg.
 4. ``random_text_effect`` (a model that reads text, ``nulls.RANDOM_TEXT_INPUTS``; ``not_applicable``
    otherwise): ``random_text_draws`` random-text draws and the main null (``null_draws`` draws, or the time
-   shift's offsets) are compared on one statistic (``compared``): the rank IC t (``ic_t``) on a run of several
-   names that ranks them (a rule of ``evaluate.CROSS_SECTIONAL_RULES``) or registers ``signal_link``, so no cost
+   shift's offsets) are compared on one statistic (``compared``): the rank IC t (``ic_t``) on a run whose median
+   universe per decision holds at least ``inference.IC_MIN_NAMES`` names and that ranks them (a rule of ``evaluate.CROSS_SECTIONAL_RULES``) or registers ``signal_link``, so no cost
    enters it (relabelling adds turnover random text does not); else the gross t (``gross_t``, the null's gross
    statistic) for a strategy-return quantity; else the registered t (``t``, the one-entity slope). The
    location criterion (``location_check``, phase 1's ``null_location`` carried over): suspect when
@@ -35,10 +40,12 @@ fields:
    another channel. The leg runs whatever the sheet's ``random_text`` setting [OURS: the rehearsal does not let
    a sheet skip it], and reuses the real run's evaluation legs when they computed the compared statistic (the
    main null with as many draws, the random text with at least as many). It fails on ``location``, on
-   ``untestable`` (fewer than two finite draws on a side), on ``null_identity`` (random-text draws equal to the
+   ``untestable`` (fewer finite draws on a side than ``min_finite_draws``, ``NULL_DRAWS_MIN`` by default [OURS];
+   a gate reads ``rt.n`` and ``null.n``), on ``null_identity`` (random-text draws equal to the
    real predictions: the text is not read through the input services) and on ``no_comparison`` (either leg
    refused or without enough data) [OURS: a rehearsal that cannot compare does not pass].
-5. ``null_inputs``: information only (``status`` ``info``, ``criterion`` false), never in the verdict. The
+5. ``null_inputs``: information only (``status`` ``info``, ``criterion`` false), never in the verdict; an error
+   there is recorded (``null_status: error``) and never stops the dry run. The
    pipeline, its main null included, runs on the main null's first draw taken as the real predictions, and its
    null p is recorded. That observed statistic is itself a null draw, exchangeable with the null it is compared
    to, so it passes about 5 % of the time whatever the pipeline; a leak outside the text is caught by legs 1-4.
@@ -47,8 +54,9 @@ fields:
 has one entry per cause, ``"<leg>: <code> (<detail>)"``, in leg order.
 
 ``dryrun.json`` (``DRYRUN_SCHEMA``): ``sheet_hash``, ``data_fingerprint``, ``criteria`` (``lookahead_cuts``,
-``fast_path_draws``, ``random_text_draws``, ``null_draws``, ``z_location``), ``legs``, ``verdict``, ``failing``,
-``seed``, ``created_at`` and ``timings`` (seconds per phase). No path. ``DEFAULT_CRITERIA`` are the criteria a
+``fast_path_draws``, ``random_text_draws``, ``null_draws``, ``z_location``, ``min_finite_draws``; the values used),
+``legs``, ``verdict``, ``failing``, ``seed``, ``created_at``, ``timings`` (seconds per phase) and ``ledger``
+(``recorded``, ``run_id``, ``kind_of_run`` of the real run). No path. ``DEFAULT_CRITERIA`` are the criteria a
 gate compares a dry run's with (fewer cuts or draws, or a larger ``z_location``, weaken it). See docs/BACKTEST.md
 (The dry run).
 """
@@ -70,6 +78,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from threadpoolctl import threadpool_limits
 
 from quant_lab.backtest import jobs
 from quant_lab.backtest.engine import DRYRUN_STREAM, BacktestResult, RunOptions, run_backtest
@@ -83,7 +92,7 @@ from quant_lab.backtest.nulls import (
     shift_offsets,
     shift_predictions,
 )
-from quant_lab.backtest.sheet import NULL_DRAWS_MIN, StrategySheet, parse_sheet, sheet_hash
+from quant_lab.backtest.sheet import NULL_DRAWS_MIN, StrategySheet, load_sheet, parse_sheet, sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
 
@@ -136,6 +145,7 @@ DEFAULT_CRITERIA: dict[str, Any] = {
     "random_text_draws": DRYRUN_RANDOM_TEXT_DRAWS,  # at least
     "null_draws": DRYRUN_NULL_DRAWS,  # at least
     "z_location": Z_LOCATION,  # at most
+    "min_finite_draws": NULL_DRAWS_MIN,  # at least
 }
 """The dry run's default criteria; a dry run made with weaker ones is weakened."""
 
@@ -143,7 +153,8 @@ LEGS = ("lookahead", "journal", "null_fast_path", "random_text_effect", "null_in
 CRITERION_LEGS = LEGS[:4]
 """The legs the verdict reads; ``null_inputs`` is information only."""
 
-_STATUSES = ("pass", "fail", "not_applicable")
+_STATUSES = ("pass", "fail")
+_NOT_APPLICABLE_LEGS = ("random_text_effect",)
 _INFO_STATUSES = ("info", "not_applicable")
 
 
@@ -155,18 +166,23 @@ def dry_run_verdict(
 ) -> tuple[Literal["clean", "suspect"], tuple[str, ...]]:
     """``("suspect", failing)`` when any criterion leg (``CRITERION_LEGS``) has status ``fail``, else
     ``("clean", ())``; ``failing`` holds ``"<leg>: <code> (<detail>)"`` per cause, in leg order. ``null_inputs`` is
-    never read. ``[bad_dryrun]`` on a missing leg, an unknown status, or a failure without a cause."""
+    never read. ``[bad_dryrun]`` on a missing leg, a status the leg cannot have (``pass`` or ``fail``;
+    ``not_applicable`` on ``random_text_effect`` only; ``info`` or ``not_applicable`` on ``null_inputs``), a failure
+    without a cause, or a leg that does not fail with causes."""
     missing = [n for n in LEGS if n not in legs]
     if missing:
         raise QuantLabError("bad_dryrun", f"the dry run has no {', '.join(missing)} leg")
     failing: list[str] = []
     for name in CRITERION_LEGS:
         leg = legs[name]
-        if leg.get("status") not in _STATUSES:
+        allowed = _STATUSES + (("not_applicable",) if name in _NOT_APPLICABLE_LEGS else ())
+        if leg.get("status") not in allowed:
             raise QuantLabError(
-                "bad_dryrun", f"the {name} leg's status {leg.get('status')!r} is not one of {_STATUSES}"
+                "bad_dryrun", f"the {name} leg's status {leg.get('status')!r} is not one of {allowed}"
             )
         causes = list(leg.get("causes") or ())
+        if leg["status"] != "fail" and causes:
+            raise QuantLabError("bad_dryrun", f"the {name} leg is {leg['status']} with causes")
         if leg["status"] == "fail":
             if not causes:
                 raise QuantLabError("bad_dryrun", f"the {name} leg fails without a cause")
@@ -176,17 +192,17 @@ def dry_run_verdict(
     return ("suspect" if failing else "clean"), tuple(failing)
 
 
-def location_check(rt: np.ndarray, null: np.ndarray, z: float) -> dict[str, Any]:
+def location_check(rt: np.ndarray, null: np.ndarray, z: float, min_n: int = 2) -> dict[str, Any]:
     """Phase 1's location criterion between the random-text draws ``rt`` and the null draws ``null`` (NaN left
     out): ``suspect`` is ``|mean_rt - mean_null| > z * sqrt(sd_rt^2 / n_rt + sd_null^2 / n_null)`` (sample sd,
-    ``ddof=1``; with both sd zero, ``mean_rt != mean_null``), or ``None`` with fewer than two finite draws on a
-    side (untestable)."""
+    ``ddof=1``; with both sd zero, ``mean_rt != mean_null``), or ``None`` with fewer than ``min_n`` (at least 2)
+    finite draws on a side (untestable)."""
     a = np.asarray(rt, dtype=float)
     b = np.asarray(null, dtype=float)
     a, b = a[np.isfinite(a)], b[np.isfinite(b)]
     out: dict[str, Any] = {"n_rt": int(a.size), "n_null": int(b.size), "mean_rt": None, "sd_rt": None,
                            "mean_null": None, "sd_null": None, "difference": None, "bound": None, "suspect": None}  # fmt: skip
-    if a.size < 2 or b.size < 2:
+    if a.size < max(2, int(min_n)) or b.size < max(2, int(min_n)):
         return out
     ma, mb, sa, sb = float(a.mean()), float(b.mean()), float(a.std(ddof=1)), float(b.std(ddof=1))
     bound = float(z) * math.sqrt(sa**2 / a.size + sb**2 / b.size)
@@ -209,16 +225,20 @@ def _refits_and_changes(real: BacktestResult) -> tuple[list[int], list[int]]:
 def extra_cuts(real: BacktestResult, seed: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """The extra look-ahead cuts of ``real``: ``(available, tested)``. ``available`` holds, sorted, every refit
     decision (a fit after decision 0, the first fit) and every decision whose universe hash differs from the
-    previous decision's; ``tested`` is all of them, or ``DRYRUN_EXTRA_CUTS_MAX`` drawn by ``stratified_cuts``
-    on ``default_rng([seed, DRYRUN_STREAM, 0])`` when there are more."""
+    previous decision's; ``tested`` is all of them, or, when there are more than ``DRYRUN_EXTRA_CUTS_MAX``, every
+    refit first and the remaining places stratified among the universe changes (``stratified_cuts`` on
+    ``default_rng([seed, DRYRUN_STREAM, 0])``; among the refits when they alone fill the cap) [OURS: a refit is a
+    new fit state, the instant a fit that reads ahead shows]."""
     refits, changes = _refits_and_changes(real)
     available = tuple(sorted(set(refits) | set(changes)))
     if len(available) <= DRYRUN_EXTRA_CUTS_MAX:
         return available, available
-    idx = stratified_cuts(
-        len(available), DRYRUN_EXTRA_CUTS_MAX, np.random.default_rng([seed, DRYRUN_STREAM, 0])
-    )
-    return available, tuple(available[i] for i in idx)
+    rng = np.random.default_rng([seed, DRYRUN_STREAM, 0])
+    if len(refits) >= DRYRUN_EXTRA_CUTS_MAX:
+        return available, tuple(refits[i] for i in stratified_cuts(len(refits), DRYRUN_EXTRA_CUTS_MAX, rng))
+    rest = [c for c in changes if c not in set(refits)]
+    picked = [rest[i] for i in stratified_cuts(len(rest), DRYRUN_EXTRA_CUTS_MAX - len(refits), rng)]
+    return available, tuple(sorted(set(refits) | set(picked)))
 
 
 # --- the result -----------------------------------------------------------------------------------------------
@@ -237,12 +257,13 @@ class BacktestDryRun:
     seed: int
     created_at: datetime
     timings: dict[str, float] = field(default_factory=dict)
+    ledger: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe({
             "schema": DRYRUN_SCHEMA, "sheet_hash": self.sheet_hash, "data_fingerprint": self.data_fingerprint,
             "criteria": dict(self.criteria), "legs": self.legs, "verdict": self.verdict, "failing": list(self.failing),
-            "seed": self.seed, "created_at": self.created_at.isoformat(), "timings": dict(self.timings),
+            "seed": self.seed, "created_at": self.created_at.isoformat(), "timings": dict(self.timings), "ledger": dict(self.ledger),
         })  # fmt: skip
 
 
@@ -344,7 +365,11 @@ def _fast_path_differs(fast: BacktestResult, slow: BacktestResult) -> str | None
 
 
 def _fast_path_leg(sheet, catalog, real, kind: str, n: int, progress) -> dict[str, Any]:
-    draws = _draws(sheet, real, kind, n)
+    try:
+        draws = _draws(sheet, real, kind, n)
+    except Exception as e:  # noqa: BLE001 - draws that cannot be built are a finding
+        return _leg("fail", [_cause("error", f"the {kind} draws: {type(e).__name__}: {e}")], "no draw", kind=kind,
+                    draws=[])  # fmt: skip
     if not draws:
         draws = [
             ("real", dict(real.predictions))
@@ -382,16 +407,19 @@ def _reads_text(sheet) -> bool:
     return reads(sheet)
 
 
-def _entities(real: BacktestResult) -> int:
-    return len({e for dl in real.decision_lines for e in dl["universe"]})
+def _median_universe(real: BacktestResult) -> float:
+    sizes = [len(dl["universe"]) for dl in real.decision_lines]
+    return float(np.median(sizes)) if sizes else 0.0
 
 
 def _compared(sheet: StrategySheet, real: BacktestResult) -> str:
     from quant_lab.backtest.evaluate import CROSS_SECTIONAL_RULES
+    from quant_lab.backtest.inference import IC_MIN_NAMES
     from quant_lab.backtest.nulls import _quantity
 
     quantity = _quantity(sheet)[0]
-    if _entities(real) > 1 and (quantity == "signal_link" or sheet.portfolio.rule in CROSS_SECTIONAL_RULES):
+    ranks = quantity == "signal_link" or sheet.portfolio.rule in CROSS_SECTIONAL_RULES
+    if _median_universe(real) >= IC_MIN_NAMES and ranks:
         return "ic_t"
     return "gross_t" if quantity != "signal_link" else "t"
 
@@ -469,7 +497,9 @@ def _random_text_leg(
         if err is not None:
             problems.append(_cause(err[0], f"the random-text leg is refused: {err[1]}"))
     rt_v, null_v = _values(text, compared), _values(main, compared)
-    loc = location_check(np.asarray(rt_v), np.asarray(null_v), criteria["z_location"])
+    loc = location_check(
+        np.asarray(rt_v), np.asarray(null_v), criteria["z_location"], criteria["min_finite_draws"]
+    )
     fields = {"compared": compared, "main_kind": kind, "sheet_random_text": sheet.evaluation.nulls.random_text,
               "reused": reused, "rt": _null_summary(text, rt_v), "null": _null_summary(main, null_v),
               "difference": loc["difference"], "bound": loc["bound"], "suspect": loc["suspect"],
@@ -483,7 +513,8 @@ def _random_text_leg(
     if problems:
         return _leg("fail", problems, "no location comparison", **fields)
     if loc["suspect"] is None:
-        why = f"{loc['n_rt']} random-text and {loc['n_null']} null draw(s) with a finite {compared}"
+        why = (f"{loc['n_rt']} random-text and {loc['n_null']} null draw(s) with a finite {compared}, below "
+               f"{criteria['min_finite_draws']}")  # fmt: skip
         return _leg("fail", [_cause("untestable", why)], why, **fields)
     what = (f"|{loc['mean_rt']:.4g} - {loc['mean_null']:.4g}| = {loc['difference']:.4g} against "
             f"{loc['bound']:.4g} ({compared})")  # fmt: skip
@@ -495,6 +526,15 @@ def _random_text_leg(
 def _null_inputs_leg(
     sheet, catalog, real, kind: str, criteria: dict, workers: int, progress
 ) -> dict[str, Any]:
+    """Information only: an error here is recorded (``null_status: error``), never raised."""
+    try:
+        return _null_inputs(sheet, catalog, real, kind, criteria, workers, progress)
+    except Exception as e:  # noqa: BLE001 - the information leg never stops the dry run
+        return _leg("info", [], f"{type(e).__name__}: {e}", criterion=False, kind=kind, draw=None,
+                    null_status="error", observed=None, p=None, n_used=0)  # fmt: skip
+
+
+def _null_inputs(sheet, catalog, real, kind: str, criteria: dict, workers: int, progress) -> dict[str, Any]:
     draws = _draws(sheet, real, kind, 1)
     if not draws:
         return _leg("not_applicable", [], f"the {kind} null has no draw", criterion=False, kind=kind)
@@ -544,6 +584,7 @@ def dry_run_sheet(
     random_text_draws: int = DRYRUN_RANDOM_TEXT_DRAWS,
     null_draws: int | None = None,
     z_location: float = Z_LOCATION,
+    min_finite_draws: int = NULL_DRAWS_MIN,
     ledger: str | Path | None | Literal[False] = None,
 ) -> BacktestDryRun:
     """The dry run of ``sheet`` on ``catalog`` into ``out_dir`` (see the module docstring); ``sheet_path`` is the
@@ -563,10 +604,16 @@ def dry_run_sheet(
         "random_text_draws": _int_at_least("random_text_draws", random_text_draws, 2),
         "null_draws": _int_at_least("null_draws", null_draws, NULL_DRAWS_MIN),
         "z_location": z_location,
+        "min_finite_draws": _int_at_least("min_finite_draws", min_finite_draws, 2),
     }
-    if isinstance(z_location, bool) or not isinstance(z_location, int | float) or not z_location > 0:
-        raise QuantLabError("bad_option", f"z_location must be a number above 0, got {z_location!r}")
+    if (isinstance(z_location, bool) or not isinstance(z_location, int | float) or not math.isfinite(z_location)
+            or not z_location > 0):  # fmt: skip
+        raise QuantLabError("bad_option", f"z_location must be a finite number above 0, got {z_location!r}")
     criteria["z_location"] = float(z_location)
+    criteria["lookahead_cuts"] = max(criteria["lookahead_cuts"], int(sheet.evaluation.lookahead_cuts))
+    if sheet_hash(load_sheet(sheet_path)) != sheet_hash(sheet):
+        raise QuantLabError("bad_option", "sheet_path holds another sheet than the one given: the journal check "
+                            "with data reads it, so pass the file the sheet was loaded from")  # fmt: skip
     out = Path(out_dir)
     if os.path.lexists(out) and not out.is_dir():
         raise QuantLabError("bad_out_dir", f"the dry-run directory {out.name!r} is a file: give a directory")
@@ -585,9 +632,10 @@ def dry_run_sheet(
             status("dryrun_run", 0, 0)
             (out / DRYRUN_FILE).unlink(missing_ok=True)  # an earlier verdict never outlives this dry run
             t = time.perf_counter()
-            real = run_backtest(sheet, catalog, options=RunOptions(
-                out_dir=out / DRYRUN_RUN_DIR, lookahead=False, workers=workers, ledger=ledger, kind_of_run="dryrun",
-                progress=lambda d, n: status("dryrun_run", d, n)))  # fmt: skip
+            with threadpool_limits(1):  # one BLAS thread, as every rerun compared with it exactly
+                real = run_backtest(sheet, catalog, options=RunOptions(
+                    out_dir=out / DRYRUN_RUN_DIR, lookahead=False, workers=workers, ledger=ledger,
+                    kind_of_run="dryrun", progress=lambda d, n: status("dryrun_run", d, n)))  # fmt: skip
             timings["run"] = time.perf_counter() - t
             t = time.perf_counter()
             status("dryrun_lookahead", 0, 1)
@@ -616,10 +664,14 @@ def dry_run_sheet(
             verdict, failing = dry_run_verdict(legs)
             timings["total"] = time.perf_counter() - t0
             d = BacktestDryRun(real.sheet_hash, real.data_fingerprint, criteria, legs, verdict, failing,
-                               int(sheet.seed), datetime.now(UTC), timings)  # fmt: skip
+                               int(sheet.seed), datetime.now(UTC), timings,
+                               {"recorded": bool(real.ledger.get("recorded")), "run_id": real.ledger.get("run_id"),
+                                "kind_of_run": "dryrun" if real.ledger.get("recorded") else None})  # fmt: skip
             _write_json(out / DRYRUN_FILE, d.to_dict())
             jobs.write_status(out, "completed", "done", 1, 1)
         except BaseException as e:
+            with contextlib.suppress(Exception):
+                (out / DRYRUN_FILE).unlink(missing_ok=True)  # no verdict outlives an error
             with contextlib.suppress(Exception):  # the dry run's error, not the status's, is the one raised
                 jobs.write_status(out, "failed", where["phase"], where["done"], where["total"],
                                   error=f"{type(e).__name__}: {e}")  # fmt: skip
