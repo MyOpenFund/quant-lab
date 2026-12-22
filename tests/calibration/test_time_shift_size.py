@@ -11,7 +11,7 @@ gives the same numbers is ``tests/unit/test_backtest_time_shift.py``. Both tails
 - Size is the share of all worlds where the rule says yes, a world without an observed t ("not enough data",
   rho_c >= 1) counted as no; the conditional rate is over the tested worlds. Every rate is printed (run with
   ``-s``).
-- Bounds (the plan's, from independent simulations; conditional measured rates in brackets): shift alone with
+- Bounds (set from independent simulations; conditional measured rates in brackets): shift alone with
   corr 0, per tail, unconditional <= 0.065 and conditional <= 0.08 [AR(0.99) 4.6 / 5.7 %, random walk 3.7 / 4.8 %];
   on the Stambaugh fixture (rho 0.99, corr -0.9) the conjunction (AH one-sided and shift) ``greater``
   unconditional <= 0.065 and conditional <= 0.085 [5.6-6.5 % at 260, 5.0-5.4 % at 520], ``less`` unconditional
@@ -56,7 +56,7 @@ Z_ONE = 1.6448536269514722  # one-sided 5 %, the N(0, 1) reference of the AH t
 REPS = {"full": 4000, "ci": 400}
 POWER_REPS = {"full": 4000, "ci": 200}
 SIZES = [pytest.param("full", marks=pytest.mark.calibration), pytest.param("ci", marks=pytest.mark.slow)]
-GAP = 1  # monthly decisions, lookback 0, horizon 0 (Decision 15)
+GAP = 1  # monthly decisions, lookback 0, horizon 0: T counted in decisions
 EXCESS = {"quantity": "excess_return", "direction": "greater"}
 WORLD_PROCESSES = max(
     1, min(4, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)

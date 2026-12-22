@@ -1,5 +1,5 @@
-"""Opt-in null timings (QUANT_LAB_PERF=1) on the 2b-1 perf world (20 years daily, 500 entities, weekly momentum,
-quantile 5): 200 relabelling draws within the spec's 10-minute budget (spec §4.8), stated at 4 workers; and the
+"""Opt-in null timings (QUANT_LAB_PERF=1) on the engine's perf world (`test_engine_speed.world`: 20 years daily, 500 entities, weekly momentum,
+quantile 5): 200 relabelling draws within a 10-minute budget, stated at 4 workers; and the
 time shift on a 5-entity copy (every offset rerun) within the same 10 minutes [OURS bound]."""
 
 from __future__ import annotations

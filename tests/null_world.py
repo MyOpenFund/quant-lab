@@ -77,7 +77,10 @@ def no_effect_world(
     effect: float = 0.0,
     hypothesis: dict | None = None,
     portfolio: dict | None = None,
+    benchmark: bool = False,
 ) -> NullWorld:
+    """``benchmark`` adds an index ``BM`` (class ``idx``, level ``100 prod(1 + f + noise)``) for the alpha and
+    active-return hypotheses (``hypothesis.benchmark`` ``{instrument: idx, entity: BM}``)."""
     rng = np.random.default_rng([seed, 20261222])
     end = CAL.sessions_in_range(START, date(START.year + int(years) + 2, 12, 31))[int(years * 252) - 1]
     hist = CAL.sessions_in_range(date(START.year - 1, 12, 1), date(START.year - 1, 12, 31))
@@ -99,7 +102,20 @@ def no_effect_world(
                 "currency": "USD",
                 "close": "close",
                 "cost_bp": cost_bp,
-            }
+            },
+            **(
+                {
+                    "idx": {
+                        "kind": "index",
+                        "source": "mkt",
+                        "currency": "USD",
+                        "level": "level",
+                        "entities": ["BM"],
+                    }
+                }
+                if benchmark
+                else {}
+            ),
         },
         evaluation={"lookahead_check": "off"},
         hypothesis=hypothesis or {"quantity": "signal_link", "direction": "greater"},
@@ -145,6 +161,10 @@ def no_effect_world(
     for j, e in enumerate(names):
         for i, d in enumerate(days):
             w.price(e, d, prices[i, j])
+    if benchmark:
+        lv = 100.0 * np.cumprod(1.0 + f + rng.normal(0.0, 0.002, S))
+        for i, d in enumerate(days):
+            w.level("BM", d, lv[i])
     from quant_lab.sources.registry import Catalog
 
     return NullWorld(sheet, Catalog({"mkt": _FixedMem(w.rows, name="mkt")}), scores, names)

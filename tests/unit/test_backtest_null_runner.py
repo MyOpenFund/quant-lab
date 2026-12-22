@@ -1,0 +1,220 @@
+"""The null runner across its three kinds: the status it leaves in a run directory (after a failed or killed leg),
+the checkpoint head bound to the real predictions, per-draw checkpointing in the pool, the run lock, and the
+disclosure of a non-zero threshold."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from null_world import no_effect_world
+from quant_lab.backtest import Prediction, RunOptions, nulls, run_backtest
+from quant_lab.backtest.jobs import read_status, run_lock, write_status
+from quant_lab.backtest.nulls import NULL_CHECKPOINT_SCHEMA, run_null
+from quant_lab.errors import QuantLabError
+from text_world import TERMS, panel_catalog, panel_data, sheet
+
+EXCESS = {"quantity": "excess_return", "direction": "greater"}
+IC = {"quantity": "signal_link", "direction": "greater"}
+SPAN = ("2023-03-01", "2024-06-30")
+
+
+@pytest.fixture(scope="module")
+def ic6():
+    w = no_effect_world(6, 2, seed=21, churn=0.2)
+    return w, w.real()
+
+
+@pytest.fixture(scope="module")
+def excess8():
+    w = no_effect_world(8, 1, seed=31, cost_bp=10.0, hypothesis=EXCESS)
+    return w, w.real()
+
+
+@pytest.fixture(scope="module")
+def text(tmp_path_factory):
+    cat = panel_catalog(panel_data(tmp_path_factory.mktemp("panel")))
+    s = sheet(TERMS, *SPAN, hypothesis=IC)
+    return s, cat, run_backtest(s, cat, options=RunOptions(ledger=False))
+
+
+def _other_real(sheet_, catalog, real):
+    """A real run of the same sheet on the same data and code, with other predictions (a replay)."""
+    replay = {}
+    for d, p in real.predictions.items():
+        sc = dict(p.scores)
+        for e in list(sc)[:1]:
+            sc[e] = sc[e] + 1.0
+        replay[d] = Prediction(sc)
+    return run_backtest(
+        sheet_, catalog, options=RunOptions(replay=replay, prepared=real.prepared, ledger=False)
+    )
+
+
+def _status(d):
+    st = read_status(d)
+    return st["state"], st["phase"], st["done"], st["total"]
+
+
+# --- the status a leg leaves ----------------------------------------------------------------------------------
+
+
+def test_rerun_after_a_failed_leg_is_not_failed(tmp_path, monkeypatch, ic6):
+    w, real = ic6
+    orig = nulls._shift_draw
+
+    def boom(pl, b):
+        raise RuntimeError("offset broke")
+
+    monkeypatch.setattr(nulls, "_shift_draw", boom)
+    with pytest.raises(RuntimeError):
+        run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path)
+    assert _status(tmp_path)[:2] == ("failed", "time_shift")
+    monkeypatch.setattr(nulls, "_shift_draw", orig)
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path)
+    assert rep.status in ("done", "not_enough_data") and _status(tmp_path)[:2] == ("completed", "done")
+
+
+def test_resume_after_a_killed_leg_is_not_running(tmp_path, ic6):
+    w, real = ic6
+    write_status(tmp_path, "running", "time_shift", 3, 50)  # a leg killed after 3 of 50 offsets
+    run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path)
+    assert _status(tmp_path)[:2] == ("completed", "done")
+
+
+def test_an_earlier_status_of_another_phase_is_restored(tmp_path, ic6):
+    w, real = ic6
+    write_status(tmp_path, "completed", "done", 7, 7)
+    run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path)
+    assert _status(tmp_path) == ("completed", "done", 7, 7)
+
+
+# --- the head binds the real predictions, for every kind ------------------------------------------------------
+
+
+def test_relabel_head_binds_the_real_predictions(tmp_path, excess8):
+    w, real = excess8
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind="relabel", draws=1, checkpoint=ck)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(
+            w.sheet, w.catalog, _other_real(w.sheet, w.catalog, real), kind="relabel", draws=1, checkpoint=ck
+        )
+
+
+def test_time_shift_head_binds_the_real_predictions(tmp_path, ic6):
+    w, real = ic6
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind="time_shift", checkpoint=ck)
+    assert json.loads(ck.read_text().splitlines()[0])["schema"] == NULL_CHECKPOINT_SCHEMA
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, _other_real(w.sheet, w.catalog, real), kind="time_shift", checkpoint=ck)
+
+
+def test_random_text_head_binds_the_real_predictions(tmp_path, text):
+    s, cat, real = text
+    ck = tmp_path / "n.jsonl"
+    run_null(s, cat, real, kind="random_text", draws=1, checkpoint=ck)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(s, cat, _other_real(s, cat, real), kind="random_text", draws=1, checkpoint=ck)
+
+
+def test_schema_does_not_collide_with_the_study_checkpoint():
+    from quant_lab.stats import random_null
+
+    assert NULL_CHECKPOINT_SCHEMA == "quant-lab/backtest-null-checkpoint/v1"
+    assert NULL_CHECKPOINT_SCHEMA not in json.dumps({k: str(v) for k, v in vars(random_null).items()})
+
+
+@pytest.mark.parametrize("kind", ["time_shift", "random_text"])
+def test_malformed_draw_lines_refused_for_every_kind(tmp_path, kind, ic6, text):
+    if kind == "time_shift":
+        w, real = ic6
+        args, kw = (w.sheet, w.catalog, real), {}
+    else:
+        args, kw = text, {"draws": 2}
+    ck = tmp_path / "n.jsonl"
+    run_null(*args, kind=kind, checkpoint=ck, **kw)
+    good = ck.read_text().splitlines()
+    x = json.loads(good[1])
+    for bad in ({k: v for k, v in x.items() if k != "estimate"}, dict(x, extra=1), dict(x, label=7)):
+        ck.write_text("\n".join([good[0], json.dumps(bad)]) + "\n")
+        with pytest.raises(QuantLabError, match="bad_checkpoint"):
+            run_null(*args, kind=kind, checkpoint=ck, **kw)
+
+
+# --- the pool checkpoints each draw as it finishes ------------------------------------------------------------
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_pool_checkpoints_each_finished_draw(tmp_path, excess8):
+    """With workers=2, an interruption after k draws leaves k draw lines: a finished draw reaches the checkpoint
+    when it finishes, not with its chunk."""
+    w, real = excess8
+    ck = tmp_path / "n.jsonl"
+    k = 3
+
+    def progress(done, total):
+        if done == k:
+            raise _Stop
+
+    with pytest.raises(_Stop):
+        run_null(
+            w.sheet, w.catalog, real, kind="relabel", draws=40, workers=2, checkpoint=ck, progress=progress
+        )
+    assert len(ck.read_text().splitlines()) == 1 + k
+
+
+def test_a_finished_draw_is_written_before_a_slower_earlier_one(tmp_path, monkeypatch, excess8):
+    """Rerun kinds hand the pool one draw at a time and take them as they complete: a slow draw 0 does not hold
+    back the lines of the draws that finish before it. The report is still ordered by draw."""
+    import time
+
+    w, real = excess8
+    orig = nulls._one_draw
+
+    def slow_first(pl, b):
+        if b == 0:
+            time.sleep(3.0)
+        return orig(pl, b)
+
+    monkeypatch.setattr(nulls, "_one_draw", slow_first)  # a forked worker inherits it
+    ck = tmp_path / "n.jsonl"
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=4, workers=2, checkpoint=ck)
+    first = json.loads(ck.read_text().splitlines()[1])
+    assert first["draw"] != 0
+    assert [d.draw for d in rep.draws_detail] == [0, 1, 2, 3]
+    monkeypatch.setattr(nulls, "_one_draw", orig)
+    assert rep.draws_detail == run_null(w.sheet, w.catalog, real, kind="relabel", draws=4).draws_detail
+
+
+# --- the run lock ---------------------------------------------------------------------------------------------
+
+
+def test_out_dir_takes_the_run_lock(tmp_path, ic6):
+    w, real = ic6
+    with run_lock(tmp_path):
+        with pytest.raises(QuantLabError, match="run_in_progress"):
+            run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path)
+        rep = run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path, lock_held=True)
+    assert rep.kind == "time_shift" and not (tmp_path / ".run.lock").exists()
+
+
+# --- a non-zero threshold -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["relabel", "time_shift"])
+def test_non_zero_threshold_disclosed(kind):
+    hyp = {**EXCESS, "threshold": 0.0001}
+    w = no_effect_world(6, 2, seed=33, hypothesis=hyp)
+    real = w.real()
+    rep = run_null(w.sheet, w.catalog, real, kind=kind, **({"draws": 2} if kind == "relabel" else {}))
+    d = {x.code: x for x in rep.disclosures}
+    assert "0.0001" in d["null_tests_zero_not_threshold"].message
+    w0 = no_effect_world(6, 2, seed=33, hypothesis=EXCESS)
+    rep0 = run_null(w0.sheet, w0.catalog, w0.real(), kind=kind, **({"draws": 2} if kind == "relabel" else {}))
+    assert "null_tests_zero_not_threshold" not in {x.code for x in rep0.disclosures}

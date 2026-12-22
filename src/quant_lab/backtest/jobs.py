@@ -4,7 +4,8 @@
 
 - ``status.json`` (``quant-lab/backtest-status/v1``): progress only, never interim P&L. ``state`` is
   ``running``, ``completed`` or ``failed``; ``phase`` is ``decisions``, ``lookahead``, ``random_text`` (the
-  random-text null's draws, ``nulls.run_null``), ``writing`` or ``done``; ``done`` and ``total`` count the phase's steps; ``error`` names the exception of a failed run,
+  random-text null's draws, ``nulls.run_null``), ``time_shift`` (the time shift's offsets, likewise), ``writing``
+  or ``done``; ``done`` and ``total`` count the phase's steps; ``error`` names the exception of a failed run,
   with absolute paths replaced by ``<path>``. It is rewritten atomically (a temporary file in the
   directory, then ``os.replace``), so a reader never sees a half-written file and a crash while writing
   leaves the previous status;
