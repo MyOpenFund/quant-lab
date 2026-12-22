@@ -750,8 +750,9 @@ def test_checkpoint_bound_to_each_header_key(tmp_path, ic_world):
         head
     )
     assert head["map"] == "first_return"
+    assert head["null_revision"] == nulls.NULL_REVISION and head["numpy"] == np.__version__
     for key in ("sheet_hash", "data_fingerprint", "predictions_sha256", "observed", "kind", "statistic", "map",
-                "model_code_version"):  # fmt: skip
+                "model_code_version", "null_revision", "numpy"):  # fmt: skip
         bad = dict(head, **{key: "x"})
         ck.write_text("\n".join([json.dumps(bad), *good[1:]]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
@@ -760,6 +761,81 @@ def test_checkpoint_bound_to_each_header_key(tmp_path, ic_world):
         ck.write_text("\n".join([broken, *good[1:]]) + "\n")
         with pytest.raises(QuantLabError, match="bad_checkpoint"):
             run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+
+
+@pytest.mark.parametrize("kind", ["relabel", "time_shift"])
+def test_checkpoint_bound_to_the_null_code_and_numpy(tmp_path, monkeypatch, ic_world, kind):
+    """A resume under another null revision (a change to the draws' semantics) or another numpy (whose generator
+    draws the permutations) is refused."""
+    if kind == "relabel":
+        (w, real), kw = ic_world, {"draws": 3}
+    else:
+        w = no_effect_world(6, 2, seed=21, churn=0.2)  # enough offsets for the time shift
+        real, kw = w.real(), {}
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind=kind, checkpoint=ck, **kw)
+    before = ck.read_bytes()
+    monkeypatch.setattr(nulls, "NULL_REVISION", nulls.NULL_REVISION + 1)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind=kind, checkpoint=ck, **kw)
+    monkeypatch.undo()
+    monkeypatch.setattr(np, "__version__", "0.0.0")
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind=kind, checkpoint=ck, **kw)
+    assert ck.read_bytes() == before
+
+
+def test_foreign_checkpoint_refused_untouched(tmp_path, ic_world):
+    """A checkpoint of another run with a torn last line is refused before anything is healed: its bytes stay."""
+    w, real = ic_world
+    ck = tmp_path / "n.jsonl"
+    run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    good = _ck_lines(ck)
+    foreign = (
+        "\n".join([json.dumps(dict(json.loads(good[0]), sheet_hash="x")), *good[1:]]) + "\n" + good[1][:9]
+    )
+    ck.write_text(foreign)
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    assert ck.read_text() == foreign
+    ck.write_text('{"schema": "something else')  # a torn head that is not this null's: not erased
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    assert ck.read_text() == '{"schema": "something else'
+    ck.write_text(good[0][:20])  # this null's own head, torn: healed, the leg starts afresh
+    run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    assert _ck_lines(ck) == good[:1] + _ck_lines(ck)[1:] and len(_ck_lines(ck)) == 4
+
+
+def test_checkpoint_bytes_refused(tmp_path, ic_world):
+    """Invalid UTF-8, a malformed line before the last, or one draw written twice with other values is
+    ``[bad_checkpoint]``; an unreadable last line (a write cut by a kill) is cut off and its draw reruns."""
+    w, real = ic_world
+    ck = tmp_path / "n.jsonl"
+    full = run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+    good = _ck_lines(ck)
+    x = json.loads(good[2])
+    other = json.dumps(dict(x, statistic=x["statistic"] + 1.0), sort_keys=True)
+    for body in (
+        (good[0] + "\n").encode() + b"\xff\xfe\n",
+        b"\xff" + (good[0] + "\n").encode(),
+        ("\n".join([good[0], good[1], good[2][:15], good[3]]) + "\n").encode(),
+        ("\n".join([good[0], good[1], good[2], other]) + "\n").encode(),
+    ):
+        ck.write_bytes(body)
+        with pytest.raises(QuantLabError, match="bad_checkpoint"):
+            run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
+        assert ck.read_bytes() == body
+    ck.write_text("\n".join([good[0], good[1], good[2], good[2]]) + "\n")  # the same draw twice: harmless
+    assert run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck).draws_detail == (
+        full.draws_detail
+    )
+    ck.write_text("\n".join([good[0], good[1], good[2][:15]]) + "\n")  # unreadable last line, newline kept
+    assert run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck).draws_detail == (
+        full.draws_detail
+    )
+    lines = _ck_lines(ck)
+    assert len(lines) == 4 and all(json.loads(ln) for ln in lines)
 
 
 def test_checkpoint_of_other_predictions_refused(tmp_path):

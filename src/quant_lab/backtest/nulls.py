@@ -79,6 +79,7 @@ __all__ = [
     "NULL_CHECKPOINT_SCHEMA",
     "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
+    "NULL_REVISION",
     "NULL_START_METHOD",
     "NULL_STATISTIC",
     "RANDOM_TEXT_INPUTS",
@@ -118,6 +119,10 @@ per worker."""
 
 NULL_CHECKPOINT_SCHEMA = "quant-lab/backtest-null-checkpoint/v1"
 """The head of a backtest null checkpoint (distinct from the study runner's ``quant-lab/null-checkpoint/v1``)."""
+NULL_REVISION = 1
+"""The revision of the null's draws, bound by checkpoint heads [OURS]. Bump it on any change to what a draw
+computes (the maps, the seeding, the shift, the random text, the statistic of a draw), so that a resume never
+mixes draws of two revisions."""
 NULL_DRAW_SCHEMA = "quant-lab/null-draw/v1"
 """The schema of a checkpoint's draw line (after the ``NULL_CHECKPOINT_SCHEMA`` head)."""
 
@@ -1030,8 +1035,8 @@ def _worker_chunk(bs: list[int]) -> list[NullDraw]:
 
 def _checkpoint_head(sheet, real: BacktestResult, kind: str, observed: float) -> dict:
     """The head binding a checkpoint: the sheet, the data, the model code, the real predictions
-    (``search.replay_hash``), the null (and for the relabelling its map), its statistic and the observed value, as
-    JSON reads them back."""
+    (``search.replay_hash``), the null (and for the relabelling its map), its statistic, the observed value, the
+    null's own revision (``NULL_REVISION``) and numpy's version, as JSON reads them back."""
     from quant_lab.backtest.search import replay_hash
 
     m = sheet.signal.model
@@ -1041,6 +1046,8 @@ def _checkpoint_head(sheet, real: BacktestResult, kind: str, observed: float) ->
             "predictions_sha256": replay_hash(real.predictions), "observed": observed}  # fmt: skip
     if kind == "relabel":
         head["map"] = RELABEL_MAP
+    head["null_revision"] = NULL_REVISION
+    head["numpy"] = np.__version__  # its generator draws the permutations and the random text
     return json.loads(json.dumps(json_safe(head), sort_keys=True))
 
 
@@ -1068,49 +1075,82 @@ def _bad_checkpoint(path: Path, why: str) -> QuantLabError:
     return QuantLabError("bad_checkpoint", f"the checkpoint {path.name!r} {why}: remove it")
 
 
+def _head_line(head: dict) -> bytes:
+    """The head as ``_write_checkpoint_line`` writes it (without its newline)."""
+    return json.dumps(json_safe(head), sort_keys=True).encode("utf-8")
+
+
 def _read_checkpoint(path: Path, head: dict, kind: str) -> dict[int, NullDraw]:
-    """The draws of a checkpoint whose head is ``head``. A torn last line (no newline: a write cut by a kill) is
-    cut off the file first, so the next line is appended on a line of its own; an unreadable draw line is skipped
-    (that draw reruns). Refused (``[bad_checkpoint]``): an unreadable head, or one of another sheet, data, model
-    code, real run or null; a draw line that is not a ``quant-lab/null-draw/v1`` line with every field, or whose
-    label is not its draw's (``relabel:<b>``, ``offset:<o>``, ``random-text:<b>``)."""
+    """The draws of a checkpoint whose head is ``head``. Refused (``[bad_checkpoint]``), the file left as it is: an
+    unreadable head (not UTF-8, not JSON), or one of another sheet, data, model code, real run, null or null
+    revision (``NULL_REVISION``, numpy); bytes that are not UTF-8; a draw line that is not a
+    ``quant-lab/null-draw/v1`` line with every field, or whose label is not its draw's (``relabel:<b>``,
+    ``offset:<o>``, ``random-text:<b>``); an unreadable line before the last; one draw written twice with other
+    values. Only once the whole file is checked is a write cut by a kill healed: a torn last line (no newline) or
+    an unreadable last line is cut off the file, so the next line is appended on a line of its own, and that draw
+    reruns. A file holding only a torn copy of this head is emptied (the leg starts afresh)."""
     if not path.exists():
         return {}
     raw = path.read_bytes()
-    if raw and not raw.endswith(b"\n"):
-        raw = raw[: raw.rfind(b"\n") + 1]
-        path.write_bytes(raw)
-    lines = raw.decode("utf-8", errors="replace").splitlines()
-    if not lines:
+    keep = raw[: raw.rfind(b"\n") + 1]  # the complete lines; the rest is a torn last line
+    if not keep:
+        if raw and not _head_line(head).startswith(raw):
+            raise _bad_checkpoint(path, "has an unreadable head")
+        if raw:
+            path.write_bytes(b"")
         return {}
+    try:
+        text = keep.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _bad_checkpoint(path, "is not UTF-8 text") from None
+    lines = text.splitlines()
     try:
         first = json.loads(lines[0])
     except json.JSONDecodeError:
         raise _bad_checkpoint(path, "has an unreadable head") from None
     if first != head:
-        raise _bad_checkpoint(path, "belongs to another sheet, data, model code, real run or null")
+        raise _bad_checkpoint(
+            path, "belongs to another sheet, data, model code, real run, null or null revision"
+        )
     out: dict[int, NullDraw] = {}
-    for n, ln in enumerate(lines[1:], start=2):
+    last = max((n for n, ln in enumerate(lines) if ln.strip()), default=0)
+    for n, ln in enumerate(lines[1:], start=1):
         if not ln.strip():
             continue
         try:
             x = json.loads(ln)
-        except json.JSONDecodeError:  # a line cut by a kill: that draw reruns
-            continue
+        except json.JSONDecodeError:
+            if n == last:  # a line cut by a kill: cut off below, and that draw reruns
+                keep = keep[: keep.rfind(ln.encode("utf-8"))]
+                continue
+            raise _bad_checkpoint(path, f"line {n + 1} is unreadable (not the last line)") from None
         if (
             not isinstance(x, dict)
             or set(x) != _DRAW_KEYS
             or x["schema"] != NULL_DRAW_SCHEMA
             or not _typed(x)
         ):
-            raise _bad_checkpoint(path, f"line {n} is not a null draw")
+            raise _bad_checkpoint(path, f"line {n + 1} is not a null draw")
         if x["label"] != _LABELS[kind].format(x["draw"]):
-            raise _bad_checkpoint(path, f"line {n} labels draw {x['draw']} {x['label']!r}")
+            raise _bad_checkpoint(path, f"line {n + 1} labels draw {x['draw']} {x['label']!r}")
         x.pop("schema")
         for k in ("statistic", "estimate"):
             x[k] = math.nan if x[k] is None else x[k]
-        out[int(x["draw"])] = NullDraw(**x)
+        draw = NullDraw(**x)
+        seen = out.get(draw.draw)
+        if seen is not None and not _same_draw(seen, draw):
+            raise _bad_checkpoint(path, f"line {n + 1} writes draw {draw.draw} again with other values")
+        out[draw.draw] = draw
+    if keep != raw:
+        path.write_bytes(keep)
     return out
+
+
+def _same_draw(a: NullDraw, b: NullDraw) -> bool:
+    """Equal draws, NaN equal to NaN (``seconds`` aside)."""
+    return json.dumps(json_safe(asdict(replace(a, seconds=0.0))), sort_keys=True) == json.dumps(
+        json_safe(asdict(replace(b, seconds=0.0))), sort_keys=True
+    )
 
 
 def _write_checkpoint_line(path: Path, obj: dict) -> None:
@@ -1354,7 +1394,7 @@ def _run_null(
         head = _checkpoint_head(sheet, real, kind, observed)
         wanted = set(keys)
         done = {b: x for b, x in _read_checkpoint(checkpoint, head, kind).items() if b in wanted}
-        if not checkpoint.exists() or not checkpoint.read_text(encoding="utf-8").strip():
+        if not checkpoint.exists() or not checkpoint.stat().st_size:
             _write_checkpoint_line(checkpoint, head)
     todo = [b for b in keys if b not in done]
     status_phase = kind if out_dir is not None and kind in PHASES else None
