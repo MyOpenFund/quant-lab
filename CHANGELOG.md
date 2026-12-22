@@ -157,6 +157,12 @@ Phase 2b-1: the backtest engine, its command line and a price example.
   the enumeration's p. `signal_link` needs no rerun (the Amihud–Hurvich t on one entity, the rank IC t on
   several); strategy-return quantities rerun each offset. Calibrated on Stambaugh's fixture (the conjunction
   with the Amihud–Hurvich test), without an effect, with a planted effect, and on a 5-name cost-bearing world.
+- **Random-text null leg** (`run_null(kind="random_text")`, `needs_random_text`, `random_text_inputs`,
+  `combined_null_p`; `quant_lab.stats.unigram_pool`, factored out of the study runner unchanged): for models
+  that read text, each draw recomputes the predictions on random vectors and tokens from the unigram pool,
+  under its own cache variant (`random-text:<b>`) with a fresh cache, and books through the real run's
+  `PreparedRun`; a per-draw checkpoint (`nulls/random_text.jsonl`, `quant-lab/null-draw/v1` lines) and the
+  status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.

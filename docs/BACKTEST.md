@@ -526,10 +526,11 @@ what follows is how they read the run.
 
 ## Nulls
 
-`run_null(sheet, catalog, real, *, kind, draws=None, workers=1, progress=None, checkpoint=None)` builds the null
-distribution of the registered statistic from the real run's cached predictions (`quant_lab.backtest.nulls`).
-This version runs the relabelling null (`kind="relabel"`, `draws` draws) and the time shift (`kind="time_shift"`,
-every offset enumerated, `draws` left unset); the random-text leg comes next (`[not_yet_supported]`).
+`run_null(sheet, catalog, real, *, kind, draws=None, workers=1, progress=None, checkpoint=None, out_dir=None)`
+builds the null distribution of the registered statistic (`quant_lab.backtest.nulls`). This version runs the
+relabelling null (`kind="relabel"`, `draws` draws, from the real run's cached predictions), the time shift
+(`kind="time_shift"`, every offset enumerated, `draws` left unset, from the cached predictions) and the random-text
+leg (`kind="random_text"`, predictions recomputed on random text).
 
 **The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
 as a set, and a donor map, persistent while donor and receiver both stay scored, reassigns them. For draw `b`:
@@ -623,9 +624,69 @@ beside it. The observed value is `registered_inference` on the real run's statis
   initializer (under spawn, one pickle of the `PreparedRun` per worker), and BLAS is limited to one thread per
   worker. Draws are seeded by their index and returned in order: the report does not depend on `workers` (a
   test). The library default is 1.
+- **Status.** With `out_dir`, the time shift writes the status phase `time_shift` (`running`, done/total) as
+  offsets finish and writes back the earlier status at the end, as the random-text leg does; an offset that
+  raises writes `failed`. Its checkpoint head carries the model code version, and a torn last line is healed.
 - **Checkpoint.** `checkpoint` (a file) keeps a header (`quant-lab/null-checkpoint/v1`: sheet hash, data
   fingerprint, kind, statistic) and one line per finished draw; a rerun on the same header reuses its draws (a
   line cut by a kill reruns), another header is `[bad_checkpoint]`.
+
+**The random-text leg** (the specification's random-text null) tests whether the text carries the signal: the predictions are recomputed
+with the text replaced by noise, as phase 1's random-text null does (`random_text_lookups`). It applies when the
+model reads text (`ModelInfo.inputs` include `documents` or `vectors`, `needs_random_text`) and
+`evaluation.nulls.random_text` is not `off`; otherwise `run_null(kind="random_text")` returns `status="not_run"`
+with `random_text_not_applicable` (or `random_text_off`). Its draw count is `random_text_draws`, else `draws`
+(the caller passes it).
+
+- **Draw b's inputs** (`random_text_inputs(sheet, catalog, b)`): `random_text_lookups(sheet.seed, b, dim=...,
+  vocabulary=...)`, the random unit vectors of the model's vector source's dimension (`None` without one) and
+  random tokens drawn from the unigram pool of the model's text sources (`text_source`, `vector_source`, at the
+  top of the model's parameters or in `measure_params`) at `period.as_of` (`stats.unigram_pool`, the pool phase
+  1 uses, factored out of the study runner unchanged). Text lengths are kept; the content is noise. The sources
+  are found from those parameter names only (the model's validated parameters; `ModelInfo` names no source): a
+  model that reads text and names neither is refused (`[random_text_no_source]`), a `vector_source` that is not
+  a vector source is `[bad_model_params]`, and text sources that hold no token give `[random_text_empty_pool]`
+  at the first random token a measure asks for.
+- **A void leg is refused.** After each draw the run's scores are compared with the real run's; a draw equal at
+  every decision (a model that reads the view directly, not through the input services) stops the leg with
+  `status="refused"`, p NaN and the disclosure `null_identity`. A leg that passes the check discloses
+  `random_text_draws_differ`.
+- **One variant per draw, a fresh cache.** The inputs carry the variant `random-text:<b>` and no cache, so each
+  draw's run makes a fresh `MeasureCache` and every key it stores names its variant: a draw never reads a real
+  value, and a real run never reads a draw's (a test shares one cache between a real run and two draws, poisons
+  the real values and checks the keys differ and no poisoned value reaches a draw).
+- **Booking reused.** A draw is `run_backtest(options=RunOptions(inputs=..., prepared=real.prepared,
+  lookahead=False, ledger=False, statistic=False))`: an internal run that books through the real run's
+  `PreparedRun` (equal to a fresh booking, a test). The statistic is the registered t, as for the relabelling;
+  a strategy-return quantity also gets the gross t and the turnover. The relabelling's identity refusals do not
+  apply (one entity is tested).
+- **Background job.** One draw costs about one text run, so `out_dir` (the run directory) keeps a checkpoint
+  at `nulls/random_text.jsonl` (the `quant-lab/null-checkpoint/v1` head, then one `quant-lab/null-draw/v1`
+  line per draw: draw, label, statistic, estimate, gross t, turnover, skips, `same_as_real`, seconds) and
+  writes the status phase `random_text` (`running`, done/total) as draws finish. The head carries the model's
+  code version (`model_code_version`), so a checkpoint written by other model code is `[bad_checkpoint]`, as is an
+  unreadable head; a torn last line (a write cut by a kill) is cut off before the next line is appended. A
+  resume reruns only the missing draws. When the leg ends (done or refused), the status found before it is
+  written back (`completed`/`done` when there was none) [OURS: the simpler of the two, the caller owns the run's
+  phases]; a draw that raises writes `failed` with the error (paths scrubbed), then the error is raised.
+- **Two legs** [OURS]: a text sheet has two null legs (relabelling or shift, and random text); the null leg
+  of the decision rule is the larger of the two p values, so both must pass (`combined_null_p`; a leg
+  `not_run` is left out, a leg refused or without data gives NaN).
+
+Cost (`tests/perf/test_text_speed.py`, 100 entities, 10 years of monthly documents, 470 weekly decisions,
+measured 2026-12-22 on a loaded 4-core machine): a draw takes 93-95 s against 99 s for the real text run (the
+measures dominate; the reused booking saves little), so 200 draws are about 80 minutes at 4 workers and the leg
+runs as a background job.
+
+Calibration (`tests/calibration/test_random_text_size.py`, opt-in, no reduced copy since a draw is a full text
+run): 150 uninformative text worlds (10 names, monthly documents drawn from one Zipf vocabulary with a permanent
+per-name length, factor returns with heterogeneous betas, weekly decisions over 2 years, the rank IC), 99 draws
+each (the attainable size is 4 %). Measured 2026-12-22 (seed 20261223): 4.7 % rejected at 5 %, every world
+tested, mean p 0.50, under the bound 7.5 % (4 % plus 2 Monte Carlo SE); the test also requires a rate of at least
+1 %, at least 90 % of the worlds tested and a mean p in [0.4, 0.6]. The world draws its text the way the null
+does (i.i.d. words from one vocabulary), so the real run is exchangeable with the draws: the calibration
+validates the leg's machinery, not its robustness to a per-name persistent vocabulary, which the relabelling leg
+covers through the max rule (both legs must pass).
 
 **Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
 weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
@@ -731,8 +792,8 @@ run's fields and the positions booked at each close, and it builds the journal w
 `sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
 written, and `load_sheet` reads it back to the same sheet hash) and `result.json` last; `status.json`
 (`quant-lab/backtest-status/v1`) follows the phases `decisions` (one step per decision), `lookahead` (one step per rerun: three per tested
-decision, `lookahead.RERUNS_PER_CUT`), `writing`
-(one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
+decision, `lookahead.RERUNS_PER_CUT`), `random_text` (one step per random-text null draw, when `run_null`
+is given the run directory), `time_shift` (one step per offset, likewise), `writing` (one step per file) and `done`, with the state `running`, then `completed`, or `failed` with the exception
 (absolute paths replaced by `<path>`) before the run raises. The status holds progress only (state, phase, done,
 total, error, updated at), never P&L. It is written atomically: a temporary file in the directory, then
 `os.replace`, so a crash while writing leaves the previous status and no temporary file. No file names a host or
@@ -962,6 +1023,9 @@ used by the backtest commands.
 | time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
 | time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
 | gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
+| random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
+| combined null p | the larger of the relabelling (or shift) p and the random-text p; a leg not run is left out | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
+| null checkpoint | `nulls/<kind>.jsonl` in the run directory: a head (sheet hash, data fingerprint, kind, statistic, model code version), then one `quant-lab/null-draw/v1` line per draw; status phase `random_text` or `time_shift`, the earlier status restored at the end | `nulls.NULL_CHECKPOINT_SCHEMA`, `nulls.NULL_DRAW_SCHEMA`, `jobs.PHASES` | [OURS] |
 | null workers | library default 1; a process pool, fork on Linux only, spawn elsewhere, one BLAS thread per worker | `run_null(workers=)`, `nulls.NULL_START_METHOD` | [OURS] |
 | null budget | 200 relabelling draws under 10 minutes on the perf world, stated at 4 workers | `tests/perf/test_null_speed.py` | spec (the worker count [OURS]) |
 | session closes | memoised per calendar name | `pit.calendar.TradingCalendar.close_utc` | [OURS] (speed; same values) |

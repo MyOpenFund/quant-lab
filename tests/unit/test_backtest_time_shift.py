@@ -327,6 +327,57 @@ def test_checkpoint_keyed_by_offset(tmp_path, ic6):
         run_null(w.sheet, w.catalog, real, kind="relabel", draws=3, checkpoint=ck)
 
 
+def test_checkpoint_from_another_code_version_refused(tmp_path, monkeypatch, ic6):
+    w, real = ic6
+    ck = tmp_path / "shift.jsonl"
+    run_null(w.sheet, w.catalog, real, kind="time_shift", checkpoint=ck)
+    assert json.loads(ck.read_text().splitlines()[0])["model_code_version"]
+    monkeypatch.setattr(nulls, "model_code_version", lambda m: {"source_sha256": "other"})
+    with pytest.raises(QuantLabError, match="bad_checkpoint"):
+        run_null(w.sheet, w.catalog, real, kind="time_shift", checkpoint=ck)
+
+
+def test_torn_tail_healed(tmp_path, ic6):
+    w, real = ic6
+    ck = tmp_path / "shift.jsonl"
+    a = run_null(w.sheet, w.catalog, real, kind="time_shift", checkpoint=ck)
+    lines = ck.read_text().splitlines()
+    ck.write_text("\n".join(lines[:5]) + "\n" + lines[5][:12])  # a last line cut by a kill, no newline
+    b = run_null(w.sheet, w.catalog, real, kind="time_shift", checkpoint=ck)
+    assert b.draws_detail == a.draws_detail
+    healed = ck.read_text().splitlines()
+    assert len(healed) == 1 + a.draws and all(json.loads(x) for x in healed)
+
+
+def test_status_restored_and_failed_on_a_raising_offset(tmp_path, monkeypatch, ic6):
+    from quant_lab.backtest.jobs import read_status, write_status
+
+    w, real = ic6
+    write_status(tmp_path, "completed", "done", 7, 7)
+    seen = []
+    orig = nulls.write_status
+
+    def spy(out_dir, state, phase, *a, **k):
+        seen.append((state, phase))
+        return orig(out_dir, state, phase, *a, **k)
+
+    monkeypatch.setattr(nulls, "write_status", spy)
+    run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path)
+    assert ("running", "time_shift") in seen
+    st = read_status(tmp_path)
+    assert (st["state"], st["phase"], st["done"], st["total"]) == ("completed", "done", 7, 7)
+    assert (tmp_path / "nulls" / "time_shift.jsonl").exists()
+
+    def boom(pl, b):
+        raise RuntimeError("offset broke")
+
+    monkeypatch.setattr(nulls, "_shift_draw", boom)
+    with pytest.raises(RuntimeError, match="offset broke"):
+        run_null(w.sheet, w.catalog, real, kind="time_shift", out_dir=tmp_path / "other")
+    st = read_status(tmp_path / "other")
+    assert (st["state"], st["phase"]) == ("failed", "time_shift") and "offset broke" in st["error"]
+
+
 def test_time_shift_options(ic6):
     w, real = ic6
     with pytest.raises(QuantLabError, match="bad_option"):  # every offset is enumerated: no draw count
@@ -334,7 +385,7 @@ def test_time_shift_options(ic6):
     with pytest.raises(QuantLabError, match="bad_option"):
         run_null(w.sheet, w.catalog, real, kind="relabel", draws=None)
     with pytest.raises(QuantLabError, match="not_yet_supported"):
-        run_null(w.sheet, w.catalog, real, kind="random_text", draws=2)
+        run_null(w.sheet, w.catalog, real, kind="bootstrap", draws=2)
 
 
 def test_less_direction_tail():
