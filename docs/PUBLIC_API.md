@@ -205,6 +205,10 @@ See [METHODS.md](METHODS.md).
 | `equity.parquet` | | `run_backtest` with `out_dir`: per session the booking and attribution equity, attribution and cash returns, exposures and the first-release curve |
 | `entries.jsonl` (search ledger) | `quant-lab/ledger/v1` | `run_backtest` (`SearchLedger`): one hash-chained entry per run start, completion or failure |
 | `series/<run_id>.parquet` (search ledger) | | `run_backtest` (`SearchLedger.complete`): `date`, `attribution_return`, `statistic` |
+| `ledger.lock` (search ledger) | | `SearchLedger`: the exclusive lock every read and write takes (`[ledger_locked]` after 30 s) |
+| `entries.partial-<instant>` (search ledger) | | `SearchLedger`: an interrupted last line, moved aside by the next write (its run counts as killed) |
+| `nulls/<kind>.jsonl` (run directory) | `quant-lab/null-checkpoint/v1` head, then `quant-lab/null-draw/v1` lines | `evaluate`, `run_null` with `out_dir` or `checkpoint`: one line per finished draw or offset, reused on resume |
+| `nulls/<kind>.stale.jsonl` (run directory) | as above | `evaluate`: a checkpoint of another sheet, data, model code or null, moved aside (`null_checkpoint_discarded`) |
 | `sheet.yaml` (run directory) | `quant-lab/strategy/v1` | `run_backtest` with `out_dir`: the sheet as hashed |
 | `dryrun.json` (backtest dry run) | `quant-lab/backtest-dryrun/v1` | `dry_run_sheet`: the legs, the verdict and the criteria of a sheet's dry run; its real run in `run/` beside it |
 
@@ -213,7 +217,10 @@ strategy backtest schemas, each with its schema id as `$id` (`quant-lab/study/v1
 `quant-lab/result/v1`; `quant-lab schema strategy`: `quant-lab/strategy/v1`, `quant-lab/backtest-result/v1`,
 `quant-lab/journal/v1`). A backtest run
 directory (`runs/backtest/<sheet id>/` by default) holds `status.json`, `journal.jsonl`, `result.json`,
-`equity.parquet` and `sheet.yaml`; see [BACKTEST.md](BACKTEST.md#the-result-and-the-run-directory).
+`equity.parquet`, `sheet.yaml` and, when null legs ran, `nulls/`; see
+[BACKTEST.md](BACKTEST.md#the-result-and-the-run-directory). The search ledger (`~/.quant-lab/ledger/` unless
+`QUANT_LAB_LEDGER` or `RunOptions.ledger` names another) holds `entries.jsonl`, `series/` and `ledger.lock`; see
+[BACKTEST.md](BACKTEST.md#the-search-ledger).
 
 Source configs in a study take host paths through `${ENV}` placeholders or paths relative to the study
 file; neither reaches the analysis hash or the result. Results name sources by their catalog names and
@@ -237,9 +244,9 @@ folder (its `prereg.yaml`, else its `study.yaml`).
 | `report RESULT [--narrative FILE]` / `report lint FILE [--plain]` | The academic report / the numbers-in-prose lint. |
 | `power` | `--effect R --n N` (power), `--effect R --target P` (sample size), or `--prereg PREREG`. |
 | `schema [study\|prereg\|result\|strategy]` | JSON schemas (`strategy`: `strategy_schemas()`, the sheet, backtest result and journal line; bare: every one). |
-| `backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH\|off]` | Runs a strategy sheet into a run directory (default `runs/backtest/<sheet id>/` next to the sheet), checks the written journal and prints a JSON summary (run directory, files, state, run id, sheet id and hash, data fingerprint, decisions, look-ahead status and box, journal check, answer, final curves, search ledger `{dir, recorded, prefix_hash}`, warning and disclosure codes). `--ledger PATH` records the run in that search ledger (`private_ledger` disclosed), `--ledger off` records nothing (`not_recorded`); the default is `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. Exit 1 after writing on `[lookahead_failed]` or `[journal_check_failed]`; a vacuous look-ahead test exits 0 with a warning. A run first removes an earlier run's files from the directory; an error before the run starts, with the directory known, writes a `failed` status there; an unexpected exception is `[run_failed]` (paths scrubbed); `--out` on a file, a directory holding run files without a quant-lab status, or an input sheet among the run files is `[bad_out_dir]`; a second run into a directory being written is `[run_in_progress]`. |
-| `backtest validate SHEET [--confirmatory]` | `validate_sheet` (with the data checks on the sources the sheet names) as JSON: `ok`, `confirmatory`, `checked_catalog`, `errors` and `warnings` (`{path, code, message, fix}`), `questions` (`{id, field, question, why, options, default, default_consequence}`). Exit 0 with warnings or questions only; exit 1 with `[sheet_invalid]` after printing the JSON when there is an error. |
-| `backtest explain SHEET [--text]` | `explain_sheet` as JSON: `sheet` (`id`, `sheet_hash`), `text`, `sections`, `defaults_applied`, `hypothesis_sentence`; `--text` prints the text alone. A sheet that does not parse is `[bad_sheet]` with its problems. |
+| `backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH\|off] [--workers N]` | Runs a strategy sheet into a run directory (default `runs/backtest/<sheet id>/` next to the sheet), checks the written journal and prints a JSON summary (run directory, files, state, run id, sheet id and hash, data fingerprint, decisions, look-ahead status and box, journal check, answer, final curves, search ledger `{dir, recorded, prefix_hash}`, warning and disclosure codes). `--ledger PATH` records the run in that search ledger (`private_ledger` disclosed), `--ledger off` records nothing (`not_recorded`); the default is `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--workers N` (at least 1) is `RunOptions.workers` for the null draws, default `min(4, os.cpu_count())` (the library's is 1); the summary also gives `workers` and `not_enough_data`. Exit 1 after writing on `[lookahead_failed]` or `[journal_check_failed]`; exit 3 after writing, with `[degraded_data]` on stderr, when the decision lists `not_enough_data` (exploratory runs included); a vacuous look-ahead test exits 0 with a warning. A run first removes an earlier run's files from the directory; an error before the run starts, with the directory known, writes a `failed` status there; an unexpected exception is `[run_failed]` (paths scrubbed); `--out` on a file, a directory holding run files without a quant-lab status, or an input sheet among the run files is `[bad_out_dir]`; a second run into a directory being written is `[run_in_progress]`. |
+| `backtest validate SHEET [--confirmatory] [--json]` | `validate_sheet` (with the data checks on the sources the sheet names) as JSON: `ok`, `confirmatory`, `checked_catalog`, `errors` and `warnings` (`{path, code, message, fix}`), `questions` (`{id, field, question, why, options, default, default_consequence}`). Exit 0 with warnings or questions only; exit 1 with `[sheet_invalid]` after printing the JSON when there is an error. |
+| `backtest explain SHEET [--json\|--text]` | `explain_sheet` as JSON: `sheet` (`id`, `sheet_hash`), `text`, `sections`, `defaults_applied`, `hypothesis_sentence`; `--text` prints the text alone. A sheet that does not parse is `[bad_sheet]` with its problems. |
 | `backtest status DIR` | Prints the run directory's `status.json`. |
 | `backtest journal check DIR [--with-data --sheet SHEET]` | `check_journal` on the run directory; prints `ok`, `with_data`, `n_lines`, `last_hash`, `checks` and `failed`; exit 1 with `[journal_check_failed]` when a check fails (an unreadable line fails `readable`), with `[run_not_completed]` when the directory's status is not `completed`. |
 | `graph-rule compare VECTORS... --rule JSON ...` | `compare_rules` on each vector set (an embedding-set folder or a `.npy` array) and, per rule, the aggregation over the sets: median, minimum and maximum `edge_jaccard` (sets where it is undefined are counted in `jaccard_nan_sets`, not averaged), mean `giant_share`, `isolates_share` and `components_per_100`, and the number of sets whose rule fell back. |
@@ -259,5 +266,6 @@ folder (its `prereg.yaml`, else its `study.yaml`).
 
 The `backtest` commands always print JSON (`--json` is accepted for clients), name no absolute path, and on an
 error add a JSON object `{code, message, problems}` on stderr after the coded line (`problems`: a sheet
-error's `{path, code, message, fix}`). They do not use code `3`. See
+error's `{path, code, message, fix}`). Only `backtest run` uses code `3`: a run whose decision lists
+`not_enough_data`, after its files are written. See
 [BACKTEST.md](BACKTEST.md#command-line).

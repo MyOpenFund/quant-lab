@@ -1,5 +1,5 @@
-"""The ``quant-lab backtest`` commands (``run`` with ``--ledger``, ``status``, ``journal check``, ``validate``,
-``explain``) and ``schema strategy``: their JSON and exit codes.
+"""The ``quant-lab backtest`` commands (``run`` with ``--ledger`` and ``--workers``, ``status``, ``journal check``,
+``validate``, ``explain``) and ``schema strategy``: their JSON and exit codes (3 when the data cannot answer).
 
 They run on a shortened copy of the price momentum example: its data from 2017-09 on (the momentum look-back
 still fills before the first decision) and a period of 2018-05-01 to 2018-07-15, which holds the correction and
@@ -33,7 +33,7 @@ from quant_lab.backtest import (
     search_counts,
 )
 from quant_lab.backtest.jobs import read_status, scrub_paths, write_status
-from quant_lab.cli import EXIT_ERROR, EXIT_OK, main
+from quant_lab.cli import EXIT_DEGRADED, EXIT_ERROR, EXIT_OK, main
 from quant_lab.pit.view import PointInTimeView
 
 SHEET_ID = "price-momentum"
@@ -659,3 +659,103 @@ def test_explain_a_bad_sheet_exits_1_with_its_problems(price_example):
     first, rest = stderr.split("\n", 1)
     assert first.startswith("quant-lab: [bad_sheet]")
     assert assert_clean_json(rest, price_example)["problems"]
+
+
+# --- workers and exit code 3 --------------------------------------------------------------------------------
+
+
+def _spy_run_backtest(monkeypatch) -> list:
+    """Wrap ``cli.run_backtest`` to record the ``RunOptions`` each run gets."""
+    import quant_lab.cli as cli_mod
+
+    seen: list = []
+    real = cli_mod.run_backtest
+
+    def spy(sheet, catalog, *, options=None, **kw):
+        seen.append(options)
+        return real(sheet, catalog, options=options, **kw)
+
+    monkeypatch.setattr(cli_mod, "run_backtest", spy)
+    return seen
+
+
+@pytest.mark.parametrize(("cpus", "expected"), [(2, 2), (16, 4), (None, 1)])
+def test_run_workers_default_is_min_of_4_and_the_cpu_count(folder, tmp_path, monkeypatch, cpus, expected):
+    seen = _spy_run_backtest(monkeypatch)
+    monkeypatch.setattr("os.cpu_count", lambda: cpus)
+    sheet = folder / "strategy.yaml"
+    code, stdout, stderr = cli(
+        ["backtest", "run", sheet, "--out", tmp_path / "r", "--no-lookahead", "--ledger", "off"]
+    )
+    assert code == EXIT_OK, stderr
+    assert [o.workers for o in seen] == [expected]
+    assert json.loads(stdout)["workers"] == expected
+
+
+def test_run_workers_is_passed_to_the_run_options(folder, tmp_path, monkeypatch):
+    seen = _spy_run_backtest(monkeypatch)
+    sheet = folder / "strategy.yaml"
+    argv = [
+        "backtest",
+        "run",
+        sheet,
+        "--out",
+        tmp_path / "r",
+        "--no-lookahead",
+        "--ledger",
+        "off",
+        "--workers",
+        "3",
+    ]
+    code, _, stderr = cli(argv)
+    assert code == EXIT_OK, stderr
+    assert [o.workers for o in seen] == [3]
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "two"])
+def test_run_workers_below_1_is_a_usage_error(folder, tmp_path, bad):
+    out = tmp_path / "r"
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", out, "--workers", bad])
+    assert code == EXIT_ERROR and stdout == ""
+    assert "[usage]" in stderr and "--workers" in stderr
+    assert not out.exists()
+
+
+def test_not_enough_data_exits_3_after_writing(folder, tmp_path):
+    """A hypothesis on the shortened period: eleven weekly decisions, fewer than the twenty inference needs."""
+    short = edit_sheet(folder, "short.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"})
+    out = tmp_path / "short"
+    code, stdout, stderr = cli(["backtest", "run", short, "--out", out, "--no-lookahead", "--ledger", "off"])
+    assert code == EXIT_DEGRADED, stderr
+    body = assert_clean_json(stdout, folder, tmp_path)
+    assert body["not_enough_data"] == ["too_few_observations"] and body["state"] == "completed"
+    assert {p.name for p in out.iterdir()} >= set(RUN_FILES)
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result["decision"]["not_enough_data"] == ["too_few_observations"]
+    assert result["label"] == "exploratory"
+    assert stderr.startswith("quant-lab: [degraded_data] ")
+    assert "too_few_observations" in stderr
+    assert scrub_paths(stderr) == stderr
+
+
+def test_a_run_without_hypothesis_is_not_degraded(ran):
+    code, stdout, stderr, _ = ran
+    assert code == EXIT_OK and "degraded_data" not in stderr
+    assert json.loads(stdout)["not_enough_data"] == []
+
+
+def test_a_failed_lookahead_outranks_not_enough_data(folder, tmp_path):
+    peek = edit_sheet(
+        folder,
+        "peek_short.yaml",
+        signal={"model": {"name": "cli_peek", "version": "1", "params": {}}},
+        hypothesis={"quantity": "signal_link", "direction": "greater"},
+    )
+    code, _, stderr = cli(["backtest", "run", peek, "--out", tmp_path / "p", "--ledger", "off"])
+    assert code == EXIT_ERROR and "[lookahead_failed]" in stderr
+
+
+def test_validate_accepts_json(price_example):
+    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
+    assert code == EXIT_OK, stderr
+    assert "questions" in json.loads(stdout)

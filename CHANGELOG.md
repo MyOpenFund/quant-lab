@@ -2,7 +2,8 @@
 
 ## 0.2.0 (unreleased)
 
-Phase 2b-1: the backtest engine, its command line and a price example.
+Phase 2b-1: the backtest engine, its command line and a price example. Phase 2b-2: its honesty layer (the
+registered quantity, the benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
@@ -162,8 +163,10 @@ Phase 2b-1: the backtest engine, its command line and a price example.
 - **Command line** (2b-2): `quant-lab schema strategy` (the bare `schema` prints every schema),
   `quant-lab backtest validate SHEET [--confirmatory]` (the validation as JSON, exit 1 with `[sheet_invalid]`
   on an error, 0 with warnings and questions only), `quant-lab backtest explain SHEET [--text]` (JSON with the
-  sheet's id and hash, or the plain text), and `--ledger PATH|off` on `backtest run` (its summary gains
-  `ledger`).
+  sheet's id and hash, or the plain text), and `--ledger PATH|off` and `--workers N` on `backtest run` (its
+  summary gains `ledger`, `workers` and `not_enough_data`; the command's default is `min(4, os.cpu_count())`
+  workers, the library's 1). A run whose decision lists `not_enough_data` exits 3 with `[degraded_data]` on
+  stderr after writing its files, exploratory runs included.
 - **Relabelling null** (`run_null`, `relabel_predictions`, `relabel_step`, `gross_returns`, `NullReport`,
   `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A persistent donor map (an
   unscored receiver loses its entry, so the map stays a bijection) reassigns each date's real scores; the
@@ -211,6 +214,27 @@ Phase 2b-1: the backtest engine, its command line and a price example.
 - **Docs.** `docs/BACKTEST.md`: the sheet reference, clocks, marks and the two curves, fills, the ledger, the
   input services, the journal and its checks, the look-ahead test, the result, the command line and the
   parameters register.
+- **Docs (2b-2).** `docs/BACKTEST.md`: the registered quantity and its checks, the benchmark run, the
+  registered statistic, the nulls and their performance design, the evaluation, the search ledger, validate,
+  `explain` and the schemas; a contract test (`tests/contract/test_docs_register.py`) requires every module
+  constant an `[OURS]` comment names in `backtest/` and `stats/` to have its register row. `docs/INFERENCE.md`:
+  the Amihud–Hurvich slope, the Dimson alpha, Šidák, PSR and DSR (the paper's example), the effective number of
+  trials and the minimum detectable effect, the time-shift null, the backtest decision rule and the calibration
+  of the backtest legs. `docs/PUBLIC_API.md`: the search ledger's and the null checkpoints' files.
+
+**Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
+written against the development tree:
+
+- `stats.random_null.unigram_pool` (also `quant_lab.stats.unigram_pool`) is factored out of the study runner,
+  with the same output; the runner calls it.
+- The strategy sheet schema adds `evaluation.nulls.kind`, `evaluation.nulls.random_text`,
+  `evaluation.nulls.random_text_draws`, the baseline objects (`{encoder_free: {measure, measure_params}}`; a
+  baseline was a name), `evaluation.benchmark` and `evaluation.predictive_se`; `evaluation.nulls.draws` is at
+  least 20 when set (was 1).
+- Every 0.2.0 sheet hash changed before release: the hash dumps defaults, and the new fields have some. A
+  search ledger or a run directory written before this change counts the same sheet as another variant.
+- `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
+  client that polls `status.json` must accept the new phases.
 
 ## 0.1.0 (unreleased)
 
