@@ -34,7 +34,7 @@ hash keys by its sheet hash. Optional fields absent from an entry (``variant_has
 canonical JSON, so an older line re-hashes to its stored ``hash``. Counts and trials of a run are computed on
 its **prefix** (``ledger_prefix``): the entries up to and including its own completion entry, so they do not
 move when later runs are recorded, and within its **family** (``effective_family``): the sheet's ``family``,
-else its id (``FAMILY_DEFAULT``), read at read time from each start entry's declared family and sheet id.
+else its id (``FAMILY_DEFAULT``; ``family: "*"`` the whole ledger), read at read time from each start entry's declared family and sheet id.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -156,7 +156,7 @@ class LedgerEntry(_Strict):
     # start
     sheet_id: str | None = None
     sheet_hash: str | None = None
-    variant_hash: str | None = None
+    variant_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     family: str | None = None
     hypothesis: LedgerHypothesis | None = None
     currency: str | None = None
@@ -257,14 +257,19 @@ def _finite_or_none(x: float) -> float | None:
 def variant_key(start: LedgerEntry) -> tuple:
     """What makes a start entry's run another trial: the variant hash (the sheet hash for an entry written
     before it), the data fingerprint, the model code version and the replay hash."""
-    return (start.variant_hash or start.sheet_hash, start.data_fingerprint, _dumps(start.model_code_version),
-            start.replay_sha256)  # fmt: skip
+    v = start.variant_hash if start.variant_hash is not None else start.sheet_hash
+    return (v, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
 
 
 def effective_family(sheet) -> str | None:
-    """The family a sheet's counts and trials are taken in: its ``family``, else its id under
-    ``FAMILY_DEFAULT = "id"``, else ``None`` (the whole ledger, ``"ledger"``)."""
+    """The family a sheet's counts and trials are taken in, ``None`` for the whole ledger: ``family: "*"``
+    (``sheet.FAMILY_WHOLE_LEDGER``) is the whole ledger, any other declared ``family`` is itself; an undeclared
+    one is the sheet id under ``FAMILY_DEFAULT = "id"``, the whole ledger under ``"ledger"``."""
+    from quant_lab.backtest.sheet import FAMILY_WHOLE_LEDGER
+
     family = getattr(sheet, "family", None)
+    if family == FAMILY_WHOLE_LEDGER:
+        return None
     if family is not None:
         return family
     if FAMILY_DEFAULT == "id":

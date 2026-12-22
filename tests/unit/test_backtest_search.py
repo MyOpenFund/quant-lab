@@ -336,7 +336,9 @@ def test_a282090_ledger_still_chains(tmp_path, monkeypatch):  # bytes written be
     stored = {e.run_id: e.sheet_hash for e in starts}[last.run_id]
     monkeypatch.setattr(sheet_module, "sheet_hash", lambda _s: stored)
     t = effective_trials(entries, s, current_run_id=last.run_id, path=led)
-    assert t.n == 2 and t.n_comparable == 2  # a rerun of one sheet, and another sheet hash
+    # a rerun of one sheet, and another sheet hash. The three stored series are identical: once identical
+    # series merge into one trial, n here becomes 1 (the identical-series change updates this assertion)
+    assert t.n == 2 and t.n_comparable == 2
     c = search_counts(entries, s)
     assert (c.ledger_runs, c.ledger_variants, c.family, c.family_variants) == (3, 2, "momentum-test", 2)
 
@@ -1212,3 +1214,40 @@ def test_evaluation_checks_the_links_too():
     entries[0] = e.model_copy(update={"hash": entry_hash(e)})
     with pytest.raises(QuantLabError, match="ledger_chain_broken.*prev_hash"):
         effective_trials(entries, sheet(seed=1), current_run_id=rid, path=led.path)
+
+
+def test_family_star_counts_the_whole_ledger():
+    led = SearchLedger()
+    rng = np.random.default_rng(1)
+    record(led, run_sheet(world(), id="a"), rng.normal(size=30))
+    record(led, run_sheet(world(), id="b", family="x"), rng.normal(size=30))
+    star = sheet(seed=3, family="*")
+    rid = record(led, star, rng.normal(size=30))
+    assert search.effective_family(star) is None
+    c = search_counts(led.entries(), star)
+    assert c.family is None and c.family_variants == c.ledger_variants == 3
+    assert effective_trials(led.entries(), star, current_run_id=rid, path=led.path).n == 3
+    # a start of family * belongs to no named family
+    assert search_counts(led.entries(), sheet(seed=4, family="x")).family_runs == 1
+
+
+def test_family_star_is_not_disclosed_as_defaulted():
+    w = world()
+    r = run_backtest(run_sheet(w, family="*"), w.catalog())
+    assert "family_defaulted" not in codes(r.evaluation.disclosures)
+    assert r.evaluation.search.counts.family is None
+
+
+def test_variant_hash_format_is_checked():
+    e = legacy_start_entry()
+    for bad in ("", "x", "A" * 64, "a" * 63):
+        with pytest.raises(ValidationError):
+            LedgerEntry(**{**e.dump(), "at": e.at, "variant_hash": bad, "hash": ""})
+
+
+def test_only_an_absent_variant_hash_falls_back_to_the_sheet_hash():
+    e = legacy_start_entry(sheet_hash="a" * 64)
+    assert variant_key(e.model_copy(update={"variant_hash": "b" * 64}))[0] == "b" * 64
+    assert (
+        variant_key(e.model_copy(update={"variant_hash": ""}))[0] == ""
+    )  # set, even if empty: never the sheet's

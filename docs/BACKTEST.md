@@ -37,15 +37,17 @@ or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in 
 identifies the data). It covers `hypothesis` and `evaluation`, and binds the run directory, the journal, the
 null checkpoints and the result; a new defaulted field changes every sheet hash once. `variant_hash` is what
 makes the search ledger count another trial: the sha256 of `{"revision": VARIANT_REVISION, "fields": ...}`
-over the canonical sheet's leaves that differ from their field's default, as dotted paths (a declared optional
-block counts every leaf; a declared block without a leaf of its own, as `rank: {}`, counts as present), without
-the subtrees of `VARIANT_HASH_EXCLUDED`: `evaluation.nulls.draws`, `nulls.random_text_draws`,
-`nulls.time_shift.max_offsets`, `baselines`, `equal_weight`, `lookahead_cuts`, `ruin_level` and `metrics`. They
-change a result's precision or what is shown beside it, not the test: 20 and then 200 null draws of one sheet
-are one variant run twice. Every other field stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`,
-`on_bankrupt`, `net_leg`, `search`, `lookahead_check`, the time shift's `min_independent` and
-`margin_sessions`: lowering `min_independent` to get a p is a forking path). Hashing only non-default leaves
-keeps a variant hash when a later version adds a defaulted field; `VARIANT_REVISION` (1) is bumped only when a
+over the canonical sheet's leaves that differ from their own field's default, at every depth (inside a
+declared hypothesis, rule or rate block too), as dotted paths; a declared block without a leaf of its own, as
+`rank: {}`, counts as present (`path: {}`). `variant_fields(sheet)` returns that mapping. It leaves out the
+subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `evaluation.nulls.draws`,
+`nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
+`lookahead_cuts`, `ruin_level` and `metrics`. They change the wording, a result's precision or what is shown
+beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice. Every other field
+stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
+`lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
+`min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path). Hashing only
+non-default leaves keeps a variant hash when a later version adds a defaulted field anywhere in the sheet; `VARIANT_REVISION` (1) is bumped only when a
 default's meaning changes. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
 
@@ -1251,14 +1253,18 @@ bind the full sheet. `search_counts` gives the runs and variants of the whole le
 the family's runs killed or failed (runs still in flight when the entries were read count there too), and the
 first entry's date.
 
-**The family.** `effective_family(sheet)` is the sheet's `family`, else, under `FAMILY_DEFAULT = "id"` (the
-default), its sheet id; under `"ledger"` an undeclared family is the whole ledger. A start entry belongs to its
+**The family.** `effective_family(sheet)` is the sheet's `family` (stripped of surrounding spaces, never
+empty, case-sensitive), else, under `FAMILY_DEFAULT = "id"` (the default), its sheet id; under `"ledger"` an
+undeclared family is the whole ledger. `family: "*"` (`FAMILY_WHOLE_LEDGER`, quoted in YAML) counts the whole
+ledger whatever the default; `family: null` is the same as no `family` and follows the default. A start entry belongs to its
 declared `family`, else to its sheet id's family under `"id"`. The effective family is computed at read time
 (the start entry keeps the declared `family`, `None` when undeclared), so changing `FAMILY_DEFAULT` re-reads old
 ledgers consistently. Both counts are printed, the family's and the whole ledger's; a run whose family came from
 the default discloses `family_defaulted` ("the family is the sheet id <id>: the ledger holds <n> variants in
-all"). Renaming the sheet id for each variant escapes the family count, which `validate` cannot see: keep one
-`family` name across every variant of an idea.
+all"). Two moves escape the family count, and `validate` cannot see either: renaming the sheet id for each
+variant, and a sheet that ran under family F and then drops the line (it is then counted alone, in its sheet
+id's family). Keep one `family` name across every variant of an idea; the whole ledger's count is printed
+beside the family's.
 
 **Older ledgers.** A start entry written before entries carried a variant hash has none and keys by its sheet
 hash; `LedgerEntry.dump()` leaves an absent `variant_hash` out of the canonical JSON, so every older line
@@ -1542,16 +1548,16 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | one-entity score holes | leading and trailing unscored decisions trimmed (`score_missing`); a hole inside is `series_hole`; the last decision's return is unused (no next score) | `inference.statistic_series` | [OURS] |
 | statistic on top-level runs only | `RunOptions.statistic` on by default; partial runs and internal reruns carry none | `engine.RunOptions` | [OURS] |
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
-| family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family` | the sheet id from a review ruling; the choice between the two is open [OURS] |
+| family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family`, `sheet.FAMILY_WHOLE_LEDGER` (`"*"`) | [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
-| variant hash | the non-default leaves of the canonical sheet without `VARIANT_HASH_EXCLUDED` (null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | draws, baselines and cuts from a review ruling; `max_offsets`, `equal_weight`, `ruin_level` and metrics [OURS] |
-| bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | review ruling |
-| ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | review ruling |
-| equal-weight exposure | `realised_mean`, `declared`, or a number within ±10 | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | review ruling; the bound [OURS] |
+| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
+| bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
+| ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
+| equal-weight exposure | `realised_mean`, `declared`, or a number within ±10 | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | equal-weight at cash | an absolute exposure below 0.05 | `evaluation.equal_weight.cash_below` | [OURS] |
-| net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | review ruling |
-| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` a review ruling |
-| common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 a review ruling |
+| net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | [OURS] |
+| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |
+| common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
 | look-ahead vacuous status | no failure and no informative tested decision | `LookaheadReport` | [OURS] |
@@ -1622,7 +1628,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | status error | absolute paths replaced by `<path>` (a token that starts like a POSIX, home, Windows drive or UNC path), cut to 500 characters | `jobs.scrub_paths`, `jobs._ABS_PATH`, `jobs.ERROR_MAX` | [OURS] |
 | status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
 | `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |
-| search ledger | `~/.quant-lab/ledger/`, after `RunOptions.ledger` and `QUANT_LAB_LEDGER`; the family is the whole ledger | `search.resolve_ledger` | spec |
+| search ledger | `~/.quant-lab/ledger/`, after `RunOptions.ledger` and `QUANT_LAB_LEDGER`; the family is the sheet's `family`, else its sheet id (`search.FAMILY_DEFAULT`), `"*"` the whole ledger | `search.resolve_ledger`, `search.effective_family` | spec; the family default [OURS] |
 | ledger lock | exclusive, `fcntl.flock` (POSIX) or `msvcrt.locking` (Windows), 30 s timeout (`[ledger_locked]`), polled every 10 ms | `search.LOCK_TIMEOUT_S`, `search.LOCK_POLL_S` | [OURS] |
 | ledger chain | entries hash-chained as the journal; a partial last line ignored, then removed by the next write | `search` | [OURS] |
 | ρ̄ pairs | at least 252 common dates, clipped to [0, 1]; 0 without a pair | `search.COMMON_DATES_MIN` | spec |

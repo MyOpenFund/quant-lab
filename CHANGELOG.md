@@ -255,15 +255,17 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) and
   `nulls.time_shift` (`min_independent` 20, `margin_sessions` 20, `max_offsets` 500), with their blocks
   `EqualWeightSpec`, `NetLegSpec`, `SearchSpec` and `TimeShiftSpec`. `variant_hash` (with
-  `VARIANT_HASH_EXCLUDED` and `VARIANT_REVISION`) hashes the sheet's non-default leaves without the fields
-  that change only a result's precision or display (null and random-text draws, `max_offsets`, baselines,
-  `equal_weight`, look-ahead cuts, `ruin_level`, metrics). Every sheet hash changes once (the new fields have
+  `VARIANT_HASH_EXCLUDED`, `VARIANT_REVISION` and `variant_fields`) hashes the sheet's leaves that differ from
+  their own field's default, at every depth, without the question's wording and the fields that change only a
+  result's precision or display (null and random-text draws, `max_offsets`, baselines, the equal-weight
+  baseline's `exposure`, look-ahead cuts, `ruin_level`, metrics). Every sheet hash changes once (the new fields have
   defaults, and defaults are hashed); the goldens carrying one are regenerated.
 - **Search ledger variants.** A start entry records `variant_hash`; `variant_key` reads it (the sheet hash
   for an entry written before it), so an evaluation-only edit of a precision field is the same variant run
   again. `LedgerEntry.dump()` leaves an absent `variant_hash` out, so older ledgers keep their chain. A sheet
   without a `family` is counted in the family of its sheet id (`search.FAMILY_DEFAULT = "id"`, `"ledger"` for
-  the whole ledger; `effective_family`), disclosed `family_defaulted`; both counts are printed.
+  the whole ledger; `effective_family`), disclosed `family_defaulted`; both counts are printed. `family: "*"`
+  (`FAMILY_WHOLE_LEDGER`) counts the whole ledger; a declared `family` is stripped and never empty.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:

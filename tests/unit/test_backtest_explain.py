@@ -389,3 +389,9 @@ def test_family_sentence_follows_the_family_default(monkeypatch):
     assert "counts the variants of the sheet id price-momentum" in explain_sheet(s).text
     monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
     assert "counts every variant in the search ledger" in explain_sheet(s).text
+
+
+def test_family_star_sentence():
+    d = price_dict()
+    d["family"] = "*"
+    assert "counts every variant in the search ledger" in explain_sheet(parse_sheet(d)).text
