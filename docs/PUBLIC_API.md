@@ -204,6 +204,10 @@ See [METHODS.md](METHODS.md).
 | `equity.parquet` | | `run_backtest` with `out_dir`: per session the booking and attribution equity, attribution and cash returns, exposures and the first-release curve |
 | `entries.jsonl` (search ledger) | `quant-lab/ledger/v1` | `run_backtest` (`SearchLedger`): one hash-chained entry per run start, completion or failure |
 | `series/<run_id>.parquet` (search ledger) | | `run_backtest` (`SearchLedger.complete`): `date`, `attribution_return`, `statistic` |
+| `ledger.lock` (search ledger) | | `SearchLedger`: the exclusive lock every read and write takes (`[ledger_locked]` after 30 s) |
+| `entries.partial-<instant>` (search ledger) | | `SearchLedger`: an interrupted last line, moved aside by the next write (its run counts as killed) |
+| `nulls/<kind>.jsonl` (run directory) | `quant-lab/null-checkpoint/v1` head, then `quant-lab/null-draw/v1` lines | `evaluate`, `run_null` with `out_dir` or `checkpoint`: one line per finished draw or offset, reused on resume |
+| `nulls/<kind>.stale.jsonl` (run directory) | as above | `evaluate`: a checkpoint of another sheet, data, model code or null, moved aside (`null_checkpoint_discarded`) |
 | `sheet.yaml` (run directory) | `quant-lab/strategy/v1` | `run_backtest` with `out_dir`: the sheet as hashed |
 
 `quant-lab schema` prints the JSON schemas of the study, pre-registration and result files and the three
@@ -211,7 +215,10 @@ strategy backtest schemas, each with its schema id as `$id` (`quant-lab/study/v1
 `quant-lab/result/v1`; `quant-lab schema strategy`: `quant-lab/strategy/v1`, `quant-lab/backtest-result/v1`,
 `quant-lab/journal/v1`). A backtest run
 directory (`runs/backtest/<sheet id>/` by default) holds `status.json`, `journal.jsonl`, `result.json`,
-`equity.parquet` and `sheet.yaml`; see [BACKTEST.md](BACKTEST.md#the-result-and-the-run-directory).
+`equity.parquet`, `sheet.yaml` and, when null legs ran, `nulls/`; see
+[BACKTEST.md](BACKTEST.md#the-result-and-the-run-directory). The search ledger (`~/.quant-lab/ledger/` unless
+`QUANT_LAB_LEDGER` or `RunOptions.ledger` names another) holds `entries.jsonl`, `series/` and `ledger.lock`; see
+[BACKTEST.md](BACKTEST.md#the-search-ledger).
 
 Source configs in a study take host paths through `${ENV}` placeholders or paths relative to the study
 file; neither reaches the analysis hash or the result. Results name sources by their catalog names and

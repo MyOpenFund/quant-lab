@@ -1,7 +1,8 @@
 # Backtest engine
 
-The decision-date engine of `quant_lab.backtest`: the strategy sheet, the clocks, marks and fills, the ledger,
-the input services, the journal and its checks, the look-ahead test, the benchmark run, the result and the run
+The decision-date engine of `quant_lab.backtest`: the strategy sheet and its validation, the clocks, marks and
+fills, the ledger, the input services, the journal and its checks, the look-ahead test, the registered quantity
+and its checks (the benchmark run, the registered statistic, the nulls, the evaluation), the result and the run
 directory, the search ledger, `explain` and the schemas, the command line, and the parameters register.
 
 ## The strategy sheet
@@ -474,6 +475,39 @@ A run with it off carries a `not_run` report and discloses `lookahead_not_run`; 
   entities x weekly decisions, the default test (cuts 171, 440, 781 of 992) takes about 200 s, after
   a run of about 45 s.
 
+## The registered quantity and its checks
+
+A backtest can always be made to look good after the fact: choose the metric that came out best, run variants
+until one passes, compare with nothing. The honesty layer fixes, before the run, what is tested, and reports
+with the result how much searching preceded it, what luck alone produces, and what the data could have
+detected.
+
+- **One registered quantity.** `hypothesis.quantity` names it: `excess_return` (the strategy's attribution
+  return minus the cash return), `alpha` (Dimson, against the benchmark with one lag), `active_return` (minus
+  the benchmark's return) or `signal_link` (does the score rank the next period's returns: the rank IC per
+  decision on several entities, the Amihud–Hurvich slope on one). `direction` (`greater`, `less`,
+  `two_sided`) and `threshold` (0) complete it. A run without a hypothesis registers the excess return,
+  `greater`, 0, and reports every quantity it can compute, each with its own Šidák p (`no_hypothesis`).
+- **One statistic series.** The quantity is the mean of a series built from the run itself
+  ([the registered statistic](#the-registered-statistic)): its analytic t is the EWC HAR t (Dimson for alpha,
+  Amihud–Hurvich on one entity), and it is the series the search ledger stores and correlates.
+- **The benchmark is booked like the strategy** ([the benchmark](#the-benchmark)): an engine run of the
+  benchmark alone, first release, the same fills and cash, so a revision never favours one side.
+- **Multiplicity.** Every top-level run is recorded in the search ledger ([the search ledger](#the-search-ledger)),
+  so the evaluation knows how many variants were tried. The best of N variants is corrected for N: by the
+  deflated Sharpe ratio for `excess_return` and `alpha` with `greater` against 0, by Šidák otherwise, both
+  with the effective number of trials N_eff, which counts correlated variants as fewer.
+- **Luck.** A null leg reruns the strategy on scores whose link to the returns is broken but whose structure
+  is kept ([nulls](#nulls)): relabelling across names on a cross-section, a time shift on a small universe or
+  one entity, and random text for a model that reads text.
+- **Power.** The minimum detectable effect ([evaluation](#evaluation)) says how large an effect would have had
+  to be to show at the corrected level with 80 % power, so a weak result is read as "this data cannot tell",
+  not as "no effect".
+- **No verdict yet.** The decision rule is "corrected analytic p < 0.05 and null p < 0.05". Every run of this
+  version is exploratory: the result carries each component of the rule and `verdict: null`.
+
+The formulas and their papers are in [INFERENCE.md](INFERENCE.md).
+
 ## The benchmark
 
 `alpha`, `active_return` and the correlation to the benchmark read the benchmark's returns from an engine run
@@ -746,6 +780,17 @@ tested, mean p 0.50, under the bound 7.5 % (4 % plus 2 Monte Carlo SE); the test
 does (i.i.d. words from one vocabulary), so the real run is exchangeable with the draws: the calibration
 validates the leg's machinery, not its robustness to a per-name persistent vocabulary, which the relabelling leg
 covers through the max rule (both legs must pass).
+
+**Performance design.** The specification's budget is 200 draws under 10 minutes on cached predictions. A
+draw never refits the model: the relabelling and the time shift transform the real run's predictions and
+replay them, and a strategy-return quantity rebooks them through the real run's `PreparedRun` (the cost is
+booking the marks, not predicting). `signal_link` needs no rerun at all: its statistic depends only on the
+scores and the real run's booked returns, so a draw is a relabelling (or a shift) and one Spearman (or one
+Amihud–Hurvich fit) per decision. Draws are independent and seeded by their index, so they run in a process
+pool whose result does not depend on the worker count. The time shift, which reruns every offset for a
+strategy-return quantity, only runs by default on universes under 10 names, where a rerun is cheap; the
+random-text leg recomputes predictions, costs about one text run a draw, and runs as a background job with a
+per-draw checkpoint. The measured costs follow.
 
 **Budget** (spec: 200 draws under 10 minutes on cached predictions). On the perf world (20 years, 500 entities,
 weekly, quantile 5; `tests/perf/test_null_speed.py`), measured on a 4-core Linux machine: an excess-return draw
@@ -1276,7 +1321,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % power, t form; the Sharpe form for DSR-governed hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |
-| attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | `evaluate.evaluate` | [OURS] |
+| attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | `evaluate.evaluate` | [OURS] |
 | null draws in the decision | a leg with fewer than 20 usable draws is `null_draws_below_20` | `evaluate.NULL_DRAWS_MIN_P` | from the empirical p |
 | result timings | the null reports in `result.json` leave out `seconds` and `workers` (the `Evaluation` keeps them) | `result` | [OURS] |
 | stale null checkpoint in a run directory | moved to `nulls/<kind>.stale.jsonl`, the leg rerun, `null_checkpoint_discarded`; an explicit `checkpoint=` stays `[bad_checkpoint]` | `evaluate.STALE_SUFFIX` | [OURS] |
@@ -1305,7 +1350,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | card split cutoff for a model without one | the encoder of `measure_params.vector_source`, its training cutoff else its release date | `result._card_cutoff` | spec (the encoder's effective cutoff); the lookup [OURS] |
 | first-release gap | the booked positions at each mark session earning the latest total returns and the cash return (positions, so no division by a non-positive equity) | `result.first_release_curve` | [OURS diagnostic] |
 | plain box wording | "indication, not a test" and the list of what the run does not show | `result.EXPLORATORY_ANSWER`, `result.DOES_NOT_SHOW` | the answer from the spec; the list [OURS] |
-| status error | absolute paths replaced by `<path>`, cut to 500 characters | `jobs.scrub_paths`, `jobs.ERROR_MAX` | [OURS] |
+| status error | absolute paths replaced by `<path>` (a token that starts like a POSIX, home, Windows drive or UNC path), cut to 500 characters | `jobs.scrub_paths`, `jobs._ABS_PATH`, `jobs.ERROR_MAX` | [OURS] |
 | status file mode | 0644 (the temporary file is created 0600) | `jobs.STATUS_MODE` | [OURS] |
 | `sheet.yaml` | the sheet as hashed (no source config, `None` fields left out) with label and description | `jobs.sheet_document` | [OURS] |
 | search ledger | `~/.quant-lab/ledger/`, after `RunOptions.ledger` and `QUANT_LAB_LEDGER`; the family is the whole ledger | `search.resolve_ledger` | spec |

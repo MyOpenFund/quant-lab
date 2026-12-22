@@ -216,6 +216,68 @@ persistence of the scores, so on worlds where a name's score has a permanent com
 is persistent, a chance correlation of the two survives the whole sample in the real run but not in the
 shuffled ones, and the shuffle's null is too narrow. The calibration uses it as a negative control.
 
+## The time-shift null of a backtest
+
+On a small universe (a median below 10 names) or on one entity, there is no cross-section to relabel; the
+null leg shifts each name's score path in time instead (`run_null(kind="time_shift")`, see
+[BACKTEST.md](BACKTEST.md#nulls)). The score of decision d becomes the real score of decision
+(d − o) mod T_d, the returns stay where they are, and every offset o in [g, T_d − g] is enumerated, with
+g = lookback + horizon + 20 sessions, in decisions and rounded up, plus one decision period [OURS] (the
+statistic's own return window, fill lag included). The p is the enumeration's
+(1 + #{offsets at least as extreme}) / (1 + offsets), with no Monte Carlo SE. Fewer than 20 independent shifts
+(⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a t give "not enough data". Shifts of one path
+are not independent draws: the test assumes the joint process of scores and returns is stationary
+(`stationarity_assumed`, always disclosed). On one entity the statistic is the Amihud–Hurvich t, and the
+leg is meant to be read with it: on Stambaugh's fixture each alone is oversized in the bias direction, their
+conjunction is not (below).
+
+## Calibration of the backtest legs
+
+Each leg is calibrated on worlds without an effect, with the structure a wrong test mistakes for one. Size is
+the probability that the rule says "significant" under H0 **over all worlds** (unconditional, "U"), with a
+world that cannot be tested ("not enough data") counted as no rejection; the rate over the tested worlds
+(conditional, "C") is given beside it, per tail. The full-size runs are opt-in (`QUANT_LAB_CALIBRATION=1`);
+a reduced copy of each runs in the slow suite. Bounds are set before the run and never widened to pass.
+
+**Amihud–Hurvich** (one-entity `signal_link`, `tests/calibration/test_predictive_size.py`): the table in
+[the Amihud–Hurvich section](#amihudhurvich-a-predictive-slope-with-a-persistent-score). In short, on Stambaugh's
+fixture the `greater` tail (the bias direction) rejects 6.1 % U / 8.1 % C at T = 260 and 5.8 % / 6.4 % at
+T = 520, with 23.9 % and 9.4 % of worlds "not enough data"; the `less` tail 0.1 % / 0.1 % and 2.6 % / 2.8 %.
+
+**Time shift** (`tests/calibration/test_time_shift_size.py`, 4,000 worlds a case, seed 20261222, measured
+2026-12-22). One-entity worlds are Stambaugh's: T returns after T + 1 scores, monthly decisions, every offset
+in [1, T] a draw (the test sets g = 1), the Amihud–Hurvich t as the statistic, both tails from the same draws.
+
+| Case (T = 260 unless said) | tested | shift `greater` U / C | shift `less` U / C | conjunction `greater` U / C | conjunction `less` U | bounds |
+|---|---|---|---|---|---|---|
+| no effect, corr 0, AR(0.99) score | 74.6 % | 4.0 / 5.4 % | 3.6 / 4.9 % | 2.4 / 3.2 % | 2.1 % | shift per tail U ≤ 6.5 %, C ≤ 8 % |
+| no effect, corr 0, random-walk score | 54.0 % | 2.6 / 4.8 % | 2.5 / 4.6 % | 1.4 / 2.6 % | 1.4 % | as above |
+| Stambaugh (ρ 0.99, corr −0.9) | 73.7 % | 6.1 / 8.3 % | 0.03 / 0.03 % | 4.7 / 6.3 % | 0.0 % | conjunction `greater` U ≤ 6.5 %, C ≤ 8.5 %; `less` U ≤ 6.5 %; shift `greater` C ≤ 13 % |
+| Stambaugh, T = 520 | 90.7 % | 6.5 / 7.2 % | 0.2 / 0.3 % | 4.8 / 5.3 % | 0.1 % | as above |
+
+The conjunction is "Amihud–Hurvich p < 0.05 and shift p < 0.05". On the Stambaugh fixture the Amihud–Hurvich
+test alone rejects 6.0 / 8.1 % (`greater`, U / C) at T = 260 and 5.9 / 6.5 % at 520: the shift alone is oversized
+in the bias direction as much as the analytic test, and their conjunction brings the rate under 5 % over all
+worlds. Power (AR(0.9) score, corr −0.9, β = 2.8·√((1 − ρ²)/T)): the conjunction rejects 85.1 % at T = 260 and
+88.9 % at 520 (bound > 50 %). The five-name cost-bearing world (threshold rule, 10 bp, excess return, every
+offset rerun; bound: net size U ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %, `less` tail 5.5 %. Those
+worlds were run with g = 4, before the extra decision period (now g = 5), and have not been rerun.
+
+**Random text** (`tests/calibration/test_random_text_size.py`, opt-in, no reduced copy since a draw is a full
+text run): 150 uninformative text worlds (10 names, monthly documents from one Zipf vocabulary with a permanent
+per-name length, factor returns with heterogeneous betas, weekly decisions over 2 years, the rank IC), 99 draws
+each, so the attainable size is 4 %. Measured 2026-12-22 (seed 20261223): 4.7 % rejected at 5 %, every world
+tested (U = C), mean p 0.50; bound 7.5 % (4 % plus 2 Monte Carlo SE), with a rate of at least 1 %, at least 90 %
+of worlds tested and a mean p in [0.4, 0.6]. The worlds draw their text the way the null does, so they validate
+the leg's machinery, not its robustness to a per-name persistent vocabulary, which the relabelling leg covers
+through the max rule (both legs must pass).
+
+**Relabelling.**
+
+> [!note] Placeholder: the relabelling null's donor map is being reworked; its calibration rates (the IC path,
+> the per-date shuffle as a negative control, the net excess-return worlds, unconditional and conditional per
+> tail) will be added here once they are measured on the final map.
+
 ## The random-text null
 
 The question "does this text tell the market something?" has a natural null: the same pipeline on text
@@ -293,6 +355,16 @@ dates do about as well), the side after the encoder's cutoff has enough data and
 (p at least 0.05) or of the wrong sign, or a declared encoder-free sibling is not supported. The decision
 rule itself does not change.
 
+### The decision rule of a backtest
+
+A backtest's rule has two legs: the corrected analytic p below 0.05 **and** the uncorrected null p
+below 0.05. The corrected leg is 1 − DSR for `excess_return` and `alpha` with `greater` and threshold 0 (DSR
+above 0.95), and the Šidák p with N_eff otherwise (below). The null leg is the main null's p (relabelling or
+time shift); a model that reads text adds the random-text leg, and the rule takes the larger of the two p values,
+so both must pass (`combined_null_p` [OURS]: the specification names one null p). A leg with fewer than 20
+usable draws cannot give p < 0.05 (1/(1 + 19) = 0.05). Every run of this version is exploratory: the result's
+`decision` block carries each component with `verdict: null` ("exploratory until the 2c gate"); no yes or no.
+
 ## Search and multiplicity
 
 A backtest is rarely the first variant tried. The library corrects the best of N trials in two ways
@@ -330,6 +402,15 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   The paper's numerical example (pp. 9–10: N = 100, V = 1/2 annualised, T = 1,250, ŜR = 2.5 annualised,
   γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
   four digits.
+- **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
+  variants in the run's ledger prefix and ρ̄ the mean correlation of the comparable variants' statistic series
+  over pairs with at least 252 common dates. A variant that no qualifying pair measures counts as independent
+  and does not inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the variants in at least one pair [OURS;
+  equal to eq. (9) when every variant is measured]. `n_eff_unreliable` compares the comparable variants with the
+  run's observation count. V is the ddof = 1 variance of the comparable variants' non-annualised statistic
+  Sharpes. The corrected p is 1 − DSR when DSR governs, else the Šidák p of the one-sided p (the two-sided p for
+  `two_sided`). Per-decision series (an IC per weekly or monthly decision) reach 252 common dates only after
+  about 5 or 21 years, so ρ̄ is usually 0 for them and N_eff = N: conservative.
 
 ## Minimum detectable effect
 
@@ -341,6 +422,9 @@ A backtest is rarely the first variant tried. The library corrects the best of N
 - **Sharpe form** (`mde_sharpe`) [OURS], for the hypotheses that DSR governs: the t form has no DSR
   equivalent, so the MDE is given in Sharpe units, SR_MDE = SR₀ + (z₀.₉₅ + z₀.₈₀)·σ̂(SR) with σ̂(SR) the PSR
   standard error evaluated at SR₀. Multiplying by the series' standard deviation gives a mean.
+- **In a backtest** every registered quantity carries its `mde` at power 0.80: the t form at the Šidák
+  level `sidak_level(0.05, N_eff)` with the registered statistic's SE and ν, or the Sharpe form at level 0.95
+  when DSR governs. The plain box states it: an effect below it could not have been detected with this data.
 
 ## The dry run
 
@@ -414,6 +498,9 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 |---|---|
 | relabelling null | the registered HAR t as the statistic [OURS]; donor map with unscored receivers losing their entry and receivers in id order [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
+| time-shift null | gap lookback + horizon + 20 sessions in decisions, rounded up, plus 1 decision period [OURS]; every offset in [g, T_d − g]; fewer than 20 independent shifts, offsets or offsets with a t is "not enough data" |
+| backtest decision rule | corrected analytic p < 0.05 (1 − DSR, or Šidák with N_eff) and null p < 0.05; with two null legs the larger p [OURS]; verdict `null` while exploratory |
+| calibration of the backtest legs | size over all worlds, "not enough data" counted as no rejection; conditional rates per tail beside it; relabelling with 199 draws, random text with 99 (attainable size 4 %), the time shift on every offset |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |
 | Fama–MacBeth | rank regressions, at least 10 entities per period |
