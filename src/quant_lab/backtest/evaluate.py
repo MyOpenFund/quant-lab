@@ -11,32 +11,38 @@ verdict is left empty (``decision["verdict"] is None``).
    with the effective number of trials (``sidak``) for any other hypothesis, both on the one-sided p; ``none``
    without a hypothesis, where every quantity the run can compute is reported with its own Sidak p and minimum
    detectable effect (the excess return; alpha and active return with ``evaluation.benchmark``; the rank IC on
-   several entities), each ``greater`` against 0 [OURS, as ``inference.NO_HYPOTHESIS``]. A run not recorded in
-   a ledger counts as one trial (``search_not_recorded``) [OURS];
+   several entities), each ``greater`` against 0 [OURS, as ``inference.NO_HYPOTHESIS``], all with the one N_eff
+   of the run's trials (the ledger compares the stored excess-return series) [OURS]. A run not recorded in a
+   ledger counts as one trial (``search_not_recorded``) [OURS]. The ledger check is restricted to the prefix;
 3. the baselines the sheet declares (``evaluation.baselines``, in order), then the benchmark when the sheet
    names one; a baseline ``required_baselines`` asks for and the sheet does not declare is warned
    (``baseline_missing``);
 4. the main null (``nulls.kind``: ``auto`` relabels when the median universe of the run has at least
    ``RELABEL_MEDIAN_MIN`` names, else shifts in time), then the random-text leg for a model that reads text.
    Without ``nulls.draws`` no null runs (``nulls_not_run``). The relabelling and the random text take the
-   sheet's draws (``random_text_draws``, else ``draws``); the time shift enumerates its offsets.
+   sheet's draws (``random_text_draws``, else ``draws``); the time shift enumerates its offsets. A stale
+   checkpoint in the run directory is moved aside (``STALE_SUFFIX``, ``null_checkpoint_discarded``).
 
 The minimum detectable effect is at the corrected level with power ``MDE_POWER``: the t form
 ``(t_{1-a*} + t_{power}) SE`` (``stats.mde_t``, ``a*`` the Sidak level, halved two-sided) beyond the
 threshold, or, for a DSR-governed hypothesis, the Sharpe ``SR0 + (z_{DSR_LEVEL} + z_{power}) SE(SR0)``
 (``stats.mde_sharpe``) times the series' standard deviation [OURS].
 
-``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p, or ``1 - DSR``),
-``dsr``, ``null_p`` (``nulls.combined_null_p``: the larger p of the legs run), ``null_legs``, ``attainable``,
-``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``, ``too_few_observations``,
-``null_draws_below_20``), ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``,
-``null_refused``), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when ``not_enough_data`` is
-not empty. See docs/BACKTEST.md (Evaluation).
+``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p, or ``1 - DSR``), ``dsr``,
+``null_p`` (``nulls.combined_null_p``: the larger p of the legs run), ``null_legs``, ``attainable`` (false
+without a hypothesis, ``no_hypothesis``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_20``,
+``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason),
+``null_draws_below_20`` (also a time shift with enough offsets but fewer than 20 finite ones,
+``shift_too_few_finite``)), ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``,
+``null_refused``, ``no_hypothesis``), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when
+``not_enough_data`` is not empty. See docs/BACKTEST.md (Evaluation).
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import statistics
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -61,6 +67,7 @@ from quant_lab.backtest.metrics import performance_metrics
 from quant_lab.backtest.nulls import (
     RANDOM_TEXT_INPUTS,
     NullReport,
+    _checkpoint_head,
     _model_info,
     combined_null_p,
     needs_random_text,
@@ -71,7 +78,8 @@ from quant_lab.backtest.search import (
     SearchCounts,
     SearchLedger,
     TrialSet,
-    check_ledger,
+    _chain_problems,
+    _sha,
     effective_trials,
     ledger_prefix,
     search_counts,
@@ -101,6 +109,7 @@ __all__ = [
     "EXPLORATORY_REASON",
     "MDE_POWER",
     "NULL_DRAWS_MIN_P",
+    "STALE_SUFFIX",
     "BaselineResult",
     "Evaluation",
     "NullsBlock",
@@ -283,19 +292,27 @@ def _check_real(sheet: StrategySheet, real: BacktestResult) -> None:
         )
 
 
-def run_baseline(sheet: StrategySheet, catalog, real: BacktestResult, which: str) -> BaselineResult:
+def run_baseline(
+    sheet: StrategySheet,
+    catalog,
+    real: BacktestResult,
+    which: str,
+    *,
+    benchmark: BacktestResult | None = None,
+) -> BaselineResult:
     """The ``which`` baseline (``BASELINES``) of ``real``, a complete run of ``sheet``. ``equal_weight`` and
     ``encoder_free`` run ``baseline_sheet`` through ``real.prepared`` as internal runs (``ledger=False``,
     ``lookahead=False``, ``statistic=False``, nothing written), and measure the sheet's registered quantity on
     it (with the real run's benchmark run). ``benchmark`` is the benchmark run (``real.benchmark``, else
     ``inference.benchmark_run``), measured by its own excess return in the hypothesis' direction [OURS: the
     benchmark's alpha and active return on itself are zero by construction]. Refused: ``[baseline_missing]``
-    (``encoder_free`` not declared, ``benchmark`` not named), ``[bad_option]``."""
+    (``encoder_free`` not declared, ``benchmark`` not named), ``[bad_option]``. ``benchmark`` passes the
+    benchmark run already made (``evaluate`` makes it once); without it the run's own, else a new one."""
     _check_real(sheet, real)
     if which not in BASELINES:
         raise QuantLabError("bad_option", f"no baseline {which!r}: one of {BASELINES}")
     if which == "benchmark":
-        bench = _benchmark_of(sheet, catalog, real)
+        bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
         if bench is None:
             raise QuantLabError("baseline_missing", "the sheet names no benchmark (hypothesis or evaluation)")
         h = sheet.hypothesis
@@ -313,7 +330,8 @@ def run_baseline(sheet: StrategySheet, catalog, real: BacktestResult, which: str
         catalog,
         options=RunOptions(prepared=real.prepared, ledger=False, lookahead=False, statistic=False),
     )
-    reg, note = _try_registered(bs, res, _benchmark_of(sheet, catalog, real))
+    bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
+    reg, note = _try_registered(bs, res, bench)
     return BaselineResult(which, _run_metrics(res), reg, sheet_hash(bs), True, note)
 
 
@@ -371,8 +389,9 @@ class NullsBlock:
             if r is None:
                 return None
             d = r.to_dict()
-            if not timings:  # the result carries what was computed, not how long it took
+            if not timings:  # the result carries what was computed, not how (time, processes)
                 d.pop("seconds", None)
+                d.pop("workers", None)  # the draws do not depend on it; a resumed leg uses one
                 for x in d["draws_detail"]:
                     x.pop("seconds", None)
             return d
@@ -457,7 +476,25 @@ def _search(sheet: StrategySheet, real: BacktestResult) -> tuple[SearchCounts | 
         )  # fmt: skip
     counts = search_counts(prefix, sheet)
     trials = effective_trials(entries, sheet, current_run_id=run_id, path=path)
-    return counts, trials, check_ledger(path, expect_hash=prefix_hash)
+    return counts, trials, _prefix_check(SearchLedger(path).path, prefix)
+
+
+def _prefix_check(root: Path, prefix) -> LedgerCheck:
+    """The ledger check restricted to the run's prefix [OURS]: its hash chain, and the series file of each
+    completion in it present with its sha256. Entries written after the run, a partial line or orphan series
+    files (``check_ledger`` on the whole ledger) do not change it, so a later evaluation gives the same."""
+    problems = list(_chain_problems(prefix))
+    chain = not problems
+    series_ok = True
+    for e in prefix:
+        if e.kind != "complete":
+            continue
+        f = root / e.series_file
+        if not f.is_file() or _sha(f.read_bytes()) != e.series_sha256:
+            series_ok = False
+            problems.append(f"run {e.run_id}: series file missing or changed")
+    return LedgerCheck(chain and series_ok, chain, series_ok, len(prefix), prefix[0].at if prefix else None,
+                       "; ".join(problems[:10]) or None, 0, True)  # fmt: skip
 
 
 def _f(x) -> float | None:
@@ -483,8 +520,8 @@ def _mde(inf: RegisteredInference, values: np.ndarray, correction: str, dsr: DSR
         sr = mde_sharpe(m, sr0, level=DSR_LEVEL, power=MDE_POWER) if ok else math.nan
         sd = float(np.std(values[np.isfinite(values)], ddof=1)) if ok else math.nan
         return json_safe({
-            "value": sr * sd, "sharpe": sr, "units": units, "level": 1.0 - DSR_LEVEL, "power": MDE_POWER,
-            "se": sharpe_se(m, sr0) if ok else math.nan, "nu": None, "method": "dsr", "sided": "one",
+            "value": sr * sd, "sharpe": sr, "units": units, "level": round(1.0 - DSR_LEVEL, 12), "power": MDE_POWER,
+            "se_sharpe": sharpe_se(m, sr0) if ok else math.nan, "nu": None, "method": "dsr", "sided": "one",
             "reason": None if ok else (inf.reason or (dsr.reason if dsr is not None else None)
                                        or m.degenerate_reason),
         })  # fmt: skip
@@ -533,17 +570,21 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
             notes.extend(d.code for d in r.disclosures)
         if r.status == "refused":
             notes.append("null_refused")
+    if correction == "none":
+        notes.append("no_hypothesis")
     reasons: list[str] = []
-    if registered.reason == "not_enough_data":
-        rho = registered.method == "amihud_hurvich" and registered.extra.get("ah_reason") == "not_enough_data"
-        reasons.append("rho_c_ge_1" if rho else "too_few_observations")
+    rho = registered.method == "amihud_hurvich" and registered.extra.get("ah_reason") == "not_enough_data"
+    if rho:
+        reasons.append("rho_c_ge_1")
+    if (registered.reason == "not_enough_data" and not rho) or registered.n < INFERENCE_MIN_N:
+        reasons.append("too_few_observations")
     if dsr is not None and dsr.reason == "too_few_observations":
         reasons.append("too_few_observations")
     for r in legs:
         reasons.extend(_leg_reasons(r))
     reasons = list(dict.fromkeys(reasons))
     ran = [r for r in legs if r.status != "not_run"]
-    attainable = bool(ran) and all(r.status == "done" for r in ran) and not reasons
+    attainable = bool(ran) and all(r.status == "done" for r in ran) and not reasons and correction != "none"
     null_p = combined_null_p(*legs) if legs else math.nan
     return json_safe({
         "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
@@ -552,6 +593,37 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         "attainable": attainable, "not_enough_data": reasons, "disclosures": list(dict.fromkeys(notes)),
         "verdict": None, "reason": EXPLORATORY_REASON,
     })  # fmt: skip
+
+
+STALE_SUFFIX = ".stale.jsonl"
+"""A run directory's null checkpoint whose head is another sheet's, data's, model code's or null's is moved to
+``nulls/<kind>.stale.jsonl`` (an earlier one replaced) and the leg starts afresh [OURS]."""
+
+
+def _fresh_checkpoint(
+    out: Path | None, sheet: StrategySheet, real: BacktestResult, kind: str
+) -> list[Disclosure]:
+    """Move aside the run directory's checkpoint of ``kind`` when its head does not match this run (an edited
+    sheet, other data or model code): a run directory is reused across variants, so a stale checkpoint must not
+    fail the run. An explicit ``run_null(checkpoint=...)`` keeps its hard ``[bad_checkpoint]``."""
+    if out is None:
+        return []
+    path = out / "nulls" / f"{kind}.jsonl"
+    if not path.is_file():
+        return []
+    with path.open("rb") as f:
+        first = f.readline()
+    if not first.strip():
+        return []
+    try:
+        same = json.loads(first) == _checkpoint_head(sheet, real, kind)
+    except ValueError:
+        same = False
+    if same:
+        return []
+    os.replace(path, path.with_name(f"{kind}{STALE_SUFFIX}"))
+    return [Disclosure("null_checkpoint_discarded", f"the run directory's {kind} checkpoint belonged to another "
+                       f"sheet, data, model code or null: moved to nulls/{kind}{STALE_SUFFIX}, the leg ran afresh")]  # fmt: skip
 
 
 def _main_kind(sheet: StrategySheet, real: BacktestResult) -> str:
@@ -646,12 +718,17 @@ def evaluate(
         if need not in names:
             what = {"equal_weight": "the equal-weight portfolio of the universe",
                     "encoder_free": "the encoder-free sibling of an encoder-based measure"}[need]  # fmt: skip
-            warnings.append(Disclosure("baseline_missing", f"no {need} baseline ({what}): declare it in "
-                                       "evaluation.baselines"))  # fmt: skip
+            missing = Disclosure("baseline_missing", f"no {need} baseline ({what}): declare it in "
+                                 "evaluation.baselines")  # fmt: skip
+            warnings.append(missing)
+            disclosures.append(missing)
+    if "equal_weight" in names and sheet.portfolio.gross > 1.0:
+        disclosures.append(Disclosure("equal_weight_levered", f"the equal-weight baseline is held at the sheet's "
+                                      f"gross {sheet.portfolio.gross:g}, long only: levered above 1"))  # fmt: skip
     baselines = []
     phase("baselines", 0, len(names))
     for i, name in enumerate(names):
-        baselines.append(run_baseline(sheet, catalog, real, name))
+        baselines.append(run_baseline(sheet, catalog, real, name, benchmark=bench))
         phase("baselines", i + 1, len(names))
     # 4. the main null, then the random text
     ns = sheet.evaluation.nulls
@@ -665,6 +742,7 @@ def evaluate(
         total = draws if draws is not None else 1
         phase("nulls", 0, total)
         tail = {"greater": "positive", "less": "negative", "two_sided": "abs"}[registered.direction]
+        disclosures.extend(_fresh_checkpoint(out, sheet, real, kind))
         try:
             main = run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, out_dir=out,
                             progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
@@ -678,10 +756,15 @@ def evaluate(
             run_text = needs_random_text(sheet)
             if run_text:
                 phase("random_text", 0, rt_draws)
+                disclosures.extend(_fresh_checkpoint(out, sheet, real, "random_text"))
             text = run_null(sheet, catalog, real, kind="random_text", draws=rt_draws, workers=workers,
                             out_dir=out)  # fmt: skip
             if run_text:
                 phase("random_text", rt_draws, rt_draws)
+            disclosures.extend(d for d in text.disclosures if d.code == "random_text_off")
+    if sheet.hypothesis is None:
+        disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
+                                      "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
     nulls = NullsBlock(main, text)
     decision = _decision(registered, correction, corrected_p, dsr, nulls)
     return Evaluation(registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings)

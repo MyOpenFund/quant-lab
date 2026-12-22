@@ -654,8 +654,20 @@ def _evaluation_gaps(ev, sheet) -> list[str]:
     out = []
     if ev.search.counts is None:
         out.append("the variants tried: the run is not in a search ledger, so it counts as the only trial")
-    if ev.nulls.main is None:
+    main, text = ev.nulls.main, ev.nulls.random_text
+    if main is None:
         out.append("a null test: evaluation.nulls.draws is unset")
+    elif main.status in ("refused", "not_enough_data"):
+        out.append(f"a null test: the {main.kind} null was {main.status.replace('_', ' ')}")
+    if (
+        text is not None
+        and text.status == "not_run"
+        and any(d.code == "random_text_off" for d in text.disclosures)
+    ):
+        out.append("whether the text matters: the random-text leg is off, so the rule rests on one null leg")
+    for w in ev.warnings:
+        if w.code == "baseline_missing":
+            out.append(f"a required baseline: {w.message}")
     if not ev.baselines:
         out.append("baselines: none declared")
     if ev.risk is None:

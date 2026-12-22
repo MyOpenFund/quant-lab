@@ -821,14 +821,19 @@ The order is fixed:
    variance of `effective_trials` (the floor 1/T, SR₀ ≥ 0, `psr` at N_eff = 1; fewer than `INFERENCE_MIN_N`
    observations give `too_few_observations`), and the corrected p is 1 − DSR. Any other hypothesis is `sidak`:
    `1 − (1 − p)^N_eff` on the one-sided p (the two-sided p for `two_sided`). Without a hypothesis the correction
-   is `none` and each quantity carries its own Sidak p (`search.by_quantity`). A run not recorded in a ledger
-   counts as the only trial (`search_not_recorded`).
+   is `none` and each quantity carries its own Sidak p (`search.by_quantity`), all with the one N_eff of the
+   run's trials, which compare the stored excess-return series [OURS: the ledger stores one statistic series
+   per run]. A run not recorded in a ledger counts as the only trial (`search_not_recorded`). `ledger_check` is
+   restricted to the prefix [OURS]: its hash chain and the series file of each completion in it (entries
+   written later, a partial line or orphan series files do not change it; `check_ledger` checks the whole
+   ledger).
 3. **Baselines**: those `evaluation.baselines` declares, in order, then the benchmark when the sheet names one.
    `equal_weight` is the sheet with the `constant` model and `{score: {}, long_only: true, gross: <the sheet's>}`;
    `encoder_free` replaces the model's `measure` and `measure_params`. Both keep the booking blocks, so they rerun
    through the real run's `PreparedRun` as internal runs, and the sheet's registered quantity is measured on them.
    `benchmark` is the benchmark run, measured by its own excess return (its alpha and active return on itself are
-   zero). `required_baselines(sheet, real=None)` names what a run should report: `equal_weight` for a `rank`,
+   zero); the evaluation makes the benchmark run once and passes it to every baseline. The equal-weight baseline
+   keeps the sheet's gross: above 1 it is levered, disclosed `equal_weight_levered` with the gross. `required_baselines(sheet, real=None)` names what a run should report: `equal_weight` for a `rank`,
    `quantile` or `top_k` rule or any rule on a median universe of at least 10 names (before a run, a static
    universe's size; a members universe counts), `encoder_free` when the model's measure is encoder-based,
    `benchmark` when the hypothesis names one; one missing from the sheet is warned (`baseline_missing`).
@@ -837,22 +842,30 @@ The order is fixed:
    that is the identity is reported `refused`, not raised), then, for a model that reads text, the random-text
    leg (`not_run` with `random_text_off` when the sheet turns it off: the rule then rests on the main leg). The
    relabelling and the random text take the sheet's draws (`random_text_draws`, else `draws`); the time shift
-   enumerates its offsets.
+   enumerates its offsets. In a run directory a leg's checkpoint `nulls/<kind>.jsonl` whose head names another
+   sheet, data, model code or null is moved to `nulls/<kind>.stale.jsonl` (an earlier one replaced) and the leg
+   starts afresh, disclosed `null_checkpoint_discarded` [OURS]; `run_null(checkpoint=...)` given a file keeps the
+   hard `[bad_checkpoint]`.
 
 **Minimum detectable effect** (`mde`, per quantity): at power `MDE_POWER` (0.80) and the corrected level. The t
 form is `(t_{1−α*,ν} + t_{0.80,ν})·SE` (`stats.mde_t`), α* = `sidak_level(0.05, N_eff)`, halved for `two_sided`,
 in the quantity's units beyond its threshold. A DSR-governed hypothesis has the Sharpe form [OURS]:
 `SR₀ + (z_{0.95} + z_{0.80})·SE(SR₀)` (`stats.mde_sharpe`), converted to a mean by the series' standard deviation
-(`sharpe` holds the Sharpe). Each entry carries `value`, `units`, `level`, `power`, `se`, `nu`, `method` (`t` or
+(`sharpe` holds the Sharpe). Each entry carries `value`, `units`, `level`, `power`, `se` (in the quantity's
+units; the Sharpe form has `se_sharpe`, the Sharpe's standard error at SR₀, instead), `nu`, `method` (`t` or
 `dsr`), `sided` and `reason` (why there is no value).
 
 **Decision** (`decision`): `rule` ("corrected analytic p < 0.05 and null p < 0.05"), `correction`,
 `analytic_p_corrected`, `dsr`, `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
 status, p, usable draws), `attainable`, `not_enough_data`, `disclosures`, `verdict: null` and `reason`
 ("exploratory until the 2c gate"). `not_enough_data` names `rho_c_ge_1` (the Amihud–Hurvich ρ̂ᶜ at or above 1),
-`independent_shifts_below_20`, `too_few_observations` and `null_draws_below_20` (a leg with fewer than 20 usable
-draws: 1/(1 + 19) = 0.05 is not below 0.05). `attainable` is false when a null leg did not run, was refused or
-lacks data, or `not_enough_data` is not empty [OURS: a rule without its null leg is not attainable either]. `disclosures` holds `nulls_not_run`, `random_text_off`, `null_refused`. `Evaluation.degraded` is true when
+`independent_shifts_below_20` (the time shift's ⌊T_d/g⌋ or its offsets below 20), `too_few_observations` (fewer
+than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing) and
+`null_draws_below_20` (a leg with fewer than 20 usable draws: 1/(1 + 19) = 0.05 is not below 0.05; a time shift
+with enough offsets but fewer than 20 with a finite t, `shift_too_few_finite`, maps here). `attainable` is false when a null leg did not run, was refused or
+lacks data, `not_enough_data` is not empty, or there is no hypothesis [OURS: a rule without its null leg or its
+corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`, `random_text_off`, `null_refused`,
+`no_hypothesis`; `random_text_off`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. `Evaluation.degraded` is true when
 `not_enough_data` is not empty.
 
 ## The result and the run directory
@@ -901,15 +914,17 @@ run's fields and the positions booked at each close, and it builds the journal w
 - **Evaluation blocks** (see [Evaluation](#evaluation)): `hypothesis` (the sheet's, or `None`), `registered`,
   `risk` (beta, Dimson beta, correlation to the benchmark and `n`, when the sheet names a benchmark), `search`
   (`counts`, `trials`, `correction`, `corrected_p`, `dsr`, `first_entry_at`, `ledger_check.ok`, `by_quantity`; no
-  ledger path), `baselines`, `nulls` (`main`, `random_text`: the null reports without their timings), `mde` and
+  ledger path), `baselines`, `nulls` (`main`, `random_text`: the null reports without their timings and worker
+  count, so the file does not depend on `workers` or on a resumed checkpoint), `mde` and
   `decision`. The evaluation's disclosures and warnings join the result's. A cut run has `None` blocks.
 - **Plain box.** The question, the answer "indication, not a test", the look-ahead box, `n_variants` ("N variants
   tried since <first entry>; M in family F (N_eff x)"), `mde_text` ("with this data an effect below X (units) on
   <quantity> could not have been detected"), `confidence` (the DSR or PSR, or the Sidak-corrected p, and the null
   p, as numbers with their names, 4 significant digits, each a field of the result), and what the run does not
   show (a verdict; costs when none were declared; look-ahead when the test did not run; the variants tried when
-  the run is not in a ledger; a null test without draws; baselines when none are declared; benchmark risk without
-  a benchmark).
+  the run is not in a ledger; a null test without draws, or whose main leg was refused or lacked data; the text
+  when the random-text leg is off; a required baseline missing; baselines when none are declared; benchmark
+  risk without a benchmark).
 
 `RunOptions(out_dir=DIR)` writes `RUN_FILES` into `DIR`: `journal.jsonl` first, then `equity.parquet`,
 `sheet.yaml` (the sheet as hashed, with label and description; source configs are left out so no host path is
@@ -1261,9 +1276,13 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % power, t form; the Sharpe form for DSR-governed hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |
-| attainable | false when a null leg did not run, was refused or lacks data, or `not_enough_data` is not empty | `evaluate.evaluate` | [OURS] |
+| attainable | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | false when a null leg did not run, was refused or lacks data, `not_enough_data` is not empty, or there is no hypothesis | `evaluate.evaluate` | [OURS] |
 | null draws in the decision | a leg with fewer than 20 usable draws is `null_draws_below_20` | `evaluate.NULL_DRAWS_MIN_P` | from the empirical p |
-| result timings | the null reports in `result.json` leave out `seconds` (the `Evaluation` keeps them) | `result` | [OURS] |
+| result timings | the null reports in `result.json` leave out `seconds` and `workers` (the `Evaluation` keeps them) | `result` | [OURS] |
+| stale null checkpoint in a run directory | moved to `nulls/<kind>.stale.jsonl`, the leg rerun, `null_checkpoint_discarded`; an explicit `checkpoint=` stays `[bad_checkpoint]` | `evaluate.STALE_SUFFIX` | [OURS] |
+| N_eff of exploratory quantities | one N_eff, from the trials of the stored (excess-return) series, for every quantity of a run without a hypothesis | `evaluate.evaluate` | [OURS] |
+| ledger check in the result | the run's prefix only: chain and the prefix's series files | `evaluate._prefix_check` | [OURS] |
+| equal-weight gross | the sheet's gross, long only; above 1 disclosed `equal_weight_levered` | `evaluate.baseline_sheet` | [OURS] |
 | required baselines | `equal_weight` on a members universe or a static one of 2 entities or more; `encoder_free` for a model whose inputs hold `documents` | `validate` | baselines from the spec; the cross-sectional rule [OURS] |
 | confirmatory null draws | at least 200, null and random-text draws | `study.validate.MIN_CONFIRMATORY_NULL_DRAWS` | phase 1 |
 | `measure_score` entity match | the member's value, any scheme unless `entity_scheme` is set | `models.builtin.MeasureScoreParams` | [OURS] |
