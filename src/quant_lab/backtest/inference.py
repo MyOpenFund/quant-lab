@@ -748,22 +748,41 @@ def _universe_entities(real: BacktestResult) -> set[str]:
     return {e for dl in real.decision_lines for e in dl["universe"]}
 
 
-def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
-    """The one entity's scores ``x_0..x_n`` and returns ``y_1..y_n`` (``y_t`` the return over the period after
-    decision ``t - 1``, as ``next_period_returns`` gives it) on the contiguous stretch of scored decisions; the
-    last decision's return has no next score and is not used. Returns ``(x, y, first decision, dropped, meta,
-    reason)``; a hole inside the stretch (an unscored decision, or a window without a return) is
-    ``series_hole`` (a time series is never compacted)."""
+@dataclass(frozen=True)
+class _OneEntity:
+    """The one entity's next-period returns and window masks per decision (``_windows``' column; NaN and False
+    when the entity has no booked column)."""
+
+    returns: np.ndarray
+    spans_fill: np.ndarray | None
+    partial: np.ndarray | None
+    after: np.ndarray | None
+    delisted: np.ndarray | None
+
+
+def _one_entity_inputs(real: BacktestResult, cal: TradingCalendar) -> tuple[str, _OneEntity]:
     (entity,) = _universe_entities(real)
     w = _windows(real, cal)
     j = w.names.index(entity) if entity in w.names else None
-    D = len(real.decisions)
-    R = w.returns[:, j] if j is not None else np.full(D, np.nan)
-    x = np.full(D, np.nan)
-    for d in range(D):
+    if j is None:
+        return entity, _OneEntity(np.full(len(real.decisions), np.nan), None, None, None, None)
+    return entity, _OneEntity(w.returns[:, j], w.spans_fill[:, j], w.partial[:, j], w.after[:, j],
+                              w.delisted[:, j])  # fmt: skip
+
+
+def _one_entity_scores(real: BacktestResult, entity: str) -> np.ndarray:
+    x = np.full(len(real.decisions), np.nan)
+    for d in range(x.size):
         p = real.predictions.get(d)
         if p is not None and entity in p.scores:
             x[d] = float(p.scores[entity])
+    return x
+
+
+def _one_entity_stretch(x: np.ndarray, oe: _OneEntity):
+    """``x_0..x_n`` and ``y_1..y_n`` on the contiguous stretch of scored decisions of the score path ``x`` (one
+    value per decision); see ``_one_entity_xy``."""
+    D = x.size
     scored = np.flatnonzero(np.isfinite(x))
     dropped: dict[str, int] = {}
     meta: dict[str, Any] = {}
@@ -774,17 +793,27 @@ def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
     k0, k1 = int(scored[0]), int(scored[-1])
     if D - (k1 - k0 + 1):
         dropped["score_missing"] = int(D - (k1 - k0 + 1))
-    xs, ys = x[k0 : k1 + 1], R[k0:k1]
-    if j is not None:
-        for code, mask in (("return_spans_fill", w.spans_fill), ("ic_partial_window", w.partial),
-                           ("ic_after_delisting", w.after)):  # fmt: skip
-            n = int(mask[k0:k1, j].sum())
+    xs, ys = x[k0 : k1 + 1], oe.returns[k0:k1]
+    if oe.spans_fill is not None:
+        for code, mask in (("return_spans_fill", oe.spans_fill), ("ic_partial_window", oe.partial),
+                           ("ic_after_delisting", oe.after)):  # fmt: skip
+            n = int(mask[k0:k1].sum())
             if n:
                 dropped[code] = n
-        meta["ic_delisted_names"] = int(w.delisted[k0:k1, j].sum())
+        meta["ic_delisted_names"] = int(oe.delisted[k0:k1].sum())
     if np.isnan(xs).any() or np.isnan(ys).any():
         return xs, ys, k0, dropped, meta, "series_hole"
     return xs, ys, k0, dropped, meta, None
+
+
+def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
+    """The one entity's scores ``x_0..x_n`` and returns ``y_1..y_n`` (``y_t`` the return over the period after
+    decision ``t - 1``, as ``next_period_returns`` gives it) on the contiguous stretch of scored decisions; the
+    last decision's return has no next score and is not used. Returns ``(x, y, first decision, dropped, meta,
+    reason)``; a hole inside the stretch (an unscored decision, or a window without a return) is
+    ``series_hole`` (a time series is never compacted)."""
+    entity, oe = _one_entity_inputs(real, cal)
+    return _one_entity_stretch(_one_entity_scores(real, entity), oe)
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -951,6 +980,28 @@ def _inference(quantity, direction, threshold, estimate, se, nu, n, method, reas
                                tuple(disclosures))  # fmt: skip
 
 
+def _ah_leg(sheet: StrategySheet, x: np.ndarray, y: np.ndarray, hole: str | None, disclosures=()):
+    """The one-entity ``signal_link`` leg of ``registered_inference`` on the stretch ``x``, ``y``
+    (``_one_entity_stretch``; ``hole`` its reason)."""
+    quantity, direction, threshold = _hypothesis(sheet)
+    disc = list(disclosures)
+    if direction != "two_sided":
+        disc.append(Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT))
+    se_method = sheet.evaluation.predictive_se
+    extra: dict[str, Any] = {"se_method": se_method}
+    if hole is not None:
+        return _inference(quantity, direction, threshold, math.nan, math.nan, None, y.size, "amihud_hurvich",
+                          hole, extra, disc)  # fmt: skip
+    ah = amihud_hurvich(y, x, se=se_method)
+    extra.update(rho_c=ah.rho_c, phi=ah.phi, beta_ols=ah.beta_ols, rho_hat=ah.rho_hat,
+                 assumptions=list(ah.assumptions), ah_reason=ah.reason)  # fmt: skip
+    reason = {"too_few_observations": "not_enough_data"}.get(ah.reason, ah.reason)
+    if ah.n < INFERENCE_MIN_N:
+        reason = "not_enough_data"
+    return _inference(quantity, direction, threshold, ah.beta_c, ah.se, None, ah.n, "amihud_hurvich", reason,
+                      extra, disc)  # fmt: skip
+
+
 def registered_inference(
     sheet: StrategySheet,
     real: BacktestResult,
@@ -1007,24 +1058,8 @@ def registered_inference(
         return _inference(quantity, direction, threshold, float(r.params[0]), se, r.nu, n, "dimson_ewc", reason,
                           extra)  # fmt: skip
     if quantity == "signal_link" and series.meta.get("one_entity"):
-        cal = _calendar(real, None)
-        x, y, _, _, _, hole = _one_entity_xy(real, cal)
-        disc = list(series_disclosures(series))
-        if direction != "two_sided":
-            disc.append(Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT))
-        se_method = sheet.evaluation.predictive_se
-        extra = {"se_method": se_method}
-        if hole is not None:
-            return _inference(quantity, direction, threshold, math.nan, math.nan, None, y.size, "amihud_hurvich",
-                              hole, extra, disc)  # fmt: skip
-        ah = amihud_hurvich(y, x, se=se_method)
-        extra.update(rho_c=ah.rho_c, phi=ah.phi, beta_ols=ah.beta_ols, rho_hat=ah.rho_hat,
-                     assumptions=list(ah.assumptions), ah_reason=ah.reason)  # fmt: skip
-        reason = {"too_few_observations": "not_enough_data"}.get(ah.reason, ah.reason)
-        if ah.n < INFERENCE_MIN_N:
-            reason = "not_enough_data"
-        return _inference(quantity, direction, threshold, ah.beta_c, ah.se, None, ah.n, "amihud_hurvich", reason,
-                          extra, disc)  # fmt: skip
+        x, y, _, _, _, hole = _one_entity_xy(real, _calendar(real, None))
+        return _ah_leg(sheet, x, y, hole, series_disclosures(series))
     v = np.asarray(series.values, dtype=float)
     n = int(v.size)
     estimate = float(v.mean()) if n else math.nan

@@ -107,7 +107,6 @@ from quant_lab.designs._common import SeriesReader, row_view
 from quant_lab.errors import QuantLabError, QuantLabWarning
 from quant_lab.graph.rule import GraphRule
 from quant_lab.measures import bind_measure, get_measure
-from quant_lab.measures.base import default_tokenizer
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.stats import (
@@ -127,6 +126,7 @@ from quant_lab.stats import (
 )
 from quant_lab.stats._common import OVERSIZED_BELOW_PERIODS, json_safe
 from quant_lab.stats.placebo import exclusion_mask
+from quant_lab.stats.random_null import unigram_pool
 from quant_lab.study._build import (
     build_controls,
     build_design,
@@ -465,20 +465,18 @@ class _Run:
     def vocabulary(self, columns: list[str]) -> dict[str, int] | None:
         """The random-text null's unigram pool for these measure columns, as token counts: every token
         (default tokenizer) of every chunk of the documents visible at the study's ``as_of`` in the columns'
-        text sources (several sources: counts summed); None when no column names a text source or the
-        sources hold no token. Counted once per source; one source's counts are returned without a copy.
+        text sources (``stats.random_null.unigram_pool``; several sources: counts summed); None when no column
+        names a text source or the sources hold no token. Counted once per source; one source's counts are returned without a copy.
         The pool is one fixed distribution for the whole sample, so the null's word frequencies are
         stationary (no vocabulary drift); later documents shape those frequencies, which is noise for the
         null, not information about any item."""
         sources = sorted({s for c in columns if (s := self._text_source(c)) is not None})
         if not sources:
             return None
+        view = PointInTimeView(self.catalog, self.spec.as_of)
         for name in sources:
             if name not in self._pools:
-                view = PointInTimeView(self.catalog, self.spec.as_of)
-                ids = [d.doc_id for d in view.documents(name)]
-                chunks = view.chunks(name, ids) if ids else []
-                self._pools[name] = dict(Counter(t for c in chunks for t in default_tokenizer(c.text)))
+                self._pools[name] = unigram_pool(view, [name]) or {}
         if len(sources) == 1:
             pool = self._pools[sources[0]]
         else:

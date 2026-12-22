@@ -36,6 +36,9 @@ def _load(name: str) -> xcals.ExchangeCalendar:
     return cal
 
 
+_CLOSES: dict[str, dict[date, datetime]] = {}  # session closes already computed, per calendar name
+
+
 class TradingCalendar:
     """Sessions of one exchange calendar (for example ``"XNYS"``): 1980 to about two years ahead, clamped to the calendar's own bounds."""
 
@@ -105,8 +108,13 @@ class TradingCalendar:
         return [ts.date() for ts in self._cal.sessions_in_range(lo, hi)]
 
     def close_utc(self, d: date) -> datetime:
-        """The (possibly early) close of session ``d``, as an aware UTC datetime."""
+        """The (possibly early) close of session ``d``, as an aware UTC datetime (memoised per calendar name)."""
+        memo = _CLOSES.setdefault(self.name, {})
+        out = memo.get(d)
+        if out is not None:
+            return out
         ts = self._check(d)
         if not self._cal.is_session(ts):
             raise QuantLabError("not_a_session", f"{d} is not a {self.name} session")
-        return self._cal.session_close(ts).to_pydatetime().astimezone(UTC)
+        out = memo[d] = self._cal.session_close(ts).to_pydatetime().astimezone(UTC)
+        return out

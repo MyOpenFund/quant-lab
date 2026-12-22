@@ -200,6 +200,22 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   attribution returns, the plain OLS beta of the excess returns and the Dimson beta β₀ + β₁, on the paired
   observations, with their count.
 
+## The relabelling null of a backtest
+
+The null leg of a cross-sectional backtest (`run_null`, see [BACKTEST.md](BACKTEST.md#nulls)) reassigns each
+date's real scores across names with a persistent donor map, so the null keeps the score's persistence per
+name, the scored set and the NaN mask of every date, and breaks only the link between a name and its own
+scores. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
+p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
+draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
+the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
+reassignments add turnover, which makes it anti-conservative on net returns.
+
+A per-date shuffle (an independent permutation of the scores at every date) is not this null: it breaks the
+persistence of the scores, so on worlds where a name's score has a permanent component and its mean return
+is persistent, a chance correlation of the two survives the whole sample in the real run but not in the
+shuffled ones, and the shuffle's null is too narrow. The calibration uses it as a negative control.
+
 ## The random-text null
 
 The question "does this text tell the market something?" has a natural null: the same pipeline on text
@@ -396,6 +412,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 
 | Parameter | Default |
 |---|---|
+| relabelling null | the registered HAR t as the statistic [OURS]; donor map with unscored receivers losing their entry and receivers in id order [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |
