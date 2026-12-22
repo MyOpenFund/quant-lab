@@ -522,7 +522,8 @@ Count = Annotated[int, BeforeValidator(_no_bool)]
 
 
 def _no_bool_number(v: Any) -> Any:
-    if isinstance(v, bool):  # pydantic reads true as 1.0: a YAML bool is not a number
+    # pydantic reads true as 1.0 and "0.5" as 0.5: a YAML bool or a quoted string is not a number
+    if isinstance(v, bool | str):
         raise PydanticCustomError("float_type", "a number, not {value}", {"value": v})
     return v
 
@@ -1240,6 +1241,7 @@ at its default would otherwise keep its variant hash for a different test)."""
 
 VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "question",
+    "family",
     "evaluation.nulls.draws",
     "evaluation.nulls.random_text_draws",
     "evaluation.nulls.time_shift.max_offsets",
@@ -1249,9 +1251,11 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "evaluation.ruin_level",
     "evaluation.metrics",
 )
-"""The fields that leave the variant hash (each with its subtree): the question's wording, and what changes a
-result's precision (draws, offsets, cuts) or what is shown beside it (baselines, the equal-weight baseline's
-exposure, the ruin flag, metrics), not the test, its correction or the degraded status. Every other field
+"""The fields that leave the variant hash (each with its subtree): the question's wording, the family (the counts
+are scoped by family when the ledger is read, so declaring the default family, or moving a sheet between
+families, is not another trial), and what changes a result's precision (draws, offsets, cuts) or what is shown
+beside it (baselines, the equal-weight baseline's exposure, the ruin flag, metrics), not the test, its
+correction or the degraded status. Every other field
 stays: ``hypothesis``, ``nulls.kind``, the benchmark, ``predictive_se``, ``on_bankrupt``, ``net_leg``,
 ``search``, ``lookahead_check``, ``equal_weight.cash_below`` (the net leg's matched book can be cash) and the
 time shift's ``min_independent`` and ``margin_sessions`` included."""

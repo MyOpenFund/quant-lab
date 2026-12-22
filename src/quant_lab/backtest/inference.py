@@ -674,6 +674,7 @@ class _Pairs:
     x_cash: np.ndarray
     dropped: dict[str, int]
     merged: int
+    benchmark_bankrupt: date | None = None  # the benchmark's bankruptcy session when it came first
 
 
 def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
@@ -693,11 +694,16 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     if absent:
         dropped["benchmark_session_absent"] = absent
     ends = [x.bankruptcy.session for x in (real, benchmark) if bankruptcy_cut(x) is not None]
+    bench_first = None
     if ends:  # cut at the earlier bankruptcy session of the two (each floored there)
         keep = [s for s in common if s <= min(ends)]
         if len(keep) < len(common):
             dropped["after_bankruptcy"] = len(common) - len(keep)
         common = keep
+        bs = benchmark.bankruptcy.session if bankruptcy_cut(benchmark) is not None else None
+        rs = real.bankruptcy.session if bankruptcy_cut(real) is not None else None
+        if bs is not None and (rs is None or bs < rs):
+            bench_first = bs
     uninvested = set(flags.uninvested)
     stale = set(flags.stale)
     cols = ("attribution_return", "cash_return")
@@ -727,7 +733,7 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     if n_uninv:
         dropped["benchmark_uninvested"] = n_uninv
     m = np.vstack(rows) if rows else np.zeros((0, 4))
-    return _Pairs(out_s, m[:, 0], m[:, 1], m[:, 2], m[:, 3], dropped, merged)
+    return _Pairs(out_s, m[:, 0], m[:, 1], m[:, 2], m[:, 3], dropped, merged, bench_first)
 
 
 def _alpha_design(real: BacktestResult, benchmark: BacktestResult) -> tuple[np.ndarray, np.ndarray]:
@@ -847,11 +853,16 @@ def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
 
 def metrics_cut(real: BacktestResult) -> tuple[pd.DataFrame, int]:
     """What ``performance_metrics`` reads of a run: its equity rows up to and including the bankruptcy row under
-    ``on_bankrupt: stop`` (``bankruptcy_cut``; every row otherwise), and how many of its decisions (from the
-    first) enter the turnover (``live_decisions``)."""
+    ``on_bankrupt: stop`` (``bankruptcy_cut``; every row otherwise), and ``n``, how many of its decisions (from the
+    first) enter the turnover and how many of its intervals (``BacktestResult.intervals``, decision ``i`` to
+    ``i + 1``) enter the cash legs: under ``stop``, the decisions strictly before the bankruptcy session's close
+    [OURS: a decision at that close trades after the fall to zero], whose intervals end with the one holding that
+    close (at the schedule's grain: a weekly schedule's last interval may book a few sessions after it)."""
     b = bankruptcy_cut(real)
-    eq = real.equity if b is None else real.equity.iloc[: b + 1]
-    return eq, live_decisions(real)
+    if b is None:
+        return real.equity, len(real.decisions)
+    cut = bankruptcy_close(real)
+    return real.equity.iloc[: b + 1], sum(1 for d in real.decisions if d.at < cut)
 
 
 def live_decisions(real: BacktestResult) -> int:
@@ -967,6 +978,8 @@ def statistic_series(
     if quantity in ("alpha", "active_return"):
         p = _benchmark_pairs(real, _need_benchmark(benchmark, quantity))
         meta: dict[str, Any] = {"benchmark_merged_sessions": p.merged}
+        if p.benchmark_bankrupt is not None:
+            meta["benchmark_bankrupt"] = p.benchmark_bankrupt.isoformat()
         dropped = dict(p.dropped)
         if quantity == "active_return":
             return StatisticSeries(
@@ -1005,12 +1018,18 @@ def _one_entity_series(real: BacktestResult, xy) -> StatisticSeries:
 
 
 def series_disclosures(series: StatisticSeries) -> tuple[Disclosure, ...]:
-    """What a statistic series discloses: ``ic_delisting_return`` when a scored name's next-period return ends
-    in the delisting policy's return."""
+    """What a statistic series discloses: ``benchmark_bankrupt`` when the benchmark went bankrupt before the
+    strategy (the pairs stop at its bankruptcy session), ``ic_delisting_return`` when a scored name's next-period
+    return ends in the delisting policy's return."""
+    out: tuple[Disclosure, ...] = ()
+    bb = series.meta.get("benchmark_bankrupt")
+    if bb is not None:
+        out = (Disclosure("benchmark_bankrupt", f"the benchmark went bankrupt on {bb}, before the strategy: the "
+                          "paired series stops there (a disclosure, not a degraded reason)"),)  # fmt: skip
     n = int(series.meta.get("ic_delisted_names", 0) or 0)
     if not n:
-        return ()
-    return (
+        return out
+    return out + (
         Disclosure(
             "ic_delisting_return",
             f"{n} scored name-period(s) of the signal link end in the delisting policy's long return (the name "

@@ -20,9 +20,11 @@ and the plain box answers "indication, not a test". Fields:
   those after it; for a model without one whose params name a ``measure_params.vector_source``, the encoder's
   effective cutoff (``encoder_training_cutoff`` or ``encoder_release_date``). A side without a session has
   ``n = 0``, no numbers and a note, and the run discloses ``card_split_one_sided``; no cutoff gives ``None``
-  and ``no_card_cutoff``;
-- ``curves``: the final booking and attribution equity, their gap (final and largest absolute) and the
-  first-release gap (``first_release_curve``);
+  and ``no_card_cutoff``; the metrics, the inference and the split read the sessions up to and including the
+  bankruptcy session under ``on_bankrupt: stop`` (``inference.metrics_cut``);
+- ``curves``: the final booking and attribution equity (0 after a floor), their gap (final and largest
+  absolute) and the first-release gap (``first_release_curve``), both gaps on the attribution as booked
+  (``BacktestResult.raw_attribution`` after a floor: the floor is not a correction);
 - ``lookahead_test`` (the report and its box), ``journal`` (last hash, line count, the check without data);
 - ``diagnostics``: the run's counters, the measure cache's hits and misses, the age of the newest price the
   model read at each decision (min, median, max hours), the exits from the tradable universe,
@@ -426,29 +428,33 @@ def build_strategy_result(res) -> StrategyResult:
     genesis = journal_genesis(res.sheet_hash, res.data_fingerprint)
     last_hash = lines[-1].hash if lines else genesis
     check = check_journal_lines(lines, last_hash=last_hash, genesis=genesis)
-    legs: dict[str, float] = {}
-    for rec in res.intervals:
-        for k, v in rec.cash_legs.items():
-            legs[k] = legs.get(k, 0.0) + float(v)
     from quant_lab.backtest.inference import metrics_cut
 
     eq_m, n_decisions = metrics_cut(res)  # up to the bankruptcy session under on_bankrupt: stop
+    legs: dict[str, float] = {}
+    for rec in res.intervals[:n_decisions]:
+        for k, v in rec.cash_legs.items():
+            legs[k] = legs.get(k, 0.0) + float(v)
     metrics = performance_metrics(
         eq_m, initial_equity=initial, turnover=[x.turnover for x in lines[:n_decisions]], cash_legs=legs
     )
     disclosures = [Notice(code=d.code, message=d.message, count=d.count) for d in res.disclosures]
     warnings: list[Notice] = []
 
-    x_all = excess_returns(eq) if len(eq) else np.zeros(0)
+    # the inference and the card split read the sessions the metrics read (up to the bankruptcy session)
+    x_all = excess_returns(eq_m) if len(eq_m) else np.zeros(0)
     ok = np.isfinite(x_all)
     x = x_all[ok]
     if sheet.cash.rate is None:
         disclosures.append(Notice(code="excess_is_raw", message="no cash rate: the excess returns are the raw "
                                   "returns (a cash return of zero)"))  # fmt: skip
     lv = np.asarray(eq["attribution"], dtype=float) if len(eq) else np.zeros(0)
-    if (lv <= 0).any():
+    # the attribution as booked (before a floor): the curve gaps and equity_not_positive count what the book did,
+    # so the floor never shows as a correction
+    raw = res.raw_attribution if res.raw_attribution is not None else lv
+    if (raw <= 0).any():
         disclosures.append(Notice(code="equity_not_positive", message="the attribution equity reached zero or "
-                                  "below: CAGR and Calmar are not defined", count=int((lv <= 0).sum())))  # fmt: skip
+                                  "below: CAGR and Calmar are not defined", count=int((raw <= 0).sum())))  # fmt: skip
 
     cut = _card_cutoff(mdl, catalog)
     split = None
@@ -458,7 +464,9 @@ def build_strategy_result(res) -> StrategyResult:
     else:
         c, basis, src = cut
         days = (
-            np.array([s <= c for s in eq["session"]], dtype=bool)[ok] if len(eq) else np.zeros(0, dtype=bool)
+            np.array([s <= c for s in eq_m["session"]], dtype=bool)[ok]
+            if len(eq_m)
+            else np.zeros(0, dtype=bool)
         )
         split = CardSplit(cutoff=c.isoformat(), basis=basis, source=src,
                           before=_side(x[days], "on or before"), after=_side(x[~days], "after"))  # fmt: skip
@@ -474,12 +482,12 @@ def build_strategy_result(res) -> StrategyResult:
         fr = None
         disclosures.append(Notice(code="first_release_gap_unavailable", message=scrub_paths(str(e))))
     if fr is not None:
-        first = _gap(lv, fr)
+        first = _gap(raw, fr)
     booking = np.asarray(eq["booking"], dtype=float) if len(eq) else np.zeros(0)
     curves = Curves(
         booking_final=_f(booking[-1]) if booking.size else None,
         attribution_final=_f(lv[-1]) if lv.size else None,
-        gap=_gap(booking, lv),
+        gap=_gap(booking, raw),
         first_release_gap=first,
         equity_sha256=hashlib.sha256(res.equity_parquet).hexdigest(),
     )

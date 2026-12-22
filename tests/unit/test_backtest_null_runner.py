@@ -367,10 +367,17 @@ def test_early_bankrupt_draw_is_the_worst_value(direction):  # bankrupt at its 4
     for d in early:
         assert d.statistic == _WORST[direction] and d.statistic_gross == _WORST[direction]
     assert {d.code: d for d in rep.disclosures}["null_draws_bankrupt"].count == len(early)
-    stats = [d.statistic for d in rep.draws_detail]
-    from quant_lab.stats._common import monte_carlo_p
-
-    assert rep.p == monte_carlo_p(stats, rep.observed, rep.tail)[0]
+    others = [
+        d.statistic for d in rep.draws_detail if d.bankrupt != "no_t"
+    ]  # by hand: the early ones never count
+    obs = rep.observed
+    if direction == "greater":
+        k = sum(1 for x in others if x >= obs)
+    elif direction == "less":
+        k = sum(1 for x in others if x <= obs)
+    else:
+        k = sum(1 for x in others if abs(x) >= abs(obs))
+    assert rep.p == pytest.approx((1 + k) / (1 + 20), rel=1e-12)
     json.dumps(rep.to_dict(), allow_nan=False)
 
 
@@ -400,3 +407,13 @@ def test_continue_keeps_an_early_bankrupt_draw_out_of_the_p():  # the earlier be
 
 def test_null_revision_is_2():
     assert nulls.NULL_REVISION == 2
+
+
+def test_time_shift_on_a_bankrupt_real_run():  # the scored span stops at the bankruptcy session
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    rep = run_null(r.result_inputs["sheet"], r.result_inputs["catalog"], r, kind="time_shift")
+    disc = {d.code: d for d in rep.disclosures}
+    assert rep.status == "not_enough_data" and rep.n_independent == 1 and not rep.draws_detail
+    assert disc["shift_span"].count == 30  # the decisions from the bankruptcy session's close on

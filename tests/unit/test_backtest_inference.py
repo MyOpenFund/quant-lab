@@ -1009,3 +1009,30 @@ def test_signal_link_and_its_null_plan_cut_at_bankruptcy():  # a decision series
     assert real.statistic.dropped["after_bankruptcy"] == after and max(real.statistic.dates) <= b
     plan = nulls._ic_plan(real)
     assert all(it is None for it, d in zip(plan, real.decisions, strict=True) if d.at > b)
+
+
+def test_benchmark_bankrupt_first_is_disclosed():
+    from dataclasses import replace
+
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.inference import series_disclosures
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
+    r = levered_crash_world(crash_row=None).run(hypothesis=alpha)
+    s10 = r.benchmark.equity["session"].iloc[10]
+    bench = replace(r.benchmark, bankruptcy=Bankruptcy(10, s10, "stop", -0.1, -0.1))
+    s = statistic_series(r.result_inputs["sheet"], r, benchmark=bench)
+    assert max(s.dates) <= close_at(s10) and s.dropped["after_bankruptcy"] > 0
+    d = {x.code: x for x in series_disclosures(s)}["benchmark_bankrupt"]
+    assert s10.isoformat() in d.message
+    assert "benchmark_bankrupt" not in {x.code for x in series_disclosures(r.statistic)}
+
+
+def test_strategy_bankrupt_first_is_not_a_benchmark_disclosure():
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.inference import series_disclosures
+
+    alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
+    r = levered_crash_world().run(hypothesis=alpha)
+    assert "benchmark_bankrupt" not in {x.code for x in series_disclosures(r.statistic)}

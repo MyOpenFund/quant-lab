@@ -258,14 +258,14 @@ def baseline_sheet(sheet: StrategySheet, which: str) -> StrategySheet:
 def _run_metrics(res: BacktestResult) -> dict[str, float | None]:
     """``performance_metrics`` as the result computes it: the journal's turnover (``sum |target - held|`` per
     decision) and the intervals' cash legs, without building the journal; up to the bankruptcy session under
-    ``on_bankrupt: stop`` (``inference.metrics_cut``; the cash legs stay the run's totals)."""
+    ``on_bankrupt: stop`` (``inference.metrics_cut``: the sessions, the decisions and the intervals)."""
     eq, n_decisions = metrics_cut(res)
     turnover = []
     for dl in res.decision_lines[:n_decisions]:
         tg = res.targets.get(dl["decision"])
         turnover.append(_exposure_and_turnover(None if tg is None else dict(tg.weights), dl["held"])[2])
     legs: dict[str, float] = {}
-    for rec in res.intervals:
+    for rec in res.intervals[:n_decisions]:
         for k, v in rec.cash_legs.items():
             legs[k] = legs.get(k, 0.0) + float(v)
     return performance_metrics(
@@ -630,6 +630,8 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         bool(ran) and all(r.status == "done" for r in ran) and not degraded and correction != "none"
         and math.isfinite(null_p) and analytic is None
     )  # fmt: skip
+    # a bankrupt run is never attainable, in either mode: the null's worst-value rule for draws bankrupt before
+    # they have a t (``nulls.WORST_VALUE``) leans towards the strategy, and is valid only because of this
     return json_safe({
         "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
         "dsr": None if dsr is None else dsr.dsr, "null_p": null_p,

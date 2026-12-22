@@ -464,13 +464,17 @@ def ledger_statistic(res) -> Any:
     """The statistic series a run stores: ``res.statistic`` (the registered statistic series of a complete run,
     ``inference.statistic_series``) when the run carries one; else, for a run without one (cut by
     ``stop_after`` or ``stop_at``, or run with ``statistic=False``), its per-session excess return (attribution
-    return minus cash return), dated at the session closes as ``statistic_series`` dates it."""
+    return minus cash return), dated at the session closes as ``statistic_series`` dates it, up to the
+    bankruptcy session under ``on_bankrupt: stop``."""
     stat = getattr(res, "statistic", None)
     if stat is not None:
         return stat
     eq = res.equity
     if eq is None or not len(eq):
         return _ExcessSeries(NO_HYPOTHESIS_QUANTITY, "session", (), np.zeros(0))
+    bk = getattr(res, "bankruptcy", None)
+    if bk is not None and bk.mode == "stop":  # cut at the bankruptcy session, as statistic_series cuts
+        eq = eq.iloc[: bk.row + 1]
     values = eq["attribution_return"].to_numpy(dtype=float) - eq["cash_return"].to_numpy(dtype=float)
     cal = res.result_inputs.get("calendar")
     dates = tuple(cal.close_utc(s) for s in eq["session"]) if cal is not None else tuple(eq["session"])

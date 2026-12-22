@@ -511,7 +511,6 @@ def test_edits_that_change_a_test_change_the_variant_hash(patch):
         {"hypothesis": {"quantity": "excess_return", "direction": "greater"}},
         {"model_params": {"lookback": 126}},
         {"seed": 8},
-        {"family": "mom"},
         {"portfolio": {"rank": {}}},
         {"portfolio": {"score": {}}},
         {"cash": {"short_borrow_bp": 30}},
@@ -694,7 +693,7 @@ def test_variant_fields_of_a_small_sheet():
 VARIANT_HASHES = {
     "price": "cb81624fb090b4e38dd4c428a129f144a32207be60ea2c2f080f19b682ce70f3",
     "text": "5479e4a5e6e8fd3d183e9ba4675f9382e13cb16b53023645f13a948ebb8cacab",
-    "alpha": "8486c36f84ae0eff582d053e5266bf87c34e838a965cc30a5ba3db5b9baf5eef",
+    "alpha": "c2eb38e75b6c61154c3fb6ff6b48432d11bc1873b50f4f51e8564f89acdb26c4",
     "less": "0c7e557624349fa97fad17d47996403e94a9aaa2fdfc806af354b092ddd7091b",
     "one_entity": "8732fbba28f2fb1a56cf6aa4a3f488566c5ce6870d33a6e863ddda5b98b8b5a8",
     "active": "8637c4a0e45812320f8588d1ebabda648ea0191898a02ab69cdaabd32b7b9b22",
@@ -726,6 +725,9 @@ def test_variant_hashes_are_pinned(name):
         ({"net_leg": {"exposure_threshold": True}}, "evaluation.net_leg.exposure_threshold", "float_type"),
         ({"ruin_level": True}, "evaluation.ruin_level", "float_type"),
         ({"ruin_level": False}, "evaluation.ruin_level", "float_type"),
+        ({"equal_weight": {"cash_below": "0.5"}}, "evaluation.equal_weight.cash_below", "float_type"),
+        ({"net_leg": {"exposure_threshold": "0.3"}}, "evaluation.net_leg.exposure_threshold", "float_type"),
+        ({"ruin_level": "0.5"}, "evaluation.ruin_level", "float_type"),
     ],
 )
 def test_one_problem_per_bad_number_at_its_path(evaluation, path, code):
@@ -748,3 +750,10 @@ def test_family_star_is_the_whole_ledger():
 
     assert FAMILY_WHOLE_LEDGER == "*"
     assert parse_sheet(sheet_dict(family="*")).family == "*"
+
+
+def test_family_is_not_in_the_variant_hash():  # counts are scoped by family at read time
+    a = parse_sheet(sheet_dict())
+    for fam in ("momentum-test", "*", "other"):
+        assert variant_hash(parse_sheet(sheet_dict(family=fam))) == variant_hash(a)
+    assert variant_hash(parse_sheet(sheet_dict(id="other-id"))) != variant_hash(a)  # the id stays hashed
