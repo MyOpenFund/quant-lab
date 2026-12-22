@@ -817,7 +817,8 @@ def test_p_floor_disclosed_on_tiny_universes():
 
 
 def test_net_anticonservative_disclosed(excess_world):
-    """A rerun quantity whose null turnover is above the real one discloses it: the net p is not to be trusted."""
+    """A rerun quantity whose null turnover is above the real one discloses it for `greater`: the net p is not to
+    be trusted, and the message carries both turnovers."""
     w, real = excess_world
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=4)
     disc = {x.code: x for x in rep.disclosures}
@@ -832,6 +833,40 @@ def test_net_anticonservative_disclosed(excess_world):
     with um.patch.object(nulls, "_turnover", side_effect=lambda res: 1.0 if res is not real2 else 0.5):
         rep = run_null(w2.sheet, w2.catalog, real2, kind="relabel", draws=2)
     assert "null_net_anticonservative" in {x.code for x in rep.disclosures}
+
+
+@pytest.mark.parametrize(
+    ("direction", "null_turnover", "code"),
+    [
+        ("greater", 1.0, "null_net_anticonservative"),  # more costs push the null t down: small p for greater
+        ("less", 1.0, "null_net_conservative"),
+        ("two_sided", 1.0, "null_net_conservative"),  # the null sits farther from 0 than the observed t
+        ("greater", 0.2, "null_net_conservative"),  # the side flips with fewer null costs
+        ("less", 0.2, "null_net_anticonservative"),
+        ("two_sided", 0.2, "null_net_anticonservative"),
+    ],
+)
+def test_net_disclosure_follows_the_direction(direction, null_turnover, code):
+    import unittest.mock as um
+
+    w = no_effect_world(
+        8, 1, seed=12, cost_bp=10.0, hypothesis={"quantity": "excess_return", "direction": direction}
+    )
+    real = w.real()
+    with um.patch.object(nulls, "_turnover", side_effect=lambda res: 0.5 if res is real else null_turnover):
+        rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
+    codes = {x.code for x in rep.disclosures}
+    other = ({"null_net_anticonservative", "null_net_conservative"} - {code}).pop()
+    assert code in codes and other not in codes
+    msg = {x.code: x.message for x in rep.disclosures}[code]
+    assert "0.500" in msg and f"{null_turnover:.3f}" in msg and direction in msg
+    assert math.isnan(nulls.combined_null_p(rep)) == (code == "null_net_anticonservative")
+
+
+def test_signal_link_has_no_net_disclosure(ic_world):
+    w, real = ic_world
+    rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
+    assert not {"null_net_anticonservative", "null_net_conservative"} & {x.code for x in rep.disclosures}
 
 
 def test_p_floor_reads_the_median_scored_count():

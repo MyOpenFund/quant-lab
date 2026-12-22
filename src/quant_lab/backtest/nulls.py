@@ -504,15 +504,44 @@ def random_text_inputs(sheet: StrategySheet, catalog, draw: int) -> InputService
     return _random_text_services(int(sheet.seed), int(draw), *_random_text_spec(sheet, catalog))
 
 
+NET_ANTICONSERVATIVE = "null_net_anticonservative"
+"""The disclosure of a leg whose net p is anti-conservative in the registered direction (``_net_disclosure``):
+``combined_null_p`` gives NaN for it."""
+
+
+def _net_disclosure(null_turn: float, real_turn: float, direction: str) -> Disclosure:
+    """The net p's bias from the null's own turnover [OURS]. Costs lower a net t, so a null that turns over more
+    than the real run sits below the observed t on net returns: anti-conservative for ``greater``, conservative
+    for ``less`` and ``two_sided`` (the null sits farther from 0). A null that turns over less flips both sides.
+    Measured on the calibration worlds (null 0.552 against real 0.408 one-way): 9.50 % for ``greater`` at a
+    nominal 5 %, 2.25 % for ``less`` and two-sided."""
+    more = null_turn > real_turn
+    anti = more if direction == "greater" else not more
+    head = (f"the null runs turn over {null_turn:.3f} a decision (one-way) against {real_turn:.3f} for the real "
+            f"run: on net returns the null pays {'more' if more else 'fewer'} costs than the real run, which moves "
+            f"its net t {'down' if more else 'up'} against the observed one; for the registered direction "
+            f"({direction}) the net p is ")  # fmt: skip
+    if anti:
+        return Disclosure(NET_ANTICONSERVATIVE, head + "anti-conservative and not to be trusted, pending a ruling "
+                          "on the fallback to gross (p_gross beside it; combined_null_p gives NaN)")  # fmt: skip
+    return Disclosure("null_net_conservative", head + "conservative (it loses power, not size); the other side "
+                      "would be anti-conservative (p_gross beside it)")  # fmt: skip
+
+
 def combined_null_p(*reports: NullReport) -> float:
     """The null leg's p of the decision rule [OURS]: the largest p of the legs run (both must pass).
     A leg ``not_run`` (not applicable, or off in the sheet) is left out; a leg ``refused`` or
-    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass)."""
+    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass). A leg that discloses
+    ``null_net_anticonservative`` (its net p is anti-conservative in the registered direction: the null's
+    turnover moves its net t away from the tested tail) also gives NaN: its p is not a valid test, and whether to
+    fall back to the gross p is pending a ruling, so nothing switches silently."""
     ps = []
     for r in reports:
         if r.status == "not_run":
             continue
         if r.status != "done" or not math.isfinite(r.p):
+            return math.nan
+        if any(d.code == NET_ANTICONSERVATIVE for d in r.disclosures):
             return math.nan
         ps.append(float(r.p))
     return max(ps) if ps else math.nan
@@ -551,9 +580,11 @@ class NullReport:
     ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
     ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets).
 
-    On net returns the p of a rerun quantity is not to be trusted until a ruling: the null's reassignments add
-    turnover, so its draws pay more costs than the real run and the net p is anti-conservative (disclosed as
-    ``null_net_anticonservative`` when the mean null turnover is above the real one; ``p_gross`` beside it)."""
+    On net returns the p of a rerun quantity carries the null's own turnover: the null's reassignments usually add
+    turnover, so its draws pay more costs than the real run and its net t sits lower. The bias is disclosed with
+    both turnovers, by the registered direction: ``null_net_anticonservative`` where it makes the net p
+    anti-conservative (``greater`` with more null turnover; ``less`` or ``two_sided`` with less), which
+    ``combined_null_p`` reads as NaN pending a ruling, else ``null_net_conservative``; ``p_gross`` beside it."""
 
     kind: Literal["relabel", "time_shift", "random_text"]
     status: Literal["done", "not_run", "refused", "not_enough_data"]
@@ -1301,11 +1332,8 @@ def _run_null(
                                    f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
         null_turn = float(np.mean(turns)) if turns else None
-        if null_turn is not None and real_turnover is not None and null_turn > real_turnover:
-            disc.append(Disclosure("null_net_anticonservative", f"the null runs turn over {null_turn:.3f} a decision "
-                                   f"(one-way) against {real_turnover:.3f} for the real run: on net returns the "
-                                   "null pays more costs than the real run, so its net p is anti-conservative and "
-                                   "not to be trusted until a ruling (gross p beside it)"))  # fmt: skip
+        if null_turn is not None and real_turnover is not None and null_turn != real_turnover:
+            disc.append(_net_disclosure(null_turn, real_turnover, direction))
         n_draws = len(keys) if kind == "time_shift" else draws
         se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(

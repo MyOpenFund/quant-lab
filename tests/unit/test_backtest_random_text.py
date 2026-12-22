@@ -475,3 +475,17 @@ def test_combined_null_p():  # both legs must pass, so the larger p
         combined_null_p(_rep("relabel", "done", 0.01), _rep("random_text", "refused", math.nan))
     )
     assert math.isnan(combined_null_p(_rep("relabel", "not_run", math.nan)))
+
+
+def test_combined_null_p_refuses_an_anticonservative_leg():
+    """A leg whose net p is anti-conservative in the registered direction gives NaN (pending a ruling on the
+    fallback to gross); a conservative disclosure does not."""
+    from dataclasses import replace
+
+    from quant_lab.backtest.instruments import Disclosure
+
+    anti = replace(_rep("relabel", "done", 0.01), disclosures=(Disclosure("null_net_anticonservative", "x"),))
+    cons = replace(_rep("relabel", "done", 0.01), disclosures=(Disclosure("null_net_conservative", "x"),))
+    assert math.isnan(combined_null_p(anti, _rep("random_text", "done", 0.02)))
+    assert math.isnan(combined_null_p(_rep("random_text", "done", 0.02), anti))
+    assert combined_null_p(cons, _rep("random_text", "done", 0.02)) == 0.02
