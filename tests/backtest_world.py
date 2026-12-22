@@ -175,3 +175,56 @@ class World:
         }
         d.update(over)
         return parse_sheet(d)
+
+
+class CrashWorld(World):
+    """``levered_crash_world``'s world: ``sessions`` (the run's sessions), ``sheet_kw`` (the sheet's blocks) and
+    ``run`` (one run, not recorded in a ledger unless ``options`` say so)."""
+
+    def __init__(self, sessions, **sheet_kw):
+        super().__init__(("A",), start=sessions[0], end=sessions[-1])
+        self.sessions = list(sessions)
+        self.sheet_kw = sheet_kw
+
+    def strategy_sheet(self, **over):
+        return self.sheet(**{**self.sheet_kw, **over})
+
+    def run(self, options=None, **over):
+        from quant_lab.backtest.engine import RunOptions, run_backtest
+
+        return run_backtest(
+            self.strategy_sheet(**over), self.catalog(), options=options or RunOptions(ledger=False)
+        )
+
+
+def levered_crash_world(
+    gross: float = 3.0,
+    crash: float = -0.40,
+    crash_row: int | None = 30,
+    n_sessions: int = 60,
+    on_bankrupt: str = "stop",
+    ruin_level: float = 0.0,
+    hypothesis: dict | None = None,
+) -> CrashWorld:
+    """One price entity ``A`` held long by the ``constant`` model at ``gross`` (``{score: {}, long_only: true}``),
+    decided every session from 2024-01-02: +0.1 % a session, ``crash`` at session ``crash_row`` (``None``: no
+    crash). The book is invested from row 1 (the first decision fills at its own close), so under 3x a fall of
+    40 % takes the attribution equity below zero at ``crash_row``. ``hypothesis`` defaults to the excess return,
+    greater."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))[:n_sessions]
+    w = CrashWorld(
+        days,
+        signal={"model": {"name": "constant", "version": "1", "params": {}}},
+        portfolio={"score": {}, "long_only": True, "gross": gross},
+        schedule={"daily": True},
+        evaluation={"lookahead_check": "off", "on_bankrupt": on_bankrupt, "ruin_level": ruin_level},
+        hypothesis=hypothesis or {"quantity": "excess_return", "direction": "greater"},
+    )
+    p = 100.0
+    for i, d in enumerate(days):
+        if i:
+            p *= 1.0 + (crash if i == crash_row else 0.001)
+        w.price("A", d, p)
+    return w

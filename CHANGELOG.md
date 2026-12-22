@@ -264,6 +264,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   again. `LedgerEntry.dump()` leaves an absent `variant_hash` out, so older ledgers keep their chain. A sheet
   without a `family` is counted in the family of its sheet id (`search.FAMILY_DEFAULT = "id"`, `"ledger"` for
   the whole ledger; `effective_family`), disclosed `family_defaulted`; both counts are printed.
+- **Bankruptcy.** Under `evaluation.on_bankrupt: stop` the engine floors the equity frame at the first session
+  whose attribution equity is at or below zero (attribution 0, its return -1 there and 0 after; the null's gross
+  return 0 after it), on every run and rerun; `continue` keeps the booked path. `BacktestResult.bankruptcy`
+  (`Bankruptcy`) and the disclosure `bankrupt` in both modes; `evaluation.ruin_level` flags a fall below the
+  running peak (`BacktestResult.ruin`, `Ruin`, disclosure `ruin_level_reached`). Module `quant_lab.backtest.ruin`
+  (`bankruptcy_row`, `ruin_row`, `floor_equity`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:
@@ -284,6 +290,9 @@ written against the development tree:
   refuses a ledger with entries that carry a variant hash: do not share a ledger between versions.
 - A sheet without `family` is now counted in its sheet id's family, not the whole ledger
   (`search.FAMILY_DEFAULT`).
+- A run whose attribution equity reaches zero now has a floored equity frame by default (`on_bankrupt: stop`):
+  its `equity.parquet`, the returns the ledger stores and every figure read from them stop at the bankruptcy
+  session. `on_bankrupt: continue` gives the earlier frame.
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
 

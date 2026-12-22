@@ -591,3 +591,69 @@ def test_one_blas_thread_gives_the_limit_back_after_an_error():
     with pytest.raises(RuntimeError), one_blas_thread():
         raise RuntimeError("x")
     assert _blas_counts() == before
+
+
+# --- bankruptcy and the ruin flag ---------------------------------------------------------------------------
+
+
+def test_engine_floors():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    assert r.bankruptcy.row == 30 and r.bankruptcy.mode == "stop" and r.bankruptcy.raw_final_attribution < 0
+    assert r.bankruptcy.session == r.equity["session"].iloc[30]
+    assert (r.equity["attribution"].iloc[30:] == 0).all() and r.equity["attribution_return"].iloc[30] == -1.0
+    assert (r.equity["attribution_return"].iloc[31:] == 0).all()
+    assert (r.equity["booking"].iloc[30:] < 0).all()  # the booking curve keeps its booked values
+    d = {x.code: x for x in r.disclosures}["bankrupt"]
+    assert r.equity["session"].iloc[30].isoformat() in d.message and r.ruin is None
+
+
+def test_continue_keeps_the_values():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(on_bankrupt="continue").run()
+    assert r.equity["attribution"].iloc[30] < 0 and r.bankruptcy.mode == "continue"
+    assert "bankrupt" in codes(r.disclosures)
+    stop = levered_crash_world().run()
+    pd_equal = r.equity.drop(columns=["attribution", "attribution_return"]).equals(
+        stop.equity.drop(columns=["attribution", "attribution_return"])
+    )
+    assert pd_equal and r.equity.iloc[:30].equals(stop.equity.iloc[:30])
+
+
+def test_no_crash_no_bankruptcy():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(crash_row=None).run()
+    assert r.bankruptcy is None and r.ruin is None
+    assert not {"bankrupt", "ruin_level_reached"} & set(codes(r.disclosures))
+
+
+def test_gross_returns_zero_after_bankruptcy():
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.nulls import gross_returns
+
+    g = gross_returns(levered_crash_world().run())
+    assert (g[31:] == 0).all() and np.isfinite(g).all()
+
+
+def test_replay_floors_like_the_run():  # an identity replay through the prepared run: the same floored frame
+    import pandas as pd
+
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    again = run_backtest(r.result_inputs["sheet"], r.result_inputs["catalog"], options=RunOptions(
+        replay=r.predictions, prepared=r.prepared, ledger=False, lookahead=False, statistic=False))  # fmt: skip
+    pd.testing.assert_frame_equal(again.equity, r.equity)
+    assert again.bankruptcy == r.bankruptcy
+
+
+def test_ruin_flag_alone():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9).run()
+    assert r.ruin is not None and r.bankruptcy is None and r.ruin.row == 30 and r.ruin.level == 0.9
+    assert r.ruin.drawdown < -0.9 and "ruin_level_reached" in codes(r.disclosures)
+    assert levered_crash_world(gross=1.0, crash=-0.95).run().ruin is None  # off by default

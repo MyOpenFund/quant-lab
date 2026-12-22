@@ -404,7 +404,8 @@ def gross_returns(res: BacktestResult) -> np.ndarray:
     """Per session of ``res.equity``: the attribution return plus that session's trading costs over the previous
     attribution equity [OURS: the net path's gross return, not a zero-cost rerun; sizing differs by
     the costs' path dependence]. Costs of a session without an equity row join the last row, as the equity frame
-    places late entries."""
+    places late entries. After a bankruptcy floored under ``on_bankrupt: stop`` (``res.bankruptcy``) the gross
+    return is 0, as the floored attribution return is: the book holds nothing to earn on."""
     eq = res.equity
     n = len(eq)
     if not n:
@@ -418,7 +419,11 @@ def gross_returns(res: BacktestResult) -> np.ndarray:
     initial = float(res.result_inputs["initial_equity"])
     prev = np.concatenate([[initial], lv[:-1]])
     with np.errstate(divide="ignore", invalid="ignore"):
-        return eq["attribution_return"].to_numpy(dtype=float) + cost / prev
+        g = eq["attribution_return"].to_numpy(dtype=float) + cost / prev
+    bk = getattr(res, "bankruptcy", None)
+    if bk is not None and bk.mode == "stop":
+        g[bk.row + 1 :] = 0.0
+    return g
 
 
 def _gross_view(res: BacktestResult) -> BacktestResult:

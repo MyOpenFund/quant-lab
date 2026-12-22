@@ -143,6 +143,29 @@ metrics and inference use it. Both end at the same equity at `period.as_of` (up 
 reports their gap). The first-release gap ([the result](#the-result-and-the-run-directory)) shows how much revisions
 moved the attribution curve.
 
+### Bankruptcy
+
+The **bankruptcy session** `b` is the first row of the equity frame whose attribution equity is at or below zero
+(`ruin.bankruptcy_row`). `evaluation.on_bankrupt` says what happens there:
+
+- `stop` (the default): the engine floors the frame where it builds it (`ruin.floor_equity`), so every rerun (null
+  draws, baselines, look-ahead and dry-run reruns) is floored on its own path: from `b` the attribution equity is
+  0, its return is -1 at `b` (the fall to zero, also when the equity lands exactly on zero) and 0 after, and the
+  null's gross return (`nulls.gross_returns`) is 0 after `b`. The booking curve, the cash returns, the exposures,
+  the journal and the decision lines keep their booked values (the book's own accounts do not change), so the gap
+  between the two curves at `period.as_of` is the raw loss beyond zero;
+- `continue`: the frame keeps the booked path (returns off a negative equity keep their formula).
+
+Both modes record `BacktestResult.bankruptcy` (`row`, `session`, `mode`, the raw final and minimum attribution
+equity) and disclose `bankrupt` ("bankrupt: the capital fell to zero on <date>; raw final attribution equity
+<x>"). The booking side is unchanged: a decision whose booking equity is at or below zero still sends the book to
+cash (`equity_depleted`).
+
+`evaluation.ruin_level` (0, off; in [0, 1)) flags the first session whose attribution equity is at or below
+`(1 - ruin_level)` times its running peak, the peak starting at the initial equity (`ruin.ruin_row`):
+`BacktestResult.ruin` (`row`, `session`, `drawdown`, `level`) and the disclosure `ruin_level_reached`. A flag
+only: nothing is floored.
+
 ## Fills
 
 The executor `next_close` (`execution.fill`) applies the fill rule: an order placed at `t_d` fills at the
@@ -1528,7 +1551,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | time-shift offsets | every offset in [g, T_d − g]; fewer than 20 independent shifts (⌊T_d / g⌋), fewer than 20 offsets, or fewer than 20 offsets with a finite t give `not_enough_data` | `nulls.shift_offsets`, `nulls.TIME_SHIFT_MIN_INDEPENDENT` | spec |
 | time-shift span | T_d counts the decisions from the first finite score to the last; decisions outside keep their real predictions | `nulls.shift_predictions` | [OURS] |
 | time-shift p | the enumeration's (1 + #{at least as extreme}) / (1 + offsets), no Monte Carlo SE | `nulls.run_null` | spec |
-| gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun) | `nulls.gross_returns` | [OURS] |
+| gross under the null | net attribution return plus the session's costs over the previous attribution equity (not a zero-cost rerun); 0 after a bankruptcy under `on_bankrupt: stop` | `nulls.gross_returns` | [OURS] |
 | signal-link null batches | 50 draws computed together; a draw's value does not depend on its batch | `nulls.IC_BATCH` | [OURS] (speed) |
 | random-text leg | applies when `ModelInfo.inputs` include `documents` or `vectors`; draw b reads `random_text_lookups(seed, b)` with the vector source's dimension and the unigram pool of the model's text sources at `period.as_of`, under the variant `random-text:<b>`, a fresh cache, the real run's booking | `nulls.needs_random_text`, `nulls.RANDOM_TEXT_INPUTS`, `nulls.random_text_inputs`, `stats.unigram_pool` | the specification (the pool's sources from the model parameters [OURS]) |
 | combined null p | the larger of the relabelling (or shift) p and the random-text p; a leg not run is left out | `nulls.combined_null_p` | [OURS] (the specification names one null p) |
