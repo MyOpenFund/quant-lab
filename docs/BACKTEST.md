@@ -1461,7 +1461,8 @@ format is unchanged.
 
 `quant-lab backtest report RUN_DIR` (`quant_lab.report.render_backtest_report`, `write_backtest_report`) writes a
 readable report of one completed run, in Markdown and as one self-contained HTML page (inline CSS and SVG, no
-script, no external asset, every string from the run escaped), from the run directory alone. It prints the
+script, no external asset, every string from the run HTML-escaped; in the Markdown, stored text is kept to one line
+and a `<` that could open a tag is escaped), from the run directory alone. It prints the
 fields the run wrote and adds no statistic; it gives no verdict and compares no value with the rule's level.
 
 - **What it reads.** `status.json` through `jobs.require_completed` (`[run_not_completed]`, `[bad_status]`; a
@@ -1498,7 +1499,8 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
   judges, cannot judge, does not judge); bankruptcy and ruin; disclosures and warnings verbatim; run facts.
 - **Numbers** have 4 significant digits (`SIG_DIGITS` [OURS]); fractions of capital and annual returns are
   percentages with 2 decimals (`PCT_DECIMALS` [OURS]).
-- **Files.** `backtest-report-<run id's first 12 characters>.md` and `.html` (`backtest_report_name`;
+- **Files.** `backtest-report-<run id's first 12 characters>.md` and `.html` (`backtest_report_name`, letters,
+  digits, `-` and `_` only;
   `RUN_ID_CHARS` [OURS]), into the run directory or `--out DIR`, each written atomically. They are not `RUN_FILES`:
   a rerun into the directory neither binds nor removes them, and the earlier report stays under its own run id.
 

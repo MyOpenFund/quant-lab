@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,7 +64,10 @@ def _num(x: Any) -> float | None:
     """A finite float, else ``None`` (a bool is not a number here)."""
     if isinstance(x, bool) or not isinstance(x, int | float):
         return None
-    x = float(x)
+    try:
+        x = float(x)
+    except OverflowError:  # a JSON integer beyond a float
+        return None
     return x if math.isfinite(x) else None
 
 
@@ -225,7 +229,7 @@ def _load_run_dir(run_dir: str | Path) -> _RunDir:
 
     d = Path(run_dir)
     if not d.is_dir():
-        raise QuantLabError("bad_result", f"{d.name!r} is not a directory")
+        raise QuantLabError("bad_result", f"{d.resolve().name!r} is not a directory")
     require_completed(d)
     result, sha = _load_result(d)
     missing: dict[str, str] = {}
@@ -435,6 +439,14 @@ def _reason(code: str) -> str:
     return f"{text} (`{code}`)" if text else f"`{code}`"
 
 
+def _sheet_title(r: dict) -> str:
+    for path in ("sheet.label", "sheet.id"):
+        v = _get(r, path)
+        if isinstance(v, str) and v.strip():
+            return v
+    return "backtest run"
+
+
 class _Sections:
     def __init__(self, rd: _RunDir):
         self.rd, self.r = rd, rd.result
@@ -451,8 +463,7 @@ class _Sections:
     # 1
     def header(self) -> None:
         r = self.r
-        title = _s(_get(r, "sheet.label") or _get(r, "sheet.id") or "backtest run")
-        self.add(Heading(1, f"Backtest report: {title}"))
+        self.add(Heading(1, f"Backtest report: {_sheet_title(r)}"))
         q = _get(r, "sheet.question")
         if isinstance(q, str):
             self.add(Para(f"Question: {q}"))
@@ -500,8 +511,9 @@ class _Sections:
         corr = _get(r, "decision.correction")
         leg = _get(r, "decision.analytic_leg")
         codes = set(_codes(_get(r, "disclosures"))) | set(_codes(_get(r, "decision.disclosures")))
+        name = "probabilistic" if _get(r, "search.dsr.label") == "psr" else "deflated"
+        judges = isinstance(_get(r, "net_leg.judged"), Mapping)
         if corr == "dsr":
-            name = "probabilistic" if _get(r, "search.dsr.label") == "psr" else "deflated"
             route = f"1 − the {name} Sharpe ratio ({name[0].upper()}SR {fmt_num(_get(r, 'decision.dsr'))})"
         elif corr == "sidak":
             if leg == "net_leg":
@@ -513,14 +525,18 @@ class _Sections:
                 n_eff = _get(r, "search.dsr.n_eff", _get(r, "search.trials.n_eff"))
                 route = f"Šidák over N_eff {fmt_num(n_eff)}"
             dsr = _get(r, "decision.dsr", _get(r, "search.dsr.dsr"))
-            if _num(dsr) is not None:
-                route += f"; the deflated Sharpe ratio {fmt_num(dsr)} is shown as an indication"
+            if (
+                leg != "net_leg" and _num(dsr) is not None
+            ):  # the DSR is the registered leg's, never the net leg's
+                route += f"; the {name} Sharpe ratio {fmt_num(dsr)} is shown as an indication"
         elif corr == "none":
             route = "no correction"
         else:
             route = f"`{_s(corr)}`"
-        if leg == "net_leg":
+        if leg == "net_leg" and judges:
             route += "; judged against the matched book (the net leg)"
+        elif leg == "net_leg":
+            route += "; the net leg is the analytic leg and cannot judge: no corrected p"
         elif isinstance(leg, str) and leg != "registered":
             route += f"; analytic leg `{leg}`"
         return route
@@ -531,19 +547,20 @@ class _Sections:
         if not isinstance(dec, Mapping):
             return self.absent("decision", "The decision")
         self.add(Heading(2, "The decision"))
-        self.add(
-            Para(f"Rule: {_s(dec.get('rule'))}. The run states the rule's two components below; it gives no "
-                 "verdict.")
-        )  # fmt: skip
+        verdict = dec.get("verdict")
+        tail = "" if isinstance(verdict, str) else "; it gives no verdict"
+        self.add(Para(f"Rule: {_s(dec.get('rule'))}. The run states the rule's two components below{tail}."))
         items = [
             f"corrected analytic p {fmt_num(dec.get('analytic_p_corrected'))}, by {self._route()}",
             (
                 f"null p {fmt_num(dec.get('null_p'))} (the largest p of the null legs run, each on the statistic it "
                 "compares, below)"
             ),
-            f"attainable: {_s(dec.get('attainable'))}",
+            (
+                f"the run can be judged by the rule (attainable): {_s(dec.get('attainable'))}; this says the data can "
+                "answer, not that the rule is met"
+            ),
         ]
-        verdict = dec.get("verdict")
         items.append(
             f"verdict: {verdict}" if isinstance(verdict, str) else f"no verdict: {_s(dec.get('reason'))}"
         )
@@ -555,7 +572,10 @@ class _Sections:
             self.add(Para("Why the data cannot answer:"), Bullets([_reason(c) for c in reasons]))
         notes = _codes(dec.get("disclosures"))
         if notes:
-            self.add(Para("The decision's disclosures:"), Bullets([_reason(c) for c in notes]))
+            lead = "The decision's disclosures" + (
+                " (they bear on attainable):" if dec.get("attainable") is False else ":"
+            )
+            self.add(Para(lead), Bullets([_reason(c) for c in notes]))
         self.nulls()
         self.add(Para(STORED_CAVEAT))
 
@@ -573,9 +593,9 @@ class _Sections:
                 items.append(f"{k}: not run")
                 continue
             on = leg.get("compared_on")
-            on_text = COMPARED_ON_TEXT.get(on, _s(on)) if on is not None else NA
+            on_text = COMPARED_ON_TEXT.get(on, on) if isinstance(on, str) else _s(on)
             text = f"{k} ({_s(leg.get('kind'))}, {_s(leg.get('status'))}): p {fmt_num(leg.get('p'))} compared on {on_text}"
-            if "p_net" in leg:
+            if on == "gross" or _num(leg.get("p_net")) is not None:
                 text += f"; net p {fmt_num(leg.get('p_net'))}"
             text += f"; {_s(leg.get('n_used'))} usable draws of {_s(leg.get('draws'))}"
             items.append(text)
@@ -646,8 +666,9 @@ class _Sections:
                 rows.append([COMPARISON_TEXT.get(k, k), fmt_num(c.get("estimate")), fmt_num(c.get("t")),
                              fmt_num(c.get("p_one_sided")), _s(c.get("n")), _s(c.get("exposure")), _s(note)])  # fmt: skip
             self.add(
-                Para("The strategy against each reference: the mean return per session over it, uncorrected, "
-                     "against 0 in the hypothesis' direction (indications; the decision above is the test's)."),
+                Para("The strategy against each reference, as stored: the estimate per session (the mean return over "
+                     "the reference; alpha for the alpha row), uncorrected, against 0 in the stored direction "
+                     f"({_s(_get(comp, 'cash.direction'))}); indications, the decision above is the test's."),
                 Table(["against", "estimate per session", "t", "one-sided p", "n", "exposure", "note"], rows),
             )  # fmt: skip
         else:
@@ -681,6 +702,11 @@ class _Sections:
         self.add(Heading(2, "Costs"))
         if isinstance(c.get("text"), str):
             self.add(Para(c["text"] + "."))
+        loses = c.get("loses_before_costs") is True
+
+        def be(x: Any) -> str:
+            return "none (loses to cash before costs)" if loses else fmt_num(x)
+
         declared = c.get("declared_bp")
         declared_text = (
             ", ".join(f"{k} {fmt_num(v)} bp" for k, v in declared.items())
@@ -691,8 +717,8 @@ class _Sections:
             Table(
                 ["", ""],
                 [
-                    ["break-even cost, bp of the traded value", fmt_num(c.get("break_even_bp"))],
-                    ["break-even multiple of the declared costs", fmt_num(c.get("break_even_multiple"))],
+                    ["break-even cost, bp of the traded value", be(c.get("break_even_bp"))],
+                    ["break-even multiple of the declared costs", be(c.get("break_even_multiple"))],
                     ["declared costs", declared_text or "none"],
                     ["loses to cash before costs", _s(c.get("loses_before_costs"))],
                 ],
@@ -708,13 +734,13 @@ class _Sections:
             self.add(
                 Para("The mean excess over cash at multiples of the declared costs (first order: the sizing does "
                      "not follow the scaled costs):"),
-                Table(["costs", "mean per session", "a year", "t", "one-sided p"], rows),
+                Table(["costs", "mean per session", "a year (mean × 252, not compounded)", "t", "one-sided p"], rows),
             )  # fmt: skip
         m = _get(self.r, "metrics")
         if isinstance(m, Mapping):
             self.add(
                 Para("Cash legs over the initial equity:"),
-                Table(["costs", "financing", "borrow", "interest"],
+                Table(["costs paid", "financing paid", "borrow paid", "interest earned"],
                       [[fmt_pct(m.get(k)) for k in ("costs", "financing", "borrow", "interest")]]),
             )  # fmt: skip
 
@@ -725,7 +751,7 @@ class _Sections:
         self.add(Heading(2, "Exposure and the net leg"))
         if isinstance(e, Mapping):
             self.add(
-                Table(["exposure", "value"], [[str(k), _s(v)] for k, v in e.items() if not isinstance(v, Mapping | list)])
+                Table(["exposure (field as stored)", "value"], [[str(k), _s(v)] for k, v in e.items() if not isinstance(v, Mapping | list)])
             )  # fmt: skip
         else:
             self.missing.setdefault("exposure", NOT_REPORTED)
@@ -734,7 +760,12 @@ class _Sections:
             self.missing.setdefault("net_leg", NOT_REPORTED)
             self.add(Para(f"Net leg: {NOT_REPORTED}."))
             return
-        gap, thr, against = fmt_num(nl.get("gap")), fmt_num(nl.get("threshold")), _s(nl.get("against"))
+        g = _num(nl.get("gap"))
+        gap, thr, against = (
+            fmt_num(None if g is None else abs(g)),
+            fmt_num(nl.get("threshold")),
+            _s(nl.get("against")),
+        )
         judged = nl.get("judged")
         if isinstance(judged, Mapping):
             text = (f"The net leg judges: |gap| {gap} beyond the threshold {thr}, against {against}: t "
@@ -830,18 +861,24 @@ def curve_points(c: _Curves) -> list[tuple[str, float, float | None, float]]:
 
 
 def _md_cell(x: str) -> str:
-    return x.replace("|", "\\|").replace("\n", " ")
+    return _md_text(x).replace("|", "\\|")
+
+
+def _md_text(x: str) -> str:
+    """One line of Markdown prose: newlines collapsed (a stored string cannot open a heading, a list or a block)
+    and a ``<`` that could open a tag escaped (no raw HTML; ``p < 0.05`` stays as written)."""
+    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join(x.split()))
 
 
 def to_markdown(blocks: list[Any]) -> str:
     out: list[str] = []
     for b in blocks:
         if isinstance(b, Heading):
-            out.append(f"{'#' * b.level} {b.text}")
+            out.append(f"{'#' * b.level} {_md_text(b.text)}")
         elif isinstance(b, Para):
-            out.append(b.text)
+            out.append(_md_text(b.text))
         elif isinstance(b, Bullets):
-            out.append("\n".join(f"- {x}" for x in b.items))
+            out.append("\n".join(f"- {_md_text(x)}" for x in b.items))
         elif isinstance(b, Table):
             head = [_md_cell(h) for h in b.header]
             lines = ["| " + " | ".join(head) + " |", "|" + "|".join("---" for _ in head) + "|"]
@@ -921,7 +958,7 @@ def svg_chart(c: _Curves, width: int = 720, height: int = 320) -> str:
     for i in range(1, n):
         if c.sessions[i][:4] != c.sessions[i - 1][:4]:
             out.append(
-                f'<text x="{x(i):.1f}" y="{height - 8}" text-anchor="middle">{c.sessions[i][:4]}</text>'
+                f'<text x="{x(i):.1f}" y="{height - 8}" text-anchor="middle">{html_escape(c.sessions[i][:4])}</text>'
             )
     if c.bankrupt_row is not None:
         bx = x(c.bankrupt_row)
@@ -942,7 +979,9 @@ def svg_chart(c: _Curves, width: int = 720, height: int = 320) -> str:
     for yy, label, val in ends:  # direct labels at the right edge, nudged apart
         yy = max(yy, prev + 14)
         prev = yy
-        out.append(f'<text class="label" x="{left + w + 6}" y="{yy + 4:.1f}">{label} {val}</text>')
+        out.append(
+            f'<text class="label" x="{left + w + 6}" y="{yy + 4:.1f}">{html_escape(label)} {val}</text>'
+        )
     out.append("</svg>")
     return "\n".join(out)
 
@@ -995,12 +1034,13 @@ def backtest_report_name(run_id: str | None, fmt: str) -> str:
     """``backtest-report-<run id's first 12 characters>.<md|html>``; ``backtest-report.<ext>`` without a run id."""
     if fmt not in FORMATS:
         raise QuantLabError("bad_option", f"report format {fmt!r}: one of {list(FORMATS)}")
-    tag = f"-{run_id[:RUN_ID_CHARS]}" if isinstance(run_id, str) and run_id else ""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", run_id)[:RUN_ID_CHARS] if isinstance(run_id, str) else ""
+    tag = f"-{safe}" if safe.strip("-_") else ""
     return f"{REPORT_STEM}{tag}.{fmt}"
 
 
 def _title(rd: _RunDir) -> str:
-    return f"Backtest report: {_s(_get(rd.result, 'sheet.label') or _get(rd.result, 'sheet.id'))}"
+    return f"Backtest report: {_sheet_title(rd.result)}"
 
 
 def _render(rd: _RunDir, fmt: str) -> tuple[str, dict[str, str]]:
@@ -1043,6 +1083,10 @@ def _write(run_dir: str | Path, out_dir: str | Path | None, formats) -> tuple[_R
     for fmt in formats:
         text, missing = _render(rd, fmt)
         p = out / backtest_report_name(_get(rd.result, "run_id"), fmt)
+        if p.parent != out or p.is_dir():
+            raise QuantLabError(
+                "bad_option", f"the report's file name {p.name!r} is not a file in the output directory"
+            )
         _write_atomic(p, text)
         paths.append(p)
     return rd, paths, missing

@@ -370,7 +370,8 @@ def test_no_baseline_is_said(crash):
     assert "no baseline reported" in md.lower()
 
 
-_LEAVES = st.one_of(st.none(), st.just("text"), st.just([1, 2]), st.just({"x": 1}), st.just(float("nan")))
+_LEAVES = st.one_of(st.none(), st.just("text"), st.just([1, 2]), st.just({"x": 1}), st.just(float("nan")),
+                   st.just(10**400), st.just(["gross"]), st.just(True))  # fmt: skip
 
 
 @settings(max_examples=50, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -613,3 +614,116 @@ def test_continue_mode_gross_matches_the_engine_up_to_the_bankruptcy(crash_conti
     g = gross_returns(res)[:31]
     prev = np.concatenate([[1.0], c.gross[:30]])
     np.testing.assert_allclose(c.gross[:31] / prev - 1.0, g, rtol=1e-10, atol=1e-13)
+
+
+# --- final review fixes -------------------------------------------------------------------------------------
+
+
+def test_the_net_leg_route_shows_no_registered_sharpe(long_book):
+    md, _ = _report(long_book[0])
+    line = next(x for x in md.splitlines() if x.startswith("- corrected analytic p"))
+    assert "Sharpe" not in line and "the net leg" in line
+
+
+def test_the_sidak_route_names_the_indication_from_its_label(costly, tmp_path):
+    def sidak(r):
+        r["decision"]["correction"] = "sidak"
+        r["decision"]["dsr"] = None  # 2b-4 may keep it in search only
+
+    md, _ = _report(_variant(costly[0], tmp_path, sidak))
+    assert "the probabilistic Sharpe ratio" in md and "deflated" not in md.split("## Equity")[0]
+
+
+def test_a_clamped_net_leg_is_not_said_to_judge(costly, tmp_path):
+    def clamp(r):
+        r["decision"].update(analytic_leg="net_leg", correction="sidak", analytic_p_corrected=None)
+        r["net_leg"].update(judged=None, clamped=True, gap=12.0, n_trials=3)
+
+    md, _ = _report(_variant(costly[0], tmp_path, clamp))
+    line = next(x for x in md.splitlines() if x.startswith("- corrected analytic p"))
+    assert "cannot judge" in line and "judged against" not in line
+
+
+def test_the_gap_is_printed_as_its_absolute_value(costly, tmp_path):
+    def short(r):
+        r["net_leg"].update(gap=-0.9, judged=None)
+
+    md, _ = _report(_variant(costly[0], tmp_path, short))
+    assert (
+        "|gap| 0.9" in md
+        and "-0.9" not in md.split("## Exposure")[1].split("## Bankruptcy")[0].split("|gap|")[1]
+    )
+
+
+def test_hostile_sessions_are_escaped_in_the_svg(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    eq = pd.read_parquet(d / "equity.parquet")
+    eq["session"] = eq["session"].astype(str)
+    eq.loc[300, "session"] = "<!--x"
+    eq.to_parquet(d / "equity.parquet")
+    _rebind_equity(d)
+    page = rb.render_backtest_report(d, fmt="html")
+    assert "<!--" not in page and "&lt;!--" in page
+
+
+def test_the_run_id_cannot_steer_the_file_name(costly, tmp_path):
+    assert rb.backtest_report_name("/../../esc/x", "md") == "backtest-report-escx.md"
+    assert rb.backtest_report_name("../..", "html") == "backtest-report.html"
+    d = _copy(costly[0], tmp_path)
+    _edit_result(d, lambda r: r.update(run_id="/../../esc/x"))
+    (d / "backtest-report-").mkdir()
+    paths = rb.write_backtest_report(d)
+    assert all(p.parent == d for p in paths)
+
+
+def test_unhashable_and_huge_values_render(costly, tmp_path):
+    def odd(r):
+        r["nulls"]["main"]["compared_on"] = ["gross"]
+        r["decision"]["null_p"] = 10**400
+        r["metrics"]["cagr"] = -(10**400)
+
+    md, _ = _report(_variant(costly[0], tmp_path, odd))
+    assert "n/a" in md
+
+
+def test_attainable_is_explained_and_tied_to_its_disclosures(long_book):
+    md, _ = _report(long_book[0])
+    assert "the data can answer, not that the rule is met" in md
+    assert "no null draws were run" in md
+
+
+def test_markdown_user_text_cannot_open_blocks(costly, tmp_path):
+    d = _variant(
+        costly[0],
+        tmp_path,
+        lambda r: r["sheet"].update(label="x\n\n# Injected\n\n<script>", question="q\n- y"),
+    )
+    md = rb.render_backtest_report(d, fmt="md")
+    assert "\n# Injected" not in md and "<script>" not in md and "\n- y" not in md
+
+
+def test_a_stored_verdict_is_printed_without_the_no_verdict_sentence(costly, tmp_path):
+    md, _ = _report(_variant(costly[0], tmp_path, lambda r: r["decision"].update(verdict="reject")))
+    assert "verdict: reject" in md and "gives no verdict" not in md
+
+
+def test_a_signal_leg_prints_no_net_p(costly, tmp_path):
+    md, _ = _report(
+        _variant(costly[0], tmp_path, lambda r: r["nulls"]["main"].update(compared_on="signal", p_net=None))
+    )
+    line = next(x for x in md.splitlines() if x.startswith("- main"))
+    assert "net p" not in line
+
+
+def test_a_loss_before_costs_has_no_break_even(crash):
+    md, _ = _report(crash[0])
+    assert "none (loses to cash before costs)" in md and "not compounded" in md
+
+
+def test_the_command_names_the_current_directory(costly, tmp_path, capsys, monkeypatch):
+    from quant_lab.cli import main
+
+    d = _copy(costly[0], tmp_path)
+    monkeypatch.chdir(d)
+    assert main(["backtest", "report", ".", "--format", "md"]) == 0
+    assert json.loads(capsys.readouterr().out)["run_dir"] == "run"

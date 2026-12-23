@@ -864,7 +864,7 @@ def _backtest_report(args: argparse.Namespace) -> int:
     rd, paths, missing = _write(args.dir, args.out, formats)
     _print_json(
         {
-            "run_dir": rd.path.name,
+            "run_dir": rd.path.resolve().name,
             "files": [p.name for p in paths],
             "run_id": rd.result.get("run_id"),
             "result_sha256": rd.result_sha256,
