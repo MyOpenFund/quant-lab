@@ -496,6 +496,9 @@ with a cold cache.
     (`segment_deltas`), delisting, reversals and `repricing` (a journal written before that leg reads it as 0);
   - `repriced` (omitted when empty, so an older journal hashes as written): the fills re-priced at a corrected
     print, `{entity, session, d_value, d_cost}`, the value and cost differences the `repricing` leg paid;
+  - `levels` (omitted when empty): the level changes booked without a growth in the interval (a correction, a
+    rescale), per entity `[[n, ratio], ...]` with `n` the entity's growths booked before it, so a carried order's
+    value is grown to its fill through them;
   - `positions {entity: {start, steps, end}}` for every position held at the start or the end of the interval
     or with a step (a name only marked, never held, is in `growths` alone), with steps applied in order:
     `["g", R]` multiplies by a mark's growth, `["t", tau]` adds a trade value, `["c", x]` adds a
