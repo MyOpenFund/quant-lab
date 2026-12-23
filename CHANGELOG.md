@@ -375,7 +375,9 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `costs.session_cost_terms`; the check with data gains `repricing_rederived` (both ways). `OlderCorrection` gains
   `ratio`, `carried_to` and `after`; a correction's ratio is the level's (a dividend booked in the corrected
   session's growth does not scale), and through such a dividend the level from the next mark on is rescaled by
-  `after`. A corrected resume print moves its reversal. A delisted holding's fill at its corrected stale mark is re-priced too, and its exit-return change goes
+  `after`. A corrected resume print moves its reversal. `late_dividend_through_bad_print` discloses a late
+  action's cash grown through a print corrected later (not redone); a rescale that leaves a flow unattributed is
+  `[ledger_rescale]`. A delisted holding's fill at its corrected stale mark is re-priced too, and its exit-return change goes
   to the delisting session. The registered statistic's booked returns place an older correction on its session.
   `repricing_large` and `benchmark_fills_repriced` are disclosed.
 

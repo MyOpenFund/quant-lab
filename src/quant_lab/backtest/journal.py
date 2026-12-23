@@ -1046,6 +1046,11 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     h *= q
                 elif d == m:  # the exit mark corrected after the resume: exit and reversal offset
                     v_exit *= q
+                    if after != 1.0:  # through a booked dividend the resume's growth moves: the reversal too
+                        amount = h * (after - 1.0)
+                        reversal_leg += amount
+                        terms.append(amount)
+                        h *= after
                 elif d < m and after != 1.0 and nxt is not None and nxt <= m:
                     a = v_exit * (after - 1.0) * (1.0 + xr)
                     b = (after - 1.0) * (h - v_exit * (1.0 + xr))
@@ -1091,8 +1096,11 @@ def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: 
         f[2] = f[2] / f[1] if f[1] else 0.0
     starts = [x.t_d for x in lines]
     want: dict[int, dict[tuple[str, date], list]] = {}
-    for e in sorted({e for e, _ in fills}):
-        sessions = sorted(t for x, t in fills if x == e)
+    by_entity: dict[str, list[date]] = {}
+    for e, t in fills:
+        by_entity.setdefault(e, []).append(t)
+    for e in sorted(by_entity):
+        sessions = sorted(by_entity[e])
         for k, d, _, _, q, after, nxt in ref.all_corrections(e):
             if k > root:
                 continue

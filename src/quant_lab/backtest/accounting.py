@@ -84,6 +84,9 @@ CLOSE_DUST_REL = 1e-12
 # the decisions in between sized on the uncorrected equity and the cash carried financing on the phantom cash,
 # neither undone]
 REPRICING_LARGE_SHARE = 0.01
+# a rescale's flows not attributed to a session must stay below RESCALE_DUST_REL of the flows' scale, or the
+# rescale missed a flow [OURS: float dust of a few operations is about 1e-15 relative]
+RESCALE_DUST_REL = 1e-9
 
 LEGS = ("interest", "financing", "borrow", "costs", "segment_deltas", "delisting", "reversals", "repricing")
 
@@ -252,6 +255,10 @@ class Ledger:
         # each delisting: [exit mark, delisting session, exit value, exit return, resume session, held value at
         # the resume], the last two None while it is provisional; re-pricing scales them
         self._exits: dict[str, list[list]] = defaultdict(list)
+        self._late_booked: set[str] = set()  # entities with a booked late entry
+        self._late_spans: dict[str, list[list]] = defaultdict(
+            list
+        )  # [b, c, counted] of late actions grown b to c
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
         self.counters: dict[str, int] = defaultdict(int)
@@ -545,6 +552,10 @@ class Ledger:
             self._pnl(grown * xr, rec[1])  # the exit return's share, at the delisting
             self._L[i] *= ev.ratio
             self._set_level(i, ev.session)
+            self._correct_resume(
+                e, ev.session, ev.ratio
+            )  # the stale mark may be an earlier delisting's resume
+            self._late_through(e, ev.session)
             return
         r = ev.ratio
         new = start * r
@@ -559,6 +570,15 @@ class Ledger:
         self._op("c", i, start, new - start)
         self._pnl(new - start - d - dc, ev.session)
         self._correct_resume(e, ev.session, r)
+        self._late_through(e, ev.session)
+
+    def _late_through(self, e: str, s: date) -> None:
+        """Count a late action whose cash and level adjustment read the print of ``s`` (from its segment's start to
+        the mark it was grown to), now corrected: they are not redone (``late_dividend_through_bad_print``)."""
+        for span in self._late_spans.get(e, ()):
+            if not span[2] and span[0] <= s <= span[1]:
+                span[2] = True
+                self.counters["late_dividend_through_bad_print"] += 1
 
     def _correct_resume(self, e: str, s: date, r: float) -> None:
         """A corrected print of a session where a delisted holding's prices resumed: the reversal booked there
@@ -622,6 +642,7 @@ class Ledger:
         if va:
             self._v_after[row, i] = va * r
         self._correct_resume(e, s, r)
+        self._late_through(e, s)
         if ev.after != 1.0:
             self._rescale(e, i, s, to, ev.after)
 
@@ -637,15 +658,28 @@ class Ledger:
         lev, va = self._levels[:rows, i], self._v_after[:rows, i]
         seq = sorted((days[j], j) for j in np.flatnonzero(~np.isnan(lev) & (days >= np.datetime64(s, "D"))))
         att: dict[date, float] = defaultdict(float)
+        mag = abs(
+            start
+        )  # the magnitudes the flows are computed from: float dust scales with them, not with k - 1
         for (_, jp), (d, j) in itertools.pairwise(seq):
             held = 0.0 if np.isnan(va[jp]) else float(va[jp])
             into = held * float(lev[j]) / float(lev[jp])
+            mag += abs(held) + abs(into)
             day = d.astype(date)
             att[day] += (k - 1.0) * (into if day == n else into - held)
         for t in [t for t in self._fills.get(e, {}) if t >= n]:
+            mag += self._fills[e][t][1]
             _, dc = self._reprice(e, t, k)
             att[t] -= dc
         for rec in self._exits.get(e, ()):
+            mag += abs(rec[2]) + abs(rec[5] or 0.0)
+            if rec[0] == s and rec[4] is not None:
+                # the exit mark is s, resumed at n: the reversal held the exit value through n's growth, which
+                # moves by k (its attribution is in the growth of n above)
+                amount = rec[5] * (k - 1.0)
+                rec[5] *= k
+                self.cash += amount
+                self._leg("reversals", amount)
             if rec[0] < n:
                 continue
             amount = rec[2] * (k - 1.0) * (1.0 + rec[3])
@@ -673,10 +707,35 @@ class Ledger:
             self._op("c", i, start, new - start)
         total = (new - start) + (self.cash - cash0)
         mark = self._mark[i]
-        att[mark] += total - math.fsum(att.values())  # float dust (and any flow the history does not hold)
+        dust = total - math.fsum(att.values())
+        scale = mag + abs(new) + abs(self.cash - cash0) + math.fsum(abs(x) for x in att.values())
+        # a late entry's growth is in the booked history (true levels) but its value sits in cash, not in the
+        # position: after one, the remainder is not dust (the history cannot tell them apart)
+        if abs(dust) > RESCALE_DUST_REL * scale and e in self._late_booked:
+            self.counters["late_dividend_through_bad_print"] += 1  # with the late entries left ungrown
+        elif abs(dust) > RESCALE_DUST_REL * scale:
+            raise QuantLabError(
+                "ledger_rescale",
+                f"{e!r}: a rescale from {n} by {k!r} leaves {dust!r} unattributed (scale {scale!r}): a ledger bug",
+            )
+        att[mark] += dust  # float dust only
         self._tally += total
         for day, x in att.items():
             self.attribution[day] += x
+
+    def values_since(self, e: str, s: date) -> tuple[np.ndarray, np.ndarray]:
+        """The booked values of ``e`` after its fills at each of its booked sessions from ``s`` up to before its
+        mark (``V_after``, 0 where flat), as ``(days, values)``."""
+        i = self._code.get(e)
+        if i is None:
+            return np.zeros(0, dtype="datetime64[D]"), np.zeros(0)
+        rows = len(self._row_of)
+        days = self._row_day[:rows]
+        sel = ~np.isnan(self._levels[:rows, i]) & (days >= np.datetime64(s, "D"))
+        sel &= days < self._mark_day[i]
+        order = np.argsort(days[sel], kind="stable")
+        va = self._v_after[:rows, i][sel][order]
+        return days[sel][order], np.where(np.isnan(va), 0.0, va)
 
     def value_after(self, e: str, s: date) -> float:
         """The booked value of ``e`` after its fills at ``s`` (``V_after(s)``), 0 where none is booked."""
@@ -719,6 +778,10 @@ class Ledger:
         self.cash += amount
         self._leg("segment_deltas", amount)
         self._pnl(amount, ev.session)
+        self._late_booked.add(e)
+        if ev.cause in ("late_action", "action_revision") and amount:
+            # sized on the segment's levels (a to b) and grown to c at the prints known now
+            self._late_spans[e].append([a, c, False])
 
     # --- trades, accrual, delisting ----------------------------------------------------------------------
 

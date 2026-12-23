@@ -956,3 +956,50 @@ def test_a_delisting_after_a_corrected_print_through_a_dividend(on):
                       stop=(on + timedelta(days=1), None))  # fmt: skip
     bad, truth = w.run(), truth_of(w).run()
     _same_attribution(bad, truth)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [("fill", 0.1), ("fill", 0.9), ("fill", 2.0), ("held", 0.5)],
+)
+def test_an_exit_mark_with_a_booked_dividend_corrected_after_the_resume(case):
+    """The exit mark holds a 2 % dividend; prices resume; the exit mark's print is corrected after the resume:
+    the reversal held the exit value through the resume's growth, which moves by ``after`` (0ad13e8: 1.1406
+    against 1.0422 for a fill at a print ten times too low). A print too high leaves only the financing spread on
+    the phantom cash between the fill and the correction."""
+    kind, share = case
+    if kind == "fill":
+        s, stop = _J(3), (_J(4), _J(16))
+        when = close_at(_J(17)) + H1
+    else:  # held from the January 2 decision into the January 9 exit mark
+        s, stop = _J(9), (_J(10), _J(22))
+        when = close_at(_J(23)) + H1
+    w = revised_world({s: [(share, None), (1.0, when)]}, div={s: 0.02}, stop=stop)
+    bad, truth = w.run(), truth_of(w).run()
+    if share > 1.0:
+        gap = bad.equity["attribution"].iloc[-1] - truth.equity["attribution"].iloc[-1]
+        fin = sum(r.cash_legs["financing"] for r in bad.intervals) - sum(
+            r.cash_legs["financing"] for r in truth.intervals
+        )
+        assert gap == pytest.approx(fin, rel=1e-9, abs=1e-15) and gap < 0.0
+    else:
+        _same_attribution(bad, truth)
+
+
+def test_the_first_release_curve_follows_a_rescale():
+    """After a rescale every booked value from the next mark on is recorded again: the first-release curve keeps
+    following the attribution (0ad13e8 drifted by 1.8e-3)."""
+    from quant_lab.backtest.result import first_release_curve
+
+    w = revised_world({_J(3): [(0.1, None), (1.0, close_at(_J(8)) + H1)]}, div={_J(3): 0.02}, cost_bp=0.0)
+    r = w.run()
+    np.testing.assert_allclose(first_release_curve(r), r.equity["attribution"].to_numpy(), rtol=0, atol=1e-12)
+
+
+def test_a_late_dividend_through_a_corrected_print_is_disclosed():
+    late = {_J(4): (0.02, close_at(_J(5)) + H1)}  # held since the January 3 fill, the January 4 print bad
+    bad = revised_world({_J(4): [(0.1, None), (1.0, close_at(_J(8)) + H1)]}, late_div=late).run()
+    assert bad.counters["late_dividend_through_bad_print"] == 1
+    assert "late_dividend_through_bad_print" in codes(bad.disclosures)
+    clean = revised_world(late_div=late).run()
+    assert "late_dividend_through_bad_print" not in codes(clean.disclosures)

@@ -441,6 +441,11 @@ SCENARIOS = {
     "dividend on s, s corrected, then the next mark": _DV + _BASE + [
         ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 51.0), ("t", 2, 1.0), ("p", 1, 101.0), ("p", 2, 102.0),
         ("p", 3, 103.0)],
+    "short, delisted, the resume print the stale mark of a second delisting, corrected while delisted": [
+        ("p", 0, 100.0), ("t", 0, -2.0), ("p", 1, 101.0), ("d", 4), ("p", 6, 52.0), ("t", 6, -1.0), ("d", 9),
+        ("p", 6, 104.0)],
+    "dividend on the exit mark, corrected after the resume": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 6, 104.0), ("p", 1, 101.0), ("p", 7, 105.0)],
     "late dividend known between the bad print and its correction": _BASE + [
         ("p", 1, 10.1), ("t", 1, 3.0), ("div", 1, 2.0), ("p", 1, 101.0), ("p", 2, 102.0)],
 }  # fmt: skip

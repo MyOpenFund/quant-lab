@@ -1102,6 +1102,8 @@ REVISED = {
                                                         "stop": (_J(4), _J(16))},
     "stale mark corrected after the resume": {"bad": {_J(3): [(0.1, None), (1.0, close_at(_J(17)) + H1)]},
                                                   "stop": (_J(4), _J(16))},
+    "dividend on the exit mark, corrected after the resume": {
+        "bad": {_J(3): [(0.1, None), (1.0, close_at(_J(17)) + H1)]}, "div": {_J(3): 0.02}, "stop": (_J(4), _J(16))},
     "dividend on s, corrected after the resume": {"bad": {_J(3): [(0.1, None), (1.0, close_at(_J(18)))]},
                                                       "div": {_J(3): 0.02}, "stop": (_J(5), _J(16))},
 }  # fmt: skip

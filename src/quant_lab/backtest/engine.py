@@ -718,7 +718,10 @@ def _run(
                     i = ledger.code(it.entity)
                     mark_values.append((np.array([it.session], dtype="datetime64[D]"), np.array([i], dtype=np.intp),
                                         np.array([ledger.value_after(it.entity, it.session)])))  # fmt: skip
-                    if it.after != 1.0:  # the level from carried_to on moved: the value at the mark too
+                    if it.after != 1.0:  # the level from carried_to on moved: every booked value since too
+                        days_, vals_ = ledger.values_since(it.entity, it.carried_to)
+                        if len(days_):
+                            mark_values.append((days_, np.full(len(days_), i, dtype=np.intp), vals_))
                         record(it.entity, ledger.mark(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
@@ -891,6 +894,10 @@ def _run(
         disc.append(Disclosure("fills_repriced", f"{counters['fills_repriced']} fill(s) re-priced at a corrected "
                                "print at constant units: the value and cost differences paid in cash (the "
                                "repricing leg) on the fill session", counters["fills_repriced"]))  # fmt: skip
+    if counters.get("late_dividend_through_bad_print"):
+        disc.append(Disclosure("late_dividend_through_bad_print", f"{counters['late_dividend_through_bad_print']} "
+                               "late action(s) booked to cash grown through a print corrected later: that growth is "
+                               "not redone", counters["late_dividend_through_bad_print"]))  # fmt: skip
     if counters.get("repricing_large"):
         disc.append(Disclosure("repricing_large", f"{counters['repricing_large']} re-pricing(s) above "
                                f"{REPRICING_LARGE_SHARE:.0%} of the equity: the decisions between the fill and the "

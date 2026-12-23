@@ -200,8 +200,14 @@ became known into data events (within one instant, actions first, then prices in
   (one session of a print ten times too high financed at 5.5 % is about 7 bp of equity). A corrected print of
   the session where a delisted holding's prices resumed moves the reversal booked there, and a corrected exit
   mark known after the resume moves the exit return's share back to the delisting session. Known limit: the
-  cash of a late dividend (known after its ex-date was booked) is grown to the mark when it becomes known; a
-  print of that span corrected later does not regrow it;
+  cash of a late action (a dividend known after its ex-date was booked) is grown from its segment's end to the
+  mark when it becomes known; a later correction of the segment's end print, or of a print it was grown through,
+  does not regrow it, nor the level adjustment it sized on the segment's prints: counted and disclosed
+  `late_dividend_through_bad_print` when a print from its segment's start to that mark is corrected after it
+  (conservative: it also counts a correction that changes nothing). A rescale's flows must all be attributed:
+  what is left above `accounting.RESCALE_DUST_REL` of their scale is `[ledger_rescale]`, except after a late
+  entry of the entity (its growth is in the booked history, its value in cash): then the remainder joins the
+  mark and is counted `late_dividend_through_bad_print`;
 - an action known (or revised) after its ex-date was booked, and a return row below the mark, are a
   `SegmentDelta`, booked to cash grown to the current mark (see [booking notes](#booking-notes)).
 
@@ -387,7 +393,7 @@ Value checks pass within `1e-10` times a scale: `max(1, |V|)` for a position, `m
 sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash|`) for equity, so a large
 book with little cash left checks as well as a small one. The check certifies bookkeeping, not the absence of
 look-ahead. Without the data it cannot re-derive the cash legs (interest, financing, borrow, late entries,
-delisting and reversals), a correction's P&L, a growth's value or a trade's `units x price`: it checks that
+delisting and reversals), a correction's P&L (a rescale through a booked dividend included), a growth's value or a trade's `units x price`: it checks that
 they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`.
 
 ### The check with data
@@ -452,7 +458,8 @@ The reference shares semantics with the engine, not code: the calendar's session
 (`TradingCalendar`), the view's visibility (`known_at <= as_of`) and the sheet's defaults. It shares one piece
 of code: `decisions_on_schedule` and the intervals read the decision schedule from `decision_schedule`, the
 engine's own function, so a bug there reaches both. What stays unverified with the data: the cash legs other
-than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order
+than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L (its
+attribution per session, a rescale through a booked dividend included: its cash legs are re-derived), order
 sizing (units, the target, `equity_at_decision`), a trade's value against its units and price, the
 cancellation of an order that the journal does not list (orders are not journaled), and which close inside
 an interval a delisting happened at: a `d` step carries no instant, so the check requires a stale close
@@ -1909,6 +1916,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
 | large re-pricing | a fill re-priced by more than 1 % of the equity then discloses `repricing_large` (decisions in between sized on the uncorrected equity, interest or financing on the phantom cash not undone) | `accounting.REPRICING_LARGE_SHARE` | [OURS] |
+| rescale dust | a rescale's unattributed remainder above `1e-9` of its flows' scale is refused (`[ledger_rescale]`, a ledger bug); below, it joins the mark | `accounting.RESCALE_DUST_REL` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
 | rebalancing dust | orders below 1e-15 units are not placed | `engine.DUST_UNITS` | [OURS] |
 | max-weight cap noise | a name is over `max_weight` above `cap + 1e-15` | `portfolio.CAP_EPS` | [OURS] |
