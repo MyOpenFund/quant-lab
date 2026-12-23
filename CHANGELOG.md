@@ -560,10 +560,14 @@ written against the development tree:
   `resume_beyond_bound: reverse` on the class. `reuse_after_sessions` must now be at least `stale_sessions + 2`
   (was above `stale_sessions`): a stored sheet with `reuse_after_sessions = stale_sessions + 1` is refused
   (`[reuse_not_after_stale]`).
+- **Run directories written before**: their sheets hash otherwise now. `journal check` recognises a run of variant
+  revision 1 by the hash its sheet had then (`sheet.earlier_sheet_hash`): the check without data holds; the check
+  with data is refused `[earlier_version]` (its re-derivation follows this version's rules): check such a run
+  with the version that wrote it.
 - **Refusal codes added** (each message names its fix; see "For MCP clients" in `docs/BACKTEST.md`):
   `[orders_cannot_fill]`, `[margin_without_close]`, `[prices_stop]`, `[sparse_prints]`, `[dated_after_known]`,
   `[action_session_collision]`, `[dividend_crosses_split]`, `[source_changed]`, `[reuse_not_after_stale]`,
-  `[bad_model_params]`, `[model_not_installed]`. The data and schedule refusals come before the search ledger's
+  `[bad_model_params]`, `[model_not_installed]`, `[earlier_version]`. The data and schedule refusals come before the search ledger's
   start entry, so a refused run records no trial.
 
 ## 0.1.0 (unreleased)

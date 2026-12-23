@@ -561,7 +561,10 @@ wrong).
 (`data_fingerprint`), the bound last hash (`journal.last_hash`) and the run's root instant
 (`period.root_as_of`; `period.as_of` when absent), and runs `check_journal_lines` with the genesis and the last
 hash. A null last hash binds an empty journal only (the genesis); with lines it fails `last_hash_bound`. A
-missing, unreadable or non-UTF-8 file is `[bad_run_dir]`.
+missing, unreadable or non-UTF-8 file is `[bad_run_dir]`. A run written by an earlier version (variant revision
+1) hashed its sheet otherwise: `sheet_bound` recognises it by that hash (`sheet.earlier_sheet_hash`, which holds
+only for a sheet at the defaults of every field added since), and the check with data is refused
+(`[earlier_version]`: its re-derivation follows this version's rules; check it with the version that wrote it).
 
 `positions_recompute` (without data) also ties each position to its own line: a held position takes every
 growth the line books for its entity, in order, and a flat one takes none; a trade step comes right after the

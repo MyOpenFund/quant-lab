@@ -50,7 +50,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 from quant_lab.backtest.accounting import LEGS
 from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
-from quant_lab.backtest.sheet import UTCDatetime, load_sheet, verified_sheet_hash
+from quant_lab.backtest.sheet import UTCDatetime, earlier_sheet_hash, load_sheet, verified_sheet_hash
 from quant_lab.backtest.universe import members_hash
 from quant_lab.errors import QuantLabError
 
@@ -1011,7 +1011,8 @@ def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
         out["sheet_bound"] = CheckItem(ok=False, detail=f"no {RUN_SHEET} beside the journal")
     else:
         try:
-            got = verified_sheet_hash(load_sheet(sheet))
+            loaded = load_sheet(sheet)
+            got = verified_sheet_hash(loaded)
         except QuantLabError as e:
             detail = (
                 e.message if e.code == "model_not_installed" else f"{RUN_SHEET} does not load: [{e.code}]"
@@ -1019,8 +1020,12 @@ def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
             out["sheet_bound"] = CheckItem(ok=False, detail=detail)
         else:
             ok = got == run.sheet_hash
-            out["sheet_bound"] = CheckItem(ok=ok, detail="" if ok else f"{RUN_SHEET} hashes to {got[:12]}, "
-                                           f"{RUN_RESULT} binds {run.sheet_hash[:12]}")  # fmt: skip
+            earlier = (
+                not ok and earlier_sheet_hash(loaded) == run.sheet_hash
+            )  # a run of revision 1: its own sheet
+            out["sheet_bound"] = CheckItem(ok=ok or earlier, detail="" if ok else (
+                f"{RUN_SHEET} hashes to {run.sheet_hash[:12]} as written by an earlier version (variant revision 1)"
+                if earlier else f"{RUN_SHEET} hashes to {got[:12]}, {RUN_RESULT} binds {run.sheet_hash[:12]}"))  # fmt: skip
     if run.equity_sha256 is not None:
         eq = d / RUN_EQUITY
         got = hashlib.sha256(eq.read_bytes()).hexdigest() if eq.is_file() else None
@@ -1068,6 +1073,14 @@ def check_journal(
 
         sheet = load_sheet(sheet_path)
         got = verified_sheet_hash(sheet)
+        if got != run.sheet_hash and earlier_sheet_hash(sheet) == run.sheet_hash:
+            raise QuantLabError(
+                "earlier_version",
+                "this run was written by an earlier version of quant-lab (variant revision 1: decisions at 16:00, "
+                "unfilled orders cancelled, no price-stop or reuse rule): its sheet is recognised and the check "
+                "without data holds, but the re-derivation with data follows this version's rules; check it with "
+                "that version",
+            )
         if got != run.sheet_hash:
             raise QuantLabError(
                 "sheet_mismatch",

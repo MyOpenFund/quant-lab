@@ -1,0 +1,476 @@
+{
+  "schema": "quant-lab/backtest-result/v1",
+  "run_id": "d82e921746ab4af28000be9e0c376444",
+  "created_at": "2026-12-23T20:52:50.905379+00:00",
+  "label": "exploratory",
+  "sheet": {
+    "id": "momentum-test",
+    "label": "Momentum test",
+    "question": "Do past winners keep winning?",
+    "schema": "quant-lab/strategy/v1",
+    "sheet_hash": "ee88d911ee43d401ea65900559511f69f155b6eef78defd491df8fb72c9455d7",
+    "family": null
+  },
+  "data_fingerprint": {
+    "snapshot_id": "e6f3a84befe59dbb57d49533c999ac15b8efcc67e039d605118136d73550d6d1",
+    "inputs": [
+      {
+        "name": "mkt/data.parquet",
+        "sha256": "a06833abadced52959516d0d1067833bc6153cb7a4f053813054494d3076498a",
+        "rows": 204,
+        "max_known_at": "2024-03-28T20:00:00+00:00"
+      }
+    ]
+  },
+  "model": {
+    "name": "constant",
+    "version": "1",
+    "params": {
+      "value": 1.0
+    },
+    "code_version": {
+      "distribution": null,
+      "version": null,
+      "source_sha256": "0711440b5132e90a7003c8c46a05a2f0adaf1f07db14d4fb6007350fa6e78ab3"
+    },
+    "card": {
+      "model_id": "constant",
+      "description": "rule-based, no training",
+      "training_cutoff": null,
+      "cutoff_source": "none",
+      "disclosure": "constant: rule-based, no training; no look-ahead from training"
+    }
+  },
+  "environment": {
+    "python": "3.13.18",
+    "implementation": "CPython",
+    "packages": {
+      "myopenfund-quant-lab": "0.1.0",
+      "eigenmind": "0.2.0",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "pandas": "3.1.2",
+      "pyarrow": "26.0.1",
+      "statsmodels": "0.14.6",
+      "scikit-learn": "1.10.0",
+      "pydantic": "2.14.4",
+      "threadpoolctl": "3.8.0",
+      "exchange_calendars": "4.13.4"
+    }
+  },
+  "seeds": {
+    "root": 7,
+    "streams": {
+      "decision": 0,
+      "lookahead": 1,
+      "injection": 2
+    }
+  },
+  "encoders": [],
+  "period": {
+    "start": "2024-01-02",
+    "end": "2024-03-28",
+    "as_of": "2030-01-01T00:00:00+00:00",
+    "root_as_of": "2030-01-01T00:00:00+00:00",
+    "decisions": 13,
+    "first_decision": "2024-01-02T21:00:00+00:00",
+    "last_decision": "2024-03-26T20:00:00+00:00",
+    "sessions": 61,
+    "first_session": "2024-01-02",
+    "last_session": "2024-03-28"
+  },
+  "metrics": {
+    "cagr": 0.0007066683020042763,
+    "volatility": 0.000023513202432409624,
+    "sharpe_naive": 30.043546539387282,
+    "sharpe_lo": 33.94879413902871,
+    "sortino": null,
+    "max_drawdown": 0.0,
+    "calmar": null,
+    "hit_rate": 0.9672131147540983,
+    "turnover_per_decision": 0.04069228096202223,
+    "turnover_annual": 2.185375613632538,
+    "gross_exposure": 0.9836022132036865,
+    "net_exposure": 0.9836022132036865,
+    "costs": 0.0,
+    "financing": 0.0,
+    "borrow": 0.0,
+    "interest": 0.0,
+    "sessions": 61.0
+  },
+  "inference": {
+    "excess_return": {
+      "mean": 2.8032539347941776e-6,
+      "t": 16.702789192173476,
+      "p": 2.9397143873567057e-6,
+      "lrv": "ewc",
+      "nu": 6,
+      "n": 61
+    },
+    "sharpe_naive": 30.043546539387282,
+    "sharpe_lo": 33.94879413902871,
+    "note": "the EWC t of the mean excess return per session and both Sharpe ratios: an indication, not a test (no multiplicity correction, no null)"
+  },
+  "card_split": null,
+  "curves": {
+    "booking_final": 1.0001710128055519,
+    "attribution_final": 1.0001710128055519,
+    "gap": {
+      "final": 0.0,
+      "max_abs": 2.220446049250313e-16
+    },
+    "first_release_gap": {
+      "final": -2.220446049250313e-16,
+      "max_abs": 4.440892098500626e-16
+    },
+    "equity_sha256": "e91f607d38cde2a1d076be6b2c73b20e6552b79c01cb9f368d5a88971a3b3129"
+  },
+  "lookahead_test": {
+    "status": "not_run",
+    "tested": [],
+    "informative": 0,
+    "total": 13,
+    "failures": [],
+    "box": "look-ahead test not run"
+  },
+  "journal": {
+    "last_hash": "b408db2d2a9a99bb5bf11810973dd5e44b40396485bffe6a80498da75934d302",
+    "lines": 13,
+    "check": {
+      "ok": true,
+      "checks": {
+        "chain": {
+          "ok": true,
+          "detail": ""
+        },
+        "monotone_decisions": {
+          "ok": true,
+          "detail": ""
+        },
+        "reads_before_decision": {
+          "ok": true,
+          "detail": ""
+        },
+        "universe_and_prediction": {
+          "ok": true,
+          "detail": ""
+        },
+        "fills_after_decisions": {
+          "ok": true,
+          "detail": ""
+        },
+        "weights_reconcile": {
+          "ok": true,
+          "detail": ""
+        },
+        "positions_recompute": {
+          "ok": true,
+          "detail": ""
+        },
+        "cash_recomputes": {
+          "ok": true,
+          "detail": ""
+        },
+        "equity_recomputes": {
+          "ok": true,
+          "detail": ""
+        },
+        "last_hash_bound": {
+          "ok": true,
+          "detail": ""
+        }
+      },
+      "n_lines": 13,
+      "last_hash": "b408db2d2a9a99bb5bf11810973dd5e44b40396485bffe6a80498da75934d302"
+    }
+  },
+  "diagnostics": {
+    "counters": {
+      "cancelled_delisted": 0,
+      "cancelled_stale": 0,
+      "never_priced": 0,
+      "no_cash_rate_days": 86,
+      "orders_placed": 26,
+      "unfilled_orders": 0
+    },
+    "cache": {
+      "enabled": true,
+      "hits": 0,
+      "misses": 0
+    },
+    "newest_price_age_hours": {
+      "min": null,
+      "median": null,
+      "max": null
+    },
+    "universe_exits": 0,
+    "corrections_booked": 0,
+    "delistings": 0
+  },
+  "disclosures": [
+    {
+      "code": "survivorship_static",
+      "message": "a static universe without selected_at on or before period.start: it may hold only today's survivors (ex-post metadata)",
+      "count": 0
+    },
+    {
+      "code": "no_costs",
+      "message": "no transaction costs declared: results are gross of costs",
+      "count": 0
+    },
+    {
+      "code": "no_cash_rate",
+      "message": "the sheet declares no cash rate: cash earned nothing and negative cash paid the financing spread only",
+      "count": 86
+    },
+    {
+      "code": "lookahead_not_run",
+      "message": "look-ahead test not run (evaluation.lookahead_check off, or RunOptions.lookahead=False)",
+      "count": 0
+    },
+    {
+      "code": "not_recorded",
+      "message": "the run was not recorded in the search ledger (RunOptions.ledger=False): the search counts do not include it",
+      "count": 0
+    },
+    {
+      "code": "excess_is_raw",
+      "message": "no cash rate: the excess returns are the raw returns (a cash return of zero)",
+      "count": 0
+    },
+    {
+      "code": "no_card_cutoff",
+      "message": "the model card states no training cutoff and the model names no encoder: no split before and after a cutoff",
+      "count": 0
+    },
+    {
+      "code": "search_not_recorded",
+      "message": "the run is not in a search ledger: the correction counts it as the only trial (N_eff = 1)",
+      "count": 0
+    },
+    {
+      "code": "nulls_not_run",
+      "message": "no null was run (evaluation.nulls.draws is unset): the null leg of the decision rule is missing",
+      "count": 0
+    },
+    {
+      "code": "no_hypothesis",
+      "message": "no hypothesis: every quantity is reported with its own Sidak p and no correction for the rule, so the rule is not attainable",
+      "count": 0
+    }
+  ],
+  "ex_post_metadata": [],
+  "warnings": [],
+  "licences": {
+    "mkt": "unspecified"
+  },
+  "hypothesis": null,
+  "registered": {
+    "quantity": "excess_return",
+    "direction": "greater",
+    "threshold": 0.0,
+    "estimate": 2.8032539347941776e-6,
+    "se": 1.6783148625905632e-7,
+    "t": 16.702789192173476,
+    "nu": 6,
+    "p_one_sided": 1.4698571936783528e-6,
+    "p_two_sided": 2.9397143873567057e-6,
+    "n": 61,
+    "method": "ewc_mean",
+    "reason": null,
+    "extra": {},
+    "disclosures": []
+  },
+  "risk": null,
+  "search": {
+    "counts": null,
+    "trials": null,
+    "correction": "none",
+    "corrected_p": null,
+    "corrected_p_leg": "registered",
+    "dsr": null,
+    "first_entry_at": null,
+    "ledger_check": null,
+    "by_quantity": {
+      "excess_return": {
+        "estimate": 2.8032539347941776e-6,
+        "t": 16.702789192173476,
+        "p_one_sided": 1.4698571936783528e-6,
+        "correction": "sidak",
+        "corrected_p": 1.4698571936783528e-6,
+        "reason": null
+      },
+      "signal_link": {
+        "estimate": null,
+        "t": null,
+        "p_one_sided": null,
+        "correction": "sidak",
+        "corrected_p": null,
+        "reason": "not_enough_data"
+      }
+    }
+  },
+  "baselines": [],
+  "nulls": {
+    "main": null,
+    "random_text": null
+  },
+  "mde": {
+    "excess_return": {
+      "value": 4.781323630097321e-7,
+      "units": "return per session",
+      "level": 0.05,
+      "power": 0.8,
+      "se": 1.6783148625905632e-7,
+      "nu": 6,
+      "method": "t",
+      "sided": "one",
+      "reason": null,
+      "annualised": 0.00012048935547845249,
+      "annualised_units": "return a year",
+      "annualised_reason": null
+    },
+    "signal_link": {
+      "value": null,
+      "units": "mean rank correlation per decision",
+      "level": 0.05,
+      "power": 0.8,
+      "se": null,
+      "nu": null,
+      "method": "t",
+      "sided": "one",
+      "reason": "not_enough_data",
+      "annualised": null,
+      "annualised_units": null,
+      "annualised_reason": "not a return"
+    }
+  },
+  "decision": {
+    "rule": "corrected analytic p < 0.05 and null p < 0.05",
+    "correction": "none",
+    "analytic_p_corrected": null,
+    "dsr": null,
+    "null_p": null,
+    "null_legs": [],
+    "attainable": false,
+    "not_enough_data": [],
+    "degraded_reasons": [],
+    "bankrupt": null,
+    "ruin": null,
+    "disclosures": [
+      "nulls_not_run",
+      "no_hypothesis"
+    ],
+    "verdict": null,
+    "reason": "exploratory: no confirmatory gate yet",
+    "analytic_leg": "registered"
+  },
+  "plain": {
+    "question": "Do past winners keep winning?",
+    "answer": "indication, not a test",
+    "lookahead": "look-ahead test not run",
+    "n_variants": "variants tried: not counted (the run is not in a search ledger)",
+    "mde_text": "with this data an effect below 4.781e-07 (return per session, about 0.01% a year) on excess_return could not have been detected (power 0.8, level 0.05)",
+    "confidence": "no hypothesis: uncorrected analytic p 1.47e-06 for excess_return; null p not run",
+    "costs_text": "break-even cost 1.62 bp of the traded value; no costs declared",
+    "null_text": null,
+    "what_it_does_not_show": [
+      "a verdict: an exploratory run computes the decision rule's components, not a test",
+      "results after transaction costs: none were declared",
+      "whether the model reads ahead: the look-ahead test was not run",
+      "the variants tried: the run is not in a search ledger, so it counts as the only trial",
+      "a null test: evaluation.nulls.draws is unset",
+      "baselines: none declared",
+      "risk against a benchmark (beta, correlation): no benchmark declared"
+    ]
+  },
+  "exposure": {
+    "target_mean": 1.0,
+    "realised": 0.983603566514,
+    "realised_method": "equity_weighted",
+    "realised_raw": 0.9836035665135399,
+    "clamped": false,
+    "unclamped": 1.0,
+    "declared": 1.0,
+    "sd_decision": 0.0,
+    "source": "target_mean",
+    "equal_weight": 1.0
+  },
+  "net_leg": {
+    "exposure": 1.0,
+    "exposure_raw": 1.0,
+    "clamped": false,
+    "reference_exposure": null,
+    "gap": null,
+    "threshold": 0.2,
+    "against": "not_applicable",
+    "match": "target_mean",
+    "reference_bankrupt": null,
+    "judged": null,
+    "correction": "none",
+    "n_trials": 1,
+    "corrected_p": null
+  },
+  "comparisons": {
+    "cash": {
+      "estimate": 2.8032539347941776e-6,
+      "t": 16.702789192173476,
+      "p_one_sided": 1.4698571936783528e-6,
+      "n": 61,
+      "method": "ewc_mean",
+      "direction": "greater",
+      "threshold": 0.0,
+      "reason": null,
+      "note": null,
+      "exposure": null
+    },
+    "equal_weight": {
+      "estimate": 0.0,
+      "t": 0.0,
+      "p_one_sided": 1.0,
+      "n": 61,
+      "method": "ewc_mean",
+      "direction": "greater",
+      "threshold": 0.0,
+      "reason": null,
+      "note": "over the equal-weight book at 1x",
+      "exposure": 1.0
+    },
+    "benchmark": {
+      "estimate": null,
+      "t": null,
+      "p_one_sided": null,
+      "n": null,
+      "method": null,
+      "direction": "greater",
+      "threshold": 0.0,
+      "reason": "no_benchmark",
+      "note": null,
+      "exposure": null
+    },
+    "alpha": {
+      "estimate": null,
+      "t": null,
+      "p_one_sided": null,
+      "n": null,
+      "method": null,
+      "direction": "greater",
+      "threshold": 0.0,
+      "reason": "no_benchmark",
+      "note": null,
+      "exposure": null
+    }
+  },
+  "costs": {
+    "n": 61,
+    "mean_gross": 2.8032539347941776e-6,
+    "mean_cost": 0.0,
+    "mean_traded": 0.017344250033015655,
+    "break_even_bp": 1.6162439595013,
+    "break_even_multiple": null,
+    "net_at": null,
+    "loses_before_costs": false,
+    "declared_bp": {},
+    "text": "break-even cost 1.62 bp of the traded value; no costs declared"
+  }
+}

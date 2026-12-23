@@ -1380,6 +1380,61 @@ def sheet_hash(sheet: StrategySheet) -> str:
     return _sha(canonical_sheet(sheet))
 
 
+# The fields this version added to the hashed sheet, at their defaults, and the defaults it changed: a sheet that
+# leaves every one at its default is a sheet the earlier version (variant revision 1) hashed without them.
+_ADDED_SINCE_REVISION_1 = {
+    ("schedule", "close_margin"): 0,
+    ("execution", "unfilled"): "carry_closed",
+    ("universe", "delisting", "prices_stop_share"): 0.9,
+    ("universe", "delisting", "reuse_after_sessions"): 60,
+    ("universe", "delisting", "implausible_growth"): 5.0,
+    ("universe", "delisting", "names_stopped_together"): 3,
+    ("universe", "delisting", "sparse_share"): 0.9,
+    ("evaluation", "search", "ledger_family_ratio"): 5.0,
+}
+_CLASS_ADDED_SINCE_REVISION_1 = {"resume_beyond_bound": "new_instrument", "prices_stop_share": None}
+_CHANGED_SINCE_REVISION_1 = {("schedule", "time"): ("close", "16:00"),
+                             ("execution", "availability", "cutoff_local"): ("close", "16:00")}  # fmt: skip
+
+
+def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
+    """The hash quant-lab wrote for this sheet before variant revision 2 (its params as written, without the
+    fields added since, ``time`` and ``cutoff_local`` at their former default "16:00"), or None when the sheet
+    uses a field of this version or a value that version did not have (``close``, a margin). A check of a run
+    directory written then recognises its sheet by it (``journal.check_journal``)."""
+    d = _canonical(sheet, params=False)
+
+    def pop(path: tuple, default) -> bool:
+        node = d
+        for k in path[:-1]:
+            node = node.get(k) if isinstance(node, dict) else None
+            if node is None:
+                return True
+        if not isinstance(node, dict) or path[-1] not in node:
+            return True
+        if node[path[-1]] != default:
+            return False
+        del node[path[-1]]
+        return True
+
+    for path, default in _ADDED_SINCE_REVISION_1.items():
+        if not pop(path, default):
+            return None
+    for cls in d.get("instruments", {}).values():
+        for k, default in _CLASS_ADDED_SINCE_REVISION_1.items():
+            if k in cls:
+                if cls[k] != default:
+                    return None
+                del cls[k]
+    for path, (now, then) in _CHANGED_SINCE_REVISION_1.items():
+        node = d
+        for k in path[:-1]:
+            node = node[k]
+        if node[path[-1]] == now:
+            node[path[-1]] = then
+    return _sha(d)
+
+
 def _not_installed(sheet: StrategySheet) -> str | None:
     """The reason the sheet's model params cannot be validated here (the model and version are not installed),
     else None; refused params raise."""
