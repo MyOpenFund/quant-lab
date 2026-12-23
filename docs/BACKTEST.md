@@ -2121,6 +2121,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |
 | decision time and price cutoff | `close`: each session's close (early closes included); a local `HH:MM` when written | `ScheduleSpec.time`, `AvailabilityBlock.cutoff_local` | [OURS]: a decision sees its own session's close on every calendar |
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
+| close margin bound | at most 720 minutes (half a day: a decision stays on its session's evening); a longer delay is left to carried orders, and `validate` says a margin cannot cover it | `sheet.MARGIN_MAX_MINUTES` | [OURS] |
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
 | orders replaced before their session | refused (`[orders_cannot_fill]`) from a share of 0.5 of the decisions but the last; disclosed below | `execution.ORDERS_REPLACED_REFUSE_SHARE` | [OURS] |

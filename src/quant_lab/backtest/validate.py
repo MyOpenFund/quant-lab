@@ -56,6 +56,7 @@ from quant_lab.backtest.nulls import (
 from quant_lab.backtest.portfolio import has_short_leg
 from quant_lab.backtest.sheet import (
     FAMILY_WHOLE_LEDGER,
+    MARGIN_MAX_MINUTES,
     SearchSpec,
     SheetError,
     SheetProblem,
@@ -473,8 +474,24 @@ def _declared(model: Any, *path: str) -> bool:
 # --- checks -------------------------------------------------------------------------------------------------
 
 
+# The fix of a refusal raised by the run's own steps, by code, when the refusal carries none (``err.fix``)
+FIXES = {
+    "orders_cannot_fill": "set execution.availability.cutoff_local: close (or keep the defaults: decide at the "
+    "close), lag_sessions: 0, or decide less often",
+    "decision_after_as_of": "move period.as_of after the last decision's instant, or end the period earlier",
+    "not_a_session": "redate or drop the rows, or set non_session_rows: drop on the class",
+    "dated_after_known": "stamp known_at when the value was published (its local date no earlier than the session "
+    "before valid_date)",
+    "action_session_collision": "correct the date or remove the superseded row; if both are real, write one row "
+    "on the session with the summed dividend or the product of the split factors",
+    "dividend_crosses_split": "date the dividend on the session in post-split units, or correct the date",
+    "model_not_installed": "install the package of the model the sheet names (its name and version), then check "
+    "again",
+}
+
+
 def _p(path: str, code: str, message: str, fix: str | None = None) -> SheetProblem:
-    return SheetProblem(path, code, message, fix)
+    return SheetProblem(path, code, message, fix if fix is not None else FIXES.get(code))
 
 
 def _model_info(s: StrategySheet, errors: list[SheetProblem]):
@@ -754,7 +771,7 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
         else:
             path = "period.end"
             fix = "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"
-        out.append(_p(path, err.code, err.message, fix))
+        out.append(_p(path, err.code, err.message, getattr(err, "fix", None) or fix))
     return out
 
 
@@ -1025,14 +1042,23 @@ def _own_close_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[st
     if len(late) < OWN_CLOSE_UNSEEN_MIN:
         return []
     minutes = statistics.median(late)
+    if minutes <= 0:
+        return []
+    fix = (
+        f"set schedule.close_margin to about {math.ceil(minutes)} minutes to see it, or leave it if deciding on the "
+        "previous close is intended"
+        if math.ceil(minutes) <= MARGIN_MAX_MINUTES
+        else f"a margin cannot cover {_delay_words(minutes * 60)} (close_margin is at most {MARGIN_MAX_MINUTES} "
+        "minutes): deciding on the previous close is what the run does; set a later explicit schedule.time only "
+        "if the close is published the same day"
+    )
     return [
         _p(
             "schedule.close_margin",
             "decisions_without_own_close",
             f"{len(late)} of {seen} decisions do not see their own session's close (known a median of "
             f"{minutes:.0f} minutes later): they decide on the previous close",
-            f"set schedule.close_margin to about {math.ceil(minutes)} minutes (at most 720) to see it, or leave "
-            "it if deciding on the previous close is intended",
+            fix,
         )
     ]
 
@@ -1082,6 +1108,22 @@ def _fills_wait_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[s
     if not total or len(delays) < FILLS_WAIT_WARN_SHARE * total:
         return []
     median = float(pd.Series(delays).median())
+    if median <= 0:
+        return []
+    if (
+        median / 60.0 > MARGIN_MAX_MINUTES
+    ):  # no margin covers it: the carried orders fill when it is published
+        fix = (
+            f"a margin cannot cover {_delay_words(median)} (close_margin is at most {MARGIN_MAX_MINUTES} minutes): "
+            "keep execution.unfilled: carry_closed (the orders fill when the close is published), or check the "
+            "source's known_at"
+        )
+    else:
+        fix = (
+            "set schedule.close_margin to the usual publication delay"
+            if s.schedule.time == "close"
+            else "set schedule.time to close and schedule.close_margin to the usual publication delay"
+        ) + f" (about {_delay_words(median)}), or check the source's known_at"
     return [
         _p(
             "schedule.time",
@@ -1089,12 +1131,7 @@ def _fills_wait_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[s
             f"{len(delays)} of {total} closes the orders fill at ({len(delays) / total:.1%} of them) are first "
             f"known after the next decision (median {_delay_words(median)} after the close): those orders "
             "are carried to the next interval (execution.unfilled: carry_closed) or cancelled (cancel)",
-            (
-                "set schedule.close_margin to the usual publication delay"
-                if s.schedule.time == "close"
-                else "set schedule.time to close and schedule.close_margin to the usual publication delay"
-            )
-            + f" (about {_delay_words(median)}), or check the source's known_at",
+            fix,
         )
     ]
 
@@ -1595,7 +1632,8 @@ def validate_sheet(
                     )
             warnings += _turnover_warnings(sheet, data, printed)
             warnings += _own_close_warnings(sheet, data, printed)
-            warnings += _fills_wait_warnings(sheet, data, printed)
+            if "orders_cannot_fill" not in {e.code for e in errors}:  # the refusal already names the fix
+                warnings += _fills_wait_warnings(sheet, data, printed)
             checked = True
         except Exception as e:  # noqa: BLE001 - a source that fails on read is a warning, never a crash
             unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))

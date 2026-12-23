@@ -387,3 +387,40 @@ def test_monthly_then_daily_data_points_at_the_print_spacing():
     with pytest.raises(QuantLabError, match=r"print sparsely for part of the period") as e:
         run_quiet(w)
     assert re.search(r"end the period before \d{4}-\d{2}-\d{2}", str(e.value))
+
+
+def test_an_unquoted_off_in_yaml_turns_the_class_stop_off(tmp_path):
+    import yaml
+
+    from quant_lab.backtest.sheet import load_sheet
+
+    d = sheet(world_n(3)).model_dump(mode="json", by_alias=True)
+    text = yaml.safe_dump(d, sort_keys=False).replace(
+        "close: close\n", "close: close\n    prices_stop_share: off\n", 1
+    )
+    p = tmp_path / "s.yaml"
+    p.write_text(text, encoding="utf-8")
+    assert load_sheet(p).instruments["stock"].prices_stop_share == "off"
+
+
+def test_the_stop_fix_names_the_stale_sessions_that_keep_the_names_live_first():
+    """Weekly prints published two sessions late: every name goes stale at a Thursday close and prints again; the
+    fix offered first is the stale_sessions that keeps them live."""
+    w = custom(10, lambda i, d: d.weekday() != 2, known=lambda e, d: close_at(after(d, 2)))
+    with pytest.raises(
+        QuantLabError, match=r"^\[prices_stop\].*: raise universe\.delisting\.stale_sessions to (\d+)"
+    ) as e:
+        run_quiet(w)
+    n = int(re.search(r"stale_sessions to (\d+)", str(e.value)).group(1))
+    assert run_quiet(w, stale_sessions=n, reuse_after_sessions=n + 2).counters.get("delistings", 0) == 0
+    v = validate_sheet(sheet(w).model_dump(mode="json", by_alias=True), catalog=w.catalog())
+    p = next(p for p in v.errors if p.code == "prices_stop")
+    assert p.fix.startswith(f"raise universe.delisting.stale_sessions to {n}")
+
+
+def test_the_sparse_advice_adds_the_publication_lag():
+    w = custom(10, lambda i, d: not _monthly(d), known=lambda e, d: close_at(after(d, 3)))
+    with pytest.raises(QuantLabError, match=r"^\[sparse_prints\].*plus the publication lag 3") as e:
+        run_quiet(w)
+    n = int(re.search(r"stale_sessions to at least (\d+)", str(e.value)).group(1))
+    assert run_quiet(w, stale_sessions=n, reuse_after_sessions=n + 2).counters.get("delistings", 0) == 0

@@ -113,6 +113,14 @@ def _bool_to_on_off(v: Any) -> Any:
     return ("on" if v else "off") if isinstance(v, bool) else v  # YAML reads a bare on / off as a bool
 
 
+MARGIN_MAX_MINUTES = 720
+"""[OURS] The largest ``schedule.close_margin``: half a day, so a decision stays on its session's evening."""
+
+
+def _false_to_off(v: Any) -> Any:
+    return "off" if v is False else v  # YAML reads a bare off as false; a bare on (true) stays refused
+
+
 Version = Annotated[str, BeforeValidator(_number_to_str), Field(min_length=1)]
 OnOff = Annotated[Literal["on", "off"], BeforeValidator(_bool_to_on_off)]
 
@@ -206,7 +214,9 @@ class _ClassCommon(_Strict):
         gt=0.0,
         description="The relative tolerance of the common factor in the re-basing check.",
     )
-    prices_stop_share: Annotated[float, Field(gt=0.0, le=1.0)] | Literal["off"] | None = Field(
+    prices_stop_share: Annotated[
+        Annotated[float, Field(gt=0.0, le=1.0)] | Literal["off"] | None, BeforeValidator(_false_to_off)
+    ] = Field(
         default=None,
         description="This class's price-stop share (see universe.delisting.prices_stop_share): none uses the "
         "universe's, off disables the refusal for the class.",
@@ -392,7 +402,7 @@ class ScheduleSpec(_Strict):
         examples=["close", "16:00"],
     )  # fmt: skip
     close_margin: Count = Field(
-        default=0, ge=0, le=720, description="Minutes after the close a time: close decision is taken (a close "
+        default=0, ge=0, le=MARGIN_MAX_MINUTES, description="Minutes after the close a time: close decision is taken (a close "
         "published within the margin is seen); with time: close only.",
     )  # fmt: skip
 

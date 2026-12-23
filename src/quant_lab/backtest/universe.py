@@ -155,8 +155,14 @@ def class_share(book, cls: str, sheet) -> float | None:
     return float(own) if own is not None else sheet.universe.delisting.prices_stop_share
 
 
-def _causes(last: date) -> str:
-    return (
+def _causes(last: date, raise_to: int | None = None) -> str:
+    first = (
+        f"raise universe.delisting.stale_sessions to {raise_to} (the longest stretch these names went without a "
+        "known price before printing again, a publication lag included); or: "
+        if raise_to is not None
+        else ""
+    )
+    return first + (
         f"the price data ends or pauses at {last}; if these names trade on another calendar, a holiday there can "
         "look like this; if prices are published sessions after their session, the lag adds to the sessions "
         "without a price: raise stale_sessions; if the names print sparsely for part of the period (monthly, then "
@@ -166,12 +172,19 @@ def _causes(last: date) -> str:
     )
 
 
-def prices_stop_error(cls: str, k: int, n: int, share: float, last: date, at: str) -> QuantLabError:
-    return QuantLabError(
+def prices_stop_error(cls: str, k: int, n: int, share: float, last: date, at: str,
+                      raise_to: int | None = None) -> QuantLabError:  # fmt: skip
+    """``[prices_stop]``; ``raise_to``, when the names printed again, the ``stale_sessions`` that keeps them live
+    (first in the message, and in ``err.fix``)."""
+    err = QuantLabError(
         "prices_stop",
         f"class {cls!r}: {k} of {n} live names (share {k / n:.2f}, prices_stop_share {share:g}) went stale "
-        f"{at}, the newest with prices on {last}: {_causes(last)}",
+        f"{at}, the newest with prices on {last}: {_causes(last, raise_to)}",
     )
+    err.fix = (
+        f"raise universe.delisting.stale_sessions to {raise_to}; " if raise_to is not None else ""
+    ) + "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"
+    return err
 
 
 class StopWindow:
@@ -276,7 +289,8 @@ def class_prints(view, book, end: date) -> dict[str, dict[str, tuple[np.ndarray,
     return out
 
 
-def _sparse(cls: str, per: dict, stale: int, share: float) -> tuple[QuantLabError | None, Disclosure | None]:
+def _sparse(cls: str, per: dict, stale: int, share: float,
+            lag: dict[str, int] | None = None) -> tuple[QuantLabError | None, Disclosure | None]:  # fmt: skip
     """Per name, the median spacing of its prints; names whose median leaves at least ``stale`` sessions without a
     price between prints are sparse. A share of sparse names of at least ``share`` (the class's price-stop share,
     else ``universe.delisting.sparse_share``) is ``[sparse_prints]``; fewer are disclosed (``sparse_names``)."""
@@ -287,16 +301,22 @@ def _sparse(cls: str, per: dict, stale: int, share: float) -> tuple[QuantLabErro
     if not sparse:
         return None, None
     longest = max(int(spaced[e].max()) for e in sparse)
+    late = max((lag or {}).get(e, 0) for e in sparse)
     names = ", ".join(sparse[:SHOWN])
     if len(sparse) / len(spaced) >= share:
-        return QuantLabError(
+        err = QuantLabError(
             "sparse_prints",
             f"class {cls!r}: {len(sparse)} of {len(spaced)} names print sparsely, every "
             f"{int(np.ceil(np.median([np.median(spaced[e]) for e in sparse])))} sessions (each name's median spacing leaves "
             f"at least stale_sessions {stale} sessions without a price between prints: {names}): every such name "
-            f"would go stale between prints; set universe.delisting.stale_sessions to at least {longest} (the "
-            "longest spacing; a publication lag adds to it) and reuse_after_sessions at least 2 above it",
-        ), None
+            f"would go stale between prints; set universe.delisting.stale_sessions to at least {longest + late} (the "
+            f"longest spacing {longest} plus the publication lag {late}) and reuse_after_sessions at least 2 above it",
+        )
+        err.fix = (
+            f"raise universe.delisting.stale_sessions to {longest + late} and reuse_after_sessions to "
+            f"{longest + late + 2} or more"
+        )
+        return err, None
     return None, Disclosure(
         "sparse_names", f"class {cls!r}: {len(sparse)} of {len(spaced)} names print sparsely (median spacing at or "
         f"above stale_sessions {stale}: {names}); they go stale between prints", len(sparse))  # fmt: skip
@@ -313,6 +333,40 @@ def _last_close_index(view, book, sheet) -> list[tuple[int, int]]:
         if c > view.as_of:
             break
         out.append((int(np.searchsorted(days, np.datetime64(d, "D"))), int(pd.Timestamp(c).value)))
+    return out
+
+
+def _raise_to(mark: np.ndarray, sess: np.ndarray, has: np.ndarray, cols: np.ndarray, t: int) -> int | None:
+    """The ``stale_sessions`` that keeps the names ``cols`` live through their stretch without a known price at
+    close ``t``: one more than the longest such stretch, when each of them prints again later; else None (the data
+    ends: no stale_sessions keeps them)."""
+    best = 0
+    for j in cols.tolist():
+        later = np.maximum.accumulate(mark[::-1, j])[::-1]
+        if later[t] <= mark[t, j]:
+            return None
+        gap = (sess[:, 0] - mark[:, j] - 1)[has[:, j] & (mark[:, j] < later)]
+        best = max(best, int(gap.max()) if gap.size else 0)
+    return best + 1
+
+
+def _lags(prints: dict, book) -> dict[str, dict[str, int]]:
+    """Per class and name, the longest publication lag of its prints in sessions: from a print's session to the
+    first session whose close is at or after the instant it was first known."""
+    cal = book.calendar
+    days = cal.session_days()
+    allidx = [a[0] for per in prints.values() for a in per.values() if len(a[0])]
+    if not allidx:
+        return {}
+    lo = int(min(x.min() for x in allidx))
+    hi = min(int(max(x.max() for x in allidx)) + 260, len(days) - 1)
+    closes = np.array([pd.Timestamp(cal.close_utc(days[i].astype(date))).value for i in range(lo, hi + 1)],
+                      dtype=np.int64)  # fmt: skip
+    out: dict[str, dict[str, int]] = {}
+    for cls, per in prints.items():
+        for e, (d_, k_, _) in per.items():
+            at = np.searchsorted(closes, k_, side="left") + lo
+            out.setdefault(cls, {})[e] = int(max(0, (at - d_).max())) if len(d_) else 0
     return out
 
 
@@ -333,9 +387,10 @@ def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclo
     end = days[closes[-1][0]].astype(date)
     prints = class_prints(view, book, end)
     notes: list[Disclosure] = []
+    lags = _lags(prints, book)
     for cls, per in sorted(prints.items()):
         own = class_share(book, cls, sheet)
-        err, note = _sparse(cls, per, stale, own if own is not None else dl.sparse_share)
+        err, note = _sparse(cls, per, stale, own if own is not None else dl.sparse_share, lags.get(cls))
         if err is not None:
             return err, notes
         if note is not None:
@@ -388,7 +443,8 @@ def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclo
             if k and k / n >= share:
                 last = days[int(mark[t][hit].max())].astype(date)
                 return prices_stop_error(cls, k, n, share, last,
-                                         f"within the {days[ci[t - 1]].astype(date)} close's window"), notes  # fmt: skip
+                                         f"within the {days[ci[t - 1]].astype(date)} close's window",
+                                         _raise_to(mark, sess, has, np.flatnonzero(hit), t)), notes  # fmt: skip
         if together:
             k_, last, at_ = example
             notes.append(Disclosure(
