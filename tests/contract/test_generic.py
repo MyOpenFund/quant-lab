@@ -173,6 +173,49 @@ def test_src_names_no_private_document():
     )
 
 
+PHASE_LABEL = r"\bphase[ _-]?\d"
+"""A process phase ("phase 1", "phase 2a") is private to the project's plans; outputs name the method."""
+PHASE_SCOPE_EXCLUDED = ("backtest", "cli.py")
+"""Changed elsewhere for now; to join the scan once that work lands (with ``docs/BACKTEST.md``)."""
+
+
+def phase_label_lines(root: Path, extra: list[Path]) -> list[str]:
+    rx = re.compile(PHASE_LABEL, re.IGNORECASE)
+    files = [
+        p
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+        and p.suffix.lower() in SUFFIXES
+        and p.relative_to(root).parts[0] not in PHASE_SCOPE_EXCLUDED
+    ]
+    hits = []
+    for path in [*files, *extra]:
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if rx.search(line):
+                where = path.relative_to(root) if root in path.parents else path.name
+                hits.append(f"{where}:{n}: {line.strip()}")
+    return hits
+
+
+def test_outputs_and_docs_name_no_process_phase():
+    repo = SRC.parents[1]
+    docs = [p for p in sorted((repo / "docs").glob("*.md")) if p.name != "BACKTEST.md"]
+    assert phase_label_lines(SRC, [repo / "README.md", *docs]) == []
+
+
+def test_phase_detector_catches_a_label(tmp_path):
+    root = tmp_path / "src"
+    (root / "stats").mkdir(parents=True)
+    (root / "stats" / "x.py").write_text('LABEL = "Newey-West (phase 1)"\n', encoding="utf-8")
+    (root / "backtest").mkdir()
+    (root / "backtest" / "y.py").write_text("# phase 2a\n", encoding="utf-8")
+    (root / "cli.py").write_text("# phase 2\n", encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text("Version 0.1.0, Phase 2: backtests\n", encoding="utf-8")
+    hits = phase_label_lines(root, [readme])
+    assert len(hits) == 2 and hits[0].startswith("stats/x.py:1:")
+
+
 def test_backtest_is_imported_only_by_cli_and_report():
     import ast
 

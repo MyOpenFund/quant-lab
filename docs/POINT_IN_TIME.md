@@ -53,11 +53,11 @@ A measure cache that serves a stored value re-logs, through an internal path of 
 disclosures that computed it, so the logs are the same as on a computation. `view.encoder_card(source)` returns a
 vector source's encoder card; like `table_role`, it is metadata and is not logged.
 
-**Fast series paths (phase 2).** A view family (a root view and every view derived from it with `at`) shares
+**Fast series paths.** A view family (a root view and every view derived from it with `at`) shares
 one sorted index per table, built at the first read, so repeated reads at many instants cost no per-row
 Python loop:
 
-- `series(source, id)` keeps the phase 1 contract (every version known at `as_of`, in source order);
+- `series(source, id)` keeps its contract (every version known at `as_of`, in source order);
 - `series_since(source, id, after)` returns the rows that became known in `(after, as_of]`, sorted by
   (`known_at`, `valid_date`, `entity`): what a backtest books between two decisions. A system-knowledge table
   has no stream (`[system_knowledge_stream]`);

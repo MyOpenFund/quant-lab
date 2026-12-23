@@ -10,13 +10,13 @@ eq. (14) gives ``F* = (nu - m + 1) / nu * W / m ~ F(m, nu - m + 1)``; no multi-r
 
 ``lrv`` selects the estimator everywhere: ``"ewc"`` (default), ``"nw"`` (Newey-West with ``S = ceil(1.3
 T^(1/2))``, the paper's eq. (3), and fixed-b p-values from ``quant_lab.stats.fixed_b``), ``"nw_legacy"``
-(phase 1: Newey-West with a fixed or rule-of-thumb lag and a normal or t(n - k) p, oversized on short
+(legacy: Newey-West with a fixed or rule-of-thumb lag and a normal or t(n - k) p, oversized on short
 series; kept for reproducing earlier results). ``lags`` is accepted only with ``"nw_legacy"``.
 
 ``hac_mean(s, *, lrv="ewc", lags=None, p_dist="t")`` returns a ``MeanT``; ``newey_west_mean(s, lags=6)`` is
 ``hac_mean(s, lrv="nw_legacy", lags=lags)``.
 
-Legacy (``lrv="nw_legacy"``), as in phase 1:
+Legacy (``lrv="nw_legacy"``), the original estimator.
 
 References: Newey and West (1987), "A simple, positive semi-definite, heteroskedasticity and autocorrelation
 consistent covariance matrix", Econometrica 55(3); Newey and West (1994), "Automatic lag selection in

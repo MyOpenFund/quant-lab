@@ -455,7 +455,7 @@ def _method(result: Result) -> str:
 
 def _oversized_cause(t: TestRecord) -> str:
     if (t.lrv or "nw_legacy") == "nw_legacy":
-        return "a phase 1 Newey–West t"
+        return "a legacy Newey–West t"
     return "an OLS slope's HAC t (even with EWC or fixed-b Newey–West)"
 
 

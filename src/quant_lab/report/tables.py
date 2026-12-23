@@ -98,7 +98,7 @@ METHOD_REFERENCES: dict[str, tuple[str, ...]] = {
 LRV_LABELS = {
     "ewc": "EWC, ν = {nu} cosine terms, t(ν)",
     "nw": "Newey–West, S = {lags}, fixed-b",
-    "nw_legacy": "Newey–West (phase 1), {lags} lags",
+    "nw_legacy": "Newey–West (legacy), {lags} lags",
 }
 """How the Tests table names each test's long-run variance."""
 

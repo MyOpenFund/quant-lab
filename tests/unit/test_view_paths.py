@@ -23,7 +23,7 @@ LAST = datetime(2030, 1, 1, tzinfo=UTC)
 
 
 def _series_reference(cat: Catalog, t: datetime, source: str, sid: str) -> SeriesFrame:
-    """The phase 1 algorithm: a per-row mask on known_at, then a full normalisation."""
+    """The reference algorithm: a per-row mask on known_at, then a full normalisation."""
     frame = cat.get(source).series(sid)
     df = frame.df
     kept = df.loc[[k <= t for k in df["known_at"]]].reset_index(drop=True)
@@ -43,7 +43,7 @@ def _world() -> Catalog:
     return Catalog({"m": MemSeries(rows, system_knowledge={"catalogue": "universe"})})
 
 
-def test_series_matches_phase1_reference():
+def test_series_matches_the_reference_algorithm():
     for t in (T0, T0 - timedelta(days=1), T0 - timedelta(days=120), LAST):
         got = PointInTimeView(CAT, t).series("m", "level")
         assert results_equal(got, _series_reference(CAT, t, "m", "level")), t
