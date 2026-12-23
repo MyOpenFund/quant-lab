@@ -412,6 +412,25 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
         + (dd or d(dl, "reuse_after_sessions", "universe.delisting.reuse_after_sessions"))
         + " is a new instrument (its id was reused)."
     )  # fmt: skip
+    fields = type(dl).model_fields
+    if dl.implausible_growth != fields["implausible_growth"].default:  # the defaults are stated in the docs
+        out.append(
+            f"A booked growth beyond x{fmt_number(dl.implausible_growth)} with no split is disclosed"
+            + d(dl, "implausible_growth", "universe.delisting.implausible_growth")
+            + "."
+        )
+    if dl.names_stopped_together != fields["names_stopped_together"].default:
+        out.append(
+            f"{dl.names_stopped_together} names of a class stopping with one last price are disclosed"
+            + d(dl, "names_stopped_together", "universe.delisting.names_stopped_together")
+            + "."
+        )
+    if dl.sparse_share != fields["sparse_share"].default:
+        out.append(
+            f"Without a price-stop share, a share of {fmt_number(dl.sparse_share)} of sparse names refuses the run"
+            + d(dl, "sparse_share", "universe.delisting.sparse_share")
+            + "."
+        )
     return out
 
 

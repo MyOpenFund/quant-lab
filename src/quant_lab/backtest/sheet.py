@@ -336,6 +336,18 @@ class DelistingSpec(_Strict):
         default=60, ge=2, description="A name that prints again after at least this many sessions without a "
         "price is a new instrument (its id was reused); at least stale_sessions + 2.",
     )  # fmt: skip
+    implausible_growth: float = Field(
+        default=5.0, gt=1.0, description="A single booked growth above this factor, or below its inverse, with no "
+        "split in its segment is disclosed (implausible_growth: a reused id, a missing split, a bad print).",
+    )  # fmt: skip
+    names_stopped_together: int = Field(
+        default=3, ge=2, description="At least this many names of a class going stale with one last price on one "
+        "close are disclosed (names_stopped_together: a file or a feed that stops for part of a class?).",
+    )  # fmt: skip
+    sparse_share: float = Field(
+        default=0.9, gt=0.0, le=1.0, description="The share of a class's names printing sparsely that refuses the "
+        "run (sparse_prints) when the class has no price-stop share (prices_stop_share none or off).",
+    )  # fmt: skip
 
 
 class UniverseSpec(_Strict):

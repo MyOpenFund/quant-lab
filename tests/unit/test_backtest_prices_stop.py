@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 
 import pytest
@@ -360,3 +361,29 @@ def test_a_rename_with_no_gap_is_a_stop(case):
 def test_a_five_session_closure_passes_with_the_wider_window():
     w = custom(10, lambda i, d: date(2024, 9, 10) < d < date(2024, 9, 18))
     assert run_quiet(w)
+
+
+def test_the_off_spec_bounds_are_sheet_fields():
+    w = custom(30, lambda i, d: i < 2 and d > S)
+    assert "names_stopped_together" not in disclosures(run_quiet(w))
+    assert disclosures(run_quiet(w, names_stopped_together=2))["names_stopped_together"].count == 1
+    m = custom(20, lambda i, d: i < 15 and not _monthly(d))
+    with pytest.raises(QuantLabError, match=r"^\[sparse_prints\]"):
+        run_quiet(m, prices_stop_share=None, sparse_share=0.7)
+    assert disclosures(run_quiet(m, prices_stop_share=None))["sparse_names"].count == 15
+
+
+@pytest.mark.parametrize("case", ["known_all_along", "one_session_overlap"])
+def test_a_rename_whose_new_ids_lived_before_the_stop_is_disclosed_not_refused(case):
+    """The new ids were live at the window's start: half the class stops, as a real wave of delistings would;
+    the run is not refused, the names stopping together are disclosed (a documented limit)."""
+    start = START - timedelta(days=30) if case == "known_all_along" else after(S, -1)
+    r = run_quiet(_rename(start), prices_stop_share=0.9)
+    assert disclosures(r)["names_stopped_together"].count >= 1
+
+
+def test_monthly_then_daily_data_points_at_the_print_spacing():
+    w = custom(20, lambda i, d: d < date(2024, 7, 1) and not _monthly(d))
+    with pytest.raises(QuantLabError, match=r"print sparsely for part of the period") as e:
+        run_quiet(w)
+    assert re.search(r"end the period before \d{4}-\d{2}-\d{2}", str(e.value))

@@ -444,7 +444,9 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   replayed before the run close by close on the prints known then (publication lags); a class whose prices all
   stop before the period is refused; sparse prints are measured per name; `names_stopped_together`,
   `sparse_names` and `constant_prints_at_end` are disclosed; a class may set its own `prices_stop_share` (`off`
-  to disable it) (`universe.pre_run_checks`, `StopWindow`, `prices_stop_check`, `class_share`).
+  to disable it) (`universe.pre_run_checks`, `StopWindow`, `prices_stop_check`, `class_share`). The window spans
+  `stale_sessions + 1` closes; `universe.delisting.names_stopped_together` (3) and `sparse_share` (0.9) are sheet
+  fields. `PointInTimeView.panel_first_known` is a logged read.
 - **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
   without a price is a new instrument (tracker, `MarketReader`, ledger and reference alike; `prices_resumed_as_new`,
   `late_after_reuse`); shorter gaps book the reversal, now disclosed (`delisting_reversed`, `reversals`).
@@ -452,7 +454,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   actions dated after it; `MarketReader` decides restarts on prints in arrival order
   (`PointInTimeView.panel_first_known`); a class sets `resume_beyond_bound: reverse` for permanent ids;
   `FirstMark.across` carries the growth a restart did not book, disclosed as the amount not booked back;
-  `late_after_reuse` and `implausible_growth` (`engine.IMPLAUSIBLE_GROWTH`) are disclosed;
+  `late_after_reuse` and `implausible_growth` (`universe.delisting.implausible_growth`, 5) are disclosed;
   `next_period_returns` ends each earlier life in its exit (NaN up to the next first mark).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
@@ -541,7 +543,14 @@ written against the development tree:
   `[sparse_prints]` (they booked churn at -30 %). Raise `stale_sessions`, extend or cut the data, or set
   `prices_stop_share: null`.
 - **A name back after 60 sessions is a new instrument**: a delisting whose prices resume that late keeps its exit
-  (it booked a reversal at the resumed price, a gain when a ticker was reused). Use permanent ids.
+  (it booked a reversal at the resumed price, a gain when a ticker was reused). Use permanent ids, or set
+  `resume_beyond_bound: reverse` on the class. `reuse_after_sessions` must now be at least `stale_sessions + 2`
+  (was above `stale_sessions`): a stored sheet with `reuse_after_sessions = stale_sessions + 1` is refused
+  (`[reuse_not_after_stale]`).
+- **Every sheet hash and booking hash changes** with the new defaulted fields (`universe.delisting`:
+  `implausible_growth`, `names_stopped_together`, `sparse_share`; each class: `resume_beyond_bound`,
+  `prices_stop_share`): a prepared run built before is `[prepared_mismatch]`; variant hashes keep (default
+  leaves).
 
 ## 0.1.0 (unreleased)
 

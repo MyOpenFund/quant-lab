@@ -471,7 +471,9 @@ class PointInTimeView:
         src = self._source(source, MarketSource, "panel")
         ents = None if entities is None else _ids(entities, "entities")
         args = (source, series_id, ents, start, end)
-        empty = pd.DataFrame(index=pd.Index([], dtype=object, name="valid_date"), columns=pd.Index([], name="entity"))
+        empty = pd.DataFrame(
+            index=pd.Index([], dtype=object, name="valid_date"), columns=pd.Index([], name="entity")
+        )
         try:
             frame = src.series(series_id)
         except QuantLabError as e:

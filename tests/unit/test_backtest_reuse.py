@@ -475,3 +475,9 @@ def test_the_reader_s_first_known_read_enters_the_journal_fingerprint():
     without = _reads([r for r in log if r.method != "panel_first_known"], early, frozenset(),
                      frozenset({("mkt", "close")}))[2]  # fmt: skip
     assert with_fk != without
+
+
+def test_the_implausible_bound_is_a_sheet_field():
+    w = gap_world(30, resume_price=3 * 106.0)
+    assert disclosure(run_quiet(w), "implausible_growth") is None  # x3 is within the default x5
+    assert disclosure(run_quiet(w, implausible_growth=2.0), "implausible_growth").count == 1

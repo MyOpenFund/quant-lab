@@ -33,17 +33,17 @@ from quant_lab.errors import QuantLabError
 
 # The sheet hashes of the fixtures, recomputed when the schedule, execution, delisting, search and instrument
 # blocks gained their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
-# ledger_family_ratio, the classes' resume_beyond_bound and prices_stop_share) and model params became hashed as
-# the model validates them (a defaulted field enters every sheet hash once). A description or an example never
-# enters ``model_dump``, so it never changes a hash.
+# ledger_family_ratio, implausible_growth, names_stopped_together, sparse_share, the classes' resume_beyond_bound
+# and prices_stop_share) and model params became hashed as the model validates them (a defaulted field enters
+# every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "bd68e94e0e69ebf32d02366de6d19a954edf61348748d6b49b76a608a976c60b",
-    "text": "d0b7e6f73840c16efac5a011f1616a034d487c9f66f42519c46e5a611a9dd4c8",
-    "alpha": "b1e1ee1f4fac784e7aa6c2d0a8abf05fb9cb8d83c1526a07ba041f043c707db3",
-    "less": "fde7ad7b586ffdd5c3b0ab471a5687a570798f7d5db38fdccd935b40e1d11623",
-    "one_entity": "f7aad874f23672f2f09a6ac261a2fd6f3d297d3c6b5289fb0d484a8de2bd2617",
-    "active": "c42cbcc08217adbf8679f1106c6bd49f12f350e3f76105c21b1d92028200a07a",
-    "no_hypothesis": "abe26496465d683e589bb13882191523fc11dd3ce1083f1264987d564d8c0ed2",
+    "price": "d191e47a007c765daa166d6defdab1213090ae0ba4646efd9d58e83064879944",
+    "text": "13de44fc235e275892bb9f90530daedd4077bbf36ac45971b1ad24d39344ee3f",
+    "alpha": "a1a83e9d4be829f49b4ad31c36c36d9c5397cbba36194292b61f23663a6a564e",
+    "less": "87daa5967991b458f6b2d527ea6b8406cd0625f86c0310168458ccaa9f59f3a4",
+    "one_entity": "c19f7d72201f39bbdc96ac74dd30e2fcecc4f601de1776bbd4f4d8ff750fab3a",
+    "active": "0a5241dcea711a4676228d0b50f7950ceb6322450f8ed6a5f9c959e78ded8e66",
+    "no_hypothesis": "6995f095e0bbb0df0e33ac37413a349324cf785b659ca0e4a67c77d5eed044a9",
 }
 
 

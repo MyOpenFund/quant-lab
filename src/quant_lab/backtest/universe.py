@@ -37,7 +37,7 @@ from quant_lab.backtest.instruments import Disclosure
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 
-__all__ = ["NAMES_STOPPED_TOGETHER", "DelistingPolicy", "Disclosure", "StopWindow", "UniverseRule", "class_prints",
+__all__ = ["DelistingPolicy", "Disclosure", "StopWindow", "UniverseRule", "class_prints",
            "class_share", "members_hash", "pre_run_checks", "prices_stop_check"]  # fmt: skip
 
 
@@ -144,9 +144,6 @@ class UniverseRule:
 
 # --- a price file that stops, sparse prints -----------------------------------------------------------------
 
-# Names sharing one last-print session on one close, disclosed (names_stopped_together) [OURS: three names stopping
-# on the same session is rare for independent delistings and typical of a file or a feed that stops]
-NAMES_STOPPED_TOGETHER = 3
 SHOWN = 5
 
 
@@ -162,8 +159,10 @@ def _causes(last: date) -> str:
     return (
         f"the price data ends or pauses at {last}; if these names trade on another calendar, a holiday there can "
         "look like this; if prices are published sessions after their session, the lag adds to the sessions "
-        f"without a price: raise stale_sessions; otherwise extend the data, end the period before {last}, or set "
-        "prices_stop_share: null (or off on the class) to book them as delistings"
+        "without a price: raise stale_sessions; if the names print sparsely for part of the period (monthly, then "
+        "daily), their print spacing there exceeds stale_sessions: raise it to that spacing; otherwise extend the "
+        f"data, end the period before {last}, or set prices_stop_share: null (or off on the class) to book them as "
+        "delistings"
     )
 
 
@@ -180,7 +179,10 @@ class StopWindow:
     live at the close ``stale_sessions + 1`` closes back (a mark, not stale; a name first printed or first known
     since is not counted) against those of them that went stale since; a share of at least the class's
     ``prices_stop_share`` is ``[prices_stop]``. A stop staggered over a few sessions, or ids renamed with their
-    history backfilled, fall in one window."""
+    history backfilled after the stop (or with no gap), fall in one window. Not caught: a rename whose new ids were
+    live before the stop (their history known all along, or one session of overlap): the class then counts both
+    sets, and half of it stopping looks like a wave of delistings (``names_stopped_together`` discloses it). The
+    denominator is the class of the table (its instrument class), not the universe."""
 
     def __init__(self, stale_sessions: int) -> None:
         # the window spans stale_sessions + 1 closes: a name that prints on its last session goes stale
@@ -274,12 +276,10 @@ def class_prints(view, book, end: date) -> dict[str, dict[str, tuple[np.ndarray,
     return out
 
 
-def _sparse(
-    cls: str, per: dict, stale: int, share: float | None
-) -> tuple[QuantLabError | None, Disclosure | None]:
+def _sparse(cls: str, per: dict, stale: int, share: float) -> tuple[QuantLabError | None, Disclosure | None]:
     """Per name, the median spacing of its prints; names whose median leaves at least ``stale`` sessions without a
     price between prints are sparse. A share of sparse names of at least ``share`` (the class's price-stop share,
-    else 0.9) is ``[sparse_prints]``; fewer are disclosed (``sparse_names``)."""
+    else ``universe.delisting.sparse_share``) is ``[sparse_prints]``; fewer are disclosed (``sparse_names``)."""
     spaced = {e: np.diff(a[0]) for e, a in per.items() if len(a[0]) > 1}
     if not spaced:
         return None, None
@@ -288,7 +288,7 @@ def _sparse(
         return None, None
     longest = max(int(spaced[e].max()) for e in sparse)
     names = ", ".join(sparse[:SHOWN])
-    if len(sparse) / len(spaced) >= (share if share is not None else 0.9):
+    if len(sparse) / len(spaced) >= share:
         return QuantLabError(
             "sparse_prints",
             f"class {cls!r}: {len(sparse)} of {len(spaced)} names print sparsely, every "
@@ -325,6 +325,7 @@ def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclo
     refusal and the disclosures (``names_stopped_together``, ``sparse_names``, ``constant_prints_at_end``)."""
     dl = sheet.universe.delisting
     stale = dl.stale_sessions
+    together_min = dl.names_stopped_together
     closes = _last_close_index(view, book, sheet)
     if not closes:
         return None, []
@@ -333,7 +334,8 @@ def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclo
     prints = class_prints(view, book, end)
     notes: list[Disclosure] = []
     for cls, per in sorted(prints.items()):
-        err, note = _sparse(cls, per, stale, class_share(book, cls, sheet))
+        own = class_share(book, cls, sheet)
+        err, note = _sparse(cls, per, stale, own if own is not None else dl.sparse_share)
         if err is not None:
             return err, notes
         if note is not None:
@@ -374,9 +376,9 @@ def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclo
         for t in range(1, len(closes) + 1):
             start, hit = win.step(live[t - 1], live[t], stale_m[t])
             newly = live[t - 1] & stale_m[t]
-            if newly.sum() >= NAMES_STOPPED_TOGETHER:
+            if newly.sum() >= together_min:
                 vals, counts = np.unique(mark[t][newly], return_counts=True)
-                if counts.max() >= NAMES_STOPPED_TOGETHER:
+                if counts.max() >= together_min:
                     together += 1
                     example = example or (int(counts.max()), days[int(vals[np.argmax(counts)])].astype(date),
                                           days[ci[t - 1]].astype(date))  # fmt: skip
@@ -390,7 +392,7 @@ def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclo
         if together:
             k_, last, at_ = example
             notes.append(Disclosure(
-                "names_stopped_together", f"class {cls!r}: on {together} close(s), at least {NAMES_STOPPED_TOGETHER} "
+                "names_stopped_together", f"class {cls!r}: on {together} close(s), at least {together_min} "
                 f"names went stale with one last price (first: {k_} names on {last}, stale at the {at_} close): a "
                 "file or a feed that stops for part of a class?", together))  # fmt: skip
         if book.classes[cls].kind != "return":

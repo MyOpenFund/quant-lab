@@ -90,10 +90,6 @@ __all__ = ["DECISION_STREAM", "DRYRUN_STREAM", "DUST_UNITS", "INJECTION_STREAM",
 # dust of about 1e-17 units, which is no trade].
 DUST_UNITS = 1e-15
 NEVER_PRICED_SHOWN = 5
-# A single booked growth beyond this factor (up or down) with no split in its segment is disclosed
-# (implausible_growth) [OURS: a x5 move between two prints is rare for a listed share and typical of another
-# company's price under a reused id]
-IMPLAUSIBLE_GROWTH = 5.0
 """How many names the ``never_priced`` disclosure lists (the first, sorted)."""
 
 DECISION_STREAM = 0
@@ -673,7 +669,8 @@ def _run(
     universes: list[tuple[str, ...]] = []
     newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
     live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
-    flagged: list[tuple[str, date, date, float]] = []  # growths beyond IMPLAUSIBLE_GROWTH, split or not
+    flagged: list[tuple[str, date, date, float]] = []  # growths beyond implausible_growth, split or not
+    bound = sheet.universe.delisting.implausible_growth
     stop_window = StopWindow(policy.stale_sessions)
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
@@ -712,9 +709,7 @@ def _run(
             kind = type(it)
             if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
                 newest_mark[0] = it.known[-1]  # one instant per batch
-                far = np.flatnonzero(
-                    (it.growth > IMPLAUSIBLE_GROWTH) | (it.growth < 1.0 / IMPLAUSIBLE_GROWTH)
-                )
+                far = np.flatnonzero((it.growth > bound) | (it.growth < 1.0 / bound))
                 for j in far.tolist():
                     ev_ = it.event(j)
                     flagged.append((ev_.entity, ev_.prev_session, ev_.session, float(ev_.growth)))
@@ -786,7 +781,7 @@ def _run(
                     if executor.cancel(it.entity, "stale", it.known_at):
                         interval_cancels.extend((it.entity, "stale", it.known_at, o.decision) for o in queue)
                 if kind is NewMark:
-                    if not 1.0 / IMPLAUSIBLE_GROWTH <= it.growth <= IMPLAUSIBLE_GROWTH:
+                    if not 1.0 / bound <= it.growth <= bound:
                         flagged.append((it.entity, it.prev_session, it.session, float(it.growth)))
                     fill(it)
                     record(it.entity, it.session)
@@ -1068,8 +1063,8 @@ def _run(
     if implausible:
         first = "; ".join(f"{e} {s_} x{g:.3g}" for e, _, s_, g in implausible[:NEVER_PRICED_SHOWN])
         disc.append(Disclosure(
-            "implausible_growth", f"{len(implausible)} booked growth(s) beyond x{IMPLAUSIBLE_GROWTH:g} or "
-            f"/{IMPLAUSIBLE_GROWTH:g} with no split in their segment (a reused id, a missing split, a bad "
+            "implausible_growth", f"{len(implausible)} booked growth(s) beyond x{bound:g} or "
+            f"/{bound:g} (universe.delisting.implausible_growth) with no split in their segment (a reused id, a missing split, a bad "
             f"print?): {first}", len(implausible)))  # fmt: skip
     if counters.get("reversals"):
         disc.append(Disclosure(
