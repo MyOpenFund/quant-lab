@@ -34,6 +34,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -150,6 +151,12 @@ def read_status(directory: str | Path) -> dict[str, Any]:
     return body
 
 
+LOCK_RETRY_SECONDS = 0.05
+"""How long ``run_lock`` retries the exclusive lock before refusing ``[run_in_progress]`` [OURS]: a status probe
+(``observed_status``) holds a shared lock for an instant, which must not refuse a starting run."""
+LOCK_RETRY_STEP = 0.005
+"""The pause between two tries of ``run_lock`` [OURS]."""
+
 INTERRUPTED = (
     "interrupted: the run's process ended without writing its status (killed, or the machine stopped)"
 )
@@ -165,10 +172,14 @@ def _lock_held(d: Path) -> bool | None:
         fd = os.open(d / LOCK_FILE, os.O_RDONLY)
     except FileNotFoundError:
         return False  # a run removes its lock file when it ends; a killed one leaves it, unlocked
+    except OSError:
+        return None  # an unreadable lock file: cannot tell
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
+    except OSError:
+        return None  # no flock on this file system: cannot tell
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
@@ -182,7 +193,12 @@ def observed_status(directory: str | Path) -> dict[str, Any]:
     written. For a client polling a run (``backtest status``); the run's own code reads ``read_status``."""
     body = read_status(directory)
     if body["state"] == "running" and _lock_held(Path(directory)) is False:
-        body = {**body, "state": "failed", "error": INTERRUPTED, "written_state": "running"}
+        again = read_status(
+            directory
+        )  # the run may have completed and released its lock since the first read
+        if again["state"] != "running":
+            return again
+        body = {**again, "state": "failed", "error": INTERRUPTED, "written_state": "running"}
     return body
 
 
@@ -202,6 +218,19 @@ def _drop_inherited_locks() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_inherited_locks)
+
+
+def _flock_retrying(fd: int) -> None:
+    """The exclusive lock on ``fd``, tried for ``LOCK_RETRY_SECONDS``; ``BlockingIOError`` after."""
+    deadline = time.monotonic() + LOCK_RETRY_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(LOCK_RETRY_STEP)
 
 
 @contextlib.contextmanager
@@ -225,7 +254,7 @@ def run_lock(directory: str | Path) -> Iterator[None]:
     else:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, STATUS_MODE)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _flock_retrying(fd)
             st = os.fstat(fd)
             now = os.stat(path)  # the file locked must still be the one named (a release may have removed it)
             if (st.st_dev, st.st_ino) != (now.st_dev, now.st_ino):

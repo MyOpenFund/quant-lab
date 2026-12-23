@@ -718,3 +718,100 @@ def test_delistings_count_held_positions_only():
     w2.rows = [r for r in w2.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
     s = constant_sheet(w2, universe={"static": {"entities": ["A"]}})  # B priced, never held
     assert run_backtest(s, w2.catalog()).result.diagnostics.delistings == 0
+
+
+# --- observed_status and the run lock ------------------------------------------------------------------------
+
+
+def _running(tmp_path):
+    d = tmp_path / "run"
+    d.mkdir()
+    write_status(d, "running", "nulls", 7, 20)
+    return d
+
+
+def test_observed_status_without_a_lock_file_is_interrupted(tmp_path):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    body = jobs.observed_status(d)
+    assert body["state"] == "failed" and body["error"] == jobs.INTERRUPTED
+    assert not (d / jobs.LOCK_FILE).exists()  # the probe never creates the lock file
+
+
+def test_observed_status_keeps_a_left_lock_file(tmp_path):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    (d / jobs.LOCK_FILE).write_text("")
+    assert jobs.observed_status(d)["state"] == "failed"
+    assert (d / jobs.LOCK_FILE).exists()  # nor removes it
+
+
+def test_a_run_completing_during_the_probe_reads_completed(tmp_path, monkeypatch):
+    d = _running(tmp_path)
+
+    def completes_then_probes(directory):
+        write_status(d, "completed", "done", 20, 20)  # the run finished and released its lock in between
+        return False
+
+    monkeypatch.setattr(jobs, "_lock_held", completes_then_probes)
+    body = jobs.observed_status(d)
+    assert body["state"] == "completed" and "written_state" not in body
+
+
+def test_without_fcntl_the_status_is_as_written(tmp_path, monkeypatch):
+    d = _running(tmp_path)
+    monkeypatch.setattr(jobs, "fcntl", None)
+    assert jobs.observed_status(d)["state"] == "running"
+
+
+def test_an_unreadable_lock_file_leaves_the_status_as_written(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    (d / jobs.LOCK_FILE).write_text("")
+    real_open = os.open
+
+    def refuse(path, *a, **k):
+        if str(path).endswith(jobs.LOCK_FILE):
+            raise PermissionError("no")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(jobs.os, "open", refuse)
+    assert jobs._lock_held(d) is None and jobs.observed_status(d)["state"] == "running"
+
+
+def test_run_lock_waits_out_a_probe(tmp_path):
+    """A probe's shared lock held for a moment does not refuse a starting run."""
+    fcntl = pytest.importorskip("fcntl")
+    import threading
+    import time
+
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / jobs.LOCK_FILE).write_text("")
+    fd = os.open(d / jobs.LOCK_FILE, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+
+    def release():
+        time.sleep(jobs.LOCK_RETRY_SECONDS / 5)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    t = threading.Thread(target=release)
+    t.start()
+    with jobs.run_lock(d):
+        pass
+    t.join()
+
+
+def test_run_lock_still_refuses_a_held_directory(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / jobs.LOCK_FILE).write_text("")
+    fd = os.open(d / jobs.LOCK_FILE, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    try:
+        with pytest.raises(QuantLabError, match="run_in_progress"), jobs.run_lock(d):
+            pass
+    finally:
+        os.close(fd)
