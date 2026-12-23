@@ -866,8 +866,12 @@ def _md_cell(x: str) -> str:
 
 def _md_text(x: str) -> str:
     """One line of Markdown prose: newlines collapsed (a stored string cannot open a heading, a list or a block)
-    and a ``<`` that could open a tag escaped (no raw HTML; ``p < 0.05`` stays as written)."""
-    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join(x.split()))
+    a ``<`` that could open a tag escaped (no raw HTML; ``p < 0.05`` stays as written), ``[``, ``]`` and ``!``
+    backslash-escaped (no link or image) and a leading block marker escaped (no heading, list, quote, fence or
+    rule)."""
+    s = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join(x.split()))
+    s = re.sub(r"([\[\]!])", r"\\\1", s)
+    return re.sub(r"^([#>+*=~`_-]|\d+[.)])", r"\\\1", s)
 
 
 def to_markdown(blocks: list[Any]) -> str:

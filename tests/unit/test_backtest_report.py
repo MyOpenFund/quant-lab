@@ -727,3 +727,19 @@ def test_the_command_names_the_current_directory(costly, tmp_path, capsys, monke
     monkeypatch.chdir(d)
     assert main(["backtest", "report", ".", "--format", "md"]) == 0
     assert json.loads(capsys.readouterr().out)["run_dir"] == "run"
+
+
+@pytest.mark.parametrize(
+    "payload", ["# HEAD", "- item", "> quote", "1. one", "``` fence", "---", "* x", "+ y"]
+)
+def test_a_stored_string_cannot_open_a_markdown_block(payload):
+    assert rb._md_text(payload).startswith("\\")
+    md = rb.to_markdown([rb.Para(payload), rb.Bullets([payload]), rb.Table(["a"], [[payload]])])
+    for line in md.splitlines():
+        assert line not in (payload, f"- {payload}", f"| {payload} |")
+
+
+def test_links_and_images_are_escaped():
+    out = rb._md_text("see ![i](http://evil/t.png) and [ok](http://evil)")
+    assert "![" not in out and "](" not in out.replace("\\](", "") and "\\[ok\\]" in out
+    assert rb._md_text("p < 0.05") == "p < 0.05"
