@@ -113,6 +113,7 @@ class DefaultExecutor:
         self._pending: dict[str, list[Order]] = {}  # per entity, oldest first
         self._settled_at: datetime | None = None
         self._carried: set[tuple[int, str]] = set()
+        self._new_carried: set[tuple[int, str]] = set()  # first carried at the last settle
         self._costs: dict[str, float] = {}
         self.counters: dict[str, int] = defaultdict(int, dict.fromkeys(COUNTERS, 0))
 
@@ -124,6 +125,7 @@ class DefaultExecutor:
         calendar and the orders only."""
         cancelled: list[Order] = []
         carried: list[Order] = []
+        self._new_carried = set()
         close = self.calendar.close_utc
         for e in sorted(self._pending):
             keep = []
@@ -133,6 +135,7 @@ class DefaultExecutor:
                     keep.append(o)
                     if (o.decision, e) not in self._carried:
                         self._carried.add((o.decision, e))
+                        self._new_carried.add((o.decision, e))
                         self.counters["orders_carried"] += 1
                 else:
                     cancelled.append(o)
@@ -190,6 +193,12 @@ class DefaultExecutor:
         if not gone:
             return 0
         self.counters[f"cancelled_{reason}"] += len(gone)
+        if at == self._settled_at:  # carried at this decision and cancelled there: it was never carried
+            for o in gone:
+                if (o.decision, entity) in self._new_carried:
+                    self._new_carried.discard((o.decision, entity))
+                    self._carried.discard((o.decision, entity))
+                    self.counters["orders_carried"] -= 1
         return len(gone)
 
     def on_mark(self, ev: NewMark, ledger) -> list[TradeRecord]:

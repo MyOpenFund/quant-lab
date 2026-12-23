@@ -438,6 +438,13 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   names `cutoff_local: close` as the same-session fix (a lag of 0 first, at `execution.availability.lag_sessions`),
   and `orders_replaced_before_session` counts the orders cancelled; `fills_wait_for_publication` names a fix an
   explicit time accepts; the executor protocol requires `settle` and `on_mark` returns a list.
+- **The journal check of netted and carried orders.** A name's fills on one print tie to one trade step at their
+  net value; their records share one level and split the net cost by `|units|` (with data: the net value at the
+  class's `cost_bp`); `costs.session_cost_terms` counts their net value as traded. Each order is followed from its
+  decision to its one fill or cancellation through its carried lines (once per line, constant units and first
+  session, carried at every decision between, its trade its carried value grown to the fill); a moved target name
+  has an order (`journal.ORDER_WEIGHT_TOL`); with data, no carried order's fill was known when it was carried.
+  `orders_carried` no longer counts an order cancelled stale at the decision that would carry it.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

@@ -87,6 +87,7 @@ class _Mark:
 class _Entity:
     kind: str
     basis: str
+    cost_bp: float = 0.0  # its class's trading cost
     rows: list[tuple] = field(default_factory=list)  # (known_at, rank, session, role, value, observed_at)
     marks: list[_Mark] = field(default_factory=list)
     known: list[datetime] = field(default_factory=list)  # the marks' known_at, for bisect
@@ -182,7 +183,11 @@ class ReferencePath:
         for e, d, v, k, o in rows:
             ent = self.entities.get(e)
             if ent is None:
-                ent = self.entities[e] = _Entity(spec.kind, getattr(spec, "dividend_basis", "post_split"))
+                ent = self.entities[e] = _Entity(
+                    spec.kind,
+                    getattr(spec, "dividend_basis", "post_split"),
+                    getattr(spec, "cost_bp", None) or 0.0,
+                )
             ent.rows.append((k, rank, d, role, v, o))
 
     @staticmethod
@@ -379,6 +384,11 @@ class ReferencePath:
             return []
         out = [(c[0], d, *c[1:]) for d, cs in ent.corrections.items() for c in cs]
         return sorted(out, key=lambda c: (c[0], c[1]))
+
+    def cost_bp(self, entity: str) -> float:
+        """The trading cost of the entity's class in basis points of the traded value (0 when none)."""
+        ent = self.entities.get(entity)
+        return 0.0 if ent is None else ent.cost_bp
 
     def kind(self, entity: str) -> str | None:
         ent = self.entities.get(entity)
