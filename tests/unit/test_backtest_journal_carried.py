@@ -562,3 +562,121 @@ def test_a_forged_level_change_is_caught(tmp_path):
     t = next(t for t in lines[i].trades if t.decision < lines[i].decision_id)
     lines[i].levels = {t.entity: [(0, 1.5)]}
     assert "carried value grown" in check_journal_lines(rehash(lines)).checks["fills_after_decisions"].detail
+
+
+def _late_world(correct: bool):
+    """A and B, every close of the period known 25 hours late; with ``correct``, A's 2024-01-18 print first ten
+    times too low, corrected an hour later."""
+    days = CAL.sessions_in_range(date(2023, 12, 1), date(2024, 2, 29))
+    w = World(("A", "B"), start=date(2024, 1, 2), end=date(2024, 2, 29))
+    for k, e in enumerate(w.entities):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= 1.001 + 0.002 * ((i + k) % 3)
+            c = CAL.close_utc(d)
+            known = c + timedelta(hours=25) if d >= w.start else c
+            if correct and e == "A" and d == date(2024, 1, 18):
+                w.price(e, d, p / 10, known=known, observed=c)
+                w.price(e, d, p, known=known + timedelta(hours=1), observed=c)
+            else:
+                w.price(e, d, p, known=known, observed=c)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, schedule={"daily": True},
+                evaluation={"lookahead_check": "off"},
+                kinds={"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}})  # fmt: skip
+    return w, s
+
+
+@pytest.mark.parametrize("fake", [1.5, 0.2])
+def test_an_invented_level_change_is_caught_with_data(monkeypatch, fake):
+    """A level change the data never had, booked consistently (the journal checks without data): the check with
+    data re-derives the level changes from the revisions of booked prints."""
+    from quant_lab.backtest.accounting import Ledger
+    from quant_lab.backtest.journal import _data_checks, journal_genesis
+
+    w, s = _late_world(correct=False)
+    apply0, marks0 = Ledger.apply, Ledger.apply_marks
+    done = []
+
+    def bump(led, e, session):
+        if not done and e == "A" and session == date(2024, 1, 18):
+            i = led._code["A"]
+            led._L[i] *= fake
+            led._op("L", i, fake)
+            done.append(1)
+
+    def apply(led, ev):
+        if hasattr(ev, "growth") and hasattr(ev, "session"):
+            bump(led, ev.entity, ev.session)
+        return apply0(led, ev)
+
+    def apply_marks(led, b):
+        for e, session in zip(b.entities, b.sessions, strict=True):
+            bump(led, e, session)
+        return marks0(led, b)
+
+    monkeypatch.setattr(Ledger, "apply", apply)
+    monkeypatch.setattr(Ledger, "apply_marks", apply_marks)
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False, statistic=False))
+    monkeypatch.undo()
+    assert done and any(x.levels for x in res.journal)
+    g = journal_genesis(res.sheet_hash, res.data_fingerprint)
+    assert check_journal_lines(res.journal, last_hash=res.journal[-1].hash, genesis=g).ok
+    c = _data_checks(res.journal, w.catalog(), s, res.root_as_of)
+    assert not c["levels_rederived"].ok and "no revision" in c["levels_rederived"].detail
+
+
+@pytest.mark.parametrize("forge", ["drop", "x1.5", "shift"])
+def test_a_forged_recorded_level_change_is_caught_with_data(forge):
+    from quant_lab.backtest.journal import _data_checks
+
+    w, s = _late_world(correct=True)
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False, statistic=False))
+    c = _data_checks(res.journal, w.catalog(), s, res.root_as_of)
+    assert c["levels_rederived"].ok, c["levels_rederived"].detail
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    i = next(k for k, x in enumerate(lines) if x.levels)
+    e = next(iter(lines[i].levels))
+    m = list(lines[i].levels[e])
+    if forge == "drop":
+        m.pop(0)
+    elif forge == "x1.5":
+        m[0] = (m[0][0], m[0][1] * 1.5)
+    else:
+        m[0] = (m[0][0] + 1, m[0][1])
+    lines[i].levels = {**lines[i].levels, e: m} if m else {k: v for k, v in lines[i].levels.items() if k != e}
+    assert not _data_checks(rehash(lines), w.catalog(), s, res.root_as_of)["levels_rederived"].ok
+
+
+def test_a_corrected_first_print_of_a_reused_id_checks_with_data():
+    """A name that prints again after the reuse bound is a new instrument; its first print, corrected later,
+    moves the ledger's level: the reference records the revision too."""
+    from quant_lab.backtest.journal import _data_checks
+
+    days = CAL.sessions_in_range(date(2023, 12, 1), date(2024, 2, 29))
+    w = World(("A", "B"), start=date(2024, 1, 2), end=date(2024, 2, 29))
+    restart = date(2024, 1, 22)
+    for k, e in enumerate(w.entities):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= 1.001 + 0.002 * ((i + k) % 3)
+            if e == "A" and date(2024, 1, 10) <= d < restart:
+                continue  # eight sessions without a price: the reuse bound is 6
+            c = CAL.close_utc(d)
+            if e == "A" and d == restart:
+                w.price(e, d, p * 0.7, known=c, observed=c)
+                w.price(e, d, p, known=c + timedelta(hours=3), observed=c)
+            else:
+                w.price(e, d, p, known=c, observed=c)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, schedule={"weekly": "wed"},
+                evaluation={"lookahead_check": "off"},
+                universe={"static": {"entities": ["A", "B"]}, "min_size": 1,
+                          "delisting": {"stale_sessions": 2, "reuse_after_sessions": 6}},
+                kinds={"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}})  # fmt: skip
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False, statistic=False))
+    assert res.counters["prices_resumed_as_new"] == 1 and any("A" in x.levels for x in res.journal)
+    bad = {
+        k: v.detail for k, v in _data_checks(res.journal, w.catalog(), s, res.root_as_of).items() if not v.ok
+    }
+    assert not bad, bad
