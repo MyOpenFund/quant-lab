@@ -1118,7 +1118,7 @@ def _nulls_question(s: StrategySheet, info, plan) -> Question:
         if plan is not None and not plan.reachable:
             on += (
                 f"; here the main null cannot run (time_shift_unreachable: {_shift_reach(plan)}): use "
-                f"{SHIFT_REMEDIES}"
+                f"{SHIFT_REMEDIES}, or {_relabel_patch(s)}"
             )
     else:
         on = f"{PROPOSED_NULL_DRAWS} random draws, the confirmatory minimum"
@@ -1139,8 +1139,9 @@ def _nulls_question(s: StrategySheet, info, plan) -> Question:
 
 
 def _timing_question(s: StrategySheet, plan) -> Question | None:
-    """The timing question, ``None`` when fewer than two real choices (time shift, relabelling) remain: ``auto``
-    then takes the only one, or none can run and ``time_shift_unreachable`` names the remedies."""
+    """The timing question, ``None`` when no real choice (time shift, relabelling) remains (``time_shift_unreachable``
+    names the remedies) or when the only one is a reachable time shift, which ``auto`` takes anyway. A lone
+    relabelling is asked: ``auto`` would take the unreachable time shift."""
     n = len(s.universe.static.entities)
     options = []
     if plan is not None and plan.reachable:
@@ -1168,7 +1169,7 @@ def _timing_question(s: StrategySheet, plan) -> Question | None:
         auto = f"the time shift, which cannot run here (time_shift_unreachable: {_shift_reach(plan)})"
     else:
         auto = f"the time shift (below {RELABEL_MEDIAN_MIN} names)"
-    if len(options) < 2:
+    if not options or (len(options) == 1 and options[0].value["evaluation.nulls.kind"] == "time_shift"):
         return None
     options.append(Option({"evaluation.nulls.kind": "auto"}, f"auto: {auto}"))
     return _question(
@@ -1182,6 +1183,21 @@ def _timing_question(s: StrategySheet, plan) -> Question | None:
     )
 
 
+RELABEL_PATCH = (
+    "set evaluation.nulls.kind: relabel (it runs from two names and tests which names get which scores, not their "
+    "timing)"
+)
+
+
+def _relabel_patch(s: StrategySheet) -> str:
+    """The relabelling remedy of an unreachable time shift: the patch when the universe can be relabelled (a
+    members universe, or a static one of at least ``RELABEL_MIN_SCORED`` names), else a universe of more names."""
+    st = s.universe.static
+    if st is None or len(st.entities) >= RELABEL_MIN_SCORED:
+        return RELABEL_PATCH
+    return f"relabel a universe of at least {RELABEL_MEDIAN_MIN} names"
+
+
 def _null_warnings(s: StrategySheet, plan) -> list[SheetProblem]:
     """The time shift's reach when it is the main null (before a run, nominal sessions per decision) and the
     null and search parameters at a non-default value."""
@@ -1193,7 +1209,7 @@ def _null_warnings(s: StrategySheet, plan) -> list[SheetProblem]:
                     "evaluation.nulls.time_shift",
                     "time_shift_unreachable",
                     f"{_shift_reach(plan)}: the main null cannot run (not_enough_data)",
-                    f"use {SHIFT_REMEDIES}, or relabel with at least {RELABEL_MEDIAN_MIN} names",
+                    f"use {SHIFT_REMEDIES}, or {_relabel_patch(s)}",
                 )
             )
         elif plan.tight:

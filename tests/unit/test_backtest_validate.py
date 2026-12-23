@@ -338,7 +338,8 @@ def test_questions_on_a_bare_sheet():
         "fill_time",
         "family",
         "nulls",
-    ]  # fmt: skip  (no timing: the time shift cannot run on a year, so relabel is the only choice)
+        "timing",
+    ]  # fmt: skip  (the time shift cannot run on a year: relabel is the only patch that runs)
 
 
 def test_members_universe_asks_for_the_delisting_return():
@@ -402,7 +403,7 @@ def test_model_without_card_asks(monkeypatch):
     monkeypatch.setattr(Momentum, "info", replace(Momentum.info, card=None))
     monkeypatch.setattr(Momentum, "__init__", lambda self, p: setattr(self, "params", p))
     q = question(validate_sheet(BARE), "model_card")
-    assert ids(validate_sheet(BARE).questions)[-3] == "model_card" and "'momentum'" in q.question
+    assert ids(validate_sheet(BARE).questions)[-4] == "model_card" and "'momentum'" in q.question
 
 
 def test_deterministic():
@@ -746,8 +747,13 @@ def test_timing_question_options():
         5,
         period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
         model_params={"lookback": 252},
-    )  # unreachable: relabel alone
-    assert "timing" not in qids(validate_sheet(few))
+    )  # unreachable: relabel alone is the only patch that runs, so it is asked
+    q = question(validate_sheet(few), "timing")
+    assert [o.value for o in q.options] == [
+        {"evaluation.nulls.kind": "relabel"},
+        {"evaluation.nulls.kind": "auto"},
+    ]
+    assert "cannot run" in q.options[-1].consequence
     d = static_raw(5)
     d["evaluation"] = {"nulls": {"kind": "relabel"}}
     assert "timing" not in qids(validate_sheet(d))
@@ -926,3 +932,13 @@ def test_input_errors_land_at_universe_and_no_decisions_at_period(monkeypatch):
     assert ("universe", "bad_members") in {(p.path, p.code) for p in v.errors}
     d = sheet_dict(period={"start": "2020-01-04", "end": "2020-01-05", "as_of": "2021-01-31T00:00:00Z"})
     assert ("period", "no_decisions") in {(p.path, p.code) for p in validate_sheet(d).errors}
+
+
+def test_the_unreachable_time_shift_names_the_relabel_patch():
+    few = static_raw(5, period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+                     model_params={"lookback": 252})  # fmt: skip
+    v = validate_sheet(few)
+    assert "evaluation.nulls.kind: relabel" in warning(v, "time_shift_unreachable").fix
+    assert "evaluation.nulls.kind: relabel" in question(v, "nulls").options[0].consequence
+    one = one_entity_raw()  # one name: no relabel patch to name
+    assert "evaluation.nulls.kind: relabel" not in warning(validate_sheet(one), "time_shift_unreachable").fix

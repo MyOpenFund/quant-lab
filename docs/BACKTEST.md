@@ -143,10 +143,13 @@ placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
   a model that reads text) and the cost rule, "about one replay of the run per draw (per offset for the time
   shift)": a number comes only from a first run with `--null-estimate`. Options: `PROPOSED_NULL_DRAWS` (200)
   draws, whose consequence says that the time shift enumerates its offsets and, when it is the main null and
-  unreachable, that it cannot run and how to reach it; or none.
+  unreachable, that it cannot run and how to reach it (among the remedies the `evaluation.nulls.kind: relabel`
+  patch, on a universe of at least two names; also in `time_shift_unreachable`'s fix); or none.
 - `timing`: `time_shift` only when the nominal plan is reachable, `relabel` only with at least
-  `nulls.RELABEL_MIN_SCORED` names, and `auto` (the default). The rule name is not a condition; after the run,
-  `timing_not_tested` covers a larger book whose realised exposure varies.
+  `nulls.RELABEL_MIN_SCORED` names, and `auto` (the default). It is not asked when neither can run (the warning
+  names the remedies) or when the only choice is a reachable time shift (what `auto` does anyway); a lone
+  `relabel` is asked, since `auto` would take the unreachable time shift. The rule name is not a condition; after
+  the run, `timing_not_tested` covers a larger book whose realised exposure varies.
 
 ## Clocks
 
@@ -1775,7 +1778,7 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    (`universe.static.selected_at`), `delisting_return` (`universe.delisting.delisting_return`), `benchmark`
    (`<hypothesis or evaluation>.benchmark.entity`), `fill_time` (`schedule.time`,
    `execution.availability.cutoff_local`), `model_card` (`signal.model`), `family` (`family`), `nulls`
-   (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`, asked only when both nulls can run).
+   (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`, asked when there is a choice that changes what runs).
    Hold the user's `nulls` answer until step 3: the estimate needs a sheet without draws. Show the `warnings`,
    among them `time_shift_unreachable`, `time_shift_tight`, `long_biased_net_leg`, `benchmark_explains_little`,
    `no_costs` and `nulls_off`.
@@ -1984,7 +1987,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | look-ahead cold cache | the rerun's input services (or a factory's) with `cache=None`, so its engine makes a fresh `MeasureCache` | `lookahead._fresh_inputs` | cold cache from the spec; the route [OURS] |
 | `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
 | `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
-| validate questions | the eleven questions, their wording, options and consequences; open while the field is not declared (`timing` also needs two real choices) | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
+| validate questions | the eleven questions, their wording, options and consequences; open while the field is not declared (`timing` also needs a choice that changes what `auto` runs) | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
 | run lock retry | `run_lock` retries the exclusive lock for 0.05 s (every 0.005 s) before `[run_in_progress]`, so a status probe's instant shared lock never refuses a starting run | `jobs.LOCK_RETRY_SECONDS`, `jobs.LOCK_RETRY_STEP` | [OURS] |
 | never-priced names shown | the first 5, sorted | `engine.NEVER_PRICED_SHOWN` | [OURS] |
 | validate answers | an option and the default are patches of dotted sheet paths; `<...>` strings are placeholders | `validate.Option`, `validate.Question` | [OURS] |
