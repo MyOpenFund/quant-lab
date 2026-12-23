@@ -98,7 +98,7 @@ P_DISTS = ("t", "normal")
 
 LRV_METHODS = ("ewc", "nw", "nw_legacy")
 """Long-run variance estimators: EWC (default, LLSW 2018), Newey-West with the LLSW truncation rule and
-fixed-b p-values, and the phase 1 Newey-West (``nw_legacy``)."""
+fixed-b p-values, and the legacy Newey-West (``nw_legacy``) with a fixed or rule-of-thumb lag."""
 
 
 def check_lrv(value) -> str:
@@ -108,7 +108,7 @@ def check_lrv(value) -> str:
 
 
 OVERSIZED_BELOW_PERIODS = 60
-"""Below this many periods the phase 1 Newey-West t (``lrv="nw_legacy"``, lags 6) has a materially oversized
+"""Below this many periods the legacy Newey-West t (``lrv="nw_legacy"``, lags 6) has a materially oversized
 analytic p; results of that method flag it with ``analytic_p_oversized``."""
 
 

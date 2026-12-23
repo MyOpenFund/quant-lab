@@ -173,6 +173,44 @@ def test_src_names_no_private_document():
     )
 
 
+PHASE_LABEL = r"\bphase[ _-]?\d"
+"""A process phase ("phase 1", "phase 2a") is private to the project's plans; outputs name the method."""
+PHASE_SCOPE_EXCLUDED = ("backtest", "cli.py")
+"""Changed elsewhere for now; to join the scan once that work lands."""
+
+
+def phase_label_lines(root: Path, readme: Path) -> list[str]:
+    rx = re.compile(PHASE_LABEL, re.IGNORECASE)
+    files = [
+        p
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+        and p.suffix.lower() in SUFFIXES
+        and p.relative_to(root).parts[0] not in PHASE_SCOPE_EXCLUDED
+    ]
+    hits = []
+    for path in [*files, readme]:
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if rx.search(line):
+                hits.append(f"{path.name}:{n}: {line.strip()}")
+    return hits
+
+
+def test_outputs_and_readme_name_no_process_phase():
+    assert phase_label_lines(SRC, SRC.parents[1] / "README.md") == []
+
+
+def test_phase_detector_catches_a_label(tmp_path):
+    root = tmp_path / "src"
+    (root / "stats").mkdir(parents=True)
+    (root / "stats" / "x.py").write_text('LABEL = "Newey-West (phase 1)"\n', encoding="utf-8")
+    (root / "backtest").mkdir()
+    (root / "backtest" / "y.py").write_text("# phase 2a\n", encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text("Version 0.1.0, Phase 2: backtests\n", encoding="utf-8")
+    assert len(phase_label_lines(root, readme)) == 2
+
+
 def test_backtest_is_imported_only_by_cli_and_report():
     import ast
 
