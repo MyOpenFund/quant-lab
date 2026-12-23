@@ -596,7 +596,8 @@ def _run(
     avail = availability_rule(sheet)
     tracker = MarkTracker(book)
     ledger = Ledger(sheet.cash.initial_equity, CashTerms.from_sheet(sheet))
-    executor = get_executor(sheet.execution.executor, avail, book)
+    # cancel until sizing nets the carried orders: an unfilled order is cancelled at the next decision
+    executor = get_executor(sheet.execution.executor, avail, book, calendar=cal, unfilled="cancel")
     policy = DelistingPolicy.from_sheet(sheet)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
@@ -626,8 +627,12 @@ def _run(
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
 
     def fill(ev: NewMark) -> None:
-        tr = executor.on_mark(ev, ledger)
-        if tr is not None:
+        tr = executor.on_mark(
+            ev, ledger
+        )  # the fills of the mark (one TradeRecord or None: an older executor)
+        if isinstance(tr, list):
+            interval_trades.extend(tr)
+        elif tr is not None:
             interval_trades.append(tr)
 
     last_val = np.zeros(0)  # by code: the last value recorded (0 before any record)
@@ -695,8 +700,9 @@ def _run(
                         record(names[i], it.session)
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
-                        if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
-                            interval_cancels.append((e, "stale", it.at))
+                        if stale[ledger.code(e)]:  # every pending order of the entity, one line each
+                            n_cancelled = int(executor.cancel(e, "stale", it.at))
+                            interval_cancels.extend([(e, "stale", it.at)] * n_cancelled)
                 ledger.check_identity()
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()

@@ -699,7 +699,13 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     if check(lambda: decision_schedule(s), "schedule"):
         check(lambda: check_orders_can_fill(s), "schedule.time")
     check(
-        lambda: get_executor(s.execution.executor, availability_rule(s), InstrumentBook.from_sheet(s)),
+        lambda: get_executor(
+            s.execution.executor,
+            availability_rule(s),
+            InstrumentBook.from_sheet(s),
+            calendar=TradingCalendar(s.schedule.calendar),
+            unfilled=s.execution.unfilled,
+        ),
         "execution.executor",
     )
     return out
