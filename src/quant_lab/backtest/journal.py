@@ -40,7 +40,7 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -921,6 +921,8 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
     long_r = sheet.universe.delisting.delisting_return.long
     short_r = sheet.universe.delisting.delisting_return.short
     provisional: dict[str, list] = {}  # entity -> [exit value, exit return, delisting close]
+    # entity -> [exit value, exit return, value held at the resume, exit mark, resume session, resume known_at]
+    resumed: dict[str, list] = {}
     _repricing_checks(lines, ref, root, f["repricing_rederived"])
     for i, x in enumerate(lines):
         lo = x.t_d
@@ -1013,29 +1015,45 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
         for e in sorted(provisional):
             v_exit, xr, at = provisional[e]
             resume = next(iter(ref.marks_in(e, at, root)), None)
-            if ref.kind(e) != "return":  # a correction of the stale mark scales the exit
-                m = ref.mark_at(e, at)
-                ratios = {k: q for k, _, _, q in ref.corrections(e, m)}  # the level ratio of each revision
-                last = None
-                for k, val in ref.versions(e, m):
-                    if k <= at:
-                        last = val
-                        continue
-                    if resume is not None and k > resume.known_at:
-                        break
-                    if lo < k <= hi and last is not None and val != last:
-                        q = ratios.get(k, val / last)
-                        amount = v_exit * (q - 1.0) * (1.0 + xr)
-                        exit_leg += amount
-                        terms.append(amount)
-                        v_exit *= q
-                    last = val
-                provisional[e][0] = v_exit
+            m = ref.mark_at(e, at)
+            # a correction of the stale mark scales the exit by its ratio; one of an earlier print whose growth held
+            # a dividend scales the level from its next mark on, the exit with it
+            for k, d, _, _, q, after, nxt in ref.all_corrections(e):
+                if k <= at or (resume is not None and k > resume.known_at) or not lo < k <= hi:
+                    continue
+                fac = q if d == m else (after if d < m and nxt is not None and nxt <= m else 1.0)
+                if fac != 1.0:
+                    amount = v_exit * (fac - 1.0) * (1.0 + xr)
+                    exit_leg += amount
+                    terms.append(amount)
+                    v_exit *= fac
+            provisional[e][0] = v_exit
             if resume is not None and lo < resume.known_at <= hi:
                 amount = v_exit * resume.growth - v_exit * (1.0 + xr)
                 reversal_leg += amount
                 terms.append(amount)
                 del provisional[e]
+                resumed[e] = [v_exit, xr, v_exit * resume.growth, m, resume.session, resume.known_at]
+        for e in sorted(resumed):
+            v_exit, xr, h, m, back, known = resumed[e]
+            for k, d, _, _, q, after, nxt in ref.all_corrections(e):
+                if k <= known or not lo < k <= hi:
+                    continue
+                if d == back:  # the resume print corrected: the reversal held the exit value through it
+                    amount = h * (q - 1.0)
+                    reversal_leg += amount
+                    terms.append(amount)
+                    h *= q
+                elif d == m:  # the exit mark corrected after the resume: exit and reversal offset
+                    v_exit *= q
+                elif d < m and after != 1.0 and nxt is not None and nxt <= m:
+                    a = v_exit * (after - 1.0) * (1.0 + xr)
+                    b = (after - 1.0) * (h - v_exit * (1.0 + xr))
+                    exit_leg += a
+                    reversal_leg += b
+                    terms.extend((a, b))
+                    v_exit, h = v_exit * after, h * after
+            resumed[e] = [v_exit, xr, h, m, back, known]
         scale = math.fsum(abs(t) for t in terms)
         for leg, want_leg in (("delisting", exit_leg), ("reversals", reversal_leg)):
             have = x.cash.legs.get(leg, 0.0)
@@ -1053,17 +1071,15 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
 
 
 def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: _Fails) -> None:
-    """``repricing_rederived``, both ways. Every revision of a traded print known after its fill (the reference's
-    ``corrections``, in ``known_at`` order) must have its record in the line whose interval ``(t_i, t_{i+1}]`` holds
-    its ``known_at`` (the root after the last line), with ``d_value = tau (ratio - 1)`` and ``d_cost = sum|tau|
-    (ratio - 1) x cost rate``, ``tau`` and ``sum |tau|`` the journal's trades at that session scaled by the earlier
-    revisions, ``ratio`` the level ratio and the cost rate the trades' booked cost over ``sum |tau|``, within
-    ``VALUE_TOL x max(1, |tau| (ratio + 1))``; and every record must be such a revision. A record at the session
-    after a revised one in the same line (a dividend ex around the revised session corrects the next mark too) is
-    not re-derived."""
-    fills: dict[
-        tuple[str, date], list
-    ] = {}  # (entity, session) -> [tau, sum |tau|, cost, first fill instant]
+    """``repricing_rederived``, both ways. The reference's revisions of each entity's booked prints, in
+    ``known_at`` order, re-price the journal's fills made before them: a revision of session ``s`` the fills at
+    ``s`` by its level ratio and, when the growth booked at ``s`` held a dividend, the fills from the next mark
+    on by its ``after`` ratio. Each such re-pricing must have its record in the line whose interval ``(t_i,
+    t_{i+1}]`` holds the revision's ``known_at`` (the root after the last line), with ``d_value = tau (f - 1)``
+    and ``d_cost = sum|tau| (f - 1) x cost rate`` (``tau`` and ``sum |tau|`` the trades' values at that session
+    scaled by the earlier re-pricings, the rate their booked cost over ``sum |tau|``), within ``VALUE_TOL x
+    max(|equity at the decision|, |tau| (f + 1))``; and every record must be such a re-pricing."""
+    fills: dict[tuple[str, date], list] = {}  # (entity, session) -> [tau, sum |tau|, cost rate, fill instant]
     for x in lines:
         for t in x.trades:
             f = fills.setdefault((t.entity, t.session), [0.0, 0.0, 0.0, t.fill_at])
@@ -1071,31 +1087,36 @@ def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: 
             f[1] += abs(t.value)
             f[2] += t.cost
             f[3] = min(f[3], t.fill_at)
+    for f in fills.values():
+        f[2] = f[2] / f[1] if f[1] else 0.0
     starts = [x.t_d for x in lines]
     want: dict[int, dict[tuple[str, date], list]] = {}
-    for (e, s), (tau, abs_tau, cost, at) in sorted(fills.items()):
-        rate = cost / abs_tau if abs_tau else 0.0
-        for k, _, _, ratio in ref.corrections(e, s):
-            if k <= at or k > root:
+    for e in sorted({e for e, _ in fills}):
+        sessions = sorted(t for x, t in fills if x == e)
+        for k, d, _, _, q, after, nxt in ref.all_corrections(e):
+            if k > root:
                 continue
             i = bisect.bisect_left(starts, k) - 1  # the line whose interval (t_i, t_{i+1}] holds k
-            if i < 0:
-                continue
-            want.setdefault(i, {}).setdefault((e, s), []).append(
-                (tau * (ratio - 1.0), abs_tau * (ratio - 1.0) * rate, max(1.0, abs(tau) * (ratio + 1.0)))
-            )
-            tau, abs_tau = tau * ratio, abs_tau * ratio
+            targets = [(d, q)]
+            if after != 1.0 and nxt is not None:
+                targets += [(t, after) for t in sessions if t >= nxt]
+            for t, f_ in targets:
+                fl = fills.get((e, t))
+                if fl is None or fl[3] >= k or i < 0:
+                    continue
+                tau, abs_tau, rate, _ = fl
+                want.setdefault(i, {}).setdefault((e, t), []).append(
+                    (tau * (f_ - 1.0), abs_tau * (f_ - 1.0) * rate, abs(tau) * (f_ + 1.0))
+                )
+                fl[0], fl[1] = tau * f_, abs_tau * f_
     for i, x in enumerate(lines):
         expected = want.get(i, {})
         got: dict[tuple[str, date], list] = {}
         for r in x.repriced:
             got.setdefault((r.entity, r.session), []).append(r)
-        revised = {(e, s) for e, s in expected}
         for key in sorted(set(got) | set(expected)):
             e, s = key
             have, exp = got.get(key, []), expected.get(key, [])
-            if not exp and _follows_a_revision(ref, e, s, revised):
-                continue
             if key not in fills:
                 fails.add(i, f"{e!r} is re-priced at {s} without a trade there")
                 continue
@@ -1105,18 +1126,13 @@ def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: 
                     f"{e!r} at {s}: {len(exp) - len(have)} revision(s) of a traded print with no re-pricing",
                 )
             elif len(have) > len(exp):
-                fails.add(i, f"{e!r} is re-priced at {s}, the data has no revision of that print in the line's "
-                             "interval")  # fmt: skip
+                fails.add(i, f"{e!r} is re-priced at {s}, the data has no revision that re-prices it in the "
+                             "line's interval")  # fmt: skip
+            floor = abs(x.equity_at_decision)
             for r, (d, dc, scale) in zip(have, exp, strict=False):
                 for what, v, w in (("d_value", r.d_value, d), ("d_cost", r.d_cost, dc)):
-                    if not (math.isfinite(v) and abs(v - w) <= VALUE_TOL * scale):
+                    if not (math.isfinite(v) and abs(v - w) <= VALUE_TOL * max(floor, scale)):
                         fails.add(i, f"{e!r} at {s}: {what} {v!r}, the data give {w!r}")
-
-
-def _follows_a_revision(ref, e: str, s: date, revised: set) -> bool:
-    """True when the mark before ``s`` is a session revised in the same line."""
-    before = [m.session for m in ref.marks_in(e, datetime.min.replace(tzinfo=UTC), ref.root) if m.session < s]
-    return bool(before) and (e, before[-1]) in revised
 
 
 def _first_close(closes: Sequence[datetime], cursor: datetime, until: datetime, *, inclusive: bool):

@@ -89,8 +89,11 @@ class _Entity:
     marks: list[_Mark] = field(default_factory=list)
     known: list[datetime] = field(default_factory=list)  # the marks' known_at, for bisect
     versions: dict[date, list[tuple[datetime, float]]] = field(default_factory=dict)  # price / level versions
-    # per session, each revision of a booked print: (known_at, old, new, level ratio)
-    corrections: dict[date, list[tuple[datetime, float, float, float]]] = field(default_factory=dict)
+    # per session, each revision of a booked print: (known_at, old, new, level ratio, ratio after, next mark)
+    corrections: dict[date, list[tuple]] = field(default_factory=dict)
+    parts: dict[date, tuple[float, float]] = field(
+        default_factory=dict
+    )  # (shares, cash) of each price growth
 
 
 class ReferencePath:
@@ -218,8 +221,8 @@ class ReferencePath:
                 continue
             old = values.get(d)
             if ent.kind != "return" and old is not None and old != v and d in booked:
-                ent.corrections.setdefault(d, []).append((k, old, v, self._ratio(ent, d, old, v, values, actions,
-                                                                                 ex_dates)))  # fmt: skip
+                nxt = next((m.session for m in ent.marks if m.session > d), None)
+                ent.corrections.setdefault(d, []).append((k, old, v, *self._ratio(ent, d, old, v), nxt))
             values[d] = v
             if ent.kind != "return":
                 ent.versions.setdefault(d, []).append((k, v))
@@ -231,27 +234,25 @@ class ReferencePath:
             if d <= mark:
                 continue
             g = self._growth(ent, mark, d, values, actions, ex_dates)
+            if ent.kind == "price":
+                ent.parts[d] = self._parts(ent, mark, d, actions, ex_dates)
             level *= g
             ent.marks.append(_Mark(d, k, o, g, v if ent.kind != "return" else level))
             booked.add(d)
             mark = d
         ent.known = [m.known_at for m in ent.marks]
 
-    @classmethod
-    def _ratio(cls, ent: _Entity, d: date, old: float, new: float, values, actions, ex_dates) -> float:
-        """The level ratio of a revision of session ``d``'s print: the growth of the segment from the mark before
-        ``d`` to ``d`` with the new print over the one with the old (the price ratio at the first mark)."""
-        prev = [m.session for m in ent.marks if m.session < d]
-        if not prev:
-            return new / old
-        m = prev[-1]
-        was = dict(values)
-        was[d] = old
-        now = dict(values)
-        now[d] = new
-        r_old = cls._growth(ent, m, d, was, actions, ex_dates)
-        r_new = cls._growth(ent, m, d, now, actions, ex_dates)
-        return new / old if r_new / r_old == new / old else r_new / r_old
+    @staticmethod
+    def _ratio(ent: _Entity, d: date, old: float, new: float) -> tuple[float, float]:
+        """A revision of session ``d``'s print, by the reference's own reading: the price ratio, unless the growth
+        booked at ``d`` held a dividend (a dividend known later is not in it), then ``(new x shares + cash) / (old
+        x shares + cash)`` of that growth; and the ratio of the level from the next mark on, ``ratio x old /
+        new`` (1 without such a dividend)."""
+        shares, cash = ent.parts.get(d, (1.0, 0.0))
+        if cash == 0.0:
+            return new / old, 1.0
+        ratio = (new * shares + cash) / (old * shares + cash)
+        return ratio, ratio * old / new
 
     @staticmethod
     def _growth(ent: _Entity, m: date, s: date, values, actions, ex_dates) -> float:
@@ -259,13 +260,19 @@ class ReferencePath:
             return 1.0 + values[s]
         if ent.kind == "index":
             return values[s] / values[m]
+        shares, cash = ReferencePath._parts(ent, m, s, actions, ex_dates)
+        return (shares * values[s] + cash) / values[m]
+
+    @staticmethod
+    def _parts(ent: _Entity, m: date, s: date, actions, ex_dates) -> tuple[float, float]:
+        """One share held at ``m`` walked to ``s``: the shares and the dividend cash."""
         shares, cash = 1.0, 0.0
         for x in ex_dates[bisect.bisect_right(ex_dates, m) : bisect.bisect_right(ex_dates, s)]:
             if x in actions["splits"]:
                 shares *= actions["splits"][x]
             if x in actions["dividends"]:
                 cash += actions["dividends"][x] * (shares if ent.basis == "post_split" else 1.0)
-        return (shares * values[s] + cash) / values[m]
+        return shares, cash
 
     # --- queries ----------------------------------------------------------------------------------------
 
@@ -340,16 +347,22 @@ class ReferencePath:
         ent = self.entities.get(entity)
         return [] if ent is None else list(ent.versions.get(session, ()))
 
-    def corrections(self, entity: str, session: date) -> list[tuple[datetime, float, float, float]]:
-        """The revisions of a booked print of one session, in ``known_at`` order: ``(known_at, old, new, level
-        ratio)``, the ratio that of the growth of the segment ending at the session (the price ratio unless a
-        dividend is ex in it)."""
+    def corrections(self, entity: str, session: date) -> list[tuple]:
+        """The revisions of a booked print of one session, in ``known_at`` order: ``(known_at, old, new, ratio,
+        after, next mark)``: the level ratio at the session (the price ratio unless the growth booked there held
+        a dividend), the ratio of the level from the next mark on (1 without such a dividend) and that next mark
+        (``None`` while the session is the mark)."""
         ent = self.entities.get(entity)
         return [] if ent is None else list(ent.corrections.get(session, ()))
 
-    def corrected_sessions(self, entity: str) -> list[date]:
+    def all_corrections(self, entity: str) -> list[tuple]:
+        """Every revision of the entity's booked prints, in ``known_at`` order: ``(known_at, session, old, new,
+        ratio, after, next mark)``."""
         ent = self.entities.get(entity)
-        return [] if ent is None else sorted(ent.corrections)
+        if ent is None:
+            return []
+        out = [(c[0], d, *c[1:]) for d, cs in ent.corrections.items() for c in cs]
+        return sorted(out, key=lambda c: (c[0], c[1]))
 
     def kind(self, entity: str) -> str | None:
         ent = self.entities.get(entity)

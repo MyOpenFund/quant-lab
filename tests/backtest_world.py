@@ -529,3 +529,57 @@ def badprint_world(
             else:
                 w.price("A", d, g, known=at, observed=k)
     return w
+
+
+def revised_world(
+    bad: dict | None = None,
+    *,
+    div: dict | None = None,
+    stop: tuple | None = None,
+    late_div: dict | None = None,
+    schedule: dict | None = None,
+    cost_bp: float = 10.0,
+    stale: int = 2,
+    initial_equity: float | None = None,
+) -> BadPrintWorld:
+    """``A`` on a +1 % a session path over January 2024, bought at half the equity by the ``constant`` model
+    (monthly from 2024-01-02, or ``schedule``). ``bad``: ``{session: [(share of the true price, known_at or None
+    for the close), ...]}``, the versions of that session's print in order; ``div``: ``{ex-date: share of the
+    true price}``, known in December; ``late_div``: ``{ex-date: (share, known_at)}``; ``stop``: ``(first session
+    without a print, resume session or None)``, with ``stale_sessions`` ``stale``. The oracle of a world is the
+    same call with every ``bad`` session at ``[(1.0, None)]`` (``truth_of``)."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2023, 12, 1), date(2024, 1, 31))
+    bad, div, late_div = bad or {}, div or {}, late_div or {}
+    cls = {"kind": "price", "source": "mkt", "currency": "USD", "cost_bp": cost_bp, "close": "close",
+           "dividends": "dividends"}  # fmt: skip
+    kw = {"kinds": {"stock": cls}, "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+          "portfolio": {"score": {}, "long_only": True, "gross": 0.5}, "schedule": schedule or {"monthly": "first"},
+          "evaluation": {"lookahead_check": "off"}}  # fmt: skip
+    if stop:
+        kw["universe"] = {"static": {"entities": ["A"]}, "delisting": {"stale_sessions": stale}}
+    if initial_equity is not None:
+        kw["cash"] = {"initial_equity": initial_equity}
+    w = BadPrintWorld(("A",), date(2024, 1, 2), date(2024, 1, 31), kw)
+    w.bad, w.args = bad, {"div": div, "stop": stop, "late_div": late_div, "schedule": schedule, "cost_bp": cost_bp,
+                          "stale": stale, "initial_equity": initial_equity}  # fmt: skip
+    p = 100.0
+    for i, d in enumerate(days):
+        if i:
+            p *= 1.01
+        w.true[d] = p
+        if d in div:
+            w.dividend("A", d, div[d] * p, known=close_at(days[0]))
+        if d in late_div:
+            w.dividend("A", d, late_div[d][0] * p, known=late_div[d][1])
+        if stop and d >= stop[0] and (stop[1] is None or d < stop[1]):
+            continue
+        for f, k in bad.get(d, [(1.0, None)]):
+            w.price("A", d, p * f, known=k, observed=close_at(d))
+    return w
+
+
+def truth_of(w: BadPrintWorld) -> BadPrintWorld:
+    """The oracle of a ``revised_world``: the true price from the start on every revised session."""
+    return revised_world({d: [(1.0, None)] for d in w.bad}, **w.args)

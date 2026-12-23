@@ -19,7 +19,11 @@ Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) a
   to ``s``; ``x = V_into(s) (ratio - 1)`` moves in the attribution from ``carried_to`` to ``s`` (no cash); the
   booked level and ``V_after`` at ``s`` are scaled by ``ratio``. Not re-priced: a return class (its corrections
   are segment deltas: ``ratio`` is ``None``). Interest, financing and borrow on the cash difference between the
-  fill and the correction are not back-accrued [OURS].
+  fill and the correction are not back-accrued [OURS]. With ``after != 1`` (a dividend in the growth booked at
+  ``s``) the level from ``carried_to`` on moves by ``after``: ``_rescale``. A corrected exit mark of a delisting
+  since resumed moves the exit return's share from the resume to the delisting session; a corrected resume
+  print moves the reversal booked there by ``h (ratio - 1)``, ``h`` the value held at the resume (in both
+  correction paths).
 - ``SegmentDelta`` (a late action or a late return): ``cash += V_after(a) delta L(c) / L(b)``, attributed to its
   session; ``c`` is the current mark while the position stayed open since ``b``, else the session it closed.
 - A trade of ``units`` at the fill session: ``tau = units L``; ``cash -= tau + |tau| cost_bp / 1e4``.
@@ -43,6 +47,8 @@ listed when it is held at the start or the end of the interval or has a step (th
 
 from __future__ import annotations
 
+import itertools
+import math
 import operator
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -243,7 +249,9 @@ class Ledger:
         # per entity and fill session: (tau, sum |tau|, cost_bp), scaled by every correction of that print
         self._fills: dict[str, dict[date, list[float]]] = defaultdict(dict)
         self._provisional: dict[str, tuple[float, float]] = {}
-        self._delisted_at: dict[str, date] = {}  # the session of each delisting's exit-return entry
+        # each delisting: [exit mark, delisting session, exit value, exit return, resume session, held value at
+        # the resume], the last two None while it is provisional; re-pricing scales them
+        self._exits: dict[str, list[list]] = defaultdict(list)
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
         self.counters: dict[str, int] = defaultdict(int)
@@ -491,6 +499,8 @@ class Ledger:
         if e in self._provisional:
             # prices resumed: book the reversal as if the exit value had been held through this mark
             v_exit, xr = self._provisional.pop(e)
+            rec = self._exits[e][-1]
+            rec[4], rec[5] = s, v_exit * r
             amount = v_exit * r - v_exit * (1.0 + xr)
             self.cash += amount
             self._leg("reversals", amount)
@@ -523,6 +533,8 @@ class Ledger:
             grown = v_exit * (ev.ratio - 1.0)  # the exit value's change, P&L of the mark
             amount = grown * (1.0 + xr)
             self._provisional[e] = (v_exit * ev.ratio, xr)
+            rec = self._exits[e][-1]
+            rec[2] = v_exit * ev.ratio
             self.cash += amount
             self._leg("delisting", amount)
             # a fill at the stale mark is re-priced as any (no phantom P&L): the exit scaling holds its value
@@ -530,7 +542,7 @@ class Ledger:
             if d is None:
                 d = dc = 0.0
             self._pnl(grown - d - dc, ev.session)
-            self._pnl(grown * xr, self._delisted_at.get(e, ev.session))  # the exit return, at the delisting
+            self._pnl(grown * xr, rec[1])  # the exit return's share, at the delisting
             self._L[i] *= ev.ratio
             self._set_level(i, ev.session)
             return
@@ -546,6 +558,18 @@ class Ledger:
         self._into[i] = float(self._into[i]) * r
         self._op("c", i, start, new - start)
         self._pnl(new - start - d - dc, ev.session)
+        self._correct_resume(e, ev.session, r)
+
+    def _correct_resume(self, e: str, s: date, r: float) -> None:
+        """A corrected print of a session where a delisted holding's prices resumed: the reversal booked there
+        held the exit value through that print, so it moves by ``h (r - 1)``, ``h`` the value held at the resume."""
+        for rec in self._exits.get(e, ()):
+            if rec[4] == s:
+                amount = rec[5] * (r - 1.0)
+                rec[5] *= r
+                self.cash += amount
+                self._leg("reversals", amount)
+                self._pnl(amount, s)
 
     def _reprice(self, e: str, s: date, ratio: float) -> tuple[float | None, float]:
         """Re-price the fills of ``e`` at ``s`` by ``ratio``: book ``cash -= d + dc`` in the ``repricing`` leg,
@@ -586,9 +610,73 @@ class Ledger:
         if x:
             self.attribution[s] += x
             self.attribution[to] -= x
+        for rec in self._exits.get(e, ()):
+            if rec[0] == s and rec[4] is not None:  # the exit mark of a delisting since resumed
+                share = (
+                    rec[2] * (r - 1.0) * rec[3]
+                )  # the exit return's share: at the delisting, not the resume
+                self.attribution[rec[1]] += share
+                self.attribution[rec[4]] -= share
+                rec[2] *= r
         self._levels[row, i] *= r
         if va:
             self._v_after[row, i] = va * r
+        self._correct_resume(e, s, r)
+        if ev.after != 1.0:
+            self._rescale(e, i, s, to, ev.after)
+
+    def _rescale(self, e: str, i: int, s: date, n: date, k: float) -> None:
+        """The level of ``e`` from mark ``n`` on moves by ``k`` (a corrected print of ``s`` through a booked
+        dividend): the value and the level now, the booked history from ``n`` on, the fills from ``n`` on
+        (re-priced at constant units), the exit values and resumes of delistings from ``n`` on. Each session's
+        attribution moves by ``k - 1`` times its booked growth of the entity (at ``n``, of the value held into it),
+        less the cost differences; an exit return's share goes to its delisting."""
+        cash0, start = self.cash, float(self._V[i])
+        rows = len(self._row_of)
+        days = self._row_day[:rows]
+        lev, va = self._levels[:rows, i], self._v_after[:rows, i]
+        seq = sorted((days[j], j) for j in np.flatnonzero(~np.isnan(lev) & (days >= np.datetime64(s, "D"))))
+        att: dict[date, float] = defaultdict(float)
+        for (_, jp), (d, j) in itertools.pairwise(seq):
+            held = 0.0 if np.isnan(va[jp]) else float(va[jp])
+            into = held * float(lev[j]) / float(lev[jp])
+            day = d.astype(date)
+            att[day] += (k - 1.0) * (into if day == n else into - held)
+        for t in [t for t in self._fills.get(e, {}) if t >= n]:
+            _, dc = self._reprice(e, t, k)
+            att[t] -= dc
+        for rec in self._exits.get(e, ()):
+            if rec[0] < n:
+                continue
+            amount = rec[2] * (k - 1.0) * (1.0 + rec[3])
+            self.cash += amount
+            self._leg("delisting", amount)
+            att[rec[1]] += rec[2] * (k - 1.0) * rec[3]
+            if rec[4] is not None:
+                back = (k - 1.0) * (rec[5] - rec[2] * (1.0 + rec[3]))
+                self.cash += back
+                self._leg("reversals", back)
+                att[rec[4]] -= rec[2] * (k - 1.0) * rec[3]
+                rec[5] *= k
+            rec[2] *= k
+            if rec[4] is None:
+                self._provisional[e] = (rec[2], rec[3])
+        later = days >= np.datetime64(n, "D")
+        lev[later] *= k
+        sel = later & ~np.isnan(va)
+        va[sel] *= k
+        new = start * k
+        self._V[i] = new
+        self._L[i] *= k
+        self._into[i] = float(self._into[i]) * k
+        if new != start:
+            self._op("c", i, start, new - start)
+        total = (new - start) + (self.cash - cash0)
+        mark = self._mark[i]
+        att[mark] += total - math.fsum(att.values())  # float dust (and any flow the history does not hold)
+        self._tally += total
+        for day, x in att.items():
+            self.attribution[day] += x
 
     def value_after(self, e: str, s: date) -> float:
         """The booked value of ``e`` after its fills at ``s`` (``V_after(s)``), 0 where none is booked."""
@@ -738,7 +826,7 @@ class Ledger:
         self._V[i] = 0.0
         self._into[i] = 0.0
         self._provisional[e] = (v, xr)
-        self._delisted_at[e] = session
+        self._exits[e].append([self.mark(e), session, v, xr, None, None])
         self._closes[e].append(self.mark(e))  # closed at its mark: the last session with a level
         self._op("d", i, v, v)
         self._leg("delisting", v * xr)

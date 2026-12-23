@@ -475,7 +475,7 @@ def _factor_rows(prepared: PreparedRun):
                 known.append(None)
             elif t is OlderCorrection and it.ratio is not None:
                 # the move goes back to the corrected session, from the session that carried it (as the ledger)
-                for at, f in ((it.session, it.ratio), (it.carried_to, 1.0 / it.ratio)):
+                for at, f in ((it.session, it.ratio), (it.carried_to, it.after / it.ratio)):
                     ents.append(it.entity)
                     place.append(at)
                     eff.append(at)
@@ -591,7 +591,7 @@ def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     growths on their session, mark corrections on the corrected mark's session, late actions and late returns
     (``SegmentDelta``) on their own session as the factor ``1 + delta / (L(b) / L(a))`` of their segment, as
     the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) is the factor
-    ``ratio`` on its session and ``1 / ratio`` on the session that carried it, as the attribution moves it; a late
+    ``ratio`` on its session and ``after / ratio`` on the session that carried it, as the attribution moves it; a late
     first print (``LatePrint``) is never booked, so never here. NaN where nothing is booked. An entity's
     factors are booked whether or not the run held it; a delisting return is a position's exit, not a growth,
     and is not here (``next_period_returns`` applies it). The sessions are the run's own."""

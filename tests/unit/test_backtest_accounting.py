@@ -405,3 +405,105 @@ def test_a_position_sold_before_an_older_correction():
     for s in S[:3]:
         assert bad.attribution[s] == pytest.approx(truth.attribution[s], rel=1e-12, abs=1e-12), s
     bad.check_identity()
+
+
+# --- the tracker and the ledger together, against the truth (each scenario's prints replaced by their last
+# version, repeats dropped) ---------------------------------------------------------------------------------------
+
+_SS = [date(2024, 1, 2) + __import__("datetime").timedelta(days=d) for d in range(40)]
+_BASE = [("p", 0, 100.0), ("t", 0, 2.0)]  # two units held (level 1 at the first mark)
+_DV = [("div", 1, 2.0)]
+SCENARIOS = {
+    "buy at a bad stale mark, corrected while delisted, resume": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4),
+                                                                          ("p", 1, 101.0), ("p", 6, 104.0)],
+    "the same, corrected after the resume": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 6, 104.0),
+                                                     ("p", 1, 101.0)],
+    "partial sale at the bad mark, two corrections while delisted": _BASE + [("p", 1, 10.1), ("t", 1, -0.5), ("d", 4),
+                                                                             ("p", 1, 50.0), ("p", 1, 101.0)],
+    "short at the bad stale mark": [("p", 0, 100.0), ("p", 1, 10.1), ("t", 1, -3.0), ("d", 4), ("p", 1, 101.0),
+                                    ("p", 6, 104.0)],
+    "resume, resume print corrected": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 1, 101.0),
+                                               ("p", 6, 52.0), ("p", 6, 104.0)],
+    "resume, re-bought, old stale mark corrected": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 6, 104.0),
+                                                            ("t", 6, 1.0), ("p", 1, 101.0)],
+    "dividend on s, after the next print, fills at s and the next": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 102.0), ("t", 2, 1.5), ("p", 1, 101.0), ("p", 3, 103.0)],
+    "dividend on s, held, corrected after a later print": _DV + _BASE + [("p", 1, 10.1), ("p", 2, 102.0),
+                                                                        ("p", 3, 103.0), ("p", 1, 101.0)],
+    "dividend on s, bought at s, ten times too high": _DV + [("p", 0, 100.0), ("p", 1, 1010.0), ("t", 1, 3.0),
+                                                            ("p", 2, 102.0), ("p", 3, 103.0), ("p", 1, 101.0)],
+    "dividend on s and a split on the next mark": _DV + [("split", 2, 2.0)] + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 51.0), ("t", 2, 1.5), ("p", 1, 101.0), ("p", 3, 51.5)],
+    "dividend on s, delisted at the next mark, s corrected, resume": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 102.0), ("t", 2, 1.0), ("d", 5), ("p", 1, 101.0), ("p", 7, 105.0)],
+    "dividend on s, two older corrections": _DV + _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 102.0),
+                                                          ("p", 1, 50.0), ("p", 1, 101.0), ("p", 3, 103.0)],
+    "dividend on s, s corrected, then the next mark": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 51.0), ("t", 2, 1.0), ("p", 1, 101.0), ("p", 2, 102.0),
+        ("p", 3, 103.0)],
+    "late dividend known between the bad print and its correction": _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("div", 1, 2.0), ("p", 1, 101.0), ("p", 2, 102.0)],
+}  # fmt: skip
+
+
+def _play(steps, truth):
+    from backtest_world import World
+    from quant_lab.backtest.instruments import InstrumentBook, MarkTracker, _State
+
+    final = {stp[1]: stp[2] for stp in steps if stp[0] == "p"}
+    book = InstrumentBook.from_sheet(World(("A",)).sheet())
+    tracker, led = MarkTracker(book), Ledger(1000.0)
+    st = tracker._st["A"] = _State("stock", "price")
+    book._assign("stock", "A", AT)
+    seen: set[int] = set()
+    for stp in steps:
+        out = []
+        if stp[0] == "p":
+            i, v = stp[1], stp[2]
+            if truth:
+                if i in seen:
+                    continue
+                v = final[i]
+            seen.add(i)
+            out = tracker._on_value(st, "A", _SS[i], v, AT, AT)
+        elif stp[0] in ("div", "split"):
+            out = tracker._on_action(
+                st, "A", "dividends" if stp[0] == "div" else "splits", _SS[stp[1]], stp[2], AT
+            )
+        elif stp[0] == "t":
+            led.trade("A", stp[2], AT, _SS[stp[1]], 10.0)
+        else:
+            led.delist("A", AT, _SS[stp[1]], POL)
+        for ev in out:
+            led.apply(ev)
+        led.check_identity()
+    return led
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_tracker_and_ledger_against_the_truth(name):
+    bad, truth = _play(SCENARIOS[name], False), _play(SCENARIOS[name], True)
+
+    def held(led):
+        return led.exit_value("A") if led.is_delisted("A") else led.value("A")
+
+    assert bad.cash == pytest.approx(truth.cash, rel=1e-12, abs=1e-9)
+    assert held(bad) == pytest.approx(held(truth), rel=1e-12, abs=1e-12)
+    for s in _SS:
+        assert bad.attribution.get(s, 0.0) == pytest.approx(truth.attribution.get(s, 0.0), abs=1e-9), s
+
+
+def test_a_late_dividend_through_a_bad_print_keeps_its_cash():
+    """A dividend known after its ex-date was booked went to cash, grown through the bad print then booked: the
+    position is the truth's, the cash keeps that growth (a documented limit)."""
+    steps = _BASE + [
+        ("p", 1, 10.1),
+        ("t", 1, 3.0),
+        ("p", 2, 102.0),
+        ("div", 1, 2.0),
+        ("p", 1, 101.0),
+        ("p", 3, 103.0),
+    ]
+    bad, truth = _play(steps, False), _play(steps, True)
+    assert bad.value("A") == pytest.approx(truth.value("A"), rel=1e-12)
+    assert bad.cash != pytest.approx(truth.cash, rel=1e-6)

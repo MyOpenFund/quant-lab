@@ -718,6 +718,8 @@ def _run(
                     i = ledger.code(it.entity)
                     mark_values.append((np.array([it.session], dtype="datetime64[D]"), np.array([i], dtype=np.intp),
                                         np.array([ledger.value_after(it.entity, it.session)])))  # fmt: skip
+                    if it.after != 1.0:  # the level from carried_to on moved: the value at the mark too
+                        record(it.entity, ledger.mark(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []

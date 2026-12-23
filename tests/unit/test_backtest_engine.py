@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import numpy as np
 import pytest
 
-from backtest_world import World, badprint_world, close_at
+from backtest_world import World, badprint_world, close_at, revised_world, truth_of
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.models import ModelInfo, Prediction, model
 from quant_lab.backtest.portfolio import Target
@@ -893,3 +893,66 @@ def test_booked_and_next_period_returns_read_the_correction(when):
                                    rtol=1e-12, atol=1e-14)  # fmt: skip
         np.testing.assert_allclose(next_period_returns(bad).to_numpy(), next_period_returns(truth).to_numpy(),
                                    rtol=1e-12, atol=1e-14)  # fmt: skip
+
+
+def _J(d):
+    return date(2024, 1, d)
+
+
+H1 = timedelta(hours=1)
+
+
+@pytest.mark.parametrize("fill", [True, False])
+@pytest.mark.parametrize("share", [0.1, 0.9, 0.99])
+def test_a_correction_through_a_dividend_known_after_a_later_print(share, fill):
+    """A 2 % dividend ex on the bad session, the print corrected after two more prints: the level from the next
+    mark on moves too (``after``), so position, fills, attribution and the booked returns are the truth's (the
+    level ratio alone gave +0.110 of equity for a print ten times too low)."""
+    from quant_lab.backtest.inference import booked_entity_returns, next_period_returns
+
+    s = _J(3) if fill else _J(4)
+    w = revised_world({s: [(share, None), (1.0, close_at(_J(8)) + H1)]}, div={s: 0.02})
+    bad, truth = w.run(), truth_of(w).run()
+    _same_attribution(bad, truth)
+    for f in (booked_entity_returns, next_period_returns):
+        np.testing.assert_allclose(f(bad).to_numpy(), f(truth).to_numpy(), rtol=1e-12, atol=1e-14)
+
+
+def test_a_late_dividend_does_not_enter_the_correction_ratio():
+    """A dividend known after its ex-date was booked went to cash, not into the level: the correction scales the
+    position by the price ratio (the booked ratio with the dividend gave 4.341 against 5.100). The late dividend's
+    cash, grown through the bad print when it was booked, is not corrected (documented)."""
+    late = {_J(3): (0.02, close_at(_J(4)) + H1)}
+    for when in (close_at(_J(4)) + 2 * H1, close_at(_J(8)) + H1):
+        w = revised_world({_J(3): [(0.1, None), (1.0, when)]}, late_div=late)
+        bad, truth = w.run(), truth_of(w).run()
+        held = [rec.positions["A"]["end"] for rec in (bad.intervals[-1], truth.intervals[-1])]
+        assert held[0] == pytest.approx(held[1], rel=1e-12)
+
+
+@pytest.mark.parametrize("when", [close_at(_J(16)) + H1, close_at(_J(18))])
+def test_a_corrected_resume_print_corrects_the_reversal(when):
+    """Prices stop after the fill (delisted) and resume on January 16 at half the true price, corrected the same
+    evening or after the next print: the reversal held the exit value through the resume print, so it moves too
+    (7beb545 and 2d134d2: 0.768 against 1.041)."""
+    w = revised_world({_J(16): [(0.5, None), (1.0, when)]}, stop=(_J(4), _J(16)))
+    bad, truth = w.run(), truth_of(w).run()
+    _same_attribution(bad, truth)
+
+
+def test_a_stale_mark_corrected_after_prices_resumed():
+    """The exit mark corrected after the resume: the exit return's share goes to the delisting session, not the
+    resume (+0.136 / -0.170 before)."""
+    w = revised_world({_J(3): [(0.1, None), (1.0, close_at(_J(17)) + H1)]}, stop=(_J(4), _J(16)))
+    bad, truth = w.run(), truth_of(w).run()
+    _same_attribution(bad, truth)
+
+
+@pytest.mark.parametrize("on", [_J(3), _J(4)])
+def test_a_delisting_after_a_corrected_print_through_a_dividend(on):
+    """A dividend ex on the bad fill print; the stale mark is that print (prices stop after it) or the next one;
+    the print is corrected while delisted."""
+    w = revised_world({_J(3): [(0.1, None), (1.0, close_at(_J(10)))]}, div={_J(3): 0.02},
+                      stop=(on + timedelta(days=1), None))  # fmt: skip
+    bad, truth = w.run(), truth_of(w).run()
+    _same_attribution(bad, truth)
