@@ -44,7 +44,7 @@ Subcommands (``quant-lab <command> --help`` for the options):
 - ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
   prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
   ``schema`` prints every one;
-- ``backtest run|status|journal check|validate|explain|dryrun``: strategy backtests (see "Strategy backtests" in
+- ``backtest run|status|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy backtests" in
   ``docs/BACKTEST.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
@@ -857,6 +857,16 @@ def _backtest_journal_check(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _backtest_report(args: argparse.Namespace) -> int:
+    from quant_lab.report.backtest import write_backtest_report_summary
+
+    formats = ("md", "html") if args.format == "both" else (args.format,)
+    body = write_backtest_report_summary(args.dir, args.out, formats)
+    body["missing"] = {k: scrub_paths(v) for k, v in body["missing"].items()}
+    _print_json(body)
+    return EXIT_OK
+
+
 def _json_errors(fn, unexpected: str | None = None):
     """A backtest command: an error also prints ``{code, message, problems}`` as JSON on stderr (after the
     coded line ``main`` prints), absolute paths replaced by ``<path>``. With ``unexpected``, an exception that
@@ -1005,7 +1015,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=_compare)
 
     bt = sub.add_parser(
-        "backtest", help="strategy backtests: run, status, journal check, validate, explain, dryrun"
+        "backtest", help="strategy backtests: run, status, journal check, validate, explain, dryrun, report"
     ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
@@ -1097,6 +1107,12 @@ def _parser() -> argparse.ArgumentParser:
     degraded_ok_flag(sp)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_dryrun, unexpected="dryrun_failed"))
+    sp = bt.add_parser("report", help="the Markdown and HTML report of a completed run directory")
+    sp.add_argument("dir", type=Path)
+    sp.add_argument("--out", type=Path, default=None, help="output directory (default: the run directory)")
+    sp.add_argument("--format", choices=("md", "html", "both"), default="both", help="default: both")
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_report, unexpected="report_failed"))
     return p
 
 
