@@ -384,6 +384,20 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
         + (dd or d(dl, "delisting_return", "universe.delisting.delisting_return"))
         + "; prices that resume book the reversal."
     )
+    if dl.prices_stop_share is None:
+        stop = "prices that stop on one close for many names of a class are booked as delistings"
+    else:
+        stop = (
+            f"a close where a share of at least {fmt_number(dl.prices_stop_share)} of a class's live names goes "
+            "stale refuses the run as a price file that stops"
+        )
+    out.append(
+        stop[0].upper() + stop[1:]
+        + (dd or d(dl, "prices_stop_share", "universe.delisting.prices_stop_share"))
+        + f"; a name that prints again after {dl.reuse_after_sessions} sessions without a price"
+        + (dd or d(dl, "reuse_after_sessions", "universe.delisting.reuse_after_sessions"))
+        + " is a new instrument (its id was reused)."
+    )  # fmt: skip
     return out
 
 
@@ -402,10 +416,20 @@ def _schedule(s: StrategySheet, d: _Defaults) -> list[str]:
         rolls = f"Roll {sc.roll}{roll} is read by weekly schedules only."
     return [
         f"Decisions {when}, on the {sc.calendar} calendar" + d(sc, "calendar", "schedule.calendar") +
-        f", at {sc.time} local time" + d(sc, "time", "schedule.time") + ".",
+        _decision_time(sc, d) + ".",
         rolls,
         "Each decision sees only what was known at its instant.",
     ]  # fmt: skip
+
+
+def _decision_time(sc, d: _Defaults) -> str:
+    if sc.time != "close":
+        return f", at {sc.time} local time" + d(sc, "time", "schedule.time")
+    if sc.close_margin:
+        margin = f" plus {sc.close_margin} minutes" + d(sc, "close_margin", "schedule.close_margin")
+    else:
+        margin = d.note(sc, "close_margin", "schedule.close_margin")
+    return ", at each session's close" + margin + d(sc, "time", "schedule.time")
 
 
 def _signal(s: StrategySheet, d: _Defaults) -> list[str]:
@@ -527,16 +551,29 @@ def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
     ex = s.execution
     av = ex.availability
     da = "" if "availability" in ex.model_fields_set else d(ex, "availability", "execution.availability")
+    cutoff = (
+        "at or after the session's close"
+        if av.cutoff_local == "close"
+        else f"at or after {av.cutoff_local} local time (or the session close when earlier)"
+    )
+    carry = (
+        "an order still unfilled at the next decision whose session has closed is kept pending (its price is "
+        "not known yet); any other unfilled order is cancelled and replaced"
+        if ex.unfilled == "carry_closed"
+        else "an order still unfilled at the next decision is cancelled and replaced"
+    )
     return [
-        f"A price known at or after {av.cutoff_local} local time"
+        f"A price known {cutoff}"
         + (da or d(av, "cutoff_local", "execution.availability.cutoff_local"))
-        + f" (or the session close when earlier) is usable from the next session, plus {av.lag_sessions} "
+        + f" is usable from the next session, plus {av.lag_sessions} "
         "sessions" + (da or d(av, "lag_sessions", "execution.availability.lag_sessions")) + ".",
         f"Orders placed at a decision fill at the first close known after it ({ex.fill}"
         + d(ex, "fill", "execution.fill")
         + f"), through executor {ex.executor}"
         + d(ex, "executor", "execution.executor")
-        + "; an order still unfilled at the next decision is cancelled and replaced.",
+        + f"; {carry}"
+        + d(ex, "unfilled", "execution.unfilled")
+        + ".",
     ]
 
 
@@ -926,7 +963,10 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         + se("common_dates_session")
         + f" for a pair of per-session series or {ev.search.common_dates_decision} common decisions"
         + se("common_dates_decision")
-        + " for a pair of per-decision series."
+        + " for a pair of per-decision series; a ledger with at least "
+        + f"{fmt_number(ev.search.ledger_family_ratio)} times the family's variants"
+        + se("ledger_family_ratio")
+        + " is disclosed with its whole-ledger correction."
     )
     out.append(
         "Two signal_link variants of the same test whose stored statistic series are identical (same dates, same "

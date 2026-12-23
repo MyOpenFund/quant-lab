@@ -367,6 +367,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **Sheet fields for closes, carried orders, stopped prices and reused ids.** `schedule.time` and
+  `execution.availability.cutoff_local` default to `close`, with `schedule.close_margin` (0 minutes);
+  `execution.unfilled` (`carry_closed`, or `cancel`); `universe.delisting.prices_stop_share` (0.9, none: off) and
+  `reuse_after_sessions` (60, above `stale_sessions`); `evaluation.search.ledger_family_ratio` (5, out of the
+  variant hash). Model params are hashed as the model validates them (`models.base.params_dump`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -409,6 +414,11 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- **Sheet and variant hashes change once more**: the new defaulted fields enter every sheet hash, model params
+  are hashed as validated (a default written or left out is one sheet; refused params raise `[bad_model_params]`
+  before hashing), and `VARIANT_REVISION` is 2, so every variant hash changes: a family that spans the change
+  counts its old and new entries as different variants (start a new ledger, or accept the larger N). A sheet that
+  wrote `time: "16:00"` or `cutoff_local: "16:00"` is now a non-default leaf, another variant than the default.
 
 ## 0.1.0 (unreleased)
 

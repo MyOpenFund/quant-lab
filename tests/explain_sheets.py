@@ -54,7 +54,12 @@ def alpha_dict() -> dict:
         universe={
             "static": {"entities": ["A", "B", "C"], "selected_at": "2019-12-31T00:00:00Z"},
             "min_size": 2,
-            "delisting": {"stale_sessions": 4, "delisting_return": {"long": -0.5, "short": 0.1}},
+            "delisting": {
+                "stale_sessions": 4,
+                "delisting_return": {"long": -0.5, "short": 0.1},
+                "prices_stop_share": 0.8,
+                "reuse_after_sessions": 40,
+            },
         },
         schedule={"calendar": "XNYS", "monthly": "last", "roll": "previous", "time": "15:30"},
         signal={
@@ -71,7 +76,11 @@ def alpha_dict() -> dict:
             "net": 0.5,
             "long_only": False,
         },
-        execution={"availability": {"cutoff_local": "15:00", "lag_sessions": 1}, "executor": "default"},
+        execution={
+            "availability": {"cutoff_local": "15:00", "lag_sessions": 1},
+            "executor": "default",
+            "unfilled": "cancel",
+        },
         hypothesis={
             "quantity": "alpha",
             "direction": "greater",

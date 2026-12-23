@@ -19,13 +19,13 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
 | `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
-| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0) |
-| `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`"16:00"` local) |
+| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (above `stale_sessions`, else `[reuse_not_after_stale]`)) |
+| `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
-| `execution` | `availability` (`cutoff_local` `"16:00"`, `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`) |
+| `execution` | `availability` (`cutoff_local` `close`, or a local `"HH:MM"`; `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`), `unfilled` (`carry_closed`, or `cancel`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1) |
 
 `random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
 or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
@@ -34,7 +34,10 @@ or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in 
 
 `sheet_hash` identifies the sheet: the canonical JSON of the sheet with its defaults filled, without `label`,
 `description` and the sources' `config` (a host path never identifies a sheet; the data fingerprint
-identifies the data). It covers `hypothesis` and `evaluation`, and binds the run directory, the journal, the
+identifies the data); `signal.model.params` enters as the model validates them (`models.base.params_dump`:
+defaults filled, values coerced, so `{}`, `{lookback: 252, skip: 21}` and `{lookback: 252.0}` are one sheet;
+a plugin is imported only for a model the registry lacks; an unknown model or version keeps its params as
+written; refused params raise `[bad_model_params]` before any hash). It covers `hypothesis` and `evaluation`, and binds the run directory, the journal, the
 null checkpoints and the result; a new defaulted field changes every sheet hash once. `variant_hash` is what
 makes the search ledger count another trial: the sha256 of `{"revision": VARIANT_REVISION, "fields": ...}`
 over the canonical sheet's leaves that differ from their own field's default, at every depth (inside a
@@ -44,13 +47,15 @@ subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `family` (the cou
 the ledger is read: declaring the default family, or moving a sheet to `*` and back, is not another trial; the
 `id` stays hashed), `evaluation.nulls.draws`,
 `nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
-`lookahead_cuts`, `ruin_level` and `metrics`. They change the wording, a result's precision or what is shown
+`lookahead_cuts`, `ruin_level`, `metrics` and `search.ledger_family_ratio`. They change the wording, a result's precision or what is shown
 beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice. Every other field
 stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
 `lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
-`min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path). Hashing only
-non-default leaves keeps a variant hash when a later version adds a defaulted field anywhere in the sheet; `VARIANT_REVISION` (1) is bumped only when a
-default's meaning changes. `booking_hash` covers the blocks that decide the booked event stream (period, sources,
+`min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path).
+`signal.model.params` is one leaf, compared with the model's own default dump (`{}` for a model with required
+params or an unknown one). Hashing only non-default leaves keeps a variant hash when a later version adds a
+defaulted field anywhere in the sheet; `VARIANT_REVISION` (2) is bumped only when a default's meaning changes
+(2: carried orders, decisions at the close, params hashed as validated). `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
 
 ## Validate
@@ -1837,7 +1842,6 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 
 | Parameter | Value | Where | Source |
 |---|---|---|---|
-| decision time | 16:00 local on the decision's session | `ScheduleSpec.time` | the core's availability [OURS] |
 | price `known_at` | the session close; the lag lives in `AvailabilityRule` (`cutoff_local` 16:00, `lag_sessions` 0): a close is usable from the next session | `AvailabilityBlock` | spec |
 | fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
 | holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
@@ -1846,6 +1850,12 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
 | stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |
+| decision time and price cutoff | `close`: each session's close (early closes included); a local `HH:MM` when written | `ScheduleSpec.time`, `AvailabilityBlock.cutoff_local` | [OURS]: a decision sees its own session's close on every calendar |
+| close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
+| unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
+| prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
+| reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |
+| whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
@@ -1942,7 +1952,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family`, `sheet.FAMILY_WHOLE_LEDGER` (`"*"`) | [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
-| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
+| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
 | equal-weight exposure | `target_mean` (default), `realised_mean`, `declared`, or a number within ±10; a target-realised gap above 0.05 disclosed (`evaluation.equal_weight.target_gap`) | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |

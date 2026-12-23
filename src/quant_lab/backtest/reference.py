@@ -102,7 +102,7 @@ class ReferencePath:
         period = sheet.period
         self.last_session = self.calendar.sessions_in_range(period.start, period.end)[-1]
         av = sheet.execution.availability
-        hh, mm = (int(x) for x in av.cutoff_local.split(":"))
+        hh, mm = (int(x) for x in ("16:00" if av.cutoff_local == "close" else av.cutoff_local).split(":"))
         self.cutoff, self.lag = time(hh, mm), av.lag_sessions
         self.stale_sessions = sheet.universe.delisting.stale_sessions
         self.entities: dict[str, _Entity] = {}

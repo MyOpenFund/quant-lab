@@ -656,8 +656,7 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     and the executor; each refusal is an error at its sheet path (``BUILD_PATHS``)."""
     from quant_lab.backtest.execution import get_executor
     from quant_lab.backtest.instruments import InstrumentBook
-    from quant_lab.backtest.schedule import decision_schedule
-    from quant_lab.pit.availability import AvailabilityRule
+    from quant_lab.backtest.schedule import availability_rule, decision_schedule
 
     out = []
 
@@ -672,14 +671,8 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     if not check(lambda: TradingCalendar(s.schedule.calendar), "schedule.calendar"):
         return out  # the schedule and the executor need the calendar
     check(lambda: decision_schedule(s), "schedule")
-    av = s.execution.availability
-    hh, mm = (int(x) for x in av.cutoff_local.split(":"))
     check(
-        lambda: get_executor(
-            s.execution.executor,
-            AvailabilityRule(s.schedule.calendar, time(hh, mm), av.lag_sessions),
-            InstrumentBook.from_sheet(s),
-        ),
+        lambda: get_executor(s.execution.executor, availability_rule(s), InstrumentBook.from_sheet(s)),
         "execution.executor",
     )
     return out

@@ -37,7 +37,7 @@ import dataclasses
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -46,6 +46,7 @@ import numpy as np
 
 from quant_lab.backtest.jobs import scrub_paths
 from quant_lab.backtest.models import InputServices
+from quant_lab.backtest.schedule import availability_rule
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
@@ -496,8 +497,7 @@ def _lookahead_test(sheet, catalog, real, *, k, extra, n_inject, inputs, measure
     if not tested:
         return LookaheadReport.not_run(n)
     cal = TradingCalendar(sheet.schedule.calendar)
-    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
+    avail = availability_rule(sheet)
     job = _CutJob(sheet, catalog, real, n_inject, inputs, measure_cache, cal, avail)
     total = RERUNS_PER_CUT * len(tested)
     done = [0]

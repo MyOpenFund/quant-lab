@@ -30,7 +30,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time
+from datetime import date, datetime
 from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, Literal
@@ -62,12 +62,11 @@ from quant_lab.backtest.models import (
 )
 from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
-from quant_lab.backtest.schedule import decision_schedule
+from quant_lab.backtest.schedule import availability_rule, decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
 from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
-from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
@@ -593,8 +592,7 @@ def _run(
         rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
-    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
+    avail = availability_rule(sheet)
     tracker = MarkTracker(book)
     ledger = Ledger(sheet.cash.initial_equity, CashTerms.from_sheet(sheet))
     executor = get_executor(sheet.execution.executor, avail, book)

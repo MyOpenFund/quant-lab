@@ -20,9 +20,10 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 
 from quant_lab.errors import QuantLabError
+from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 
-__all__ = ["Decision", "decision_schedule"]
+__all__ = ["Decision", "availability_rule", "decision_schedule"]
 
 _WEEKDAY = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4}
 
@@ -75,10 +76,24 @@ def _sessions(sheet) -> list[date]:
     return out
 
 
+def _local_time(value: str) -> time:
+    """A sheet's ``HH:MM``; ``close`` is read as 16:00 local time."""
+    if value == "close":
+        return time(16, 0)
+    hh, mm = (int(x) for x in value.split(":"))
+    return time(hh, mm)
+
+
+def availability_rule(sheet) -> AvailabilityRule:
+    """The sheet's ``AvailabilityRule``: its calendar, ``execution.availability.cutoff_local`` and
+    ``lag_sessions``."""
+    av = sheet.execution.availability
+    return AvailabilityRule(sheet.schedule.calendar, _local_time(av.cutoff_local), av.lag_sessions)
+
+
 def decision_schedule(sheet) -> tuple[Decision, ...]:
     cal = TradingCalendar(sheet.schedule.calendar)
-    hh, mm = (int(x) for x in sheet.schedule.time.split(":"))
-    local = time(hh, mm)
+    local = _local_time(sheet.schedule.time)
     out = tuple(
         Decision(i, s, datetime.combine(s, local, cal.tz).astimezone(UTC))
         for i, s in enumerate(_sessions(sheet))
