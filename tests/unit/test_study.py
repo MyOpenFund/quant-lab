@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import socket
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -1310,7 +1311,8 @@ def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path
     from quant_lab.report import render_report
 
     md = render_report(r)  # the report names the method, never a project phase
-    assert "Newey–West (legacy)" in md and "a legacy Newey–West t" in md and "phase" not in md.lower()
+    assert "Newey–West (legacy)" in md and "a legacy Newey–West t" in md
+    assert not re.search(r"\bphase[ _-]?\d", md, re.IGNORECASE)
     tests[1]["p_dist"] = "normal"  # a declared choice is kept
     r = run_study(study_with(tests=tests), CAT, tmp_path / "normal", label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")

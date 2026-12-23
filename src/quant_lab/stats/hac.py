@@ -16,7 +16,7 @@ series; kept for reproducing earlier results). ``lags`` is accepted only with ``
 ``hac_mean(s, *, lrv="ewc", lags=None, p_dist="t")`` returns a ``MeanT``; ``newey_west_mean(s, lags=6)`` is
 ``hac_mean(s, lrv="nw_legacy", lags=lags)``.
 
-Legacy (``lrv="nw_legacy"``), the original estimator:
+Legacy (``lrv="nw_legacy"``), the original estimator.
 
 References: Newey and West (1987), "A simple, positive semi-definite, heteroskedasticity and autocorrelation
 consistent covariance matrix", Econometrica 55(3); Newey and West (1994), "Automatic lag selection in
