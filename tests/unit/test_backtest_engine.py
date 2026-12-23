@@ -911,3 +911,59 @@ def test_a_saturday_dividend_moves_to_monday_through_the_engine():
     b = run_backtest(constant_sheet(_dividend_world(MON), kinds=kinds), _dividend_world(MON).catalog())
     np.testing.assert_array_equal(a.equity["attribution"].to_numpy(), b.equity["attribution"].to_numpy())
     assert {x.code: x.count for x in a.disclosures}["actions_moved_to_session"] == 1
+
+
+# --- costs and cash-rate disclosures of the run -----------------------------------------------------------------
+
+
+def _priced_world(entities, start=date(2024, 1, 2), end=date(2024, 6, 28)) -> World:
+    cal = TradingCalendar("XNYS")
+    w = World(tuple(entities), start=start, end=end)
+    for i, d in enumerate(cal.sessions_in_range(start, end)):
+        for k, e in enumerate(entities):
+            w.price(e, d, 100.0 * (1.0 + 0.001 * (k + 1)) ** i)
+    return w
+
+
+def _constant_sheet(w: World, **over):
+    d = {
+        "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+        "portfolio": {"score": {}, "long_only": True},
+        "schedule": {"weekly": "tue"},
+        "evaluation": {"lookahead_check": "off"},
+    }
+    d.update(over)
+    return w.sheet(**d)
+
+
+def test_traded_without_cost_disclosed():
+    w = _priced_world(("A", "SPY"))
+    kinds = {
+        "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 5.0,
+                  "entities": ["A"]},
+        "etf": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "entities": ["SPY"]},
+    }  # fmt: skip
+    res = run_backtest(_constant_sheet(w, kinds=kinds), w.catalog(), options=RunOptions(ledger=False))
+    d = {x.code: x for x in res.disclosures}
+    assert (
+        "no_costs" not in d
+        and "etf" in d["traded_without_cost"].message
+        and "stock" not in d["traded_without_cost"].message
+    )
+    assert d["traded_without_cost"].count > 0  # the class's trades
+    costed = {**kinds, "etf": {**kinds["etf"], "cost_bp": 0.0}}  # an explicit zero is declared
+    res = run_backtest(_constant_sheet(w, kinds=costed), w.catalog(), options=RunOptions(ledger=False))
+    assert "traded_without_cost" not in {x.code for x in res.disclosures}
+
+
+def test_a_decimal_rate_above_one_is_disclosed_and_warned_by_the_run():
+    w = _priced_world(("A", "B"))
+    w.rate(date(2024, 1, 2), 1.5)
+    rate = {"source": "mkt", "series_id": "rate", "entity": "cash", "units": "decimal"}
+    res = run_backtest(_constant_sheet(w, cash={"rate": rate}), w.catalog(), options=RunOptions(ledger=False))
+    codes = {x.code for x in res.disclosures}
+    assert {"decimal_rate_above_one", "cash_rate_high"} <= codes
+    assert "decimal_rate_above_one" in [x.code for x in res.result.warnings]
+    pct = {**rate, "units": "percent"}  # 1.5 % a year: neither
+    res = run_backtest(_constant_sheet(w, cash={"rate": pct}), w.catalog(), options=RunOptions(ledger=False))
+    assert not {"decimal_rate_above_one", "cash_rate_high"} & {x.code for x in res.disclosures}

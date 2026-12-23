@@ -300,7 +300,9 @@ price's `known_at`, after the session's growth. A row known exactly at `t_d` is 
 fill it. Orders are sized `w E(t_d) / L_e - u_e` (target weight, booking equity, synthetic level, units held);
 orders below `DUST_UNITS` are not placed. An order still unfilled at the next decision is cancelled and replaced
 (`unfilled_orders`); an order on a stale or delisted entity is cancelled. Costs are `cost_bp` of the traded
-value; a sheet without costs discloses `no_costs`.
+value; a sheet without costs discloses `no_costs`, and a run whose classes declare costs but one that traded
+does not discloses `traded_without_cost` (the classes and their trades; also a warning of the result, with the
+cash rate's `decimal_rate_above_one` and `cash_rate_high`, which the run discloses as `validate` warns them).
 
 ## The ledger
 
@@ -1562,14 +1564,17 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
   The benchmark and the matched equal-weight book have no curve in the run directory: they appear in the side by
   side tables only.
 - **Sections**, in order: the header (sheet, run id, the `result.json` sha256, period); the run's own plain box;
-  the decision in plain words (the rule verbatim; the corrected analytic p with its route: 1 − DSR or PSR, Šidák
-  over the net leg's variants or over N_eff, the DSR beside it as an indication on the Šidák route; the null p,
+  the decision in plain words (the rule verbatim; the corrected analytic p with its route: Šidák over N_eff (1 for a
+  run in no ledger), over the family's variants for the net leg or a long-biased book's plain leg, with the whole
+  ledger's count when the result has `search.ledger_wide`, the DSR beside it as an indication; 1 − DSR or PSR for
+  a result written before the Šidák route; the null p,
   the largest of the legs; each null leg's p with what it is compared on and its net p; `attainable`; the
   degraded reasons and the decision's disclosures in words, an unknown code printed as itself; the verdict or its
   absence; a reminder that the p values are as stored at the run); the curves with their finals and a table at
   each year's last session; the side by side tables (`comparisons`, then the metrics of the strategy and of each
   baseline); costs (`costs` and the cash legs); exposure and the net leg (one sentence from the stored fields:
-  judges, cannot judge, does not judge); bankruptcy and ruin; disclosures and warnings verbatim; run facts.
+  judges, cannot judge, does not judge); bankruptcy and ruin; disclosures and warnings verbatim; run facts (with the run's search-ledger identity,
+  `ledger`, when the result has it).
 - **Numbers** have 4 significant digits (`SIG_DIGITS` [OURS]); fractions of capital and annual returns are
   percentages with 2 decimals (`PCT_DECIMALS` [OURS]).
 - **Files.** `backtest-report-<run id's first 12 characters>.md` and `.html` (`backtest_report_name`, letters,
@@ -2045,6 +2050,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
 | holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
 | costs | none by default, disclosed `no_costs`; `cost_bp` of the traded value per class | `PriceClass.cost_bp` (every class) | [OURS] |
+| run warnings from disclosures | `decimal_rate_above_one`, `cash_rate_high` and `traded_without_cost` are also the result's warnings | `result.RUN_WARNED` | [OURS] |
 | cash | a declared `rate` for excess returns (else `no_cash_rate`); borrow 25 bp, financing spread 50 bp, actual/365 on calendar days | `CashSpec` | [OURS] |
 | initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |

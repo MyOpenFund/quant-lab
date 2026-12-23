@@ -521,6 +521,35 @@ def _recorded_run(
     return res
 
 
+def _cost_and_rate_disclosures(sheet, catalog, intervals, book) -> list[Disclosure]:
+    """``traded_without_cost`` (the classes that traded with no ``cost_bp`` declared, beside ``no_costs`` when some
+    class declares one; its count the trades) and the cash rate's ``decimal_rate_above_one`` and ``cash_rate_high``
+    (``validate``'s warnings on the series known at ``period.as_of``)."""
+    from quant_lab.backtest.validate import cash_rate_series, cash_rate_warnings
+
+    out = []
+    if not all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
+        per: dict[str, int] = {}
+        for rec in intervals:
+            for tr in rec.trades:
+                c = book.class_of(tr.entity)
+                if c is not None and sheet.instruments[c].cost_bp is None:
+                    per[c] = per.get(c, 0) + 1
+        if per:
+            what = ", ".join(f"{c} ({k} trade{'s' if k != 1 else ''})" for c, k in sorted(per.items()))
+            out.append(Disclosure("traded_without_cost", f"traded without a declared cost_bp: {what}; these trades "
+                                  "are booked gross of costs (declare 0 for a class that truly costs nothing)",
+                                  sum(per.values())))  # fmt: skip
+    if sheet.cash.rate is not None:
+        try:
+            rates = cash_rate_series(sheet, catalog)
+        except QuantLabError:
+            rates = None
+        if rates is not None:
+            out.extend(Disclosure(p.code, p.message) for p in cash_rate_warnings(sheet, rates))
+    return out
+
+
 def _run(
     sheet,
     catalog,
@@ -876,6 +905,7 @@ def _run(
                                counters["delistings"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
+    disc.extend(_cost_and_rate_disclosures(sheet, catalog, res.intervals, book))
     if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design
         days = counters.pop("cash_rate_missing_days", 0)
         counters["no_cash_rate_days"] = days

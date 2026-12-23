@@ -80,6 +80,7 @@ __all__ = [
     "Validation",
     "cash_accrual",
     "cash_rate_series",
+    "cash_rate_warnings",
     "mean_cash_rate_text",
     "traded_classes",
     "validate_sheet",
@@ -1105,7 +1106,7 @@ def mean_cash_rate_text(s: StrategySheet, catalog) -> str:
     )
 
 
-def _cash_rate_warnings(s: StrategySheet, rates: pd.Series) -> list[SheetProblem]:
+def cash_rate_warnings(s: StrategySheet, rates: pd.Series) -> list[SheetProblem]:
     """``decimal_rate_above_one`` and ``cash_rate_high`` on the whole series known at ``period.as_of``."""
     r = s.cash.rate
     if r is None or rates.empty:
@@ -1695,7 +1696,7 @@ def validate_sheet(
             warnings += _own_close_warnings(sheet, data, printed)
             reach = (printed, _universe_names(sheet, data))
             if sheet.cash.rate is not None and not any(p.path.startswith("cash.rate") for p in found):
-                warnings += _cash_rate_warnings(sheet, cash_rate_series(sheet, catalog))
+                warnings += cash_rate_warnings(sheet, cash_rate_series(sheet, catalog))
                 said["cash_rate"] = mean_cash_rate_text(sheet, catalog)
             elif sheet.cash.rate is not None:
                 said["cash_rate"] = CASH_RATE_HAS_ERRORS

@@ -31,7 +31,8 @@ and the plain box answers "indication, not a test". Fields:
   ``corrections_booked`` (corrections of an entity's current mark, held or not, that the tracker applied) and
   ``delistings`` (positions closed at the delisting return: an entity with a non-zero position when its prices
   went stale; a stale entity not held is not counted);
-- ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
+- ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``RUN_WARNED`` disclosures;
+  ``most_orders_cancelled``
   when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
 - the evaluation blocks (``BacktestResult.evaluation``, ``evaluate.Evaluation``): ``hypothesis``, ``registered``,
   ``risk``, ``search`` (counts, trials, correction (``sidak``, or ``dsr`` in results written before the Sidak
@@ -94,6 +95,10 @@ __all__ = [
 STRATEGY_RESULT_SCHEMA = "quant-lab/backtest-result/v1"
 EXPLORATORY_ANSWER = "indication, not a test"
 # most_orders_cancelled: more than this share of the orders placed were cancelled unfilled [OURS].
+RUN_WARNED = ("decimal_rate_above_one", "cash_rate_high", "traded_without_cost")
+"""The run's disclosures that are also its result's warnings: a cash rate likely in the wrong units, or a traded
+class without a declared cost."""
+
 CANCELLED_WARN_SHARE = 0.5
 # What an exploratory run does not show, always [OURS: wording].
 DOES_NOT_SHOW = ("a verdict: an exploratory run computes the decision rule's components, not a test",)
@@ -525,6 +530,8 @@ def build_strategy_result(res) -> StrategyResult:
                                f"unfilled (more than {CANCELLED_WARN_SHARE:.0%}): prices arrive later than the "
                                "schedule trades", count=unfilled))  # fmt: skip
 
+    warnings.extend(Notice(code=d.code, message=d.message, count=d.count) for d in res.disclosures
+                    if d.code in RUN_WARNED)  # fmt: skip
     ev = res.evaluation
     if ev is None:
         disclosures.append(Notice(code="evaluation_not_run", message="the run was cut (stop_after or stop_at): no "

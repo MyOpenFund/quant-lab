@@ -366,6 +366,7 @@ REASON_TEXT = {
     "null_refused": "a null leg was refused",
     "analytic_leg_unavailable": "the corrected analytic leg is missing",
     "no_hypothesis": "the sheet registers no hypothesis",
+    "not_recorded": "a run not recorded in a search ledger (nothing counts the variants tried)",
 }
 """Plain words for the decision's ``not_enough_data``, ``degraded_reasons`` and ``disclosures`` codes; an
 unknown code is printed as itself."""
@@ -514,16 +515,26 @@ class _Sections:
         name = "probabilistic" if _get(r, "search.dsr.label") == "psr" else "deflated"
         judges = isinstance(_get(r, "net_leg.judged"), Mapping)
         if corr == "dsr":
-            route = f"1 − the {name} Sharpe ratio ({name[0].upper()}SR {fmt_num(_get(r, 'decision.dsr'))})"
+            route = (f"1 − the {name} Sharpe ratio ({name[0].upper()}SR {fmt_num(_get(r, 'decision.dsr'))}; a result "
+                     "written before the Šidák route)")  # fmt: skip
         elif corr == "sidak":
             if leg == "net_leg":
                 n = _get(r, "net_leg.n_trials")
                 route = f"Šidák over {_s(n)} variant{'s' if _num(n) != 1 else ''}"
             elif "net_leg_sidak_full_n" in codes:
-                route = "Šidák over the family's variants"
+                n = _get(r, "net_leg.n_trials", _get(r, "search.trials.n"))
+                route = (f"Šidák over the family's {_s(n)} variant{'s' if _num(n) != 1 else ''} (the plain leg of a "
+                         "long-biased book)")  # fmt: skip
+            elif isinstance(_get(r, "search.trials"), Mapping):
+                route = f"Šidák over N_eff {fmt_num(_get(r, 'search.trials.n_eff'))}"
+            elif _get(r, "search") is not None and _get(r, "search.counts") is None:
+                route = "Šidák over N_eff 1 (the run is in no search ledger)"
             else:
-                n_eff = _get(r, "search.dsr.n_eff", _get(r, "search.trials.n_eff"))
-                route = f"Šidák over N_eff {fmt_num(n_eff)}"
+                route = f"Šidák over N_eff {fmt_num(_get(r, 'search.dsr.n_eff'))}"
+            wide = _get(r, "search.ledger_wide")
+            if isinstance(wide, Mapping):
+                route += (f"; over the whole ledger: N_eff {fmt_num(wide.get('n_eff'))}, corrected p "
+                          f"{fmt_num(wide.get('corrected_p'))}")  # fmt: skip
             dsr = _get(r, "decision.dsr", _get(r, "search.dsr.dsr"))
             if (
                 leg != "net_leg" and _num(dsr) is not None
@@ -828,6 +839,8 @@ class _Sections:
             ["look-ahead test", _s(_get(r, "lookahead_test.box"))],
             ["journal check at the run", f"ok {_s(_get(r, 'journal.check.ok'))}, {_s(_get(r, 'journal.lines'))} lines"],
             ["data snapshot", _s(_get(r, "data_fingerprint.snapshot_id"))],
+            ["search ledger", (f"run {_s(_get(r, 'ledger.run_id'))}, completion entry {_s(_get(r, 'ledger.prefix_hash'))}"
+                               if isinstance(_get(r, "ledger"), Mapping) else "not recorded in this result")],
             ["model", f"{_s(_get(r, 'model.name'))} {_s(_get(r, 'model.version'))}: {_s(_get(r, 'model.card.disclosure'))}"],
             ["packages", ", ".join(f"{k} {v}" for k, v in pk.items()) if isinstance(pk, Mapping) else NA],
         ]  # fmt: skip

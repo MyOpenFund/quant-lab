@@ -396,6 +396,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search.ledger_wide` (`{n_eff, corrected_p, counts}`), `variant_in_other_family` (an exact rename) and
   `seed_twin_in_other_family` (another seed of the sheet in another family: start entries record `seedless_hash`).
   Nothing is blocked. `effective_trials(..., family=)`; `search.ledger_route`, `is_home_ledger`.
+- **Run-side cost and cash-rate disclosures.** A run discloses `traded_without_cost` (the classes that traded with
+  no `cost_bp` declared, with their trade counts, beside `no_costs`), and `decimal_rate_above_one` and
+  `cash_rate_high` from `validate.cash_rate_warnings` on the rate known at `period.as_of`; the three are also the
+  result's warnings (`result.RUN_WARNED`). The backtest report names the Šidák route (N_eff, or the family's
+  variants; the whole ledger's count; the DSR as an indication), `not_recorded` in words and the run's ledger
+  identity.
 - **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
   PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
   runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain

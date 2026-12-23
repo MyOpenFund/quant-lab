@@ -284,13 +284,15 @@ def _variant(d: Path, tmp_path: Path, fn) -> Path:
     return v
 
 
-def test_the_decision_in_plain_words_on_the_dsr_route(costly):
+def test_the_decision_in_plain_words_on_the_sidak_route(costly):
     md, missing = _report(costly[0])
     r = json.loads((costly[0] / "result.json").read_text())
     dec, main = r["decision"], r["nulls"]["main"]
-    assert dec["correction"] == "dsr" and r["search"]["dsr"]["label"] == "psr"
+    assert dec["correction"] == "sidak" and r["search"]["dsr"]["label"] == "psr"
     assert dec["rule"] in md
-    assert "1 − the probabilistic Sharpe ratio" in md
+    assert "by Šidák over N_eff 1 (the run is in no search ledger)" in md
+    assert f"the probabilistic Sharpe ratio {rb.fmt_num(dec['dsr'])} is shown as an indication" in md
+    assert "a run not recorded in a search ledger" in md  # its degraded reason in words
     assert rb.fmt_num(dec["analytic_p_corrected"]) in md and rb.fmt_num(dec["null_p"]) in md
     assert "compared on gross returns (before costs)" in md
     assert f"net p {rb.fmt_num(main['p_net'])}" in md
@@ -312,13 +314,32 @@ def test_the_sidak_route_counts_variants_on_the_net_leg(long_book):
 
 
 def test_the_sidak_route_on_the_registered_leg_names_n_eff(costly, tmp_path):
-    def sidak(r):
-        r["decision"]["correction"] = "sidak"
-        r["search"]["dsr"]["n_eff"] = 3.25
+    def recorded(r):
+        r["search"]["trials"] = {"n": 4, "n_eff": 3.25}
+        r["search"]["ledger_wide"] = {"n_eff": 40.0, "corrected_p": 0.5, "counts": "n_eff"}
+        r["ledger"] = {"run_id": "20261223T000000-abc", "prefix_hash": "f" * 64}
 
-    md, _ = _report(_variant(costly[0], tmp_path, sidak))
-    assert "Šidák over N_eff 3.25" in md
-    assert "an indication" in md  # the DSR printed beside it (2b-4)
+    md, _ = _report(_variant(costly[0], tmp_path, recorded))
+    assert "Šidák over N_eff 3.25" in md and "an indication" in md
+    assert "over the whole ledger: N_eff 40, corrected p 0.5" in md
+    assert "20261223T000000-abc" in md and "f" * 64 in md  # the run's ledger identity in the run facts
+
+
+def test_the_dsr_route_of_an_older_result_is_named(costly, tmp_path):
+    def old(r):
+        r["decision"]["correction"] = "dsr"
+
+    md, _ = _report(_variant(costly[0], tmp_path, old))
+    assert "1 − the probabilistic Sharpe ratio" in md and "written before the Šidák route" in md
+
+
+def test_a_long_biased_plain_leg_names_its_variant_count(costly, tmp_path):
+    def plain(r):
+        r["disclosures"].append({"code": "net_leg_sidak_full_n", "message": "m", "count": 3})
+        r["net_leg"]["n_trials"] = 3
+
+    md, _ = _report(_variant(costly[0], tmp_path, plain))
+    assert "Šidák over the family's 3 variants (the plain leg of a long-biased book)" in md
 
 
 def test_unknown_codes_are_printed_as_codes(costly, tmp_path):
