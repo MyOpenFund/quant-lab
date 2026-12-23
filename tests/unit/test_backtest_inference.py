@@ -1072,3 +1072,14 @@ def test_a_bankrupt_benchmark_ends_the_pairs_the_session_before(mode):
     bench = replace(r.benchmark, bankruptcy=Bankruptcy(10, s10, mode, -0.1, -0.1))
     p = _benchmark_pairs(r, bench)
     assert max(p.sessions) < s10 and p.benchmark_bankrupt == s10
+
+
+def test_a_hole_in_a_statistic_series_says_series_hole():
+    """One NaN among the values: no t, and the reason names the hole, not a zero variance."""
+    s, r = _excess_run(n_days=40)
+    st = r.statistic
+    v = np.array(st.values, dtype=float)
+    v[5] = np.nan
+    holed = StatisticSeries(st.quantity, st.frequency, st.dates, v, st.benchmark, st.dropped, st.meta)
+    inf = registered_inference(s, r, holed)
+    assert inf.reason == "series_hole" and math.isnan(inf.t) and math.isnan(inf.se)
