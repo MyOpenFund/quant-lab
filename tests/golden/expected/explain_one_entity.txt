@@ -45,25 +45,33 @@ Cash and costs
 No cost declared: results are gross of costs.
 No cash rate declared: cash earns nothing, and the run discloses no_cash_rate.
 Negative cash pays the rate (0 here) plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
+The result reports the break-even cost (the one-way cost per traded value that takes the mean gross excess return to 0) and, with declared costs, the net excess return at 2 and 5 times the declared trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not scaled).
 The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its score predicts the next period's return (a slope corrected for the score's persistence) different from 0.
 The test uses the Amihud-Hurvich reduced-bias slope and its t; the decision rule asks for a p value below 0.05 after the Šidák correction for the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
+Both legs are required: the Amihud-Hurvich slope and the time shift.
 
 Evaluation
 Every performance metric is reported (default).
 No baseline declared.
 200 null draws.
 Null kind auto (default): with one entity, the time shift.
+Each draw shifts the scores in time against the returns, by one offset, and books the shifted run. The test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no number of draws, which only switches it on. The real result is compared with the shifted ones on returns before costs: a small p means few shifts did as well, so the timing of the scores matters, not only their level.
+Each null leg compares the signal itself (the registered statistic of the scores).
 Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with as many draws as the null (default).
 The time shift (default) needs 20 independent shifts, keeps a margin of 20 sessions in its gap and enumerates at most 500 offsets.
+With this sheet the time shift's gap is 2 decisions (20 sessions: the model's look-back 0, its horizon 0 and the margin 20, at about 21 sessions a decision, plus 1 decision period); 20 independent shifts need about 3.3 years of decisions, and the period gives about 1.0 years (nominal sessions per decision): the time shift cannot run (not_enough_data).
 Standard error of a one-entity signal_link slope: ewc (an EWC part).
 No reporting benchmark.
 After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
-On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there).
+On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there; a null draw bankrupt before it has a t counts as the worst value in the tested direction).
+In both modes a bankruptcy is disclosed and degrades the decision (bankrupt): not attainable.
 No ruin flag (ruin_level 0 (default)).
 The equal-weight baseline (default) is held at the target mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05; a gap above 0.05 between the mean target and the realised net exposure is disclosed.
 A long-biased book's net leg (default) is judged against equal weight when its net exposure is more than 0.2 from the reference, the matched book held at the mean target net exposure.
-The search ledger's correlations (default) need 252 common sessions or 60 common decisions.
+Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book; the active return and the alpha need a benchmark, which this sheet does not name.
+The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series.
+Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
 Every run is exploratory until pre-registration exists: no yes or no.

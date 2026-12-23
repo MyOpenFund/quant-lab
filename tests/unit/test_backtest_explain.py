@@ -16,7 +16,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from explain_sheets import SHEET_DICTS, alpha_dict, example_sheet, price_dict, text_dict
+from explain_sheets import SHEET_DICTS, alpha_dict, example_sheet, one_entity_dict, price_dict, text_dict
 from quant_lab.backtest import (
     EXPLAIN_SILENT,
     HYPOTHESIS_TEMPLATES,
@@ -395,3 +395,111 @@ def test_family_star_sentence():
     d = price_dict()
     d["family"] = "*"
     assert "counts every variant in the search ledger" in explain_sheet(parse_sheet(d)).text
+
+
+# --- the evaluation's rules stated before a run ------------------------------------------------------------
+
+
+def _text(d: dict) -> str:
+    return explain_sheet(parse_sheet(d)).text
+
+
+def test_explain_states_bankruptcy_policy():
+    t = explain_sheet(example_sheet("price")).text
+    assert "On a bankruptcy: stop (default)" in t
+    assert "In both modes a bankruptcy is disclosed and degrades the decision (bankrupt)" in t
+    d = price_dict()
+    d["evaluation"]["on_bankrupt"] = "continue"
+    d["evaluation"]["ruin_level"] = 0.5
+    t = _text(d)
+    assert "On a bankruptcy: continue" in t and "A ruin flag at a fall of 0.5" in t
+
+
+def test_explain_states_the_net_leg_for_a_2x_book():
+    d = price_dict()
+    d["portfolio"] = {"quantile": {"n": 5, "long": "top", "short": "none"}, "gross": 2.0}
+    t = _text(d)
+    assert "The declared net exposure 2 is 2 from the reference exposure 0 of excess_return" in t
+    assert "judged against an equal-weight book at its mean target net exposure" in t
+    assert "the threshold 0 is then the required margin over that book, a return per session" in t
+    t = explain_sheet(example_sheet("price")).text
+    assert "The declared net exposure 0 is within the threshold" in t
+
+
+def test_explain_states_time_shift_years():
+    d = one_entity_dict()
+    d["signal"] = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 252, "skip": 21}}}
+    d["period"] = {"start": "2000-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"}
+    d["schedule"] = {"monthly": "last"}
+    t = _text(d)
+    assert "gap is 14 decisions" in t and "about 23.3 years" in t and "about 20.0 years" in t
+    assert "cannot run" in t
+
+
+def test_explain_time_shift_plan_not_stated_under_relabel():
+    t = explain_sheet(example_sheet("alpha")).text  # nulls.kind relabel
+    assert "independent shifts need about" not in t
+    assert "independent shifts need about" in explain_sheet(example_sheet("less")).text  # forced time shift
+
+
+def test_explain_states_thinned_offsets():
+    d = one_entity_dict()
+    d["schedule"] = {"daily": True}
+    d["period"] = {"start": "2000-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"}
+    t = _text(d)
+    assert "evenly spaced, both ends kept" in t
+
+
+def test_explain_threshold_sentence():
+    t = explain_sheet(example_sheet("less")).text
+    assert (
+        "The null leg tests that a signal exists (no effect at all under the null); the analytic leg tests the "
+        "threshold 0.0002." in t
+    )
+    assert "The null leg tests that a signal exists" not in explain_sheet(example_sheet("price")).text
+
+
+def test_explain_uses_the_plain_null_text():
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    assert NULL_PLAIN_TEXT["relabel"] in explain_sheet(example_sheet("price")).text
+    assert NULL_PLAIN_TEXT["time_shift"] in explain_sheet(example_sheet("one_entity")).text
+    assert NULL_PLAIN_TEXT["random_text"] in explain_sheet(example_sheet("text")).text
+    assert NULL_PLAIN_TEXT["random_text"] not in explain_sheet(example_sheet("price")).text
+
+
+def test_explain_one_entity_both_legs():
+    t = explain_sheet(example_sheet("one_entity")).text
+    assert "Both legs are required: the Amihud-Hurvich slope and the time shift." in t
+    assert "Both legs are required" not in explain_sheet(example_sheet("text")).text
+
+
+def test_explain_states_gross_nulls_comparisons_and_costs():
+    t = explain_sheet(example_sheet("price")).text
+    assert "compare the HAR t on returns before costs (gross), with the net p beside it" in t
+    assert "Beside the registered test, the result shows as uncorrected indications" in t
+    assert "break-even cost" in t and "2 and 5 times the declared trading costs" in t
+    assert "Two signal_link variants" in t and "count as one trial" in t
+    t = explain_sheet(example_sheet("one_entity")).text
+    assert "compares the signal itself" in t
+
+
+def test_explain_family_star_says_whole_ledger():
+    d = price_dict()
+    d["family"] = "*"
+    assert "Family * (the whole ledger)" in _text(d)
+
+
+def test_explain_benchmark_explains_little():
+    d = alpha_dict()
+    d["portfolio"]["net"] = 0.0
+    assert "the benchmark likely explains little" in _text(d)
+    assert "the benchmark likely explains little" not in explain_sheet(example_sheet("alpha")).text
+
+
+def test_explain_defers_a_plugin_models_time_shift_to_validate(monkeypatch):
+    from quant_lab.backtest.models import base
+
+    monkeypatch.setattr(base, "builtin_model_info", lambda *a, **k: None)
+    t = explain_sheet(example_sheet("one_entity")).text
+    assert "which its plugin declares: validate states the history it needs." in t

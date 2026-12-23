@@ -360,8 +360,8 @@ def _sessions_per_decision(cal, sessions) -> float:
     return max(float(np.median(steps)), 1.0) if steps else 1.0
 
 
-def _gap(sheet: StrategySheet, spd: float) -> ShiftGap:
-    info = _model_info(sheet)
+def _gap(sheet: StrategySheet, spd: float, info=None) -> ShiftGap:
+    info = _model_info(sheet) if info is None else info
     g_sessions = (
         int(info.lookback) + int(info.horizon) + int(sheet.evaluation.nulls.time_shift.margin_sessions)
     )
@@ -416,12 +416,13 @@ class ShiftPlan:
     offsets_used: int
 
 
-def time_shift_plan(sheet: StrategySheet, *, nominal: bool = False) -> ShiftPlan:
+def time_shift_plan(sheet: StrategySheet, *, nominal: bool = False, info=None) -> ShiftPlan:
     """The time shift's ``ShiftPlan`` of ``sheet`` before any run: from ``decision_schedule(sheet)`` (its errors
     raised as they are) and the sheet's ``evaluation.nulls.time_shift``. ``nominal`` reads no calendar: the
     sessions per decision of ``NOMINAL_SESSIONS_PER_DECISION`` and a nominal ``t_d``, the period's calendar days
     over the days of one decision (365.25 / 252 daily, 7 weekly, 365.25 / 12 monthly), rounded (at least 1); the
-    schedule's checks (``as_of``) are not made."""
+    schedule's checks (``as_of``) are not made. ``info``, the model's ``ModelInfo`` when the caller holds it, saves
+    building the model."""
     if nominal:
         sch = sheet.schedule
         freq = "daily" if sch.daily else "monthly" if sch.monthly is not None else "weekly"
@@ -435,12 +436,13 @@ def time_shift_plan(sheet: StrategySheet, *, nominal: bool = False) -> ShiftPlan
         sched = decision_schedule(sheet)
         spd = _sessions_per_decision(TradingCalendar(sheet.schedule.calendar), [d.session for d in sched])
         t_d = len(sched)
-    gap = _gap(sheet, spd)
+    info = _model_info(sheet) if info is None else info
+    gap = _gap(sheet, spd, info)
     ts = sheet.evaluation.nulls.time_shift
     g = gap.g_decisions
     n_ind = t_d // g
     spare = n_ind - int(ts.min_independent)
-    lookback = int(_model_info(sheet).lookback)
+    lookback = int(info.lookback)
     offsets = max(0, t_d - 2 * g + 1)
     return ShiftPlan(
         g_sessions=gap.g_sessions, g_decisions=g, sessions_per_decision=spd, t_d=t_d, n_independent=n_ind,

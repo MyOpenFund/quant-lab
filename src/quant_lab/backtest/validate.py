@@ -999,7 +999,7 @@ def _shift_plan(s: StrategySheet, info):
     if info is None:
         return None
     try:
-        return time_shift_plan(s, nominal=True)
+        return time_shift_plan(s, nominal=True, info=info)
     except QuantLabError:
         return None
 

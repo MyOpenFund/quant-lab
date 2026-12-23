@@ -53,6 +53,7 @@ Trades in class idx cost 1.5 bp of the traded value.
 Trades in class stock cost 5 bp of the traded value.
 Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in decimal, accrued actual/365 over calendar days at the rate known then.
 Negative cash pays that rate plus 60 bp a year; short positions pay 30 bp a year on their value.
+The result reports the break-even cost (the one-way cost per traded value that takes the mean gross excess return to 0) and, with declared costs, the net excess return at 2 and 5 times the declared trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not scaled).
 The run starts with equity 100.
 
 Hypothesis
@@ -64,14 +65,19 @@ Metrics listed: sharpe_naive, max_drawdown; the result reports every performance
 Baselines beside the strategy: equal weight (the same universe, equally weighted).
 199 null draws.
 Null kind relabel: the scores are reassigned across names at each decision.
+A random draw hands the run's scores to other names at random, the same reassignment at every decision, then rebuilds the portfolio and books it again. The real result is compared with the draws on returns before costs: a small p means few random reassignments did as well, so the result depends on which names got which scores, not only on the scores' spread or on the market.
+The null legs compare the HAR t on returns before costs (gross), with the net p beside it: a null's reassignments trade differently from the real run, so costs are judged by the analytic leg on net returns.
 No random-text leg (random_text off).
 The time shift (default) needs 20 independent shifts, keeps a margin of 20 sessions in its gap and enumerates at most 500 offsets.
 Standard error of a one-entity signal_link slope: ewc (an EWC part).
 No reporting benchmark.
 After the run, the look-ahead test reruns it at 5 cut decisions on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
-On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there).
+On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there; a null draw bankrupt before it has a t counts as the worst value in the tested direction).
+In both modes a bankruptcy is disclosed and degrades the decision (bankrupt): not attainable.
 No ruin flag (ruin_level 0 (default)).
 The equal-weight baseline (default) is held at the target mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05; a gap above 0.05 between the mean target and the realised net exposure is disclosed.
 A long-biased book's net leg (default) is judged against equal weight when its net exposure is more than 0.2 from the reference, the matched book held at the mean target net exposure.
-The search ledger's correlations (default) need 252 common sessions or 60 common decisions.
+Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book, the active return and the alpha on the benchmark.
+The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series.
+Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
 Every run is exploratory until pre-registration exists: no yes or no.

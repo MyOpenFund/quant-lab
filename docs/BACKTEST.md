@@ -1592,6 +1592,31 @@ what its parameters name, and the result reports every metric. Numbers are writt
 when `{:g}` would round; basis points as "5 bp"; dates and instants in ISO (UTC with `Z`); strings inside
 model parameters are quoted.
 
+Besides the fields, `explain` states the rules the evaluation applies to the sheet, before any run:
+- the family: the sheet id when none is declared (`search.FAMILY_DEFAULT`), `"*"` the whole ledger;
+- the bankruptcy policy (`on_bankrupt`, the worst value of a null draw bankrupt before it has a t, the
+  `bankrupt` degradation in both modes) and the ruin flag;
+- the null: the plain words of the main null (`nulls.NULL_PLAIN_TEXT`, chosen as `validate` does: the declared
+  kind, else the time shift on a static universe below `RELABEL_MEDIAN_MIN` names, else the relabelling), the
+  random-text words for a built-in model that reads text, and that the legs compare the HAR t on gross returns
+  with the net p beside it (`signal_link` compares the signal);
+- when the time shift is that main null, its formula with the sheet's numbers from
+  `nulls.time_shift_plan(sheet, nominal=True)` (no calendar read): the gap in decisions and sessions, the years
+  `min_independent` shifts need against the years the period gives, the reach (cannot run, tight, or the spare
+  shifts) and the offsets used when they are thinned. A plugin model's look-back is not read (its entry point
+  would touch installed metadata): the sentence then defers to `validate` [OURS]. Not stated under
+  `nulls.kind: relabel`;
+- the hypothesis' threshold, when not 0: "the null leg tests that a signal exists (no effect at all under the
+  null); the analytic leg tests the threshold <x>"; for a one-entity `signal_link`, "Both legs are required: the
+  Amihud-Hurvich slope and the time shift.";
+- the net leg on the declared net exposure (the run measures the gap on `net_leg.match`'s exposure): within the
+  threshold the plain leg; beyond it the matched reference, the threshold becoming the required margin over it;
+  and, for an `alpha` or `active_return` hypothesis on a book within the threshold of 0, that the benchmark likely
+  explains little;
+- the comparisons shown beside the registered test, the cost sensitivity (break-even cost, net excess at
+  `costs.COST_MULTIPLES` times the declared costs), the common dates per frequency and the identical-series merge
+  of `signal_link` variants.
+
 `strategy_schemas()` gives the JSON schemas of `quant-lab/strategy/v1` (every property with a description,
 many with examples, and the price example and a text sheet as top-level `examples`, both of which parse),
 `quant-lab/backtest-result/v1` and `quant-lab/journal/v1`, each with its name as `$id`. Descriptions and
