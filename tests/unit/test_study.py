@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import socket
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -1303,10 +1304,15 @@ def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path
     assert (
         t.n < 60 and t.lrv == "ewc" and t.analytic_p_oversized is True and t.p_dist == "t"
     )  # OLS slopes: flagged
-    tests[1]["lrv"] = "nw_legacy"  # the phase 1 method keeps its oversized flag
+    tests[1]["lrv"] = "nw_legacy"  # the legacy Newey-West method keeps its oversized flag
     r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert t.n < 60 and t.analytic_p_oversized is True and t.p_dist == "t"
+    from quant_lab.report import render_report
+
+    md = render_report(r)  # the report names the method, never a project phase
+    assert "Newey–West (legacy)" in md and "a legacy Newey–West t" in md
+    assert not re.search(r"\bphase[ _-]?\d", md, re.IGNORECASE)
     tests[1]["p_dist"] = "normal"  # a declared choice is kept
     r = run_study(study_with(tests=tests), CAT, tmp_path / "normal", label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")
@@ -1314,7 +1320,7 @@ def test_ols_hac_uses_t_and_flags_an_oversized_analytic_p_below_60_rows(tmp_path
     assert any("rests on" in s and "events" in s and "t_terms" in s for s in r.plain.does_not_show)
 
 
-# ---------------------------------------------------------------- long-run variance choice (phase 2a)
+# ---------------------------------------------------------------- long-run variance choice
 
 
 def _with_test_override(**over):
@@ -1383,7 +1389,7 @@ def test_failed_ols_hac_still_records_its_lrv(tmp_path, monkeypatch):
     r = run_study(study_with(tests=tests), CAT, tmp_path, label="exploratory", null_draws=5)
     t = next(x for x in r.tests if x.test_id == "t_terms")
     assert t.lrv == "ewc"
-    assert "Newey–West (phase 1)" not in render_report(r)
+    assert "Newey–West (legacy)" not in render_report(r)
 
 
 def test_report_marks_a_clipped_p(tmp_path):

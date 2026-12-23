@@ -1,4 +1,4 @@
-"""Size of the HAC tests under the null (spec phase 2 §6.1): the EWC t of a mean within 3.5-6.5 % at every T
+"""Size of the HAC tests under the null: the EWC t of a mean within 3.5-6.5 % at every T
 from 12 to 120; OLS slopes within the distortion LLSW 2018 report for the unrestricted estimator.
 
 Run with ``-s`` to print the size table quoted in docs/INFERENCE.md.

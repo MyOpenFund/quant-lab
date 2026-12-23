@@ -92,7 +92,7 @@ def test_ols_hac_ewc_slope():
     assert r.lrv == "ewc" and r.nu == 8 and r.to_dict()["lrv"] == "ewc"
 
 
-def test_ols_hac_nw_legacy_equals_phase1():
+def test_ols_hac_nw_legacy_equals_the_legacy_estimator():
     rng = np.random.default_rng(6)
     x = rng.normal(size=120)
     y = 0.2 * x + rng.normal(size=120)

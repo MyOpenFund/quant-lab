@@ -5,6 +5,12 @@
 The backtest engine, its command line and a price example; its honesty layer (the registered quantity, the
 benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 
+- **Backtest report** (`quant_lab.report.render_backtest_report`, `write_backtest_report`; `quant-lab backtest
+  report RUN_DIR [--out DIR] [--format md|html|both]`): one completed run directory in Markdown and a
+  self-contained HTML page: the net, gross (costs added back) and cash curves, the decision in plain words (the
+  corrected p and its route, the null p on gross with the net beside, the degraded reasons), the side by side
+  comparisons and baselines, costs, exposure and the net leg, bankruptcy; it reads the run's fields defensively and
+  adds no statistic.
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
 - **Strategy sheet** `quant-lab/strategy/v1` (`quant_lab.backtest`): strict validation with one problem per

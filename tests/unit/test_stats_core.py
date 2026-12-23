@@ -551,7 +551,7 @@ def test_partial_spearman_collinear_controls_use_effective_df(xyc):
     assert two.df == one.df == 77 and two.rho == pytest.approx(one.rho) and two.p == pytest.approx(one.p)
 
 
-# ---------------------------------------------------------------- EWC by default (phase 2a)
+# ---------------------------------------------------------------- EWC by default
 
 
 def test_fama_macbeth_default_is_ewc():
