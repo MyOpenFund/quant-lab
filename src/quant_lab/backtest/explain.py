@@ -636,7 +636,10 @@ def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
             "a p value below 0.05 after the Šidák correction over the family's variants, on the net leg"
         )
     elif dsr:
-        corrected = "a deflated Sharpe ratio above 0.95 over the variants tried"
+        corrected = (
+            "a p value below 0.05 after the Šidák correction over the family's effective trials (the deflated "
+            "Sharpe ratio is shown as an indication)"
+        )
     else:
         corrected = "a p value below 0.05 after the Šidák correction for the variants tried"
     null = (
@@ -682,7 +685,7 @@ def _net_leg(s: StrategySheet) -> list[str]:
             if nl.against == "cash":
                 how = (
                     "the analytic leg stays the plain one (net_leg against cash), which measures the exposure's "
-                    "beta with any edge"
+                    "beta with any edge, Šidák-corrected over the family's variants (its full count, not N_eff)"
                 )
             else:
                 if nl.against == "alpha":

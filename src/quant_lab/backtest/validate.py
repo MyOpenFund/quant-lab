@@ -178,7 +178,8 @@ QUESTIONS: dict[str, dict[str, Any]] = {
             (
                 {"hypothesis": {"quantity": "excess_return", "direction": "greater", "threshold": 0.0}},
                 (
-                    "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio "
+                    "it must earn more than cash: the mean return over cash.rate, tested by the EWC t, corrected by "
+                    "Šidák over the family's effective trials (the deflated Sharpe ratio is shown as an indication) "
                     "or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
                 ),
             ),
@@ -192,7 +193,8 @@ QUESTIONS: dict[str, dict[str, Any]] = {
                 },
                 (
                     "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return "
-                    "and one lag), judged by the deflated Sharpe ratio (needs cash.rate)"
+                    "and one lag), tested by its EWC t, corrected by Šidák over the family's effective trials (the "
+                    "deflated Sharpe ratio is shown as an indication; needs cash.rate)"
                 ),
             ),
             (

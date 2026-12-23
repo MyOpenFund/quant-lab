@@ -599,9 +599,10 @@ detected.
 - **The benchmark is booked like the strategy** ([the benchmark](#the-benchmark)): an engine run of the
   benchmark alone, first release, the same fills and cash, so a revision never favours one side.
 - **Multiplicity.** Every top-level run is recorded in the search ledger ([the search ledger](#the-search-ledger)),
-  so the evaluation knows how many variants were tried. The best of N variants is corrected for N: by the
-  deflated Sharpe ratio for `excess_return` and `alpha` with `greater` against 0, by Šidák otherwise, both
-  with the effective number of trials N_eff, which counts correlated variants as fewer.
+  so the evaluation knows how many variants were tried. The best of N variants is corrected for N by Šidák on
+  the EWC p, with the effective number of trials N_eff, which counts correlated variants as fewer; for
+  `excess_return` and `alpha` with `greater` against 0 the deflated Sharpe ratio is shown beside it as an
+  indication only.
 - **Luck.** A null leg reruns the strategy on scores whose link to the returns is broken but whose structure
   is kept ([nulls](#nulls)): relabelling across names on a cross-section, a time shift on a small universe or
   one entity, and random text for a model that reads text.
@@ -1117,11 +1118,16 @@ The order is fixed:
    return when `evaluation.benchmark` is declared; the rank IC on several entities.
 2. **Search**, on the ledger prefix that ends at the run's own completion entry (`ledger_prefix`; its last hash
    must be the run's `prefix_hash`, else `[ledger_prefix_mismatch]`), so an evaluation computed after later runs
-   gives the same counts, trials and correction. The correction is `dsr` for `excess_return` and `alpha` with
-   `greater` and threshold 0: the deflated Sharpe ratio of the statistic series with N_eff and the trial
-   variance of `effective_trials` (the floor 1/T, SR₀ ≥ 0, `psr` at N_eff = 1; fewer than `INFERENCE_MIN_N`
-   observations give `too_few_observations`), and the corrected p is 1 − DSR. Any other hypothesis is `sidak`:
-   `1 − (1 − p)^N_eff` on the one-sided p (the two-sided p for `two_sided`). Without a hypothesis the correction
+   gives the same counts, trials and correction. The correction is `sidak` for every hypothesis:
+   `1 − (1 − p)^N_eff` on the registered one-sided p (the two-sided p for `two_sided`). For `excess_return` and
+   `alpha` with `greater` and threshold 0 (`evaluate.dsr_indicated`) the deflated Sharpe ratio of the statistic
+   series with N_eff and the trial variance of `effective_trials` (the floor 1/T, SR₀ ≥ 0, `psr` at N_eff = 1;
+   fewer than `INFERENCE_MIN_N` observations give `too_few_observations`) is computed beside it, an indication
+   only: it assumes independent returns (an AR(1) 0.3 series passes the PSR in about 11 % of draws) and is
+   conservative after a search, and it never enters `attainable` or `not_enough_data`
+   ([INFERENCE.md](INFERENCE.md#search-and-multiplicity) has the measured rates). A long-biased book whose plain
+   leg stands (net exposure beyond `evaluation.net_leg.exposure_threshold` with `against: cash`, or a matched
+   book held at cash) is corrected over the family's full variant count instead (`net_leg_sidak_full_n`). Without a hypothesis the correction
    is `none` and each quantity carries its own Sidak p (`search.by_quantity`), all with the one N_eff of the
    run's trials, which compare the stored excess-return series [OURS: the ledger stores one statistic series
    per run]. A run not recorded in a ledger counts as the only trial (`search_not_recorded`). `ledger_check` is
@@ -1250,17 +1256,20 @@ run directory holds a `failed` status and no result [OURS: the run was made and 
 looks, not results].
 
 **Minimum detectable effect** (`mde`, per quantity): at power `MDE_POWER` (0.80) and the corrected level. The t
-form is `(t_{1−α*,ν} + t_{0.80,ν})·SE` (`stats.mde_t`), α* = `sidak_level(0.05, N_eff)`, halved for `two_sided`,
-in the quantity's units beyond its threshold. A DSR-governed hypothesis has the Sharpe form [OURS]:
-`SR₀ + (z_{0.95} + z_{0.80})·SE(SR₀)` (`stats.mde_sharpe`), converted to a mean by the series' standard deviation
-(`sharpe` holds the Sharpe). Each entry carries `value`, `units`, `level`, `power`, `se` (in the quantity's
-units; the Sharpe form has `se_sharpe`, the Sharpe's standard error at SR₀, instead), `nu`, `method` (`t` or
-`dsr`), `sided` and `reason` (why there is no value), and `annualised` (a return per session times 252,
-`annualised_units` "return a year"; the Sharpe form adds `sharpe_annualised`, the Sharpe times √252); a rank
-correlation or a slope is not a return: `annualised` is null with `annualised_reason` "not a return" [OURS].
+form is `δ·SE` with δ solved on the noncentral t for an exact power of 0.80 (`stats.mde_t`), α* =
+`sidak_level(0.05, N_eff)` (the family's variants under the net leg or a long-biased book's plain leg), halved for
+`two_sided`, in the quantity's units beyond its threshold. Each entry carries `value`, `units`, `level`, `power`,
+`se` (in the quantity's units), `nu`, `method` (`t`), `sided` and `reason` (why there is no value), and
+`annualised` (a return per session times 252, `annualised_units` "return a year"); a rank correlation or a slope
+is not a return: `annualised` is null with `annualised_reason` "not a return" [OURS]. A DSR-indicated hypothesis
+adds `dsr_form`, the DSR's Sharpe form, an indication [OURS]: `SR₀ + (z_{0.95} + z_{0.80})·SE(SR₀)`
+(`stats.mde_sharpe`) as `sharpe`, converted to a mean by the series' standard deviation (`value`, with
+`annualised`), `sharpe_annualised` (times √252), `level` 0.05, `power`, `se_sharpe` (the Sharpe's standard error
+at SR₀), `method` `dsr` and `reason`. A result written before the Šidák route has the Sharpe form at the top
+level (`method: dsr`) and `correction: dsr`; it still loads.
 
 **Decision** (`decision`): `rule` ("corrected analytic p < 0.05 and null p < 0.05"), `correction`,
-`analytic_p_corrected`, `dsr`, `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
+`analytic_p_corrected`, `dsr` (the DSR-indicated hypotheses' indication; null otherwise), `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
 status, p, usable draws), `attainable`, `not_enough_data`, `degraded_reasons`, `bankrupt`, `ruin`,
 `disclosures`, `analytic_leg` (`net_leg` when the net leg judges the analytic leg: `correction` `sidak`, `dsr` null,
 `analytic_p_corrected` the net leg's; else `registered`), `verdict: null` and `reason`
@@ -1274,10 +1283,10 @@ registered reason `zero_variance`), `null_draws_below_20` (a leg that ran with f
 1/(1 + 19) = 0.05 is not below 0.05; a time shift whose `min_independent` is lowered under 20 lands here) and `null_p_floor_above_level` (a relabelling whose smallest attainable p,
 `nulls.null_p_floor`, is not below the level: it cannot reject). `attainable` is false when a null leg did not
 run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the null p is NaN, or
-the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR) [OURS: a rule
+the corrected analytic leg is missing (no finite Šidák-corrected p; the DSR never makes it missing) [OURS: a rule
 without its null leg or its corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`,
 `random_text_off`, `null_refused`, `analytic_leg_unavailable` (the corrected analytic leg is missing; the evaluation's disclosure of that code
-names why: the DSR's reason or the registered inference's), `no_hypothesis`; `random_text_off`,
+names why: the registered inference's reason), `no_hypothesis`; `random_text_off`,
 `analytic_leg_unavailable`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. The
 module's constants are reached with `importlib.import_module("quant_lab.backtest.evaluate")` (the package's
 `evaluate` is the function). `degraded_reasons` is the `not_enough_data` list followed by `bankrupt` when the
@@ -1432,8 +1441,9 @@ run's fields and the positions booked at each close, and it builds the journal w
   `decision`. The evaluation's disclosures and warnings join the result's. A cut run has `None` blocks.
 - **Plain box.** The question, the answer "indication, not a test", the look-ahead box, `n_variants` ("N variants
   tried since <first entry>; M in family F (N_eff x)"), `mde_text` ("with this data an effect below X (units) on
-  <quantity> could not have been detected"), `confidence` (the DSR or PSR, or the Sidak-corrected p, and the null
-  p, as numbers with their names, 4 significant digits, each a field of the result), and what the run does not
+  <quantity> could not have been detected"), `confidence` ("Šidák-corrected analytic p X (N_eff Y)", then for a
+  DSR-indicated hypothesis "DSR Z: an indication only (it assumes independent returns and is conservative after
+  a search)", and the null p, as numbers with their names, 4 significant digits, each a field of the result), and what the run does not
   show (a verdict; costs when none were declared; look-ahead when the test did not run; the variants tried when
   the run is not in a ledger; a null test without draws, or whose main leg was refused or lacked data; the text
   when the random-text leg is off; a required baseline missing; baselines when none are declared; benchmark
@@ -2003,10 +2013,10 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | evaluation baselines | the declared ones in order, then the benchmark; `required_baselines`: `equal_weight` for `rank`, `quantile`, `top_k` or a median universe of at least 10 names (a members universe before a run counts), `encoder_free` for an encoder-based measure, `benchmark` when the hypothesis names one; a missing one is warned `baseline_missing` | `evaluate.required_baselines`, `evaluate.CROSS_SECTIONAL_RULES` | baselines from the spec; the rule [OURS] |
 | benchmark baseline's quantity | its own excess return, in the hypothesis' direction and threshold (0 for `signal_link`) | `evaluate.run_baseline` | [OURS] |
 | baseline metrics | `performance_metrics` with the journal's turnover and the cash legs, without building the journal | `evaluate.run_baseline` | as the result |
-| search correction | `dsr` for `excess_return` and `alpha`, `greater`, threshold 0 (DSR > 0.95, corrected p = 1 − DSR); `sidak` with N_eff otherwise; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; 1 − DSR as the corrected p [OURS] |
+| search correction | `sidak` with N_eff on the registered p for every hypothesis (the family's full n for a long-biased book's plain leg [OURS]); the DSR beside it for `excess_return` and `alpha`, `greater`, threshold 0, an indication; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; the Šidák route's size measured in `tests/calibration/test_sidak_route.py` |
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded` | `evaluate.evaluate` | [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
-| minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % power, t form; the Sharpe form for DSR-governed hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
+| minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % exact power on the noncentral t, t form; the Sharpe form beside it (`dsr_form`) for DSR-indicated hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |
 | attainable | false when a null leg did not run, was refused or lacks data, `degraded_reasons` is not empty (a bankruptcy included), there is no hypothesis, the corrected analytic leg is missing (`analytic_leg_unavailable`) or the null p is NaN | `evaluate.evaluate` | [OURS] |

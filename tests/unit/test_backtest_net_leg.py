@@ -13,6 +13,7 @@ from backtest_world import IndexBookWorld, index_book_world, levered_crash_world
 from quant_lab.backtest import parse_sheet
 from quant_lab.backtest.inference import registered_inference, statistic_series
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats import sidak, sidak_level
 
 ev = importlib.import_module("quant_lab.backtest.evaluate")
 CAL = TradingCalendar("XNYS")
@@ -262,6 +263,30 @@ def test_market_neutral_stays_against_cash():
     nl = e.net_leg
     assert nl.against == "cash" and nl.judged is None and abs(nl.gap) <= 0.2
     assert e.decision["analytic_leg"] == "registered"
+    assert "net_leg_sidak_full_n" not in codes(e.disclosures)  # within the threshold: N_eff
+    assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, e.search.n_eff)
+
+
+def test_long_biased_cash_leg_uses_full_n():
+    """Three recorded variants of a long-biased book whose plain leg stands (net_leg against cash): the registered
+    p is corrected by Sidak over the family's three variants, not N_eff."""
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    from quant_lab.backtest import evaluate
+
+    cash = {"net_leg": {"against": "cash"}}
+    for seed in (1, 2):
+        w.real(w.sheet(seed=seed, evaluation=cash), ledger=None)
+    s = w.sheet(seed=3, evaluation=cash)
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    assert e.search.trials.n == 3 and e.search.n_eff < 3 and e.net_leg.judged is None
+    p = e.registered.p_one_sided
+    assert e.decision["analytic_p_corrected"] == sidak(p, 3) == e.search.corrected_p
+    assert e.search.by_quantity["excess_return"]["corrected_p"] == sidak(p, 3)
+    assert e.decision["analytic_leg"] == "registered" and e.decision["correction"] == "sidak"
+    msg = {x.code: x for x in e.disclosures}["net_leg_sidak_full_n"]
+    assert "3 variants" in msg.message and msg.count == 3
+    assert e.mde["excess_return"]["level"] == pytest.approx(sidak_level(0.05, 3))
 
 
 def test_active_return_on_a_2x_book_uses_the_scaled_benchmark():
@@ -331,7 +356,7 @@ def test_the_result_shows_the_net_leg_not_the_plain_dsr():
     s = w.sheet()
     real = w.real(s)
     e = real.evaluation
-    assert e.search.correction == "dsr" and e.net_leg.judged is not None
+    assert e.search.correction == "sidak" and e.net_leg.judged is not None
     assert e.decision["dsr"] is None and e.decision["correction"] == "sidak"
     assert e.search.to_dict()["corrected_p_leg"] == "registered"
     r = real.result

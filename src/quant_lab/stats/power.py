@@ -14,27 +14,30 @@ form ``((z_a + z_b) / atanh|rho|)^2 + 3 + k`` and adjusts by single steps. Refus
 ``[invalid_parameter]`` (``|rho| >= 1``, ``rho == 0`` for ``n_required``, ``alpha``/``power`` outside (0, 1),
 ``k < 0``) and ``[too_few_observations]`` (``n - 3 - k < 1``).
 
-``mde_t(se, nu, alpha_star)`` is the minimum detectable effect of a t test, the standard power formula
-``MDE = (t_{1-alpha*, nu} + t_{power, nu}) se`` (one-sided; two-sided uses ``alpha*/2``), with the standard
-normal when ``nu`` is None. ``alpha*`` is the level after the multiplicity correction (``sidak_level``). It
-approximates the exact power, the noncentral t ``P(t'(nu, MDE / se) > t_{1-alpha*, nu})``: at the
-one-sided 5 % level and 80 % power the exact power is 0.8005 at ``nu = 119``, 0.8018 at ``nu = 30`` and
-0.8070 at ``nu = 5``, so the formula slightly overstates the MDE on few degrees of freedom (the tests check
-it). A NaN ``se`` gives NaN; ``se < 0``, ``nu <= 0``, ``alpha*`` or ``power``
-outside (0, 1) and ``sided`` other than ``"one"``/``"two"`` are refused with ``[invalid_parameter]``.
+``mde_t(se, nu, alpha_star)`` is the minimum detectable effect of a t test at the level ``alpha*`` (the level
+after the multiplicity correction, ``sidak_level``): the effect ``delta se`` whose exact power is ``power``,
+``delta`` solved on the noncentral t, ``P(t'(nu, delta) > t_{1-alpha*, nu}) = power`` one-sided, plus the far
+tail ``P(t'(nu, delta) < -t_{1-alpha*/2, nu})`` two-sided (with ``alpha*/2`` for the critical value), and the
+normal when ``nu`` is None (one-sided, the closed form ``(z_{1-alpha*} + z_power) se``). The textbook form
+``(t_{1-alpha*, nu} + t_{power, nu}) se`` approximates it and misstates the power on few degrees of freedom: at
+``alpha* = 0.005`` and ``nu = 2`` it has power 0.70, not 0.80. ``power_noncentral_t(effect, se, nu, alpha*)`` is
+that exact power. A NaN ``se`` gives NaN; ``se < 0``, ``nu <= 0``, ``alpha*`` or ``power`` outside (0, 1), a
+``power`` not above the test's own level (one-sided ``alpha*``, two-sided ``alpha*``) and ``sided`` other than
+``"one"``/``"two"`` are refused with ``[invalid_parameter]``; ``power_noncentral_t`` refuses ``se <= 0``.
 """
 
 from __future__ import annotations
 
 import math
 
-from scipy.stats import norm
+from scipy.optimize import brentq
+from scipy.stats import nct, norm
 from scipy.stats import t as student_t
 
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import check_int, check_open_unit
 
-__all__ = ["mde_t", "n_required", "power_at"]
+__all__ = ["mde_t", "n_required", "power_at", "power_noncentral_t"]
 
 
 def _rho(rho) -> float:
@@ -85,31 +88,87 @@ def n_required(
     return n
 
 
-def mde_t(
-    se: float, nu: float | None, alpha_star: float, *, power: float = 0.80, sided: str = "one"
-) -> float:
-    """``(t_{1-alpha*, nu} + t_{power, nu}) se``; two-sided uses ``alpha*/2``; the normal when ``nu`` is None."""
+def _check_se(se, *, positive: bool = False) -> float:
     try:
         s = float(se)
     except (TypeError, ValueError):
         raise QuantLabError("invalid_parameter", f"se must be a number, got {se!r}") from None
-    if isinstance(se, bool) or s < 0.0 or math.isinf(s):
-        raise QuantLabError("invalid_parameter", f"se must be a finite number >= 0, got {se!r}")
-    alpha_star = check_open_unit(alpha_star, "alpha_star")
-    power = check_open_unit(power, "power")
+    if isinstance(se, bool) or s < 0.0 or math.isinf(s) or (positive and not s > 0.0):
+        need = "> 0" if positive else ">= 0"
+        raise QuantLabError("invalid_parameter", f"se must be a finite number {need}, got {se!r}")
+    return s
+
+
+def _check_nu(nu) -> float | None:
+    if nu is None:
+        return None
+    try:
+        df = float(nu)
+    except (TypeError, ValueError):
+        raise QuantLabError("invalid_parameter", f"nu must be a number > 0, got {nu!r}") from None
+    if not (df > 0.0) or math.isinf(df) or isinstance(nu, bool):
+        raise QuantLabError("invalid_parameter", f"nu must be a finite number > 0, got {nu!r}")
+    return df
+
+
+def _check_sided(sided: str) -> None:
     if sided not in ("one", "two"):
         raise QuantLabError("invalid_parameter", f"sided must be 'one' or 'two', got {sided!r}")
-    a = alpha_star if sided == "one" else alpha_star / 2.0
-    if nu is None:
-        crit, zp = norm.ppf(1.0 - a), norm.ppf(power)
-    else:
-        try:
-            df = float(nu)
-        except (TypeError, ValueError):
-            raise QuantLabError("invalid_parameter", f"nu must be a number > 0, got {nu!r}") from None
-        if not (df > 0.0) or math.isinf(df) or isinstance(nu, bool):
-            raise QuantLabError("invalid_parameter", f"nu must be a finite number > 0, got {nu!r}")
-        crit, zp = student_t.ppf(1.0 - a, df), student_t.ppf(power, df)
+
+
+def _power_of(delta: float, df: float | None, alpha_star: float, sided: str) -> float:
+    """The exact power of the t test at the noncentrality ``delta`` (the normal when ``df`` is None)."""
+    if sided == "one":
+        if df is None:
+            return float(norm.sf(norm.ppf(1.0 - alpha_star) - delta))
+        return float(nct.sf(student_t.ppf(1.0 - alpha_star, df), df, delta))
+    if df is None:
+        c = norm.ppf(1.0 - alpha_star / 2.0)
+        return float(norm.sf(c - delta) + norm.cdf(-c - delta))
+    c = student_t.ppf(1.0 - alpha_star / 2.0, df)
+    far = float(nct.sf(c, df, -delta))  # P(t'(delta) < -c) by symmetry; scipy's cdf turns NaN far in the tail
+    return float(nct.sf(c, df, delta)) + (far if math.isfinite(far) else 0.0)
+
+
+def power_noncentral_t(
+    effect: float, se: float, nu: float | None, alpha_star: float, *, sided: str = "one"
+) -> float:
+    """The exact power of a t test at the level ``alpha_star`` against the true effect ``effect`` with standard
+    error ``se``: ``P(t'(nu, effect / se) > t_{1-alpha*, nu})`` one-sided, plus the far tail two-sided (with
+    ``alpha*/2``); the normal when ``nu`` is None."""
+    s = _check_se(se, positive=True)
+    df = _check_nu(nu)
+    alpha_star = check_open_unit(alpha_star, "alpha_star")
+    _check_sided(sided)
+    try:
+        e = float(effect)
+    except (TypeError, ValueError):
+        raise QuantLabError("invalid_parameter", f"effect must be a number, got {effect!r}") from None
+    if not math.isfinite(e):
+        raise QuantLabError("invalid_parameter", f"effect must be finite, got {effect!r}")
+    return _power_of(e / s, df, alpha_star, sided)
+
+
+def mde_t(
+    se: float, nu: float | None, alpha_star: float, *, power: float = 0.80, sided: str = "one"
+) -> float:
+    """The effect whose exact power at the level ``alpha*`` is ``power`` (see the module docstring)."""
+    s = _check_se(se)
+    alpha_star = check_open_unit(alpha_star, "alpha_star")
+    power = check_open_unit(power, "power")
+    _check_sided(sided)
+    df = _check_nu(nu)
+    if not power > alpha_star:  # the power at no effect is the level (two-sided: also alpha*)
+        raise QuantLabError("invalid_parameter", f"power must exceed the level {alpha_star!r}, got {power!r}")
     if math.isnan(s):
         return math.nan
-    return float((crit + zp) * s)
+    if sided == "one" and df is None:
+        return float((norm.ppf(1.0 - alpha_star) + norm.ppf(power)) * s)
+    a = alpha_star if sided == "one" else alpha_star / 2.0
+    crit = norm.ppf(1.0 - a) if df is None else student_t.ppf(1.0 - a, df)
+    guess = float(crit + (norm.ppf(power) if df is None else student_t.ppf(power, df)))
+    hi = max(guess, 1.0)
+    while _power_of(hi, df, alpha_star, sided) < power:  # the power rises with delta >= 0
+        hi *= 2.0
+    delta = brentq(lambda d: _power_of(d, df, alpha_star, sided) - power, 0.0, hi, xtol=1e-12, rtol=1e-12)
+    return float(delta * s)

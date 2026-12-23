@@ -34,7 +34,8 @@ and the plain box answers "indication, not a test". Fields:
 - ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
   when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
 - the evaluation blocks (``BacktestResult.evaluation``, ``evaluate.Evaluation``): ``hypothesis``, ``registered``,
-  ``risk``, ``search`` (counts, trials, correction, the plain leg's corrected p, ``corrected_p_leg``, DSR,
+  ``risk``, ``search`` (counts, trials, correction (``sidak``, or ``dsr`` in results written before the Sidak
+  route), the plain leg's corrected p, ``corrected_p_leg``, the DSR as an indication,
   ``first_entry_at``, ``ledger_check.ok``, ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports
   without their timings), ``mde``, ``decision`` (the rule's components, ``analytic_leg``, ``verdict`` None),
   ``exposure`` and ``net_leg`` (``Evaluation.exposure``, ``Evaluation.net_leg``); ``None`` blocks for a cut run
@@ -696,10 +697,14 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
 
         first = (f"the net leg cannot judge: the book's exposure {_num(nl.exposure_raw)}x is beyond "
                  f"±{EW_EXPOSURE_MAX:g}")  # fmt: skip
-    elif s.correction == "dsr":
-        first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
-        first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
+        over = f"N_eff {_num(s.n_eff)}"
+        if any(x.code == "net_leg_sidak_full_n" for x in ev.disclosures):  # a long-biased book's plain leg
+            over = f"over the family's {_count(nl.n_trials, 'variant')}, not N_eff"
+        first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} ({over})"
+        if s.dsr is not None:  # a DSR-indicated hypothesis: the DSR beside it, never the rule
+            first += (f"; {s.dsr.label.upper()} {_num(d['dsr'])}: an indication only (it assumes independent "
+                      "returns and is conservative after a search)")  # fmt: skip
     else:
         first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
     null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"

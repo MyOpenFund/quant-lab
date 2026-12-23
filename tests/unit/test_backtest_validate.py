@@ -888,9 +888,11 @@ def test_hypothesis_option_names_the_net_leg():
     q = question(validate_sheet(BARE), "hypothesis")
     first = q.options[0].consequence
     assert (
-        "deflated Sharpe ratio" in first
+        "deflated Sharpe ratio is shown as an indication" in first
         and "or, for a long-biased book, the net leg against its matched reference" in first
     )
+    assert "tested by the EWC t, corrected by Šidák over the family's effective trials" in first
+    assert "judged by the deflated Sharpe" not in " ".join(o.consequence for o in q.options)
 
 
 def test_a_short_only_book_is_read_at_the_net_the_constructor_builds():

@@ -1,8 +1,8 @@
 """The price momentum example end to end: its generator is deterministic, and the backtest finds the planted
 drift with the look-ahead test passed, books the delisting, the late print and the correction, and writes a
 journal that checks. The run follows the sheet's dry run in one search ledger: the dry run's real run and the
-run are the ledger's two runs of one variant, so the correction is the PSR; the relabelling null runs its 200
-draws, the minimum detectable effect is positive and the equal-weight baseline is reported, with no verdict
+run are the ledger's two runs of one variant, so Šidák corrects over one trial and the PSR is shown beside it;
+the relabelling null runs its 200 draws, the minimum detectable effect is positive and the equal-weight baseline is reported, with no verdict
 (every run is exploratory). The null's rejection of the planted drift (its gross p < 0.05) is an expected failure
 on seed 7 for now: the planted momentum is weak.
 
@@ -93,7 +93,7 @@ def test_price_example_end_to_end_with_honesty(run):
     assert dry.ledger["recorded"] and dry.ledger["kind_of_run"] == "dryrun"
     result = r.result
     assert result.hypothesis["quantity"] == "excess_return" and result.hypothesis["direction"] == "greater"
-    assert result.search["correction"] == "dsr" and result.search["dsr"]["label"] == "psr"
+    assert result.search["correction"] == "sidak" and result.search["dsr"]["label"] == "psr"
     assert result.search["counts"]["ledger_runs"] == 2  # the dry run's real run, then the run
     main = result.nulls["main"]
     assert main["kind"] == "relabel" and main["status"] == "done" and main["draws"] == 200

@@ -1,4 +1,4 @@
-"""The evaluation of a run: baselines on the prepared run, the search (DSR or Sidak on the ledger prefix), the
+"""The evaluation of a run: baselines on the prepared run, the search (Sidak on the ledger prefix, the DSR beside it), the
 null legs, the minimum detectable effect, the decision components, and the result blocks they feed."""
 
 from __future__ import annotations
@@ -265,13 +265,61 @@ def test_correction_choice(world, cat):
         sh = _sheet(world, hypothesis=h)
         return evaluate(sh, cat, run_backtest(sh, cat)).search.correction
 
-    assert corr(EXCESS) == "dsr"
+    assert corr(EXCESS) == "sidak"
     assert corr({"quantity": "excess_return", "direction": "less"}) == "sidak"
     assert corr({"quantity": "excess_return", "direction": "greater", "threshold": 0.001}) == "sidak"
-    assert corr({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"}) == "dsr"
+    assert corr({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"}) == "sidak"
     assert corr({"quantity": "active_return", "benchmark": BENCH, "direction": "greater"}) == "sidak"
     assert corr({"quantity": "signal_link", "direction": "greater"}) == "sidak"
     assert corr(None) == "none"
+
+
+def test_dsr_indicated_hypotheses(world):
+    def ind(h):
+        return evaluate_mod.dsr_indicated(_sheet(world, hypothesis=h))
+
+    assert ind(EXCESS) and ind({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    assert not ind({"quantity": "excess_return", "direction": "less"})
+    assert not ind({"quantity": "excess_return", "direction": "greater", "threshold": 0.001})
+    assert not ind({"quantity": "active_return", "benchmark": BENCH, "direction": "greater"})
+    assert not ind(None)
+
+
+def test_excess_return_greater_zero_takes_sidak(s, cat, real):
+    e = real.evaluation
+    assert e.decision["correction"] == e.search.correction == "sidak"
+    assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, e.search.n_eff)
+    assert math.isfinite(e.decision["dsr"]) and e.search.dsr is not None
+    assert e.decision["dsr"] == e.search.dsr.dsr  # the DSR beside it, an indication
+    assert e.search.by_quantity["excess_return"]["correction"] == "sidak"
+
+
+SEED_AR = 5  # an AR(1) 0.3 series without drift whose PSR passes and whose EWC p does not
+
+
+def _ar1(rho: float, n: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    z = rng.normal(0.0, 0.01, n + 100)
+    e = np.empty_like(z)
+    e[0] = z[0]
+    for i in range(1, z.size):
+        e[i] = rho * e[i - 1] + z[i]
+    return e[100:]
+
+
+def test_autocorrelated_series_psr_passes_sidak_does_not(world):  # statistics review I1
+    from quant_lab.backtest.inference import StatisticSeries, registered_inference
+
+    v = _ar1(0.3, 1250, SEED_AR)
+    sh = _sheet(world)
+    dates = tuple(pd.Timestamp("2020-01-01", tz="UTC") + pd.Timedelta(days=i) for i in range(v.size))
+    reg = registered_inference(sh, None, StatisticSeries("excess_return", "session", dates, v))
+    correction, corrected_p, dsr = evaluate_mod._route(sh, reg, v, None)
+    assert correction == "sidak" and dsr.label == "psr"
+    assert (
+        1 - dsr.dsr < 0.05 and corrected_p > 0.05
+    )  # the PSR assumes independent returns; the EWC t does not
+    assert corrected_p == reg.p_one_sided
 
 
 def test_dsr_uses_ledger_trials(world, cat):
@@ -284,7 +332,7 @@ def test_dsr_uses_ledger_trials(world, cat):
     assert e.search.trials.n == 3 and e.search.trials.n_comparable == 3
     assert 1.0 < e.search.trials.n_eff < 3.0 and e.search.trials.pairs_used == 3
     assert e.search.dsr.n_eff == e.search.trials.n_eff and e.search.dsr.label == "dsr"
-    assert e.search.corrected_p == pytest.approx(1.0 - e.search.dsr.dsr)
+    assert e.search.corrected_p == sidak(e.registered.p_one_sided, e.search.trials.n_eff)
     assert e.search.counts.ledger_variants == 3 and e.search.ledger_check.ok
 
 
@@ -350,12 +398,24 @@ def test_mde_matches_stats(world, cat):
 
 def test_mde_in_sharpe_units_for_dsr(s, cat, real):
     e = evaluate(s, cat, real)
-    m = e.mde["excess_return"]
+    m = e.mde["excess_return"]["dsr_form"]
     v = np.asarray(real.statistic.values, dtype=float)
     sm = sharpe_moments(v)
     sr = mde_sharpe(sm, e.search.dsr.sr0)
     assert m["method"] == "dsr" and m["sharpe"] == pytest.approx(sr)
     assert m["value"] == pytest.approx(sr * v.std(ddof=1))
+
+
+def test_mde_is_t_form_with_dsr_form_beside(world, cat, real):
+    e = real.evaluation
+    m = e.mde["excess_return"]
+    assert m["method"] == "t" and "sharpe" not in m and "sharpe_annualised" not in m
+    assert set(m["dsr_form"]) >= {"sharpe", "value", "sharpe_annualised", "level", "power", "reason"}
+    r = e.registered
+    assert m["value"] == pytest.approx(mde_t(r.se, r.nu, sidak_level(0.05, e.search.n_eff)))
+    assert m["level"] == pytest.approx(sidak_level(0.05, e.search.n_eff))
+    less = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "less"})
+    assert "dsr_form" not in evaluate(less, cat, run_backtest(less, cat)).mde["excess_return"]
 
 
 def test_exploratory_without_hypothesis_reports_every_quantity(world, cat):
@@ -521,13 +581,17 @@ def test_result_blocks_and_plain_box(s, cat, real):
     assert r.plain.answer == "indication, not a test" and " tried" in r.plain.n_variants
     assert r.decision["verdict"] is None and r.hypothesis == {"quantity": "excess_return", "direction": "greater",
                                                               "threshold": 0.0, "benchmark": None}  # fmt: skip
-    assert r.registered["quantity"] == "excess_return" and r.search["correction"] == "dsr"
+    assert r.registered["quantity"] == "excess_return" and r.search["correction"] == "sidak"
     assert r.search["ledger_check"]["ok"] and r.search["first_entry_at"] is not None
     assert r.nulls == {"main": None, "random_text": None} and r.baselines == []
     assert "could not have been detected" in r.plain.mde_text
     x = r.mde["excess_return"]["value"]
     assert f"{x:.4g}" in r.plain.mde_text
     assert "PSR" in r.plain.confidence and f"{r.search['dsr']['dsr']:.4g}" in r.plain.confidence
+    assert (
+        r.plain.confidence.startswith("Šidák-corrected analytic p")
+        and "an indication only" in r.plain.confidence
+    )
     assert "1 variant tried" in r.plain.n_variants and "1 variants" not in r.plain.n_variants
     assert not any("variants tried" in x for x in r.plain.what_it_does_not_show)
     assert any("null" in x for x in r.plain.what_it_does_not_show)
@@ -998,7 +1062,7 @@ def test_too_few_observations_whatever_the_reason():
 
 def test_dsr_mde_names_its_sharpe_se(s, cat, real):
     m = evaluate(s, cat, real).mde["excess_return"]
-    assert "se" not in m and m["se_sharpe"] > 0 and m["level"] == 0.05
+    assert m["se"] > 0 and m["dsr_form"]["se_sharpe"] > 0 and m["dsr_form"]["level"] == 0.05
 
 
 def test_gaps_name_refused_nulls_text_off_and_missing_baselines(world, cat, tcat):
@@ -1072,18 +1136,20 @@ def test_attainable_needs_a_finite_corrected_analytic_p():
     assert not d["attainable"] and d["analytic_p_corrected"] is None
     assert "analytic_leg_unavailable" in d["disclosures"] and d["not_enough_data"] == []
     assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls)["attainable"]
-    why = evaluate_mod._analytic_unavailable(_inference(reason="degenerate_lrv"), "sidak", None, None)
+    why = evaluate_mod._analytic_unavailable(_inference(reason="degenerate_lrv"), "sidak", None)
     assert why is not None and "degenerate_lrv" in why
 
 
-def test_attainable_needs_a_finite_dsr():
+def test_dsr_never_changes_attainable():
     from quant_lab.stats.sharpe import DSRResult
 
-    nulls = evaluate_mod.NullsBlock(_leg(), None)
-    dsr = DSRResult(math.nan, math.nan, math.nan, False, "dsr", 3.0, False, "degenerate_moments")
-    d = evaluate_mod._decision(_inference(), "dsr", math.nan, dsr, nulls)
-    assert not d["attainable"] and "analytic_leg_unavailable" in d["disclosures"]
-    assert "degenerate_moments" in evaluate_mod._analytic_unavailable(_inference(), "dsr", None, dsr)
+    nulls = evaluate_mod.NullsBlock(_leg(p=0.005), None)
+    for why in ("too_few_observations", "degenerate_moments"):
+        dsr = DSRResult(math.nan, math.nan, math.nan, False, "dsr", 3.0, False, why)
+        d = evaluate_mod._decision(_inference(n=300), "sidak", 0.01, dsr, nulls)
+        assert d["attainable"] and why not in d["not_enough_data"] and d["not_enough_data"] == []
+        assert "analytic_leg_unavailable" not in d["disclosures"] and d["dsr"] is None
+        assert evaluate_mod._analytic_unavailable(_inference(), "sidak", 0.01) is None
 
 
 def test_a_null_whose_p_floor_is_above_the_level_is_not_attainable():
@@ -1557,8 +1623,10 @@ def test_plain_texts_cover_every_kind():
 
 def test_mde_annualised(s, cat, real):
     m = evaluate(s, cat, real).mde["excess_return"]
-    assert m["method"] == "dsr" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
-    assert m["sharpe_annualised"] == pytest.approx(m["sharpe"] * math.sqrt(252), rel=1e-12)
+    assert m["method"] == "t" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
+    f = m["dsr_form"]
+    assert f["sharpe_annualised"] == pytest.approx(f["sharpe"] * math.sqrt(252), rel=1e-12)
+    assert f["annualised"] == pytest.approx(f["value"] * 252, rel=1e-12)
 
 
 def test_mde_annualised_on_the_t_form_and_not_for_a_rank_ic(world, cat):
@@ -1575,3 +1643,14 @@ def test_a_missing_observed_t_from_a_series_hole_keeps_its_reason():
     r = _inference(reason="series_hole", t=math.nan)
     d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
     assert d["not_enough_data"] == ["series_hole"] and not d["attainable"]
+
+
+def test_old_result_with_dsr_correction_loads():
+    from pathlib import Path
+
+    from quant_lab.backtest import load_strategy_result
+
+    f = Path(__file__).resolve().parents[1] / "fixtures" / "run_7beb545" / "result.json"
+    r = load_strategy_result(f)
+    assert r.decision["correction"] == "dsr" and r.search["correction"] == "dsr"
+    assert r.mde["excess_return"]["method"] == "dsr" and "dsr_form" not in r.mde["excess_return"]

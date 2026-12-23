@@ -20,6 +20,7 @@ from quant_lab.stats import (
     expected_max_sharpe,
     mde_sharpe,
     mde_t,
+    power_noncentral_t,
     psr,
     sharpe_moments,
     sharpe_se,
@@ -278,13 +279,23 @@ def test_effective_n_refusals(args):
 # --- minimum detectable effect ------------------------------------------------------------------------
 
 
+def _exact_power(delta, nu, a, sided="one"):
+    if sided == "one":
+        return sps.nct.sf(sps.t.ppf(1 - a, nu), nu, delta)
+    c = sps.t.ppf(1 - a / 2, nu)
+    return sps.nct.sf(c, nu, delta) + np.nan_to_num(sps.nct.sf(c, nu, -delta))
+
+
 def test_mde_t_form():
-    assert mde_t(2.0, 60, 0.05) == pytest.approx(2.0 * (sps.t.ppf(0.95, 60) + sps.t.ppf(0.80, 60)))
-    assert mde_t(2.0, 60, 0.05, sided="two") == pytest.approx(
-        2.0 * (sps.t.ppf(0.975, 60) + sps.t.ppf(0.80, 60))
-    )
-    assert mde_t(1.0, None, 0.05) == pytest.approx(norm.ppf(0.95) + norm.ppf(0.80))
-    assert mde_t(1.0, None, 0.05, power=0.9) == pytest.approx(norm.ppf(0.95) + norm.ppf(0.90))
+    # the normal limit is the closed form (z_{1-a} + z_power) se; two-sided adds the far tail's tiny power
+    assert mde_t(1.0, None, 0.05) == pytest.approx(norm.ppf(0.95) + norm.ppf(0.80), abs=1e-9)
+    assert mde_t(1.0, None, 0.05, power=0.9) == pytest.approx(norm.ppf(0.95) + norm.ppf(0.90), abs=1e-9)
+    closed = 2.0 * (norm.ppf(0.975) + norm.ppf(0.80))
+    assert mde_t(2.0, None, 0.05, sided="two") == pytest.approx(closed, rel=1e-5)
+    assert mde_t(2.0, None, 0.05, sided="two") < closed
+    # on t(nu) it is solved on the noncentral t, close to the closed form at many degrees of freedom
+    assert mde_t(2.0, 60, 0.05) == pytest.approx(2.0 * (sps.t.ppf(0.95, 60) + sps.t.ppf(0.80, 60)), rel=0.01)
+    assert mde_t(2.0, 60, 0.05) < 2.0 * (sps.t.ppf(0.95, 60) + sps.t.ppf(0.80, 60))
 
 
 def test_mde_has_eighty_percent_power():
@@ -297,13 +308,32 @@ def test_mde_has_eighty_percent_power():
     assert 0.78 <= reject_rate <= 0.82
 
 
-@pytest.mark.parametrize("nu", [5, 10, 30, 119, 1000])
-def test_mde_t_against_the_exact_noncentral_t_power(nu):
-    # The t form is an approximation: the exact power at the MDE is P(t'(nu, delta) > t_{1-a,nu}).
-    a = 0.05
-    delta = mde_t(1.0, nu, a)
-    exact = sps.nct.sf(sps.t.ppf(1 - a, nu), nu, delta)
-    assert 0.80 <= exact < (0.803 if nu >= 30 else 0.808)
+@pytest.mark.parametrize("nu", [2, 3, 5, 6, 10, 15, 30, 119, 1000])
+@pytest.mark.parametrize("sided", ["one", "two"])
+def test_mde_t_has_the_stated_noncentral_t_power(nu, sided):
+    # the exact power at the MDE is P(t'(nu, delta) beyond the critical value): the stated 0.80, also at the
+    # corrected levels and few degrees of freedom where the closed form gave 0.70 (nu 2, a* 0.005)
+    for a in (0.05, 0.005):
+        assert _exact_power(mde_t(1.0, nu, a, sided=sided), nu, a, sided) == pytest.approx(0.80, abs=1e-6)
+
+
+@pytest.mark.parametrize("nu", [2, 3, 6, 15])
+def test_mde_power_holds_at_few_dof(nu):
+    se, level = 1.0, 0.005
+    assert power_noncentral_t(mde_t(se, nu, level, power=0.8), se, nu, level) == pytest.approx(
+        0.80, abs=0.005
+    )
+
+
+def test_power_noncentral_t():
+    assert power_noncentral_t(0.0, 1.0, 30, 0.05) == pytest.approx(0.05)
+    assert power_noncentral_t(2.5, 1.0, 30, 0.05) == pytest.approx(_exact_power(2.5, 30, 0.05))
+    assert power_noncentral_t(2.5, 1.0, 30, 0.05, sided="two") == pytest.approx(
+        _exact_power(2.5, 30, 0.05, "two")
+    )
+    assert power_noncentral_t(2.5, 1.0, None, 0.05) == pytest.approx(norm.sf(norm.ppf(0.95) - 2.5))
+    with pytest.raises(QuantLabError, match="invalid_parameter"):
+        power_noncentral_t(1.0, 0.0, 30, 0.05)
 
 
 def test_mde_at_the_corrected_level_is_larger():
@@ -323,6 +353,7 @@ def test_mde_degenerate_se():
         ((1.0, 60, 0.0), {}),
         ((1.0, 60, 0.05), {"power": 1.0}),
         ((1.0, 60, 0.05), {"sided": "both"}),
+        ((1.0, 60, 0.5), {"power": 0.4}),
     ],
 )
 def test_mde_t_refusals(args, kwargs):

@@ -367,6 +367,13 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **The Šidák route.** Every hypothesis is corrected by Šidák on the registered EWC p with N_eff
+  (`correction: sidak`); for `excess_return` and `alpha`, `greater`, threshold 0 the deflated Sharpe ratio is
+  computed beside it as an indication only (`evaluate.dsr_indicated`), never in `attainable` or `not_enough_data`.
+  A long-biased book whose plain leg stands (`net_leg.against: cash`, or a matched book held at cash) is corrected
+  over the family's full variant count (`net_leg_sidak_full_n`, `evaluate.plain_leg_full_n`). `stats.mde_t` solves
+  the noncentral t for its stated power (new `stats.power_noncentral_t`). A calibration measures the route's size on
+  autocorrelated families (`tests/calibration/test_sidak_route.py`: 6.1 % at N 5, 5.7 % at N 20).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -409,6 +416,12 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- `decision.correction` and `search.correction` are `sidak` where they were `dsr`, and
+  `decision.analytic_p_corrected` is the Šidák p, not `1 − DSR`; `decision.dsr` and `search.dsr` keep their values
+  as an indication. `mde[q]` is the t form (`method: t`, with `se`); `mde.sharpe`, `mde.sharpe_annualised`,
+  `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
+  slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
+  refused. A result written before still loads (`correction: dsr` stays valid).
 
 ## 0.1.0 (unreleased)
 

@@ -1,0 +1,9 @@
+{
+  "done": 1,
+  "error": null,
+  "phase": "done",
+  "schema": "quant-lab/backtest-status/v1",
+  "state": "completed",
+  "total": 1,
+  "updated_at": "2026-12-23T13:45:43.598671+00:00"
+}

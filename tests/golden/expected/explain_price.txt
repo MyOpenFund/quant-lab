@@ -53,7 +53,7 @@ The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its return above cash is greater than 0 a session.
-The test uses the EWC t of the mean; the decision rule asks for a deflated Sharpe ratio above 0.95 over the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
+The test uses the EWC t of the mean; the decision rule asks for a p value below 0.05 after the Šidák correction over the family's effective trials (the deflated Sharpe ratio is shown as an indication), and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 The declared net exposure 0 is within the threshold 0.2 of the reference exposure 0 of excess_return: the plain leg (over cash) judges it; the run checks the gap on the mean target net exposure.
 
 Evaluation

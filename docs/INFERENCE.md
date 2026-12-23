@@ -395,8 +395,9 @@ rule itself does not change.
 ### The decision rule of a backtest
 
 A backtest's rule has two legs: the corrected analytic p below 0.05 **and** the uncorrected null p
-below 0.05. The corrected leg is 1 − DSR for `excess_return` and `alpha` with `greater` and threshold 0 (DSR
-above 0.95), and the Šidák p with N_eff otherwise (below). The null leg is the main null's p (relabelling or
+below 0.05. The corrected leg is the Šidák p of the registered (EWC) one-sided p with N_eff (below), for every
+hypothesis; for `excess_return` and `alpha` with `greater` and threshold 0 the deflated Sharpe ratio is shown
+beside it as an indication only, and never enters the rule (`attainable`, `not_enough_data`). The null leg is the main null's p (relabelling or
 time shift); a model that reads text adds the random-text leg, and the rule takes the larger of the two p values,
 so both must pass (`combined_null_p` [OURS]: the specification names one null p). A leg with fewer than 20
 usable draws cannot give p < 0.05 (1/(1 + 19) = 0.05). Every null leg compares the HAR t on gross returns for a
@@ -406,7 +407,9 @@ excess return, 1 for the active return) the analytic leg is the **net leg**: the
 the exposure-matched reference (the equal-weight book at its exposure, the scaled benchmark, or the registered
 alpha), corrected by Šidák with the family's full variant count n, not N_eff (`net_leg_sidak_full_n` [OURS]: ρ̄ is
 measured on the raw registered series, which share the market beta, so N_eff would undercount the selection edges'
-independence the other way). A bankruptcy, a reference bankrupt first or a matched book beyond its bound degrades
+independence the other way). A long-biased book whose plain leg stands (`evaluation.net_leg.against: cash`, or a
+matched book held at cash) is corrected the same way: the Šidák p of the registered p over the family's full
+variant count, disclosed `net_leg_sidak_full_n` [OURS]. A bankruptcy, a reference bankrupt first or a matched book beyond its bound degrades
 the decision (`degraded_reasons`). Every run of this version is exploratory: the result's
 `decision` block carries each component with `verdict: null` ("exploratory: no confirmatory gate yet"); no yes or no.
 
@@ -462,8 +465,16 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   - **N_eff below 1.28**: SR₀ is clipped at 0, so five variants correlated at 0.95 (N_eff 1.2) pass in 8.0 %
     [7.9, 8.1].
 
-  The paper is followed as written; whether these hypotheses should take the Šidák route on the EWC p, with the
-  DSR beside it, is an open question.
+  The paper's formula is computed as written, but these rates are why the backtest corrects the EWC p by Šidák
+  for every hypothesis and shows the DSR beside it as an indication only (it assumes independent returns and is
+  conservative after a search).
+- **The Šidák route on autocorrelated families, measured** (`tests/calibration/test_sidak_route.py`, seed
+  20261223): the best of N series without drift, each AR(1) 0.3 with innovations correlated at 0.5 across the
+  family, T = 1,250, its registered one-sided p (`registered_inference`, the EWC t) corrected by `sidak(p, N_eff)`
+  with N_eff measured as the ledger does (ρ̄ of the series, eq. (9)). Over 2,000 families the corrected p falls
+  below 0.05 in **6.1 %** at N = 5 (95 % Wilson interval upper bound 7.2 %) and **5.7 %** at N = 20 (6.8 %);
+  the test's bound is 8 %. Without the correction the best series passes in 18 % (N = 5) and 35 % (N = 20) of
+  300 families. The slight excess over 5 % comes from N_eff, which treats ρ̄ as if every pair shared it.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
   trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
   series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
@@ -472,25 +483,27 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the trials in at least one pair [OURS; equal to eq. (9)
   when every trial is measured]. `n_eff_unreliable` compares the comparable trials with the run's observation
   count. V is the ddof = 1 variance of the comparable trials' non-annualised statistic Sharpes, one per trial (a
-  duplicate would shrink V and lower the hurdle). The corrected p is 1 − DSR when DSR governs, else the Šidák p
-  of the one-sided p (the two-sided p for `two_sided`). Per-decision series (an IC per weekly or monthly
+  duplicate would shrink V and lower the hurdle). The corrected p is the Šidák p of the one-sided p (the
+  two-sided p for `two_sided`); the DSR, when indicated, uses the same N_eff and V. Per-decision series (an IC per weekly or monthly
   decision) would reach 252 common dates only after about 5 or 21 years, so their minimum is 60 decisions
   [OURS]; below it a pair does not qualify and N_eff counts its trials as independent: conservative. An IC on
   overlapping return horizons is autocorrelated, so 60 decisions are fewer than 60 effective observations.
 
 ## Minimum detectable effect
 
-- **t form** (`mde_t`), the standard power formula: MDE = (t₁₋α*,ν + t_power,ν)·SE, one-sided (two-sided
-  uses α*/2), with α* the Šidák level and the normal when no ν is given. Defaults: 5 % and 80 % power. It
-  approximates the exact power, the noncentral t: at one-sided 5 % and 80 % power the exact power at the
-  MDE is 0.8005 at ν = 119, 0.8018 at ν = 30 and 0.8070 at ν = 5, so the formula slightly overstates the
-  MDE on few degrees of freedom.
-- **Sharpe form** (`mde_sharpe`) [OURS], for the hypotheses that DSR governs: the t form has no DSR
-  equivalent, so the MDE is given in Sharpe units, SR_MDE = SR₀ + (z₀.₉₅ + z₀.₈₀)·σ̂(SR) with σ̂(SR) the PSR
-  standard error evaluated at SR₀. Multiplying by the series' standard deviation gives a mean.
-- **In a backtest** every registered quantity carries its `mde` at power 0.80: the t form at the Šidák
-  level `sidak_level(0.05, N_eff)` with the registered statistic's SE and ν, or the Sharpe form at level 0.95
-  when DSR governs. The plain box states it: an effect below it could not have been detected with this data.
+- **t form** (`mde_t`): MDE = δ·SE with δ solved on the noncentral t so that the exact power is the stated one,
+  P(t′(ν, δ) > t₁₋α*,ν) = power one-sided; two-sided uses t₁₋α*/2,ν and adds the far tail
+  P(t′(ν, δ) < −t₁₋α*/2,ν). α* is the Šidák level; with no ν the normal (one-sided, the closed form
+  (z₁₋α* + z_power)·SE). Defaults: 5 % and 80 % power. `power_noncentral_t` gives that exact power. The textbook
+  form (t₁₋α*,ν + t_power,ν)·SE only approximates it, and on few degrees of freedom at a corrected level it falls
+  short: at α* = 0.005 and ν = 2 its power is 0.70, not 0.80 (the tests check 0.80 at ν = 2 to 1,000).
+- **Sharpe form** (`mde_sharpe`) [OURS], the DSR's indication: SR_MDE = SR₀ + (z₀.₉₅ + z₀.₈₀)·σ̂(SR) with σ̂(SR)
+  the PSR standard error evaluated at SR₀. Multiplying by the series' standard deviation gives a mean.
+- **In a backtest** every registered quantity carries its `mde` at power 0.80 (`method: t`): the t form at the
+  Šidák level `sidak_level(0.05, N_eff)` (the family's full variant count n under the net leg or for a
+  long-biased book's plain leg) with the registered statistic's SE and ν. A DSR-indicated hypothesis adds
+  `mde[q].dsr_form` (`sharpe`, `value`, `sharpe_annualised`, `level` 0.05, `power`, `se_sharpe`, `reason`), an
+  indication. The plain box states the t form: an effect below it could not have been detected with this data.
 
 ## The dry run
 
@@ -565,7 +578,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation contracted to each date's scored set (`RELABEL_MAP` `first_return`) [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | time-shift null | gap lookback + horizon + 20 sessions in decisions, rounded up, plus 1 decision period [OURS]; every offset in [g, T_d − g]; fewer than 20 independent shifts, offsets or offsets with a t is "not enough data" |
-| backtest decision rule | corrected analytic p < 0.05 (1 − DSR, or Šidák with N_eff) and null p < 0.05; with two null legs the larger p [OURS]; verdict `null` while exploratory |
+| backtest decision rule | corrected analytic p < 0.05 (Šidák on the EWC p with N_eff; the family's full n under the net leg or a long-biased book's plain leg [OURS]; the DSR an indication) and null p < 0.05; with two null legs the larger p [OURS]; verdict `null` while exploratory |
 | calibration of the backtest legs | size over all worlds, "not enough data" counted as no rejection; conditional rates per tail beside it; relabelling with 199 draws, random text with 99 (attainable size 4 %), the time shift on every offset |
 | decision rule | analytic p < 0.05 and null p < 0.05; Benjamini–Hochberg q 0.10 on the larger |
 | Freedman–Lane | 500 permutations |
@@ -588,7 +601,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 | effective number of trials | N_eff = ρ̄ + (1 − ρ̄)·M, ρ̄ clipped to [0, 1]; `[n_eff_unreliable]` when M > T (B&LdP 2014, App. A.3) |
 | Šidák | p* = 1 − (1 − p)^N_eff; level α* = 1 − (1 − α)^(1/N_eff) |
 | deflated Sharpe | non-annualised inputs; γ̂₄ < 1 + γ̂₃² is `degenerate_moments` within `KURT_BOUND_TOL` 1e-9 [OURS]; trial-variance floor 1/T (`deflated_sharpe`, `T_floor`); SR₀ clipped at 0 [OURS]; N_eff = 1 is PSR(0) |
-| minimum detectable effect | 5 % at the Šidák level, 80 % power (`mde_t`); Sharpe units at SR₀ for DSR-governed hypotheses (`mde_sharpe`, level 0.95) [OURS] |
+| minimum detectable effect | 5 % at the Šidák level, 80 % exact power on the noncentral t (`mde_t`); Sharpe units at SR₀ beside it for DSR-indicated hypotheses (`mde_sharpe`, level 0.95, `dsr_form`) [OURS] |
 | registered statistic | at least `INFERENCE_MIN_N` = 20 observations [OURS]; rank IC over at least `IC_MIN_NAMES` = 3 names [OURS]; Dimson alpha with one lag (the spec's restricted form); no hypothesis: excess return, `greater`, 0 [OURS] |
 | Amihud–Hurvich | standard-normal reference for t [OURS]; at least `AH_MIN_N` = 20 pairs [OURS]; ρ̂ᶜ outside (−1, 1) is "not enough data" (ρ̂ᶜ ≤ −1 [OURS]); `se`: `ols` (default) or `ewc`; a NaN refused [OURS] |
 

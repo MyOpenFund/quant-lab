@@ -6,9 +6,15 @@ verdict is left empty (``decision["verdict"] is None``).
 
 1. the registered inference (``inference.registered_inference`` on the run's statistic series);
 2. the search, on the ledger prefix that ends at the run's own completion entry (``search.ledger_prefix``), so
-   an evaluation computed after later runs gives the same counts, trials and correction. The correction is the
-   deflated Sharpe ratio (``dsr``) for ``excess_return`` and ``alpha`` with ``greater`` and threshold 0, Sidak
-   with the effective number of trials (``sidak``) for any other hypothesis, both on the one-sided p; ``none``
+   an evaluation computed after later runs gives the same counts, trials and correction. The correction is Sidak
+   on the registered (EWC) one-sided p with the effective number of trials (``sidak``) for every hypothesis. For
+   the DSR-indicated hypotheses (``dsr_indicated``: ``excess_return`` and ``alpha`` with ``greater`` and threshold
+   0) the deflated Sharpe ratio is computed beside it, an indication only: it assumes serially independent
+   returns (an AR(1) 0.3 series passes the PSR about twice as often as its level) and never enters the decision.
+   A long-biased book whose plain leg stands (its net exposure beyond ``evaluation.net_leg.exposure_threshold``
+   with ``against: cash``, or a matched book held at cash) is corrected over the family's full variant count
+   (``trials.n``, ``net_leg_sidak_full_n``), as the net leg is: its variants share the market, which N_eff would
+   count as one trial [OURS]. ``none``
    without a hypothesis, where every quantity the run can compute is reported with its own Sidak p and minimum
    detectable effect (the excess return; alpha and active return with ``evaluation.benchmark``; the rank IC on
    several entities), each ``greater`` against 0 [OURS, as ``inference.NO_HYPOTHESIS``], all with the one N_eff
@@ -25,16 +31,17 @@ verdict is left empty (``decision["verdict"] is None``).
    the observed value, a damaged file), is moved aside (``STALE_SUFFIX``, ``null_checkpoint_discarded``) and the
    leg runs afresh, once.
 
-The minimum detectable effect is at the corrected level with power ``MDE_POWER``: the t form
-``(t_{1-a*} + t_{power}) SE`` (``stats.mde_t``, ``a*`` the Sidak level, halved two-sided) beyond the
-threshold, or, for a DSR-governed hypothesis, the Sharpe ``SR0 + (z_{DSR_LEVEL} + z_{power}) SE(SR0)``
-(``stats.mde_sharpe``) times the series' standard deviation [OURS].
+The minimum detectable effect is at the corrected level with power ``MDE_POWER``: the t form solved on the
+noncentral t (``stats.mde_t``, ``a*`` the Sidak level, halved two-sided) beyond the threshold (``method: t``).
+For a DSR-indicated hypothesis ``dsr_form`` holds the DSR's form beside it, an indication: the Sharpe
+``SR0 + (z_{DSR_LEVEL} + z_{power}) SE(SR0)`` (``stats.mde_sharpe``) with its value (times the series' standard
+deviation), ``sharpe_annualised``, ``level``, ``power``, ``se_sharpe`` and ``reason`` [OURS].
 
-``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p, or ``1 - DSR``), ``dsr``,
+``decision`` holds ``rule``, ``correction``, ``analytic_p_corrected`` (Sidak's p), ``dsr`` (the indication),
 ``null_p`` (``nulls.combined_null_p``: the larger p of the legs run, each compared on gross returns for a
 strategy-return quantity, ``nulls.NULL_COMPARED_ON``; a net-bias disclosure bears on the net p beside it only), ``null_legs``, ``attainable`` (false
-without a hypothesis, ``no_hypothesis``, or without a finite corrected p, and for the DSR route a finite DSR,
-``analytic_leg_unavailable``), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_min`` (the time
+without a hypothesis, ``no_hypothesis``, or without a finite corrected p,
+``analytic_leg_unavailable``; the DSR never enters it), ``not_enough_data`` (``rho_c_ge_1``, ``independent_shifts_below_min`` (the time
 shift's independent shifts or offsets below its ``min_independent``), ``finite_shifts_below_min`` (enough offsets,
 fewer than ``min_independent`` with a finite t, ``shift_too_few_finite``),
 ``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason, or a null whose
@@ -151,6 +158,7 @@ __all__ = [
     "comparisons",
     "declared_cost_bp",
     "declared_exposure",
+    "dsr_indicated",
     "equal_weight_exposure",
     "equal_weight_run",
     "evaluate",
@@ -160,6 +168,7 @@ __all__ = [
     "net_leg",
     "net_leg_exposure",
     "null_run_estimate",
+    "plain_leg_full_n",
     "required_baselines",
     "run_baseline",
     "run_costs",
@@ -170,7 +179,7 @@ DECISION_LEVEL = 0.05
 """The level of both legs of the decision rule: corrected analytic p and null p below it."""
 
 DSR_LEVEL = 0.95
-"""The deflated Sharpe ratio a DSR-governed hypothesis must exceed (its corrected leg)."""
+"""The level of the deflated Sharpe ratio's indication (its ``dsr_form`` minimum detectable effect)."""
 
 MDE_POWER = 0.80
 """The power of the minimum detectable effect."""
@@ -1097,13 +1106,14 @@ def _low_beta(risk: dict[str, Any] | None) -> Disclosure | None:
 @dataclass(frozen=True)
 class SearchBlock:
     """The search behind the correction: ``counts`` and ``trials`` on the run's ledger prefix (``None`` when
-    the run was not recorded), the ``correction`` (``dsr``, ``sidak`` or ``none``), the corrected one-sided p
-    (``1 - DSR`` or Sidak's), the ``DSRResult``, the ledger check (``expect_hash`` the run's prefix hash) and,
+    the run was not recorded), the ``correction`` (``sidak`` or ``none``; ``dsr`` in results written before the
+    Sidak route), the Sidak-corrected one-sided p, the ``DSRResult`` (an indication, for a DSR-indicated hypothesis),
+    the ledger check (``expect_hash`` the run's prefix hash) and,
     per quantity reported, its estimate, t, one-sided p, correction and corrected p (``by_quantity``)."""
 
     counts: SearchCounts | None
     trials: TrialSet | None
-    correction: Literal["dsr", "sidak", "none"]
+    correction: Literal["sidak", "none"]
     corrected_p: float | None
     dsr: DSRResult | None
     ledger_check: LedgerCheck | None
@@ -1189,13 +1199,51 @@ class Evaluation:
         })  # fmt: skip
 
 
-def _correction(sheet: StrategySheet) -> str:
+def dsr_indicated(sheet: StrategySheet) -> bool:
+    """The deflated Sharpe ratio is shown beside the Sidak p (an indication): ``excess_return`` or ``alpha``
+    (``DSR_QUANTITIES``), ``greater``, threshold 0."""
     h = sheet.hypothesis
-    if h is None:
-        return "none"
-    if h.quantity in DSR_QUANTITIES and h.direction == "greater" and float(h.threshold) == 0.0:
-        return "dsr"
-    return "sidak"
+    return (
+        h is not None
+        and h.quantity in DSR_QUANTITIES
+        and h.direction == "greater"
+        and float(h.threshold) == 0.0
+    )
+
+
+def _correction(sheet: StrategySheet) -> str:
+    return "none" if sheet.hypothesis is None else "sidak"
+
+
+def _route(sheet: StrategySheet, registered: RegisteredInference, values: np.ndarray,
+           trials: TrialSet | None) -> tuple[str, float | None, DSRResult | None]:  # fmt: skip
+    """The correction, the Sidak-corrected one-sided p over N_eff (``None`` without a hypothesis) and, for a
+    DSR-indicated hypothesis, the deflated Sharpe ratio (an indication; PSR with one trial)."""
+    n_eff = float(trials.n_eff) if trials is not None else 1.0
+    correction = _correction(sheet)
+    corrected_p = _f(sidak(registered.p_one_sided, n_eff)) if correction == "sidak" else None
+    dsr = None
+    if dsr_indicated(sheet):
+        label = "psr" if n_eff == 1.0 else "dsr"
+        if registered.reason == "not_enough_data" or registered.n < INFERENCE_MIN_N:
+            dsr = _no_dsr(label, n_eff, "too_few_observations")
+        else:
+            dsr = deflated_sharpe(sharpe_moments(values), n_eff=n_eff,
+                                  trial_var=None if trials is None else trials.trial_sharpe_var)  # fmt: skip
+    return correction, corrected_p, dsr
+
+
+def plain_leg_full_n(nl: NetLeg | None) -> bool:
+    """A long-biased book whose plain leg stands: its net exposure is beyond the net leg's threshold, and the net
+    leg does not judge (``against: cash``, or a matched book held at cash) nor is clamped. Its registered p is then
+    corrected over the family's full variant count, as the net leg is."""
+    return (
+        nl is not None
+        and nl.judged is None
+        and not nl.clamped
+        and nl.gap is not None
+        and abs(float(nl.gap)) > float(nl.threshold)
+    )
 
 
 def _universe_size(real: BacktestResult) -> int:
@@ -1281,31 +1329,39 @@ def _units(quantity: str, inf: RegisteredInference) -> str:
     return _UNITS[quantity]
 
 
-def _mde(inf: RegisteredInference, values: np.ndarray, correction: str, dsr: DSRResult | None,
-         n_eff: float) -> dict[str, Any]:  # fmt: skip
+def _dsr_form(inf: RegisteredInference, values: np.ndarray, dsr: DSRResult | None) -> dict[str, Any]:
+    """The DSR's minimum detectable effect, an indication beside the t form: the Sharpe a one-sided PSR(SR0) test
+    at ``DSR_LEVEL`` detects with power ``MDE_POWER``, and that Sharpe times the series' standard deviation."""
     units = _units(inf.quantity, inf)
-    if correction == "dsr":
-        m = sharpe_moments(values)
-        sr0 = dsr.sr0 if dsr is not None else math.nan
-        ok = math.isfinite(sr0) and m.degenerate_reason is None and inf.reason is None
-        sr = mde_sharpe(m, sr0, level=DSR_LEVEL, power=MDE_POWER) if ok else math.nan
-        sd = float(np.std(values[np.isfinite(values)], ddof=1)) if ok else math.nan
-        return json_safe({
-            "value": sr * sd, "sharpe": sr, "units": units, "level": round(1.0 - DSR_LEVEL, 12), "power": MDE_POWER,
-            "se_sharpe": sharpe_se(m, sr0) if ok else math.nan, "nu": None, "method": "dsr", "sided": "one",
-            "reason": None if ok else (inf.reason or (dsr.reason if dsr is not None else None)
-                                       or m.degenerate_reason),
-            **_annualised(units, sr * sd), "sharpe_annualised": sr * math.sqrt(PERIODS_PER_YEAR),
-        })  # fmt: skip
+    m = sharpe_moments(values)
+    sr0 = dsr.sr0 if dsr is not None else math.nan
+    ok = math.isfinite(sr0) and m.degenerate_reason is None and inf.reason is None
+    sr = mde_sharpe(m, sr0, level=DSR_LEVEL, power=MDE_POWER) if ok else math.nan
+    sd = float(np.std(values[np.isfinite(values)], ddof=1)) if ok else math.nan
+    return json_safe({
+        "value": sr * sd, "sharpe": sr, "units": units, "level": round(1.0 - DSR_LEVEL, 12), "power": MDE_POWER,
+        "se_sharpe": sharpe_se(m, sr0) if ok else math.nan, "method": "dsr", "sided": "one",
+        "reason": None if ok else (inf.reason or (dsr.reason if dsr is not None else None) or m.degenerate_reason),
+        **_annualised(units, sr * sd), "sharpe_annualised": sr * math.sqrt(PERIODS_PER_YEAR),
+    })  # fmt: skip
+
+
+def _mde(inf: RegisteredInference, values: np.ndarray, n_eff: float, dsr: DSRResult | None = None,
+         *, indicated: bool = False) -> dict[str, Any]:  # fmt: skip
+    """The t form at the Sidak level over ``n_eff``; with ``indicated``, the DSR's form beside it (``dsr_form``)."""
+    units = _units(inf.quantity, inf)
     level = sidak_level(DECISION_LEVEL, n_eff)
     sided = "two" if inf.direction == "two_sided" else "one"
     se = inf.se
     ok = inf.reason is None and math.isfinite(se)
     value = mde_t(se, inf.nu, level, power=MDE_POWER, sided=sided) if ok else math.nan
-    return json_safe({
+    out = json_safe({
         "value": value, "units": units, "level": level, "power": MDE_POWER, "se": se, "nu": inf.nu,
         "method": "t", "sided": sided, "reason": None if ok else inf.reason, **_annualised(units, value),
     })  # fmt: skip
+    if indicated:
+        out["dsr_form"] = _dsr_form(inf, values, dsr)
+    return out
 
 
 def _annualised(units: str, value: float) -> dict[str, Any]:
@@ -1348,19 +1404,14 @@ def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
     return []
 
 
-def _analytic_unavailable(registered: RegisteredInference, correction: str, corrected_p,
-                          dsr: DSRResult | None) -> str | None:  # fmt: skip
-    """Why the corrected analytic leg is missing (no finite corrected p, or for the DSR route no finite DSR), or
-    ``None`` when it is there or there is no hypothesis to correct."""
+def _analytic_unavailable(registered: RegisteredInference, correction: str, corrected_p) -> str | None:
+    """Why the corrected analytic leg is missing (no finite Sidak-corrected p), or ``None`` when it is there or
+    there is no hypothesis to correct. The DSR, an indication, never makes it missing."""
     if correction == "none":
         return None
-    p_ok = corrected_p is not None and math.isfinite(float(corrected_p))
-    dsr_ok = correction != "dsr" or (dsr is not None and math.isfinite(float(dsr.dsr)))
-    if p_ok and dsr_ok:
+    if corrected_p is not None and math.isfinite(float(corrected_p)):
         return None
-    why = (dsr.reason if correction == "dsr" and dsr is not None else None) or registered.reason
-    what = "deflated Sharpe ratio" if correction == "dsr" else "Sidak-corrected p"
-    return f"no {what}: {why or 'not finite'}"
+    return f"no Sidak-corrected p: {registered.reason or 'not finite'}"
 
 
 def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr: DSRResult | None,
@@ -1383,8 +1434,6 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         reasons.append("rho_c_ge_1")
     if (registered.reason == "not_enough_data" and not rho) or registered.n < INFERENCE_MIN_N:
         reasons.append("too_few_observations")
-    if dsr is not None and dsr.reason == "too_few_observations":
-        reasons.append("too_few_observations")
     for r in legs:
         reasons.extend(_leg_reasons(r, registered))
     judged = net_leg.judged if net_leg is not None else None
@@ -1397,8 +1446,7 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         correction, corrected_p = "sidak", net_leg.corrected_p
     reasons = list(dict.fromkeys(reasons))
     on_net = judged is not None or clamped
-    analytic = _analytic_unavailable(judged if judged is not None else registered, correction, corrected_p,
-                                     None if on_net else dsr)  # fmt: skip
+    analytic = _analytic_unavailable(judged if judged is not None else registered, correction, corrected_p)
     if analytic is not None:
         notes.append("analytic_leg_unavailable")
     ran = [r for r in legs if r.status != "not_run"]
@@ -1643,29 +1691,15 @@ def _evaluate(
                                       f"{registered.n} observations: the effective number of trials is unreliable "
                                       "with more trials than observations"))  # fmt: skip
     n_eff = float(trials.n_eff) if trials is not None else 1.0
-    correction = _correction(sheet)
-    dsr = None
-    corrected_p = None
-    if correction == "dsr":
-        label = "psr" if n_eff == 1.0 else "dsr"
-        if registered.reason == "not_enough_data" or registered.n < INFERENCE_MIN_N:
-            dsr = _no_dsr(label, n_eff, "too_few_observations")
-        else:
-            m = sharpe_moments(values)
-            dsr = deflated_sharpe(
-                m, trial_var=None if trials is None else trials.trial_sharpe_var, n_eff=n_eff
-            )
-        corrected_p = _f(1.0 - dsr.dsr)
-    elif correction == "sidak":
-        corrected_p = _f(sidak(registered.p_one_sided, n_eff))
+    correction, corrected_p, dsr = _route(sheet, registered, values, trials)
+    indicated = dsr_indicated(sheet)
     by_quantity: dict[str, dict[str, Any]] = {}
     mde: dict[str, dict[str, Any]] = {}
     for q, (inf, v) in inferences.items():
-        own = correction if sheet.hypothesis is not None else "sidak"
         cp = corrected_p if sheet.hypothesis is not None else _f(sidak(inf.p_one_sided, n_eff))
         by_quantity[q] = json_safe({"estimate": inf.estimate, "t": inf.t, "p_one_sided": inf.p_one_sided,
-                                    "correction": own, "corrected_p": cp, "reason": inf.reason})  # fmt: skip
-        mde[q] = _mde(inf, v, own, dsr, n_eff)
+                                    "correction": "sidak", "corrected_p": cp, "reason": inf.reason})  # fmt: skip
+        mde[q] = _mde(inf, v, n_eff, dsr, indicated=indicated and sheet.hypothesis is not None)
     search = SearchBlock(counts, trials, correction, corrected_p, dsr, check, by_quantity)
     risk = None
     if bench is not None:
@@ -1755,6 +1789,18 @@ def _evaluate(
     nl = net_leg(sheet, catalog, real, benchmark=bench, n_trials=trials.n if trials is not None else 1,
                  ew_matched=matched)  # fmt: skip
     disclosures.extend(nl.disclosures)
+    if sheet.hypothesis is not None and plain_leg_full_n(nl):  # the plain leg of a long-biased book: full n
+        n_full = nl.n_trials
+        corrected_p = _f(sidak(registered.p_one_sided, n_full))
+        q = sheet.hypothesis.quantity
+        by_quantity[q] = {**by_quantity[q], "corrected_p": corrected_p}
+        mde[q] = _mde(registered, values, float(n_full), dsr, indicated=indicated)
+        search = replace(search, corrected_p=corrected_p, by_quantity=by_quantity)
+        disclosures.append(Disclosure("net_leg_sidak_full_n", f"the plain leg of a book whose net exposure "
+                                      f"{nl.exposure_raw:.4g} is beyond the net leg's threshold {nl.threshold:g} is "
+                                      f"corrected by Sidak over the family's {n_full} variant"
+                                      f"{'s' if n_full != 1 else ''}, not N_eff (its variants share the market)",
+                                      n_full))  # fmt: skip
     estimate = None
     if null_estimate and ns.draws is None:
         estimate = null_run_estimate(sheet, catalog, real, workers=workers, registered=registered)
@@ -1767,7 +1813,7 @@ def _evaluate(
                                       "declared costs subtracts the scaled booked costs: the run's sizing does not "
                                       "follow them (first order); borrow and financing are not scaled"))  # fmt: skip
     if nl.judged is not None and sheet.hypothesis is not None:
-        m = _mde(nl.judged, np.zeros(0), "sidak", None, float(nl.n_trials))
+        m = _mde(nl.judged, np.zeros(0), float(nl.n_trials))
         if any(d.code == "net_leg_identical_to_baseline" for d in nl.judged.disclosures):
             none = "net_leg_identical_to_baseline"  # no edge to detect over itself
             m = {
@@ -1780,8 +1826,8 @@ def _evaluate(
             }
         mde[sheet.hypothesis.quantity] = m
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
-    analytic = (_analytic_unavailable(nl.judged, "sidak", nl.corrected_p, None) if nl.judged is not None
-                else _analytic_unavailable(registered, correction, corrected_p, dsr))  # fmt: skip
+    analytic = (_analytic_unavailable(nl.judged, "sidak", nl.corrected_p) if nl.judged is not None
+                else _analytic_unavailable(registered, correction, corrected_p))  # fmt: skip
     if analytic is not None:
         disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "
                                       "the rule is not attainable"))  # fmt: skip
