@@ -1003,7 +1003,11 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                         v_exit *= val / last
                     last = val
                 provisional[e][0] = v_exit
-            if resume is not None and lo < resume.known_at <= hi:
+            if resume is not None and lo < resume.known_at <= hi and resume.growth is None:
+                del provisional[
+                    e
+                ]  # a reused id: a new instrument's first mark, the exit stands (no reversal)
+            elif resume is not None and lo < resume.known_at <= hi:
                 amount = v_exit * resume.growth - v_exit * (1.0 + xr)
                 reversal_leg += amount
                 terms.append(amount)

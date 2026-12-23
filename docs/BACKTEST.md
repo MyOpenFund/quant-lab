@@ -287,7 +287,15 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
   calendar days (actual/365): positive cash earns the rate known then, negative cash pays the rate plus
   `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
 - an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
-  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
+  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume within `reuse_after_sessions` (60)
+  sessions book the reversal (`delisting_reversed`: the count and the amount booked back as a share of equity);
+  prices that resume after at least that many sessions without a price are a **new instrument** (a reused id:
+  the tracker restarts with a first mark, the exit stands, no reversal, `prices_resumed_as_new` with the names),
+  the models' `MarketReader` and the reference path restart at the same gap, and a late row of the old life is
+  counted (`late_after_reuse`), never booked. Entity ids must be permanent (a PERMNO-like id, never a ticker).
+  60 sessions are about 12 weeks on XNYS, XLON or XTKS and 8.6 weeks on `24/7`; a halt longer than that resumes
+  as a new instrument (the -30 % stays, the conservative side); monthly or quarterly prints (spacing 21 or 63)
+  raise `stale_sessions` above their spacing and `reuse_after_sessions` above that;
 - a price file that stops is not a wave of delistings: at a period close where a share of at least
   `prices_stop_share` (0.9) of a class's live names (a mark, not delisted, not stale at the previous close) goes
   stale, the run is refused (`[prices_stop]`, naming the class, `k of n`, the last session with their prices and

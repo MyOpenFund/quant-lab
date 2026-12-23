@@ -398,6 +398,10 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
   ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
   reports both (`universe.prices_stop_check`, `data_end_check`, `sparse_prints_check`).
+- **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
+  without a price is a new instrument (tracker, `MarketReader`, ledger and reference alike; `prices_resumed_as_new`,
+  `late_after_reuse`); shorter gaps book the reversal, now disclosed (`delisting_reversed`, `reversals`).
+  `MarkTracker(book, reuse_after_sessions=)`, `InstrumentBook(..., reuse_after_sessions=)`.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -475,6 +479,8 @@ written against the development tree:
   a one-name class included, is `[prices_stop]` (it booked delistings); monthly or quarterly prints are
   `[sparse_prints]` (they booked churn at -30 %). Raise `stale_sessions`, extend or cut the data, or set
   `prices_stop_share: null`.
+- **A name back after 60 sessions is a new instrument**: a delisting whose prices resume that late keeps its exit
+  (it booked a reversal at the resumed price, a gain when a ticker was reused). Use permanent ids.
 
 ## 0.1.0 (unreleased)
 

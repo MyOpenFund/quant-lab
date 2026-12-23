@@ -35,6 +35,8 @@ The rules, as the reference applies them:
   newer than the entity's mark, on or after the first tradable session of ``t_d``, and observed after ``t_d``;
   it fills at that price's ``known_at``. The price is the raw close (``price``), the level (``index``) or the
   synthetic level, 1 at the first mark times every growth since (``return``).
+- **Reused ids.** A price for a session at least ``universe.delisting.reuse_after_sessions`` sessions after the
+  mark (strictly between) is the first mark of a new instrument: no growth crosses the gap.
 - **Staleness.** At a session's close, an entity is stale when at least ``universe.delisting.stale_sessions``
   sessions lie strictly between its mark (the newest mark known at that close) and the session.
 """
@@ -111,6 +113,7 @@ class ReferencePath:
             self.cutoff = time(hh, mm)
         self.lag = av.lag_sessions
         self.stale_sessions = sheet.universe.delisting.stale_sessions
+        self.reuse_after_sessions = sheet.universe.delisting.reuse_after_sessions
         self.entities: dict[str, _Entity] = {}
         self._session_ok: dict[date, bool] = {}
         self._closes: dict[date, datetime] = {}
@@ -227,6 +230,12 @@ class ReferencePath:
                 mark = d
                 continue
             if d <= mark:
+                continue
+            if self.calendar.sessions_strictly_between(mark, d) >= self.reuse_after_sessions:
+                # a print after the reuse bound: the id names a new instrument, its first mark (no growth)
+                level = 1.0
+                ent.marks.append(_Mark(d, k, o, None, v if ent.kind != "return" else 1.0))
+                mark = d
                 continue
             g = self._growth(ent, mark, d, values, actions, ex_dates)
             level *= g

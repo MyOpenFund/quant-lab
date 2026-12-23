@@ -248,10 +248,13 @@ class InstrumentBook:
     """The sheet's instrument classes and their series; reads no data. ``class_of`` fills as entities are
     seen by the tracker."""
 
-    def __init__(self, classes: dict, calendar: str, period_end: date | None = None) -> None:
+    def __init__(self, classes: dict, calendar: str, period_end: date | None = None,
+                 reuse_after_sessions: int | None = None) -> None:  # fmt: skip
         self.classes = dict(classes)
         self.calendar = TradingCalendar(calendar)
         self.period_end = period_end  # action rows taking effect after it never refuse a run
+        # a name printing again after at least this many sessions without a price is a new instrument (None: never)
+        self.reuse_after_sessions = reuse_after_sessions
         self._class_of: dict[str, str] = {}
         self._action_session: dict[date, date] = {}
         self.disclosures: list[Disclosure] = []
@@ -270,7 +273,8 @@ class InstrumentBook:
 
     @classmethod
     def from_sheet(cls, sheet) -> InstrumentBook:
-        return cls(sheet.instruments, sheet.schedule.calendar, sheet.period.end)
+        return cls(sheet.instruments, sheet.schedule.calendar, sheet.period.end,
+                   sheet.universe.delisting.reuse_after_sessions)  # fmt: skip
 
     def class_of(self, entity: str) -> str | None:
         return self._class_of.get(entity)
@@ -608,13 +612,15 @@ class _State:
     dividends: dict[date, float] = field(default_factory=dict)
     splits: dict[date, float] = field(default_factory=dict)
     segments: list[list] = field(default_factory=list)  # [a, b, R_booked]
+    life: date | None = None  # the first mark of the current life, after a restart (a reused id)
 
 
 class MarkTracker:
     """Turns newly known rows into data events (see the module docstring)."""
 
-    def __init__(self, book: InstrumentBook) -> None:
+    def __init__(self, book: InstrumentBook, reuse_after_sessions: int | None = None) -> None:
         self.book = book
+        self.reuse = reuse_after_sessions if reuse_after_sessions is not None else book.reuse_after_sessions
         self._st: dict[str, _State] = {}
         self.counts: dict[str, int] = defaultdict(int)
         self._high: datetime | None = None
@@ -723,9 +729,32 @@ class MarkTracker:
             )
         ]
 
+    def _restarts(self, st: _State, s: date) -> bool:
+        """A print ``s`` after at least ``reuse`` sessions without a price: the id names a new instrument. The
+        state restarts (no growth across the gap, the old life's rows forgotten); counted."""
+        if self.reuse is None or st.mark is None or s <= st.mark:
+            return False
+        if self.book.calendar.sessions_strictly_between(st.mark, s) < self.reuse:
+            return False
+        fresh = _State(st.cls, st.kind)
+        st.__dict__.update(fresh.__dict__)
+        st.life = s
+        self.counts["prices_resumed_as_new"] += 1
+        return True
+
+    def _old_life(self, st: _State, s: date) -> bool:
+        """A row of the life before a restart, known after it: counted, never booked."""
+        if st.life is not None and s < st.life:
+            self.counts["late_after_reuse"] += 1
+            return True
+        return False
+
     def _on_value(self, st: _State, e: str, s: date, v: float, k: datetime, o: datetime) -> list:
         if st.kind == "return":
             return self._on_return(st, e, s, v, k, o)
+        if self._old_life(st, s):
+            return []
+        self._restarts(st, s)
         if st.mark is None:
             st.prices[s] = v
             st.mark, st.first, st.mark_value = s, s, v
@@ -757,6 +786,9 @@ class MarkTracker:
         return [NewMark(e, k, s, m, g, v, o)]
 
     def _on_return(self, st: _State, e: str, s: date, r: float, k: datetime, o: datetime) -> list:
+        if self._old_life(st, s):
+            return []
+        self._restarts(st, s)
         if st.mark is None:
             st.returns[s] = r
             st.mark, st.first, st.level, st.mark_value = s, s, 1.0, 1.0

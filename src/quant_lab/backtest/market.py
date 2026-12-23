@@ -11,7 +11,9 @@ print to print, the growth the mark tracker books (``instruments.MarkTracker``):
 
 An action dated on a day that is not a session keeps its own date, as the tracker books it: the cumulative
 split factors and dividends run over the sessions and the action dates together and are read at the sessions,
-so it counts at the next session, after a split dated before it and before one dated after it. Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
+so it counts at the next session, after a split dated before it and before one dated after it. A name that prints again after at least ``universe.delisting.reuse_after_sessions`` sessions without a price is
+a new instrument, as the tracker books it: no growth crosses the gap, the cells before its new first print in
+the window are NaN and it reads 1.0 there. Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
 return [OURS]), so a split or a dividend on a session with no print, or known before a close that is known
 late, never shows as a jump. Cells before an entity's first print are NaN. The values are 1.0 at the session
 before the window (the base) for an entity priced by then, else 1.0 at its first print in the window.
@@ -39,6 +41,19 @@ BASE_MARGIN_SESSIONS = 21
 # [OURS: 7/5 days per session plus holidays; a span too short would return fewer sessions]
 CALENDAR_DAYS_PER_SESSION = 1.6
 CALENDAR_MARGIN_DAYS = 10
+
+
+def _restarts(has: np.ndarray, reuse: int | None) -> np.ndarray | None:
+    """The cells (sessions x names, consecutive sessions) whose print follows the previous one after at least
+    ``reuse`` sessions without a price: a reused id, a new instrument (the tracker's restart); None when none."""
+    if reuse is None or not has.any():
+        return None
+    rows = np.arange(has.shape[0])[:, None]
+    last = np.maximum.accumulate(np.where(has, rows, -1), axis=0)
+    prev = np.full_like(last, -1)
+    prev[1:] = last[:-1]
+    out = has & (prev >= 0) & (rows - prev - 1 >= reuse)
+    return out if out.any() else None
 
 
 def _first_session(cal) -> date:
@@ -160,9 +175,18 @@ class MarketReader:
             c = self.book.class_of(e) or self._guess_class(e)
             if c is not None:
                 by_class.setdefault(c, []).append(e)
+        reuse = getattr(self.book, "reuse_after_sessions", None)
         for c, ents in by_class.items():
             g, has = self._class_growth(self.book.classes[c], ents, idx)
+            fresh = _restarts(has, reuse)
+            if fresh is not None:
+                g = np.where(fresh, 1.0, g)
             tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
+            if fresh is not None:  # a reused id: the window starts at its new life's first print
+                for j in np.flatnonzero(fresh.any(axis=0)):
+                    r = int(np.flatnonzero(fresh[:, j])[-1])
+                    tr[:r, j] = np.nan
+                    tr[r:, j] = tr[r:, j] / tr[r, j]
             values[:, [pos[e] for e in ents]] = tr
         out = values[-n:]
         b = len(read) - n - 1

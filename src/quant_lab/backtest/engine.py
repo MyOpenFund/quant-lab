@@ -905,6 +905,17 @@ def _run(
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
                                counters["delistings"]))  # fmt: skip
+    if ledger.resumed_as_new:
+        names = sorted(set(ledger.resumed_as_new))
+        disc.append(Disclosure(
+            "prices_resumed_as_new", f"{len(ledger.resumed_as_new)} name(s) printed again after at least "
+            f"{sheet.universe.delisting.reuse_after_sessions} sessions without a price and were booked as new "
+            f"instruments (a reused id; ids must be permanent): {', '.join(names[:NEVER_PRICED_SHOWN])}",
+            len(ledger.resumed_as_new)))  # fmt: skip
+    if counters.get("reversals"):
+        disc.append(Disclosure(
+            "delisting_reversed", f"{counters['reversals']} delisting(s) reversed: prices resumed within "
+            f"reuse_after_sessions, {ledger.reversed_share:.2%} of equity booked back", counters["reversals"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
     if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design

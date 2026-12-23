@@ -211,6 +211,8 @@ class Ledger:
         self._closes: dict[str, list[date]] = defaultdict(list)
         self._trades_at: dict[str, set[date]] = defaultdict(set)
         self._provisional: dict[str, tuple[float, float]] = {}
+        self.resumed_as_new: list[str] = []  # names whose id came back as a new instrument, in booking order
+        self.reversed_share = 0.0  # the reversals booked back, each as a share of the equity then
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
         self.counters: dict[str, int] = defaultdict(int)
@@ -373,6 +375,14 @@ class Ledger:
             i = self._code.get(ev.entity)
             if i is None:
                 i = self._new_entity(ev.entity)
+            else:  # a reused id: a new instrument; a delisted holding's exit stands, no reversal
+                if self._V[i] != 0.0:
+                    raise QuantLabError(
+                        "reuse_while_held",
+                        f"{ev.entity!r} restarts as a new instrument while it holds a value",
+                    )
+                self._provisional.pop(ev.entity, None)
+                self.resumed_as_new.append(ev.entity)
             self._L[i] = 1.0
             self._mark[i] = ev.session
             self._mark_day[i] = np.datetime64(ev.session, "D")
@@ -457,6 +467,9 @@ class Ledger:
             # prices resumed: book the reversal as if the exit value had been held through this mark
             v_exit, xr = self._provisional.pop(e)
             amount = v_exit * r - v_exit * (1.0 + xr)
+            eq = self.equity
+            self.reversed_share += amount / eq if eq > 0 else 0.0
+            self.counters["reversals"] += 1
             self.cash += amount
             self._leg("reversals", amount)
             self._pnl(amount, s)
