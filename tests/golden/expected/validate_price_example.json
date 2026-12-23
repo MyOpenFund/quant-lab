@@ -3,10 +3,17 @@
   "confirmatory": false,
   "checked_catalog": true,
   "checked": {
-    "cash_rate": "cash earns 1.50 % a year on average over the period (2015-01-01 to 2019-12-31)"
+    "cash_rate": "cash earns 1.50 % a year on average over the period (2010-01-01 to 2019-12-31)"
   },
   "errors": [],
-  "warnings": [],
+  "warnings": [
+    {
+      "path": "universe.members",
+      "code": "members_never_leave",
+      "message": "no entity ever leaves the members table over 10.0 years: it may list only today's survivors",
+      "fix": "check the table records exits (0), or use one with point-in-time members"
+    }
+  ],
   "questions": [
     {
       "id": "costs",
@@ -112,7 +119,7 @@
             "schedule.time": "15:00",
             "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close, except on the 11 sessions of the period that close at or before then (the first 2015-11-27), which fill at the next session's close"
+          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close, except on the 22 sessions of the period that close at or before then (the first 2010-11-26), which fill at the next session's close"
         }
       ],
       "default": {
@@ -120,36 +127,6 @@
         "execution.availability.cutoff_local": "close"
       },
       "default_consequence": "decide at the close (16:00 New York), fill at the next session's close"
-    },
-    {
-      "id": "family",
-      "field": "family",
-      "question": "Which family of variants does this sheet belong to?",
-      "why": "The multiple-testing correction counts the variants tried in the sheet's family: every variant of the idea must carry the same family, or the correction counts too few. The whole search ledger's count is printed beside the family's either way.",
-      "options": [
-        {
-          "value": {
-            "family": "price-momentum"
-          },
-          "consequence": "count only the variants of this idea; keep this name across every variant of it"
-        },
-        {
-          "value": {
-            "family": "<a project name>"
-          },
-          "consequence": "count the variants of a project: every sheet that declares the same name"
-        },
-        {
-          "value": {
-            "family": "*"
-          },
-          "consequence": "the whole ledger: every variant counts, unrelated ones included"
-        }
-      ],
-      "default": {
-        "family": "price-momentum"
-      },
-      "default_consequence": "the family is the sheet id price-momentum: only the variants with this id count, the whole ledger's count is printed beside it (disclosed family_defaulted); a renamed id is a new family"
     }
   ]
 }

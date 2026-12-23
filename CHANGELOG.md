@@ -402,6 +402,10 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   result's warnings (`result.RUN_WARNED`). The backtest report names the Šidák route (N_eff, or the family's
   variants; the whole ledger's count; the DSR as an indication), `not_recorded` in words and the run's ledger
   identity.
+- **The price example on ten years.** `examples/price_momentum` runs 2010-2019 (data from 2009-06-01) in the family
+  `price-momentum` with `DRIFT` 0.0006, chosen on a grid recorded in `docs/BACKTEST.md` (Examples): net Sharpe
+  1.02, break-even 41.8 bp, gross null p 1/201 with no draw above, Šidák p 0.0007; `strategy_costly.yaml` is the
+  same sheet at 55 bp (significant gross, not net). The null's expected failure is gone.
 - **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
   PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
   runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain

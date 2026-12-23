@@ -1031,7 +1031,7 @@ def test_plain_box_costs_and_null_text(ran):
 
     result = json.loads((ran[3] / "result.json").read_text(encoding="utf-8"))
     plain = result["plain"]
-    assert plain["costs_text"] == costs_text(result["costs"]) and "before costs" in plain["costs_text"]
+    assert plain["costs_text"] == costs_text(result["costs"]) and "break-even cost" in plain["costs_text"]
     assert NULL_PLAIN_TEXT["relabel"] in plain["null_text"]
     assert "compared on gross returns (before costs); net p " in plain["null_text"]
     assert re.search(r"about -?\d+\.\d\d% a year", plain["mde_text"]), plain["mde_text"]

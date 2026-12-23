@@ -159,7 +159,7 @@ rate as the run accrues it (`validate.cash_accrual`): at each session close from
 the rate known at that close (the engine's reader, so a rate published late counts from its publication, and
 without `cash.rate.entity` the first entity visible then) earns over the calendar days since the previous close
 (none at the first close); the mean is over the days accrued at a known rate ("cash earns 1.50 % a year on
-average over the period (2015-01-01 to 2019-12-31)"), and the days accrued with no known rate are counted apart
+average over the period (2010-01-01 to 2019-12-31)"), and the days accrued with no known rate are counted apart
 (cash earns nothing on them). Without a declared rate it says "no cash rate declared: cash earns nothing";
 without the data, "not read"; with a `cash.rate` error, "not read (cash.rate has errors)". The warnings read
 every entity of the series when the sheet names none. `explain` states the same sentence when given the data
@@ -2199,7 +2199,8 @@ prints the same lines as warnings; it never hides a `1`.
 Each example's `generate.py` writes its made-up data under `data/` (git-ignored, seed 7, the same bytes each
 time); its runs pass the look-ahead test and the journal check with data (`tests/golden`).
 
-- `examples/price_momentum`: 30 entities on XNYS from 2015 to 2019, raw closes with dividends and splits, an
+- `examples/price_momentum`: 30 entities on XNYS from 2010 to 2019 (data from 2009-06-01), raw closes with
+  dividends and splits, an
   entrant, a name that stops printing, a late print, a correction and a cash rate; a weekly momentum sheet.
 - `examples/text_novelty`: the phase 1 panel example's ten entities, monthly filings and `tr` indexes
   (`examples/panel_synthetic/generate.py`, run as is: its `DRIFT` is the planted effect, a filing's novelty
@@ -2220,10 +2221,28 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
   (`random_text_draws`, below the confirmatory 200 to keep CI short); on seed 7 its relabelling null p is
   0.080 and its random-text p 0.143 (indicative: measured before the relabelling's first-return map), and its
   dry run is clean. The price example registers `excess_return`,
-  `greater`, with the `equal_weight` baseline and 200 relabelling draws; on seed 7 the planted momentum is
-  weak (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p, compared on gross returns, is
-  0.0746 (0.0896 on net returns). Strengthening `DRIFT` is pending the owner's choice (a grid of six drifts is
-  recorded): the null's rejection stays an expected failure until then.
+  `greater`, in the family `price-momentum`, with the `equal_weight` baseline and 200 relabelling draws, at
+  5 bp a trade; `strategy_costly.yaml` is the same sheet at 55 bp (the first multiple of 5 bp at or above 1.25
+  times the run's break-even), the family's second variant. Its planted drift (`DRIFT`, 0.0006 a session per unit
+  of the AR(1) score) was chosen on a grid fixed before any row was run (seed 7, 200 draws, one fresh ledger per
+  row, the main sheet then its costly sheet, without the dry run or the look-ahead test), by the rule: net Sharpe
+  0.75-1.25, break-even 30-45 bp, gross null p and Šidák p below 0.01, the costly sheet's own gross null p below
+  0.01 and its corrected net p above 0.05; among passing rows one with no null draw at or above the observed, then
+  the net Sharpe closest to 1 [OURS: the owner's rule]. Sharpe ratios are annual (√252, excess over cash; gross:
+  costs added back, `nulls.gross_returns`); "above" counts the draws at or above the observed gross t.
+
+  | DRIFT | Sharpe gross | Sharpe net (Lo) | break-even bp | null p (above) | Šidák p | DSR | costly bp | costly null p | costly net p | passes |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | 0.00050 | 0.72 | 0.58 (0.61) | 25.7 | 0.00995 (1) | 0.030 | 0.966 | 35 | 0.00995 | 0.80 | no: Sharpe, break-even, Šidák |
+  | 0.00055 | 0.95 | 0.82 (0.86) | 35.1 | 0.00995 (1) | 0.0041 | 0.995 | 45 | 0.00995 | 0.81 | yes (one draw above) |
+  | **0.00060** | **1.16** | **1.02 (1.05)** | **41.8** | **0.00498 (0)** | **0.00073** | **0.9994** | **55** | **0.00498** | **0.88** | **yes: chosen** |
+  | 0.00065 | 1.39 | 1.25 (1.31) | 49.4 | 0.00498 (0) | 4.7e-5 | 1.000 | 65 | 0.00498 | 0.93 | no: break-even, Sharpe (Lo) |
+  | 0.00070 | 1.59 | 1.45 (1.48) | 57.6 | 0.00498 (0) | 6.2e-6 | 1.000 | 75 | 0.00498 | 0.94 | no: Sharpe, break-even |
+  | 0.00075 | 1.77 | 1.63 (1.65) | 64.5 | 0.00498 (0) | 8.4e-7 | 1.000 | 85 | 0.00498 | 0.96 | no: Sharpe, break-even |
+  | 0.00080 | 2.05 | 1.92 (1.92) | 75.5 | 0.00498 (0) | 2.6e-8 | 1.000 | 95 | 0.00498 | 0.95 | no: Sharpe, break-even |
+
+  Turnover is about 9.5 a year on every row. The golden test (`tests/golden/test_price_example.py`, one ledger:
+  dry run, run, costly) keeps the chosen row's band as a regression.
 
 ## Parameters register
 

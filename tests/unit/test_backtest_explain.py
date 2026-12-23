@@ -35,9 +35,10 @@ from quant_lab.errors import QuantLabError
 # blocks gained their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
 # ledger_family_ratio, implausible_growth, names_stopped_together, sparse_share, the classes' resume_beyond_bound
 # and prices_stop_share) and model params became hashed as the model validates them (a defaulted field enters
-# every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
+# every sheet hash once), and again for the price example when it moved to ten years in the family
+# price-momentum. A description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "d191e47a007c765daa166d6defdab1213090ae0ba4646efd9d58e83064879944",
+    "price": "48ce8392771628e9941c8423831b8a6ca814241a3ab0593a7b2484fb4b33d91a",
     "text": "13de44fc235e275892bb9f90530daedd4077bbf36ac45971b1ad24d39344ee3f",
     "alpha": "a1a83e9d4be829f49b4ad31c36c36d9c5397cbba36194292b61f23663a6a564e",
     "less": "87daa5967991b458f6b2d527ea6b8406cd0625f86c0310168458ccaa9f59f3a4",
@@ -388,8 +389,7 @@ def test_text_example_parses_with_an_encoder_free_baseline_added():
 def test_family_sentence_follows_the_family_default(monkeypatch):
     from quant_lab.backtest import search
 
-    s = example_sheet("price")
-    assert s.family is None
+    s = example_sheet("price").model_copy(update={"family": None})  # the example declares its family
     assert "counts the variants of the sheet id price-momentum" in explain_sheet(s).text
     monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
     assert "counts every variant in the search ledger" in explain_sheet(s).text

@@ -828,8 +828,9 @@ SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
         "id": "price-momentum",
         "label": "Synthetic price momentum",
         "question": "Do the past half-year's winners beat its losers over the next week?",
+        "family": "price-momentum",
         "seed": 7,
-        "period": {"start": "2015-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"},
+        "period": {"start": "2010-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"},
         "sources": {
             "mkt": {
                 "kind": "files",

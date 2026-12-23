@@ -1,11 +1,11 @@
 Header
 Strategy price-momentum (Synthetic price momentum).
 Question: Do the past half-year's winners beat its losers over the next week?
-No family declared: the multiple-testing correction counts the variants of the sheet id price-momentum, and the whole search ledger's count is printed beside it.
+Family price-momentum: the multiple-testing correction counts the variants of this family (the whole ledger's count is shown beside it).
 Seed 7: every random draw of the run derives from it.
 
 Period
-Decisions from 2015-01-01 to 2019-12-31.
+Decisions from 2010-01-01 to 2019-12-31.
 Data as known at 2020-01-31T00:00:00Z: nothing that became known later is read, and booking runs on to that instant.
 
 Universe

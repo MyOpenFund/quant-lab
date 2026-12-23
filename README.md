@@ -105,11 +105,16 @@ monthly rank regressions). Exit codes: 0 ok, 1 error or refusal, 3 degraded data
 [docs/PUBLIC_API.md](docs/PUBLIC_API.md)).
 
 Backtests (in progress) start from one strategy sheet. `examples/price_momentum` holds a weekly
-momentum sheet on 30 synthetic stocks: `python generate.py`, then `quant-lab backtest run strategy.yaml`
+momentum sheet on 30 synthetic stocks over 2010-2019: `python generate.py`, then `quant-lab backtest run strategy.yaml`
 books prices through marks and corrections in one cash ledger, fills each decision at the next close,
 reruns it on data cut at sampled decisions (the look-ahead test) and writes `runs/backtest/price-momentum/`
 (a hash-chained journal, the result, the equity curves, the status); `quant-lab backtest journal check
 runs/backtest/price-momentum --with-data --sheet strategy.yaml` re-derives every growth and fill from the data.
+`quant-lab backtest show runs/backtest/price-momentum` reads the result later, with the corrected p on the
+variants recorded since, and `quant-lab backtest report runs/backtest/price-momentum` writes a readable report
+(Markdown and HTML). On its planted drift the example finds the effect: net Sharpe about 1.0, a break-even cost
+of about 42 bp a trade, null p and corrected p below 0.01; `strategy_costly.yaml`, the same sheet at 55 bp,
+keeps it before costs and loses it after them.
 `examples/text_novelty` holds a weekly text sheet on the panel example's filings (`strategy.yaml`, scored
 by term novelty, and `strategy_embedding.yaml`, its twin on a synthetic encoder whose training cutoff falls
 inside the period), with late and amended filings and a cash rate.
@@ -118,7 +123,8 @@ Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs
 A backtest is easy to flatter after the fact, so each sheet registers one quantity (excess return, alpha, active
 return, or the link between the score and the next returns) with its direction, and every run reports the
 checks with it. Every run is counted in a search ledger, so the result is corrected for the number of variants
-tried (the deflated Sharpe ratio, or Šidák with the effective number of trials). The benchmark is booked the
+tried: Šidák on the registered test's p over the effective number of trials, with the deflated Sharpe ratio
+shown beside it as an indication. The benchmark is booked the
 way the strategy is. A null leg reruns the strategy with the scores' link to the returns broken (reassigned
 across names, shifted in time, or computed on random text). The result also says how large an effect would
 have had to be for this data to detect it. A run reports each part of the decision rule; it states no verdict

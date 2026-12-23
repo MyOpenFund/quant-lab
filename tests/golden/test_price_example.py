@@ -1,10 +1,11 @@
-"""The price momentum example end to end: its generator is deterministic, and the backtest finds the planted
-drift with the look-ahead test passed, books the delisting, the late print and the correction, and writes a
-journal that checks. The run follows the sheet's dry run in one search ledger: the dry run's real run and the
-run are the ledger's two runs of one variant, so Šidák corrects over one trial and the PSR is shown beside it;
-the relabelling null runs its 200 draws, the minimum detectable effect is positive and the equal-weight baseline is reported, with no verdict
-(every run is exploratory). The null's rejection of the planted drift (its gross p < 0.05) is an expected failure
-on seed 7 for now: the planted momentum is weak.
+"""The price momentum example end to end, on ten years (2010-2019): its generator is deterministic, and the backtest
+finds the planted drift with the look-ahead test passed, books the delisting, the late print and the correction, and
+writes a journal that checks. In one search ledger, in a pinned order: the sheet's dry run, the run, then the costly
+sheet (``strategy_costly.yaml``, the same data at 55 bp a trade, above the run's break-even). The run is the
+family's one variant (the dry run's real run is the same variant): Šidák corrects over one trial and the PSR is
+shown beside it. The relabelling null (200 draws, compared on gross returns) and the Šidák p both find the drift;
+the costly sheet keeps it before costs (its own gross null) and loses it after them (its corrected net p). The band
+of the owner's pass rule (net Sharpe 0.75-1.25, break-even 30-45 bp) is kept as a regression.
 
 The CLI path (``backtest run`` / ``status`` / ``journal check``) on this example is in the CLI tests.
 """
@@ -53,6 +54,7 @@ def test_materialise_copies_every_file_but_data(tmp_path):
 
 @pytest.fixture(scope="module")
 def run(tmp_path_factory):
+    """``(run, folder, run directory, dry run, costly run)``, all in one ledger: dry run, run, costly."""
     folder = materialise(EXAMPLE, tmp_path_factory.mktemp("price"))
     sheet = load_sheet(folder / "strategy.yaml")
     catalog = build_sheet_catalog(sheet, folder)
@@ -60,12 +62,15 @@ def run(tmp_path_factory):
     ledger = folder / "ledger"
     dry = dry_run_sheet(sheet, catalog, folder / "dry", sheet_path=folder / "strategy.yaml", ledger=ledger)
     res = run_backtest(sheet, catalog, options=RunOptions(lookahead=True, out_dir=out, ledger=ledger))
-    return res, folder, out, dry
+    costly_sheet = load_sheet(folder / "strategy_costly.yaml")
+    costly = run_backtest(costly_sheet, build_sheet_catalog(costly_sheet, folder),
+                          options=RunOptions(lookahead=False, ledger=ledger))  # fmt: skip
+    return res, folder, out, dry, costly
 
 
 @pytest.mark.slow
 def test_price_example_end_to_end(run):
-    r, folder, out, _ = run
+    r, folder, out, _, _ = run
     assert r.lookahead.status == "passed"
     excess = r.equity["attribution_return"] - r.equity["cash_return"]
     assert excess.mean() > 0
@@ -89,7 +94,7 @@ def test_price_example_end_to_end(run):
 
 @pytest.mark.slow
 def test_price_example_end_to_end_with_honesty(run):
-    r, _, _, dry = run
+    r, _, _, dry, _ = run
     assert dry.ledger["recorded"] and dry.ledger["kind_of_run"] == "dryrun"
     result = r.result
     assert result.hypothesis["quantity"] == "excess_return" and result.hypothesis["direction"] == "greater"
@@ -104,11 +109,36 @@ def test_price_example_end_to_end_with_honesty(run):
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="planted momentum weak (seed 7: the relabelling null p, on gross returns, 0.0746; on net returns 0.0896; "
-    "PSR 0.79); strengthening DRIFT is pending the owner's choice (grid recorded)",
-)
-def test_price_example_relabelling_null_rejects_the_planted_drift(run):
-    assert run[0].result.nulls["main"]["p"] < 0.05
+def test_price_example_detects_the_drift_gross_and_net(run):
+    e = run[0].evaluation
+    assert e.nulls.main.compared_on == "gross" and e.nulls.main.p < 0.01
+    assert e.decision["correction"] == "sidak" and e.decision["analytic_p_corrected"] < 0.01
+    assert e.decision["analytic_leg"] == "registered" and e.search.counts.family_variants == 1
+    assert e.decision["degraded_reasons"] == []
+
+
+@pytest.mark.slow
+def test_costly_variant_is_significant_gross_not_net(run):
+    e = run[4].evaluation
+    assert e.nulls.main.compared_on == "gross" and e.nulls.main.p < 0.01
+    assert e.decision["analytic_p_corrected"] > 0.05 and e.costs["net_at"]["2x"]["mean"] < 0
+    assert e.search.counts.family_variants == 2
+
+
+@pytest.mark.slow
+def test_price_example_band_holds(run):  # the owner's pass rule, kept as a regression
+    r = run[0]
+    assert 0.75 <= r.result.metrics["sharpe_lo"] <= 1.25
+    assert 30.0 <= r.evaluation.costs["break_even_bp"] <= 45.0
+
+
+@pytest.mark.slow
+def test_price_example_construction(run):
+    r = run[0]
+    assert (
+        r.counters["delistings"] == 1
+        and r.counters["late_prints"] >= 1
+        and r.counters["corrections_booked"] >= 1
+    )
+    assert r.counters.get("orders_carried", 0) == 0 and len(r.decision_lines[0]["universe"]) >= 25
+    assert (r.decision_lines[0]["session"][:4], r.decision_lines[-1]["session"][:4]) == ("2010", "2019")
