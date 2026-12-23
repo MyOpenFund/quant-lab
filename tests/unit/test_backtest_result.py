@@ -198,7 +198,9 @@ def test_cancelled_warning_follows_its_share(monkeypatch):
         for e in ("A", "B"):
             late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
     s = constant_sheet(
-        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+        late,
+        universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}},
+        execution={"unfilled": "cancel"},  # carried otherwise: their sessions close before the next decision
     )
     res = run_backtest(s, late.catalog())
     share = res.counters["unfilled_orders"] / res.counters["orders_placed"]
@@ -254,7 +256,9 @@ def test_warnings_on_skipped_and_cancelled():
         for e in ("A", "B"):
             late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
     s = constant_sheet(
-        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+        late,
+        universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}},
+        execution={"unfilled": "cancel"},  # carried otherwise: their sessions close before the next decision
     )
     res = run_backtest(s, late.catalog())
     r_cancelled = res.result

@@ -280,11 +280,26 @@ def _skip_world():
 
 def test_a_skipped_decision_cancels_pending_orders():
     w = _skip_world()
-    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
+    s = constant_sheet(
+        w,
+        universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2},
+        execution={"unfilled": "cancel"},
+    )
     res = run_backtest(s, w.catalog())
     assert res.decision_lines[1]["skipped"] == "universe_too_small"
     assert not [t for rec in res.intervals[1:] for t in rec.trades if t.decision == 0]
     assert res.counters["unfilled_orders"] == 1
+
+
+def test_a_skipped_decision_keeps_an_order_whose_session_closed():  # its prints known late, its session closed
+    w = _skip_world()
+    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
+    res = run_backtest(s, w.catalog())
+    assert res.decision_lines[1]["skipped"] == "universe_too_small"
+    assert [(t.decision, t.session) for t in res.intervals[1].trades if t.entity == "A"] == [
+        (0, date(2024, 1, 3))
+    ]
+    assert res.counters["unfilled_orders"] == 0 and res.counters["orders_carried"] == 1
 
 
 END = date(2024, 3, 28)  # a Thursday; Mar 29 is Good Friday, the next sessions are Apr 1, Apr 2, ...

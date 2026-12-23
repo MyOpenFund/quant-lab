@@ -32,7 +32,7 @@ from __future__ import annotations
 import operator
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import reduce
 from types import MappingProxyType
@@ -90,6 +90,7 @@ class PortfolioState:
     values: dict[str, float]
     weights: dict[str, float]
     marks: dict[str, date | None]
+    pending: dict[str, float] = field(default_factory=dict)  # units of carried orders, by entity
 
 
 class IntervalRecord:
@@ -103,6 +104,7 @@ class IntervalRecord:
         self.cash_legs: dict[str, float] = dict.fromkeys(LEGS, 0.0)
         self.trades: list = []  # the TradeRecords of the interval (filled by the engine)
         self.cancelled: list[tuple[str, str, datetime]] = []  # (entity, reason, at), filled by the engine
+        self.carried: list = []  # the orders the interval's decision carried (Orders), filled by the engine
         self._names = names if names is not None else []
         self._ops: list[tuple] = []
         self._end: np.ndarray | None = None
@@ -173,6 +175,7 @@ class IntervalRecord:
         out.cash_legs = dict(self.cash_legs)
         out.trades = list(self.trades)
         out.cancelled = list(self.cancelled)
+        out.carried = list(self.carried)
         out._ops, out._end = self._ops, self._end
         return out
 

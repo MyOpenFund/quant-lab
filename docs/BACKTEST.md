@@ -249,10 +249,25 @@ The executor `next_close` (`execution.fill`) applies the fill rule: an order pla
 first price that becomes known after `t_d`, for a session newer than the entity's mark, on or after
 `AvailabilityRule.first_tradable_session(t_d)`, with `observed_at` strictly after `t_d`; it is booked at that
 price's `known_at`, after the session's growth. A row known exactly at `t_d` is seen by the decision but cannot
-fill it. Orders are sized `w E(t_d) / L_e - u_e` (target weight, booking equity, synthetic level, units held);
-orders below `DUST_UNITS` are not placed. An order still unfilled at the next decision is cancelled and replaced
-(`unfilled_orders`); an order on a stale or delisted entity is cancelled. Costs are `cost_bp` of the traded
-value; a sheet without costs discloses `no_costs`.
+fill it. Orders are sized `w E(t_d) / L_e - u_e - c_e` (target weight, booking equity, synthetic level, units held,
+units of the entity's carried orders) over the target's names, the names held and the names with a carried
+order (a carried first buy dropped from the next target gets an offsetting order); orders below `DUST_UNITS` are
+not placed. Costs are `cost_bp` of the traded value; a sheet without costs discloses `no_costs`.
+
+**Carried orders** (`execution.unfilled`). At each decision, before sizing, the executor settles what is pending.
+An unfilled order whose first session closed at or before the decision (its close at or before `t_d`) executed
+in reality, only its price is not known yet: under `carry_closed` (the default) it is carried, kept pending with
+its units and its fill rule (`orders_carried`, each order counted once, and the disclosure of the same name);
+under `cancel` it is cancelled unfilled as before (`cancelled_after_session_closed`, disclosed). Any other
+unfilled order is cancelled and replaced (`unfilled_orders`). The test reads the calendar and the order, no price;
+sizing reads units. An entity can hold several pending orders (a delay longer than a decision gap): a mark fills
+every one the fill rule allows, oldest first, each its own trade and cost. A skipped decision keeps the carried
+orders; `equity_depleted` sizes its all-cash orders net of them. A carried order on a name that goes stale or is
+delisted is cancelled (`cancelled_stale`, one line per order: its price never came); every order still pending
+when the run ends is cancelled `end_of_run`. Turnover and exposure at a decision count the carried units as held,
+valued at the entity's last level, so the turnover is the new orders' value over the equity. A model sees the
+carried units in `ctx.state.pending`; `ctx.state.weights` stay the booked ones. `cancel` books as `7beb545` did
+(`tests/fixtures/runs_7beb545`).
 
 **Orders replaced before their session.** A decision's order is *replaced before its session* when the close of
 its first tradable session comes strictly after the next decision's instant (`execution.replaced_before_session`,
@@ -1894,7 +1909,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
 | rows not on a session | refused (`[not_a_session]`), or dropped and disclosed per class | `non_session_rows` | [OURS] |
-| unfilled orders | cancelled and replaced at the next decision | `execution` | [OURS] |
+| unfilled orders | carried when their session closed before the next decision (`unfilled: carry_closed`), else cancelled and replaced at the next decision | `execution` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |
