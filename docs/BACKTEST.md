@@ -477,7 +477,9 @@ sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash
 book with little cash left checks as well as a small one. The check certifies bookkeeping, not the absence of
 look-ahead. Without the data it cannot re-derive the cash legs (interest, financing, borrow, late entries,
 delisting and reversals), a correction's P&L (a rescale through a booked dividend included), a growth's value or a trade's `units x price`: it checks that
-they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`.
+they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`. Neither check, with or without the data, ties a trade's `units` to an absolute level: units scaled alike on
+a carried line and its trade, values kept, pass (the money booked is unchanged; only the units label is
+wrong).
 
 ### The check with data
 
