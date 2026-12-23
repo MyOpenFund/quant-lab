@@ -14,6 +14,14 @@
 ``1 + exit_return``, adverse to the position (long ``return_long``, default -30 %, Shumway 1997; short
 ``return_short``, default 0 %, no windfall). It is stale when at least ``stale_sessions`` sessions lie strictly
 between its mark and the session [OURS: the open interval leaves one session of grace for publication].
+
+A price file that stops is not a wave of delistings: when, within a window of ``stale_sessions`` closes, a share of
+at least the class's ``prices_stop_share`` (its own, else ``universe.delisting.prices_stop_share``, 0.9) of the
+names live at the window's start goes stale, the run is refused (``[prices_stop]``, ``StopWindow``,
+``prices_stop_check``). ``pre_run_checks`` replays the same rule before the run on the root view, close by close on
+the prints known by each close, so a run is refused before its ledger entry; it also refuses a class whose prices
+all stop before the period and names whose own print spacing is sparse (``[sparse_prints]``), and discloses names
+stopping together, sparse names below the share and forward-filled ends.
 """
 
 from __future__ import annotations
@@ -29,7 +37,8 @@ from quant_lab.backtest.instruments import Disclosure
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 
-__all__ = ["DelistingPolicy", "Disclosure", "UniverseRule", "members_hash"]
+__all__ = ["NAMES_STOPPED_TOGETHER", "DelistingPolicy", "Disclosure", "StopWindow", "UniverseRule", "class_prints",
+           "class_share", "members_hash", "pre_run_checks", "prices_stop_check"]  # fmt: skip
 
 
 def members_hash(members) -> str:
@@ -131,3 +140,271 @@ class UniverseRule:
         latest = arr[last_row, np.arange(arr.shape[1])]
         out = [e for e, v, h in zip(p.columns, latest, has.any(axis=0), strict=True) if h and v > 0]
         return tuple(sorted(str(e) for e in out))
+
+
+# --- a price file that stops, sparse prints -----------------------------------------------------------------
+
+# Names sharing one last-print session on one close, disclosed (names_stopped_together) [OURS: three names stopping
+# on the same session is rare for independent delistings and typical of a file or a feed that stops]
+NAMES_STOPPED_TOGETHER = 3
+SHOWN = 5
+
+
+def class_share(book, cls: str, sheet) -> float | None:
+    """The price-stop share of a class: its own ``prices_stop_share`` (``off``: none), else the universe's."""
+    own = getattr(book.classes[cls], "prices_stop_share", None)
+    if own == "off":
+        return None
+    return float(own) if own is not None else sheet.universe.delisting.prices_stop_share
+
+
+def _causes(last: date) -> str:
+    return (
+        f"the price data ends or pauses at {last}; if these names trade on another calendar, a holiday there can "
+        "look like this; if prices are published sessions after their session, the lag adds to the sessions "
+        f"without a price: raise stale_sessions; otherwise extend the data, end the period before {last}, or set "
+        "prices_stop_share: null (or off on the class) to book them as delistings"
+    )
+
+
+def prices_stop_error(cls: str, k: int, n: int, share: float, last: date, at: str) -> QuantLabError:
+    return QuantLabError(
+        "prices_stop",
+        f"class {cls!r}: {k} of {n} live names (share {k / n:.2f}, prices_stop_share {share:g}) went stale "
+        f"{at}, the newest with prices on {last}: {_causes(last)}",
+    )
+
+
+class StopWindow:
+    """The rolling price-stop rule shared by the run and the pre-run scan: at each close, per class, the names
+    live at the close ``stale_sessions`` closes back (a mark, not stale; a name first printed or first known
+    since is not counted) against those of them that went stale since; a share of at least the class's
+    ``prices_stop_share`` is ``[prices_stop]``. A stop staggered over a few sessions, or ids renamed with their
+    history backfilled, fall in one window."""
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+        self._live: list[np.ndarray] = []  # live at each close (by code), the oldest first
+        self._newly: list[np.ndarray] = []  # went stale at each close
+
+    @staticmethod
+    def _pad(a: np.ndarray, n: int) -> np.ndarray:
+        return a if len(a) >= n else np.concatenate([a, np.zeros(n - len(a), dtype=bool)])
+
+    def step(self, live_before: np.ndarray, live_now: np.ndarray, stale_now: np.ndarray) -> tuple:
+        """Record a close (``live_before``: live at the previous close); returns (start, hit): the names live at
+        the window's start and those of them stale at some close since."""
+        n = len(live_now)
+        if not self._live:
+            self._live.append(self._pad(live_before, n))
+        self._live.append(self._pad(live_now, n))
+        self._newly.append(self._pad(live_before, n) & stale_now)
+        if len(self._newly) > self.width:
+            self._newly.pop(0)
+            self._live.pop(0)
+        start = self._pad(self._live[0], n)
+        hit = np.zeros(n, dtype=bool)
+        for x in self._newly:
+            hit |= self._pad(x, n)
+        return start, hit & start
+
+
+def prices_stop_check(start: np.ndarray, hit: np.ndarray, classes, shares, session: date,
+                      marks: np.ndarray) -> QuantLabError | None:  # fmt: skip
+    """``[prices_stop]`` at one close from a ``StopWindow`` step: per class, ``hit`` among ``start``. ``classes``
+    gives each code's class (None: not assigned), or a callable that does; ``shares`` maps a class to its share
+    (None: off); ``marks`` the marks (``datetime64[D]``)."""
+    if not hit.any():
+        return None
+    if callable(classes):
+        classes = classes()
+    by: dict[str, list[int]] = {}
+    for i, c in enumerate(classes):
+        if c is not None and i < len(start) and start[i]:
+            by.setdefault(c, []).append(i)
+    for c in sorted(by):
+        share = shares(c)
+        if share is None:
+            continue
+        idx = np.asarray(by[c], dtype=np.intp)
+        k, n = int(hit[idx].sum()), len(idx)
+        if k and k / n >= share:
+            last = marks[idx][hit[idx]].max().astype(date)
+            return prices_stop_error(c, k, n, share, last, f"within the {session} close's window")
+    return None
+
+
+def class_prints(view, book, end: date) -> dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+    """Per class, each name's value prints visible at ``view``, on a session, on or before ``end``: (session
+    indices into the calendar's sessions, sorted and unique; the instant each was first known, ns; the latest value
+    of each)."""
+    days = book.calendar.session_days()
+    out: dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+    for s in book.series:
+        if s.role not in ("close", "level", "returns"):
+            continue
+        spec = book.classes[s.cls]
+        df = view.series(s.source, s.series_id).df
+        if spec.entities is not None:
+            df = df[df["entity"].isin(spec.entities)]
+        if df.empty:
+            continue
+        df = df[(df["valid_date"] <= end).to_numpy(dtype=bool)]
+        df = df[book._session_mask(df["valid_date"])] if len(df) else df
+        per = out.setdefault(s.cls, {})
+        if df.empty:
+            continue
+        di = np.searchsorted(days, np.array(list(df["valid_date"]), dtype="datetime64[D]"))
+        kn = df["known_at"].dt.tz_convert(None).to_numpy().astype("datetime64[ns]").view("int64")
+        val = df["value"].to_numpy(dtype=float)
+        ent = df["entity"].to_numpy()
+        order = np.lexsort((kn, di, ent))
+        di, kn, val, ent = di[order], kn[order], val[order], ent[order]
+        cut = np.flatnonzero(ent[1:] != ent[:-1]) + 1
+        for a, b in zip(np.r_[0, cut], np.r_[cut, len(ent)], strict=True):
+            d_, k_, v_ = di[a:b], kn[a:b], val[a:b]
+            u, first = np.unique(
+                d_, return_index=True
+            )  # sorted by date then known: the first row is the first
+            last = np.r_[first[1:], len(d_)] - 1  # ... and the last row of each date its latest version
+            per[str(ent[a])] = (u, k_[first], v_[last])
+    return out
+
+
+def _sparse(
+    cls: str, per: dict, stale: int, share: float | None
+) -> tuple[QuantLabError | None, Disclosure | None]:
+    """Per name, the median spacing of its prints; names whose median leaves at least ``stale`` sessions without a
+    price between prints are sparse. A share of sparse names of at least ``share`` (the class's price-stop share,
+    else 0.9) is ``[sparse_prints]``; fewer are disclosed (``sparse_names``)."""
+    spaced = {e: np.diff(a[0]) for e, a in per.items() if len(a[0]) > 1}
+    if not spaced:
+        return None, None
+    sparse = sorted(e for e, g in spaced.items() if int(np.ceil(np.median(g))) - 1 >= stale)
+    if not sparse:
+        return None, None
+    longest = max(int(spaced[e].max()) for e in sparse)
+    names = ", ".join(sparse[:SHOWN])
+    if len(sparse) / len(spaced) >= (share if share is not None else 0.9):
+        return QuantLabError(
+            "sparse_prints",
+            f"class {cls!r}: {len(sparse)} of {len(spaced)} names print sparsely, every "
+            f"{int(np.ceil(np.median([np.median(spaced[e]) for e in sparse])))} sessions (each name's median spacing leaves "
+            f"at least stale_sessions {stale} sessions without a price between prints: {names}): every such name "
+            f"would go stale between prints; set universe.delisting.stale_sessions to at least {longest} (the "
+            "longest spacing; a publication lag adds to it) and reuse_after_sessions at least 2 above it",
+        ), None
+    return None, Disclosure(
+        "sparse_names", f"class {cls!r}: {len(sparse)} of {len(spaced)} names print sparsely (median spacing at or "
+        f"above stale_sessions {stale}: {names}); they go stale between prints", len(sparse))  # fmt: skip
+
+
+def _last_close_index(view, book, sheet) -> list[tuple[int, int]]:
+    """The period's sessions closed by ``view.as_of``: (session index into the calendar's sessions, close ns)."""
+    cal = book.calendar
+    sessions = cal.sessions_in_range(sheet.period.start, sheet.period.end)
+    days = cal.session_days()
+    out = []
+    for d in sessions:
+        c = cal.close_utc(d)
+        if c > view.as_of:
+            break
+        out.append((int(np.searchsorted(days, np.datetime64(d, "D"))), int(pd.Timestamp(c).value)))
+    return out
+
+
+def pre_run_checks(view, book, sheet) -> tuple[QuantLabError | None, list[Disclosure]]:
+    """Before the run, on the root view: ``[sparse_prints]`` per name, then the run's price-stop rule replayed at
+    every period close on the prints known by each close (``StopWindow``, publication lags included), a class whose
+    names all stop before the period, and forward-filled prices at the data's end (identical values for more than
+    ``stale_sessions`` sessions to the end: disclosed, never refused, since a flat synthetic or illiquid series
+    looks the same). Returns the first
+    refusal and the disclosures (``names_stopped_together``, ``sparse_names``, ``constant_prints_at_end``)."""
+    dl = sheet.universe.delisting
+    stale = dl.stale_sessions
+    closes = _last_close_index(view, book, sheet)
+    if not closes:
+        return None, []
+    days = book.calendar.session_days()
+    end = days[closes[-1][0]].astype(date)
+    prints = class_prints(view, book, end)
+    notes: list[Disclosure] = []
+    for cls, per in sorted(prints.items()):
+        err, note = _sparse(cls, per, stale, class_share(book, cls, sheet))
+        if err is not None:
+            return err, notes
+        if note is not None:
+            notes.append(note)
+    ci = np.array([c[0] for c in closes], dtype=np.int64)
+    cns = np.array([c[1] for c in closes], dtype=np.int64)
+    for cls, per in sorted(prints.items()):
+        share = class_share(book, cls, sheet)
+        names = sorted(per)
+        if not names:
+            continue
+        # each name's mark at each close: the newest session among the prints known by then
+        mark = np.full((len(closes) + 1, len(names)), -1, dtype=np.int64)
+        prev_close = (
+            int(pd.Timestamp(book.calendar.close_utc(days[ci[0] - 1].astype(date))).value) if ci[0] else 0
+        )
+        at = np.r_[prev_close, cns]
+        for j, e in enumerate(names):
+            d_, k_, _ = per[e]
+            o = np.argsort(k_, kind="stable")
+            run = np.maximum.accumulate(d_[o])
+            pos = np.searchsorted(k_[o], at, side="right") - 1
+            mark[:, j] = np.where(pos >= 0, run[np.maximum(pos, 0)], -1)
+        sess = np.r_[ci[0] - 1, ci][:, None]
+        has = mark >= 0
+        stale_m = has & (sess - mark - 1 >= stale)
+        live = has & ~stale_m
+        if not live.any() and has[-1].any():
+            last = days[int(mark[-1].max())].astype(date)
+            return QuantLabError(
+                "prices_stop",
+                f"class {cls!r}: no name has a price within stale_sessions {stale} of any close of the period (the "
+                f"newest price is on {last}, before the period): {_causes(last)}",
+            ), notes
+        win = StopWindow(stale)
+        together = 0
+        example = None
+        for t in range(1, len(closes) + 1):
+            start, hit = win.step(live[t - 1], live[t], stale_m[t])
+            newly = live[t - 1] & stale_m[t]
+            if newly.sum() >= NAMES_STOPPED_TOGETHER:
+                vals, counts = np.unique(mark[t][newly], return_counts=True)
+                if counts.max() >= NAMES_STOPPED_TOGETHER:
+                    together += 1
+                    example = example or (int(counts.max()), days[int(vals[np.argmax(counts)])].astype(date),
+                                          days[ci[t - 1]].astype(date))  # fmt: skip
+            if share is None or not start.any():
+                continue
+            k, n = int(hit.sum()), int(start.sum())
+            if k and k / n >= share:
+                last = days[int(mark[t][hit].max())].astype(date)
+                return prices_stop_error(cls, k, n, share, last,
+                                         f"within the {days[ci[t - 1]].astype(date)} close's window"), notes  # fmt: skip
+        if together:
+            k_, last, at_ = example
+            notes.append(Disclosure(
+                "names_stopped_together", f"class {cls!r}: on {together} close(s), at least {NAMES_STOPPED_TOGETHER} "
+                f"names went stale with one last price (first: {k_} names on {last}, stale at the {at_} close): a "
+                "file or a feed that stops for part of a class?", together))  # fmt: skip
+        if book.classes[cls].kind != "return":
+            flat = []
+            for j, e in enumerate(names):
+                d_, _, v_ = per[e]
+                if (
+                    not live[-1, j] or len(v_) < 2 or (v_ == v_[0]).all()
+                ):  # a series that never moved: not a fill
+                    continue
+                same = v_ == v_[-1]
+                k = len(v_) - (int(np.flatnonzero(~same)[-1]) + 1 if (~same).any() else 0)
+                if k >= 2 and d_[-1] - d_[len(d_) - k] > stale:
+                    flat.append(e)
+            if flat:
+                notes.append(Disclosure(
+                    "constant_prints_at_end", f"class {cls!r}: {len(flat)} live name(s) print one identical value for "
+                    f"more than stale_sessions {stale} sessions to the end (forward-filled?): {', '.join(flat[:SHOWN])}",
+                    len(flat)))  # fmt: skip
+    return None, notes

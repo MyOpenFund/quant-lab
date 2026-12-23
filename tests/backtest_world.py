@@ -505,7 +505,8 @@ def badprint_world(
     if rate is not None:
         kw["cash"] = {"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}}
     if stop_after_bad:
-        kw["universe"] = {"static": {"entities": ["A"]}, "delisting": {"stale_sessions": 2}}
+        # a one-name class that stops is a price stop: off, so the name is delisted
+        kw["universe"] = {"static": {"entities": ["A"]}, "delisting": {"stale_sessions": 2, "prices_stop_share": None}}
     w = BadPrintWorld(("A",), start, end, kw)
     w.fill_session, w.bad_session = fill, bad
     p = 100.0
@@ -574,7 +575,8 @@ def revised_world(
           "portfolio": {"score": {}, "long_only": True, "gross": 0.5}, "schedule": schedule or {"monthly": "first"},
           "evaluation": {"lookahead_check": "off"}}  # fmt: skip
     if stop:
-        kw["universe"] = {"static": {"entities": ["A"]}, "delisting": {"stale_sessions": stale}}
+        kw["universe"] = {"static": {"entities": ["A"]},
+                          "delisting": {"stale_sessions": stale, "prices_stop_share": None}}  # fmt: skip
     if initial_equity is not None:
         kw["cash"] = {"initial_equity": initial_equity}
     w = BadPrintWorld(("A",), date(2024, 1, 2), date(2024, 1, 31), kw)

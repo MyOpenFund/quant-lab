@@ -391,8 +391,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   dated on a day that is not a session moves to the next session in both `non_session_rows` modes
   (`actions_moved_to_session`), in the tracker, `MarketReader` and the reference path; two landing on one session
   are refused (`[action_session_collision]`), and so is a post-split dividend moved across a split
-  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. A class
-  takes `dated_after_known: allow` (values fixed in advance, disclosed `dated_after_known_allowed`); rows known
+  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. Rows known
   before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
   each series (`InstrumentBook.input_problems`).
 - **Corrected fills re-priced.** A fill at a print corrected later (the same evening or after the next print) is
@@ -438,6 +437,23 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   names `cutoff_local: close` as the same-session fix (a lag of 0 first, at `execution.availability.lag_sessions`),
   and `orders_replaced_before_session` counts the orders cancelled; `fills_wait_for_publication` names a fix an
   explicit time accepts; the executor protocol requires `settle` and `on_mark` returns a list.
+- **A price file that stops, sparse prints.** A share of at least `prices_stop_share` of a class's live names going
+  stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
+  ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
+  reports both. The stop is measured over a window of `stale_sessions` closes (staggered stops, renamed ids) and
+  replayed before the run close by close on the prints known then (publication lags); a class whose prices all
+  stop before the period is refused; sparse prints are measured per name; `names_stopped_together`,
+  `sparse_names` and `constant_prints_at_end` are disclosed; a class may set its own `prices_stop_share` (`off`
+  to disable it) (`universe.pre_run_checks`, `StopWindow`, `prices_stop_check`, `class_share`).
+- **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
+  without a price is a new instrument (tracker, `MarketReader`, ledger and reference alike; `prices_resumed_as_new`,
+  `late_after_reuse`); shorter gaps book the reversal, now disclosed (`delisting_reversed`, `reversals`).
+  `MarkTracker(book, reuse_after_sessions=)`, `InstrumentBook(..., reuse_after_sessions=)`. A restart keeps the
+  actions dated after it; `MarketReader` decides restarts on prints in arrival order
+  (`PointInTimeView.panel_first_known`); a class sets `resume_beyond_bound: reverse` for permanent ids;
+  `FirstMark.across` carries the growth a restart did not book, disclosed as the amount not booked back;
+  `late_after_reuse` and `implausible_growth` (`engine.IMPLAUSIBLE_GROWTH`) are disclosed;
+  `next_period_returns` ends each earlier life in its exit (NaN up to the next first mark).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -509,10 +525,8 @@ written against the development tree:
   (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
 - `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
   dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
-  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (or set
-  `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
-  `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
-  change of its own).
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value fixed in advance is still earned at
+  its session: stamp `known_at` at that session's close).
 - A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
   the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
   check unchanged (the missing leg reads as 0).
@@ -522,6 +536,12 @@ written against the development tree:
   the earlier booking. Code that called `DefaultExecutor(rule, book)` or `get_executor(name, rule, book)` passes
   `calendar=` and `unfilled=`; code that read `pending()[entity]` as one `Order`, `on_mark` as one trade or `cancel`
   as a bool reads a list, a list and a count.
+- **New refusals for stopping and sparse data**: a sheet whose class has every name (or 90 %) stop on one close,
+  a one-name class included, is `[prices_stop]` (it booked delistings); monthly or quarterly prints are
+  `[sparse_prints]` (they booked churn at -30 %). Raise `stale_sessions`, extend or cut the data, or set
+  `prices_stop_share: null`.
+- **A name back after 60 sessions is a new instrument**: a delisting whose prices resume that late keeps its exit
+  (it booked a reversal at the resumed price, a gain when a ticker was reused). Use permanent ids.
 
 ## 0.1.0 (unreleased)
 

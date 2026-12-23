@@ -1277,3 +1277,16 @@ def test_xkrx_exam_day_is_disclosed_not_refused():
     clean = run_backtest(constant_sheet(w, schedule={"calendar": "XKRX", "daily": True}), w.catalog(),
                          options=RunOptions(ledger=False))  # fmt: skip
     assert "orders_replaced_before_session" not in {x.code for x in clean.disclosures}
+
+
+def test_a_return_known_early_cannot_be_earned_before_its_session():
+    """A return class at +0.1 % a session, every row known at the first close plus a minute: the run is refused
+    (booked, it would earn two months on the second day)."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    early = close_at(DAYS[0]) + timedelta(minutes=1)
+    for d in DAYS:
+        w.ret("A", d, 0.001, known=early if d > DAYS[1] else None)
+        w.ret("B", d, 0.0)
+    kinds = {"bill": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"}}
+    with pytest.raises(QuantLabError, match=r"^\[dated_after_known\]"):
+        run_backtest(constant_sheet(w, kinds=kinds), w.catalog())

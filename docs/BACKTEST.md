@@ -17,9 +17,9 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | top level | `schema`, `id`, `label`, `question`, `family`, `seed` (0), `description` |
 | `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
-| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `dated_after_known` (`refuse`, or `allow` for values fixed in advance) |
+| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `resume_beyond_bound` (`new_instrument`, or `reverse`), `prices_stop_share` (none: the universe's; a share; `off`) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
-| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (above `stale_sessions`, else `[reuse_not_after_stale]`)) |
+| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`)) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
@@ -236,15 +236,18 @@ became known into data events (within one instant, actions first, then prices in
 Raw closes are never re-based: a series where one `known_at` rewrites at least `rebase_min_sessions` past
 sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known,
 closes, levels and returns dated more than one session after the local date of their `known_at`
-(`[dated_after_known]`; `dated_after_known: allow` on a class whose values are fixed in advance, such as a bill
-bought at a declared rate, allows and discloses them), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed
-with `non_session_rows: drop`) and impossible prices (`[bad_price]`). A dividend or split dated on a day that is
+(`[dated_after_known]`; a value fixed in advance, such as a bill bought at a declared rate, is still earned at its
+session: stamp its `known_at` at that session's close and publish the declared rate as a separate series for the
+model), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed with
+`non_session_rows: drop`) and impossible prices (`[bad_price]`). A dividend or split dated on a day that is
 not a session is moved to the next session, its economic ex-date, in both modes (`actions_moved_to_session`), by
 the tracker, the models' `MarketReader` and the reference path alike; two rows of one entity landing on one
 session are refused (`[action_session_collision]`, with the fix), and so is a post-split dividend moved across a
 split of its entity (`[dividend_crosses_split]`: date it on the session in post-split units). These two checks read
 the latest value of each date, leave out neutral rows (a zero dividend, a split factor of 1) and rows taking
-effect after the period's end. **Residual:** the one session of slack lets a close known before its own session's
+effect after the period's end. The collision refusal is conservative: every path keeps each action on its own date
+and so books two dividends of one session as their sum (and two splits as their product); two rows on one session
+are more often a date typed twice than two actions, so the run asks. The moved count is of the rows booked. **Residual:** the one session of slack lets a close known before its own session's
 close through (a Tuesday close stamped known Monday at 16:01 passes); a decision between the two instants could
 read it. The run counts such rows (`value_rows_known_before_close`, a disclosure, no refusal).
 
@@ -361,7 +364,43 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
   calendar days (actual/365): positive cash earns the rate known then, negative cash pays the rate plus
   `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
 - an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
-  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
+  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume within `reuse_after_sessions` (60)
+  sessions book the reversal (`delisting_reversed`: the count and the amount booked back as a share of equity);
+  prices that resume after at least that many sessions without a price are a **new instrument** (a reused id:
+  the tracker restarts with a first mark and keeps the actions dated after it, the exit stands, no reversal,
+  `prices_resumed_as_new` with the names and, for a name held when delisted, the amount not booked back as a share
+  of equity), the models' `MarketReader` (deciding on the prints in the order they arrived) and the reference path
+  restart at the same gap, and a late row of the old life is counted and disclosed (`late_after_reuse`), never
+  booked. A class whose source keeps permanent ids sets `resume_beyond_bound: reverse`: a long halt then resumes
+  the old instrument and books the reversal, as a suspension. Entity ids must be permanent (a PERMNO-like id, never
+  a ticker). 60 sessions are about 12 weeks on XNYS, XLON or XTKS and 8.6 weeks on `24/7`. With the default, a
+  halt longer than that keeps its -30 % exit whatever the resume price: it can understate (a name that resumes
+  higher) or overstate (lower) the holding's value, never the same way; the disclosure gives the amount. Monthly
+  or quarterly prints (spacing 21 or 63) raise `stale_sessions` above their spacing and `reuse_after_sessions` to
+  at least `stale_sessions + 2`. A single booked growth beyond x5 or /5 with no split in its segment (a reused id
+  inside the bound, a missing split, a bad print) is disclosed (`implausible_growth`), never refused;
+- a price file that stops is not a wave of delistings: when, within a window of `stale_sessions` closes, a share of
+  at least the class's `prices_stop_share` (its own, `off` to disable it, else the universe's 0.9) of the names
+  live at the window's start (a mark, not delisted, not stale; a name first printed or first known since is not
+  counted) goes stale, the run is refused (`[prices_stop]`, naming the class, `k of n`, the newest session with
+  their prices and the benign causes: another calendar's holiday, a publication lag that adds to the sessions
+  without a price). A stop staggered over a few sessions falls in one window, and so do ids renamed with their
+  history backfilled (the old ids stop, the new ones were not live at the window's start). Every class counts (a
+  benchmark-only index class too), whatever its size: a one-name class is refused by its own stop (set
+  `prices_stop_share: null` to book it as a delisting). The same rule is replayed before the run, before the search
+  ledger's start entry (no trial recorded), on the root view close by close with the prints known by each close (a
+  publication lag included), and `validate` reports it at `period.end`; it also refuses a class none of whose names
+  has a price within `stale_sessions` of any close of the period (data that ends before the period). Archetypes at
+  `stale_sessions` 5: 27 of 30 names stale in one window refuse, 26 of 30 book 26 delistings; data ending 5 sessions
+  or fewer before the period's end is not refused (the marks are carried). Disclosed, never refused: at least
+  three names of a class going stale with one last price on one close (`names_stopped_together`), and live names
+  whose prices, after moving, print one identical value for more than `stale_sessions` sessions to the end
+  (`constant_prints_at_end`, a forward fill?);
+- a name is sparse when its own median print spacing leaves at least `stale_sessions` sessions without a price
+  between prints (monthly or quarterly data). A share of sparse names of at least the class's price-stop share is
+  refused before the run (`[sparse_prints]`, naming them; `validate` at `universe.delisting.stale_sessions`): raise
+  `stale_sessions` to at least the longest spacing (a publication lag adds to it) and `reuse_after_sessions` at
+  least 2 above it; fewer sparse names are disclosed (`sparse_names`);
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
   equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
 - a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
@@ -1974,14 +2013,17 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | carried value at a non-positive equity | not added to the held weights | `engine`, `journal` | [OURS] |
 | regular close, a tie | the earlier close | `schedule.regular_close` | [OURS] |
 | fills waiting for publication | warned from a share of 0.1 of the fill sessions' closes known after the next decision | `validate.FILLS_WAIT_WARN_SHARE` | [OURS]: one close in ten |
-| prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
-| reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |
+| prices stop | a share of at least 0.9 of the names live at the start of a window of `stale_sessions` closes going stale in it refuses the run (`[prices_stop]`), replayed before the run on the prints known by each close; no minimum class size; per class `prices_stop_share` (`off`, a share, or none: the universe's); none: off | `DelistingSpec.prices_stop_share`, `universe.StopWindow`, `universe.pre_run_checks` | [OURS] |
+| names stopped together | at least 3 names of a class going stale with one last price on one close is disclosed (`names_stopped_together`) | `universe.NAMES_STOPPED_TOGETHER` | [OURS] |
+| sparse prints | names whose own median print spacing leaves at least `stale_sessions` sessions between prints: refused before the run at the class's price-stop share (`[sparse_prints]`), else disclosed (`sparse_names`) | `universe.pre_run_checks` | [OURS] |
+| reused id | a name printing again after at least 60 sessions without a price is a new instrument (at least `stale_sessions + 2`); per class `resume_beyond_bound` (`new_instrument`, or `reverse` for permanent ids) | `DelistingSpec.reuse_after_sessions`, `resume_beyond_bound` | [OURS]: about 12 weeks on a weekday calendar |
+| implausible growth | a single booked growth beyond x5 or /5 with no split in its segment is disclosed (`implausible_growth`) | `engine.IMPLAUSIBLE_GROWTH` = 5 | [OURS] |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
 | rows not on a session | a close, level or return refused (`[not_a_session]`), or dropped and disclosed per class; a dividend or split moved to the next session (its economic ex-date) in both modes, disclosed `actions_moved_to_session`; two action rows of one entity and series landing on one session refused (`[action_session_collision]`: one row with the summed dividend or the product of the split factors) | `non_session_rows`, `instruments.action_sessions` | [OURS] |
-| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`, or allowed and disclosed (`dated_after_known_allowed`) per class; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1, `dated_after_known` (`refuse`) | [OURS] |
+| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1 | [OURS] |
 | a dividend moved across a split | refused (`[dividend_crosses_split]`) when a post-split dividend on a non-session moves to a session with a split of its entity dated after it, up to that session; collisions and crossings read the latest non-neutral value of each date up to the period's end | `instruments.InstrumentBook.check_inputs` | [OURS] |
 | unfilled orders | carried when their session closed before the next decision (`unfilled: carry_closed`), else cancelled and replaced at the next decision | `execution` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |

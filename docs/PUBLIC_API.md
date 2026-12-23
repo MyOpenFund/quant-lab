@@ -27,7 +27,7 @@ datetime is refused with `[naive_datetime]`.
 
 | Name | What it is |
 |---|---|
-| `PointInTimeView` | The only door to data: documents, chunks, series, events and vectors as known at `as_of`; `at(t, track=)` gives the view at an earlier instant (with a `tree_access_log` when tracked), `table_role` a table's declared role and `encoder_card` a vector source's card (metadata, not logged); `series_since` and `panel` are the fast incremental series reads. See [POINT_IN_TIME.md](POINT_IN_TIME.md). |
+| `PointInTimeView` | The only door to data: documents, chunks, series, events and vectors as known at `as_of`; `at(t, track=)` gives the view at an earlier instant (with a `tree_access_log` when tracked), `table_role` a table's declared role and `encoder_card` a vector source's card (metadata, not logged); `series_since` and `panel` are the fast incremental series reads; `panel_first_known` gives the instant each panel cell was first known (metadata of the panel's rows, not logged). See [POINT_IN_TIME.md](POINT_IN_TIME.md). |
 | `LookAheadError` | Raised when a read would use information not yet known. |
 | `Catalog` | Named sources; `truncated(t)` and `with_future_rows(t, rng)` give the views used by the look-ahead tests. |
 | `register_source` | Registers a source factory under `"<kind>.<name>"` (plugins can also use the `quant_lab.sources` entry point group). Built in: `files.documents`, `files.series`, `files.events`, `files.vectors`. |

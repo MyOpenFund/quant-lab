@@ -41,6 +41,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
+from itertools import pairwise
 from typing import Any, Literal
 
 import numpy as np
@@ -447,6 +448,9 @@ def _factor_rows(prepared: PreparedRun):
     known: list[datetime | None] = []  # a mark's known_at, None for other factors
     firsts: dict[str, tuple[date, datetime]] = {}  # the first marks (no growth): session and known_at
     deltas: list[tuple[int, SegmentDelta]] = []
+    lives: dict[
+        str, list[tuple[date, datetime, int]]
+    ] = {}  # each first mark: session, known_at, factor rows before
     for items in (*prepared.intervals, prepared.final):
         for it in items:
             t = type(it)
@@ -489,9 +493,10 @@ def _factor_rows(prepared: PreparedRun):
                 fac.append(math.nan)  # resolved below
                 prev.append(_NO_PREV)
                 known.append(None)
-            elif t is FirstMark:
-                firsts.setdefault(it.entity, (it.session, it.known_at))
-    return ents, place, eff, fac, prev, known, firsts, deltas
+            elif t is FirstMark:  # the latest one: a reused id restarts the name (see ``_booked``)
+                firsts[it.entity] = (it.session, it.known_at)
+                lives.setdefault(it.entity, []).append((it.session, it.known_at, len(fac)))
+    return ents, place, eff, fac, prev, known, firsts, deltas, lives
 
 
 def _resolve_deltas(ents, eff, fac, deltas) -> None:
@@ -523,6 +528,8 @@ class _Booked:
     delisted: (
         np.ndarray
     )  # per name, the close at which the policy delists it for good (day; _NO_PREV when not)
+    # per name code, the earlier lives of a reused id: (exit close day or _NO_PREV, the next life's first mark day)
+    restarts: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def _final_delistings(last_print, last_known, sessions, sheet: StrategySheet, cal: TradingCalendar):
@@ -552,7 +559,7 @@ def _final_delistings(last_print, last_known, sessions, sheet: StrategySheet, ca
 
 def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
     sessions = list(real.equity["session"]) if real.equity is not None else []
-    ents, place, eff, fac, prev, known, firsts, deltas = _factor_rows(real.prepared)
+    ents, place, eff, fac, prev, known, firsts, deltas, lives = _factor_rows(real.prepared)
     _resolve_deltas(ents, eff, fac, deltas)
     names = sorted(set(ents) | set(firsts))
     col = {e: j for j, e in enumerate(names)}
@@ -579,9 +586,23 @@ def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
         rev = rows[::-1]
         codes, at = np.unique(ci[rev], return_index=True)
         for c, r in zip(codes.tolist(), rev[at].tolist(), strict=True):
-            last[c], last_known[c] = _day(place[r]), known[r].timestamp()
-    delisted = _final_delistings(last, last_known, sessions, _run_sheet(real), calendar)
-    return _Booked(sessions, names, out, pv, last, delisted)
+            if (
+                r >= lives.get(names[c], [(None, None, 0)])[-1][2]
+            ):  # a mark of the last life (a restart's first mark stands otherwise)
+                last[c], last_known[c] = _day(place[r]), known[r].timestamp()
+    sheet = _run_sheet(real)
+    delisted = _final_delistings(last, last_known, sessions, sheet, calendar)
+    # a reused id: each life but the last ends in its own exit, at the close where its last mark goes stale
+    restarts: dict[int, list[tuple[int, int]]] = {}
+    for e, firsts_e in lives.items():
+        for (s0, k0, _), (s1, _, n1) in pairwise(firsts_e):
+            mine = [r for r in rows.tolist() if r < n1 and ents[r] == e]
+            lp, lk = (
+                (_day(place[mine[-1]]), known[mine[-1]].timestamp()) if mine else (_day(s0), k0.timestamp())
+            )
+            x = _final_delistings(np.array([lp]), np.array([lk]), sessions, sheet, calendar)[0]
+            restarts.setdefault(col[e], []).append((int(x), _day(s1)))
+    return _Booked(sessions, names, out, pv, last, delisted, restarts)
 
 
 def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
@@ -651,6 +672,17 @@ def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
         out[k, after[k]] = np.nan
         partial[k] = (bk.last_print < end) & (bk.delisted == _NO_PREV)
         out[k, partial[k]] = np.nan
+        for (
+            j,
+            lives_j,
+        ) in bk.restarts.items():  # an earlier life: its exit, then NaN up to the next first mark
+            for x, first in lives_j:
+                if x != _NO_PREV and start < x <= end:
+                    out[k, j] = base[j] * xr - 1.0 if seen[j] else xr - 1.0
+                    dl[k, j], partial[k, j] = True, False
+                elif x != _NO_PREV and x <= start < first:
+                    out[k, j] = np.nan
+                    after[k, j] = True
     return _Windows(out, bk.names, spans, dl, partial, after)
 
 

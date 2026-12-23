@@ -1079,10 +1079,12 @@ def test_non_finite_steps_and_other_invalid_values_have_their_codes(messy):
 
 
 def test_a_first_mark_sets_the_mark_age():
-    """A's only print is its first one, known at the decision instant: the mark age is 0, not unknown."""
+    """A's only print is its first one, known at the decision instant: the mark age is 0, not unknown (the
+    price-stop refusal, which a one-print file meets, is off)."""
     w = World(("A",), start=DAYS[0], end=DAYS[-1])
     w.price("A", DAYS[0], 100.0)
-    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    off = {"static": {"entities": ["A"]}, "delisting": {"prices_stop_share": None}}
+    lines = run_backtest(_const_sheet(w, universe=off), w.catalog()).journal
     assert lines[0].t_d == close_at(DAYS[0]) and lines[0].mark_age_hours == 0.0
 
 

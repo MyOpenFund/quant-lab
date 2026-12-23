@@ -35,6 +35,9 @@ The rules, as the reference applies them:
   newer than the entity's mark, on or after the first tradable session of ``t_d``, and observed after ``t_d``;
   it fills at that price's ``known_at``. The price is the raw close (``price``), the level (``index``) or the
   synthetic level, 1 at the first mark times every growth since (``return``).
+- **Reused ids.** A price for a session at least ``universe.delisting.reuse_after_sessions`` sessions after the
+  mark (strictly between) is the first mark of a new instrument: no growth crosses the gap (unless the class sets
+  ``resume_beyond_bound: reverse``).
 - **Staleness.** At a session's close, an entity is stale when at least ``universe.delisting.stale_sessions``
   sessions lie strictly between its mark (the newest mark known at that close) and the session.
 """
@@ -87,6 +90,7 @@ class _Mark:
 class _Entity:
     kind: str
     basis: str
+    new_instrument: bool = True  # the class's resume_beyond_bound: a print after the reuse bound restarts
     rows: list[tuple] = field(default_factory=list)  # (known_at, rank, session, role, value, observed_at)
     marks: list[_Mark] = field(default_factory=list)
     known: list[datetime] = field(default_factory=list)  # the marks' known_at, for bisect
@@ -116,6 +120,7 @@ class ReferencePath:
             self.cutoff = time(hh, mm)
         self.lag = av.lag_sessions
         self.stale_sessions = sheet.universe.delisting.stale_sessions
+        self.reuse_after_sessions = sheet.universe.delisting.reuse_after_sessions
         self.entities: dict[str, _Entity] = {}
         self._session_ok: dict[date, bool] = {}
         self._closes: dict[date, datetime] = {}
@@ -182,7 +187,9 @@ class ReferencePath:
         for e, d, v, k, o in rows:
             ent = self.entities.get(e)
             if ent is None:
-                ent = self.entities[e] = _Entity(spec.kind, getattr(spec, "dividend_basis", "post_split"))
+                ent = self.entities[e] = _Entity(spec.kind, getattr(spec, "dividend_basis", "post_split"),
+                                                     getattr(spec, "resume_beyond_bound", "new_instrument")
+                                                     == "new_instrument")  # fmt: skip
             ent.rows.append((k, rank, d, role, v, o))
 
     @staticmethod
@@ -238,6 +245,15 @@ class ReferencePath:
                 mark = d
                 continue
             if d <= mark:
+                continue
+            if (
+                ent.new_instrument
+                and self.calendar.sessions_strictly_between(mark, d) >= self.reuse_after_sessions
+            ):
+                # a print after the reuse bound: the id names a new instrument, its first mark (no growth)
+                level = 1.0
+                ent.marks.append(_Mark(d, k, o, None, v if ent.kind != "return" else 1.0))
+                mark = d
                 continue
             g = self._growth(ent, mark, d, values, actions, ex_dates)
             if ent.kind == "price":

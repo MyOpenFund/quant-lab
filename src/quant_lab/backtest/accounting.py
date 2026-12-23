@@ -262,6 +262,10 @@ class Ledger:
         self._late_spans: dict[str, list[list]] = defaultdict(
             list
         )  # [b, c, counted] of late actions grown b to c
+        # names whose id came back as a new instrument, in booking order: (entity, session, the reversal the gap's
+        # growth would have booked as a share of the equity then, or None when the name was not held)
+        self.resumed_as_new: list[tuple[str, date, float | None]] = []
+        self.reversed_share = 0.0  # the reversals booked back, each as a share of the equity then
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
         self.counters: dict[str, int] = defaultdict(int)
@@ -424,6 +428,20 @@ class Ledger:
             i = self._code.get(ev.entity)
             if i is None:
                 i = self._new_entity(ev.entity)
+            else:  # a reused id: a new instrument; a delisted holding's exit stands, no reversal
+                if self._V[i] != 0.0:
+                    raise QuantLabError(
+                        "reuse_while_held",
+                        f"{ev.entity!r} restarts as a new instrument while it holds a value",
+                    )
+                exit_ = self._provisional.pop(ev.entity, None)
+                share = None
+                if exit_ is not None:
+                    v_exit, xr = exit_
+                    eq = self.equity
+                    r = ev.across if ev.across is not None else 1.0 + xr
+                    share = v_exit * (r - (1.0 + xr)) / eq if eq > 0 else 0.0
+                self.resumed_as_new.append((ev.entity, ev.session, share))
             self._L[i] = 1.0
             self._mark[i] = ev.session
             self._mark_day[i] = np.datetime64(ev.session, "D")
@@ -512,6 +530,9 @@ class Ledger:
             rec = self._exits[e][-1]
             rec[4], rec[5] = s, v_exit * r
             amount = v_exit * r - v_exit * (1.0 + xr)
+            eq = self.equity
+            self.reversed_share += amount / eq if eq > 0 else 0.0
+            self.counters["reversals"] += 1
             self.cash += amount
             self._leg("reversals", amount)
             self._pnl(amount, s)

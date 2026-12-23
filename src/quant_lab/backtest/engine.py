@@ -68,7 +68,15 @@ from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
 from quant_lab.backtest.schedule import availability_rule, decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
-from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
+from quant_lab.backtest.universe import (
+    DelistingPolicy,
+    StopWindow,
+    UniverseRule,
+    class_share,
+    members_hash,
+    pre_run_checks,
+    prices_stop_check,
+)
 from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
@@ -82,6 +90,10 @@ __all__ = ["DECISION_STREAM", "DRYRUN_STREAM", "DUST_UNITS", "INJECTION_STREAM",
 # dust of about 1e-17 units, which is no trade].
 DUST_UNITS = 1e-15
 NEVER_PRICED_SHOWN = 5
+# A single booked growth beyond this factor (up or down) with no split in its segment is disclosed
+# (implausible_growth) [OURS: a x5 move between two prints is rare for a listed share and typical of another
+# company's price under a reused id]
+IMPLAUSIBLE_GROWTH = 5.0
 """How many names the ``never_priced`` disclosure lists (the first, sorted)."""
 
 DECISION_STREAM = 0
@@ -330,6 +342,25 @@ def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
         sid = getattr(c, "close", None) or getattr(c, "level", None) or getattr(c, "returns", None)
         prices.add((c.source, sid))
     return frozenset(system), frozenset(prices)
+
+
+def _unexplained(flagged, book, catalog, root_at) -> list[tuple[str, date, date, float]]:
+    """The flagged growths with no split of their entity dated in their segment ``(prev, session]`` (rows known at
+    the run's root; a fresh view, so the run's access log is not touched)."""
+    if not flagged:
+        return []
+    view = PointInTimeView(catalog, root_at)
+    out = []
+    for e, prev, s, g in flagged:
+        spec = book.classes.get(book.class_of(e) or "")
+        sid = getattr(spec, "splits", None)
+        if sid:
+            df = view.series(spec.source, sid).df
+            df = df[(df["entity"] == e).to_numpy(dtype=bool)]
+            if any(prev < d <= s and v != 1.0 for d, v in zip(df["valid_date"], df["value"], strict=True)):
+                continue
+        out.append((e, prev, s, g))
+    return out
 
 
 def _rate_reader(sheet, root):
@@ -603,6 +634,11 @@ def _run(
     else:
         booking_read(book.check_inputs, root)
         rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
+        # refused before the search ledger's start entry: data that cannot make a run (no trial recorded)
+        err, notes = booking_read(pre_run_checks, root, book, sheet)
+        if err is not None:
+            raise err
+        book.disclosures.extend(notes)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
     avail = availability_rule(sheet)
@@ -636,6 +672,9 @@ def _run(
     stream_out: list[tuple] = []
     universes: list[tuple[str, ...]] = []
     newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
+    live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
+    flagged: list[tuple[str, date, date, float]] = []  # growths beyond IMPLAUSIBLE_GROWTH, split or not
+    stop_window = StopWindow(policy.stale_sessions)
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
@@ -673,6 +712,12 @@ def _run(
             kind = type(it)
             if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
                 newest_mark[0] = it.known[-1]  # one instant per batch
+                far = np.flatnonzero(
+                    (it.growth > IMPLAUSIBLE_GROWTH) | (it.growth < 1.0 / IMPLAUSIBLE_GROWTH)
+                )
+                for j in far.tolist():
+                    ev_ = it.event(j)
+                    flagged.append((ev_.entity, ev_.prev_session, ev_.session, float(ev_.growth)))
                 ledger.apply_marks(it)
                 if on_marks is not None:
                     interval_trades.extend(on_marks(it, ledger))
@@ -700,7 +745,21 @@ def _run(
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
                 cash_returns.append(per_year * days / 365.0)
             elif kind is CloseEnd:
-                stale = policy.stale_mask(cal, ledger.mark_days(), it.session)
+                marks = ledger.mark_days()
+                stale = policy.stale_mask(cal, marks, it.session)
+                live = ~np.isnat(marks) & ~ledger.delisted_mask()
+                prev = live_prev[0]
+                if prev is None:  # the period's first close: live at the session before it (by session index)
+                    days_ = cal.session_days()
+                    k_ = int(np.searchsorted(days_, np.datetime64(it.session, "D")))
+                    before = days_[k_ - 1].astype(date) if k_ else it.session
+                    prev = live & ~policy.stale_mask(cal, marks, before)
+                start, hit = stop_window.step(prev, live & ~stale, stale)
+                err = prices_stop_check(start, hit, lambda: [book.class_of(e) for e in ledger.entities],
+                                        lambda c: class_share(book, c, sheet), it.session, marks)  # fmt: skip
+                if err is not None:
+                    raise err
+                live_prev[0] = live & ~stale
                 if stale.any():
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
@@ -720,7 +779,15 @@ def _run(
                 ledger.apply(it)
                 if kind is NewMark or kind is FirstMark:
                     newest_mark[0] = it.known_at
+                if kind is FirstMark and it.across is not None and it.entity in executor.pending():
+                    # a reused id: an order still pending on the old instrument never fills on the new one (the
+                    # stale check cancels it first, as reuse_after_sessions exceeds stale_sessions; kept as a guard)
+                    queue = executor.pending()[it.entity]
+                    if executor.cancel(it.entity, "stale", it.known_at):
+                        interval_cancels.extend((it.entity, "stale", it.known_at, o.decision) for o in queue)
                 if kind is NewMark:
+                    if not 1.0 / IMPLAUSIBLE_GROWTH <= it.growth <= IMPLAUSIBLE_GROWTH:
+                        flagged.append((it.entity, it.prev_session, it.session, float(it.growth)))
                     fill(it)
                     record(it.entity, it.session)
                 elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
@@ -962,6 +1029,7 @@ def _run(
                                "although their session had closed before the next decision (its price was not "
                                "known yet, or the name did not trade; execution.unfilled: cancel)",
                                n_closed))  # fmt: skip
+    implausible = _unexplained(flagged, book, catalog, root_at)
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
@@ -979,6 +1047,34 @@ def _run(
                                f"{REPRICING_LARGE_SHARE:.0%} of the equity: the decisions between the fill and the "
                                "correction sized on the uncorrected equity, and the interest or financing on the "
                                "phantom cash is not undone", counters["repricing_large"]))  # fmt: skip
+    if ledger.resumed_as_new:
+        held = [(e, d, x) for e, d, x in ledger.resumed_as_new if x is not None]
+        names = sorted({e for e, _, _ in ledger.resumed_as_new})
+        detail = "; ".join(
+            f"{e} {d} held, not booked back {x:+.2%} of equity" for e, d, x in held[:NEVER_PRICED_SHOWN]
+        )
+        disc.append(Disclosure(
+            "prices_resumed_as_new", f"{len(ledger.resumed_as_new)} name(s) printed again after at least "
+            f"{sheet.universe.delisting.reuse_after_sessions} sessions without a price and were booked as new "
+            f"instruments (a reused id; ids must be permanent, or set resume_beyond_bound: reverse on the class): "
+            f"{', '.join(names[:NEVER_PRICED_SHOWN])}; {len(held)} held when delisted"
+            + (f" ({detail})" if held else ""),
+            len(ledger.resumed_as_new)))  # fmt: skip
+    if counters.get("late_after_reuse"):
+        disc.append(Disclosure(
+            "late_after_reuse", f"{counters['late_after_reuse']} row(s) of a name's life before it resumed as new "
+            "arrived after the resumption (a vendor repairing the hole?) and were not booked",
+            counters["late_after_reuse"]))  # fmt: skip
+    if implausible:
+        first = "; ".join(f"{e} {s_} x{g:.3g}" for e, _, s_, g in implausible[:NEVER_PRICED_SHOWN])
+        disc.append(Disclosure(
+            "implausible_growth", f"{len(implausible)} booked growth(s) beyond x{IMPLAUSIBLE_GROWTH:g} or "
+            f"/{IMPLAUSIBLE_GROWTH:g} with no split in their segment (a reused id, a missing split, a bad "
+            f"print?): {first}", len(implausible)))  # fmt: skip
+    if counters.get("reversals"):
+        disc.append(Disclosure(
+            "delisting_reversed", f"{counters['reversals']} delisting(s) reversed: prices resumed within "
+            f"reuse_after_sessions, {ledger.reversed_share:.2%} of equity booked back", counters["reversals"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
     if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design

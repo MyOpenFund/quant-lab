@@ -33,16 +33,17 @@ from quant_lab.errors import QuantLabError
 
 # The sheet hashes of the fixtures, recomputed when the schedule, execution, delisting, search and instrument
 # blocks gained their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
-# ledger_family_ratio, dated_after_known) and model params became hashed as the model validates them (a defaulted
-# field enters every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
+# ledger_family_ratio, the classes' resume_beyond_bound and prices_stop_share) and model params became hashed as
+# the model validates them (a defaulted field enters every sheet hash once). A description or an example never
+# enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "5f8a28b6825f6551ec844169b526197086aed0bb49eabd8c4346ff6da0125082",
-    "text": "ec6d1a53d8eae5f2891778b3bbaca0a19ea9b5cbf5af26c7bb855f454d8cb0d0",
-    "alpha": "02668a77532b657fa9fa20a862c9d0ca313b8482514f4555d41f8d9f943110ef",
-    "less": "f6b0c9753ebcbb2ff418c65ccca59414f7a4c08cfb877bbbdab2989e3c4e846a",
-    "one_entity": "a14e833d00a760fe19bc9b6807f3328ad085ea4c34766e9ca05e001d69319b3d",
-    "active": "79b3b5eb74851974d581358f220dcf903823327b385a54f55bb048a66615a67c",
-    "no_hypothesis": "4328fe80708dcaf990fae6eb3a66bd91b254ee4783849108bd74dcca11ea244f",
+    "price": "bd68e94e0e69ebf32d02366de6d19a954edf61348748d6b49b76a608a976c60b",
+    "text": "d0b7e6f73840c16efac5a011f1616a034d487c9f66f42519c46e5a611a9dd4c8",
+    "alpha": "b1e1ee1f4fac784e7aa6c2d0a8abf05fb9cb8d83c1526a07ba041f043c707db3",
+    "less": "fde7ad7b586ffdd5c3b0ab471a5687a570798f7d5db38fdccd935b40e1d11623",
+    "one_entity": "f7aad874f23672f2f09a6ac261a2fd6f3d297d3c6b5289fb0d484a8de2bd2617",
+    "active": "c42cbcc08217adbf8679f1106c6bd49f12f350e3f76105c21b1d92028200a07a",
+    "no_hypothesis": "abe26496465d683e589bb13882191523fc11dd3ce1083f1264987d564d8c0ed2",
 }
 
 
