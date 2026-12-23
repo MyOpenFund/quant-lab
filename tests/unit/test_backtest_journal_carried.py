@@ -271,3 +271,251 @@ def test_a_carried_order_cancelled_stale_at_an_early_decision_checks_with_data(t
     assert check_journal(out).ok, failures(check_journal(out))
     c = check_journal(out, sheet_path=path, with_data=True)
     assert c.ok, failures(c)
+
+
+# --- netted fills: a carried and a new order filling on one print ---------------------------------------------
+
+from pydantic import BaseModel as _BaseModel
+
+from backtest_world import World
+from quant_lab.backtest.models import ModelInfo, Prediction, model
+
+SCRIPT: dict[date, dict[str, float]] = {}
+
+
+class _NoParams(_BaseModel):
+    pass
+
+
+@model
+class _Scripted:
+    """The scores of ``SCRIPT`` for the decision's session (its UTC date), else every name at 1."""
+
+    info = ModelInfo("test_scripted_scores", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return ""
+
+    def predict(self, ctx):
+        return Prediction(SCRIPT.get(ctx.at.date(), {e: 1.0 for e in ctx.universe}))
+
+
+def halt_world(second: dict[str, float]) -> tuple[World, dict]:
+    """A and B on XNYS, closes known a minute late; A does not print on 2024-03-06, so the 2024-03-05 order on
+    A is carried at the 2024-03-06 decision and fills with that decision's order on A's 2024-03-07 print. The
+    first decision holds both names, the 2024-03-06 decision scores ``second``."""
+    days = CAL.sessions_in_range(date(2024, 3, 1), date(2024, 3, 12))
+    w = World(("A", "B"), start=days[1], end=days[-1])
+    for i, d in enumerate(days):
+        c = CAL.close_utc(d)
+        for e, g in (("A", 0.99), ("B", 1.01)):  # A falls: each day buys a little more A
+            if e == "A" and d == date(2024, 3, 6):
+                continue
+            w.price(e, d, 100.0 * g**i, known=c if i == 0 else c + timedelta(minutes=1), observed=c)
+    SCRIPT.clear()
+    SCRIPT[date(2024, 3, 6)] = second
+    over = {
+        "signal": {"model": {"name": "test_scripted_scores", "version": "1", "params": {}}},
+        "kinds": {
+            "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 10.0}
+        },
+        "universe": {"static": {"entities": ["A", "B"]}, "min_size": 1},
+    }
+    return w, over
+
+
+NETTED = {"same_sign": {"A": 1.0}, "opposite_sign": {"B": 1.0}}
+
+
+def netted(res, entity="A", session=date(2024, 3, 7)):
+    return [t for x in res.journal for t in x.trades if t.entity == entity and t.session == session]
+
+
+@pytest.mark.parametrize("kind", list(NETTED))
+def test_a_carried_and_a_new_order_on_one_print_check(tmp_path, kind):
+    w, over = halt_world(NETTED[kind])
+    res, out, path = run_dir(w, tmp_path, **over)
+    g = netted(res)
+    assert len(g) == 2 and len({t.decision for t in g}) == 2
+    assert (
+        (g[0].units > 0) == (g[1].units > 0) if kind == "same_sign" else (g[0].units > 0) != (g[1].units > 0)
+    )
+    assert check_journal(out).ok, failures(check_journal(out))
+    c = check_journal(out, sheet_path=path, with_data=True)
+    assert c.ok, failures(c)
+
+
+@pytest.mark.parametrize(
+    "forge, caught",
+    [("cost_onto_one", "fills_after_decisions"), ("value_between", "fills_after_decisions")],
+)
+def test_a_forged_split_of_a_netted_fill_is_caught(tmp_path, forge, caught):
+    w, over = halt_world(NETTED["opposite_sign"])
+    res, _, _ = run_dir(w, tmp_path, **over)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    i = next(k for k, x in enumerate(lines) if len(netted_in(x)) == 2)
+    a, b = netted_in(lines[i])
+    if forge == "cost_onto_one":
+        a.cost, b.cost = a.cost + b.cost, 0.0
+    else:
+        a.value, b.value = a.value + 0.5, b.value - 0.5
+    assert not check_journal_lines(rehash(lines)).checks[caught].ok
+
+
+def netted_in(x, entity="A", session=date(2024, 3, 7)):
+    return [t for t in x.trades if t.entity == entity and t.session == session]
+
+
+def test_a_netted_cost_is_the_net_value_times_cost_bp_with_data(tmp_path):
+    w, over = halt_world(NETTED["opposite_sign"])
+
+    def forge(lines):
+        lines = [x.model_copy(deep=True) for x in lines]
+        i = next(k for k, x in enumerate(lines) if len(netted_in(x)) == 2)
+        a, b = netted_in(lines[i])
+        scale = 2.0  # both costs doubled alike, the costs leg and cash with them: only the data can tell
+        extra = (a.cost + b.cost) * (scale - 1.0)
+        a.cost, b.cost = a.cost * scale, b.cost * scale
+        legs = dict(lines[i].cash.legs)
+        legs["costs"] -= extra
+        lines[i].cash.legs = legs
+        lines[i].cash.end -= extra
+        lines[i].equity_end -= extra
+        for x in lines[i + 1 :]:
+            x.cash.start -= extra
+            x.cash.end -= extra
+            x.equity_at_decision -= extra
+            x.equity_end -= extra
+        return rehash(lines)
+
+    _, out, path = run_dir(w, tmp_path, lines=forge, **over)
+    c = check_journal(out, sheet_path=path, with_data=True)
+    assert "cost" in c.checks["fills_rederived"].detail
+
+
+def test_traded_value_is_the_net_of_a_netted_fill(tmp_path):
+    from quant_lab.backtest.costs import session_cost_terms
+
+    w, over = halt_world(NETTED["opposite_sign"])
+    res, _, _ = run_dir(w, tmp_path, **over)
+    _, traded = session_cost_terms(res)
+    prev = [1.0, *res.equity["attribution"].to_numpy()[:-1]]
+    sessions = list(res.equity["session"])
+    k = sessions.index(date(2024, 3, 7))
+    day = [t for x in res.journal for t in x.trades if t.session == date(2024, 3, 7)]
+    want = abs(sum(t.value for t in day if t.entity == "A")) + abs(
+        sum(t.value for t in day if t.entity == "B")
+    )
+    assert traded[k] * prev[k] == pytest.approx(want, rel=1e-12)
+
+
+# --- carried lines that do not hold -----------------------------------------------------------------------------
+
+
+def fix_turnover(x):
+    from quant_lab.backtest.journal import _exposure_and_turnover
+
+    eq0 = x.equity_at_decision
+    held = {e: (p.start / eq0 if eq0 else 0.0) for e, p in x.positions.items()}
+    for c in x.carried if eq0 > 0 else ():
+        held[c.entity] = held.get(c.entity, 0.0) + c.value / eq0
+    g, n, t = _exposure_and_turnover(None if x.target is None else x.target.weights, held)
+    x.exposure = x.exposure.model_copy(update={"gross": g, "net": n})
+    x.turnover = t
+
+
+def lives(lines):
+    out: dict[tuple, list[int]] = {}
+    for i, x in enumerate(lines):
+        for c in x.carried:
+            out.setdefault((c.entity, c.decision), []).append(i)
+    return out
+
+
+def _forged(lines, how):
+    lines = [x.model_copy(deep=True) for x in lines]
+    life = lives(lines)
+    key, ls = next((k, v) for k, v in life.items() if how not in ("drop_first", "units_early") or len(v) > 1)
+
+    def line_of(i):
+        return next(c for c in lines[i].carried if (c.entity, c.decision) == key)
+
+    i0, i1 = ls[0], ls[-1]
+    if how == "value_x3":
+        line_of(i1).value *= 3.0
+        fix_turnover(lines[i1])
+    elif how == "duplicate":
+        lines[i0].carried.append(line_of(i0).model_copy())
+        fix_turnover(lines[i0])
+    elif how == "drop_first":
+        lines[i0].carried.remove(line_of(i0))
+        fix_turnover(lines[i0])
+    elif how == "units_early":
+        c = line_of(i0)
+        c.units *= 2.0
+        c.value *= 2.0
+        fix_turnover(lines[i0])
+    elif how == "units_with_trade":
+        line_of(i1).units *= 2.0
+        for t in lines[i1].trades:
+            if (t.entity, t.decision) == key:
+                t.units *= 2.0
+    elif how == "drop_with_cancel":
+        for i in ls:
+            lines[i].carried.remove(line_of(i))
+            fix_turnover(lines[i])
+        for x in lines:
+            x.cancelled = [c for c in x.cancelled if (c.entity, c.decision) != key]
+            x.trades = [t for t in x.trades if (t.entity, t.decision) != key]
+    return rehash(lines)
+
+
+@pytest.mark.parametrize("how", ["value_x3", "duplicate", "drop_first", "units_early", "units_with_trade",
+                                 "drop_with_cancel"])  # fmt: skip
+def test_a_forged_carried_line_is_caught_without_data(tmp_path, how):
+    w = delayed_world(minutes=24 * 60 + 1, end=date(2024, 2, 29), stop={"C": date(2024, 2, 9)})
+    res, _, _ = run_dir(w, tmp_path)
+    c = check_journal_lines(_forged(res.journal, how))
+    assert not c.checks["fills_after_decisions"].ok, how
+
+
+def test_a_cancellation_naming_an_earlier_decision_needs_a_carried_line(tmp_path):
+    res, _, _ = run_dir(short_world(1), tmp_path)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    i = next(k for k, x in enumerate(lines) if k >= 2 and any(c.decision == k for c in x.cancelled))
+    c = next(c for c in lines[i].cancelled if c.decision == i)
+    c.decision = i - 2
+    d = check_journal_lines(rehash(lines)).checks["fills_after_decisions"].detail
+    assert "without a carried line" in d
+
+
+def test_a_carried_line_whose_fill_was_known_is_caught_with_data(tmp_path):
+    """A phantom: an order filled in its own interval also listed as carried at the next decision."""
+    from quant_lab.backtest.journal import CarriedLine
+
+    def forge(lines):
+        lines = [x.model_copy(deep=True) for x in lines]
+        j = next(k for k, x in enumerate(lines[:-2]) if any(t.decision == k for t in x.trades))
+        t = next(t for t in lines[j].trades if t.decision == j)
+        lines[j].trades.remove(t)  # moved to the next line, through a carried line
+        lines[j + 1].trades.insert(0, t)
+        lines[j + 1].carried.append(CarriedLine(entity=t.entity, decision=j, units=t.units, first_session=t.session,
+                                                value=t.value))  # fmt: skip
+        return rehash(lines)
+
+    _, out, path = run_dir(short_world(0), tmp_path, lines=forge)
+    d = check_journal(out, sheet_path=path, with_data=True).checks["fills_rederived"].detail
+    assert d
+
+
+def test_orders_carried_counts_no_order_cancelled_stale_at_its_carrying_decision(tmp_path):
+    w = delayed_world(minutes=1, names=("A", "B"), end=date(2024, 3, 28))
+    gap = set(CAL.sessions_in_range(date(2024, 2, 6), date(2024, 2, 12)))
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] in gap)]
+    res, _, _ = run_dir(w, tmp_path, schedule={"daily": True, "time": "10:00"},
+                        execution={"availability": {"cutoff_local": "close"}})  # fmt: skip
+    distinct = {(c.entity, c.decision) for x in res.journal for c in x.carried}
+    assert res.counters["orders_carried"] == len(distinct)

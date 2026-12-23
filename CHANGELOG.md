@@ -409,34 +409,35 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `repricing_large` and `benchmark_fills_repriced` are disclosed.
 - **Orders replaced before their session.** A schedule whose orders mostly go to a session that closes after the
   next decision (an explicit 16:00 daily off XNYS, `lag_sessions: 1` daily) is refused, `[orders_cannot_fill]`,
-  before the ledger records it (`execution.ORDERS_REPLACED_REFUSE_SHARE`, 0.5); below the share the run discloses
-  `orders_replaced_before_session`. `validate` reports it at `schedule.time` and, with a catalog, warns
-  `fills_wait_for_publication` (`FILLS_WAIT_WARN_SHARE`, 0.1).
+  before the ledger records it: at least `execution.ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions and at
+  least `ORDERS_REPLACED_REFUSE_MIN` (5) of them. The refusal names its fixes (a lag of 0 first, `cutoff_local:
+  close` to trade the same session, the defaults, deciding less often); below it the run discloses
+  `orders_replaced_before_session` with the orders cancelled. `validate` reports it at `schedule.time` (at
+  `execution.availability.lag_sessions` for a lagged schedule) and, with a catalog, warns
+  `fills_wait_for_publication` (`FILLS_WAIT_WARN_SHARE`, 0.1) with a fix the sheet accepts.
 - **Carried orders** (`execution.unfilled: carry_closed`, the default). An order still unfilled at the next
-  decision whose session has closed (its price published late) is kept pending, and the next orders are sized net
-  of it (`w E / L - u_held - u_carried`, over the target's names, the held names and the names with a carried
-  order); `orders_carried` counts and discloses them. `cancel` cancels them as before
-  (`cancelled_after_session_closed`) and reproduces the `7beb545` booking. Turnover and exposure at a decision count
-  carried units as held at the last level; `PortfolioState.pending` shows them to a model. The executor protocol
-  gains `settle(at) -> (cancelled, carried)`; `DefaultExecutor` and `get_executor` take the required
-  keywords `calendar` and `unfilled`; `DefaultExecutor.pending()` returns a list of orders per entity (oldest first),
-  `pending_units()` their sum, `on_mark` a list of trades (every pending order the rule allows, oldest first), and
-  `cancel` the number of orders it cancelled.
-- **The journal of carried orders.** Journal lines gain `carried` (omitted when empty: `{entity, decision, units,
-  first_session, value}`) and each cancellation its order's `decision` (omitted when unknown), so a journal
-  written before hashes as written. The check without data accepts a trade of an earlier decision through a
-  carried line of the same units only, trades of carried orders on a skipped decision, a filled order beside a
-  cancelled one of the same name, adds the carried values to the held weights of exposure and turnover, and
-  follows each carried order to its fill, the next carried line or its cancellation; with data, a carried
-  order's session had closed by the carrying decision and, under `carry_closed`, an `unfilled` cancellation's
-  had not.
-- **Carried orders, review fixes.** A carried order on a name stale at a decision taken before the close is
-  cancelled `stale` at the decision; several orders of one name filling on one mark book one trade of their net
-  units (one cost on the net value); `filled_after_first_session` counts and discloses a fill at a later session
-  than the order's first. `[orders_cannot_fill]` needs `ORDERS_REPLACED_REFUSE_MIN` (5) replaced decisions too,
-  names `cutoff_local: close` as the same-session fix (a lag of 0 first, at `execution.availability.lag_sessions`),
-  and `orders_replaced_before_session` counts the orders cancelled; `fills_wait_for_publication` names a fix an
-  explicit time accepts; the executor protocol requires `settle` and `on_mark` returns a list.
+  decision whose session has closed (its price published late, or the name did not trade) is kept pending, and
+  the next orders are sized net of it (`w E / L - u_held - u_carried`, over the target's names, the held names and
+  the names with a carried order); `orders_carried` counts and discloses them. `cancel` cancels them as before
+  (`cancelled_after_session_closed`) and reproduces the `7beb545` booking. A carried order on a name stale at a
+  decision taken before the close is cancelled `stale` at the decision. Several orders of one name filling on one
+  print book one trade of their net units, one cost on the net value (each order keeps its record, the cost split
+  by `|units|`); `filled_after_first_session` discloses a fill at a session after the order's first. Turnover and
+  exposure at a decision count carried units as held at the last level (none at an equity at or below zero);
+  `PortfolioState.pending` shows them to a model. The executor protocol is `settle(at) -> (cancelled, carried)`,
+  `place`, `on_mark` (a list of trades), `cancel` (a count) and `pending()` (a list of orders per entity, oldest
+  first); `DefaultExecutor` and `get_executor` take the required keywords `calendar` and `unfilled`.
+- **The journal of carried and netted orders.** Journal lines gain `carried` (omitted when empty: `{entity,
+  decision, units, first_session, value}`) and each cancellation its order's `decision` (omitted when unknown), so
+  a journal written before hashes as written. Without data, each order is followed from its decision to its one
+  fill or cancellation (carried once per line at every decision between, constant units and first session; a
+  carried trade is its carried value grown to the fill; a cancellation of an earlier decision's order has its
+  carried line); a decision without a target holds trades of carried orders only; a moved target name has an order
+  (`journal.ORDER_WEIGHT_TOL`); exposure and turnover add the carried values; a name's fills on one print tie to
+  one trade step at their net value, share one level and split the cost by `|units|`. With data: a carried
+  order's session had closed by the carrying decision and its fill was not known then; under `carry_closed` an
+  `unfilled` cancellation's session had not closed; a netted cost is the net value at the class's `cost_bp`.
+  `costs.session_cost_terms` counts a netted fill at its net value as traded.
 - **A price file that stops, sparse prints.** A share of at least `prices_stop_share` of a class's live names going
   stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
   ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
@@ -456,6 +457,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `FirstMark.across` carries the growth a restart did not book, disclosed as the amount not booked back;
   `late_after_reuse` and `implausible_growth` (`universe.delisting.implausible_growth`, 5) are disclosed;
   `next_period_returns` ends each earlier life in its exit (NaN up to the next first mark).
+
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
