@@ -1,6 +1,8 @@
 """The backtest report (``quant_lab.report.backtest``): reading a run directory, the curves, the sections and the
 renderers, on real run directories written by small synthetic runs and on adversarial copies of them."""
 
+import copy
+import dataclasses
 import hashlib
 import json
 import shutil
@@ -9,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from backtest_world import index_book_world, levered_crash_world
 from quant_lab.backtest.engine import RunOptions, run_backtest
@@ -260,3 +264,248 @@ def test_an_unreadable_status_is_bad_status(costly, tmp_path):
     with pytest.raises(QuantLabError) as e:
         rb._load_run_dir(d)
     assert e.value.code == "bad_status"
+
+
+# --- T3: sections ----------------------------------------------------------------------------------------
+
+
+def _text(blocks) -> str:
+    return rb.to_markdown(blocks)
+
+
+def _report(d) -> tuple[str, dict]:
+    blocks, missing = rb._build_report(rb._load_run_dir(d))
+    return _text(blocks), missing
+
+
+def _variant(d: Path, tmp_path: Path, fn) -> Path:
+    v = _copy(d, tmp_path)
+    _edit_result(v, fn)
+    return v
+
+
+def test_the_decision_in_plain_words_on_the_dsr_route(costly):
+    md, missing = _report(costly[0])
+    r = json.loads((costly[0] / "result.json").read_text())
+    dec, main = r["decision"], r["nulls"]["main"]
+    assert dec["correction"] == "dsr" and r["search"]["dsr"]["label"] == "psr"
+    assert dec["rule"] in md
+    assert "1 − the probabilistic Sharpe ratio" in md
+    assert rb.fmt_num(dec["analytic_p_corrected"]) in md and rb.fmt_num(dec["null_p"]) in md
+    assert "compared on gross returns (before costs)" in md
+    assert f"net p {rb.fmt_num(main['p_net'])}" in md
+    assert "no verdict: exploratory" in md
+    assert "as stored at the run" in md and "backtest show" in md
+    section = md[md.index("## The decision") : md.index("## Equity curves")]
+    for word in ("below 0.05", "passes", "fails", "rejected"):  # the engine withholds the verdict
+        assert word not in section
+    assert missing == {}
+
+
+def test_the_sidak_route_counts_variants_on_the_net_leg(long_book):
+    md, _ = _report(long_book[0])
+    r = json.loads((long_book[0] / "result.json").read_text())
+    assert r["decision"]["correction"] == "sidak" and r["decision"]["analytic_leg"] == "net_leg"
+    assert f"Šidák over {r['net_leg']['n_trials']} variant" in md
+    assert "judged against the matched book" in md
+    assert "the net leg judges" in md.lower() and "net_leg_identical_to_baseline" in md
+
+
+def test_the_sidak_route_on_the_registered_leg_names_n_eff(costly, tmp_path):
+    def sidak(r):
+        r["decision"]["correction"] = "sidak"
+        r["search"]["dsr"]["n_eff"] = 3.25
+
+    md, _ = _report(_variant(costly[0], tmp_path, sidak))
+    assert "Šidák over N_eff 3.25" in md
+    assert "an indication" in md  # the DSR printed beside it (2b-4)
+
+
+def test_unknown_codes_are_printed_as_codes(costly, tmp_path):
+    def odd(r):
+        r["decision"]["correction"] = "holm"
+        r["decision"]["attainable"] = False
+        r["decision"]["degraded_reasons"] = ["bankrupt", "brand_new_reason"]
+        r["nulls"]["block_bootstrap"] = {"kind": "block", "status": "done", "p": 0.25, "compared_on": "gross"}
+
+    md, _ = _report(_variant(costly[0], tmp_path, odd))
+    assert "holm" in md and "brand_new_reason" in md and "block_bootstrap" in md
+    assert rb.REASON_TEXT["bankrupt"] in md
+
+
+@pytest.mark.parametrize(
+    ("net_leg", "analytic_leg", "phrase"),
+    [
+        ({"gap": -3.0, "threshold": 0.2, "against": "cash", "judged": None}, "registered", "does not judge"),
+        ({"gap": 12.0, "threshold": 0.2, "against": "equal_weight", "judged": None, "clamped": True}, "net_leg",
+         "cannot judge"),
+    ],
+)  # fmt: skip
+def test_the_net_leg_sentence_reads_stored_fields(costly, tmp_path, net_leg, analytic_leg, phrase):
+    def edit(r):
+        r["net_leg"].update(net_leg)
+        r["decision"]["analytic_leg"] = analytic_leg
+
+    md, _ = _report(_variant(costly[0], tmp_path, edit))
+    assert phrase in md.lower()
+
+
+def test_a_bankrupt_run_says_so(crash):
+    md, _ = _report(crash[0])
+    assert "bankrupt on 2024-02-14" in md and rb.REASON_TEXT["bankrupt"] in md
+    assert "stays above zero" in md
+
+
+def test_a_result_with_only_its_schema_renders(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    (d / "result.json").write_text(json.dumps({"schema": rb.RESULT_SCHEMA}))
+    md, missing = _report(d)
+    assert "not reported by this run" in md
+    assert {"decision", "plain", "costs", "net_leg", "comparisons"} <= set(missing)
+    assert missing.get("equity") == "equity_unbound" or "equity" not in missing  # no sha: the file is read
+
+
+def test_no_baseline_is_said(crash):
+    md, _ = _report(crash[0])
+    assert "no baseline reported" in md.lower()
+
+
+_LEAVES = st.one_of(st.none(), st.just("text"), st.just([1, 2]), st.just({"x": 1}), st.just(float("nan")))
+
+
+@settings(max_examples=50, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(data=st.data())
+def test_any_damaged_result_renders(costly, data):
+    base = json.loads((costly[0] / "result.json").read_text())
+    rd = rb._load_run_dir(costly[0])
+    r = copy.deepcopy(base)
+    paths = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                paths.append((*path, k))
+                walk(v, (*path, k))
+
+    walk(r, ())
+    for path in data.draw(st.lists(st.sampled_from(paths), max_size=25)):
+        node = r
+        for k in path[:-1]:
+            node = node.get(k) if isinstance(node, dict) else None
+        if isinstance(node, dict) and path[-1] in node and path[-1] != "schema":
+            if data.draw(st.booleans()):
+                del node[path[-1]]
+            else:
+                node[path[-1]] = data.draw(_LEAVES)
+    blocks, missing = rb._build_report(dataclasses.replace(rd, result=r))
+    assert isinstance(rb.to_markdown(blocks), str) and isinstance(rb.to_html(blocks, "t"), str)
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in missing.items())
+
+
+# --- T4: renderers ---------------------------------------------------------------------------------------
+
+
+def test_html_is_self_contained_and_escaped(costly, tmp_path):
+    d = _variant(costly[0], tmp_path, lambda r: r["sheet"].update(question="<b>x</b> https://example.org"))
+    page = rb.render_backtest_report(d, fmt="html")
+    for banned in ("<script", "src=", "href=", "<link"):
+        assert banned not in page
+    assert "&lt;b&gt;x&lt;/b&gt;" in page and "<b>x</b>" not in page
+    assert page.count("<polyline") == 3 and "prefers-color-scheme: dark" in page
+
+
+def test_without_a_journal_the_chart_has_two_lines(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    (d / "journal.jsonl").unlink()
+    page = rb.render_backtest_report(d, fmt="html")
+    assert page.count("<polyline") == 2 and "No gross curve: no journal.jsonl" in page
+
+
+@pytest.mark.parametrize("fmt", ["md", "html"])
+def test_a_bankrupt_run_marks_its_session_in_both_formats(crash, fmt):
+    text = rb.render_backtest_report(crash[0], fmt=fmt)
+    assert "bankrupt on 2024-02-14" in text.lower()
+    if fmt == "html":
+        assert "bankrupt 2024-02-14</text>" in text
+
+
+def test_markdown_tables_are_rectangular(costly):
+    md = rb.render_backtest_report(costly[0], fmt="md")
+    for block in md.split("\n\n"):
+        lines = [x for x in block.splitlines() if x.startswith("|")]
+        if lines:
+            widths = {x.replace("\\|", "").count("|") for x in lines}
+            assert len(widths) == 1, block
+
+
+def test_curve_points_take_each_years_last_session(costly):
+    c = rb._curves(rb._load_run_dir(costly[0]))
+    pts = rb.curve_points(c)
+    assert [p[0] for p in pts] == [c.sessions[0], "2010-12-31", c.sessions[-1]]
+
+
+def test_an_unknown_format_is_refused(costly):
+    with pytest.raises(QuantLabError) as e:
+        rb.render_backtest_report(costly[0], fmt="pdf")
+    assert e.value.code == "bad_option"
+
+
+# --- T5: writing and the command line ----------------------------------------------------------------------
+
+
+def test_write_names_the_files_by_run_id(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    run_id = json.loads((d / "result.json").read_text())["run_id"]
+    paths = rb.write_backtest_report(d)
+    assert [p.name for p in paths] == [
+        f"backtest-report-{run_id[:12]}.md",
+        f"backtest-report-{run_id[:12]}.html",
+    ]
+    assert all(p.parent == d and p.stat().st_size > 1000 for p in paths)
+    assert not [p for p in d.iterdir() if p.name.startswith(".") or p.suffix == ".tmp"]
+    assert rb.backtest_report_name(None, "md") == "backtest-report.md"
+    other = tmp_path / "elsewhere"
+    (p,) = rb.write_backtest_report(d, out_dir=other, formats=("html",))
+    assert p.parent == other and p.suffix == ".html"
+
+
+def test_the_command_writes_both_files_and_prints_no_path(costly, tmp_path, capsys):
+    from quant_lab.cli import main
+
+    d = _copy(costly[0], tmp_path)
+    assert main(["backtest", "report", str(d)]) == 0
+    out = capsys.readouterr().out
+    body = json.loads(out)
+    assert body["run_dir"] == "run" and len(body["files"]) == 2 and body["missing"] == {}
+    assert body["run_id"] == json.loads((d / "result.json").read_text())["run_id"]
+    assert str(tmp_path) not in out
+    assert main(["backtest", "report", str(d), "--format", "md", "--out", str(tmp_path / "o")]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert len(body["files"]) == 1 and (tmp_path / "o" / body["files"][0]).is_file()
+
+
+def test_the_command_lists_what_is_missing(costly, tmp_path, capsys):
+    from quant_lab.cli import main
+
+    d = _copy(costly[0], tmp_path)
+    (d / "journal.jsonl").unlink()
+    assert main(["backtest", "report", str(d), "--format", "md"]) == 0
+    assert json.loads(capsys.readouterr().out)["missing"] == {"gross_curve": "no journal.jsonl"}
+
+
+def test_the_command_refuses_a_run_not_completed(costly, tmp_path, capsys):
+    from quant_lab.cli import main
+
+    d = _copy(costly[0], tmp_path)
+    st = json.loads((d / "status.json").read_text())
+    (d / "status.json").write_text(json.dumps({**st, "state": "failed"}))
+    assert main(["backtest", "report", str(d)]) == 1
+    err = capsys.readouterr().err
+    assert "[run_not_completed]" in err and str(tmp_path) not in err
+
+
+def test_the_report_names_are_public():
+    import quant_lab.report as qr
+
+    for name in ("render_backtest_report", "write_backtest_report", "backtest_report_name"):
+        assert name in qr.__all__ and callable(getattr(qr, name))

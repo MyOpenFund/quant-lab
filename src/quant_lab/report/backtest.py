@@ -264,3 +264,750 @@ def _curves(rd: _RunDir) -> _Curves | None:
             )
     return _Curves(list(rd.sessions), net, gross, cash, e0, b, mode if b is not None else None, ends,
                    nonfinite, rd.orphan_trades, notes)  # fmt: skip
+
+
+# --- the document model ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Heading:
+    level: int
+    text: str
+
+
+@dataclass(frozen=True)
+class Para:
+    text: str
+
+
+@dataclass(frozen=True)
+class Bullets:
+    items: list[str]
+
+
+@dataclass(frozen=True)
+class Table:
+    header: list[str]
+    rows: list[list[str]]
+
+
+@dataclass(frozen=True)
+class Chart:
+    curves: _Curves
+
+
+# [OURS] Number formats (D6): significant digits of a number or a p (the plain box's 4), decimals of a
+# percentage (a fraction of capital, an annual return).
+SIG_DIGITS = 4
+PCT_DECIMALS = 2
+NA = "n/a"
+NOT_REPORTED = "not reported by this run"
+
+REASON_TEXT = {
+    "rho_c_ge_1": "the persistence estimate of the predictor is at or above 1 (Amihud–Hurvich cannot correct it)",
+    "independent_shifts_below_min": "the time shift has too few independent offsets",
+    "finite_shifts_below_min": "the time shift has too few offsets with a finite statistic",
+    "too_few_observations": "too few observations",
+    "zero_variance": "the registered series does not vary",
+    "null_draws_below_20": "a null leg ran with fewer than 20 usable draws (its p cannot go below 0.05)",
+    "null_p_floor_above_level": "the relabelling's smallest attainable p is not below the level",
+    "bankrupt": "the capital fell to zero",
+    "net_leg_reference_bankrupt": "the net leg's matched reference went bankrupt first",
+    "net_leg_exposure_clamped": "the matched book's exposure is beyond its bound: the net leg cannot judge",
+    "nulls_not_run": "no null draws were run",
+    "random_text_off": "the random-text leg is off",
+    "null_refused": "a null leg was refused",
+    "analytic_leg_unavailable": "the corrected analytic leg is missing",
+    "no_hypothesis": "the sheet registers no hypothesis",
+}
+"""Plain words for the decision's ``not_enough_data``, ``degraded_reasons`` and ``disclosures`` codes; an
+unknown code is printed as itself."""
+
+COMPARED_ON_TEXT = {"gross": "gross returns (before costs)", "net": "net returns (after costs)"}
+NULL_ORDER = ("main", "random_text")
+COMPARISON_ORDER = ("cash", "equal_weight", "benchmark", "alpha")
+COMPARISON_TEXT = {
+    "cash": "cash (the net excess return)",
+    "equal_weight": "the matched equal-weight book",
+    "benchmark": "the benchmark (active return)",
+    "alpha": "alpha on the benchmark",
+}
+METRIC_COLUMNS = (
+    ("cagr", "CAGR", "pct"),
+    ("volatility", "volatility", "pct"),
+    ("sharpe_naive", "Sharpe", "num"),
+    ("sharpe_lo", "Sharpe (Lo)", "num"),
+    ("max_drawdown", "max drawdown", "pct"),
+    ("turnover_annual", "turnover a year", "num"),
+    ("gross_exposure", "gross exposure", "num"),
+    ("net_exposure", "net exposure", "num"),
+)
+STORED_CAVEAT = (
+    "These p values are as stored at the run; runs recorded in the search ledger since may change the corrected "
+    "p (`quant-lab backtest show` reads it against the ledger now)."
+)
+
+
+def fmt_num(x: Any) -> str:
+    v = _num(x)
+    return NA if v is None else f"{v:.{SIG_DIGITS}g}"
+
+
+def fmt_pct(x: Any) -> str:
+    v = _num(x)
+    return NA if v is None else f"{100.0 * v:.{PCT_DECIMALS}f}%"
+
+
+def _fmt(x: Any, kind: str) -> str:
+    return fmt_pct(x) if kind == "pct" else fmt_num(x)
+
+
+def _s(x: Any) -> str:
+    """A stored text or code as text; a number through ``fmt_num``; anything else ``n/a``."""
+    if isinstance(x, str):
+        return x
+    if isinstance(x, bool):
+        return "yes" if x else "no"
+    if _num(x) is not None:
+        return fmt_num(x)
+    return NA
+
+
+def _list(x: Any) -> list:
+    return x if isinstance(x, list) else []
+
+
+def _codes(x: Any) -> list[str]:
+    """Codes of a list of strings or of ``{code, ...}`` mappings."""
+    out = []
+    for item in _list(x):
+        code = item if isinstance(item, str) else _get(item, "code")
+        if isinstance(code, str):
+            out.append(code)
+    return out
+
+
+def _reason(code: str) -> str:
+    text = REASON_TEXT.get(code)
+    return f"{text} (`{code}`)" if text else f"`{code}`"
+
+
+class _Sections:
+    def __init__(self, rd: _RunDir):
+        self.rd, self.r = rd, rd.result
+        self.missing: dict[str, str] = dict(rd.missing)
+        self.blocks: list[Any] = []
+
+    def add(self, *blocks: Any) -> None:
+        self.blocks.extend(blocks)
+
+    def absent(self, code: str, heading: str) -> None:
+        self.missing.setdefault(code, NOT_REPORTED)
+        self.add(Heading(2, heading), Para(f"{heading}: {NOT_REPORTED}."))
+
+    # 1
+    def header(self) -> None:
+        r = self.r
+        title = _s(_get(r, "sheet.label") or _get(r, "sheet.id") or "backtest run")
+        self.add(Heading(1, f"Backtest report: {title}"))
+        q = _get(r, "sheet.question")
+        if isinstance(q, str):
+            self.add(Para(f"Question: {q}"))
+        self.add(
+            Table(
+                ["", ""],
+                [
+                    ["sheet", f"{_s(_get(r, 'sheet.id'))} (hash {_s(_get(r, 'sheet.sheet_hash'))[:12]})"],
+                    ["run", f"{_s(_get(r, 'run_id'))}, {_s(_get(r, 'label'))}, created {_s(_get(r, 'created_at'))}"],
+                    ["result.json sha256", self.rd.result_sha256],
+                    ["period", (f"{_s(_get(r, 'period.first_session'))} to {_s(_get(r, 'period.last_session'))}: "
+                               f"{_s(_get(r, 'period.sessions'))} sessions, {_s(_get(r, 'period.decisions'))} decisions")],
+                ],
+            )
+        )  # fmt: skip
+
+    # 2
+    def plain(self) -> None:
+        p = _get(self.r, "plain")
+        if not isinstance(p, Mapping):
+            return self.absent("plain", "In plain words")
+        self.add(Heading(2, "In plain words"), Para("The run's own plain-language box, as written."))
+        items = []
+        for key, label in (
+            ("answer", "answer"),
+            ("confidence", "confidence"),
+            ("null_text", "null test"),
+            ("mde_text", "smallest detectable effect"),
+            ("n_variants", "variants tried"),
+            ("costs_text", "costs"),
+            ("lookahead", "look-ahead"),
+        ):
+            v = p.get(key)
+            if isinstance(v, str):
+                items.append(f"{label}: {v}")
+        if items:
+            self.add(Bullets(items))
+        dont = [x for x in _list(p.get("what_it_does_not_show")) if isinstance(x, str)]
+        if dont:
+            self.add(Para("What this run does not show:"), Bullets(dont))
+
+    # 3
+    def _route(self) -> str:
+        r = self.r
+        corr = _get(r, "decision.correction")
+        leg = _get(r, "decision.analytic_leg")
+        codes = set(_codes(_get(r, "disclosures"))) | set(_codes(_get(r, "decision.disclosures")))
+        if corr == "dsr":
+            name = "probabilistic" if _get(r, "search.dsr.label") == "psr" else "deflated"
+            route = f"1 − the {name} Sharpe ratio ({name[0].upper()}SR {fmt_num(_get(r, 'decision.dsr'))})"
+        elif corr == "sidak":
+            if leg == "net_leg":
+                n = _get(r, "net_leg.n_trials")
+                route = f"Šidák over {_s(n)} variant{'s' if _num(n) != 1 else ''}"
+            elif "net_leg_sidak_full_n" in codes:
+                route = "Šidák over the family's variants"
+            else:
+                n_eff = _get(r, "search.dsr.n_eff", _get(r, "search.trials.n_eff"))
+                route = f"Šidák over N_eff {fmt_num(n_eff)}"
+            dsr = _get(r, "decision.dsr", _get(r, "search.dsr.dsr"))
+            if _num(dsr) is not None:
+                route += f"; the deflated Sharpe ratio {fmt_num(dsr)} is shown as an indication"
+        elif corr == "none":
+            route = "no correction"
+        else:
+            route = f"`{_s(corr)}`"
+        if leg == "net_leg":
+            route += "; judged against the matched book (the net leg)"
+        elif isinstance(leg, str) and leg != "registered":
+            route += f"; analytic leg `{leg}`"
+        return route
+
+    def decision(self) -> None:
+        r = self.r
+        dec = _get(r, "decision")
+        if not isinstance(dec, Mapping):
+            return self.absent("decision", "The decision")
+        self.add(Heading(2, "The decision"))
+        self.add(
+            Para(f"Rule: {_s(dec.get('rule'))}. The run states the rule's two components below; it gives no "
+                 "verdict.")
+        )  # fmt: skip
+        items = [
+            f"corrected analytic p {fmt_num(dec.get('analytic_p_corrected'))}, by {self._route()}",
+            (
+                f"null p {fmt_num(dec.get('null_p'))} (the largest p of the null legs run, each on the statistic it "
+                "compares, below)"
+            ),
+            f"attainable: {_s(dec.get('attainable'))}",
+        ]
+        verdict = dec.get("verdict")
+        items.append(
+            f"verdict: {verdict}" if isinstance(verdict, str) else f"no verdict: {_s(dec.get('reason'))}"
+        )
+        self.add(Bullets(items))
+        reasons = list(
+            dict.fromkeys(_codes(dec.get("not_enough_data")) + _codes(dec.get("degraded_reasons")))
+        )
+        if reasons:
+            self.add(Para("Why the data cannot answer:"), Bullets([_reason(c) for c in reasons]))
+        notes = _codes(dec.get("disclosures"))
+        if notes:
+            self.add(Para("The decision's disclosures:"), Bullets([_reason(c) for c in notes]))
+        self.nulls()
+        self.add(Para(STORED_CAVEAT))
+
+    def nulls(self) -> None:
+        nulls = _get(self.r, "nulls")
+        if not isinstance(nulls, Mapping):
+            self.missing.setdefault("nulls", NOT_REPORTED)
+            self.add(Para(f"Null legs: {NOT_REPORTED}."))
+            return
+        keys = [k for k in NULL_ORDER if k in nulls] + sorted(k for k in nulls if k not in NULL_ORDER)
+        items = []
+        for k in keys:
+            leg = nulls[k]
+            if not isinstance(leg, Mapping):
+                items.append(f"{k}: not run")
+                continue
+            on = leg.get("compared_on")
+            on_text = COMPARED_ON_TEXT.get(on, _s(on)) if on is not None else NA
+            text = f"{k} ({_s(leg.get('kind'))}, {_s(leg.get('status'))}): p {fmt_num(leg.get('p'))} compared on {on_text}"
+            if "p_net" in leg:
+                text += f"; net p {fmt_num(leg.get('p_net'))}"
+            text += f"; {_s(leg.get('n_used'))} usable draws of {_s(leg.get('draws'))}"
+            items.append(text)
+        self.add(Para("Null legs:"), Bullets(items or ["none"]))
+
+    # 4
+    def curves(self) -> None:
+        self.add(Heading(2, "Equity curves"))
+        c = _curves(self.rd)
+        if c is None:
+            why = "; ".join(
+                f"{k}: {v}" for k, v in self.rd.missing.items() if k in ("equity", "initial_equity")
+            )
+            self.missing.setdefault("curves", why or NOT_REPORTED)
+            self.add(Para(f"Curves not drawn ({why or NOT_REPORTED})."))
+        else:
+            self.add(Chart(c))
+            if c.gross is None:
+                self.add(Para(f"No gross curve: {self.rd.missing.get('gross_curve', NOT_REPORTED)}."))
+            for n in c.notes:
+                self.add(Para(n[0].upper() + n[1:] + "."))
+            if c.bankrupt_row is not None:
+                self.add(Para(f"Bankrupt on {c.sessions[c.bankrupt_row]} ({c.bankrupt_mode})."))
+            ok = _get(self.r, "journal.check.ok")
+            if c.gross is not None and ok is not None:
+                self.add(Para(f"The journal's own check at the run: {_s(ok)}."))
+        r = self.r
+        rows = []
+        if c is not None:
+            rows.append(["net (attribution), last session", fmt_num(c.net[-1])])
+            g = (
+                c.gross[c.gross_ends_at if c.gross_ends_at is not None else -1]
+                if c.gross is not None
+                else None
+            )
+            rows.append(["gross, last session drawn", fmt_num(g)])
+            rows.append(["cash, last session", fmt_num(c.cash[-1])])
+        rows += [
+            ["booking, final (as stored)", fmt_num(_get(r, "curves.booking_final"))],
+            ["attribution, final (as stored)", fmt_num(_get(r, "curves.attribution_final"))],
+            ["booking − attribution gap, final / largest", (f"{fmt_num(_get(r, 'curves.gap.final'))} / "
+                                                           f"{fmt_num(_get(r, 'curves.gap.max_abs'))}")],
+            ["first-release gap, final / largest", (f"{fmt_num(_get(r, 'curves.first_release_gap.final'))} / "
+                                                   f"{fmt_num(_get(r, 'curves.first_release_gap.max_abs'))}")],
+        ]  # fmt: skip
+        self.add(Table(["curve", "value"], rows))
+        if c is not None:
+            pts = curve_points(c)
+            self.add(
+                Para("The curves at the first session, each year's last session and the last session:"),
+                Table(["session", "net", "gross", "cash"],
+                      [[s, fmt_num(n), fmt_num(g), fmt_num(k)] for s, n, g, k in pts]),
+            )  # fmt: skip
+
+    # 5
+    def side_by_side(self) -> None:
+        r = self.r
+        self.add(Heading(2, "Side by side"))
+        comp = _get(r, "comparisons")
+        if isinstance(comp, Mapping):
+            keys = [k for k in COMPARISON_ORDER if k in comp] + sorted(
+                k for k in comp if k not in COMPARISON_ORDER
+            )
+            rows = []
+            for k in keys:
+                c = comp[k] if isinstance(comp[k], Mapping) else {}
+                note = c.get("note") if isinstance(c.get("note"), str) else c.get("reason")
+                rows.append([COMPARISON_TEXT.get(k, k), fmt_num(c.get("estimate")), fmt_num(c.get("t")),
+                             fmt_num(c.get("p_one_sided")), _s(c.get("n")), _s(c.get("exposure")), _s(note)])  # fmt: skip
+            self.add(
+                Para("The strategy against each reference: the mean return per session over it, uncorrected, "
+                     "against 0 in the hypothesis' direction (indications; the decision above is the test's)."),
+                Table(["against", "estimate per session", "t", "one-sided p", "n", "exposure", "note"], rows),
+            )  # fmt: skip
+        else:
+            self.missing.setdefault("comparisons", NOT_REPORTED)
+            self.add(Para(f"Comparisons: {NOT_REPORTED}."))
+        rows = []
+        m = _get(r, "metrics")
+        if isinstance(m, Mapping):
+            rows.append(["the strategy", *(_fmt(m.get(k), kind) for k, _, kind in METRIC_COLUMNS), ""])
+        else:
+            self.missing.setdefault("metrics", NOT_REPORTED)
+        baselines = _list(_get(r, "baselines"))
+        for b in baselines:
+            if not isinstance(b, Mapping):
+                continue
+            bm = b.get("metrics") if isinstance(b.get("metrics"), Mapping) else {}
+            note = "; ".join(x for x in (b.get("note"), f"bankrupt {b['bankrupt']}" if isinstance(b.get("bankrupt"), str)
+                                         else None) if isinstance(x, str))  # fmt: skip
+            rows.append([_s(b.get("name")), *(_fmt(bm.get(k), kind) for k, _, kind in METRIC_COLUMNS), note])
+        self.add(Table(["book", *(label for _, label, _ in METRIC_COLUMNS), "note"], rows))
+        if not baselines:
+            self.add(Para("No baseline reported."))
+        self.add(Para("The benchmark's and the matched book's curves are not in the run directory: they are "
+                      "compared in these tables only."))  # fmt: skip
+
+    # 6
+    def costs(self) -> None:
+        c = _get(self.r, "costs")
+        if not isinstance(c, Mapping):
+            return self.absent("costs", "Costs")
+        self.add(Heading(2, "Costs"))
+        if isinstance(c.get("text"), str):
+            self.add(Para(c["text"] + "."))
+        declared = c.get("declared_bp")
+        declared_text = (
+            ", ".join(f"{k} {fmt_num(v)} bp" for k, v in declared.items())
+            if isinstance(declared, Mapping)
+            else NA
+        )
+        self.add(
+            Table(
+                ["", ""],
+                [
+                    ["break-even cost, bp of the traded value", fmt_num(c.get("break_even_bp"))],
+                    ["break-even multiple of the declared costs", fmt_num(c.get("break_even_multiple"))],
+                    ["declared costs", declared_text or "none"],
+                    ["loses to cash before costs", _s(c.get("loses_before_costs"))],
+                ],
+            )
+        )
+        net_at = c.get("net_at")
+        if isinstance(net_at, Mapping):
+            rows = []
+            for k, v in net_at.items():
+                v = v if isinstance(v, Mapping) else {}
+                rows.append([_s(k), fmt_num(v.get("mean")), fmt_pct(v.get("annual")), fmt_num(v.get("t")),
+                             fmt_num(v.get("p_one_sided"))])  # fmt: skip
+            self.add(
+                Para("The mean excess over cash at multiples of the declared costs (first order: the sizing does "
+                     "not follow the scaled costs):"),
+                Table(["costs", "mean per session", "a year", "t", "one-sided p"], rows),
+            )  # fmt: skip
+        m = _get(self.r, "metrics")
+        if isinstance(m, Mapping):
+            self.add(
+                Para("Cash legs over the initial equity:"),
+                Table(["costs", "financing", "borrow", "interest"],
+                      [[fmt_pct(m.get(k)) for k in ("costs", "financing", "borrow", "interest")]]),
+            )  # fmt: skip
+
+    # 7
+    def exposure(self) -> None:
+        r = self.r
+        e, nl = _get(r, "exposure"), _get(r, "net_leg")
+        self.add(Heading(2, "Exposure and the net leg"))
+        if isinstance(e, Mapping):
+            self.add(
+                Table(["exposure", "value"], [[str(k), _s(v)] for k, v in e.items() if not isinstance(v, Mapping | list)])
+            )  # fmt: skip
+        else:
+            self.missing.setdefault("exposure", NOT_REPORTED)
+            self.add(Para(f"Exposure: {NOT_REPORTED}."))
+        if not isinstance(nl, Mapping):
+            self.missing.setdefault("net_leg", NOT_REPORTED)
+            self.add(Para(f"Net leg: {NOT_REPORTED}."))
+            return
+        gap, thr, against = fmt_num(nl.get("gap")), fmt_num(nl.get("threshold")), _s(nl.get("against"))
+        judged = nl.get("judged")
+        if isinstance(judged, Mapping):
+            text = (f"The net leg judges: |gap| {gap} beyond the threshold {thr}, against {against}: t "
+                    f"{fmt_num(judged.get('t'))}, one-sided p {fmt_num(judged.get('p_one_sided'))}, corrected p "
+                    f"{fmt_num(nl.get('corrected_p'))} ({_s(nl.get('correction'))} over {_s(nl.get('n_trials'))}).")  # fmt: skip
+            codes = _codes(judged.get("disclosures"))
+            if codes:
+                text += " Its disclosures: " + ", ".join(f"`{c}`" for c in codes) + "."
+        elif _get(r, "decision.analytic_leg") == "net_leg":
+            text = f"The net leg cannot judge (|gap| {gap}, threshold {thr})"
+            text += ": the exposure is clamped." if nl.get("clamped") is True else "."
+        else:
+            text = f"The net leg does not judge (against {against}): |gap| {gap}, threshold {thr}."
+        self.add(Para(text))
+        ref = nl.get("reference_bankrupt")
+        if ref is not None:
+            self.add(
+                Para(
+                    f"The net leg's reference went bankrupt: {_s(ref) if not isinstance(ref, Mapping) else json.dumps(ref, default=str)}."
+                )
+            )
+
+    # 8
+    def bankruptcy(self) -> None:
+        dec = _get(self.r, "decision")
+        self.add(Heading(2, "Bankruptcy and ruin"))
+        if not isinstance(dec, Mapping):
+            self.add(Para(f"Bankruptcy: {NOT_REPORTED}."))
+            return
+        b = dec.get("bankrupt")
+        if isinstance(b, Mapping):
+            self.add(Para(f"The capital fell to zero: bankrupt on {_s(b.get('session'))} (mode {_s(b.get('mode'))}); "
+                          f"raw final attribution equity {fmt_num(b.get('raw_final_attribution'))}."))  # fmt: skip
+        else:
+            self.add(Para("The capital never fell to zero."))
+        ruin = dec.get("ruin")
+        if isinstance(ruin, Mapping):
+            self.add(Para(f"Ruin level reached on {_s(ruin.get('session'))}: drawdown {fmt_pct(ruin.get('drawdown'))} "
+                          f"(level {fmt_pct(ruin.get('level'))})."))  # fmt: skip
+
+    # 9
+    def disclosures(self) -> None:
+        r = self.r
+        self.add(Heading(2, "Disclosures and warnings"))
+        items = []
+        for d in _list(_get(r, "disclosures")):
+            if isinstance(d, Mapping) and isinstance(d.get("code"), str):
+                items.append(f"`{d['code']}`: {_s(d.get('message'))}")
+            elif isinstance(d, str):
+                items.append(f"`{d}`")
+        for w in _list(_get(r, "warnings")):
+            items.append(f"warning: {w if isinstance(w, str) else json.dumps(w, default=str)}")
+        self.add(Bullets(items) if items else Para("None."))
+
+    # 10
+    def facts(self) -> None:
+        r = self.r
+        pk = _get(r, "environment.packages")
+        rows = [
+            ["look-ahead test", _s(_get(r, "lookahead_test.box"))],
+            ["journal check at the run", f"ok {_s(_get(r, 'journal.check.ok'))}, {_s(_get(r, 'journal.lines'))} lines"],
+            ["data snapshot", _s(_get(r, "data_fingerprint.snapshot_id"))],
+            ["model", f"{_s(_get(r, 'model.name'))} {_s(_get(r, 'model.version'))}: {_s(_get(r, 'model.card.disclosure'))}"],
+            ["packages", ", ".join(f"{k} {v}" for k, v in pk.items()) if isinstance(pk, Mapping) else NA],
+        ]  # fmt: skip
+        self.add(Heading(2, "Run facts"), Table(["", ""], rows))
+
+
+def _build_report(rd: _RunDir) -> tuple[list[Any], dict[str, str]]:
+    """The report's blocks and ``missing`` (code → reason: what the run directory could not fill)."""
+    s = _Sections(rd)
+    for section in (s.header, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.bankruptcy,
+                    s.disclosures, s.facts):  # fmt: skip
+        section()
+    return s.blocks, s.missing
+
+
+def curve_points(c: _Curves) -> list[tuple[str, float, float | None, float]]:
+    """The curves at the first session, each calendar year's last session and the last session."""
+    idx = [0]
+    for i in range(1, len(c.sessions)):
+        if c.sessions[i][:4] != c.sessions[i - 1][:4]:
+            idx.append(i - 1)
+    idx.append(len(c.sessions) - 1)
+    idx = sorted(set(idx))
+    g = c.gross
+    return [
+        (c.sessions[i], float(c.net[i]), None if g is None else float(g[i]), float(c.cash[i])) for i in idx
+    ]
+
+
+# --- renderers -------------------------------------------------------------------------------------------
+
+
+def _md_cell(x: str) -> str:
+    return x.replace("|", "\\|").replace("\n", " ")
+
+
+def to_markdown(blocks: list[Any]) -> str:
+    out: list[str] = []
+    for b in blocks:
+        if isinstance(b, Heading):
+            out.append(f"{'#' * b.level} {b.text}")
+        elif isinstance(b, Para):
+            out.append(b.text)
+        elif isinstance(b, Bullets):
+            out.append("\n".join(f"- {x}" for x in b.items))
+        elif isinstance(b, Table):
+            head = [_md_cell(h) for h in b.header]
+            lines = ["| " + " | ".join(head) + " |", "|" + "|".join("---" for _ in head) + "|"]
+            lines += ["| " + " | ".join(_md_cell(c) for c in row) + " |" for row in b.rows]
+            out.append("\n".join(lines))
+        elif isinstance(b, Chart):
+            continue  # Markdown has no chart: the curve table follows it
+    return "\n\n".join(out) + "\n"
+
+
+# Series colours (light, dark): the first three categorical slots of the reference palette, validated together.
+SERIES = (
+    ("net", "net", "#257de0", "#338ced"),
+    ("gross", "gross", "#f47230", "#e76624"),
+    ("cash", "cash", "#00b894", "#00a888"),
+)
+
+_CSS = """
+:root { --surface: #ffffff; --text: #191919; --muted: #666666; --grid: #e6e6e6;
+  --net: #257de0; --gross: #f47230; --cash: #00b894; }
+@media (prefers-color-scheme: dark) { :root { --surface: #191919; --text: #efefef; --muted: #9c9c9c;
+  --grid: #383838; --net: #338ced; --gross: #e76624; --cash: #00a888; } }
+body { background: var(--surface); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI",
+  sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+h1 { font-size: 1.6rem; } h2 { font-size: 1.2rem; margin-top: 2rem; border-bottom: 1px solid var(--grid); }
+table { border-collapse: collapse; margin: .5rem 0 1rem; font-variant-numeric: tabular-nums; }
+th, td { border-bottom: 1px solid var(--grid); padding: .25rem .6rem; text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
+svg text { fill: var(--muted); font: 12px system-ui, sans-serif; }
+svg .label { fill: var(--text); }
+.legend span { margin-right: 1rem; } .legend i { display: inline-block; width: 1.2rem; height: 2px;
+  vertical-align: middle; margin-right: .3rem; }
+"""
+
+
+def _inline(text: str) -> str:
+    """Escape, then render `code` spans."""
+    parts = html_escape(text).split("`")
+    return "".join(f"<code>{p}</code>" if i % 2 else p for i, p in enumerate(parts))
+
+
+def html_escape(x: str) -> str:
+    import html
+
+    return html.escape(x, quote=True)
+
+
+def svg_chart(c: _Curves, width: int = 720, height: int = 320) -> str:
+    """One inline SVG: the net, gross and cash curves on one linear axis, a direct label at each line's end, the
+    yearly ticks and, when the run went bankrupt, a dashed rule at that session. No script, no external asset."""
+    left, right, top, bottom = 56, 70, 12, 28
+    w, h = width - left - right, height - top - bottom
+    series = [(k, label, getattr(c, k)) for k, label, _, _ in SERIES if getattr(c, k) is not None]
+    finite = np.concatenate([v[np.isfinite(v)] for _, _, v in series]) if series else np.zeros(1)
+    lo, hi = float(finite.min()), float(finite.max())
+    if hi - lo < 1e-12:
+        lo, hi = lo - 0.5, hi + 0.5
+    pad = 0.05 * (hi - lo)
+    lo, hi = lo - pad, hi + pad
+    n = len(c.sessions)
+
+    def x(i: int) -> float:
+        return left + (w * i / (n - 1) if n > 1 else w / 2)
+
+    def y(v: float) -> float:
+        return top + h * (hi - v) / (hi - lo)
+
+    out = [(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" '
+           f'height="{height}" role="img" aria-label="equity curves: net, gross and cash">')]  # fmt: skip
+    for k in range(5):
+        v = lo + (hi - lo) * k / 4
+        out.append(
+            f'<line x1="{left}" x2="{left + w}" y1="{y(v):.1f}" y2="{y(v):.1f}" stroke="var(--grid)"/>'
+        )
+        out.append(f'<text x="{left - 6}" y="{y(v) + 4:.1f}" text-anchor="end">{v:.3g}</text>')
+    for i in range(1, n):
+        if c.sessions[i][:4] != c.sessions[i - 1][:4]:
+            out.append(
+                f'<text x="{x(i):.1f}" y="{height - 8}" text-anchor="middle">{c.sessions[i][:4]}</text>'
+            )
+    if c.bankrupt_row is not None:
+        bx = x(c.bankrupt_row)
+        out.append(f'<line x1="{bx:.1f}" x2="{bx:.1f}" y1="{top}" y2="{top + h}" stroke="var(--muted)" '
+                   'stroke-dasharray="4 3"/>')  # fmt: skip
+        out.append(f'<text class="label" x="{bx + 4:.1f}" y="{top + 12}">'
+                   f"bankrupt {html_escape(c.sessions[c.bankrupt_row])}</text>")  # fmt: skip
+    ends: list[tuple[float, str, str]] = []
+    for key, label, v in series:
+        pts = " ".join(f"{x(i):.1f},{y(float(v[i])):.1f}" for i in range(n) if np.isfinite(v[i]))
+        out.append(f'<polyline fill="none" stroke="var(--{key})" stroke-width="2" stroke-linejoin="round" '
+                   f'points="{pts}"><title>{label}</title></polyline>')  # fmt: skip
+        last = int(np.flatnonzero(np.isfinite(v))[-1]) if np.isfinite(v).any() else None
+        if last is not None:
+            ends.append((y(float(v[last])), label, f"{float(v[last]):.4g}"))
+    ends.sort()
+    prev = -1e9
+    for yy, label, val in ends:  # direct labels at the right edge, nudged apart
+        yy = max(yy, prev + 14)
+        prev = yy
+        out.append(f'<text class="label" x="{left + w + 6}" y="{yy + 4:.1f}">{label} {val}</text>')
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+def _html_table(t: Table) -> str:
+    head = "".join(f"<th>{_inline(h)}</th>" for h in t.header) if any(t.header) else ""
+    rows = "".join("<tr>" + "".join(f"<td>{_inline(c)}</td>" for c in row) + "</tr>" for row in t.rows)
+    return f"<table>{f'<thead><tr>{head}</tr></thead>' if head else ''}<tbody>{rows}</tbody></table>"
+
+
+def to_html(blocks: list[Any], title: str) -> str:
+    body: list[str] = []
+    for b in blocks:
+        if isinstance(b, Heading):
+            body.append(f"<h{b.level}>{_inline(b.text)}</h{b.level}>")
+        elif isinstance(b, Para):
+            body.append(f"<p>{_inline(b.text)}</p>")
+        elif isinstance(b, Bullets):
+            body.append("<ul>" + "".join(f"<li>{_inline(x)}</li>" for x in b.items) + "</ul>")
+        elif isinstance(b, Table):
+            body.append(_html_table(b))
+        elif isinstance(b, Chart):
+            legend = "".join(
+                f'<span><i style="background: var(--{k})"></i>{label}</span>'
+                for k, label, _, _ in SERIES
+                if getattr(b.curves, k) is not None
+            )
+            body.append(
+                f'<figure>{svg_chart(b.curves)}<figcaption class="legend">{legend}</figcaption></figure>'
+            )
+    return (
+        '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html_escape(title)}</title>\n<style>{_CSS}</style>\n</head>\n<body>\n"
+        + "\n".join(body)
+        + "\n</body>\n</html>\n"
+    )
+
+
+# --- entry points ----------------------------------------------------------------------------------------
+
+FORMATS = ("md", "html")
+REPORT_STEM = "backtest-report"
+# [OURS] The run id's first characters in the report's file name (D2): a rerun into the same directory leaves the
+# earlier report under its own run id, never under the new run's.
+RUN_ID_CHARS = 12
+
+
+def backtest_report_name(run_id: str | None, fmt: str) -> str:
+    """``backtest-report-<run id's first 12 characters>.<md|html>``; ``backtest-report.<ext>`` without a run id."""
+    if fmt not in FORMATS:
+        raise QuantLabError("bad_option", f"report format {fmt!r}: one of {list(FORMATS)}")
+    tag = f"-{run_id[:RUN_ID_CHARS]}" if isinstance(run_id, str) and run_id else ""
+    return f"{REPORT_STEM}{tag}.{fmt}"
+
+
+def _title(rd: _RunDir) -> str:
+    return f"Backtest report: {_s(_get(rd.result, 'sheet.label') or _get(rd.result, 'sheet.id'))}"
+
+
+def _render(rd: _RunDir, fmt: str) -> tuple[str, dict[str, str]]:
+    if fmt not in FORMATS:
+        raise QuantLabError("bad_option", f"report format {fmt!r}: one of {list(FORMATS)}")
+    blocks, missing = _build_report(rd)
+    return (to_markdown(blocks) if fmt == "md" else to_html(blocks, _title(rd))), missing
+
+
+def render_backtest_report(run_dir: str | Path, fmt: str = "md") -> str:
+    """The report of the run in ``run_dir`` as Markdown (``"md"``) or a self-contained HTML page (``"html"``)."""
+    if fmt not in FORMATS:
+        raise QuantLabError("bad_option", f"report format {fmt!r}: one of {list(FORMATS)}")
+    return _render(_load_run_dir(run_dir), fmt)[0]
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    import os
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _write(run_dir: str | Path, out_dir: str | Path | None, formats) -> tuple[_RunDir, list[Path], dict]:
+    formats = tuple(formats)
+    for fmt in formats:
+        if fmt not in FORMATS:
+            raise QuantLabError("bad_option", f"report format {fmt!r}: one of {list(FORMATS)}")
+    rd = _load_run_dir(run_dir)
+    out = Path(out_dir) if out_dir is not None else rd.path
+    out.mkdir(parents=True, exist_ok=True)
+    paths, missing = [], {}
+    for fmt in formats:
+        text, missing = _render(rd, fmt)
+        p = out / backtest_report_name(_get(rd.result, "run_id"), fmt)
+        _write_atomic(p, text)
+        paths.append(p)
+    return rd, paths, missing
+
+
+def write_backtest_report(
+    run_dir: str | Path, out_dir: str | Path | None = None, formats=FORMATS
+) -> list[Path]:
+    """Write the report of the run in ``run_dir`` in each of ``formats`` into ``out_dir`` (default: the run
+    directory), each atomically, named by ``backtest_report_name``; returns the paths written."""
+    return _write(run_dir, out_dir, formats)[1]
