@@ -498,7 +498,11 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
-- **Sheet and variant hashes change once more**: the new defaulted fields enter every sheet hash, model params
+- **Sheet, booking and variant hashes change once more**: the new defaulted fields (`schedule.time` and
+  `close_margin`, `execution.availability.cutoff_local` and `unfilled`, `universe.delisting.prices_stop_share`,
+  `reuse_after_sessions`, `implausible_growth`, `names_stopped_together` and `sparse_share`,
+  `evaluation.search.ledger_family_ratio`, each class's `resume_beyond_bound` and `prices_stop_share`) enter every
+  sheet hash and every booking hash (a prepared run built before is `[prepared_mismatch]`: rerun), model params
   are hashed as validated (a default written or left out is one sheet; refused params raise `[bad_model_params]`
   before hashing), and `VARIANT_REVISION` is 2, so every variant hash changes: a family that spans the change
   counts its old and new entries as different variants (start a new ledger, or accept the larger N). A sheet that
@@ -538,8 +542,9 @@ written against the development tree:
   the earlier booking. Code that called `DefaultExecutor(rule, book)` or `get_executor(name, rule, book)` passes
   `calendar=` and `unfilled=`; code that read `pending()[entity]` as one `Order`, `on_mark` as one trade or `cancel`
   as a bool reads a list, a list and a count.
-- **New refusals for stopping and sparse data**: a sheet whose class has every name (or 90 %) stop on one close,
-  a one-name class included, is `[prices_stop]` (it booked delistings); monthly or quarterly prints are
+- **New refusals for stopping and sparse data**: a sheet whose class has every name (or 90 %) of those live at
+  the start of a window of `stale_sessions + 1` closes stop in it, a one-name class included, is `[prices_stop]`
+  (it booked delistings), and so is a class whose prices all stop before the period; monthly or quarterly prints are
   `[sparse_prints]` (they booked churn at -30 %). Raise `stale_sessions`, extend or cut the data, or set
   `prices_stop_share: null`.
 - **A name back after 60 sessions is a new instrument**: a delisting whose prices resume that late keeps its exit
@@ -547,10 +552,11 @@ written against the development tree:
   `resume_beyond_bound: reverse` on the class. `reuse_after_sessions` must now be at least `stale_sessions + 2`
   (was above `stale_sessions`): a stored sheet with `reuse_after_sessions = stale_sessions + 1` is refused
   (`[reuse_not_after_stale]`).
-- **Every sheet hash and booking hash changes** with the new defaulted fields (`universe.delisting`:
-  `implausible_growth`, `names_stopped_together`, `sparse_share`; each class: `resume_beyond_bound`,
-  `prices_stop_share`): a prepared run built before is `[prepared_mismatch]`; variant hashes keep (default
-  leaves).
+- **Refusal codes added** (each message names its fix; see "For MCP clients" in `docs/BACKTEST.md`):
+  `[orders_cannot_fill]`, `[margin_without_close]`, `[prices_stop]`, `[sparse_prints]`, `[dated_after_known]`,
+  `[action_session_collision]`, `[dividend_crosses_split]`, `[source_changed]`, `[reuse_not_after_stale]`,
+  `[bad_model_params]`, `[model_not_installed]`. The data and schedule refusals come before the search ledger's
+  start entry, so a refused run records no trial.
 
 ## 0.1.0 (unreleased)
 

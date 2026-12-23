@@ -64,6 +64,14 @@ defaulted field anywhere in the sheet; `VARIANT_REVISION` (2) is bumped only whe
 (2: carried orders, decisions at the close, params hashed as validated). `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
 
+**Data identity.** A run records its data fingerprint (`data.snapshot.catalog_fingerprint`): the sorted inputs of
+every source (name, sha256 of the bytes the source read, rows, latest known-at) with the roles of the tables other
+than `observations` (`SnapshotInput.roles`), so a catalog that reads a table as system knowledge is other data (a
+prepared run of it is `[prepared_mismatch]` for the honest catalog). File sources read each file once, hash those
+bytes and parse them; a file changed on disk after its source read it refuses the run (`[source_changed]`:
+rebuild the catalog), a file deleted since is `[source_not_found]`. The fingerprint binds the journal's genesis,
+the measure cache and prepared reruns; see [POINT_IN_TIME.md](POINT_IN_TIME.md#snapshots).
+
 ## Validate
 
 `validate_sheet(source, *, catalog=None, base_dir=None, confirmatory=False)` reads a sheet (a YAML path, a raw
@@ -234,22 +242,36 @@ became known into data events (within one instant, actions first, then prices in
   `SegmentDelta`, booked to cash grown to the current mark (see [booking notes](#booking-notes)).
 
 Raw closes are never re-based: a series where one `known_at` rewrites at least `rebase_min_sessions` past
-sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known,
-closes, levels and returns dated more than one session after the local date of their `known_at`
-(`[dated_after_known]`; a value fixed in advance, such as a bill bought at a declared rate, is still earned at its
-session: stamp its `known_at` at that session's close and publish the declared rate as a separate series for the
-model), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed with
-`non_session_rows: drop`) and impossible prices (`[bad_price]`). A dividend or split dated on a day that is
-not a session is moved to the next session, its economic ex-date, in both modes (`actions_moved_to_session`), by
-the tracker, the models' `MarketReader` and the reference path alike; two rows of one entity landing on one
-session are refused (`[action_session_collision]`, with the fix), and so is a post-split dividend moved across a
-split of its entity (`[dividend_crosses_split]`: date it on the session in post-split units). These two checks read
-the latest value of each date, leave out neutral rows (a zero dividend, a split factor of 1) and rows taking
-effect after the period's end. The collision refusal is conservative: every path keeps each action on its own date
-and so books two dividends of one session as their sum (and two splits as their product); two rows on one session
-are more often a date typed twice than two actions, so the run asks. The moved count is of the rows booked. **Residual:** the one session of slack lets a close known before its own session's
-close through (a Tuesday close stamped known Monday at 16:01 passes); a decision between the two instants could
-read it. The run counts such rows (`value_rows_known_before_close`, a disclosure, no refusal).
+sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known and
+impossible prices (`[bad_price]`). Rows are checked on their dates:
+
+- **Dated after they were known.** A close, level or return dated more than
+  `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` (1) session after the local date (calendar time zone) of its
+  `known_at` is refused (`[dated_after_known]`): Monday evening → Tuesday passes, Wednesday is refused; Friday or
+  Saturday → Monday passes. A value fixed in advance, such as a bill bought at a declared rate, is still earned at
+  its session: stamp its `known_at` at that session's close and publish the declared rate as a separate series for
+  the model. Actions are exempt (an action is announced before its ex-date). **Residual:** the session of slack
+  lets a close known before its own session's close through (a Tuesday close stamped known Monday at 16:01
+  passes); a decision between the two instants could read it. The run counts such rows
+  (`value_rows_known_before_close`, a disclosure, no refusal).
+- **Days that are not sessions.** A close, level or return dated on a day that is not a session is refused
+  (`[not_a_session]`), or dropped and disclosed with `non_session_rows: drop` (`non_session_rows_dropped`). A
+  dividend or split so dated takes effect at the next session, its economic ex-date, in both modes
+  (`actions_moved_to_session`, counting the rows booked): the tracker, the reference path and the models'
+  `MarketReader` keep it on its own date, and every growth between two sessions sees it exactly as at the next
+  one, before a split dated after it and after one dated before it.
+- **Collisions.** Two action rows of one entity and series with different dates taking effect at one session are
+  refused (`[action_session_collision]`; the fix: correct the date or remove the superseded row, a zero dividend
+  or a split factor of 1 withdrawing one; if both are real, one row on the session with the summed dividend or
+  the product of the split factors), and so is a post-split dividend moved across a split of its entity dated
+  after it, up to its session (`[dividend_crosses_split]`: date it on the session in post-split units, or
+  correct the date). Both checks read the latest value of each date and leave out neutral rows and rows taking
+  effect after the period's end. The collision refusal is conservative: every path would book two dividends of
+  one session as their sum (and two splits as their product), but two rows on one session are more often a date
+  typed twice than two actions, so the run asks.
+
+`validate` (with a catalog) reports the first refusal of each series (`InstrumentBook.input_problems`); the run
+stops at the first.
 
 The run keeps **two curves**. The **booking** curve is the equity as booked at each instant: a correction or a
 late entry moves it when it becomes known. The **attribution** curve adds every P&L entry to the session it
@@ -363,50 +385,56 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
 - at each session close, before that close's events, cash accrues on the balances carried into it over
   calendar days (actual/365): positive cash earns the rate known then, negative cash pays the rate plus
   `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
-- an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
-  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume within `reuse_after_sessions` (60)
-  sessions book the reversal (`delisting_reversed`: the count and the amount booked back as a share of equity);
-  prices that resume after at least that many sessions without a price are a **new instrument** (a reused id:
-  the tracker restarts with a first mark and keeps the actions dated after it, the exit stands, no reversal,
-  `prices_resumed_as_new` with the names and, for a name held when delisted, the amount not booked back as a share
-  of equity), the models' `MarketReader` (deciding on the prints in the order they arrived) and the reference path
-  restart at the same gap, and a late row of the old life is counted and disclosed (`late_after_reuse`), never
-  booked. A class whose source keeps permanent ids sets `resume_beyond_bound: reverse`: a long halt then resumes
-  the old instrument and books the reversal, as a suspension. Entity ids must be permanent (a PERMNO-like id, never
-  a ticker). 60 sessions are about 12 weeks on XNYS, XLON or XTKS and 8.6 weeks on `24/7`. With the default, a
-  halt longer than that keeps its -30 % exit whatever the resume price: it can understate (a name that resumes
-  higher) or overstate (lower) the holding's value, never the same way; the disclosure gives the amount. Monthly
-  or quarterly prints (spacing 21 or 63) raise `stale_sessions` above their spacing and `reuse_after_sessions` to
-  at least `stale_sessions + 2`. A single booked growth beyond `implausible_growth` (x5) or its inverse with no split in its segment (a reused id
-  inside the bound, a missing split, a bad print) is disclosed (`implausible_growth`), never refused;
-- a price file that stops is not a wave of delistings: when, within a window of `stale_sessions + 1` closes, a share of
-  at least the class's `prices_stop_share` (its own, `off` to disable it, else the universe's 0.9) of the names
-  live at the window's start (a mark, not delisted, not stale; a name first printed or first known since is not
-  counted) goes stale, the run is refused (`[prices_stop]`, naming the class, `k of n`, the newest session with
-  their prices and the benign causes: another calendar's holiday, a publication lag that adds to the sessions
-  without a price; names printing sparsely, monthly then daily, for part of the period). The window spans
-  `stale_sessions + 1` closes (a name printing on its last session goes stale that many closes later), derived
-  from the stale rule. A stop staggered over a few sessions falls in one window, and so do ids renamed with no gap
-  or with their history backfilled after the stop (the old ids stop, the new ones were not live at the window's
+- an entity whose prices stop (at least `stale_sessions` sessions without a price strictly between its mark and
+  a close) is closed at its mark times `1 + delisting_return` (long -30 %, short 0 %, disclosed
+  `delisting_return_used`); prices that resume within `reuse_after_sessions` (60) sessions book the reversal
+  (`delisting_reversed`: the count and the amount booked back as a share of equity);
+- **reused ids.** Prices that resume after at least `reuse_after_sessions` sessions without a price are a **new
+  instrument**: the tracker restarts the name with a first mark and keeps the actions dated after it, the exit
+  stands and no reversal is booked (`prices_resumed_as_new`, with the names and, for a name held when delisted,
+  the amount not booked back as a share of equity); an order still pending on the old instrument is cancelled
+  stale before (the bound is at least `stale_sessions + 2`) and never fills on the new one. The models'
+  `MarketReader` (deciding on the prints in the order they arrived, back to `reuse_after_sessions` sessions before
+  its window), the reference path, the journal check and `next_period_returns` (each earlier life ends in its
+  exit) restart at the same gap; a late row of the old life is counted and disclosed (`late_after_reuse`), never
+  booked. Entity ids must be permanent (a PERMNO-like id, never a ticker); a class whose source keeps permanent
+  ids sets `resume_beyond_bound: reverse`, and a long halt then resumes the old instrument and books the
+  reversal, as a suspension. 60 sessions are about 12 weeks on XNYS, XLON or XTKS and 8.6 weeks on `24/7`. With
+  the default a halt longer than that keeps its -30 % exit whatever the resume price: it can understate (a name
+  that resumes higher) or overstate (lower) the holding's value; the disclosure gives the amount;
+- **implausible growths.** A single booked growth beyond `universe.delisting.implausible_growth` (x5) or its
+  inverse with no split in its segment (a reused id inside the bound, a missing split, a bad print) is disclosed
+  (`implausible_growth`, with the entity, the session and the growth), never refused;
+- **a price file that stops** is not a wave of delistings. When, within a window of `stale_sessions + 1` closes
+  (a name printing on its last session goes stale that many closes later: derived from the stale rule), a share
+  of at least the class's price-stop share of the names live at the window's start (a mark, not delisted, not
+  stale; a name first printed or first known since is not counted) goes stale, the run is refused
+  (`[prices_stop]`). The share is the class's own `prices_stop_share` (`off` disables it), else
+  `universe.delisting.prices_stop_share` (0.9; null books every stop as delistings); it divides by the names of
+  the instrument class of the table, not by the universe, and every class counts (a benchmark-only index class
+  too) whatever its size: a one-name class is refused by its own stop. The message names the class, `k of n`, the
+  newest session with their prices and the benign causes with their fixes: another calendar's holiday, a
+  publication lag (it adds to the sessions without a price: raise `stale_sessions`), names printing sparsely for
+  part of the period (monthly, then daily: raise `stale_sessions` to that spacing), else extend the data, end the
+  period earlier or set the share to null. A stop staggered over a few sessions falls in one window, and so do ids
+  renamed with no gap or with their history backfilled after the stop (the new ids were not live at the window's
   start). Not caught: a rename whose new ids were live before the stop (their history known all along, or a
   session of overlap): both sets count, and half of the class stopping looks like a wave of delistings; it is
-  disclosed (`names_stopped_together`). The share divides by the names of the instrument class (of the table),
-  not by the universe. Every class counts (a
-  benchmark-only index class too), whatever its size: a one-name class is refused by its own stop (set
-  `prices_stop_share: null` to book it as a delisting). The same rule is replayed before the run, before the search
-  ledger's start entry (no trial recorded), on the root view close by close with the prints known by each close (a
-  publication lag included), and `validate` reports it at `period.end`; it also refuses a class none of whose names
-  has a price within `stale_sessions` of any close of the period (data that ends before the period). Archetypes at
-  `stale_sessions` 5: 27 of 30 names stale in one window refuse, 26 of 30 book 26 delistings; data ending 5 sessions
-  or fewer before the period's end is not refused (the marks are carried). Disclosed, never refused: at least
-  `names_stopped_together` (3) names of a class going stale with one last price on one close (`names_stopped_together`), and live names
-  whose prices, after moving, print one identical value for more than `stale_sessions` sessions to the end
-  (`constant_prints_at_end`, a forward fill?);
-- a name is sparse when its own median print spacing leaves at least `stale_sessions` sessions without a price
-  between prints (monthly or quarterly data). A share of sparse names of at least the class's price-stop share (or `sparse_share`, 0.9, when it has none) is
-  refused before the run (`[sparse_prints]`, naming them; `validate` at `universe.delisting.stale_sessions`): raise
-  `stale_sessions` to at least the longest spacing (a publication lag adds to it) and `reuse_after_sessions` at
-  least 2 above it; fewer sparse names are disclosed (`sparse_names`);
+  disclosed (`names_stopped_together`). The same rule is replayed before the run, before the search ledger's start
+  entry (no trial recorded), on the root view close by close with the prints known by each close (a publication
+  lag included), and `validate` reports it at `period.end`; it also refuses a class none of whose names has a price
+  within `stale_sessions` of any close of the period (data that ends before the period). Archetypes at
+  `stale_sessions` 5: 27 of 30 names stale in one window refuse, 26 of 30 book 26 delistings; data ending 5
+  sessions or fewer before the period's end is not refused (the marks are carried). Disclosed, never refused: at
+  least `universe.delisting.names_stopped_together` (3) names of a class going stale with one last price on one
+  close (`names_stopped_together`), and live names whose prices, after moving, print one identical value for more
+  than `stale_sessions` sessions to the end (`constant_prints_at_end`: a forward fill?);
+- **sparse prints.** A name is sparse when its own median print spacing leaves at least `stale_sessions` sessions
+  without a price between prints (monthly or quarterly data). A share of sparse names of at least the class's
+  price-stop share (or `universe.delisting.sparse_share`, 0.9, when it has none) is refused before the run
+  (`[sparse_prints]`, naming them; `validate` at `universe.delisting.stale_sessions`): raise `stale_sessions` to
+  at least the longest spacing (a publication lag adds to it) and `reuse_after_sessions` to at least 2 above it;
+  fewer sparse names are disclosed (`sparse_names`);
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
   equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
 - a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
@@ -1960,6 +1988,28 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
    of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
    validate again and read `time_shift_unreachable` before running it.
+5. Data and schedule refusals come before the run's ledger entry (no trial is recorded) and `validate` reports
+   them with a catalog; each message names its fix, which the client offers:
+   - `[orders_cannot_fill]` (`schedule.time`): most orders would go to a session that closes after the next
+     decision (an explicit 16:00 off XNYS, a daily lag): `cutoff_local: close`, `lag_sessions: 0`, the defaults
+     (decide at the close), or decide less often. `[margin_without_close]`: `close_margin` needs `time: close`;
+   - `[prices_stop]` (`period.end`): a class's prices stop (the data ends, pauses or was renamed): extend or cut the
+     data, raise `stale_sessions` (a publication lag, another calendar's holiday, sparse prints for a while), or
+     set the class's or the universe's `prices_stop_share` to `off` / null to book delistings;
+   - `[sparse_prints]` (`universe.delisting.stale_sessions`): monthly or quarterly names: raise `stale_sessions` to
+     the quoted spacing and `reuse_after_sessions` to at least 2 above it; `[reuse_not_after_stale]`: the same
+     bound on the sheet;
+   - `[dated_after_known]`, `[not_a_session]`, `[action_session_collision]`, `[dividend_crosses_split]`
+     (`instruments`): fix the rows as the message says (stamp `known_at`, drop or redate non-session values,
+     merge or correct actions); `[source_changed]`: a file changed after the catalog read it, rebuild the catalog;
+   - `[bad_model_params]`, `[model_not_installed]`: fix the params, install the model.
+6. Show the run's new disclosures with their counts: on fills `orders_carried`, `cancelled_after_session_closed`,
+   `orders_replaced_before_session`, `filled_after_first_session`, `fills_repriced`, `repricing_large`,
+   `late_dividend_through_bad_print`; on the data `actions_moved_to_session`, `non_session_rows_dropped`,
+   `value_rows_known_before_close`, `names_stopped_together`, `sparse_names`, `constant_prints_at_end`; on
+   delistings `delisting_reversed`, `prices_resumed_as_new` (the amount not booked back for a held name),
+   `late_after_reuse`, `implausible_growth`. `validate` also warns `fills_wait_for_publication` and
+   `decisions_without_own_close` (closes known after the decision taken at them).
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
