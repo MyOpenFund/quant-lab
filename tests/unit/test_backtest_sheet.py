@@ -850,9 +850,9 @@ def test_reuse_must_exceed_stale():
     assert problem(raises_sheet(with_delisting(reuse_after_sessions=1)), "greater_than_equal")
     assert (
         parse_sheet(
-            with_delisting(stale_sessions=21, reuse_after_sessions=22)
+            with_delisting(stale_sessions=21, reuse_after_sessions=23)
         ).universe.delisting.reuse_after_sessions
-        == 22
+        == 23
     )
 
 

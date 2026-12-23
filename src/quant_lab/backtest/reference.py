@@ -35,6 +35,9 @@ The rules, as the reference applies them:
   newer than the entity's mark, on or after the first tradable session of ``t_d``, and observed after ``t_d``;
   it fills at that price's ``known_at``. The price is the raw close (``price``), the level (``index``) or the
   synthetic level, 1 at the first mark times every growth since (``return``).
+- **Reused ids.** A price for a session at least ``universe.delisting.reuse_after_sessions`` sessions after the
+  mark (strictly between) is the first mark of a new instrument: no growth crosses the gap (unless the class sets
+  ``resume_beyond_bound: reverse``).
 - **Staleness.** At a session's close, an entity is stale when at least ``universe.delisting.stale_sessions``
   sessions lie strictly between its mark (the newest mark known at that close) and the session.
 """
@@ -87,10 +90,17 @@ class _Mark:
 class _Entity:
     kind: str
     basis: str
+    new_instrument: bool = True  # the class's resume_beyond_bound: a print after the reuse bound restarts
+    cost_bp: float = 0.0  # its class's trading cost
     rows: list[tuple] = field(default_factory=list)  # (known_at, rank, session, role, value, observed_at)
     marks: list[_Mark] = field(default_factory=list)
     known: list[datetime] = field(default_factory=list)  # the marks' known_at, for bisect
     versions: dict[date, list[tuple[datetime, float]]] = field(default_factory=dict)  # price / level versions
+    # per session, each revision of a booked print: (known_at, old, new, level ratio, ratio after, next mark)
+    corrections: dict[date, list[tuple]] = field(default_factory=dict)
+    parts: dict[date, tuple[float, float]] = field(
+        default_factory=dict
+    )  # (shares, cash) of each price growth
 
 
 class ReferencePath:
@@ -111,6 +121,7 @@ class ReferencePath:
             self.cutoff = time(hh, mm)
         self.lag = av.lag_sessions
         self.stale_sessions = sheet.universe.delisting.stale_sessions
+        self.reuse_after_sessions = sheet.universe.delisting.reuse_after_sessions
         self.entities: dict[str, _Entity] = {}
         self._session_ok: dict[date, bool] = {}
         self._closes: dict[date, datetime] = {}
@@ -177,7 +188,12 @@ class ReferencePath:
         for e, d, v, k, o in rows:
             ent = self.entities.get(e)
             if ent is None:
-                ent = self.entities[e] = _Entity(spec.kind, getattr(spec, "dividend_basis", "post_split"))
+                ent = self.entities[e] = _Entity(
+                    spec.kind,
+                    getattr(spec, "dividend_basis", "post_split"),
+                    getattr(spec, "resume_beyond_bound", "new_instrument") == "new_instrument",
+                    getattr(spec, "cost_bp", None) or 0.0,
+                )
             ent.rows.append((k, rank, d, role, v, o))
 
     @staticmethod
@@ -213,26 +229,56 @@ class ReferencePath:
         ex_dates: list[date] = []  # sorted ex-dates of every action known so far
         mark: date | None = None
         level = 1.0
+        booked: set[date] = set()  # the sessions booked as marks so far
         for k, _, d, role, v, o in ent.rows:
             if role in _ACTIONS:
                 if d not in actions["dividends"] and d not in actions["splits"]:
                     bisect.insort(ex_dates, d)
                 actions[role][d] = v
                 continue
+            old = values.get(d)
+            if ent.kind != "return" and old is not None and old != v and d in booked:
+                nxt = next((m.session for m in ent.marks if m.session > d), None)
+                ent.corrections.setdefault(d, []).append((k, old, v, *self._ratio(ent, d, old, v), nxt))
             values[d] = v
             if ent.kind != "return":
                 ent.versions.setdefault(d, []).append((k, v))
             if mark is None:
                 ent.marks.append(_Mark(d, k, o, None, v if ent.kind != "return" else 1.0))
+                booked.add(d)
                 mark = d
                 continue
             if d <= mark:
                 continue
+            if (
+                ent.new_instrument
+                and self.calendar.sessions_strictly_between(mark, d) >= self.reuse_after_sessions
+            ):
+                # a print after the reuse bound: the id names a new instrument, its first mark (no growth)
+                level = 1.0
+                ent.marks.append(_Mark(d, k, o, None, v if ent.kind != "return" else 1.0))
+                mark = d
+                continue
             g = self._growth(ent, mark, d, values, actions, ex_dates)
+            if ent.kind == "price":
+                ent.parts[d] = self._parts(ent, mark, d, actions, ex_dates)
             level *= g
             ent.marks.append(_Mark(d, k, o, g, v if ent.kind != "return" else level))
+            booked.add(d)
             mark = d
         ent.known = [m.known_at for m in ent.marks]
+
+    @staticmethod
+    def _ratio(ent: _Entity, d: date, old: float, new: float) -> tuple[float, float]:
+        """A revision of session ``d``'s print, by the reference's own reading: the price ratio, unless the growth
+        booked at ``d`` held a dividend (a dividend known later is not in it), then ``(new x shares + cash) / (old
+        x shares + cash)`` of that growth; and the ratio of the level from the next mark on, ``ratio x old /
+        new`` (1 without such a dividend)."""
+        shares, cash = ent.parts.get(d, (1.0, 0.0))
+        if cash == 0.0:
+            return new / old, 1.0
+        ratio = (new * shares + cash) / (old * shares + cash)
+        return ratio, ratio * old / new
 
     @staticmethod
     def _growth(ent: _Entity, m: date, s: date, values, actions, ex_dates) -> float:
@@ -240,13 +286,19 @@ class ReferencePath:
             return 1.0 + values[s]
         if ent.kind == "index":
             return values[s] / values[m]
+        shares, cash = ReferencePath._parts(ent, m, s, actions, ex_dates)
+        return (shares * values[s] + cash) / values[m]
+
+    @staticmethod
+    def _parts(ent: _Entity, m: date, s: date, actions, ex_dates) -> tuple[float, float]:
+        """One share held at ``m`` walked to ``s``: the shares and the dividend cash."""
         shares, cash = 1.0, 0.0
         for x in ex_dates[bisect.bisect_right(ex_dates, m) : bisect.bisect_right(ex_dates, s)]:
             if x in actions["splits"]:
                 shares *= actions["splits"][x]
             if x in actions["dividends"]:
                 cash += actions["dividends"][x] * (shares if ent.basis == "post_split" else 1.0)
-        return (shares * values[s] + cash) / values[m]
+        return shares, cash
 
     # --- queries ----------------------------------------------------------------------------------------
 
@@ -318,10 +370,40 @@ class ReferencePath:
                 out.append(c)
         return out
 
+    def stale_at(self, entity: str, t: datetime, session: date) -> bool:
+        """Whether the entity is stale at a decision at ``t`` on ``session``: its mark at ``t`` is at least
+        ``stale_sessions`` sessions before ``session`` (a decision before the close sees no stale check yet)."""
+        m = self.mark_at(entity, t)
+        if m is None or m >= session or session not in self._index:
+            return False
+        return self._index[session] - self._index[m] - 1 >= self.stale_sessions
+
     def versions(self, entity: str, session: date) -> list[tuple[datetime, float]]:
         """The price or level versions of one session, in ``known_at`` order."""
         ent = self.entities.get(entity)
         return [] if ent is None else list(ent.versions.get(session, ()))
+
+    def corrections(self, entity: str, session: date) -> list[tuple]:
+        """The revisions of a booked print of one session, in ``known_at`` order: ``(known_at, old, new, ratio,
+        after, next mark)``: the level ratio at the session (the price ratio unless the growth booked there held
+        a dividend), the ratio of the level from the next mark on (1 without such a dividend) and that next mark
+        (``None`` while the session is the mark)."""
+        ent = self.entities.get(entity)
+        return [] if ent is None else list(ent.corrections.get(session, ()))
+
+    def all_corrections(self, entity: str) -> list[tuple]:
+        """Every revision of the entity's booked prints, in ``known_at`` order: ``(known_at, session, old, new,
+        ratio, after, next mark)``."""
+        ent = self.entities.get(entity)
+        if ent is None:
+            return []
+        out = [(c[0], d, *c[1:]) for d, cs in ent.corrections.items() for c in cs]
+        return sorted(out, key=lambda c: (c[0], c[1]))
+
+    def cost_bp(self, entity: str) -> float:
+        """The trading cost of the entity's class in basis points of the traded value (0 when none)."""
+        ent = self.entities.get(entity)
+        return 0.0 if ent is None else ent.cost_bp
 
     def kind(self, entity: str) -> str | None:
         ent = self.entities.get(entity)

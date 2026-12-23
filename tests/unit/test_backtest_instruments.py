@@ -597,38 +597,24 @@ def test_an_action_outside_the_calendar_names_its_series_and_entity():
         _check(w)
 
 
-def test_dated_after_known_allowed_on_a_class_that_says_so():
-    """A return fixed in advance (a bill bought at a declared rate) is dated weeks after it is known."""
-    k = {
-        "bill": {
-            "kind": "return",
-            "source": "mkt",
-            "currency": "USD",
-            "returns": "returns",
-            "dated_after_known": "allow",
-        }
-    }
+def test_a_return_fixed_in_advance_is_still_refused_with_its_fix():
+    """A bill bought at a declared rate is earned at its session, not when the rate is known: no option allows
+    a row dated weeks after it was known."""
+    k = {"bill": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"}}
     w = (
         World(("A",))
         .ret("A", date(2024, 1, 2), 0.0)
         .ret("A", date(2024, 1, 31), 0.004, known=close_at(date(2024, 1, 2)))
     )
-    book = _check(w, kinds=k)
-    allowed = {d.code: d for d in book.disclosures}["dated_after_known_allowed"]
-    assert allowed.count == 1 and "mkt:returns" in allowed.message
-    k["bill"]["dated_after_known"] = "refuse"
     with pytest.raises(
-        QuantLabError, match=r"^\[dated_after_known\].*session before valid_date.*dated_after_known: allow"
+        QuantLabError,
+        match=r"^\[dated_after_known\].*still earned at its session: stamp known_at at that session's close.*"
+        r"separate series",
     ):
         _check(w, kinds=k)
-
-
-def test_dated_after_known_defaults_to_refuse_on_every_kind():
-    s = World(("A",)).sheet(kinds={
-        "p": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
-        "i": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
-        "r": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"}})  # fmt: skip
-    assert {c.dated_after_known for c in s.instruments.values()} == {"refuse"}
+    k["bill"]["dated_after_known"] = "allow"
+    with pytest.raises(Exception, match="dated_after_known"):  # the option does not exist
+        World(("A",)).sheet(kinds=k)
 
 
 def _book(calendar: str) -> InstrumentBook:
@@ -675,3 +661,18 @@ def test_value_rows_known_before_their_close_are_counted():
     assert "value_rows_known_before_close" not in {
         x.code for x in _check(World(("A",)).price("A", D[0], 100)).disclosures
     }
+
+
+def test_actions_moved_counts_only_the_rows_booked():
+    """A withdrawn (zero) Saturday dividend, a superseded version and a move after the period are not counted."""
+    early = close_at(date(2024, 3, 1))
+    w = World(("A",), end=date(2024, 12, 31)).price("A", date(2024, 3, 15), 100).price("A", MON, 100)
+    w.dividend("A", SAT, 0.5, known=early).dividend(
+        "A", SAT, 0.6, known=close_at(date(2024, 3, 4))
+    )  # revised
+    w.dividend("A", date(2024, 3, 9), 0.5, known=early).dividend(
+        "A", date(2024, 3, 9), 0.0, known=close_at(date(2024, 3, 5))
+    )
+    w.dividend("A", date(2025, 3, 15), 0.5, known=early)  # after the period
+    moved = {d.code: d.count for d in _check(w).disclosures}
+    assert moved["actions_moved_to_session"] == 1

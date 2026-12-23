@@ -517,7 +517,8 @@ def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_cata
 
     def cherry(self, batch, ledger):
         held = {}
-        for e, o in list(self._pending.items()):
+        for e, queue in list(self._pending.items()):
+            o = queue[0]  # the oldest pending order of the entity
             if e in batch.index:
                 j = batch.index[e]
                 pc = next_close(e, batch.sessions[j], batch.known[j])

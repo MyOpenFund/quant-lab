@@ -29,9 +29,15 @@ order. Each entity has a **mark**: the last session whose price is booked.
   from the mark (price: ``(raw(s') F(m, s') + sum_x D_x F(m, x)) / raw(m)``, ``F`` the product of split factors
   with ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']``; ``pre_split`` dividends are not
   scaled; index: ``level(s')/level(m)``; return: ``1 + r(s')``);
-- a new value for the mark's own session gives ``MarkCorrection(ratio = new/old)``;
+- a new value for the mark's own session gives ``MarkCorrection`` whose ``ratio`` is that of the level:
+  ``R_new / R_old`` of the segment ending at the mark with the actions its growth booked (the price ratio
+  ``new/old`` unless that growth held a dividend);
 - a first print for an older session gives ``LatePrint`` (counted, never booked); a revision of an older
-  session gives ``OlderCorrection`` (counted, no entry: the next growth already uses the corrected chain);
+  session gives ``OlderCorrection`` with the same level ``ratio`` and ``carried_to`` (counted; the next growth
+  already used the corrected chain, so the ledger only re-prices a fill at that session and moves the held
+  value's attribution back to it, see ``accounting``). With a dividend booked in the growth of the segment
+  ending at the session, the held value does not telescope: ``after`` (``ratio x old / new``) rescales the level
+  from ``carried_to`` on;
 - an action first known (or revised) after its ex-date was booked gives ``SegmentDelta`` on the booked
   segment holding it: ``R_new - R_booked`` recomputed now (causes ``late_action`` / ``action_revision``);
 - a return row for a session below the mark gives ``SegmentDelta`` with ``delta = r`` (``late_return``) or
@@ -86,6 +92,7 @@ class FirstMark:
     session: date
     value: float
     observed_at: datetime
+    across: float | None = None  # a reused id's restart: the growth the gap would have carried (never booked)
 
 
 @dataclass(frozen=True)
@@ -127,9 +134,19 @@ class LatePrint:
 
 @dataclass(frozen=True)
 class OlderCorrection:
+    """A revision of a session older than the mark. ``ratio`` is the level's at ``session`` (``R_new / R_old`` of
+    the segment ending there, as booked: the price ratio ``new / old`` without a booked dividend); ``carried_to``
+    is the end of the booked segment that starts at ``session`` (where the held-through value telescoped);
+    ``after`` is the ratio of the level from ``carried_to`` on (``ratio x old / new``: 1 without a booked dividend,
+    where the level telescopes). ``ratio`` and ``carried_to`` are ``None`` when nothing booked can be re-priced:
+    a return class, or a session that never was a mark."""
+
     entity: str
     known_at: datetime
     session: date
+    ratio: float | None = None
+    carried_to: date | None = None
+    after: float = 1.0
 
 
 DataEvent = FirstMark | NewMark | MarkCorrection | SegmentDelta | LatePrint | OlderCorrection
@@ -248,10 +265,13 @@ class InstrumentBook:
     """The sheet's instrument classes and their series; reads no data. ``class_of`` fills as entities are
     seen by the tracker."""
 
-    def __init__(self, classes: dict, calendar: str, period_end: date | None = None) -> None:
+    def __init__(self, classes: dict, calendar: str, period_end: date | None = None,
+                 reuse_after_sessions: int | None = None) -> None:  # fmt: skip
         self.classes = dict(classes)
         self.calendar = TradingCalendar(calendar)
         self.period_end = period_end  # action rows taking effect after it never refuse a run
+        # a name printing again after at least this many sessions without a price is a new instrument (None: never)
+        self.reuse_after_sessions = reuse_after_sessions
         self._class_of: dict[str, str] = {}
         self._action_session: dict[date, date] = {}
         self.disclosures: list[Disclosure] = []
@@ -270,7 +290,8 @@ class InstrumentBook:
 
     @classmethod
     def from_sheet(cls, sheet) -> InstrumentBook:
-        return cls(sheet.instruments, sheet.schedule.calendar, sheet.period.end)
+        return cls(sheet.instruments, sheet.schedule.calendar, sheet.period.end,
+                   sheet.universe.delisting.reuse_after_sessions)  # fmt: skip
 
     def class_of(self, entity: str) -> str | None:
         return self._class_of.get(entity)
@@ -358,8 +379,7 @@ class InstrumentBook:
         return out
 
     def _reset_disclosures(self) -> None:
-        drop = ("non_session_rows_dropped", "actions_moved_to_session", "dated_after_known_allowed",
-                "value_rows_known_before_close")  # fmt: skip
+        drop = ("non_session_rows_dropped", "actions_moved_to_session", "value_rows_known_before_close")
         self.disclosures = [d for d in self.disclosures if d.code not in drop]
 
     def _check_series(self, view, s: _Series) -> None:
@@ -418,17 +438,23 @@ class InstrumentBook:
                 Disclosure("non_session_rows_dropped", f"{s.source}:{s.series_id}: {n} row(s) dropped", n)
             )
             df = df[ok]
-        self._check_dated_after_known(s, spec, df)
+        self._check_dated_after_known(s, df)
         return df
 
-    def _check_dated_after_known(self, s: _Series, spec, df: pd.DataFrame) -> None:
-        """``[dated_after_known]`` (or, with ``dated_after_known: allow``, a disclosure), and the count of rows
-        known before their session's close (the residual the slack lets through: disclosed)."""
+    def _check_dated_after_known(self, s: _Series, df: pd.DataFrame) -> None:
+        """``[dated_after_known]``, and the count of rows known before their session's close (the residual the
+        slack lets through: disclosed)."""
         if df.empty:
             return
         days = self.calendar.session_days()
-        known = df["known_at"].dt.tz_convert(self.calendar.tz).dt.tz_localize(None)
-        local = known.to_numpy().astype("datetime64[D]")
+        known_utc = df["known_at"].dt.tz_convert(None).to_numpy()
+        local = (
+            df["known_at"]
+            .dt.tz_convert(self.calendar.tz)
+            .dt.tz_localize(None)
+            .to_numpy()
+            .astype("datetime64[D]")
+        )
         pos = np.searchsorted(days, local, side="right") + (DATED_AFTER_KNOWN_SLACK_SESSIONS - 1)
         inside = pos < len(days)
         limit = np.where(inside, days[np.minimum(pos, len(days) - 1)], np.datetime64("9999-12-31", "D"))
@@ -436,31 +462,20 @@ class InstrumentBook:
         valid = np.array(list(uniq), dtype="datetime64[D]")[inv]
         bad = valid > limit
         if bad.any():
-            n = int(bad.sum())
-            if spec.dated_after_known == "allow":
-                self.disclosures.append(
-                    Disclosure(
-                        "dated_after_known_allowed",
-                        f"{s.source}:{s.series_id}: {n} row(s) dated more than {DATED_AFTER_KNOWN_SLACK_SESSIONS} "
-                        f"session(s) after the day they were known, allowed (dated_after_known: allow on class "
-                        f"{s.cls!r})",
-                        n,
-                    )
-                )
-            else:
-                r = df[bad].iloc[0]
-                raise QuantLabError(
-                    "dated_after_known",
-                    f"{s.source}:{s.series_id}: {n} row(s) dated more than {DATED_AFTER_KNOWN_SLACK_SESSIONS} "
-                    f"session(s) after the day they were known (first: {r['entity']} {r['valid_date']}, known at "
-                    f"{pd.Timestamp(r['known_at']).isoformat()}): stamp known_at when the value was published, its "
-                    "local date no earlier than the session before valid_date (a typed date or time is the usual "
-                    f"cause), or set dated_after_known: allow on class {s.cls!r} for values fixed in advance (a bill "
-                    "bought at a declared rate)",
-                )
-        closes = {d: self.calendar.close_utc(d) for d in uniq}
-        close = pd.DatetimeIndex([closes[d] for d in uniq]).to_numpy()[inv]
-        early = int((df["known_at"].to_numpy() < close).sum())
+            r = df[bad].iloc[0]
+            raise QuantLabError(
+                "dated_after_known",
+                f"{s.source}:{s.series_id}: {int(bad.sum())} row(s) dated more than "
+                f"{DATED_AFTER_KNOWN_SLACK_SESSIONS} session(s) after the day they were known (first: {r['entity']} "
+                f"{r['valid_date']}, known at {pd.Timestamp(r['known_at']).isoformat()}): stamp known_at when the "
+                "value was published, its local date no earlier than the session before valid_date (a typed date "
+                "or time is the usual cause); a value fixed in advance is still earned at its session: stamp "
+                "known_at at that session's close, and publish the declared rate as a separate series for the model",
+            )
+        uniq_close = np.array(
+            [np.datetime64(self.calendar.close_utc(d).replace(tzinfo=None), "ns") for d in uniq]
+        )
+        early = int((known_utc < uniq_close[inv]).sum())
         if early:
             self.disclosures.append(
                 Disclosure(
@@ -472,7 +487,7 @@ class InstrumentBook:
                 )
             )
 
-    def _latest_actions(self, view, s: _Series, spec, df: pd.DataFrame) -> pd.DataFrame:
+    def _latest_actions(self, s: _Series, df: pd.DataFrame) -> pd.DataFrame:
         """The latest value of each (entity, date) of an action series, neutral rows (a zero dividend, a split
         factor of 1) left out, with its session (``session``); rows taking effect after the period left out."""
         last = df.sort_values("known_at", kind="stable").drop_duplicates(
@@ -515,7 +530,7 @@ class InstrumentBook:
         is_moved = [a != b for a, b in zip(orig, moved, strict=True)]
         if not any(is_moved):
             return df
-        latest = self._latest_actions(view, s, spec, df)
+        latest = self._latest_actions(s, df)
         clash = latest[latest.duplicated(["entity", "session"], keep=False)]
         if not clash.empty:
             first = clash.sort_values(["entity", "session", "date"], kind="stable")
@@ -534,15 +549,17 @@ class InstrumentBook:
             and getattr(spec, "dividend_basis", "post_split") == "post_split"
         ):
             self._refuse_crossing(view, s, spec, latest)
-        n = len({(e, d) for e, d, m in zip(df["entity"], orig, is_moved, strict=True) if m})
-        self.disclosures.append(
-            Disclosure(
-                "actions_moved_to_session",
-                f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a {self.calendar.name} session "
-                "moved to the next session",
-                n,
+        # counted: the rows booked (the latest non-neutral value of each date, taking effect within the period)
+        n = int(sum(d != x for d, x in zip(latest["date"], latest["session"], strict=True)))
+        if n:
+            self.disclosures.append(
+                Disclosure(
+                    "actions_moved_to_session",
+                    f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a {self.calendar.name} "
+                    "session moved to the next session",
+                    n,
+                )
             )
-        )
         return df.assign(valid_date=moved)
 
     def _refuse_crossing(self, view, s: _Series, spec, dividends: pd.DataFrame) -> None:
@@ -612,13 +629,16 @@ class _State:
     dividends: dict[date, float] = field(default_factory=dict)
     splits: dict[date, float] = field(default_factory=dict)
     segments: list[list] = field(default_factory=list)  # [a, b, R_booked]
+    parts: dict[date, tuple[float, float]] = field(default_factory=dict)  # (F, div) booked at each price mark
+    life: date | None = None  # the first mark of the current life, after a restart (a reused id)
 
 
 class MarkTracker:
     """Turns newly known rows into data events (see the module docstring)."""
 
-    def __init__(self, book: InstrumentBook) -> None:
+    def __init__(self, book: InstrumentBook, reuse_after_sessions: int | None = None) -> None:
         self.book = book
+        self.reuse = reuse_after_sessions if reuse_after_sessions is not None else book.reuse_after_sessions
         self._st: dict[str, _State] = {}
         self.counts: dict[str, int] = defaultdict(int)
         self._high: datetime | None = None
@@ -640,6 +660,12 @@ class MarkTracker:
             return 1.0 + st.returns[s]
         if st.kind == "index":
             return st.prices[s] / st.prices[m]
+        f, div = self._parts(st, m, s)
+        return (st.prices[s] * f + div) / st.prices[m]
+
+    def _parts(self, st: _State, m: date, s: date) -> tuple[float, float]:
+        """A price segment's split factor ``F(m, s)`` and its dividends in shares of ``s`` (the growth is
+        ``(raw(s) F + div) / raw(m)``)."""
         basis = self.book.classes[st.cls].dividend_basis
 
         def factor(lo: date, hi: date) -> float:
@@ -653,7 +679,20 @@ class MarkTracker:
         for x, amount in st.dividends.items():
             if m < x <= s:
                 div += amount * (factor(m, x) if basis == "post_split" else 1.0)
-        return (st.prices[s] * factor(m, s) + div) / st.prices[m]
+        return factor(m, s), div
+
+    @staticmethod
+    def _level_ratio(st: _State, s: date, old: float, new: float) -> tuple[float, float]:
+        """The ratio a correction of session ``s``'s print (``old`` to ``new``) applies to the level at ``s``, and
+        the one it applies from the next mark on. The first is ``R_new / R_old`` of the segment ending at ``s``
+        with the actions its growth booked (a dividend known later went to cash, not into the level): ``(new F +
+        D) / (old F + D)``, the price ratio without a booked dividend. The next growth divides by the print, so
+        the level from the next mark on moves by ``ratio x old / new``: 1 without a booked dividend."""
+        f, div = st.parts.get(s, (1.0, 0.0))
+        if div == 0.0:
+            return new / old, 1.0
+        ratio = (new * f + div) / (old * f + div)
+        return ratio, ratio * old / new
 
     # --- reading ----------------------------------------------------------------------------------------
 
@@ -727,13 +766,47 @@ class MarkTracker:
             )
         ]
 
+    def _restarts(self, st: _State, s: date, v: float) -> float | None:
+        """A print ``s`` after at least ``reuse`` sessions without a price, on a class whose
+        ``resume_beyond_bound`` is ``new_instrument``: the id names a new instrument. The state restarts (no
+        growth across the gap, the old life's prices forgotten; actions dated after ``s``, the new life's, kept);
+        counted. Returns the growth the gap would have carried (``FirstMark.across``), else None."""
+        if self.reuse is None or st.mark is None or s <= st.mark:
+            return None
+        if getattr(self.book.classes[st.cls], "resume_beyond_bound", "new_instrument") != "new_instrument":
+            return None
+        if self.book.calendar.sessions_strictly_between(st.mark, s) < self.reuse:
+            return None
+        if st.kind == "return":
+            across = 1.0 + v
+        else:
+            st.prices[s] = v
+            across = self._growth(st, st.mark, s)
+        fresh = _State(st.cls, st.kind)
+        fresh.dividends = {x: a for x, a in st.dividends.items() if x > s}
+        fresh.splits = {x: a for x, a in st.splits.items() if x > s}
+        st.__dict__.update(fresh.__dict__)
+        st.life = s
+        self.counts["prices_resumed_as_new"] += 1
+        return across
+
+    def _old_life(self, st: _State, s: date) -> bool:
+        """A row of the life before a restart, known after it: counted, never booked."""
+        if st.life is not None and s < st.life:
+            self.counts["late_after_reuse"] += 1
+            return True
+        return False
+
     def _on_value(self, st: _State, e: str, s: date, v: float, k: datetime, o: datetime) -> list:
         if st.kind == "return":
             return self._on_return(st, e, s, v, k, o)
+        if self._old_life(st, s):
+            return []
+        across = self._restarts(st, s, v)
         if st.mark is None:
             st.prices[s] = v
             st.mark, st.first, st.mark_value = s, s, v
-            return [FirstMark(e, k, s, v, o)]
+            return [FirstMark(e, k, s, v, o, across)]
         if s == st.mark:
             old = st.prices[s]
             st.prices[s] = v
@@ -741,7 +814,7 @@ class MarkTracker:
                 return []
             st.mark_value = v
             self.counts["corrections_booked"] += 1
-            return [MarkCorrection(e, k, s, v / old)]
+            return [MarkCorrection(e, k, s, self._level_ratio(st, s, old, v)[0])]
         if s < st.mark:
             seen = s in st.prices
             old = st.prices.get(s)
@@ -752,19 +825,28 @@ class MarkTracker:
             if old == v:
                 return []
             self.counts["older_corrections"] += 1
-            return [OlderCorrection(e, k, s)]
+            carried = next((seg[1] for seg in st.segments if seg[0] == s), None)
+            if carried is None:
+                return [OlderCorrection(e, k, s, None, None)]
+            ratio, after = self._level_ratio(st, s, old, v)
+            return [OlderCorrection(e, k, s, ratio, carried, after)]
         st.prices[s] = v
         m = st.mark
         g = self._growth(st, m, s)
+        if st.kind == "price":
+            st.parts[s] = self._parts(st, m, s)
         st.segments.append([m, s, g])
         st.mark, st.mark_value = s, v
         return [NewMark(e, k, s, m, g, v, o)]
 
     def _on_return(self, st: _State, e: str, s: date, r: float, k: datetime, o: datetime) -> list:
+        if self._old_life(st, s):
+            return []
+        across = self._restarts(st, s, r)
         if st.mark is None:
             st.returns[s] = r
             st.mark, st.first, st.level, st.mark_value = s, s, 1.0, 1.0
-            return [FirstMark(e, k, s, 1.0, o)]
+            return [FirstMark(e, k, s, 1.0, o, across)]
         if s > st.mark:
             st.returns[s] = r
             m = st.mark

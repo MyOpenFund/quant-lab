@@ -63,9 +63,13 @@ Python loop:
   has no stream (`[system_knowledge_stream]`);
 - `panel(source, id, entities=, start=, end=)` returns the latest known version of each (entity, valid date)
   as a date × entity table (NaN where there is no row), updated incrementally when successive instants
-  increase.
+  increase;
+- `panel_first_known(source, id, entities=, start=, end=)` returns, on the same cells, the instant each was
+  first known (int64 ns; `np.iinfo("int64").max` where there is no row): the order a reader that met the rows
+  one by one saw them in (the backtest's market reader decides a reused id's restart on it). It is a logged read;
+  on a system-knowledge table it is disclosed and its instants are clamped to `as_of`.
 
-All three are covered by the truncation-invariance tests; a new root view, for example on a truncated
+The first three are covered by the truncation-invariance tests; a new root view, for example on a truncated
 catalog, starts with an empty index.
 
 ## Availability
@@ -155,13 +159,15 @@ registration commit. The dates are recorded in the result and printed in the rep
 `create_snapshot(catalog, dir)` writes a manifest of every input the catalog reads: its name (source name
 and file name, never a path), sha256, row count and latest known-at. Its id is the hash of those inputs,
 so the same data gives the same id: the same bytes under the same names (a file saved with CRLF line ends has
-another id than its LF copy). An input also carries the roles of its source's tables other than
-`observations` (`roles`, from the source's `table_roles()`, written only when there are some): a catalog that reads a
-table as system knowledge has another id than one that reads it on the clock, and a catalog without such a table
-keeps the id it had before roles were recorded. File sources read each file once, hash those bytes and parse them
-(peak memory at load holds the bytes and the parsed data together: about twice a multi-GB file), so the
-fingerprint names the data served; `fingerprint()` refuses with `[source_changed]` a file the disk no longer
-holds as read (rebuild the catalog), and a run takes that fingerprint (`collect_inputs(basis="loaded")`).
+another id than its LF copy). An input also carries the roles of its source's tables other than `observations`
+(`roles`, from the source's `table_roles()`, written only when there are some): a catalog that reads a table as
+system knowledge has another id than one that reads it on the clock, and a catalog without such a table keeps
+the id it had before roles were recorded.
+
+File sources read each file once, hash those bytes and parse them (peak memory at load holds the bytes and the
+parsed data together: about twice a multi-GB file), so the fingerprint names the data served. `fingerprint()`
+refuses with `[source_changed]` a file the disk no longer holds as read (rebuild the catalog) and with
+`[source_not_found]` a file deleted since; a run takes that fingerprint (`collect_inputs(basis="loaded")`).
 `verify_snapshot` hashes the disk as it stands (`basis="disk"`, the sources' `disk_fingerprint()`, forwarded by
 every catalog view) and refuses a catalog whose inputs differ (`[snapshot_mismatch]`, naming the changed, missing
 and added inputs), and one that read other bytes than the disk now holds (`basis="read"`: rebuild it). The gate requires the registration

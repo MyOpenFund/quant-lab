@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from quant_lab.backtest.accounting import CashTerms, Ledger
-from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, SegmentDelta
+from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, OlderCorrection, SegmentDelta
 from quant_lab.backtest.universe import DelistingPolicy
 from quant_lab.errors import QuantLabError
 
@@ -37,15 +37,88 @@ def test_new_mark_grows_value_and_level():
     led.check_identity()
 
 
-def test_correction_applies_to_value_held_into_the_mark_only():
+def test_correction_reprices_a_fill_at_the_mark_at_constant_units():
     led = ledger_with()
     led.apply(mark("A", S[0], S[1], 1.0))  # V_into(m) = 100
-    led.trade("A", 50.0, AT, S[1], None)  # buy 50 at m
+    led.trade("A", 50.0, AT, S[1], None)  # buy 50 units at m
+    cash, pnl = led.cash, led.attribution[S[1]]
     led.apply(MarkCorrection("A", AT, S[1], 1.02))
-    assert led.value("A") == pytest.approx(152.0)
+    assert led.value("A") == pytest.approx(153.0) and led.units("A") == pytest.approx(150.0)
+    assert led.cash - cash == pytest.approx(-1.0)  # the 50 bought cost 51 at the corrected price
+    assert led.attribution[S[1]] - pnl == pytest.approx(2.0)  # only the value held into the mark gains
     led.apply(mark("A", S[1], S[2], 1.1))
-    assert led.value("A") == pytest.approx(167.2) and led.counters["fills_on_corrected_prices"] == 1
+    assert led.value("A") == pytest.approx(168.3) and led.counters["fills_repriced"] == 1
+    rec = led.take_interval()
+    assert rec.cash_legs["repricing"] == pytest.approx(-1.0)
+    assert [(x.entity, x.session) for x in rec.repriced] == [("A", S[1])]
+    assert rec.repriced[0].d_value == pytest.approx(1.0) and rec.repriced[0].d_cost == 0.0
+    assert rec.positions["A"]["steps"][-2] == ("c", pytest.approx(3.0))  # the position's value change
     led.check_identity()
+
+
+def test_two_opposite_fills_on_one_session_reprice_cost_on_abs():
+    """+0.3 and -0.1 of value at one session, ratio 10, 10 bp: the value difference on the net, the cost
+    difference on the sum of the absolute values."""
+    led = Ledger(initial_equity=1.0)
+    led.apply(first("A"))
+    led.apply(mark("A", S[0], S[1], 1.0))
+    led.trade("A", 0.3, AT, S[1], 10.0)
+    led.trade("A", -0.1, AT, S[1], 10.0)
+    led.apply(MarkCorrection("A", AT, S[1], 10.0))
+    (x,) = led.take_interval().repriced
+    assert x.d_value == pytest.approx(0.2 * 9, rel=1e-12)
+    assert x.d_cost == pytest.approx(0.4 * 9 * 10 / 1e4, rel=1e-12)
+    assert x.d_traded == pytest.approx(0.4 * 9, rel=1e-12)
+    assert led.value("A") == pytest.approx(2.0, rel=1e-12)
+    led.check_identity()
+
+
+@pytest.mark.parametrize("fix", [1.1, 10.0, 0.5])
+def test_a_full_sale_at_the_corrected_mark_stays_closed(fix):
+    """7beb545 left a short (fix above 1) or a long (below 1) after the correction of a full sale's mark."""
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 1.2))
+    led.trade("A", -led.units("A"), AT, S[1], 10.0)
+    assert led.value("A") == 0.0
+    cash = led.cash
+    led.apply(MarkCorrection("A", AT, S[1], fix))
+    assert led.value("A") == 0.0
+    assert led.cash - cash == pytest.approx(120.0 * (fix - 1.0) * (1 - 10 / 1e4), rel=1e-12)
+    led.check_identity()
+
+
+def test_an_older_correction_reprices_the_fill_and_moves_the_held_value_back():
+    """A fill at S[1] (50 units bought next to 100 held), its print corrected by 2 after the mark moved to S[2]:
+    the value does not change (it telescoped at S[2]), cash pays for the fill, and the attribution of the value
+    held through S[1] moves from S[2] back to S[1]."""
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 0.5))  # the bad print: V_into(S[1]) = 50
+    led.trade("A", 50.0, AT, S[1], 10.0)  # 50 units at 0.5: tau = 25
+    led.apply(mark("A", S[1], S[2], 2.4))  # the true growth from S[0] is 1.2: V = 75 x 2.4 = 180
+    v, cash = led.value("A"), led.cash
+    att1, att2 = led.attribution[S[1]], led.attribution[S[2]]
+    led.apply(OlderCorrection("A", AT, S[1], 2.0, S[2]))
+    assert led.value("A") == v and led.level("A") == pytest.approx(1.2)
+    d, dc = 25.0, 25.0 * 10 / 1e4
+    assert led.cash - cash == pytest.approx(-(d + dc), rel=1e-12)
+    assert led.attribution[S[1]] - att1 == pytest.approx(50.0 - dc, rel=1e-12)  # x = V_into (ratio - 1)
+    assert led.attribution[S[2]] - att2 == pytest.approx(-50.0 - d, rel=1e-12)
+    assert led.counters["fills_repriced"] == 1
+    rec = led.take_interval()
+    assert rec.cash_legs["repricing"] == pytest.approx(-(d + dc), rel=1e-12)
+    assert led._level_at(0, S[1]) == pytest.approx(1.0) and led._v_after[
+        led._row_of[S[1]], 0
+    ] == pytest.approx(150.0)
+    led.check_identity()
+
+
+def test_an_older_correction_without_ratio_books_nothing():
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 0.5))
+    led.apply(mark("A", S[1], S[2], 2.4))
+    cash, att = led.cash, dict(led.attribution)
+    led.apply(OlderCorrection("A", AT, S[1], None, None))
+    assert led.cash == cash and dict(led.attribution) == att and not led.counters.get("fills_repriced")
 
 
 def test_segment_delta_credits_cash_on_its_session():
@@ -274,3 +347,168 @@ def test_identity_scales_on_the_gross_book():
     led.cash += 1.0
     with pytest.raises(QuantLabError, match="ledger_identity"):
         led.check_identity()
+
+
+# --- re-pricing against a truth ledger ------------------------------------------------------------------------
+
+POL = DelistingPolicy(stale_sessions=2)
+
+
+def _pair(bad_growth, true_growth, *, sell=None):
+    """Two ledgers: ``A`` held at 100, a mark of S[1] with growth ``bad_growth`` (the truth ``true_growth``), 50
+    units bought there (or ``sell`` of the units sold); both then delisted at S[3] at that mark."""
+    out = []
+    for g in (bad_growth, true_growth):
+        led = ledger_with()
+        led.apply(mark("A", S[0], S[1], g))
+        led.trade("A", 50.0 if sell is None else -sell, AT, S[1], 10.0)
+        led.delist("A", AT, S[3], POL)
+        out.append(led)
+    return out
+
+
+@pytest.mark.parametrize("sell", [None, 30.0])
+def test_a_correction_of_a_delisted_holdings_fill_reprices_it(sell):
+    """A fill (a buy, or a partial sale) at the last print, then delisted at its stale mark, then the print
+    corrected while delisted: cash, the exit value and every session's attribution equal the truth's."""
+    bad, truth = _pair(0.1, 1.0, sell=sell)
+    bad.apply(MarkCorrection("A", AT, S[1], 10.0))
+    assert bad.counters["fills_repriced"] == 1
+    assert bad.cash == pytest.approx(truth.cash, rel=1e-12) and bad.exit_value("A") == pytest.approx(
+        truth.exit_value("A"), rel=1e-12
+    )
+    for s in S:
+        assert bad.attribution.get(s, 0.0) == pytest.approx(
+            truth.attribution.get(s, 0.0), rel=1e-12, abs=1e-12
+        ), s
+    for led in (bad, truth):  # prices resume: the reversal books the same
+        led.apply(mark("A", S[1], S[4], 1.05))
+        led.check_identity()
+    assert bad.cash == pytest.approx(truth.cash, rel=1e-12)
+    assert bad.attribution[S[4]] == pytest.approx(truth.attribution[S[4]], rel=1e-12)
+
+
+def test_a_position_sold_before_an_older_correction():
+    """Bought at a bad print at S[1], sold whole at S[2], the S[1] print corrected after: the position stays at 0
+    and cash and attribution are the truth's."""
+    leds = []
+    for g in (0.1, 1.0):
+        led = ledger_with()
+        led.apply(mark("A", S[0], S[1], g))
+        led.trade("A", 50.0, AT, S[1], 10.0)
+        led.apply(mark("A", S[1], S[2], 1.1 / g))
+        led.trade("A", -led.units("A"), AT, S[2], 10.0)
+        leds.append(led)
+    bad, truth = leds
+    bad.apply(OlderCorrection("A", AT, S[1], 10.0, S[2]))
+    assert bad.value("A") == 0.0 and bad.cash == pytest.approx(truth.cash, rel=1e-12)
+    for s in S[:3]:
+        assert bad.attribution[s] == pytest.approx(truth.attribution[s], rel=1e-12, abs=1e-12), s
+    bad.check_identity()
+
+
+# --- the tracker and the ledger together, against the truth (each scenario's prints replaced by their last
+# version, repeats dropped) ---------------------------------------------------------------------------------------
+
+_SS = [date(2024, 1, 2) + __import__("datetime").timedelta(days=d) for d in range(40)]
+_BASE = [("p", 0, 100.0), ("t", 0, 2.0)]  # two units held (level 1 at the first mark)
+_DV = [("div", 1, 2.0)]
+SCENARIOS = {
+    "buy at a bad stale mark, corrected while delisted, resume": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4),
+                                                                          ("p", 1, 101.0), ("p", 6, 104.0)],
+    "the same, corrected after the resume": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 6, 104.0),
+                                                     ("p", 1, 101.0)],
+    "partial sale at the bad mark, two corrections while delisted": _BASE + [("p", 1, 10.1), ("t", 1, -0.5), ("d", 4),
+                                                                             ("p", 1, 50.0), ("p", 1, 101.0)],
+    "short at the bad stale mark": [("p", 0, 100.0), ("p", 1, 10.1), ("t", 1, -3.0), ("d", 4), ("p", 1, 101.0),
+                                    ("p", 6, 104.0)],
+    "resume, resume print corrected": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 1, 101.0),
+                                               ("p", 6, 52.0), ("p", 6, 104.0)],
+    "resume, re-bought, old stale mark corrected": _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 6, 104.0),
+                                                            ("t", 6, 1.0), ("p", 1, 101.0)],
+    "dividend on s, after the next print, fills at s and the next": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 102.0), ("t", 2, 1.5), ("p", 1, 101.0), ("p", 3, 103.0)],
+    "dividend on s, held, corrected after a later print": _DV + _BASE + [("p", 1, 10.1), ("p", 2, 102.0),
+                                                                        ("p", 3, 103.0), ("p", 1, 101.0)],
+    "dividend on s, bought at s, ten times too high": _DV + [("p", 0, 100.0), ("p", 1, 1010.0), ("t", 1, 3.0),
+                                                            ("p", 2, 102.0), ("p", 3, 103.0), ("p", 1, 101.0)],
+    "dividend on s and a split on the next mark": _DV + [("split", 2, 2.0)] + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 51.0), ("t", 2, 1.5), ("p", 1, 101.0), ("p", 3, 51.5)],
+    "dividend on s, delisted at the next mark, s corrected, resume": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 102.0), ("t", 2, 1.0), ("d", 5), ("p", 1, 101.0), ("p", 7, 105.0)],
+    "dividend on s, two older corrections": _DV + _BASE + [("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 102.0),
+                                                          ("p", 1, 50.0), ("p", 1, 101.0), ("p", 3, 103.0)],
+    "dividend on s, s corrected, then the next mark": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("p", 2, 51.0), ("t", 2, 1.0), ("p", 1, 101.0), ("p", 2, 102.0),
+        ("p", 3, 103.0)],
+    "short, delisted, the resume print the stale mark of a second delisting, corrected while delisted": [
+        ("p", 0, 100.0), ("t", 0, -2.0), ("p", 1, 101.0), ("d", 4), ("p", 6, 52.0), ("t", 6, -1.0), ("d", 9),
+        ("p", 6, 104.0)],
+    "dividend on the exit mark, corrected after the resume": _DV + _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("d", 4), ("p", 6, 104.0), ("p", 1, 101.0), ("p", 7, 105.0)],
+    "late dividend known between the bad print and its correction": _BASE + [
+        ("p", 1, 10.1), ("t", 1, 3.0), ("div", 1, 2.0), ("p", 1, 101.0), ("p", 2, 102.0)],
+}  # fmt: skip
+
+
+def _play(steps, truth):
+    from backtest_world import World
+    from quant_lab.backtest.instruments import InstrumentBook, MarkTracker, _State
+
+    final = {stp[1]: stp[2] for stp in steps if stp[0] == "p"}
+    book = InstrumentBook.from_sheet(World(("A",)).sheet())
+    tracker, led = MarkTracker(book), Ledger(1000.0)
+    st = tracker._st["A"] = _State("stock", "price")
+    book._assign("stock", "A", AT)
+    seen: set[int] = set()
+    for stp in steps:
+        out = []
+        if stp[0] == "p":
+            i, v = stp[1], stp[2]
+            if truth:
+                if i in seen:
+                    continue
+                v = final[i]
+            seen.add(i)
+            out = tracker._on_value(st, "A", _SS[i], v, AT, AT)
+        elif stp[0] in ("div", "split"):
+            out = tracker._on_action(
+                st, "A", "dividends" if stp[0] == "div" else "splits", _SS[stp[1]], stp[2], AT
+            )
+        elif stp[0] == "t":
+            led.trade("A", stp[2], AT, _SS[stp[1]], 10.0)
+        else:
+            led.delist("A", AT, _SS[stp[1]], POL)
+        for ev in out:
+            led.apply(ev)
+        led.check_identity()
+    return led
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_tracker_and_ledger_against_the_truth(name):
+    bad, truth = _play(SCENARIOS[name], False), _play(SCENARIOS[name], True)
+
+    def held(led):
+        return led.exit_value("A") if led.is_delisted("A") else led.value("A")
+
+    assert bad.cash == pytest.approx(truth.cash, rel=1e-12, abs=1e-9)
+    assert held(bad) == pytest.approx(held(truth), rel=1e-12, abs=1e-12)
+    for s in _SS:
+        assert bad.attribution.get(s, 0.0) == pytest.approx(truth.attribution.get(s, 0.0), abs=1e-9), s
+
+
+def test_a_late_dividend_through_a_bad_print_keeps_its_cash():
+    """A dividend known after its ex-date was booked went to cash, grown through the bad print then booked: the
+    position is the truth's, the cash keeps that growth (a documented limit)."""
+    steps = _BASE + [
+        ("p", 1, 10.1),
+        ("t", 1, 3.0),
+        ("p", 2, 102.0),
+        ("div", 1, 2.0),
+        ("p", 1, 101.0),
+        ("p", 3, 103.0),
+    ]
+    bad, truth = _play(steps, False), _play(steps, True)
+    assert bad.value("A") == pytest.approx(truth.value("A"), rel=1e-12)
+    assert bad.cash != pytest.approx(truth.cash, rel=1e-6)

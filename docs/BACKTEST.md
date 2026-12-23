@@ -17,9 +17,9 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | top level | `schema`, `id`, `label`, `question`, `family`, `seed` (0), `description` |
 | `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
-| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `dated_after_known` (`refuse`, or `allow` for values fixed in advance) |
+| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `resume_beyond_bound` (`new_instrument`, or `reverse`), `prices_stop_share` (none: the universe's; a share; `off`) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
-| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (above `stale_sessions`, else `[reuse_not_after_stale]`)) |
+| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`), `implausible_growth` 5.0, `names_stopped_together` 3, `sparse_share` 0.9) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
@@ -63,6 +63,14 @@ params or an unknown one). Hashing only non-default leaves keeps a variant hash 
 defaulted field anywhere in the sheet; `VARIANT_REVISION` (2) is bumped only when a default's meaning changes
 (2: carried orders, decisions at the close, params hashed as validated). `booking_hash` covers the blocks that decide the booked event stream (period, sources,
 instruments, cash, universe, schedule, execution).
+
+**Data identity.** A run records its data fingerprint (`data.snapshot.catalog_fingerprint`): the sorted inputs of
+every source (name, sha256 of the bytes the source read, rows, latest known-at) with the roles of the tables other
+than `observations` (`SnapshotInput.roles`), so a catalog that reads a table as system knowledge is other data (a
+prepared run of it is `[prepared_mismatch]` for the honest catalog). File sources read each file once, hash those
+bytes and parse them; a file changed on disk after its source read it refuses the run (`[source_changed]`:
+rebuild the catalog), a file deleted since is `[source_not_found]`. The fingerprint binds the journal's genesis,
+the measure cache and prepared reruns; see [POINT_IN_TIME.md](POINT_IN_TIME.md#snapshots).
 
 ## Validate
 
@@ -225,27 +233,74 @@ became known into data events (within one instant, actions first, then prices in
 - a first price is a `FirstMark` (the entity gets its code then); a price for a newer session is a `NewMark`
   with the total-return growth from the mark (price: raw close with splits and dividends of the segment;
   index: level ratio; return: `1 + r`);
-- a new value for the mark's own session is a `MarkCorrection` (`ratio = new / old`): the value held into the
-  mark is revalued, a fill at the mark stands at its first price;
-- a first print for an older session is a `LatePrint` and a revision of an older session an
-  `OlderCorrection`: both are counted and book nothing (the next growth uses the corrected chain);
+- a new value for the mark's own session is a `MarkCorrection`: the position is revalued (`V <- V ratio`),
+  `ratio` the level's, `R_new / R_old` of the segment ending at the mark with the actions its growth booked:
+  `(new F + D) / (old F + D)`, the price ratio `new / old` unless that growth held a dividend (the dividend
+  does not scale with the print; one known later went to cash, so it is not in the ratio);
+- a first print for an older session is a `LatePrint` (counted, books nothing) and a revision of an older
+  session an `OlderCorrection` (counted; the next growth already used the corrected chain, so the value held
+  through it telescoped: its move is attributed back to the corrected session, from the session that carried
+  it, with no cash). When the corrected session's growth held a dividend the level does not telescope: from the
+  next mark on it moves by `after = ratio x old / new`, and the ledger rescales the position, the booked
+  history, the fills from that mark on (re-priced at constant units), the exit values and resumes of later
+  delistings, each session's attribution by `after - 1` of its booked growth;
+- a fill at a corrected print is **re-priced at constant units**, whether the correction comes the same evening
+  or after the next print: its units stay the ordered units, and cash pays the difference `d = tau (ratio - 1)`
+  plus the cost difference `dc = |tau| (ratio - 1) cost_bp / 1e4` (`tau` the signed value traded at that
+  session, `|tau|` the sum of the trades' absolute values) in the `repricing` cash leg. The cost difference is
+  P&L of the fill session; after the next print the value difference is P&L of the session that carried the
+  phantom gain, which it cancels. Corrections compound; a full sale stays closed. Counted and disclosed as
+  `fills_repriced`. A delisted holding's corrected stale mark scales its exit value (the change P&L of the
+  mark, its exit-return share P&L of the delisting session) and re-prices a fill there the same way. Not
+  re-priced: a return class (a return correction is a late-entry delta on its segment, and the synthetic level
+  a fill uses is not a print). Interest, financing and borrow on the cash difference between the fill and the
+  correction are not back-accrued, nor are the decisions in between resized (they saw the equity known then):
+  a re-pricing above 1 % of the equity (`accounting.REPRICING_LARGE_SHARE`) is disclosed `repricing_large`
+  (one session of a print ten times too high financed at 5.5 % is about 7 bp of equity). A corrected print of
+  the session where a delisted holding's prices resumed moves the reversal booked there, and a corrected exit
+  mark known after the resume moves the exit return's share back to the delisting session. Known limit: the
+  cash of a late action (a dividend known after its ex-date was booked) is grown from its segment's end to the
+  mark when it becomes known; a later correction of the segment's end print, or of a print it was grown through,
+  does not regrow it, nor the level adjustment it sized on the segment's prints: counted and disclosed
+  `late_dividend_through_bad_print` when a print from its segment's start to that mark is corrected after it
+  (conservative: it also counts a correction that changes nothing). A rescale's flows must all be attributed:
+  what is left above `accounting.RESCALE_DUST_REL` of their scale is `[ledger_rescale]`, except after a late
+  entry of the entity (its growth is in the booked history, its value in cash): then the remainder joins the
+  mark and is counted `late_dividend_through_bad_print`;
 - an action known (or revised) after its ex-date was booked, and a return row below the mark, are a
   `SegmentDelta`, booked to cash grown to the current mark (see [booking notes](#booking-notes)).
 
 Raw closes are never re-based: a series where one `known_at` rewrites at least `rebase_min_sessions` past
-sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known,
-closes, levels and returns dated more than one session after the local date of their `known_at`
-(`[dated_after_known]`; `dated_after_known: allow` on a class whose values are fixed in advance, such as a bill
-bought at a declared rate, allows and discloses them), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed
-with `non_session_rows: drop`) and impossible prices (`[bad_price]`). A dividend or split dated on a day that is
-not a session is moved to the next session, its economic ex-date, in both modes (`actions_moved_to_session`), by
-the tracker, the models' `MarketReader` and the reference path alike; two rows of one entity landing on one
-session are refused (`[action_session_collision]`, with the fix), and so is a post-split dividend moved across a
-split of its entity (`[dividend_crosses_split]`: date it on the session in post-split units). These two checks read
-the latest value of each date, leave out neutral rows (a zero dividend, a split factor of 1) and rows taking
-effect after the period's end. **Residual:** the one session of slack lets a close known before its own session's
-close through (a Tuesday close stamped known Monday at 16:01 passes); a decision between the two instants could
-read it. The run counts such rows (`value_rows_known_before_close`, a disclosure, no refusal).
+sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known and
+impossible prices (`[bad_price]`). Rows are checked on their dates:
+
+- **Dated after they were known.** A close, level or return dated more than
+  `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` (1) session after the local date (calendar time zone) of its
+  `known_at` is refused (`[dated_after_known]`): Monday evening → Tuesday passes, Wednesday is refused; Friday or
+  Saturday → Monday passes. A value fixed in advance, such as a bill bought at a declared rate, is still earned at
+  its session: stamp its `known_at` at that session's close and publish the declared rate as a separate series for
+  the model. Actions are exempt (an action is announced before its ex-date). **Residual:** the session of slack
+  lets a close known before its own session's close through (a Tuesday close stamped known Monday at 16:01
+  passes); a decision between the two instants could read it. The run counts such rows
+  (`value_rows_known_before_close`, a disclosure, no refusal).
+- **Days that are not sessions.** A close, level or return dated on a day that is not a session is refused
+  (`[not_a_session]`), or dropped and disclosed with `non_session_rows: drop` (`non_session_rows_dropped`). A
+  dividend or split so dated takes effect at the next session, its economic ex-date, in both modes
+  (`actions_moved_to_session`, counting the rows booked): the tracker, the reference path and the models'
+  `MarketReader` keep it on its own date, and every growth between two sessions sees it exactly as at the next
+  one, before a split dated after it and after one dated before it.
+- **Collisions.** Two action rows of one entity and series with different dates taking effect at one session are
+  refused (`[action_session_collision]`; the fix: correct the date or remove the superseded row, a zero dividend
+  or a split factor of 1 withdrawing one; if both are real, one row on the session with the summed dividend or
+  the product of the split factors), and so is a post-split dividend moved across a split of its entity dated
+  after it, up to its session (`[dividend_crosses_split]`: date it on the session in post-split units, or
+  correct the date). Both checks read the latest value of each date and leave out neutral rows and rows taking
+  effect after the period's end. The collision refusal is conservative: every path would book two dividends of
+  one session as their sum (and two splits as their product), but two rows on one session are more often a date
+  typed twice than two actions, so the run asks.
+
+`validate` (with a catalog) reports the first refusal of each series (`InstrumentBook.input_problems`); the run
+stops at the first.
 
 The run keeps **two curves**. The **booking** curve is the equity as booked at each instant: a correction or a
 late entry moves it when it becomes known. The **attribution** curve adds every P&L entry to the session it
@@ -297,12 +352,59 @@ The executor `next_close` (`execution.fill`) applies the fill rule: an order pla
 first price that becomes known after `t_d`, for a session newer than the entity's mark, on or after
 `AvailabilityRule.first_tradable_session(t_d)`, with `observed_at` strictly after `t_d`; it is booked at that
 price's `known_at`, after the session's growth. A row known exactly at `t_d` is seen by the decision but cannot
-fill it. Orders are sized `w E(t_d) / L_e - u_e` (target weight, booking equity, synthetic level, units held);
-orders below `DUST_UNITS` are not placed. An order still unfilled at the next decision is cancelled and replaced
-(`unfilled_orders`); an order on a stale or delisted entity is cancelled. Costs are `cost_bp` of the traded
-value; a sheet without costs discloses `no_costs`, and a run whose classes declare costs but one that traded
-does not discloses `traded_without_cost` (the classes and their trades; also a warning of the result, with the
-cash rate's `decimal_rate_above_one` and `cash_rate_high`, which the run discloses as `validate` warns them).
+fill it. Orders are sized `w E(t_d) / L_e - u_e - c_e` (target weight, booking equity, synthetic level, units held,
+units of the entity's carried orders) over the target's names, the names held and the names with a carried
+order (a carried first buy dropped from the next target gets an offsetting order); orders below `DUST_UNITS` are
+not placed. Costs are `cost_bp` of the traded value; a sheet without costs discloses `no_costs`, and a run whose classes declare costs but one that traded does not discloses
+`traded_without_cost` (the classes and their trades; also a warning of the result, with the cash rate's
+`decimal_rate_above_one` and `cash_rate_high`, which the run discloses as `validate` warns them).
+
+**Carried orders** (`execution.unfilled`). At each decision, before sizing, the executor settles what is pending.
+An unfilled order whose first session closed at or before the decision (its close at or before `t_d`) executed
+in reality, only its price is not known yet: under `carry_closed` (the default) it is carried, kept pending with
+its units and its fill rule (`orders_carried`, each order counted once, and the disclosure of the same name);
+under `cancel` it is cancelled unfilled as before (`cancelled_after_session_closed`, disclosed). Any other
+unfilled order is cancelled and replaced (`unfilled_orders`). The test reads the calendar and the order, no price;
+sizing reads units. An entity can hold several pending orders (a delay longer than a decision gap): a mark fills
+every one the fill rule allows, oldest first, booked as one trade of their net units with one cost on the net
+value (each order keeps its record, its value `units L` and the cost split in proportion to `|units|`); an order
+filled at a session after its first tradable session (a print published after a later one's) is counted and
+disclosed (`filled_after_first_session`). A skipped decision keeps the carried
+orders; `equity_depleted` sizes its all-cash orders net of them. A carried order on a name that goes stale or is
+delisted is cancelled (`cancelled_stale`, one line per order: its price never came), at the close where it goes
+stale or, when the name is already stale at a decision taken before the close, at that decision; every order still pending
+when the run ends is cancelled `end_of_run`. Turnover and exposure at a decision count the carried units as held,
+valued at the entity's last level, so the turnover is the new orders' value over the equity (at an equity at or
+below zero they are not added). A model sees the
+carried units in `ctx.state.pending`; `ctx.state.weights` stay the booked ones. `cancel` books as `7beb545` did
+(`tests/fixtures/runs_7beb545`).
+
+**Orders replaced before their session.** A decision's order is *replaced before its session* when the close of
+its first tradable session comes strictly after the next decision's instant (`execution.replaced_before_session`,
+which reads the calendar only; a close at the next decision counts as closed). When that holds for at least
+`ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions but the last, and for at least `ORDERS_REPLACED_REFUSE_MIN`
+(5) of them, the run is refused (`[orders_cannot_fill]`,
+before the search ledger's start entry; `validate` reports it at `schedule.time`, at
+`execution.availability.lag_sessions` for a lagged schedule); below, the run discloses
+`orders_replaced_before_session` with the orders cancelled unfilled before their session. The refusal names its
+fixes: a lag of 0, `cutoff_local: close` to trade the same session, the defaults, deciding less often. Daily, explicit `time: "16:00"` and
+`cutoff_local: "16:00"`, 2015-2019:
+
+| Calendar | Replaced / decisions | Result |
+|---|---|---|
+| XNYS, XTKS, XHKG, XASX, XSHG, XTSE, XBOM (close at or before 16:00) | 0 | not replaced |
+| XKRX (the exam day closes at 16:30) | 5 / 1226 | disclosed |
+| XLON, XSWX | 1253 / 1263, 1253 / 1253 | refused |
+| XPAR, XAMS, XMAD | 1271 / 1277 | refused |
+| XETR | 1256 / 1261 | refused |
+| BVMF, `24/7` | every one | refused |
+| any calendar at the defaults (`close`) | 0 | not replaced |
+| XNYS daily, `lag_sessions: 1` | every one | refused |
+| weekly or monthly, any calendar, 16:00 | 0 | not replaced |
+
+With a catalog, `validate` warns `fills_wait_for_publication` when at least `FILLS_WAIT_WARN_SHARE` (0.1) of the
+closes the orders fill at (each decision's first tradable session, per name, first prints only) are known after
+the next decision, with the median delay after the close.
 
 ## The ledger
 
@@ -314,8 +416,56 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
 - at each session close, before that close's events, cash accrues on the balances carried into it over
   calendar days (actual/365): positive cash earns the rate known then, negative cash pays the rate plus
   `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
-- an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
-  -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
+- an entity whose prices stop (at least `stale_sessions` sessions without a price strictly between its mark and
+  a close) is closed at its mark times `1 + delisting_return` (long -30 %, short 0 %, disclosed
+  `delisting_return_used`); prices that resume within `reuse_after_sessions` (60) sessions book the reversal
+  (`delisting_reversed`: the count and the amount booked back as a share of equity);
+- **reused ids.** Prices that resume after at least `reuse_after_sessions` sessions without a price are a **new
+  instrument**: the tracker restarts the name with a first mark and keeps the actions dated after it, the exit
+  stands and no reversal is booked (`prices_resumed_as_new`, with the names and, for a name held when delisted,
+  the amount not booked back as a share of equity); an order still pending on the old instrument is cancelled
+  stale before (the bound is at least `stale_sessions + 2`) and never fills on the new one. The models'
+  `MarketReader` (deciding on the prints in the order they arrived, back to `reuse_after_sessions` sessions before
+  its window), the reference path, the journal check and `next_period_returns` (each earlier life ends in its
+  exit) restart at the same gap; a late row of the old life is counted and disclosed (`late_after_reuse`), never
+  booked. Entity ids must be permanent (a PERMNO-like id, never a ticker); a class whose source keeps permanent
+  ids sets `resume_beyond_bound: reverse`, and a long halt then resumes the old instrument and books the
+  reversal, as a suspension. 60 sessions are about 12 weeks on XNYS, XLON or XTKS and 8.6 weeks on `24/7`. With
+  the default a halt longer than that keeps its -30 % exit whatever the resume price: it can understate (a name
+  that resumes higher) or overstate (lower) the holding's value; the disclosure gives the amount;
+- **implausible growths.** A single booked growth beyond `universe.delisting.implausible_growth` (x5) or its
+  inverse with no split in its segment (a reused id inside the bound, a missing split, a bad print) is disclosed
+  (`implausible_growth`, with the entity, the session and the growth), never refused;
+- **a price file that stops** is not a wave of delistings. When, within a window of `stale_sessions + 1` closes
+  (a name printing on its last session goes stale that many closes later: derived from the stale rule), a share
+  of at least the class's price-stop share of the names live at the window's start (a mark, not delisted, not
+  stale; a name first printed or first known since is not counted) goes stale, the run is refused
+  (`[prices_stop]`). The share is the class's own `prices_stop_share` (`off` disables it), else
+  `universe.delisting.prices_stop_share` (0.9; null books every stop as delistings); it divides by the names of
+  the instrument class of the table, not by the universe, and every class counts (a benchmark-only index class
+  too) whatever its size: a one-name class is refused by its own stop. The message names the class, `k of n`, the
+  newest session with their prices and the benign causes with their fixes: another calendar's holiday, a
+  publication lag (it adds to the sessions without a price: raise `stale_sessions`), names printing sparsely for
+  part of the period (monthly, then daily: raise `stale_sessions` to that spacing), else extend the data, end the
+  period earlier or set the share to null. A stop staggered over a few sessions falls in one window, and so do ids
+  renamed with no gap or with their history backfilled after the stop (the new ids were not live at the window's
+  start). Not caught: a rename whose new ids were live before the stop (their history known all along, or a
+  session of overlap): both sets count, and half of the class stopping looks like a wave of delistings; it is
+  disclosed (`names_stopped_together`). The same rule is replayed before the run, before the search ledger's start
+  entry (no trial recorded), on the root view close by close with the prints known by each close (a publication
+  lag included), and `validate` reports it at `period.end`; it also refuses a class none of whose names has a price
+  within `stale_sessions` of any close of the period (data that ends before the period). Archetypes at
+  `stale_sessions` 5: 27 of 30 names stale in one window refuse, 26 of 30 book 26 delistings; data ending 5
+  sessions or fewer before the period's end is not refused (the marks are carried). Disclosed, never refused: at
+  least `universe.delisting.names_stopped_together` (3) names of a class going stale with one last price on one
+  close (`names_stopped_together`), and live names whose prices, after moving, print one identical value for more
+  than `stale_sessions` sessions to the end (`constant_prints_at_end`: a forward fill?);
+- **sparse prints.** A name is sparse when its own median print spacing leaves at least `stale_sessions` sessions
+  without a price between prints (monthly or quarterly data). A share of sparse names of at least the class's
+  price-stop share (or `universe.delisting.sparse_share`, 0.9, when it has none) is refused before the run
+  (`[sparse_prints]`, naming them; `validate` at `universe.delisting.stale_sessions`): raise `stale_sessions` to
+  at least the longest spacing (a publication lag adds to it) and `reuse_after_sessions` to at least 2 above it;
+  fewer sparse names are disclosed (`sparse_names`);
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
   equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
 - a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
@@ -368,13 +518,19 @@ with a cold cache.
 - **its interval**, from `t_d` to the next decision (to the root's instant after the last one):
   - `trades` (decision instant, fill instant, `observed_at`, units, value, price, cost);
   - `cancelled`: orders cancelled on a stale entity (`stale`), still pending at the next decision
-    (`unfilled`, at that decision) or pending when the run ends (`end_of_run`);
+    (`unfilled`, at that decision) or pending when the run ends (`end_of_run`), one line per order, with the
+    order's `decision` (omitted when unknown, as in a journal written before it);
+  - `carried` (omitted when empty): the orders of earlier decisions carried at this decision,
+    `{entity, decision, units, first_session, value}`, `value` being the units at the entity's last level, the
+    value counted as held in the exposure and the turnover;
   - `cash {start, legs, end}`, the legs being interest, financing, borrow, costs, late entries
-    (`segment_deltas`), delisting and reversals;
+    (`segment_deltas`), delisting, reversals and `repricing` (a journal written before that leg reads it as 0);
+  - `repriced` (omitted when empty, so an older journal hashes as written): the fills re-priced at a corrected
+    print, `{entity, session, d_value, d_cost}`, the value and cost differences the `repricing` leg paid;
   - `positions {entity: {start, steps, end}}` for every position held at the start or the end of the interval
     or with a step (a name only marked, never held, is in `growths` alone), with steps applied in order:
     `["g", R]` multiplies by a mark's growth, `["t", tau]` adds a trade value, `["c", x]` adds a
-    correction's P&L, `["d", V]` closes the position at a delisting (its value goes to cash);
+    correction's change of the position's value, `["d", V]` closes the position at a delisting (its value goes to cash);
   - `growths {entity: [[session, R], ...]}`, every mark booked, held or not;
   - `equity_end`;
 - **the chain:** `prev_hash` and `hash`.
@@ -411,10 +567,10 @@ alone and returns a `JournalCheck` with one `CheckItem` per check; a detail name
 | `monotone_decisions` | decision ids follow each other, instants strictly increase, the view is at the decision instant; the first line is decision 0 when the genesis is given |
 | `reads_before_decision` | no source's newest clock is after `t_d`; system-knowledge reads are a sorted list of distinct `source:series` names; the price and mark ages are not negative |
 | `universe_and_prediction` | a listed universe has `count` names and the hash of those names; a universe of up to 500 names is listed; `0 <= nan_count <= count`; no more top or bottom names than finite scores; no more scores or target names than the universe has; top and bottom names are in the listed universe, sorted (score down, score up, ties by entity), and no bottom score is above the top one |
-| `fills_after_decisions` | each trade belongs to its line's decision and fills, and is observed, strictly after it and no later than the next decision; its session is not before the decision date (no upper bound: a print may be known before its session's UTC date); a decision without a target has no trade; no name is both filled and cancelled; an `unfilled` cancellation is at the next decision, a `stale` one inside the interval, an `end_of_run` one on the last line |
-| `weights_reconcile` | target weights plus cash sum to 1 within 1e-12; only a skipped decision has no target; target names are in the listed universe; exposure and turnover recompute from the target and the positions' starts over `equity_at_decision` |
-| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity); a held position takes every booked growth in order, a `t` step follows the mark of its trade's session, a flat one takes none |
-| `cash_recomputes` | `end = start + legs - trade values + delisted values`; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs the costs leg, and no cost is negative |
+| `fills_after_decisions` | each trade belongs to its line's decision, or to an earlier decision through a carried line of the same units; it fills after the line's decision and no later than the next one, and is observed after its own decision; its session is not before its decision's date (no upper bound: a print may be known before its session's UTC date); a decision without a target has trades of carried orders only; no order is both filled and cancelled (no name, in a journal whose cancellations do not name their decision); a carried order fills in its interval, is carried on at the next decision or is cancelled; an order is live from its decision to its one fill or cancellation, carried on every decision between (once per line, its units and first session constant), its trade its carried value grown by the entity's growths to the fill session and not before its first session; a cancellation of an earlier decision's order has its carried line; the records of one name and print share its level and split the net cost by `|units|`; a name whose target moves more than `ORDER_WEIGHT_TOL` of a positive equity has an order of that decision; an `unfilled` cancellation is at the next decision, a `stale` one inside the interval, an `end_of_run` one on the last line |
+| `weights_reconcile` | target weights plus cash sum to 1 within 1e-12; only a skipped decision has no target; target names are in the listed universe; exposure and turnover recompute from the target and the positions' starts plus the carried values over `equity_at_decision` |
+| `positions_recompute` | a listed position is held or stepped; each `end` is `start` with the steps applied; a `d` step is the running value it closes; the `g` steps are, in order, among the entity's growths; each `start` is the previous line's `end`, and a position the previous line ended non-zero is listed; with the genesis given, line 0 holds nothing at its start (its cash start is the equity); a held position takes every booked growth in order, a `t` step follows the mark of its trades' session, one per fill (a name's trades on one print, netted: the step is their net value), a flat one takes none |
+| `cash_recomputes` | `end = start + legs - trade values + delisted values - (d_value + d_cost)` of each re-priced fill, the `repricing` leg standing for those; the `repricing` leg equals `-(d_value + d_cost)` summed; the start is the previous end; the legs are the ledger's; trade values match the trade steps, costs (trade costs only) the costs leg, and no cost is negative |
 | `equity_recomputes` | positions plus cash equal `equity_end` and, at the start, `equity_at_decision`; the next line's `equity_at_decision` equals `equity_end` |
 | `last_hash_bound` | the last hash (the genesis for an empty journal) equals `last_hash`, when given |
 | `sheet_bound` | `check_journal` only: the run directory's `sheet.yaml` loads and hashes to the result's `sheet.sheet_hash` |
@@ -424,8 +580,10 @@ Value checks pass within `1e-10` times a scale: `max(1, |V|)` for a position, `m
 sum |trade and delisting moves|)` for cash, and the gross book (`sum |V| + |cash|`) for equity, so a large
 book with little cash left checks as well as a small one. The check certifies bookkeeping, not the absence of
 look-ahead. Without the data it cannot re-derive the cash legs (interest, financing, borrow, late entries,
-delisting and reversals), a correction's P&L, a growth's value or a trade's `units x price`: it checks that
-they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`.
+delisting and reversals), a correction's P&L (a rescale through a booked dividend included), a growth's value or a trade's `units x price`: it checks that
+they add up, not that they are right. Nor can it verify an unlisted universe (over 500 names: only its count binds), the `replayed` flag or `mark_age_hours`. Neither check, with or without the data, ties a trade's `units` to an absolute level: units scaled alike on
+a carried line and its trade, values kept, pass (the money booked is unchanged; only the units label is
+wrong).
 
 ### The check with data
 
@@ -444,15 +602,16 @@ With `with_data=True` it needs the run's sheet (`[sheet_required]`; a sheet whos
 `[sheet_mismatch]`). It builds the sheet's catalog with relative data paths resolved against `data_dir`, by
 default the sheet's own folder (so a copy of the sheet elsewhere, such as in the run directory, needs
 `data_dir`; the run directory's `sheet.yaml` has no source configs and cannot build a catalog); data with
-another fingerprint is `[data_mismatch]`. It builds one reference path at the run's root and adds five
+another fingerprint is `[data_mismatch]`. It builds one reference path at the run's root and adds six
 checks:
 
 | Check | What it requires |
 |---|---|
 | `decisions_on_schedule` | the lines are the sheet's schedule up to the run's root: as many lines as decisions at or before it, each with its decision's index and instant |
 | `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
-| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it |
+| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale, or at a decision where it is stale already; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it; the fills of one name and print cost the net value at its class's `cost_bp`; a carried order's reference fill was not known at the decision that carries it; a name the decision moves, not stale then, has an order; under `carry_closed` an `unfilled` cancellation's session had not closed; a carried order's first session is the reference's first tradable session of its decision and had closed by the carrying decision |
 | `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then, with no mark of the entity known between its last booked step and that close; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
+| `repricing_rederived` | both ways: every revision of a traded print known after its fill has its record in the line whose interval holds its `known_at`, and every record is such a revision, in `known_at` order: `d_value = tau (ratio - 1)` and `d_cost = sum |tau| (ratio - 1)` times the trades' cost rate, within `1e-10 * max(|equity_at_decision|, |tau| (ratio + 1))` (`tau` the value the journal's trades booked at that session scaled by the earlier re-pricings, `ratio` the reference's level ratio); a revision through a booked dividend also re-prices the fills from the next mark on by its `after` ratio, re-derived the same way |
 | `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
 
 **The reference path** (`quant_lab.backtest.reference`) is a second, deliberately naive reading of the
@@ -489,7 +648,8 @@ The reference shares semantics with the engine, not code: the calendar's session
 (`TradingCalendar`), the view's visibility (`known_at <= as_of`) and the sheet's defaults. It shares one piece
 of code: `decisions_on_schedule` and the intervals read the decision schedule from `decision_schedule`, the
 engine's own function, so a bug there reaches both. What stays unverified with the data: the cash legs other
-than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L, order
+than delisting and reversals (interest, financing, borrow, costs, late entries), a correction's P&L (its
+attribution per session, a rescale through a booked dividend included: its cash legs are re-derived), order
 sizing (units, the target, `equity_at_decision`), a trade's value against its units and price, the
 cancellation of an order that the journal does not list (orders are not journaled), and which close inside
 an interval a delisting happened at: a `d` step carries no instant, so the check requires a stale close
@@ -682,8 +842,8 @@ The formulas and their papers are in [INFERENCE.md](INFERENCE.md).
 
 `alpha`, `active_return` and the correlation to the benchmark read the benchmark's returns from an engine run
 of the benchmark itself (`benchmark_run(sheet, catalog, real=None)`), so the benchmark is booked as the
-strategy is: first release (a late print or a correction is booked when it becomes known, never back-filled),
-the sheet's cash and the same fills. The benchmark is `hypothesis.benchmark`, else `evaluation.benchmark`
+strategy is: first release (a late print is booked when it becomes known, never back-filled; a correction is
+attributed to the session it corrects, as the strategy's), the sheet's cash and the same fills. The benchmark is `hypothesis.benchmark`, else `evaluation.benchmark`
 (`[benchmark_missing]` without either). `benchmark_sheet(sheet, catalog=None)` derives the run's sheet:
 
 - its instrument class alone, restricted to the benchmark entity (`entities: [<benchmark>]`), at `cost_bp: 0`;
@@ -1488,8 +1648,9 @@ run's fields and the positions booked at each close, and it builds the journal w
   mark or a delisting at s updates it), held until its next booking; the cash is the cash each close accrued on.
   So closes known after their close instant (a lag in the price `known_at`) do not shift the positions.
   A delisted holding's exit value, corrected while it is delisted, stands at its mark. It is near zero when
-  nothing was revised; first releases later corrected, costs, borrow, delistings, late entries and the
-  financing spread show in it (the spread is the part of the `financing` leg above the cash rate: the whole
+  nothing was revised; late first prints (never booked), costs, borrow, delistings, late entries and the
+  financing spread show in it (a correction is attributed to the session it corrects, so it shows only through
+  a re-priced fill's cost difference) (the spread is the part of the `financing` leg above the cash rate: the whole
   leg only without a rate). `equity.parquet` carries the curve (`first_release`).
 - **Diagnostics.** The run's counters, the measure cache's hits and misses, the age of the newest price the model
   read at each decision (min, median, max hours), the exits from the tradable universe, `corrections_booked`
@@ -1997,12 +2158,34 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
    of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
    validate again and read `time_shift_unreachable` before running it.
-5. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
+5. Data and schedule refusals come before the run's ledger entry (no trial is recorded) and `validate` reports
+   them with a catalog; each message names its fix, which the client offers:
+   - `[orders_cannot_fill]` (`schedule.time`): most orders would go to a session that closes after the next
+     decision (an explicit 16:00 off XNYS, a daily lag): `cutoff_local: close`, `lag_sessions: 0`, the defaults
+     (decide at the close), or decide less often. `[margin_without_close]`: `close_margin` needs `time: close`;
+   - `[prices_stop]` (`period.end`): a class's prices stop (the data ends, pauses or was renamed): extend or cut the
+     data, raise `stale_sessions` (a publication lag, another calendar's holiday, sparse prints for a while), or
+     set the class's or the universe's `prices_stop_share` to `off` / null to book delistings;
+   - `[sparse_prints]` (`universe.delisting.stale_sessions`): monthly or quarterly names: raise `stale_sessions` to
+     the quoted spacing and `reuse_after_sessions` to at least 2 above it; `[reuse_not_after_stale]`: the same
+     bound on the sheet;
+   - `[dated_after_known]`, `[not_a_session]`, `[action_session_collision]`, `[dividend_crosses_split]`
+     (`instruments`): fix the rows as the message says (stamp `known_at`, drop or redate non-session values,
+     merge or correct actions); `[source_changed]`: a file changed after the catalog read it, rebuild the catalog;
+   - `[bad_model_params]`, `[model_not_installed]`: fix the params, install the model.
+6. Show the run's new disclosures with their counts: on fills `orders_carried`, `cancelled_after_session_closed`,
+   `orders_replaced_before_session`, `filled_after_first_session`, `fills_repriced`, `repricing_large`,
+   `late_dividend_through_bad_print`; on the data `actions_moved_to_session`, `non_session_rows_dropped`,
+   `value_rows_known_before_close`, `names_stopped_together`, `sparse_names`, `constant_prints_at_end`; on
+   delistings `delisting_reversed`, `prices_resumed_as_new` (the amount not booked back for a held name),
+   `late_after_reuse`, `implausible_growth`. `validate` also warns `fills_wait_for_publication` and
+   `decisions_without_own_close` (closes known after the decision taken at them).
+7. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
    starts with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
    (on the count then 0.053; recorded 0.053 by Šidák)"), `since` gives the runs and new
    variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
    `variant_in_other_family` (show both to the user). See [Reading a result later](#reading-a-result-later).
-6. `backtest report RUN_DIR` for a page to show or hand over: the same fields in plain words, with the gross, net
+8. `backtest report RUN_DIR` for a page to show or hand over: the same fields in plain words, with the gross, net
    and cash curves; its `missing` names what the directory could not fill.
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
@@ -2059,16 +2242,27 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
-| prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
-| reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |
+| orders replaced before their session | refused (`[orders_cannot_fill]`) from a share of 0.5 of the decisions but the last; disclosed below | `execution.ORDERS_REPLACED_REFUSE_SHARE` | [OURS] |
+| orders replaced before their session, minimum | refused only from 5 replaced decisions (with the share) | `execution.ORDERS_REPLACED_REFUSE_MIN` | [OURS] |
+| orders of one name filling on one mark | one trade of the net units, one cost on the net value, split over the records by `|units|` | `execution.DefaultExecutor` | [OURS]: their fills cancel out in the market |
+| order implied by a target | a target weight more than 1e-9 of equity from the held weight (carried values included) needs an order of the decision in the journal | `journal.ORDER_WEIGHT_TOL` | [OURS] |
+| carried value at a non-positive equity | not added to the held weights | `engine`, `journal` | [OURS] |
+| regular close, a tie | the earlier close | `schedule.regular_close` | [OURS] |
+| fills waiting for publication | warned from a share of 0.1 of the fill sessions' closes known after the next decision | `validate.FILLS_WAIT_WARN_SHARE` | [OURS]: one close in ten |
+| prices stop | a share of at least 0.9 of the names live at the start of a window of `stale_sessions + 1` closes going stale in it refuses the run (`[prices_stop]`), replayed before the run on the prints known by each close; no minimum class size; per class `prices_stop_share` (`off`, a share, or none: the universe's); none: off | `DelistingSpec.prices_stop_share`, `universe.StopWindow`, `universe.pre_run_checks` | [OURS] |
+| names stopped together | at least 3 names of a class going stale with one last price on one close is disclosed (`names_stopped_together`) | `DelistingSpec.names_stopped_together` | [OURS] |
+| price-stop window | `stale_sessions + 1` closes: a name printing on its last session goes stale that many closes later | `universe.StopWindow` | derived from the stale rule |
+| sparse prints | names whose own median print spacing leaves at least `stale_sessions` sessions between prints: refused before the run at the class's price-stop share, else at 0.9 (`[sparse_prints]`), else disclosed (`sparse_names`) | `DelistingSpec.sparse_share`, `universe.pre_run_checks` | [OURS] |
+| reused id | a name printing again after at least 60 sessions without a price is a new instrument (at least `stale_sessions + 2`); per class `resume_beyond_bound` (`new_instrument`, or `reverse` for permanent ids) | `DelistingSpec.reuse_after_sessions`, `resume_beyond_bound` | [OURS]: about 12 weeks on a weekday calendar |
+| implausible growth | a single booked growth beyond x5 or /5 with no split in its segment is disclosed (`implausible_growth`) | `DelistingSpec.implausible_growth` (5) | [OURS] |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
 | rows not on a session | a close, level or return refused (`[not_a_session]`), or dropped and disclosed per class; a dividend or split moved to the next session (its economic ex-date) in both modes, disclosed `actions_moved_to_session`; two action rows of one entity and series landing on one session refused (`[action_session_collision]`: one row with the summed dividend or the product of the split factors) | `non_session_rows`, `instruments.action_sessions` | [OURS] |
-| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`, or allowed and disclosed (`dated_after_known_allowed`) per class; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1, `dated_after_known` (`refuse`) | [OURS] |
+| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1 | [OURS] |
 | a dividend moved across a split | refused (`[dividend_crosses_split]`) when a post-split dividend on a non-session moves to a session with a split of its entity dated after it, up to that session; collisions and crossings read the latest non-neutral value of each date up to the period's end | `instruments.InstrumentBook.check_inputs` | [OURS] |
-| unfilled orders | cancelled and replaced at the next decision | `execution` | [OURS] |
+| unfilled orders | carried when their session closed before the next decision (`unfilled: carry_closed`), else cancelled and replaced at the next decision | `execution` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |
@@ -2106,6 +2300,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | Amihud–Hurvich slope (one-entity `signal_link`) | t referred to N(0, 1); at least 20 pairs; ρ̂ᶜ outside (−1, 1) is "not enough data"; `se`: `ols` (default) or `ewc` | `stats.predictive.amihud_hurvich`, `AH_MIN_N` | AH 2004 eqs. (7), (10); the reference distribution, the minimum and ρ̂ᶜ ≤ −1 [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
+| large re-pricing | a fill re-priced by more than 1 % of the equity then discloses `repricing_large` (decisions in between sized on the uncorrected equity, interest or financing on the phantom cash not undone) | `accounting.REPRICING_LARGE_SHARE` | [OURS] |
+| rescale dust | a rescale's unattributed remainder above `1e-9` of its flows' scale is refused (`[ledger_rescale]`, a ledger bug); below, it joins the mark | `accounting.RESCALE_DUST_REL` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
 | rebalancing dust | orders below 1e-15 units are not placed | `engine.DUST_UNITS` | [OURS] |
 | max-weight cap noise | a name is over `max_weight` above `cap + 1e-15` | `portfolio.CAP_EPS` | [OURS] |

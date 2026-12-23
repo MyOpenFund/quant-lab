@@ -33,16 +33,17 @@ from quant_lab.errors import QuantLabError
 
 # The sheet hashes of the fixtures, recomputed when the schedule, execution, delisting, search and instrument
 # blocks gained their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
-# ledger_family_ratio, dated_after_known) and model params became hashed as the model validates them (a defaulted
-# field enters every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
+# ledger_family_ratio, implausible_growth, names_stopped_together, sparse_share, the classes' resume_beyond_bound
+# and prices_stop_share) and model params became hashed as the model validates them (a defaulted field enters
+# every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "5f8a28b6825f6551ec844169b526197086aed0bb49eabd8c4346ff6da0125082",
-    "text": "ec6d1a53d8eae5f2891778b3bbaca0a19ea9b5cbf5af26c7bb855f454d8cb0d0",
-    "alpha": "02668a77532b657fa9fa20a862c9d0ca313b8482514f4555d41f8d9f943110ef",
-    "less": "f6b0c9753ebcbb2ff418c65ccca59414f7a4c08cfb877bbbdab2989e3c4e846a",
-    "one_entity": "a14e833d00a760fe19bc9b6807f3328ad085ea4c34766e9ca05e001d69319b3d",
-    "active": "79b3b5eb74851974d581358f220dcf903823327b385a54f55bb048a66615a67c",
-    "no_hypothesis": "4328fe80708dcaf990fae6eb3a66bd91b254ee4783849108bd74dcca11ea244f",
+    "price": "d191e47a007c765daa166d6defdab1213090ae0ba4646efd9d58e83064879944",
+    "text": "13de44fc235e275892bb9f90530daedd4077bbf36ac45971b1ad24d39344ee3f",
+    "alpha": "a1a83e9d4be829f49b4ad31c36c36d9c5397cbba36194292b61f23663a6a564e",
+    "less": "87daa5967991b458f6b2d527ea6b8406cd0625f86c0310168458ccaa9f59f3a4",
+    "one_entity": "c19f7d72201f39bbdc96ac74dd30e2fcecc4f601de1776bbd4f4d8ff750fab3a",
+    "active": "0a5241dcea711a4676228d0b50f7950ceb6322450f8ed6a5f9c959e78ded8e66",
+    "no_hypothesis": "6995f095e0bbb0df0e33ac37413a349324cf785b659ca0e4a67c77d5eed044a9",
 }
 
 

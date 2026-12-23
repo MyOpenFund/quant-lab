@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -437,3 +437,169 @@ def index_book_world(
     w.selection_per_session = selection_annual / 252
     w.market = m
     return w
+
+
+class BadPrintWorld(World):
+    """``badprint_world``'s world: ``sheet_kw`` (the sheet's blocks), ``true`` (the true prices by session),
+    ``fill_session`` and ``bad_session``, ``run()`` (one run, not recorded in a ledger)."""
+
+    def __init__(self, entities, start, end, sheet_kw):
+        super().__init__(entities, start=start, end=end)
+        self.sheet_kw = sheet_kw
+        self.true: dict[date, float] = {}
+
+    def strategy_sheet(self, **over):
+        return self.sheet(**{**self.sheet_kw, **over})
+
+    def run(self, **options):
+        from quant_lab.backtest.engine import RunOptions, run_backtest
+
+        return run_backtest(
+            self.strategy_sheet(), self.catalog(), options=RunOptions(**{"ledger": False, **options})
+        )
+
+
+def badprint_world(
+    when: str | None,
+    *,
+    held_before: bool = False,
+    trade: bool = True,
+    fixes: tuple[float, ...] = (10.0,),
+    cost_bp: float = 10.0,
+    kind: str = "price",
+    dividend: float = 0.0,
+    rate: float | None = None,
+    stop_after_bad: bool = False,
+    resume_on: date | None = None,
+    known: datetime | None = None,
+    schedule: dict | None = None,
+) -> BadPrintWorld:
+    """One name ``A`` on a +1 % a session path over January 2024, bought at half the equity by one decision
+    (Tuesday 2024-01-02, monthly; ``schedule`` replaces it), the ``constant`` model at ``gross`` 0.5, filled at the
+    Wednesday close; ``cost_bp`` on every trade. The print of the bad session (the fill session with ``trade``, the
+    next session with ``held_before`` and not ``trade``: a name held into it, not traded there) is published at the
+    true price divided by the product of ``fixes``, then corrected by each factor of ``fixes`` in turn, an hour
+    apart from: the close (``when="same_evening"``), the next session's close (``"after_next_print"``) or
+    ``known``; ``when=None`` is the oracle (the true price from the start). ``kind="return"``: a return class, the
+    bad session's return printed as ``(1 + r) / prod(fixes) - 1`` and corrected the same way. ``dividend``: a
+    dividend of that share of the true price, ex on the bad session, known in December. ``rate``: a cash rate (%
+    a year). ``stop_after_bad``: no print after the bad session (``stale_sessions`` 2: delisted at the close of
+    January 8) until ``resume_on``."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    days = cal.sessions_in_range(date(2023, 12, 1), date(2024, 1, 31))
+    start, end = date(2024, 1, 2), date(2024, 1, 31)
+    fill = date(2024, 1, 3)
+    bad = fill if trade or not held_before else date(2024, 1, 4)
+    cls = {"kind": kind, "source": "mkt", "currency": "USD", "cost_bp": cost_bp}
+    cls.update({"close": "close", "dividends": "dividends"} if kind == "price" else {"returns": "returns"})
+    kw = {
+        "kinds": {"stock": cls},
+        "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+        "portfolio": {"score": {}, "long_only": True, "gross": 0.5},
+        "schedule": schedule or {"monthly": "first"},
+        "evaluation": {"lookahead_check": "off"},
+    }
+    if rate is not None:
+        kw["cash"] = {"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}}
+    if stop_after_bad:
+        # a one-name class that stops is a price stop: off, so the name is delisted
+        kw["universe"] = {
+            "static": {"entities": ["A"]},
+            "delisting": {"stale_sessions": 2, "prices_stop_share": None},
+        }
+    w = BadPrintWorld(("A",), start, end, kw)
+    w.fill_session, w.bad_session = fill, bad
+    p = 100.0
+    for i, d in enumerate(days):
+        if i:
+            p *= 1.01
+        w.true[d] = p
+        if rate is not None:
+            w.rate(d, rate)
+        if dividend and d == bad:
+            w.dividend("A", d, dividend * p, known=close_at(days[0]))
+        if stop_after_bad and d > bad and (resume_on is None or d < resume_on):
+            continue
+        k = close_at(d)
+        if kind == "return":
+            r = 0.01 if i else 0.0
+            if when is None or d != bad:
+                w.ret("A", d, r)
+                continue
+            g = (1.0 + r) / float(np.prod(fixes))
+            w.ret("A", d, g - 1.0)
+        else:
+            if when is None or d != bad:
+                w.price("A", d, p)
+                continue
+            g = p / float(np.prod(fixes))
+            w.price("A", d, g)
+        if known is not None:
+            base = known
+        else:
+            base = k if when == "same_evening" else close_at(cal.next_session(d))
+        for j, f in enumerate(fixes):
+            g *= f
+            at = base + timedelta(hours=1 + j)
+            if kind == "return":
+                w.ret("A", d, g - 1.0, known=at, observed=k)
+            else:
+                w.price("A", d, g, known=at, observed=k)
+    return w
+
+
+def revised_world(
+    bad: dict | None = None,
+    *,
+    div: dict | None = None,
+    stop: tuple | None = None,
+    late_div: dict | None = None,
+    schedule: dict | None = None,
+    cost_bp: float = 10.0,
+    stale: int = 2,
+    initial_equity: float | None = None,
+) -> BadPrintWorld:
+    """``A`` on a +1 % a session path over January 2024, bought at half the equity by the ``constant`` model
+    (monthly from 2024-01-02, or ``schedule``). ``bad``: ``{session: [(share of the true price, known_at or None
+    for the close), ...]}``, the versions of that session's print in order; ``div``: ``{ex-date: share of the
+    true price}``, known in December; ``late_div``: ``{ex-date: (share, known_at)}``; ``stop``: ``(first session
+    without a print, resume session or None)``, with ``stale_sessions`` ``stale``. The oracle of a world is the
+    same call with every ``bad`` session at ``[(1.0, None)]`` (``truth_of``)."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2023, 12, 1), date(2024, 1, 31))
+    bad, div, late_div = bad or {}, div or {}, late_div or {}
+    cls = {"kind": "price", "source": "mkt", "currency": "USD", "cost_bp": cost_bp, "close": "close",
+           "dividends": "dividends"}  # fmt: skip
+    kw = {"kinds": {"stock": cls}, "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+          "portfolio": {"score": {}, "long_only": True, "gross": 0.5}, "schedule": schedule or {"monthly": "first"},
+          "evaluation": {"lookahead_check": "off"}}  # fmt: skip
+    if stop:
+        kw["universe"] = {"static": {"entities": ["A"]},
+                          "delisting": {"stale_sessions": stale, "prices_stop_share": None}}  # fmt: skip
+    if initial_equity is not None:
+        kw["cash"] = {"initial_equity": initial_equity}
+    w = BadPrintWorld(("A",), date(2024, 1, 2), date(2024, 1, 31), kw)
+    w.bad, w.args = bad, {"div": div, "stop": stop, "late_div": late_div, "schedule": schedule, "cost_bp": cost_bp,
+                          "stale": stale, "initial_equity": initial_equity}  # fmt: skip
+    p = 100.0
+    for i, d in enumerate(days):
+        if i:
+            p *= 1.01
+        w.true[d] = p
+        if d in div:
+            w.dividend("A", d, div[d] * p, known=close_at(days[0]))
+        if d in late_div:
+            w.dividend("A", d, late_div[d][0] * p, known=late_div[d][1])
+        if stop and d >= stop[0] and (stop[1] is None or d < stop[1]):
+            continue
+        for f, k in bad.get(d, [(1.0, None)]):
+            w.price("A", d, p * f, known=k, observed=close_at(d))
+    return w
+
+
+def truth_of(w: BadPrintWorld) -> BadPrintWorld:
+    """The oracle of a ``revised_world``: the true price from the start on every revised session."""
+    return revised_world({d: [(1.0, None)] for d in w.bad}, **w.args)

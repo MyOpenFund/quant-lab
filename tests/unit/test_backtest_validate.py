@@ -1371,3 +1371,80 @@ def test_the_why_names_several_open_classes_in_the_plural():
     q = question(validate_sheet(d), "costs")
     assert "Classes etf, idx can be traded and declare no cost_bp" in q.why
     assert "Classes etf, idx list no entities" in q.why
+
+
+# --- orders replaced before their session; fills waiting for publication -------------------------------------
+
+
+def test_orders_cannot_fill_is_an_error_at_schedule_time():
+    d = sheet_dict(schedule={"daily": True, "calendar": "XLON", "time": "16:00"},
+                   execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    v = validate_sheet(d)
+    (p,) = at(v.errors, "orders_cannot_fill")
+    assert p.path == "schedule.time" and "16:30 London" in p.message
+    ok = sheet_dict(schedule={"daily": True, "calendar": "XLON"})
+    assert "orders_cannot_fill" not in codes(validate_sheet(ok).errors)
+    weekly = sheet_dict(schedule={"weekly": "tue", "calendar": "XLON", "time": "16:00"},
+                        execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    assert "orders_cannot_fill" not in codes(validate_sheet(weekly).errors)
+
+
+def delayed_validation_world(share: float, minutes: int = 1) -> World:
+    """XNYS 2024-01-02..2024-03-28, two names, every close known at the close except one in ``1 / share``
+    (rounded), known ``minutes`` after it."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    days = cal.sessions_in_range(date(2024, 1, 2), date(2024, 3, 28))
+    w = World(("A", "B"), days[0], days[-1])
+    every = round(1 / share)
+    for i, d in enumerate(days):
+        for e in ("A", "B"):
+            k = cal.close_utc(d) + timedelta(minutes=minutes if i % every == 0 else 0)
+            w.price(e, d, 100.0 + i, known=k, observed=cal.close_utc(d))
+    return w
+
+
+@pytest.mark.parametrize("share,warned", [(0.05, False), (0.2, True)])
+def test_fills_wait_for_publication_on_a_share(share, warned):
+    from quant_lab.backtest.validate import FILLS_WAIT_WARN_SHARE
+
+    assert FILLS_WAIT_WARN_SHARE == 0.1
+    w = delayed_validation_world(share)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": "16:00"}), catalog=w.catalog())
+    got = at(v.warnings, "fills_wait_for_publication")
+    assert bool(got) == warned
+    if warned:
+        assert "1 minute" in got[0].message and "% of" in got[0].message and got[0].path == "schedule.time"
+
+
+def test_fills_wait_reads_the_next_decision_not_the_close():  # weekly: a minute late is before next Tuesday
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"weekly": "tue"}), catalog=w.catalog())
+    assert "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_fills_wait_counts_first_prints_not_corrections():
+    from quant_lab.pit.calendar import TradingCalendar
+
+    w = delayed_validation_world(0.05)
+    cal = TradingCalendar("XNYS")
+    for d in cal.sessions_in_range(date(2024, 1, 2), date(2024, 3, 28)):  # every close corrected a day later
+        w.price("A", d, 99.0, known=cal.close_utc(d) + timedelta(days=1), observed=cal.close_utc(d))
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    assert "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_a_lagged_refusal_lands_on_lag_sessions():
+    d = sheet_dict(schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}})
+    (p,) = at(validate_sheet(d).errors, "orders_cannot_fill")
+    assert p.path == "execution.availability.lag_sessions"
+
+
+@pytest.mark.parametrize("time_, fix", [("16:00", "set schedule.time to close and schedule.close_margin"),
+                                        ("close", "set schedule.close_margin")])  # fmt: skip
+def test_fills_wait_names_a_fix_the_sheet_accepts(time_, fix):
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": time_}), catalog=w.catalog())
+    (p,) = at(v.warnings, "fills_wait_for_publication")
+    assert p.fix.startswith(fix) and "about 1 minute)" in p.fix

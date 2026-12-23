@@ -80,12 +80,13 @@ def _sessions(sheet) -> list[date]:
 
 
 def regular_close(calendar: str, start: date, end: date) -> time:
-    """The local close of most sessions of ``calendar`` in ``[start, end]`` (early closes left aside; the
-    calendar's next sessions when the range holds none)."""
+    """The local close of most sessions of ``calendar`` in ``[start, end]`` (early closes left aside, a tie to the
+    earlier close; the calendar's next sessions when the range holds none)."""
     cal = TradingCalendar(calendar)
     days = cal.sessions_in_range(start, end) or [cal.next_session(start)]
     closes = Counter(cal.close_utc(d).astimezone(cal.tz).time() for d in days)
-    return max(closes.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    # a tie between two closes goes to the earlier one [OURS: the conservative reading of "the close"]
+    return max(closes.items(), key=lambda kv: (kv[1], -(kv[0].hour * 60 + kv[0].minute)))[0]
 
 
 CALENDAR_PLACES = {"XETR": "Frankfurt", "XNZE": "Wellington", "XBOM": "Mumbai", "XNSE": "Mumbai"}

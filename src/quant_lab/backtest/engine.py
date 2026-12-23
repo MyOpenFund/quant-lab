@@ -4,12 +4,14 @@ For each decision ``d`` (instant ``t_d``) the engine books every instant in ``(t
 root view: at a session close it first accrues cash on the balances carried into the close (the rate read as
 known then), then applies that instant's data events (marks, corrections, late entries) to the ledger and lets
 the executor fill pending orders on new marks, then runs the stale check (delisting and cancelling) and
-samples the booking curve. At ``t_d`` it opens a tracked view, cancels unfilled orders, forms the universe
+samples the booking curve. At ``t_d`` it settles the pending orders (``execution.unfilled``: an order whose
+session has closed is carried, the others are cancelled unfilled), opens a tracked view, forms the universe
 (members with a mark, not delisted), fits when due, predicts (or replays a prediction), builds the target and
-places orders sized ``w E(t_d) / L_e - u_e``. After the last decision, booking continues to ``period.as_of`` for
-the sessions of the period: rows dated after its last session are never read, so a correction or a late print
-of the period's sessions known after ``period.end`` is classified against in-period marks and booked. The booking
-curve ends with a point at ``period.as_of`` (the last row of the equity frame books it), so what became known
+places orders sized ``w E(t_d) / L_e - u_e - c_e`` (``c_e`` the units of the entity's carried orders) over the
+target's names, the held names and the names with a carried order. After the last decision, booking continues
+to ``period.as_of`` for the sessions of the period: rows dated after its last session are never read, so a
+correction or a late print of the period's sessions known after ``period.end`` is classified against in-period
+marks and booked. The booking curve ends with a point at ``period.as_of`` (the last row of the equity frame books it), so what became known
 after the last close shows in the final equity. Every per-run structure is built from rows the root view can see.
 
 The universe is a booking read: the engine reads members in an untracked view at ``t_d`` (in a fresh run and
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import math
 import os
 import threading
 from collections import Counter
@@ -38,9 +41,9 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
+from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
-from quant_lab.backtest.execution import Order, get_executor
+from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor, replaced_decisions
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -49,6 +52,7 @@ from quant_lab.backtest.instruments import (
     MarkCorrection,
     MarkTracker,
     NewMark,
+    OlderCorrection,
 )
 from quant_lab.backtest.journal import JournalLine, build_journal
 from quant_lab.backtest.models import (
@@ -64,7 +68,15 @@ from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
 from quant_lab.backtest.schedule import availability_rule, decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
-from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
+from quant_lab.backtest.universe import (
+    DelistingPolicy,
+    StopWindow,
+    UniverseRule,
+    class_share,
+    members_hash,
+    pre_run_checks,
+    prices_stop_check,
+)
 from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
@@ -328,6 +340,25 @@ def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
     return frozenset(system), frozenset(prices)
 
 
+def _unexplained(flagged, book, catalog, root_at) -> list[tuple[str, date, date, float]]:
+    """The flagged growths with no split of their entity dated in their segment ``(prev, session]`` (rows known at
+    the run's root; a fresh view, so the run's access log is not touched)."""
+    if not flagged:
+        return []
+    view = PointInTimeView(catalog, root_at)
+    out = []
+    for e, prev, s, g in flagged:
+        spec = book.classes.get(book.class_of(e) or "")
+        sid = getattr(spec, "splits", None)
+        if sid:
+            df = view.series(spec.source, sid).df
+            df = df[(df["entity"] == e).to_numpy(dtype=bool)]
+            if any(prev < d <= s and v != 1.0 for d, v in zip(df["valid_date"], df["value"], strict=True)):
+                continue
+        out.append((e, prev, s, g))
+    return out
+
+
 def _rate_reader(sheet, root):
     spec = sheet.cash.rate
     if spec is None:
@@ -558,6 +589,13 @@ def _run(
     on_start: Callable[[str, Any], None] | None = None,
 ) -> BacktestResult:
     decisions = decision_schedule(sheet)
+    # reads no data: refused before the ledger records; a prepared rerun (a null's replay) was checked by its run
+    replaced = (
+        set(replaced_decisions(sheet, decisions))
+        if opts.prepared is not None
+        else set(check_orders_can_fill(sheet, decisions))
+    )
+    replaced_orders = 0  # orders placed at those decisions and cancelled unfilled before their session
     if opts.stop_at is not None:
         stop_at = ensure_utc(opts.stop_at, "stop_at")
         if opts.stop_after is not None:
@@ -617,12 +655,19 @@ def _run(
     else:
         booking_read(book.check_inputs, root)
         rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
+        # refused before the search ledger's start entry: data that cannot make a run (no trial recorded)
+        err, notes = booking_read(pre_run_checks, root, book, sheet)
+        if err is not None:
+            raise err
+        book.disclosures.extend(notes)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
     avail = availability_rule(sheet)
     tracker = MarkTracker(book)
     ledger = Ledger(sheet.cash.initial_equity, CashTerms.from_sheet(sheet))
-    executor = get_executor(sheet.execution.executor, avail, book)
+    executor = get_executor(
+        sheet.execution.executor, avail, book, calendar=cal, unfilled=sheet.execution.unfilled
+    )
     policy = DelistingPolicy.from_sheet(sheet)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
@@ -643,18 +688,21 @@ def _run(
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
     interval_trades: list = []
-    interval_cancels: list[tuple[str, str, datetime]] = []
+    interval_cancels: list[tuple[str, str, datetime, int]] = []  # (entity, reason, at, the order's decision)
+    carried_at: list[list[Order]] = []  # per decision: the orders it carried
     stream_out: list[tuple] = []
     universes: list[tuple[str, ...]] = []
     newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
+    live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
+    flagged: list[tuple[str, date, date, float]] = []  # growths beyond implausible_growth, split or not
+    bound = sheet.universe.delisting.implausible_growth
+    stop_window = StopWindow(policy.stale_sessions)
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
 
     def fill(ev: NewMark) -> None:
-        tr = executor.on_mark(ev, ledger)
-        if tr is not None:
-            interval_trades.append(tr)
+        interval_trades.extend(executor.on_mark(ev, ledger))  # the fills of the mark
 
     last_val = np.zeros(0)  # by code: the last value recorded (0 before any record)
     last_day = np.zeros(0, dtype="datetime64[D]")  # by code: the session of that record
@@ -686,6 +734,10 @@ def _run(
             kind = type(it)
             if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
                 newest_mark[0] = it.known[-1]  # one instant per batch
+                far = np.flatnonzero((it.growth > bound) | (it.growth < 1.0 / bound))
+                for j in far.tolist():
+                    ev_ = it.event(j)
+                    flagged.append((ev_.entity, ev_.prev_session, ev_.session, float(ev_.growth)))
                 ledger.apply_marks(it)
                 if on_marks is not None:
                     interval_trades.extend(on_marks(it, ledger))
@@ -713,7 +765,21 @@ def _run(
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
                 cash_returns.append(per_year * days / 365.0)
             elif kind is CloseEnd:
-                stale = policy.stale_mask(cal, ledger.mark_days(), it.session)
+                marks = ledger.mark_days()
+                stale = policy.stale_mask(cal, marks, it.session)
+                live = ~np.isnat(marks) & ~ledger.delisted_mask()
+                prev = live_prev[0]
+                if prev is None:  # the period's first close: live at the session before it (by session index)
+                    days_ = cal.session_days()
+                    k_ = int(np.searchsorted(days_, np.datetime64(it.session, "D")))
+                    before = days_[k_ - 1].astype(date) if k_ else it.session
+                    prev = live & ~policy.stale_mask(cal, marks, before)
+                start, hit = stop_window.step(prev, live & ~stale, stale)
+                err = prices_stop_check(start, hit, lambda: [book.class_of(e) for e in ledger.entities],
+                                        lambda c: class_share(book, c, sheet), it.session, marks)  # fmt: skip
+                if err is not None:
+                    raise err
+                live_prev[0] = live & ~stale
                 if stale.any():
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
@@ -721,8 +787,10 @@ def _run(
                         record(names[i], it.session)
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
-                        if stale[ledger.code(e)] and executor.cancel(e, "stale", it.at):
-                            interval_cancels.append((e, "stale", it.at))
+                        if stale[ledger.code(e)]:  # every pending order of the entity, one line each
+                            queue = pend[e]
+                            if executor.cancel(e, "stale", it.at):
+                                interval_cancels.extend((e, "stale", it.at, o.decision) for o in queue)
                 ledger.check_identity()
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()
@@ -731,11 +799,30 @@ def _run(
                 ledger.apply(it)
                 if kind is NewMark or kind is FirstMark:
                     newest_mark[0] = it.known_at
+                if kind is FirstMark and it.across is not None and it.entity in executor.pending():
+                    # a reused id: an order still pending on the old instrument never fills on the new one (the
+                    # stale check cancels it first, as reuse_after_sessions exceeds stale_sessions; kept as a guard)
+                    queue = executor.pending()[it.entity]
+                    if executor.cancel(it.entity, "stale", it.known_at):
+                        interval_cancels.extend((it.entity, "stale", it.known_at, o.decision) for o in queue)
                 if kind is NewMark:
+                    if not 1.0 / bound <= it.growth <= bound:
+                        flagged.append((it.entity, it.prev_session, it.session, float(it.growth)))
                     fill(it)
                     record(it.entity, it.session)
                 elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
                     record(it.entity, it.session, ledger.exit_value(it.entity))
+                elif kind is OlderCorrection and it.ratio is not None and ledger.code(it.entity) is not None:
+                    # the value after the corrected session's fills, scaled: kept apart from the carried value
+                    # ``keep`` tracks (the entity's mark is later)
+                    i = ledger.code(it.entity)
+                    mark_values.append((np.array([it.session], dtype="datetime64[D]"), np.array([i], dtype=np.intp),
+                                        np.array([ledger.value_after(it.entity, it.session)])))  # fmt: skip
+                    if it.after != 1.0:  # the level from carried_to on moved: every booked value since too
+                        days_, vals_ = ledger.values_since(it.entity, it.carried_to)
+                        if len(days_):
+                            mark_values.append((days_, np.full(len(days_), i, dtype=np.intp), vals_))
+                        record(it.entity, ledger.mark(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []
@@ -780,20 +867,46 @@ def _run(
         if d.index > 0:
             rec.trades = list(interval_trades)
             rec.cancelled = list(interval_cancels)
+            rec.carried = carried_at[-1]
             res.intervals.append(rec)
         interval_trades.clear()
         interval_cancels.clear()
         ledger.check_identity()
-        v = root.at(d.at, track=True)  # unfilled orders are cancelled and counted when new orders are placed
+        # settle before sizing: an order whose session has closed is carried (execution.unfilled), the others are
+        # cancelled unfilled; the test reads the calendar and the orders only
+        gone, carried = executor.settle(d.at)
+        replaced_orders += sum(1 for o in gone if o.decision in replaced)
+        # tradable: a mark, not delisted, not stale at the decision session
+        ok = (~policy.stale_mask(cal, ledger.mark_days(), d.session) & ~ledger.delisted_mask()).tolist()
+        code = ledger.codes().get
+        # a carried order on a name stale at the decision (an early decision, before the close's stale check) is
+        # cancelled stale here: its price never came, and the name is out of the target
+        stale_now = sorted({o.entity for o in carried if not ok[code(o.entity)]})
+        for e in stale_now:
+            if executor.cancel(e, "stale", d.at) and d.index > 0:
+                res.intervals[-1].cancelled.extend(
+                    (e, "stale", d.at, o.decision) for o in carried if o.entity == e
+                )
+        if stale_now:
+            carried = [o for o in carried if o.entity not in stale_now]
+        if d.index > 0:
+            res.intervals[-1].cancelled.extend(
+                (o.entity, "unfilled", d.at, o.decision) for o in sorted(gone, key=lambda o: o.entity)
+            )
+        carried_at.append(list(carried))
+        carried_units: dict[str, float] = {  # one summation for pending units, as the executor's
+            e: math.fsum(o.units for o in carried if o.entity == e)
+            for e in dict.fromkeys(o.entity for o in carried)
+        }
+        # each carried order's value at its entity's last level (counted as held at the decision)
+        carried_values = [(o.entity, o.units * ledger.level(o.entity)) for o in carried]
+        v = root.at(d.at, track=True)
         if prepared is not None:
             members = prepared.universes[d.index]
         else:  # a booking read, untracked: the decision's reads are the model's
             members = booking_read(rule.members, root.at(d.at), d.session)
             universes.append(members)
 
-        # tradable: a mark, not delisted, not stale at the decision session
-        ok = (~policy.stale_mask(cal, ledger.mark_days(), d.session) & ~ledger.delisted_mask()).tolist()
-        code = ledger.codes().get
         member_codes = [code(e) for e in members]
         priced = [e for e, i in zip(members, member_codes, strict=True) if i is not None and ok[i]]
         counters["never_priced"] += member_codes.count(None)
@@ -805,7 +918,10 @@ def _run(
         skipped = None
         replayed = False
         rng = np.random.default_rng([sheet.seed, DECISION_STREAM, d.index])
-        ctx = make_context(v, d.at, universe, book, rng, inputs, state=ledger.state(d.at))
+        state = ledger.state(d.at)
+        if carried_units:
+            state = replace(state, pending=dict(carried_units))
+        ctx = make_context(v, d.at, universe, book, rng, inputs, state=state)
         every = sheet.signal.refit.every if sheet.signal.refit != "never" else None
         if d.index == 0 or (every is not None and d.index % every == 0):
             res.fits[d.index] = mdl.fit(ctx, LabelSet.empty(d.at))
@@ -834,7 +950,11 @@ def _run(
         if target is not None:
             res.targets[d.index] = target
             ents = ledger.entities
-            names = set(target.weights) | {ents[i] for i in np.flatnonzero(ledger.values()).tolist()}
+            names = (
+                set(target.weights)
+                | {ents[i] for i in np.flatnonzero(ledger.values()).tolist()}
+                | set(carried_units)
+            )
             sized, idx_list = [], []
             for e in sorted(names):
                 i = code(e)
@@ -845,11 +965,11 @@ def _run(
             lv = ledger.levels()[idx]
             w = np.array([target.weights.get(e, 0.0) for e in sized], dtype=float)
             units = w * max(equity, 0.0) / lv - ledger.values()[idx] / lv
+            if carried_units:  # net of the carried orders: once every order fills, units equal the target
+                units = units - np.array([carried_units.get(e, 0.0) for e in sized], dtype=float)
             orders = [Order(d.index, e, u, d.at, fs) for e, u in zip(sized, units.tolist(), strict=True)
                       if abs(u) > DUST_UNITS]  # fmt: skip
-        if d.index > 0:  # what is still pending is cancelled now: the previous interval's unfilled orders
-            res.intervals[-1].cancelled.extend((e, "unfilled", d.at) for e in sorted(executor.pending()))
-        executor.place(orders, d.at)  # a skipped decision places nothing and cancels what is pending
+        executor.place(orders, d.at)  # a skipped decision places nothing and keeps what is carried
         if skipped:
             counters[f"skipped_{skipped}"] += 1
         res.decision_lines.append(
@@ -866,7 +986,11 @@ def _run(
                 "t_d": d.at,
                 "view_as_of": v.as_of,
                 "universe": universe,
-                "held": ctx.state.weights,
+                "held": _held_with_carried(ctx.state, carried_values),
+                "carried": tuple(
+                    (o.entity, o.decision, o.units, o.first_session, value)
+                    for o, (_, value) in zip(carried, carried_values, strict=True)
+                ),
                 "replayed": replayed,
                 "mark_known_at": newest_mark[0],
             }
@@ -885,7 +1009,11 @@ def _run(
         final_items = ()
     rec = ledger.take_interval()
     rec.trades = list(interval_trades)
-    rec.cancelled = list(interval_cancels) + [(e, "end_of_run", root_at) for e in sorted(executor.pending())]
+    pend = executor.pending()
+    rec.cancelled = list(interval_cancels) + [
+        (e, "end_of_run", root_at, o.decision) for e in sorted(pend) for o in pend[e]
+    ]
+    rec.carried = carried_at[-1] if carried_at else []
     res.intervals.append(rec)
     ledger.check_identity()
 
@@ -899,10 +1027,74 @@ def _run(
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     disc = list(book.disclosures) + list(rule_disclosures)
+    if replaced_orders:
+        disc.append(Disclosure("orders_replaced_before_session", f"{replaced_orders} order(s) placed at "
+                               f"{len(replaced)} of {len(decisions) - 1} decision(s) were cancelled unfilled before "
+                               f"their session closed (schedule.time {sheet.schedule.time}, cutoff_local "
+                               f"{sheet.execution.availability.cutoff_local}): the next decision came first",
+                               replaced_orders))  # fmt: skip
+    if counters.get("orders_carried"):
+        disc.append(Disclosure("orders_carried", f"{counters['orders_carried']} order(s) whose session had closed "
+                               "before the next decision without a fill (its price was not known yet, or the name "
+                               "did not trade) were carried: kept pending, the next orders sized net of them",
+                               counters["orders_carried"]))  # fmt: skip
+    if counters.get("filled_after_first_session"):
+        n_late = counters["filled_after_first_session"]
+        disc.append(Disclosure("filled_after_first_session", f"{n_late} order(s) filled at a session after their "
+                               "first tradable session (its print was published after a later one's, or never)",
+                               n_late))  # fmt: skip
+    if counters.get("cancelled_after_session_closed"):
+        n_closed = counters["cancelled_after_session_closed"]
+        disc.append(Disclosure("cancelled_after_session_closed", f"{n_closed} order(s) were cancelled unfilled "
+                               "although their session had closed before the next decision (its price was not "
+                               "known yet, or the name did not trade; execution.unfilled: cancel)",
+                               n_closed))  # fmt: skip
+    implausible = _unexplained(flagged, book, catalog, root_at)
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
                                counters["delistings"]))  # fmt: skip
+    if counters.get("fills_repriced"):
+        disc.append(Disclosure("fills_repriced", f"{counters['fills_repriced']} fill(s) re-priced at a corrected "
+                               "print at constant units: the value and cost differences paid in cash (the "
+                               "repricing leg) on the fill session", counters["fills_repriced"]))  # fmt: skip
+    if counters.get("late_dividend_through_bad_print"):
+        disc.append(Disclosure("late_dividend_through_bad_print", f"{counters['late_dividend_through_bad_print']} "
+                               "late action(s) booked to cash grown through a print corrected later: that growth is "
+                               "not redone", counters["late_dividend_through_bad_print"]))  # fmt: skip
+    if counters.get("repricing_large"):
+        disc.append(Disclosure("repricing_large", f"{counters['repricing_large']} re-pricing(s) above "
+                               f"{REPRICING_LARGE_SHARE:.0%} of the equity: the decisions between the fill and the "
+                               "correction sized on the uncorrected equity, and the interest or financing on the "
+                               "phantom cash is not undone", counters["repricing_large"]))  # fmt: skip
+    if ledger.resumed_as_new:
+        held = [(e, d, x) for e, d, x in ledger.resumed_as_new if x is not None]
+        names = sorted({e for e, _, _ in ledger.resumed_as_new})
+        detail = "; ".join(
+            f"{e} {d} held, not booked back {x:+.2%} of equity" for e, d, x in held[:NEVER_PRICED_SHOWN]
+        )
+        disc.append(Disclosure(
+            "prices_resumed_as_new", f"{len(ledger.resumed_as_new)} name(s) printed again after at least "
+            f"{sheet.universe.delisting.reuse_after_sessions} sessions without a price and were booked as new "
+            f"instruments (a reused id; ids must be permanent, or set resume_beyond_bound: reverse on the class): "
+            f"{', '.join(names[:NEVER_PRICED_SHOWN])}; {len(held)} held when delisted"
+            + (f" ({detail})" if held else ""),
+            len(ledger.resumed_as_new)))  # fmt: skip
+    if counters.get("late_after_reuse"):
+        disc.append(Disclosure(
+            "late_after_reuse", f"{counters['late_after_reuse']} row(s) of a name's life before it resumed as new "
+            "arrived after the resumption (a vendor repairing the hole?) and were not booked",
+            counters["late_after_reuse"]))  # fmt: skip
+    if implausible:
+        first = "; ".join(f"{e} {s_} x{g:.3g}" for e, _, s_, g in implausible[:NEVER_PRICED_SHOWN])
+        disc.append(Disclosure(
+            "implausible_growth", f"{len(implausible)} booked growth(s) beyond x{bound:g} or "
+            f"/{bound:g} (universe.delisting.implausible_growth) with no split in their segment (a reused id, a missing split, a bad "
+            f"print?): {first}", len(implausible)))  # fmt: skip
+    if counters.get("reversals"):
+        disc.append(Disclosure(
+            "delisting_reversed", f"{counters['reversals']} delisting(s) reversed: prices resumed within "
+            f"reuse_after_sessions, {ledger.reversed_share:.2%} of equity booked back", counters["reversals"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
     disc.extend(_cost_and_rate_disclosures(sheet, catalog, res.intervals, book))
@@ -996,6 +1188,21 @@ def _run(
         res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
         res.disclosures.extend(series_disclosures(res.statistic))
     return res
+
+
+def _held_with_carried(state, carried_values: list[tuple[str, float]]) -> dict[str, float]:
+    """The weights held at a decision with the carried orders counted as held, each at its value at the entity's
+    last level (``units L``, the journal's carried ``value``) over the equity: what turnover and exposure read, so
+    the turnover equals the new orders' value. The model's ``ctx.state.weights`` stay the booked ones
+    (``ctx.state.pending`` holds the carried units). At an equity at or below zero nothing is added [OURS: a
+    weight over a non-positive equity has no meaning; the journal's recompute skips them alike]."""
+    if not carried_values or state.equity <= 0:
+        return state.weights
+    held = dict(state.weights)
+    eq = state.equity
+    for e, value in carried_values:
+        held[e] = held.get(e, 0.0) + (value / eq if eq else 0.0)
+    return held
 
 
 def _run_inputs(opts: RunOptions, fingerprint: str) -> InputServices:

@@ -340,19 +340,26 @@ def _class(name: str, c, d: _Defaults) -> list[str]:
         + d(c, "rebase_tolerance", f"{at}.rebase_tolerance")
         + ") is refused as re-based."
     )
+    own = getattr(c, "prices_stop_share", None)
+    if own is not None:  # the default (the universe's share) is stated with the delisting rule
+        what = "never refuses the run" if own == "off" else f"refuses the run at a share of {fmt_number(own)}"
+        out.append(
+            f"A class {name} price stop {what}"
+            + d(c, "prices_stop_share", f"{at}.prices_stop_share")
+            + " (its own share, not the universe's)."
+        )
+    if getattr(c, "resume_beyond_bound", "new_instrument") == "reverse":  # the default is stated with reuse
+        out.append(
+            f"A class {name} name that prints again after the reuse bound resumes its old life: the delisting"
+            + d(c, "resume_beyond_bound", f"{at}.resume_beyond_bound")
+            + " is reversed, as for a suspension."
+        )
     rows = "refused" if c.non_session_rows == "refuse" else "dropped and disclosed"
     out.append(
         f"A class {name} row on a day that is not a session is {rows}"
         + d(c, "non_session_rows", f"{at}.non_session_rows")
         + "."
     )
-    # the default (refused) is stated in the docs, so a sheet at the default keeps its text
-    if c.dated_after_known == "allow":
-        out.append(
-            f"A class {name} value dated more than one session after it was known is allowed and disclosed"
-            + d(c, "dated_after_known", f"{at}.dated_after_known")
-            + " (values fixed in advance)."
-        )
     return out
 
 
@@ -408,6 +415,25 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
         + (dd or d(dl, "reuse_after_sessions", "universe.delisting.reuse_after_sessions"))
         + " is a new instrument (its id was reused)."
     )  # fmt: skip
+    fields = type(dl).model_fields
+    if dl.implausible_growth != fields["implausible_growth"].default:  # the defaults are stated in the docs
+        out.append(
+            f"A booked growth beyond x{fmt_number(dl.implausible_growth)} with no split is disclosed"
+            + d(dl, "implausible_growth", "universe.delisting.implausible_growth")
+            + "."
+        )
+    if dl.names_stopped_together != fields["names_stopped_together"].default:
+        out.append(
+            f"{dl.names_stopped_together} names of a class stopping with one last price are disclosed"
+            + d(dl, "names_stopped_together", "universe.delisting.names_stopped_together")
+            + "."
+        )
+    if dl.sparse_share != fields["sparse_share"].default:
+        out.append(
+            f"Without a price-stop share, a share of {fmt_number(dl.sparse_share)} of sparse names refuses the run"
+            + d(dl, "sparse_share", "universe.delisting.sparse_share")
+            + "."
+        )
     return out
 
 

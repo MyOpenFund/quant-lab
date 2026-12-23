@@ -3,7 +3,8 @@
 - **Errors** are what stops a run: every sheet problem (later-version features, schema, cross checks) in one
   list, the signal model that cannot be built (``unknown_model``, ``model_version_mismatch``,
   ``bad_model_params``), a text source the model names but the sheet does not declare, what the run builds first
-  (the calendar, the decision schedule, the executor: ``BUILD_PATHS``), and, with a catalog, the run's input
+  (the calendar, the decision schedule, the executor, a schedule whose orders are mostly replaced before their
+  session, ``orders_cannot_fill``: ``BUILD_PATHS``), and, with a catalog, the run's input
   checks, its universe rule and the
   series and entities the sheet names but the data lacks (``unknown_series``, ``unknown_entity``). With
   ``confirmatory`` it adds what a confirmatory run will require: a hypothesis, a cash rate for
@@ -17,7 +18,9 @@
   (``time_shift_unreachable``, ``time_shift_tight``: ``nulls.time_shift_plan(nominal=True)``, no calendar read),
   time-shift or search parameters changed from their defaults, a declared net exposure beyond the net leg's
   threshold (``net_leg_will_judge``) and a market-neutral book tested against a benchmark
-  (``benchmark_explains_little``, the pre-run proxy of the measured low beta).
+  (``benchmark_explains_little``, the pre-run proxy of the measured low beta), and, with a catalog, fills that
+  often wait for publication (``fills_wait_for_publication``: at least ``FILLS_WAIT_WARN_SHARE`` of the fill
+  sessions' closes known after the next decision).
 - **Questions** are the decisions the sheet leaves to a default and that change the result. Each names its
   sheet ``field``, why it matters, its options and the default that applies. Every option's ``value`` and the
   ``default`` are patches: a mapping of dotted sheet paths to the value to write there (a string in angle
@@ -35,6 +38,7 @@ import statistics
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +74,7 @@ __all__ = [
     "CASH_RATE_WARN_ABOVE",
     "COST_TIERS",
     "DECIMAL_RATE_WARN_ABOVE",
+    "FILLS_WAIT_WARN_SHARE",
     "OWN_CLOSE_UNSEEN_MIN",
     "PROPOSED_NULL_DRAWS",
     "QUESTIONS",
@@ -117,6 +122,11 @@ CASH_RATE_WARN_ABOVE = 0.15
 """A cash rate above this, a year as a decimal (15 %), anywhere on the series known at ``period.as_of`` and read in
 the declared units, is warned (``cash_rate_high``) [OURS]: a rate that high is more often a units or series slip
 than a market."""
+
+FILLS_WAIT_WARN_SHARE = 0.1
+"""[OURS] With a catalog, ``fills_wait_for_publication`` warns when at least this share of the closes the orders
+would fill at (each decision's first tradable session, per priced name) is known after the next decision: one
+close in ten published after the next decision. Those orders are carried (``execution.unfilled``)."""
 
 DAYS_PER_YEAR = 365.25
 MAIN_SERIES = {"price": "close", "index": "level", "return": "returns"}
@@ -692,6 +702,7 @@ BUILD_PATHS = {
     "decision_after_as_of": "period.as_of",
     "no_decisions": "period",
     "unknown_executor": "execution.executor",
+    "orders_cannot_fill": "schedule.time",
 }
 """Where a refusal of the run's first steps lands (``schedule``, else, for a refusal of the input checks or the
 universe rule on the catalog, ``instruments`` and ``universe``)."""
@@ -700,7 +711,7 @@ universe rule on the catalog, ``instruments`` and ``universe``)."""
 def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     """What ``run_backtest`` builds before its first decision without data: the calendar, the decision schedule
     and the executor; each refusal is an error at its sheet path (``BUILD_PATHS``)."""
-    from quant_lab.backtest.execution import get_executor
+    from quant_lab.backtest.execution import check_orders_can_fill, get_executor
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.schedule import availability_rule, decision_schedule
 
@@ -716,9 +727,22 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
 
     if not check(lambda: TradingCalendar(s.schedule.calendar), "schedule.calendar"):
         return out  # the schedule and the executor need the calendar
-    check(lambda: decision_schedule(s), "schedule")
+    if check(lambda: decision_schedule(s), "schedule"):
+        try:
+            check_orders_can_fill(s)
+        except QuantLabError as e:  # a lagged schedule is fixed at its lag first
+            lagged = s.execution.availability.lag_sessions > 0
+            out.append(
+                _p("execution.availability.lag_sessions" if lagged else "schedule.time", e.code, e.message)
+            )
     check(
-        lambda: get_executor(s.execution.executor, availability_rule(s), InstrumentBook.from_sheet(s)),
+        lambda: get_executor(
+            s.execution.executor,
+            availability_rule(s),
+            InstrumentBook.from_sheet(s),
+            calendar=TradingCalendar(s.schedule.calendar),
+            unfilled=s.execution.unfilled,
+        ),
         "execution.executor",
     )
     return out
@@ -727,7 +751,8 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
 def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
     """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.input_problems``,
     the first refusal of each series; ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or
-    ``universe``."""
+    ``universe``; then the run's pre-run data checks (``universe.pre_run_checks``): ``[sparse_prints]`` (at
+    ``universe.delisting.stale_sessions``) and ``[prices_stop]`` (at ``period.end``)."""
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.universe import UniverseRule
     from quant_lab.pit.view import PointInTimeView
@@ -741,7 +766,19 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
         UniverseRule.from_sheet(s, book, root)
     except QuantLabError as e:
         return [_p("universe", e.code, e.message)]
-    return []
+    from quant_lab.backtest.universe import pre_run_checks
+
+    out = []
+    err, _ = pre_run_checks(root, book, s)
+    if err is not None:
+        if err.code == "sparse_prints":
+            path = "universe.delisting.stale_sessions"
+            fix = "raise stale_sessions to the longest print spacing and reuse_after_sessions at least 2 above it"
+        else:
+            path = "period.end"
+            fix = "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"
+        out.append(_p(path, err.code, err.message, fix))
+    return out
 
 
 # --- catalog checks -----------------------------------------------------------------------------------------
@@ -1138,6 +1175,68 @@ def cash_rate_warnings(s: StrategySheet, rates: pd.Series) -> list[SheetProblem]
             )
         )
     return out
+
+
+def _delay_words(seconds: float) -> str:
+    minutes = seconds / 60.0
+    if minutes < 120:
+        m = round(minutes)
+        return f"{m} minute" + ("" if m == 1 else "s")
+    if minutes < 48 * 60:
+        return f"{minutes / 60.0:.1f} hours"
+    return f"{minutes / 1440.0:.1f} days"
+
+
+def _fills_wait_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str]]) -> list[SheetProblem]:
+    """``fills_wait_for_publication``: for each decision but the last, its first tradable session ``fs`` and each
+    name of a class whose main series first prints ``fs``; the share of those closes first known after the next
+    decision's instant (a correction is not a first print), with the median delay after the close."""
+    from quant_lab.backtest.schedule import availability_rule, decision_schedule
+
+    try:
+        ds = decision_schedule(s)
+    except QuantLabError:
+        return []
+    if len(ds) < 2:
+        return []
+    cal = TradingCalendar(s.schedule.calendar)
+    rule = availability_rule(s)
+    fs = {}  # first tradable session -> the next decision's instant (the earliest when two share one)
+    for d, nxt in pairwise(ds):
+        f = rule.first_tradable_session(d.at)
+        fs.setdefault(f, nxt.at)
+    total, delays = 0, []
+    for name, c in s.instruments.items():
+        if name not in printed:
+            continue
+        df = data.frame(c.source, getattr(c, MAIN_SERIES[c.kind]))
+        df = df[df["valid_date"].isin(list(fs))]
+        if df.empty:
+            continue
+        first = df.groupby(["entity", "valid_date"])["known_at"].min().reset_index()
+        nxt = pd.to_datetime(first["valid_date"].map(fs), utc=True)
+        close = pd.to_datetime(first["valid_date"].map(lambda v: cal.close_utc(v)), utc=True)
+        late = first["known_at"] > nxt
+        total += len(first)
+        delays += ((first["known_at"][late] - close[late]).dt.total_seconds()).tolist()
+    if not total or len(delays) < FILLS_WAIT_WARN_SHARE * total:
+        return []
+    median = float(pd.Series(delays).median())
+    return [
+        _p(
+            "schedule.time",
+            "fills_wait_for_publication",
+            f"{len(delays)} of {total} closes the orders fill at ({len(delays) / total:.1%} of them) are first "
+            f"known after the next decision (median {_delay_words(median)} after the close): those orders "
+            "are carried to the next interval (execution.unfilled: carry_closed) or cancelled (cancel)",
+            (
+                "set schedule.close_margin to the usual publication delay"
+                if s.schedule.time == "close"
+                else "set schedule.time to close and schedule.close_margin to the usual publication delay"
+            )
+            + f" (about {_delay_words(median)}), or check the source's known_at",
+        )
+    ]
 
 
 # --- questions ----------------------------------------------------------------------------------------------
@@ -1700,6 +1799,8 @@ def validate_sheet(
                 said["cash_rate"] = mean_cash_rate_text(sheet, catalog)
             elif sheet.cash.rate is not None:
                 said["cash_rate"] = CASH_RATE_HAS_ERRORS
+
+            warnings += _fills_wait_warnings(sheet, data, printed)
             checked = True
         except Exception as e:  # noqa: BLE001 - a source that fails on read is a warning, never a crash
             unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))

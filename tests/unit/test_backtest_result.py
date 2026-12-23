@@ -204,7 +204,9 @@ def test_cancelled_warning_follows_its_share(monkeypatch):
         for e in ("A", "B"):
             late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
     s = constant_sheet(
-        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+        late,
+        universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}},
+        execution={"unfilled": "cancel"},  # carried otherwise: their sessions close before the next decision
     )
     res = run_backtest(s, late.catalog())
     share = res.counters["unfilled_orders"] / res.counters["orders_placed"]
@@ -212,6 +214,10 @@ def test_cancelled_warning_follows_its_share(monkeypatch):
     assert "most_orders_cancelled" not in codes(result_mod.build_strategy_result(res).warnings)
     monkeypatch.setattr(result_mod, "CANCELLED_WARN_SHARE", share - 1e-9)
     assert "most_orders_cancelled" in codes(result_mod.build_strategy_result(res).warnings)
+    carried = run_backtest(s.model_copy(update={"execution": s.execution.model_copy(update={"unfilled": "carry_closed"})}),
+                           late.catalog())  # fmt: skip
+    assert carried.counters["unfilled_orders"] == 0 and carried.counters["orders_carried"] > 0
+    assert "most_orders_cancelled" not in codes(result_mod.build_strategy_result(carried).warnings)
 
 
 def test_diagnostics_count_universe_exits_and_price_ages():
@@ -260,7 +266,9 @@ def test_warnings_on_skipped_and_cancelled():
         for e in ("A", "B"):
             late.price(e, d, 100.0, known=close_at(d) + timedelta(days=10))
     s = constant_sheet(
-        late, universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}}
+        late,
+        universe={"static": {"entities": ["A", "B"]}, "delisting": {"stale_sessions": 30}},
+        execution={"unfilled": "cancel"},  # carried otherwise: their sessions close before the next decision
     )
     res = run_backtest(s, late.catalog())
     r_cancelled = res.result
@@ -300,7 +308,7 @@ def test_load_refuses_another_file(tmp_path):
         load_strategy_result(tmp_path / "x.json")
 
 
-def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
+def test_first_release_gap_is_zero_on_first_releases_and_on_a_correction_but_shows_a_late_print():
     w = flat_world()
     clean = run_backtest(constant_sheet(w), w.catalog()).result.curves
     # only the financing spread on the float-small negative cash a fill at a later price leaves
@@ -309,8 +317,16 @@ def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
     old = next(r for r in w.rows if r["entity"] == "A" and r["valid_date"] == d)
     w.price("A", d, old["value"] * 1.05, known=close_at(d) + timedelta(days=2))  # corrected two days later
     fixed = run_backtest(constant_sheet(w), w.catalog()).result.curves
-    assert fixed.first_release_gap.max_abs > 1e-4
+    # the correction is attributed to the session it corrects, as the latest returns place it
+    assert fixed.first_release_gap.max_abs == pytest.approx(0.0, abs=1e-8)
     assert fixed.booking_final == pytest.approx(fixed.attribution_final)
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "A" and r["valid_date"] == d)]
+    w.price("A", d, old["value"] * 1.05, known=close_at(d) + timedelta(days=2), observed=close_at(d))
+    late = run_backtest(constant_sheet(w), w.catalog()).result.curves
+    assert (
+        late.first_release_gap.max_abs > 1e-4
+    )  # a late first print is never booked: the next growth spans it
 
 
 @pytest.mark.parametrize("lag", [0, 1])
