@@ -1457,6 +1457,46 @@ it takes 77-102 s over two measurements: the journal build 16-20 s, its check wi
 first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
 format is unchanged.
 
+### The report
+
+`quant-lab backtest report RUN_DIR` (`quant_lab.report.render_backtest_report`, `write_backtest_report`) writes a
+readable report of one completed run, in Markdown and as one self-contained HTML page (inline CSS and SVG, no
+script, no external asset, every string from the run escaped), from the run directory alone. It prints the
+fields the run wrote and adds no statistic; it gives no verdict and compares no value with the rule's level.
+
+- **What it reads.** `status.json` through `jobs.require_completed` (`[run_not_completed]`, `[bad_status]`; a
+  directory without a status is read), `result.json` (`[bad_result]` unless `quant-lab/backtest-result/v1`),
+  `equity.parquet` (bound by `curves.equity_sha256`: a mismatch or a missing file drops the curves, not the
+  report), `journal.jsonl` (streamed for the trades' sessions and costs, bound by `journal.last_hash`: a
+  mismatch, a cut line or a missing file drops the gross curve only) and `sheet.yaml` (the initial equity's second
+  source). Every result field is read defensively: a field missing, `None` or of another type prints `n/a` or "not
+  reported by this run", and its section's code joins `missing`.
+- **Curves.** On the equity rows: **net**, the attribution curve; **gross**, the net path with each session's
+  trading costs added back, `g_s = attribution_return_s + cost_s / E_attr(s-1)` with `E_attr(-1)` the initial
+  equity (`nulls.gross_returns`, the series the null legs and the costs block compare on), compounded: not a
+  zero-cost rerun. A trade whose session has no equity row joins the last row (counted under the chart). Under
+  `on_bankrupt: stop` the gross return is 0 after the bankruptcy row, so with costs on that session the gross line
+  stays just above zero; under `continue` it ends at the bankruptcy row (returns off a negative equity do not
+  compound). **Cash**, the initial equity grown by `cash_return`. The initial equity is the first row's
+  `attribution / (1 + attribution_return)` (exact), else `sheet.yaml`'s `cash.initial_equity`, else no curves
+  (`INITIAL_EQUITY_SOURCES` [OURS]); a non-finite return carries a curve flat (`CARRY_NONFINITE` [OURS], counted).
+  The benchmark and the matched equal-weight book have no curve in the run directory: they appear in the side by
+  side tables only.
+- **Sections**, in order: the header (sheet, run id, the `result.json` sha256, period); the run's own plain box;
+  the decision in plain words (the rule verbatim; the corrected analytic p with its route: 1 − DSR or PSR, Šidák
+  over the net leg's variants or over N_eff, the DSR beside it as an indication on the Šidák route; the null p,
+  the largest of the legs; each null leg's p with what it is compared on and its net p; `attainable`; the
+  degraded reasons and the decision's disclosures in words, an unknown code printed as itself; the verdict or its
+  absence; a reminder that the p values are as stored at the run); the curves with their finals and a table at
+  each year's last session; the side by side tables (`comparisons`, then the metrics of the strategy and of each
+  baseline); costs (`costs` and the cash legs); exposure and the net leg (one sentence from the stored fields:
+  judges, cannot judge, does not judge); bankruptcy and ruin; disclosures and warnings verbatim; run facts.
+- **Numbers** have 4 significant digits (`SIG_DIGITS` [OURS]); fractions of capital and annual returns are
+  percentages with 2 decimals (`PCT_DECIMALS` [OURS]).
+- **Files.** `backtest-report-<run id's first 12 characters>.md` and `.html` (`backtest_report_name`;
+  `RUN_ID_CHARS` [OURS]), into the run directory or `--out DIR`, each written atomically. They are not `RUN_FILES`:
+  a rerun into the directory neither binds nor removes them, and the earlier report stays under its own run id.
+
 ## The search ledger
 
 Every top-level run is counted, so a correction knows how many variants were tried (`quant_lab.backtest.search`,
@@ -1747,6 +1787,12 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   status (files written by `write_run_files` alone) is checked; a `status.json` without a known `state` and
   `phase`, or a dangling link, is `[bad_status]`. The check also binds the other files: `sheet_bound` and
   `equity_bound` fail on a directory that mixes two runs' files.
+- `quant-lab backtest report RUN_DIR [--out DIR] [--format md|html|both]` writes [the report](#the-report) of a
+  completed run directory (both formats by default) into `RUN_DIR`, or `DIR`, and prints `run_dir` (the
+  directory's name), `files` (the names written), `run_id`, `result_sha256` and `missing` (what the run directory
+  could not fill, code to reason: `equity`, `gross_curve`, `initial_equity`, or a section's code). A run not
+  completed is `[run_not_completed]`, an unreadable status `[bad_status]`, a file that is not a backtest result
+  `[bad_result]`, an unexpected exception `[report_failed] <type>: <message>`, paths scrubbed.
 
 **Exit codes.** `0`: done. `1`: an error, with `quant-lab: [code] message` on stderr followed by a JSON object
 `{code, message, problems}` (`problems`: a sheet error's `{path, code, message, fix}`, else empty); absolute
@@ -1796,6 +1842,8 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
    of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
    validate again and read `time_shift_unreachable` before running it.
+5. `backtest report RUN_DIR` for a page to show or hand over: the same fields in plain words, with the gross, net
+   and cash curves; its `missing` names what the directory could not fill.
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
@@ -1863,6 +1911,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | clearing a run directory | only with no run file in it, or a readable quant-lab `status.json`; else `[bad_out_dir]`, nothing removed; an input sheet among the run files is `[bad_out_dir]` | `jobs.check_clearable`, `cli` | [OURS] |
 | a run directory whose status is not `completed` | `[run_not_completed]` in `check_journal` and `journal check`; no status file is accepted | `jobs.require_completed` | [OURS] |
 | unexpected exception in `backtest run` | `[run_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
+| report: initial equity | the first equity row, else `sheet.yaml`, else no curves | `report.backtest.INITIAL_EQUITY_SOURCES` | [OURS] |
+| report: non-finite return | carries the curve flat, counted under the chart | `report.backtest.CARRY_NONFINITE` | [OURS] |
+| report: number formats | 4 significant digits; percentages with 2 decimals | `report.backtest.SIG_DIGITS`, `PCT_DECIMALS` | [OURS] |
+| report: file names | `backtest-report-<run id[:12]>.<md\|html>` in the run directory | `report.backtest.RUN_ID_CHARS` | [OURS] |
+| unexpected exception in `backtest report` | `[report_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
 | paths in CLI output | a run directory relative to the sheet's folder when inside it, else its name | `cli` | [OURS] |
 | journal entity listing | ≤ 500 | `journal.ENTITY_LISTING_MAX` | spec |
 | prediction names listed | top and bottom 5 (the v1 field names `top5`, `bottom5` carry it) | `journal.TOP_N` | spec |
