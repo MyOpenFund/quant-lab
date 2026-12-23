@@ -122,6 +122,7 @@ from quant_lab.backtest.sheet import (
     EncoderFreeBaseline,
     HypothesisSpec,
     ModelRef,
+    NetLegSpec,
     PortfolioSpec,
     SearchSpec,
     StrategySheet,
@@ -145,6 +146,7 @@ __all__ = [
     "DSR_LEVEL",
     "DSR_QUANTITIES",
     "EXPLORATORY_REASON",
+    "FULL_N_GAP",
     "MDE_POWER",
     "NOT_RECORDED_REASON",
     "NULL_DRAWS_MIN_P",
@@ -1236,16 +1238,35 @@ def _route(sheet: StrategySheet, registered: RegisteredInference, values: np.nda
     return correction, corrected_p, dsr
 
 
+def _route_disagreement(corrected_p, dsr: DSRResult | None) -> Disclosure | None:
+    """``sidak_passes_dsr_does_not`` when the Sidak p is below the level and the DSR indication is not above
+    ``1 - DECISION_LEVEL``: on short or skewed series the EWC t is oversized where the PSR's moments are not
+    (docs/INFERENCE.md), so the disagreement is shown [OURS]."""
+    if dsr is None or corrected_p is None or not math.isfinite(float(dsr.dsr)):
+        return None
+    if float(corrected_p) < DECISION_LEVEL and 1.0 - float(dsr.dsr) >= DECISION_LEVEL:
+        return Disclosure("sidak_passes_dsr_does_not", f"the Sidak-corrected p {float(corrected_p):.4g} passes but "
+                          f"the deflated Sharpe ratio's 1 - {dsr.label.upper()} {1.0 - float(dsr.dsr):.4g} does not: "
+                          "on a short or skewed series the t test can be oversized (see docs/INFERENCE.md)")  # fmt: skip
+    return None
+
+
+FULL_N_GAP = float(NetLegSpec.model_fields["exposure_threshold"].default)
+"""The gap to the reference exposure beyond which a plain leg is corrected over the family's full variant count,
+whatever the sheet's ``evaluation.net_leg.exposure_threshold`` [OURS: the default threshold; a raised threshold
+keeps the plain leg, never the smaller N_eff correction]."""
+
+
 def plain_leg_full_n(nl: NetLeg | None) -> bool:
-    """A long-biased book whose plain leg stands: its net exposure is beyond the net leg's threshold, and the net
-    leg does not judge (``against: cash``, or a matched book held at cash) nor is clamped. Its registered p is then
-    corrected over the family's full variant count, as the net leg is."""
+    """A long-biased book whose plain leg stands: its net exposure is beyond ``FULL_N_GAP`` from the reference, and
+    the net leg does not judge (``against: cash``, a matched book held at cash, or a raised threshold) nor is
+    clamped. Its registered p is then corrected over the family's full variant count, as the net leg is."""
     return (
         nl is not None
         and nl.judged is None
         and not nl.clamped
         and nl.gap is not None
-        and abs(float(nl.gap)) > float(nl.threshold)
+        and abs(float(nl.gap)) > FULL_N_GAP
     )
 
 
@@ -1357,10 +1378,16 @@ def _mde(inf: RegisteredInference, values: np.ndarray, n_eff: float, dsr: DSRRes
     sided = "two" if inf.direction == "two_sided" else "one"
     se = inf.se
     ok = inf.reason is None and math.isfinite(se)
-    value = mde_t(se, inf.nu, level, power=MDE_POWER, sided=sided) if ok else math.nan
+    reason = None if ok else inf.reason
+    value = math.nan
+    if ok:
+        try:
+            value = mde_t(se, inf.nu, level, power=MDE_POWER, sided=sided)
+        except QuantLabError:
+            reason = "mde_not_solved"
     out = json_safe({
         "value": value, "units": units, "level": level, "power": MDE_POWER, "se": se, "nu": inf.nu,
-        "method": "t", "sided": sided, "reason": None if ok else inf.reason, **_annualised(units, value),
+        "method": "t", "sided": sided, "reason": reason, **_annualised(units, value),
     })  # fmt: skip
     if indicated:
         out["dsr_form"] = _dsr_form(inf, values, dsr)
@@ -1695,6 +1722,16 @@ def _evaluate(
         disclosures.append(Disclosure("identical_series_merged", f"{k} variant{'s' if k > 1 else ''} stored the "
                                       "same series as an earlier one, put to the same test: merged into it "
                                       f"({trials.n} trials)", k))  # fmt: skip
+    if counts is not None and trials.seed_variants:
+        k = trials.seed_variants
+        disclosures.append(Disclosure("seed_variants", f"{k} variant{'s' if k > 1 else ''} stored a series another "
+                                      "variant stored under the same test (another seed, or an edit that changes "
+                                      "nothing): they count as one trial", k))  # fmt: skip
+    if counts is not None and trials.test_variants:
+        k = trials.test_variants
+        disclosures.append(Disclosure("test_variants", f"one series was put to {k} other direction"
+                                      f"{'s' if k > 1 else ''} or threshold{'s' if k > 1 else ''}: each test is "
+                                      f"a trial ({k} added to N_eff)", k))  # fmt: skip
     if counts is not None and trials.n_eff_unreliable:
         disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable trials for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "
@@ -1805,6 +1842,11 @@ def _evaluate(
         by_quantity[q] = {**by_quantity[q], "corrected_p": corrected_p}
         mde[q] = _mde(registered, values, float(n_full), dsr, indicated=indicated)
         search = replace(search, corrected_p=corrected_p, by_quantity=by_quantity)
+        if abs(float(nl.gap)) <= float(nl.threshold):  # within the sheet's threshold, beyond the default
+            disclosures.append(Disclosure("net_leg_threshold_raised", f"evaluation.net_leg.exposure_threshold "
+                                          f"{nl.threshold:g} (the default {FULL_N_GAP:g}) keeps this book's net "
+                                          f"exposure {nl.exposure_raw:.4g} on the plain leg: it measures the "
+                                          "exposure's beta with any edge"))  # fmt: skip
         disclosures.append(Disclosure("net_leg_sidak_full_n", f"the plain leg of a book whose net exposure "
                                       f"{nl.exposure_raw:.4g} is beyond the net leg's threshold {nl.threshold:g} is "
                                       f"corrected by Sidak over the family's {n_full} variant"
@@ -1835,6 +1877,10 @@ def _evaluate(
             }
         mde[sheet.hypothesis.quantity] = m
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
+    if decision["analytic_leg"] == "registered":
+        disagree = _route_disagreement(corrected_p, dsr)
+        if disagree is not None:
+            disclosures.append(disagree)
     analytic = (_analytic_unavailable(nl.judged, "sidak", nl.corrected_p) if nl.judged is not None
                 else _analytic_unavailable(registered, correction, corrected_p))  # fmt: skip
     if analytic is not None:

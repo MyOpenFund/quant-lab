@@ -377,10 +377,17 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **An unrecorded run is never attainable.** `decision.degraded_reasons` gains `not_recorded`
   (`evaluate.NOT_RECORDED_REASON`) for a run recorded in no search ledger; the command line prints `[not_recorded]`
   and exits 3 (`--degraded-ok` for 0).
+- **Search guards.** ρ̄ is the correlation of the trials' sample means (each pair scaled by its overlap share), so
+  windows of one series on shifted periods no longer count as one trial; another direction or threshold on an
+  identical series is a trial of its own (`TrialSet.test_variants`, disclosed `test_variants`); variants storing an
+  identical series under the same test are disclosed `seed_variants`. A long-biased book's plain leg is corrected
+  over the family's variants beyond the default gap 0.2 whatever its threshold (`evaluate.FULL_N_GAP`; a raised
+  threshold is disclosed `net_leg_threshold_raised`; the field is capped at 1). `sidak_passes_dsr_does_not` flags
+  a Šidák pass the DSR indication does not share. `mde_t` refuses an effect it did not solve.
 - **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
   PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
   runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain
-  line starts "corrected p now X (then Y)". `effective_trials(..., through="ledger")`. A recorded run's result
+  line starts "Šidák p on today's count X (on the count then Y; recorded Z by <route>)". `effective_trials(..., through="ledger")`. A recorded run's result
   gains `ledger` (`{run_id, prefix_hash}`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
@@ -431,7 +438,13 @@ written against the development tree:
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
 - `--ledger off` runs (and `RunOptions(ledger=False)` evaluations) are degraded (`not_recorded`) and exit 3.
-- `result.json` gains `ledger` (absent in older results, which `read_result` matches by content).
+- `result.json` gains `ledger` (absent in older results, which `read_result` matches by content). The schema id
+  stays `backtest-result/v1` and its records forbid unknown fields, so code before this version refuses a new
+  `result.json` (`[bad_result]`): read new results with this version.
+- N_eff moves: each pair's correlation is scaled by its overlap share (partly overlapping series count as more
+  trials), and a series put to another direction or threshold adds a trial (`test_variants`); a ledger re-read
+  gives a larger N_eff for such families. `evaluation.net_leg.exposure_threshold` is at most 1: a stored sheet
+  above it is refused.
 
 ## 0.1.0 (unreleased)
 

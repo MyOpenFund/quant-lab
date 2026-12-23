@@ -371,3 +371,18 @@ def test_mde_sharpe_is_decision_seven():
 def test_mde_sharpe_refusals():
     with pytest.raises(QuantLabError, match="invalid_parameter"):
         mde_sharpe(PAPER, 0.1, level=1.0)
+
+
+def test_mde_t_refuses_an_effect_it_did_not_solve(monkeypatch):
+    from quant_lab.stats import power
+
+    monkeypatch.setattr(power, "brentq", lambda f, a, b, **kw: 0.5 * (a + b))  # a wrong root
+    with pytest.raises(QuantLabError, match="invalid_parameter"):
+        mde_t(1.0, 10, 0.05)
+
+    def boom(*a, **kw):
+        raise ValueError("f(a) and f(b) must have different signs")
+
+    monkeypatch.setattr(power, "brentq", boom)
+    with pytest.raises(QuantLabError, match="not solved"):
+        mde_t(1.0, 10, 0.05)

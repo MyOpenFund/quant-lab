@@ -930,7 +930,10 @@ def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants record
     assert s.corrected_p_now == sidak(first.registered.p_one_sided, s.n_eff_now)
     assert s.corrected_p_now > s.corrected_p_then
     assert "runs_recorded_after" in {n.code for n in r.notices}
-    assert r.plain.startswith(f"corrected p now {s.corrected_p_now:.4g} (then {s.corrected_p_then:.4g}); ")
+    assert r.plain.startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
+                              f"{s.corrected_p_then:.4g}; recorded {s.corrected_p_then:.4g} by Šidák); ")  # fmt: skip
+    assert s.corrected_p_recorded == s.corrected_p_then and s.correction_recorded == "sidak"
+    assert "then_differs_from_recorded" not in {n.code for n in r.notices}
     assert r.plain.endswith(ledger_game.first.result.plain.confidence)
 
 
@@ -968,7 +971,7 @@ def test_truncated_ledger_is_ledger_changed(ledger_game):
     lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
     f.write_text("".join(lines[:-3]), encoding="utf-8")
     r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
-    assert r.since.status == "ledger_changed" and r.plain.startswith("corrected p now not available")
+    assert r.since.status == "ledger_changed" and r.plain.startswith("Šidák p not available (ledger changed)")
 
 
 def test_ledger_off_is_not_checked(ledger_game):
@@ -1018,5 +1021,125 @@ def test_7beb545_run_directory(tmp_path):
     s = r.since
     assert s.status == "current" and s.counts == "variants" and s.n_eff_now == s.n_eff_then == 2.0
     assert s.corrected_p_now == sidak(r.result.registered["p_one_sided"], 2)
-    assert {"run_matched_by_content", "correction_route_changed"} <= {n.code for n in r.notices}
+    notes = {n.code: n for n in r.notices}
+    assert {"run_matched_by_content", "then_differs_from_recorded"} <= set(notes)
+    assert notes["run_matched_by_content"].count == 1
+    assert (
+        s.corrected_p_recorded == r.result.decision["analytic_p_corrected"] and s.correction_recorded == "dsr"
+    )
+    assert r.plain.startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
+                              f"{s.corrected_p_then:.4g}; recorded {s.corrected_p_recorded:.4g} by the deflated "
+                              "Sharpe ratio")  # fmt: skip
     assert json.loads(json.dumps(r.to_dict()))["since"]["status"] == "current"
+
+
+FIXTURE_RUN_ID = (
+    "20261223T134543-1dbaab2d72264723"  # the second run of ledger_7beb545, the one run_7beb545 wrote
+)
+
+
+def test_7beb545_matches_its_own_run(tmp_path, monkeypatch):
+    from quant_lab.backtest import result as result_mod
+
+    run = _copy_fixture("run_7beb545", tmp_path)
+    led = _copy_fixture("ledger_7beb545", tmp_path)
+    seen = {}
+    real = result_mod._match_by_content
+
+    def spy(entries, res):
+        out = real(entries, res)
+        seen["match"] = out
+        return out
+
+    monkeypatch.setattr(result_mod, "_match_by_content", spy)
+    read_result(run, ledger=led)
+    assert seen["match"][0] == FIXTURE_RUN_ID and seen["match"][2] == 1
+
+
+@pytest.mark.parametrize("drop", [1, 2])
+def test_an_old_result_on_a_truncated_ledger_is_ledger_changed(tmp_path, drop):
+    """The run's completion lost (its start stays), or both its entries lost (the ledger's first entry is the
+    result's): the ledger changed, the run is not missing from another ledger."""
+    run = _copy_fixture("run_7beb545", tmp_path)
+    led = _copy_fixture("ledger_7beb545", tmp_path)
+    f = led / "entries.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+    f.write_text("".join(lines[:-drop]), encoding="utf-8")
+    assert read_result(run, ledger=led).since.status == "ledger_changed"
+
+
+def _as_old(run_dir: Path) -> None:
+    """Remove the result's ledger identity, as results written before it lack it."""
+    f = run_dir / "result.json"
+    body = json.loads(f.read_text(encoding="utf-8"))
+    body.pop("ledger")
+    f.write_text(json.dumps(body), encoding="utf-8")
+
+
+def test_content_match_of_two_identical_runs_takes_the_right_one(ledger_game):
+    rerun = ledger_game.run(0)  # the first variant again: one sheet hash, one fingerprint, one series
+    for d in (ledger_game.dirs[0], ledger_game.dirs[-1]):
+        _as_old(d)
+    first = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    again = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
+    assert first.since.status == "runs_after" and first.since.ledger_runs_after == 20
+    assert again.since.status == "current" and again.since.ledger_runs_after == 0
+    assert again.since.corrected_p_then == rerun.evaluation.decision["analytic_p_corrected"]
+
+
+def test_a_run_completed_after_is_not_current(ledger_game):
+    """A run started before the read run completed and completed after it: the ledger moved."""
+    book = SearchLedger(ledger_game.ledger)
+    rid = book.start(game_sheet(ledger_game.w, 900), data_fingerprint="fp", model_code_version={})
+    last = ledger_game.run(901)
+    from ledger_game import NOISE_DATES, _Stat
+
+    v = noise(900)
+    book.complete(rid, returns=__import__("pandas").Series(v, index=list(NOISE_DATES[: v.size])),
+                  statistic=_Stat("excess_return", "session", NOISE_DATES[: v.size], v))  # fmt: skip
+    s = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger).since
+    assert last.ledger["recorded"] and s.status == "runs_after"
+    assert (s.ledger_runs_after, s.completed_after) == (0, 1)
+
+
+def test_a_renamed_variant_headlines_the_whole_ledger(ledger_game):
+    book = SearchLedger(ledger_game.ledger)
+    record_noise(book, game_sheet(ledger_game.w, 0, family="renamed"), noise(0))  # the first variant, renamed
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.renamed == {"family": "renamed", "variants": 1}
+    assert r.plain.startswith(f"Šidák p on the whole ledger's count {r.since.ledger_wide_corrected_p_now:.4g} "
+                              "(the variant is also in family 'renamed'")  # fmt: skip
+
+
+def test_a_whole_ledger_twin_reads_the_whole_ledger(ledger_game):
+    record_noise(SearchLedger(ledger_game.ledger), game_sheet(ledger_game.w, 0, family="*"), noise(0))
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.renamed["family"] is None
+    note = {n.code: n for n in r.notices}["variant_in_other_family"]
+    assert "the whole ledger" in note.message and "None" not in note.message
+
+
+def test_an_unreadable_middle_line_is_ledger_changed(ledger_game):
+    f = ledger_game.ledger / "entries.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines[3] = "{not json\n"
+    f.write_text("".join(lines), encoding="utf-8")
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.status == "ledger_changed" and "ledger_unreadable" in {n.code for n in r.notices}
+
+
+def test_a_result_without_hypothesis_names_the_registered_quantity(tmp_path):
+    w = game_world()
+    out = tmp_path / "r"
+    led = tmp_path / "ledger"
+    run_backtest(game_sheet(w, 0, hypothesis=None), w.catalog(), options=RunOptions(ledger=led, out_dir=out))
+    r = read_result(out, ledger=led)
+    assert r.plain.startswith("Šidák p of the registered quantity on today's count ")
+    assert "no corrected p recorded: no hypothesis" in r.plain and "corrected p " not in r.plain.split(";")[0]
+
+
+def test_correlated_variants_correct_over_n_eff_below_n(tmp_path):
+    g = LedgerGame(tmp_path, between=4, correlated=True)
+    s = read_result(g.dirs[0], ledger=g.ledger).since
+    assert s.counts == "n_eff" and 1.0 < s.n_eff_now < 6.0  # six variants, correlated
+    assert s.corrected_p_now == sidak(g.first.evaluation.registered.p_one_sided, s.n_eff_now)

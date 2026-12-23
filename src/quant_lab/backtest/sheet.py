@@ -680,9 +680,10 @@ class NetLegSpec(_Strict):
         "benchmark regression's intercept (needs a benchmark); cash: the excess return alone.",
     )
     exposure_threshold: Number = Field(
-        default=0.2, ge=0.0, description="The net leg applies when the book's net exposure (the mean target net "
-        "exposure by default, net_leg.match) differs from the registered quantity's reference exposure by more "
-        "than this.",
+        default=0.2, ge=0.0, le=1.0, description="The net leg applies when the book's net exposure (the mean "
+        "target net exposure by default, net_leg.match) differs from the registered quantity's reference exposure "
+        "by more than this (at most 1); a plain leg beyond 0.2 is corrected over the family's variants whatever "
+        "this value.",
     )  # fmt: skip
     match: Literal["target_mean", "realised"] = Field(
         default="target_mean",

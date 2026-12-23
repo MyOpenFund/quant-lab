@@ -3,14 +3,15 @@
 ``LedgerGame(root)``: a market-neutral momentum book on six names (``game_world``, ``game_sheet``) in the family
 ``game``; a real run (``first``, its run directory ``dirs[0]``), ``between`` variants recorded after it with noise
 statistic series (``record_noise``: their dates do not overlap the runs', so no pair measures a correlation and each
-counts as an independent trial), then a real run of another seed (``last``, ``dirs[1]``). ``run(seed)`` adds a real
+counts as an independent trial; with ``correlated``, the first run's own series plus noise on its dates), then a
+real run of another seed (``last``, ``dirs[1]``). ``run(seed)`` adds a real
 run and its directory; ``run_other_family(n)`` records ``n`` noise variants in the family ``other``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -67,11 +68,12 @@ def noise(seed: int, n: int = 250) -> np.ndarray:
     return np.random.default_rng([seed, 41]).normal(0.0, 0.01, n)
 
 
-def record_noise(book: SearchLedger, sheet, values) -> str:
-    """A start and a completion of ``sheet`` with the statistic series ``values`` on ``NOISE_DATES``."""
+def record_noise(book: SearchLedger, sheet, values, dates=None) -> str:
+    """A start and a completion of ``sheet`` with the statistic series ``values`` on ``dates`` (default
+    ``NOISE_DATES``)."""
     rid = book.start(sheet, data_fingerprint="fp", model_code_version={"source_sha256": "x"})
     v = np.asarray(values, dtype=float)
-    dates = NOISE_DATES[: v.size]
+    dates = tuple(NOISE_DATES[: v.size] if dates is None else dates)
     book.complete(
         rid, returns=pd.Series(v, index=list(dates)), statistic=_Stat("excess_return", "session", dates, v)
     )
@@ -82,6 +84,7 @@ def record_noise(book: SearchLedger, sheet, values) -> str:
 class LedgerGame:
     root: Path
     between: int = 18
+    correlated: bool = False
     dirs: list[Path] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -90,8 +93,20 @@ class LedgerGame:
         self.cat = self.w.catalog()
         self.first = self.run(0)
         book = SearchLedger(self.ledger)
+        if self.correlated:  # the first run's own statistic series plus noise, on its dates
+            from quant_lab.backtest.search import series_file_of
+
+            df = pd.read_parquet(self.ledger / series_file_of(self.first.ledger["run_id"]))
+            df = df[np.isfinite(df["statistic"])]
+            dates = [datetime.fromisoformat(x) for x in df["date"]]
+            base = df["statistic"].to_numpy(dtype=float)
         for k in range(1, self.between + 1):
-            record_noise(book, game_sheet(self.w, 100 + k), noise(k))
+            if self.correlated:
+                record_noise(
+                    book, game_sheet(self.w, 100 + k), base + 50 * base.std() * noise(k, base.size), dates
+                )
+            else:
+                record_noise(book, game_sheet(self.w, 100 + k), noise(k))
         self.last = self.run(self.between + 1)
 
     def run(self, seed: int):

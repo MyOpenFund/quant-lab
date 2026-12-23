@@ -1477,25 +1477,36 @@ directory not `completed` is `[run_not_completed]`): the run's ledger run id and
 registered p, the net leg's p and the leg that judged from the result; its sheet hash, variant hash and family from
 its start entry in the ledger. `sheet.yaml` is never read or hashed. `since`:
 
-- `status`: `current` (nothing recorded after the run's completion), `runs_after`, `run_not_in_ledger` (the ledger
-  holds no entry of the run and its first entry is not the one the result recorded: another or an empty ledger),
-  `ledger_changed` (a broken chain, a completion that is not the recorded one, or the ledger the run was recorded
-  in lost its entries), `not_recorded` (the run was recorded in no ledger) or `not_checked` (`--ledger off`);
+- `status`: `current` (the run's completion is the ledger's last entry), `runs_after` (entries recorded after it:
+  runs started since, `ledger_runs_after`, or runs started before it and completed since, `completed_after`),
+  `run_not_in_ledger` (the ledger holds no entry of the run and its first entry is not the one the result recorded:
+  another or an empty ledger), `ledger_changed` (a broken chain, an unreadable line, a completion that is not the
+  recorded one, or the ledger the run was recorded in lost its entries), `not_recorded` (the run was recorded in no
+  ledger) or `not_checked` (`--ledger off`);
 - `runs_after`, `variants_after` (new variant keys) in the run's family, `ledger_runs_after`,
   `ledger_variants_after` in the whole ledger;
 - `counts` (`n_eff`, or `variants` when the net leg judged or a long-biased book's plain leg stood:
   `net_leg_sidak_full_n`), `n_eff_then` and `n_eff_now` (on the prefix, and on every entry now with the run's
   variant represented by its own completion: `effective_trials(..., through="ledger")`), `corrected_p_then`,
-  `corrected_p_now` (Šidák on the same p) and `ledger_wide_n_eff_now`, `ledger_wide_corrected_p_now` (every
-  family);
-- `renamed`: the run's variant hash recorded under another family (`{family, variants}`, exact).
+  `corrected_p_now` (Šidák on the same p, today's route) and `ledger_wide_n_eff_now`,
+  `ledger_wide_corrected_p_now` (every family); `corrected_p_recorded` and `correction_recorded`, what the result
+  said;
+- `renamed`: the run's variant hash recorded under another family (`{family, variants}`, exact; `family` `None`
+  for a `family: "*"` run, read "the whole ledger"); `unhashed_starts` the start entries without a variant hash,
+  which the check cannot see.
 
-Notices: `runs_recorded_after`, `variant_in_other_family`, `run_matched_by_content` (a result written before
-results carried `ledger`: its run is the earliest completed run whose start entry records the result's sheet hash
-and data fingerprint and whose completion its registered estimate and count [OURS: the earliest counts the most
-runs after it]) and `correction_route_changed` (a result corrected by the DSR route: now and then are the Šidák p,
-the recorded value in the message). `backtest show` prints `run_id`, `sheet`, `plain`, `decision`, `since` and
-`notices` as JSON; exit 0, 1 on an error or a directory not `completed`. The 2c hold-out covers confirmatory runs.
+`plain` starts "Šidák p on today's count X (on the count then Y; recorded Z by <route>)" ("Šidák p of the registered
+quantity ...; no corrected p recorded: no hypothesis" without a hypothesis; "Šidák p on the whole ledger's count
+..." when the variant is also in another family; "Šidák p not available (<status>)" without one), then the result's
+confidence line. Notices: `runs_recorded_after`, `variant_in_other_family`, `starts_without_variant_hash`,
+`ledger_unreadable`, `then_differs_from_recorded` (the count or the p recomputed on the prefix with today's route is
+not what the result recorded, as for a result of the DSR route) and `run_matched_by_content`: a result written
+before results carried `ledger` is matched to the earliest completed run whose start entry records its sheet hash
+and data fingerprint, whose completion records its registered estimate and count, and whose prefix reproduces the
+counts the result records (ledger runs, family runs, first entry) [OURS]; without a match it reads
+`ledger_changed` when a start of that sheet and data is there or the ledger's first entry is the result's, else
+`run_not_in_ledger`. `backtest show` prints `run_id`, `sheet`, `plain`, `decision`, `since` and `notices` as JSON;
+exit 0, 1 on an error or a directory not `completed`. The 2c hold-out covers confirmatory runs.
 
 ## The search ledger
 
@@ -1627,7 +1638,12 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
     "<k> identical series merged". Search counts (`search_counts`) still count every variant.
 - `trial_sharpe_var` is the ddof = 1 variance of every comparable trial's non-annualised statistic Sharpe,
   read from its chained entry (None below 2): deleting series files does not shrink it.
-- ρ̄ is the mean pairwise-complete Pearson correlation of the comparable statistic series whose file checks
+- ρ̄ is the mean, over pairs, of the correlation of two trials' sample means: the pairwise-complete Pearson
+  correlation on their common dates times the overlap share n_common / √(n_i·n_j) [OURS: two windows of one
+  series on shifted periods correlate at 1 on their common dates, but their means only at the share of dates they
+  share; without it a period picked after the data counts as one trial], averaged over every pair of the trials in
+  at least one qualifying pair (a pair with too few common dates enters at its share alone, its correlation taken
+  at 1, and a pair without a common date at 0 [OURS]), of the comparable statistic series whose file checks
   against its sha256 (else `series_missing` or `series_hash`), over pairs with at least the sheet's common-dates
   minimum for the run's frequency (`evaluation.search.common_dates_session`, 252 sessions;
   `common_dates_decision`, 60 decisions; `search.COMMON_DATES_MIN` holds the defaults, and a frequency with no
@@ -1640,8 +1656,13 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
   of masked matrix products on the dates × trials grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates
   the products take about 9 s on 4 cores, and `effective_trials` about 17 s with 2 threads (chain check,
   reading and checking the 5,000 series files included; keying a `signal_link` series adds about 0.5 ms each).
-- N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N the trials of the family and N_M (`n_measured`) those in at least
-  one qualifying pair: a trial no pair measured counts as independent and does not inherit ρ̄.
+- N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M) + `test_variants`, N the trials of the family and N_M (`n_measured`)
+  those in at least one qualifying pair: a trial no pair measured counts as independent and does not inherit ρ̄.
+  `test_variants` counts the extra tests one measured series was put to (another `hypothesis.direction` or
+  `threshold` on an identical series): each is a trial that the series' correlation of 1 would hide [OURS: a
+  direction or threshold picked after the data is a search], disclosed `test_variants`. Variants storing an
+  identical series under the same test (another seed, an edit that changes nothing) stay one trial through the
+  correlation and are disclosed `seed_variants` (their count, `TrialSet.seed_variants`).
   `n_eff_unreliable` when the comparable trials exceed the run's observation count.
 
 The correlation uses the statistic series, not the returns: two alpha variants that share a beta have
@@ -1842,7 +1863,8 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
    validate again and read `time_shift_unreachable` before running it.
 5. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
-   starts with the corrected p now and then ("corrected p now 0.486 (then 0.053)"), `since` gives the runs and new
+   starts with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
+   (on the count then 0.053; recorded 0.053 by Šidák)"), `since` gives the runs and new
    variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
    `variant_in_other_family` (show both to the user). See [Reading a result later](#reading-a-result-later).
 
@@ -1998,6 +2020,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | equal-weight exposure | `target_mean` (default), `realised_mean`, `declared`, or a number within ±10; a target-realised gap above 0.05 disclosed (`evaluation.equal_weight.target_gap`) | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | equal-weight at cash | an absolute exposure below 0.05 | `evaluation.equal_weight.cash_below` | [OURS] |
 | net-leg correction | Šidák over the family's distinct variants (`trials.n`), not N_eff | `evaluate.net_leg` | the spec's correction rule |
+| plain leg of a long-biased book | Šidák over the family's variants whenever the gap to the reference exceeds 0.2, whatever `evaluation.net_leg.exposure_threshold` (at most 1; a raised one is disclosed `net_leg_threshold_raised`) | `evaluate.FULL_N_GAP`, `evaluate.plain_leg_full_n` | [OURS] |
+| route disagreement | `sidak_passes_dsr_does_not` when the Šidák p is below 0.05 and 1 − DSR is not | `evaluate._route_disagreement`, `evaluate.DECISION_LEVEL` | [OURS] |
+| correlation of two trials | the pairwise correlation times the overlap share n_common / √(n_i·n_j); extra directions or thresholds on one series added to N_eff (`test_variants`) | `search.rho_bar_matrix`, `search._trial_set` | [OURS] |
 | net-leg exposure | the mean target net exposure (`target_mean`), or the realised one | `evaluation.net_leg.match` | [OURS] |
 | net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | [OURS] |
 | reference exposure | 0 for `excess_return`, 1 for `active_return`; none for `alpha` and `signal_link` | `evaluate.REFERENCE_EXPOSURE` | spec |

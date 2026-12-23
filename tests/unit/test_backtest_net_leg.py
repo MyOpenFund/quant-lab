@@ -621,3 +621,29 @@ def test_a_short_only_book_declares_the_net_it_builds():
     assert e.exposure["declared"] == -0.5
     assert next(b for b in e.baselines if b.name == "equal_weight").exposure == -0.5
     assert net_leg_judges(w.sheet(portfolio=pf))
+
+
+def test_a_raised_threshold_keeps_the_full_n_correction_and_is_disclosed():
+    """A 1x long-only book with exposure_threshold 1: the plain leg stands, but it is still corrected over the
+    family's variants (the default threshold's rule) and the raised threshold is disclosed."""
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    from quant_lab.backtest import evaluate
+
+    raised = {"net_leg": {"exposure_threshold": 1.0}}
+    for seed in (1, 2):
+        w.real(w.sheet(seed=seed, evaluation=raised), ledger=None)
+    s = w.sheet(seed=3, evaluation=raised)
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    assert e.net_leg.judged is None and e.search.n_eff < 3
+    assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, 3)
+    c = {x.code: x for x in e.disclosures}
+    assert "net_leg_sidak_full_n" in c and "1" in c["net_leg_threshold_raised"].message
+
+
+def test_the_threshold_is_capped():
+    from quant_lab.backtest import SheetError
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.0, n_names=2)
+    with pytest.raises(SheetError):
+        w.sheet(evaluation={"net_leg": {"exposure_threshold": 5.0}})

@@ -1165,7 +1165,7 @@ def test_cli_show(tmp_path):
     assert code == EXIT_OK, stderr
     out = assert_clean_json(stdout, tmp_path)
     assert out["since"]["runs_after"] == 19 and out["since"]["status"] == "runs_after"
-    assert out["plain"].startswith("corrected p now") and out["decision"]["correction"] == "sidak"
+    assert out["plain"].startswith("Šidák p on today's count") and out["decision"]["correction"] == "sidak"
     assert (
         "runs_recorded_after" in {n["code"] for n in out["notices"]}
         and out["run_id"] == g.first.result.run_id

@@ -100,6 +100,7 @@ def alpha(entity="A"):
 
 
 DATES = tuple(pd.bdate_range("2010-01-01", periods=600).date)
+BIG_DATES = tuple(pd.bdate_range("2000-01-03", periods=2500).date)
 
 
 def record(led: SearchLedger, s, values, *, dates=DATES, quantity=None, frequency="session", kind="run",
@@ -725,14 +726,46 @@ def test_counts_are_bound_to_the_run_prefix():
     assert search_counts(led.entries(), s1).ledger_runs == 6
 
 
-def _pairwise_rho(cols: list[pd.Series]) -> float:
-    rs = []
+def _pairwise_rho(cols: list[pd.Series], min_common: int = COMMON_DATES_MIN["session"]) -> float:
+    """The oracle: over every pair of the trials in a qualifying pair, the share times the correlation of a
+    qualifying pair, the share alone otherwise."""
+    pairs, measured = {}, set()
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):
             both = pd.concat([cols[i], cols[j]], axis=1).dropna()
-            if len(both) >= COMMON_DATES_MIN["session"]:
-                rs.append(float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]))
-    return min(1.0, max(0.0, float(np.mean(rs)))) if rs else 0.0
+            share = len(both) / np.sqrt(cols[i].notna().sum() * cols[j].notna().sum())
+            ok = len(both) >= min_common and both.iloc[:, 0].std() > 0 and both.iloc[:, 1].std() > 0
+            r = float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]) if ok else 1.0
+            pairs[(i, j)] = share * r
+            if ok:
+                measured |= {i, j}
+    rs = [v for (i, j), v in pairs.items() if i in measured and j in measured]
+    return min(1.0, max(0.0, float(np.mean(rs)))) if measured else 0.0
+
+
+def test_rho_is_the_correlation_of_the_sample_means():
+    """Two windows of one series sharing half their dates: the pair correlates at 1 on the common dates, but their
+    means correlate at the overlap share n_common / sqrt(n_i n_j) = 0.5."""
+    x = np.random.default_rng(90).normal(size=900)
+    f = np.full((900, 2), np.nan)
+    f[:600, 0] = x[:600]
+    f[300:900, 1] = x[300:900]
+    got = rho_bar_matrix(pd.DataFrame(f))
+    assert got.pairs_used == 1 and got.rho_bar == pytest.approx(0.5, abs=1e-12)
+
+
+def test_period_picking_does_not_collapse_n_eff():
+    """Eight 750-session windows of one driftless series, each shifted by 250: N_eff stays well above 1."""
+    x = np.random.default_rng(91).normal(0.0, 0.01, 2500)
+    led = SearchLedger()
+    rid = None
+    for k in range(8):
+        a = 250 * k
+        rid = record(led, sheet(seed=k), x[a : a + 750], dates=BIG_DATES[a : a + 750])
+    t = effective_trials(led.entries(), sheet(seed=7), current_run_id=rid, path=led.path)
+    # 7 pairs share 500 of 750 dates (2/3), 6 share 250, too few to measure (their share, 1/3), 15 share none (0)
+    assert t.rho_bar == pytest.approx((7 * 2 / 3 + 6 / 3) / 28, abs=1e-9)
+    assert t.n_eff > 6.0
 
 
 def test_rho_matrix_equals_pairwise_oracle():
@@ -767,7 +800,9 @@ def test_rho_matrix_5000_variants_is_fast():
     t0 = time.perf_counter()
     rho, pairs, _, _ = rho_bar_matrix(pd.DataFrame(x))
     elapsed = time.perf_counter() - t0
-    assert pairs == 5000 * 4999 // 2 and rho == pytest.approx(0.5, abs=0.03)
+    assert pairs == 5000 * 4999 // 2 and rho == pytest.approx(
+        0.45, abs=0.03
+    )  # 0.5 times the overlap share 0.9
     assert elapsed < 60, elapsed
     sub = pd.DataFrame(x[:, :30])
     oracle = _pairwise_rho([sub[c].dropna() for c in sub.columns])
@@ -1169,15 +1204,11 @@ def test_rho_matrix_random_partial_overlaps_match_the_oracle():
             x[rng.random(n) < 0.1, j] = np.nan
         df = pd.DataFrame(x)
         cols = [df[c].dropna() for c in df.columns]
-        rs = []
-        for i in range(k):
-            for j in range(i + 1, k):
-                both = pd.concat([cols[i], cols[j]], axis=1).dropna()
-                if len(both) >= COMMON_DATES_MIN["session"]:
-                    rs.append(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1])
+        used = sum(len(pd.concat([cols[i], cols[j]], axis=1).dropna()) >= COMMON_DATES_MIN["session"]
+                   for i in range(k) for j in range(i + 1, k))  # fmt: skip
         got = rho_bar_matrix(df)
-        assert got.pairs_used == len(rs)
-        want = min(1.0, max(0.0, float(np.mean(rs)))) if rs else 0.0
+        assert got.pairs_used == used
+        want = _pairwise_rho(cols)
         worst = max(worst, abs(got.rho_bar - want))
     assert worst < 1e-9
 
@@ -1752,3 +1783,30 @@ def test_since_finds_the_variant_in_another_family():
     assert _since(led, rid).renamed is None  # a new variant in a new family is not a rename
     record(led, sheet(seed=0, family="g"), _noise(0))  # the same variant hash under family g
     assert _since(led, rid).renamed == {"family": "g", "variants": 2}
+
+
+def test_a_direction_or_threshold_picked_after_the_data_is_another_trial():
+    """One series put to greater, less, two-sided and a threshold: four tests of one series are four trials, outside
+    the correlation measure (the series correlate at 1)."""
+    v = np.random.default_rng(92).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    rid = None
+    for h in ({"quantity": "excess_return", "direction": "greater"},
+              {"quantity": "excess_return", "direction": "less"},
+              {"quantity": "excess_return", "direction": "two_sided"},
+              {"quantity": "excess_return", "direction": "greater", "threshold": 0.001}):  # fmt: skip
+        rid = record(led, sheet(hypothesis=h), v)
+    last = sheet(hypothesis={"quantity": "excess_return", "direction": "greater", "threshold": 0.001})
+    t = effective_trials(led.entries(), last, current_run_id=rid, path=led.path)
+    assert (t.n, t.test_variants, t.seed_variants) == (4, 3, 0) and t.rho_bar == pytest.approx(1.0)
+    assert t.n_eff == pytest.approx(4.0)
+
+
+def test_seeds_on_one_series_stay_one_trial_and_are_counted():
+    v = np.random.default_rng(93).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    rid = None
+    for k in range(6):
+        rid = record(led, sheet(seed=k), v)
+    t = effective_trials(led.entries(), sheet(seed=5), current_run_id=rid, path=led.path)
+    assert (t.n, t.seed_variants, t.test_variants) == (6, 5, 0) and t.n_eff == pytest.approx(1.0)

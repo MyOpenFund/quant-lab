@@ -864,9 +864,11 @@ LEDGER_NOT_CHECKED = "off"
 @dataclasses.dataclass(frozen=True)
 class ReadResult:
     """A run directory's result read later (``read_result``): the ``result`` as written, ``since`` (the runs
-    recorded after it, ``search.SinceRun``), ``notices`` (``runs_recorded_after``, ``variant_in_other_family``,
-    ``run_matched_by_content``, ``correction_route_changed``) and ``plain``: the result's plain confidence line
-    prefixed with the corrected p now and then ("corrected p now 0.486 (then 0.053); ...")."""
+    recorded after it, ``search.SinceRun``, with what the result recorded), ``notices`` (``runs_recorded_after``,
+    ``variant_in_other_family``, ``starts_without_variant_hash``, ``run_matched_by_content``,
+    ``then_differs_from_recorded``, ``ledger_unreadable``) and ``plain``: the result's plain confidence line
+    prefixed with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
+    (on the count then 0.053; recorded 0.053 by Šidák); ...")."""
 
     result: StrategyResult
     since: Any
@@ -883,8 +885,8 @@ class ReadResult:
 
 def _leg_of(result: StrategyResult) -> tuple[str, float | None, float | None]:
     """``(leg, registered p, net leg p)`` from the result's recorded blocks: ``net_leg`` when the net leg judged the
-    analytic leg, ``full_n`` for a long-biased book's plain leg (beyond the threshold, the net leg not judging nor
-    clamped), else ``registered``."""
+    analytic leg, ``full_n`` for a long-biased book's plain leg (beyond ``evaluate.FULL_N_GAP``, the net leg not
+    judging nor clamped), else ``registered``."""
     reg = result.registered or {}
     p = reg.get("p_one_sided")
     nl = result.net_leg or {}
@@ -892,33 +894,92 @@ def _leg_of(result: StrategyResult) -> tuple[str, float | None, float | None]:
     judged = nl.get("judged") or {}
     if d.get("analytic_leg") == "net_leg":
         return "net_leg", p, judged.get("p_one_sided")
-    gap, thr = nl.get("gap"), nl.get("threshold")
-    if gap is not None and thr is not None and abs(float(gap)) > float(thr) and not nl.get("clamped"):
+    from quant_lab.backtest.evaluate import FULL_N_GAP
+
+    gap = nl.get("gap")
+    if gap is not None and abs(float(gap)) > FULL_N_GAP and not nl.get("clamped"):
         return "full_n", p, None
     return "registered", p, None
 
 
-def _match_by_content(entries, result: StrategyResult) -> tuple[str | None, str | None, int]:
-    """A result written before results carried their ledger run id: the earliest completed run whose start entry
-    records the result's sheet hash and data fingerprint and whose completion records its registered estimate and
-    observation count (``(run id, completion hash, candidates)``; the earliest counts the most runs after it)."""
+def _recorded_count(result: StrategyResult, leg: str) -> float | None:
+    """The count the result's correction used: N_eff, or the family's variants for the net leg and a long-biased
+    book's plain leg."""
+    trials = (result.search or {}).get("trials") or {}
+    v = trials.get("n" if leg != "registered" else "n_eff")
+    return None if v is None else float(v)
+
+
+def _prefix_counts(entries, done: int, family: str | None) -> tuple[int, int, Any]:
+    """``(ledger runs, family runs, first entry)`` of the prefix ending at ``entries[done]``."""
+    from quant_lab.backtest.search import _start_family
+
+    starts = [e for e in entries[: done + 1] if e.kind == "start"]
+    fam = sum(1 for e in starts if _start_family(e) == family)
+    return len(starts), fam, entries[0].at if entries else None
+
+
+def _match_by_content(entries, result: StrategyResult) -> tuple[str | None, str | None, int, str | None]:
+    """A result written before results carried their ledger run id: ``(run id, completion hash, matches, status)``.
+    A candidate is a completed run whose start entry records the result's sheet hash and data fingerprint, whose
+    completion records its registered estimate and observation count (each compared when both sides have it), and
+    whose prefix reproduces the counts the result records (ledger runs, family runs, first entry); the earliest
+    match is taken. Without one the status says why: ``ledger_changed`` when a start of that sheet and data is
+    there (its completion lost, or its prefix changed) or the ledger's first entry is the result's, else
+    ``run_not_in_ledger``."""
+    from quant_lab.backtest.search import _start_family
+
     reg = result.registered or {}
+    search = result.search or {}
+    counts = search.get("counts") or {}
+    first = search.get("first_entry_at")
+    first_at = None if first is None else datetime.fromisoformat(first)
     starts = {e.run_id: e for e in entries if e.kind == "start" and e.kind_of_run == "run"
               and e.sheet_hash == result.sheet.sheet_hash
               and e.data_fingerprint == result.data_fingerprint.snapshot_id}  # fmt: skip
+    est, n = reg.get("estimate"), reg.get("n")
     found = []
-    for e in entries:
+    for i, e in enumerate(entries):
         if e.kind != "complete" or e.run_id not in starts:
             continue
-        est, n = reg.get("estimate"), reg.get("n")
-        same_est = (
-            est is None or e.estimate is None or math.isclose(e.estimate, est, rel_tol=1e-12, abs_tol=0.0)
-        )
-        if same_est and (n is None or e.n == n):
+        if est is not None and e.estimate is not None and not math.isclose(e.estimate, est, rel_tol=1e-12):
+            continue
+        if n is not None and e.n is not None and e.n != n:
+            continue
+        runs, fam, at = _prefix_counts(entries, i, _start_family(starts[e.run_id]))
+        if (counts.get("ledger_runs") in (None, runs) and counts.get("family_runs") in (None, fam)
+                and (first_at is None or at == first_at)):  # fmt: skip
             found.append(e)
-    if not found:
-        return None, None, 0
-    return found[0].run_id, found[0].hash, len(found)
+    if found:
+        return found[0].run_id, found[0].hash, len(found), None
+    same = first_at is not None and bool(entries) and entries[0].at == first_at
+    return None, None, 0, "ledger_changed" if starts or same else "run_not_in_ledger"
+
+
+_ROUTE_WORDS = {"sidak": "Šidák", "dsr": "the deflated Sharpe ratio (1 − DSR)", "none": "no correction"}
+
+
+def _headline(result: StrategyResult, since) -> str:
+    """The plain line's head: the Šidák p on today's count, on the count then, and what the result recorded; the
+    whole ledger's count when the run's variant is also in another family."""
+    d = result.decision or {}
+    hyp = d.get("correction") not in (None, "none")
+    what = "Šidák p" if hyp else "Šidák p of the registered quantity"
+    if since.corrected_p_now is None and since.corrected_p_then is None:
+        return f"{what} not available ({since.status.replace('_', ' ')})"
+    if hyp:
+        rec = (f"recorded {_num(since.corrected_p_recorded)} by "
+               f"{_ROUTE_WORDS.get(since.correction_recorded, since.correction_recorded)}")  # fmt: skip
+    else:
+        rec = "no corrected p recorded: no hypothesis"
+    if since.renamed is not None:
+        fam = since.renamed["family"]
+        where = "the whole ledger" if fam is None else f"family {fam!r}"
+        return (f"{what} on the whole ledger's count {_num(since.ledger_wide_corrected_p_now)} (the variant is also "
+                f"in {where}; on today's family count {_num(since.corrected_p_now)}, on the count then "
+                f"{_num(since.corrected_p_then)}; {rec})")  # fmt: skip
+    return (f"{what} on today's count {_num(since.corrected_p_now)} (on the count then "
+            f"{_num(since.corrected_p_then)}; {rec})")  # fmt: skip
 
 
 def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> ReadResult:
@@ -927,8 +988,9 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     run's ledger run id and prefix hash, its p and its leg come from the result; its sheet hash, variant and family
     from its start entry in the ledger (``search.since_run``): ``sheet.yaml`` is never read or hashed. A result
     written before results carried their ledger run id (``ledger`` absent) is matched by content
-    (``_match_by_content``, notice ``run_matched_by_content``). ``[run_not_completed]`` for a directory whose
-    status is not ``completed``; ``[bad_result]`` for an unreadable result."""
+    (``_match_by_content``, notice ``run_matched_by_content``). An unreadable ledger is ``ledger_changed``
+    (notice ``ledger_unreadable``). ``[run_not_completed]`` for a directory whose status is not ``completed``;
+    ``[bad_result]`` for an unreadable result."""
     from quant_lab.backtest.jobs import require_completed
     from quant_lab.backtest.search import SearchLedger, SinceRun, since_run
 
@@ -937,6 +999,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     result = load_strategy_result(d / "result.json")
     notices: list[Notice] = []
     search = result.search
+    leg, p, p_net = _leg_of(result)
     if search is None:
         since = SinceRun("not_checked")
     elif search.get("counts") is None:
@@ -945,46 +1008,77 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
         since = SinceRun("not_checked")
     else:
         book = SearchLedger(ledger)
-        entries = book.entries()
-        rec = result.ledger or {}
-        run_id, prefix_hash = rec.get("run_id"), rec.get("prefix_hash")
-        matched = run_id is None
-        if matched:
-            run_id, prefix_hash, k = _match_by_content(entries, result)
-            if run_id is not None:
-                notices.append(Notice(code="run_matched_by_content", message=(
-                    "the result predates the ledger run id in results: its run was found by its sheet hash, data "
-                    f"fingerprint and estimate ({k} candidate{'s' if k != 1 else ''}, the earliest taken)"), count=k))  # fmt: skip
-        if run_id is None:  # an older result whose run no entry matches
-            since = SinceRun("run_not_in_ledger")
-        else:
-            leg, p, p_net = _leg_of(result)
-            first = search.get("first_entry_at")
-            trials = search.get("trials") or {}
-            since = since_run(
-                entries, run_id=run_id, prefix_hash=prefix_hash, p_one_sided=p, leg=leg, net_leg_p=p_net,
-                path=book.path, min_common=trials.get("min_common"),
-                first_entry_at=None if first is None else datetime.fromisoformat(first),
-            )  # fmt: skip
-    if since.ledger_runs_after:
+        try:
+            entries = book.entries()
+        except QuantLabError as e:
+            if e.code != "ledger_corrupt":
+                raise
+            entries = None
+            since = SinceRun("ledger_changed")
+            notices.append(
+                Notice(code="ledger_unreadable", message=f"the ledger cannot be read: {e.message}")
+            )
+        if entries is not None:
+            rec = result.ledger or {}
+            run_id, prefix_hash = rec.get("run_id"), rec.get("prefix_hash")
+            status = None
+            if run_id is None:
+                run_id, prefix_hash, k, status = _match_by_content(entries, result)
+                if run_id is not None:
+                    notices.append(Notice(code="run_matched_by_content", message=(
+                        "the result predates the ledger run id in results: its run was matched by its sheet hash, "
+                        "data fingerprint, registered estimate and count, and the ledger runs, family runs and "
+                        f"first entry its result records ({k} match{'es' if k != 1 else ''}"
+                        f"{', the earliest taken' if k > 1 else ''})"), count=k))  # fmt: skip
+            if run_id is None:
+                since = SinceRun(status or "run_not_in_ledger")
+            else:
+                first = search.get("first_entry_at")
+                trials = search.get("trials") or {}
+                since = since_run(
+                    entries, run_id=run_id, prefix_hash=prefix_hash, p_one_sided=p, leg=leg, net_leg_p=p_net,
+                    path=book.path, min_common=trials.get("min_common"),
+                    first_entry_at=None if first is None else datetime.fromisoformat(first),
+                )  # fmt: skip
+    dec = result.decision or {}
+    since = dataclasses.replace(since, corrected_p_recorded=dec.get("analytic_p_corrected"),
+                                correction_recorded=dec.get("correction"))  # fmt: skip
+    if since.status == "runs_after":
         notices.append(Notice(code="runs_recorded_after", message=(
-            f"{since.ledger_runs_after} run{'s' if since.ledger_runs_after != 1 else ''} recorded after this one "
-            f"({since.runs_after} in its family, {since.variants_after} new variant"
-            f"{'s' if since.variants_after != 1 else ''}): the corrected p is now {_num(since.corrected_p_now)}, "
-            f"{_num(since.ledger_wide_corrected_p_now)} over the whole ledger"), count=since.ledger_runs_after))  # fmt: skip
+            f"{since.ledger_runs_after} run{'s' if since.ledger_runs_after != 1 else ''} started and "
+            f"{since.completed_after} completed after this one ({since.runs_after} started in its family, "
+            f"{since.variants_after} new variant{'s' if since.variants_after != 1 else ''}): the Šidák p on "
+            f"today's count is {_num(since.corrected_p_now)}, {_num(since.ledger_wide_corrected_p_now)} over the "
+            "whole ledger"), count=since.ledger_runs_after))  # fmt: skip
     if since.renamed is not None:
         r = since.renamed
+        where = "the whole ledger (family '*')" if r["family"] is None else f"family {r['family']!r}"
         notices.append(Notice(code="variant_in_other_family", message=(
-            f"this run's variant is also recorded in family {r['family']!r} ({r['variants']} variants): a renamed "
-            "family does not reset the search"), count=int(r["variants"])))  # fmt: skip
-    recorded = (result.decision or {}).get("correction")
-    if recorded not in (None, "sidak", "none"):
-        notices.append(Notice(code="correction_route_changed", message=(
-            f"the result was corrected by {recorded!r} (corrected p "
-            f"{_num((result.decision or {}).get('analytic_p_corrected'))}); now and then are the Sidak p on its "
-            "registered p")))  # fmt: skip
-    head = (f"corrected p now {_num(since.corrected_p_now)} (then {_num(since.corrected_p_then)})"
-            if since.corrected_p_now is not None or since.corrected_p_then is not None
-            else f"corrected p now not available ({since.status.replace('_', ' ')})")  # fmt: skip
+            f"this run's variant is also recorded in {where} ({r['variants']} variants): a renamed family does not "
+            "reset the search"), count=int(r["variants"])))  # fmt: skip
+    if since.unhashed_starts:
+        notices.append(Notice(code="starts_without_variant_hash", message=(
+            f"{since.unhashed_starts} start entr{'ies' if since.unhashed_starts != 1 else 'y'} of the ledger carry "
+            "no variant hash (written before it): the renamed-variant check cannot see them"),
+            count=since.unhashed_starts))  # fmt: skip
+    _then_vs_recorded(result, since, leg, notices)
+    head = _headline(result, since)
     plain = head if result.plain.confidence is None else f"{head}; {result.plain.confidence}"
     return ReadResult(result, since, tuple(notices), plain)
+
+
+def _then_vs_recorded(result: StrategyResult, since, leg: str, notices: list[Notice]) -> None:
+    """``then_differs_from_recorded`` when the count or the Šidák p recomputed on the run's prefix is not what the
+    result recorded (another route, as the DSR's, or a ledger read differently)."""
+    if since.corrected_p_then is None:
+        return
+    count = _recorded_count(result, leg)
+    p_rec = since.corrected_p_recorded
+    count_ok = count is None or math.isclose(count, since.n_eff_then, rel_tol=1e-9)
+    p_ok = p_rec is None or math.isclose(p_rec, since.corrected_p_then, rel_tol=1e-9, abs_tol=1e-15)
+    if count_ok and p_ok and since.correction_recorded in ("sidak", "none", None):
+        return
+    route = _ROUTE_WORDS.get(since.correction_recorded, since.correction_recorded)
+    notices.append(Notice(code="then_differs_from_recorded", message=(
+        f"on the run's prefix today's route gives the Šidák p {_num(since.corrected_p_then)} over "
+        f"{_num(since.n_eff_then)}; the result recorded {_num(p_rec)} by {route} over {_num(count)}")))  # fmt: skip

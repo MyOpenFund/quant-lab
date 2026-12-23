@@ -23,7 +23,8 @@ normal when ``nu`` is None (one-sided, the closed form ``(z_{1-alpha*} + z_power
 ``alpha* = 0.005`` and ``nu = 2`` it has power 0.70, not 0.80. ``power_noncentral_t(effect, se, nu, alpha*)`` is
 that exact power. A NaN ``se`` gives NaN; ``se < 0``, ``nu <= 0``, ``alpha*`` or ``power`` outside (0, 1), a
 ``power`` not above the test's own level (one-sided ``alpha*``, two-sided ``alpha*``) and ``sided`` other than
-``"one"``/``"two"`` are refused with ``[invalid_parameter]``; ``power_noncentral_t`` refuses ``se <= 0``.
+``"one"``/``"two"`` are refused with ``[invalid_parameter]``, and so is an effect whose solved power is not within
+``MDE_POWER_TOL`` of the stated one; ``power_noncentral_t`` refuses ``se <= 0``.
 """
 
 from __future__ import annotations
@@ -38,6 +39,9 @@ from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import check_int, check_open_unit
 
 __all__ = ["mde_t", "n_required", "power_at", "power_noncentral_t"]
+
+MDE_POWER_TOL = 1e-6
+"""How far the solved effect's exact power may sit from the stated power before ``mde_t`` refuses."""
 
 
 def _rho(rho) -> float:
@@ -170,5 +174,14 @@ def mde_t(
     hi = max(guess, 1.0)
     while _power_of(hi, df, alpha_star, sided) < power:  # the power rises with delta >= 0
         hi *= 2.0
-    delta = brentq(lambda d: _power_of(d, df, alpha_star, sided) - power, 0.0, hi, xtol=1e-12, rtol=1e-12)
+    try:
+        delta = brentq(lambda d: _power_of(d, df, alpha_star, sided) - power, 0.0, hi, xtol=1e-12, rtol=1e-12)
+    except (ValueError, RuntimeError) as e:  # a power function scipy cannot evaluate there
+        raise QuantLabError(
+            "invalid_parameter", f"the minimum detectable effect was not solved: {e}"
+        ) from None
+    got = _power_of(delta, df, alpha_star, sided)
+    if not abs(got - power) <= MDE_POWER_TOL:
+        raise QuantLabError("invalid_parameter", f"the minimum detectable effect was not solved: its power is "
+                            f"{got!r}, not {power!r}")  # fmt: skip
     return float(delta * s)

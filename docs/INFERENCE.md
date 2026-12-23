@@ -474,14 +474,24 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   with N_eff measured as the ledger does (ρ̄ of the series, eq. (9)). Over 2,000 families the corrected p falls
   below 0.05 in **6.1 %** at N = 5 (95 % Wilson interval upper bound 7.2 %) and **5.7 %** at N = 20 (6.8 %);
   the test's bound is 8 %. Without the correction the best series passes in 18 % (N = 5) and 35 % (N = 20) of
-  300 families. The slight excess over 5 % comes from N_eff, which treats ρ̄ as if every pair shared it.
+  300 families. The same test measures two more families through the ledger's own trial set (`_trial_set`) and the
+  route (`evaluate._route`), 2,000 each: **a period picked after the data** (8 windows of 750 sessions of one
+  driftless series, each shifted by 250) passes in **4.05 %** (Wilson upper bound 5.0 %; 23.5 % uncorrected), now
+  that a pair's correlation is that of the two sample means (below); and **a short skewed series** (60 monthly
+  values, left-skewed, one trial) passes the EWC t in **6.7 %** (upper bound 7.2 %) where the PSR passes in 5.1 %:
+  the t is oversized on short skewed samples, so a Šidák pass the DSR does not share is disclosed
+  (`sidak_passes_dsr_does_not`).
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
   trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
   series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
   statistic series over pairs with at least 252 common sessions or 60 common decisions (the sheet's
   `evaluation.search`, at least 30). A trial that no qualifying pair measures counts as independent and does not
   inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the trials in at least one pair [OURS; equal to eq. (9)
-  when every trial is measured]. `n_eff_unreliable` compares the comparable trials with the run's observation
+  when every trial is measured], plus one trial per extra direction or threshold an identical series was put to
+  (`test_variants` [OURS]). A pair's correlation is that of the two sample means: the correlation on the common
+  dates times the overlap share n_common / √(n_i·n_j) [OURS: windows of one series on shifted periods correlate at
+  1 on their common dates; without it eight 750-session windows shifted
+  by 250 count as one trial]. `n_eff_unreliable` compares the comparable trials with the run's observation
   count. V is the ddof = 1 variance of the comparable trials' non-annualised statistic Sharpes, one per trial (a
   duplicate would shrink V and lower the hurdle). The corrected p is the Šidák p of the one-sided p (the
   two-sided p for `two_sided`); the DSR, when indicated, uses the same N_eff and V. Per-decision series (an IC per weekly or monthly

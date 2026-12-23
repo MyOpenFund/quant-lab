@@ -307,7 +307,7 @@ def _ar1(rho: float, n: int, seed: int) -> np.ndarray:
     return e[100:]
 
 
-def test_autocorrelated_series_psr_passes_sidak_does_not(world):  # statistics review I1
+def test_autocorrelated_series_psr_passes_sidak_does_not(world):
     from quant_lab.backtest.inference import StatisticSeries, registered_inference
 
     v = _ar1(0.3, 1250, SEED_AR)
@@ -348,6 +348,16 @@ def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model 
     t = e.search.trials  # the same excess-return series: never merged, but rho_bar 1 gives N_eff 1
     assert (t.n, t.merged_identical) == (2, 0) and t.rho_bar == pytest.approx(1.0)
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
+    d = {x.code: x for x in e.disclosures}["seed_variants"]
+    assert d.count == 1 and "same test" in d.message and t.seed_variants == 1
+
+
+def test_a_direction_flip_on_one_series_is_disclosed_and_counted(world, cat):
+    run_backtest(_sheet(world, hypothesis={"quantity": "excess_return", "direction": "less"}), cat)
+    sh = _sheet(world)
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.search.trials.test_variants == 1 and e.search.trials.n_eff == pytest.approx(2.0)
+    assert {x.code: x for x in e.disclosures}["test_variants"].count == 1
 
 
 def test_sidak_corrected_p(world, cat):
@@ -413,8 +423,9 @@ def test_mde_matches_stats(world, cat):
     two = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
     e2 = evaluate(two, cat, run_backtest(two, cat))
     r2 = e2.registered
+    assert e2.search.trials.test_variants == 1  # the same series put to less, then two-sided: two trials
     assert e2.mde["excess_return"]["value"] == pytest.approx(
-        mde_t(r2.se, r2.nu, sidak_level(0.05, 1.0), sided="two")
+        mde_t(r2.se, r2.nu, sidak_level(0.05, 2.0), sided="two")
     )
 
 
@@ -1682,3 +1693,17 @@ def test_old_result_with_dsr_correction_loads():
     r = load_strategy_result(f)
     assert r.decision["correction"] == "dsr" and r.search["correction"] == "dsr"
     assert r.mde["excess_return"]["method"] == "dsr" and "dsr_form" not in r.mde["excess_return"]
+
+
+def test_sidak_passing_where_the_dsr_does_not_is_disclosed():
+    from quant_lab.stats.sharpe import DSRResult
+
+    def dsr(x):
+        return DSRResult(x, 0.0, 0.01, False, "psr", 1.0, False, None)
+
+    d = evaluate_mod._route_disagreement(0.01, dsr(0.90))
+    assert d.code == "sidak_passes_dsr_does_not" and "0.1" in d.message
+    assert evaluate_mod._route_disagreement(0.01, dsr(0.97)) is None  # both pass
+    assert evaluate_mod._route_disagreement(0.20, dsr(0.90)) is None  # neither: nothing to flag
+    assert evaluate_mod._route_disagreement(0.01, None) is None
+    assert evaluate_mod._route_disagreement(0.01, dsr(math.nan)) is None

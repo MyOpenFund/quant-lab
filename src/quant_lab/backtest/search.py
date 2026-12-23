@@ -930,8 +930,13 @@ class TrialSet:
       (``evaluation.search``: ``common_dates_session``, ``common_dates_decision``; ``COMMON_DATES_MIN``)
       (0 without such a pair), clipped to [0, 1] (``rho_clipped``); ``min_common`` the minimum used;
       ``n_measured`` the trials in at least one such pair.
-    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured)``: a trial no pair measured counts as
-      independent; ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
+    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured) + test_variants``: a trial no pair measured
+      counts as independent; ``test_variants`` counts the extra tests (``hypothesis.direction`` or ``threshold``)
+      one measured series was put to, each a trial its correlation of 1 would hide [OURS: a direction or a
+      threshold picked after seeing the data is a search]; ``seed_variants`` counts the variants storing a
+      measured series already stored under the same test (another seed, or an edit that changes nothing): they
+      stay one trial through the correlation, and the evaluation discloses them (``seed_variants``);
+      ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
     - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
       (independent) and ``no_series`` (no completion: killed, failed or in flight); ``series_missing`` and
       ``series_hash`` mark comparable variants whose file could not enter ``rho_bar``."""
@@ -950,6 +955,8 @@ class TrialSet:
     drives: str = "n_eff"
     merged_identical: int = 0
     min_common: int = COMMON_DATES_MIN["session"]
+    test_variants: int = 0
+    seed_variants: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -963,9 +970,15 @@ class RhoBar(NamedTuple):
 
 
 def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["session"]) -> RhoBar:
-    """The mean pairwise-complete Pearson correlation of the columns of ``frame`` (dates x variants, NaN where
-    absent) over pairs with at least ``min_common`` common finite values and non-zero variance on them,
-    clipped to [0, 1]; 0 without such a pair. ``n_measured`` counts the columns in at least one such pair.
+    """The mean pairwise correlation of the columns' sample means, over the pairs of ``frame`` (dates x variants,
+    NaN where absent) with at least ``min_common`` common finite values and non-zero variance on them, clipped to
+    [0, 1]; 0 without such a pair. A pair's correlation is its pairwise-complete Pearson correlation on the common
+    dates times the overlap share ``n_common / sqrt(n_i n_j)`` (``n_i`` a column's finite values): the correlation
+    of two sample means of serially uncorrelated series that share ``n_common`` dates [OURS: without it, windows of
+    one series on shifted periods correlate at 1 and count as one trial]. The mean runs over every pair of the
+    ``n_measured`` columns (those in a qualifying pair): a pair with fewer common values, or no variance on them,
+    enters at its share alone, its correlation taken at 1 (0 without a common date) [OURS: conservative for the
+    pair, and a period that shares no date with another is no longer left out of the mean]. ``n_measured`` counts the columns in at least one such pair.
     Computed with masked matrix products: common counts ``M'M``, pairwise sums ``X'M``, sums of squares
     ``(X^2)'M`` and cross products ``X'X``."""
     x = frame.to_numpy(dtype=float)
@@ -992,8 +1005,14 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["sess
     used = int(sel.sum())
     if used == 0:
         return RhoBar(0.0, 0, False, 0)
-    measured = int(np.unique(np.concatenate([iu[0][sel], iu[1][sel]])).size)
-    raw = float(np.clip(r[iu][sel], -1.0, 1.0).mean())
+    cols = np.unique(np.concatenate([iu[0][sel], iu[1][sel]]))
+    measured = int(cols.size)
+    share = n / np.sqrt(np.outer(cnt, cnt))  # the overlap share of each pair
+    # every pair of measured trials: a qualifying pair its share times its correlation; a pair it cannot measure its
+    # share alone (the correlation at its largest, 1; 0 without a common date)
+    both = np.isin(iu[0], cols) & np.isin(iu[1], cols)
+    r_used = np.where(sel, np.clip(np.nan_to_num(r[iu]), -1.0, 1.0), 1.0)
+    raw = float((r_used * share[iu])[both].mean())
     clipped = raw < 0.0 or raw > 1.0
     return RhoBar(min(1.0, max(0.0, raw)), used, clipped, measured)
 
@@ -1041,6 +1060,12 @@ def _grid(cols: dict[str, tuple[np.ndarray, np.ndarray]]) -> pd.DataFrame:
         x[codes[at : at + k.size], j] = v
         at += k.size
     return pd.DataFrame(x, columns=list(cols))
+
+
+def _test_of(start: LedgerEntry) -> tuple:
+    """The test a start entry put its series to: ``(direction, threshold)`` (``None`` without a hypothesis)."""
+    h = start.hypothesis
+    return (None, None) if h is None else (h.direction, float(h.threshold))
 
 
 def _benchmark(start: LedgerEntry):
@@ -1123,6 +1148,7 @@ def _trial_set(
     comparable: list[LedgerEntry] = []
     cols: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     seen: set[tuple] = set()  # (test, statistic key) of the trials with a read series
+    same_series: dict[str, dict[tuple, int]] = {}  # statistic key -> (direction, threshold) -> trials
     merged = 0
     for v in order:
         c = latest.get(v)
@@ -1151,16 +1177,19 @@ def _trial_set(
         )  # the bytes whose hash was checked
         dates, values = df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float)
         finite = values[np.isfinite(values)]
+        varies = np.unique(finite + 0.0).size >= MERGE_MIN_DISTINCT
+        skey = statistic_key(dates, values) if varies else None
         if (  # a merge needs a signal_link series that varies, from an entry that records its test
-            c.quantity in MERGE_QUANTITIES
-            and s.inference_hash is not None
-            and np.unique(finite + 0.0).size >= MERGE_MIN_DISTINCT
+            c.quantity in MERGE_QUANTITIES and s.inference_hash is not None and varies
         ):
-            sk = (s.inference_hash, statistic_key(dates, values))
+            sk = (s.inference_hash, skey)
             if sk in seen:  # the same series put to the same test as an earlier trial: the same trial
                 merged += 1
                 continue
             seen.add(sk)
+        if skey is not None and finite.size >= min_common:  # a series the correlation measure sees
+            tests = same_series.setdefault(skey, {})
+            tests[_test_of(s)] = tests.get(_test_of(s), 0) + 1
         comparable.append(c)
         cols[c.run_id] = (dates, values)
     n, n_c = len(order) - merged, len(comparable)
@@ -1172,13 +1201,18 @@ def _trial_set(
             n_eff = effective_n(rb.rho_bar, rb.n_measured, T=max(t_obs, 1)) + (n - rb.n_measured)
     else:
         n_eff = float(n)
+    # one series put to several directions or thresholds: each test is a trial the correlation (1) cannot see
+    test_variants = sum(len(t) - 1 for t in same_series.values())
+    seed_variants = sum(k - 1 for t in same_series.values() for k in t.values())  # same series, same test
+    if rb.n_measured >= 2:
+        n_eff += test_variants
     sharpes = [c.sharpe for c in comparable if c.sharpe is not None]
     var = float(np.var(sharpes, ddof=1)) if len(sharpes) >= 2 else None
     return TrialSet(
         n=n, n_comparable=n_c, rho_bar=rb.rho_bar, pairs_used=rb.pairs_used, rho_clipped=rb.clipped,
         n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
         n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())), merged_identical=merged,
-        min_common=min_common,
+        min_common=min_common, test_variants=test_variants, seed_variants=seed_variants,
     )  # fmt: skip
 
 
@@ -1199,7 +1233,9 @@ SINCE_LEGS = ("registered", "net_leg", "full_n")
 class SinceRun:
     """A recorded run read later against the ledger as it stands (``since_run``).
 
-    - ``status``: ``current`` (nothing recorded after the run's completion), ``runs_after``, ``run_not_in_ledger``
+    - ``status``: ``current`` (the run's completion is the ledger's last entry), ``runs_after`` (entries recorded
+      after it: runs started, completed or failed since; a run started before it and completed after it moves the
+      count without adding a run, ``completed_after``), ``run_not_in_ledger``
       (the ledger holds no entry of the run and is not the one it was recorded in: another ledger, or an empty
       one), ``ledger_changed`` (its hash chain is broken, the run's completion is not the recorded one, or the
       ledger the run was recorded in lost its entries), ``not_recorded`` (the run was recorded in no ledger) or
@@ -1213,7 +1249,11 @@ class SinceRun:
       ``corrected_p_then`` and ``corrected_p_now`` the Sidak p over them; ``ledger_wide_corrected_p_now`` over the
       whole ledger's trials, every family.
     - ``renamed``: the run's variant hash recorded in another family anywhere in the ledger (``{family,
-      variants}``, an exact match), else ``None``."""
+      variants}``, an exact match; ``family`` ``None`` is a ``family: "*"`` run, the whole ledger), else ``None``;
+      ``unhashed_starts`` the start entries without a variant hash (written before it), which the detector cannot
+      see.
+    - ``completed_after``: the completions recorded after the run's own.
+    - ``corrected_p_recorded``, ``correction_recorded``: what the result said (filled by ``result.read_result``)."""
 
     status: Literal[
         "current", "runs_after", "run_not_in_ledger", "ledger_changed", "not_recorded", "not_checked"
@@ -1230,6 +1270,10 @@ class SinceRun:
     ledger_wide_n_eff_now: float | None = None
     ledger_wide_corrected_p_now: float | None = None
     renamed: dict[str, Any] | None = None
+    unhashed_starts: int | None = None
+    completed_after: int | None = None
+    corrected_p_recorded: float | None = None
+    correction_recorded: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1322,8 +1366,10 @@ def since_run(
                     "variants": len({variant_key(x) for x in _family_starts(entries, other)}),
                 }
                 break
+    unhashed = sum(1 for e in entries if e.kind == "start" and e.variant_hash is None)
+    completed = sum(1 for e in after if e.kind == "complete")
     return SinceRun(
-        "runs_after" if l_runs else "current", "variants" if variants else "n_eff", runs, new, l_runs, l_new,
+        "runs_after" if after else "current", "variants" if variants else "n_eff", runs, new, l_runs, l_new,
         count(then), count(now), _p_sidak(p, count(then)), _p_sidak(p, count(now)), count(wide),
-        _p_sidak(p, count(wide)), renamed,
+        _p_sidak(p, count(wide)), renamed, unhashed, completed,
     )  # fmt: skip
