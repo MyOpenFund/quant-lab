@@ -293,12 +293,19 @@ def test_cancel_mode_reproduces_7beb545(kind):
     res = run(w.sheet(**blocks), w)
     eq = res.equity
     assert [s.isoformat() for s in eq["session"]] == want["sessions"]
+    # The fixture was written on one machine: values agree to a few units in the last place on another one
+    # (summation order in numpy depends on the CPU), so they are compared at 1e-12, the structure exactly.
     for c in eq.columns:
         if c != "session":
-            assert [float(x).hex() for x in eq[c].to_numpy(dtype=float)] == want[c], c
-    got = [[t.decision, t.entity, float(t.units).hex(), float(t.value).hex(), float(t.cost).hex(),
-            t.session.isoformat()] for t in trades(res)]  # fmt: skip
-    assert got == want["trades"]
+            stored = [float.fromhex(x) for x in want[c]]
+            assert eq[c].to_numpy(dtype=float) == pytest.approx(stored, rel=1e-12, abs=1e-15), c
+    got = trades(res)
+    assert [[t.decision, t.entity, t.session.isoformat()] for t in got] == [
+        [x[0], x[1], x[5]] for x in want["trades"]
+    ]
+    for t, x in zip(got, want["trades"], strict=True):
+        for v, h in zip((t.units, t.value, t.cost), x[2:5], strict=True):
+            assert v == pytest.approx(float.fromhex(h), rel=1e-12, abs=1e-15)
     assert [[c[0], c[1], c[2].isoformat()] for rec in res.intervals for c in rec.cancelled] == want[
         "cancelled"
     ]
