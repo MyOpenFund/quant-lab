@@ -378,6 +378,23 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   default; `cutoff_instant(day)`), which fixes `24/7`, where every decision went to the next session. Daily
   sheets off XNYS at the defaults now fill (at 16:00 their orders were replaced before their session).
   `validate`'s `fill_time` question is worded from the calendar's close.
+- **The data fingerprint identifies the data.** Snapshot inputs carry their source's table roles other than
+  `observations` (`SnapshotInput.roles`), so reading a table as system knowledge changes the fingerprint (a prepared
+  run of the other reading is `[prepared_mismatch]`). File sources hash the bytes they parse; a file changed on disk
+  after it was read refuses the run (`[source_changed]`); `collect_inputs(basis="disk")` and the sources'
+  `disk_fingerprint()` hash the disk as it stands, `read_fingerprint()` and `basis="read"` the bytes read
+  (`sources.base.source_inputs`; every catalog view forwards both); `verify_snapshot` refuses a changed disk and a
+  catalog that read other bytes than the disk holds. `load_embedding_set` takes `files=` (bytes
+  already read).
+- **Dates of input rows.** A close, level or return dated more than one session after the local date of its
+  `known_at` is refused (`[dated_after_known]`, `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS`). A dividend or split
+  dated on a day that is not a session moves to the next session in both `non_session_rows` modes
+  (`actions_moved_to_session`), in the tracker, `MarketReader` and the reference path; two landing on one session
+  are refused (`[action_session_collision]`), and so is a post-split dividend moved across a split
+  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. A class
+  takes `dated_after_known: allow` (values fixed in advance, disclosed `dated_after_known_allowed`); rows known
+  before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
+  each series (`InstrumentBook.input_problems`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -444,6 +461,15 @@ written against the development tree:
   to a model without a version bump moves the sheet hash of every sheet naming that model and version; bump
   the version. A sheet whose model is not installed hashes its params as written (`sheet_hash_status` says
   the hash is provisional); a check against a recorded hash refuses it (`[model_not_installed]`).
+- **Data fingerprints change only for a catalog with a `system_knowledge` table** (its roles enter the fingerprint);
+  a manifest without `roles` reads and keeps its id. A file source edited after it was built is `[source_changed]`
+  (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
+- `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
+  dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (or set
+  `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
+  `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
+  change of its own).
 
 ## 0.1.0 (unreleased)
 

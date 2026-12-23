@@ -1,0 +1,49 @@
+{
+  "created_at": "2026-12-23T13:35:34.475455+00:00",
+  "format": "quant-lab/snapshot/v1",
+  "inputs": [
+    {
+      "max_known_at": "2025-09-03T15:00:00+00:00",
+      "name": "docs/docs_mixed.jsonl",
+      "rows": 4,
+      "sha256": "d1d67ca08451031d93355553a3f4e66666917b565e5dae2183f727d848bf5568"
+    },
+    {
+      "max_known_at": null,
+      "name": "docs/exclusions.yaml",
+      "rows": 1,
+      "sha256": "ccb3d8e9b8ecd9fe335415358255b733eaf8c0b49f1819720993e9f294cb3457"
+    },
+    {
+      "max_known_at": "2025-12-05T14:00:00+00:00",
+      "name": "events/events.jsonl",
+      "rows": 10,
+      "sha256": "21519e3433d56a673571bf56893142319c1381c4de518a2ff2f68e5a00966c81"
+    },
+    {
+      "max_known_at": "2026-01-02T22:00:00+00:00",
+      "name": "series/series.csv",
+      "rows": 109,
+      "sha256": "151fc0f48d3f515e02464282c2d44b81a0cd03ea62a6659f152eb40e9a9a36a2"
+    },
+    {
+      "max_known_at": null,
+      "name": "vectors/index.parquet",
+      "rows": 28,
+      "sha256": "b9365683e888f854a5a9bf3eab920264179ea84f1681aed28d72c21776626a09"
+    },
+    {
+      "max_known_at": null,
+      "name": "vectors/meta.json",
+      "rows": 1,
+      "sha256": "cc3459300cfa517e21bf190eb0f749ede4227ec5b073a7eb2b88192e44ecf9bf"
+    },
+    {
+      "max_known_at": null,
+      "name": "vectors/vectors.npy",
+      "rows": 28,
+      "sha256": "35e37eebecf01c24acf05662927a6e37c3d809a1bc05b1dbf1700bb0ace30089"
+    }
+  ],
+  "snapshot_id": "25154e90ea6a9d007a3761c55b352465c839fd30704c5a06bbc2a6ba3213b9a3"
+}

@@ -702,18 +702,18 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
 
 
 def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
-    """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.check_inputs``,
-    ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or ``universe``."""
+    """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.input_problems``,
+    the first refusal of each series; ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or
+    ``universe``."""
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.universe import UniverseRule
     from quant_lab.pit.view import PointInTimeView
 
     root = PointInTimeView(catalog, s.period.as_of)
     book = InstrumentBook.from_sheet(s)
-    try:
-        book.check_inputs(root)
-    except QuantLabError as e:
-        return [_p("instruments", e.code, e.message)]
+    refused = [_p("instruments", e.code, e.message) for e in book.input_problems(root)]
+    if refused:
+        return refused
     try:
         UniverseRule.from_sheet(s, book, root)
     except QuantLabError as e:

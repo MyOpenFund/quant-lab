@@ -8,13 +8,21 @@ producer returns. ``InstrumentBook.check_inputs(view)`` refuses, on what the run
   price or index series by a common factor (``|ratio/median - 1| <= rebase_tolerance`` and
   ``|median - 1| > rebase_tolerance``);
 - ``[observed_after_known]``: a row observed after it was known;
-- ``[not_a_session]``: a row dated on a day that is not a session of the schedule's calendar (or, with
+- ``[dated_after_known]``: a value row (close, level, return) dated more than
+  ``DATED_AFTER_KNOWN_SLACK_SESSIONS`` sessions after the local date (calendar time zone) of its ``known_at``:
+  it describes a session that had not come when it was published (a typo in the date or the time);
+- ``[not_a_session]``: a value row dated on a day that is not a session of the schedule's calendar (or, with
   ``non_session_rows: drop``, the rows are dropped and disclosed as ``non_session_rows_dropped``);
+- an action row (dividend, split) dated on a day that is not a session is moved to the next session, its
+  economic ex-date, in both modes (disclosed as ``actions_moved_to_session``; ``action_session`` and
+  ``action_sessions`` give the session, and the tracker, ``MarketReader`` and the reference path all move it);
+  two rows of one entity and series with different dates landing on one session are refused
+  (``[action_session_collision]``, the message gives the fix);
 - ``[bad_price]``: a non-finite or non-positive close or level, a split factor <= 0, a negative dividend, a
   return <= -1.
 
 ``MarkTracker.advance(view, after)`` turns the rows that became known in ``(after, view.as_of]`` into data
-events, in ``known_at`` order; within one instant, action rows first, then price rows in (session, entity)
+events, in ``known_at`` order (an action row counts at its ``action_session``); within one instant, action rows first, then price rows in (session, entity)
 order. Each entity has a **mark**: the last session whose price is booked.
 
 - a first price gives ``FirstMark``; a price for a session after the mark gives ``NewMark`` with the growth
@@ -47,6 +55,7 @@ from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 
 __all__ = [
+    "DATED_AFTER_KNOWN_SLACK_SESSIONS",
     "DataEvent",
     "Disclosure",
     "FirstMark",
@@ -58,7 +67,13 @@ __all__ = [
     "NewMark",
     "OlderCorrection",
     "SegmentDelta",
+    "action_sessions",
 ]
+
+# A value row may be dated at most this many sessions after the local date (calendar time zone) of its known_at:
+# a close published in the evening, or on a weekend, describes the next session at the latest [OURS: one
+# session of slack, so a print known before its session's UTC date passes and a date typed months ahead does not]
+DATED_AFTER_KNOWN_SLACK_SESSIONS = 1
 
 
 # --- events -------------------------------------------------------------------------------------------------
@@ -199,6 +214,25 @@ class Disclosure:
 # --- the book -----------------------------------------------------------------------------------------------
 
 _ACTION_ROLES = ("dividends", "splits")
+_COLLISION_FIX = {"dividends": "summed dividend", "splits": "product of the split factors"}
+
+
+def action_sessions(calendar: TradingCalendar, dates) -> list[date]:
+    """Each date's session: the date itself when it is a session, else the next session (an action dated on a
+    weekend or a holiday takes effect at the next session, its economic ex-date). A date outside the calendar
+    range is ``[calendar_out_of_range]``."""
+    values = list(dates)
+    if not values:
+        return []
+    days = calendar.session_days()
+    arr = np.array(values, dtype="datetime64[D]")
+    if arr.min() < days[0] or arr.max() > days[-1]:
+        bad = values[int(np.argmin(arr))] if arr.min() < days[0] else values[int(np.argmax(arr))]
+        raise QuantLabError(
+            "calendar_out_of_range",
+            f"{bad} is outside the {calendar.name} calendar range {days[0]}..{days[-1]}",
+        )
+    return list(days[np.searchsorted(days, arr, side="left")].astype(object))
 
 
 @dataclass(frozen=True)
@@ -214,10 +248,12 @@ class InstrumentBook:
     """The sheet's instrument classes and their series; reads no data. ``class_of`` fills as entities are
     seen by the tracker."""
 
-    def __init__(self, classes: dict, calendar: str) -> None:
+    def __init__(self, classes: dict, calendar: str, period_end: date | None = None) -> None:
         self.classes = dict(classes)
         self.calendar = TradingCalendar(calendar)
+        self.period_end = period_end  # action rows taking effect after it never refuse a run
         self._class_of: dict[str, str] = {}
+        self._action_session: dict[date, date] = {}
         self.disclosures: list[Disclosure] = []
         self.series: list[_Series] = []
         for name, c in self.classes.items():
@@ -234,7 +270,7 @@ class InstrumentBook:
 
     @classmethod
     def from_sheet(cls, sheet) -> InstrumentBook:
-        return cls(sheet.instruments, sheet.schedule.calendar)
+        return cls(sheet.instruments, sheet.schedule.calendar, sheet.period.end)
 
     def class_of(self, entity: str) -> str | None:
         return self._class_of.get(entity)
@@ -286,59 +322,252 @@ class InstrumentBook:
         ok = {d: self.calendar.is_session(d) for d in set(values)}
         return np.fromiter((ok[d] for d in values), dtype=bool, count=len(values))
 
+    def action_session(self, d: date) -> date:
+        """The session an action dated ``d`` takes effect at: ``d`` on a session, else the next session."""
+        out = self._action_session.get(d)
+        if out is None:
+            out = self._action_session[d] = action_sessions(self.calendar, [d])[0]
+        return out
+
+    def action_dates(self, dates) -> list[date]:
+        """``action_session`` of each date (memoised per date)."""
+        values = list(dates)
+        new = [d for d in set(values) if d not in self._action_session]
+        if new:
+            self._action_session.update(zip(new, action_sessions(self.calendar, new), strict=True))
+        return [self._action_session[d] for d in values]
+
     # --- refusals ---------------------------------------------------------------------------------------
 
     def check_inputs(self, view) -> None:
-        """Refuse bad inputs among the rows ``view`` can see (see the module docstring)."""
-        self.disclosures = [d for d in self.disclosures if d.code != "non_session_rows_dropped"]
+        """Refuse bad inputs among the rows ``view`` can see (see the module docstring): the first refusal."""
+        self._reset_disclosures()
         for s in self.series:
-            spec = self.classes[s.cls]
-            df = view.series(s.source, s.series_id).df
+            self._check_series(view, s)
+
+    def input_problems(self, view) -> list[QuantLabError]:
+        """Every series' first refusal (at most one per series, in series order), without raising: what
+        ``check_inputs`` would refuse, all at once (``validate`` lists them)."""
+        self._reset_disclosures()
+        out = []
+        for s in self.series:
+            try:
+                self._check_series(view, s)
+            except QuantLabError as e:
+                out.append(e)
+        return out
+
+    def _reset_disclosures(self) -> None:
+        drop = ("non_session_rows_dropped", "actions_moved_to_session", "dated_after_known_allowed",
+                "value_rows_known_before_close")  # fmt: skip
+        self.disclosures = [d for d in self.disclosures if d.code not in drop]
+
+    def _check_series(self, view, s: _Series) -> None:
+        spec = self.classes[s.cls]
+        df = view.series(s.source, s.series_id).df
+        if df.empty:
+            return
+        if spec.entities is not None:
+            df = df[df["entity"].isin(spec.entities)]
             if df.empty:
-                continue
-            if spec.entities is not None:
-                df = df[df["entity"].isin(spec.entities)]
-                if df.empty:
-                    continue
-            # value series only: an action is announced before its ex-date and observed at it
-            late = df["observed_at"] > df["known_at"]
-            if s.role not in _ACTION_ROLES and late.any():
-                r = df[late].iloc[0]
+                return
+        if s.role in _ACTION_ROLES:
+            df = self._move_actions(view, s, spec, df)
+        else:
+            df = self._check_values(s, spec, df)
+        v = df["value"].to_numpy(dtype=float)
+        bad = ~np.isfinite(v)
+        if s.role in ("close", "level") or s.role == "splits":
+            bad |= v <= 0
+        elif s.role == "dividends":
+            bad |= v < 0
+        else:
+            bad |= v <= -1
+        if bad.any():
+            r = df[bad].iloc[0]
+            raise QuantLabError(
+                "bad_price",
+                f"{s.source}:{s.series_id} ({s.role}): {int(bad.sum())} bad value(s), first "
+                f"{r['entity']} {r['valid_date']} = {r['value']}",
+            )
+        if s.role in ("close", "level"):
+            self._check_rebase(s, spec, df)
+
+    def _check_values(self, s: _Series, spec, df: pd.DataFrame) -> pd.DataFrame:
+        """A value series: observed after known, then non-session rows (refused or dropped), then dated after
+        known; the rows kept."""
+        late = df["observed_at"] > df["known_at"]
+        if late.any():
+            r = df[late].iloc[0]
+            raise QuantLabError(
+                "observed_after_known",
+                f"{s.source}:{s.series_id}: {int(late.sum())} row(s) observed after they were known "
+                f"(first: {r['entity']} {r['valid_date']})",
+            )
+        ok = self._session_mask(df["valid_date"])
+        if not ok.all():
+            n = int((~ok).sum())
+            if spec.non_session_rows == "refuse":
                 raise QuantLabError(
-                    "observed_after_known",
-                    f"{s.source}:{s.series_id}: {int(late.sum())} row(s) observed after they were known "
-                    f"(first: {r['entity']} {r['valid_date']})",
+                    "not_a_session",
+                    f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a {self.calendar.name} "
+                    f"session; set non_session_rows: drop on class {s.cls!r} to drop them (dividends and splits "
+                    "are moved to the next session, never dropped)",
                 )
-            ok = self._session_mask(df["valid_date"])
-            if not ok.all():
-                n = int((~ok).sum())
-                if spec.non_session_rows == "refuse":
-                    raise QuantLabError(
-                        "not_a_session",
-                        f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a "
-                        f"{self.calendar.name} session; set non_session_rows: drop on class {s.cls!r} to drop them",
-                    )
+            self.disclosures.append(
+                Disclosure("non_session_rows_dropped", f"{s.source}:{s.series_id}: {n} row(s) dropped", n)
+            )
+            df = df[ok]
+        self._check_dated_after_known(s, spec, df)
+        return df
+
+    def _check_dated_after_known(self, s: _Series, spec, df: pd.DataFrame) -> None:
+        """``[dated_after_known]`` (or, with ``dated_after_known: allow``, a disclosure), and the count of rows
+        known before their session's close (the residual the slack lets through: disclosed)."""
+        if df.empty:
+            return
+        days = self.calendar.session_days()
+        known = df["known_at"].dt.tz_convert(self.calendar.tz).dt.tz_localize(None)
+        local = known.to_numpy().astype("datetime64[D]")
+        pos = np.searchsorted(days, local, side="right") + (DATED_AFTER_KNOWN_SLACK_SESSIONS - 1)
+        inside = pos < len(days)
+        limit = np.where(inside, days[np.minimum(pos, len(days) - 1)], np.datetime64("9999-12-31", "D"))
+        uniq, inv = np.unique(df["valid_date"].to_numpy(), return_inverse=True)  # each date converted once
+        valid = np.array(list(uniq), dtype="datetime64[D]")[inv]
+        bad = valid > limit
+        if bad.any():
+            n = int(bad.sum())
+            if spec.dated_after_known == "allow":
                 self.disclosures.append(
-                    Disclosure("non_session_rows_dropped", f"{s.source}:{s.series_id}: {n} row(s) dropped", n)
+                    Disclosure(
+                        "dated_after_known_allowed",
+                        f"{s.source}:{s.series_id}: {n} row(s) dated more than {DATED_AFTER_KNOWN_SLACK_SESSIONS} "
+                        f"session(s) after the day they were known, allowed (dated_after_known: allow on class "
+                        f"{s.cls!r})",
+                        n,
+                    )
                 )
-                df = df[ok]
-            v = df["value"].to_numpy(dtype=float)
-            bad = ~np.isfinite(v)
-            if s.role in ("close", "level") or s.role == "splits":
-                bad |= v <= 0
-            elif s.role == "dividends":
-                bad |= v < 0
             else:
-                bad |= v <= -1
-            if bad.any():
                 r = df[bad].iloc[0]
                 raise QuantLabError(
-                    "bad_price",
-                    f"{s.source}:{s.series_id} ({s.role}): {int(bad.sum())} bad value(s), first "
-                    f"{r['entity']} {r['valid_date']} = {r['value']}",
+                    "dated_after_known",
+                    f"{s.source}:{s.series_id}: {n} row(s) dated more than {DATED_AFTER_KNOWN_SLACK_SESSIONS} "
+                    f"session(s) after the day they were known (first: {r['entity']} {r['valid_date']}, known at "
+                    f"{pd.Timestamp(r['known_at']).isoformat()}): stamp known_at when the value was published, its "
+                    "local date no earlier than the session before valid_date (a typed date or time is the usual "
+                    f"cause), or set dated_after_known: allow on class {s.cls!r} for values fixed in advance (a bill "
+                    "bought at a declared rate)",
                 )
-            if s.role in ("close", "level"):
-                self._check_rebase(s, spec, df)
+        closes = {d: self.calendar.close_utc(d) for d in uniq}
+        close = pd.DatetimeIndex([closes[d] for d in uniq]).to_numpy()[inv]
+        early = int((df["known_at"].to_numpy() < close).sum())
+        if early:
+            self.disclosures.append(
+                Disclosure(
+                    "value_rows_known_before_close",
+                    f"{s.source}:{s.series_id}: {early} row(s) known before their session's {self.calendar.name} "
+                    "close (allowed within the one session of slack; a model reading them at an earlier decision "
+                    "may see a value its session had not yet closed on)",
+                    early,
+                )
+            )
+
+    def _latest_actions(self, view, s: _Series, spec, df: pd.DataFrame) -> pd.DataFrame:
+        """The latest value of each (entity, date) of an action series, neutral rows (a zero dividend, a split
+        factor of 1) left out, with its session (``session``); rows taking effect after the period left out."""
+        last = df.sort_values("known_at", kind="stable").drop_duplicates(
+            ["entity", "valid_date"], keep="last"
+        )
+        neutral = 0.0 if s.role == "dividends" else 1.0
+        last = last[last["value"].to_numpy(dtype=float) != neutral]
+        out = pd.DataFrame(
+            {
+                "entity": last["entity"].to_numpy(),
+                "date": list(last["valid_date"]),
+                "session": self._sessions_of(s, last),
+            },
+        )
+        if self.period_end is not None and len(out):
+            out = out[[x <= self.period_end for x in out["session"]]]
+        return out
+
+    def _sessions_of(self, s: _Series, df: pd.DataFrame) -> list[date]:
+        try:
+            return self.action_dates(df["valid_date"])
+        except QuantLabError as e:
+            if e.code != "calendar_out_of_range":
+                raise
+            days = self.calendar.session_days()
+            lo, hi = days[0].astype(date), days[-1].astype(date)
+            r = next(r for _, r in df.iterrows() if not lo <= r["valid_date"] <= hi)
+            raise QuantLabError(
+                "calendar_out_of_range",
+                f"{s.source}:{s.series_id} ({s.role}): {r['entity']} {r['valid_date']} is outside the "
+                f"{self.calendar.name} calendar range {lo}..{hi}",
+            ) from e
+
+    def _move_actions(self, view, s: _Series, spec, df: pd.DataFrame) -> pd.DataFrame:
+        """An action series with every row on its session (``action_session``): moved rows disclosed; refused,
+        on the latest non-neutral value of each date up to the period's end, two rows of one entity with
+        different dates on one session, and a dividend moved across a split of its entity."""
+        orig = list(df["valid_date"])
+        moved = self._sessions_of(s, df)
+        is_moved = [a != b for a, b in zip(orig, moved, strict=True)]
+        if not any(is_moved):
+            return df
+        latest = self._latest_actions(view, s, spec, df)
+        clash = latest[latest.duplicated(["entity", "session"], keep=False)]
+        if not clash.empty:
+            first = clash.sort_values(["entity", "session", "date"], kind="stable")
+            e, sess = first["entity"].iloc[0], first["session"].iloc[0]
+            dates = sorted(first[(first["entity"] == e) & (first["session"] == sess)]["date"])
+            raise QuantLabError(
+                "action_session_collision",
+                f"{s.source}:{s.series_id}: {e} has {s.role} rows dated {', '.join(str(d) for d in dates)}, which "
+                f"all take effect at session {sess} (an action on a day that is not a session moves to the next "
+                "session): correct the date or remove the superseded row (a zero dividend or a split factor of 1 "
+                f"withdraws one); if both are real, write one row on {sess} with the {_COLLISION_FIX[s.role]}",
+            )
+        if (
+            s.role == "dividends"
+            and spec.splits
+            and getattr(spec, "dividend_basis", "post_split") == "post_split"
+        ):
+            self._refuse_crossing(view, s, spec, latest)
+        n = len({(e, d) for e, d, m in zip(df["entity"], orig, is_moved, strict=True) if m})
+        self.disclosures.append(
+            Disclosure(
+                "actions_moved_to_session",
+                f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a {self.calendar.name} session "
+                "moved to the next session",
+                n,
+            )
+        )
+        return df.assign(valid_date=moved)
+
+    def _refuse_crossing(self, view, s: _Series, spec, dividends: pd.DataFrame) -> None:
+        """``[dividend_crosses_split]``: a post-split dividend moved from ``d`` to session ``s`` while its entity
+        has a split dated in ``(d, s]``: its units (before or after the split) are ambiguous."""
+        moved = dividends[[d != x for d, x in zip(dividends["date"], dividends["session"], strict=True)]]
+        if moved.empty:
+            return
+        sp = view.series(spec.source, spec.splits).df
+        if spec.entities is not None:
+            sp = sp[sp["entity"].isin(spec.entities)]
+        sp = sp.sort_values("known_at", kind="stable").drop_duplicates(["entity", "valid_date"], keep="last")
+        sp = sp[sp["value"].to_numpy(dtype=float) != 1.0]
+        splits: dict[str, list[date]] = {}
+        for e, d in zip(sp["entity"], sp["valid_date"], strict=True):
+            splits.setdefault(str(e), []).append(d)
+        for e, d, x in sorted(zip(moved["entity"], moved["date"], moved["session"], strict=True)):
+            hit = sorted(y for y in splits.get(str(e), []) if d < y <= x)
+            if hit:
+                raise QuantLabError(
+                    "dividend_crosses_split",
+                    f"{s.source}:{s.series_id}: {e}'s dividend dated {d} moves to session {x}, across its split "
+                    f"dated {hit[0]} ({spec.splits}): date the dividend on {x} in post-split units (or correct the "
+                    "date)",
+                )
 
     def _check_rebase(self, s: _Series, spec, df: pd.DataFrame) -> None:
         df = df.sort_values(["known_at"], kind="stable")
@@ -446,9 +675,12 @@ class MarkTracker:
             spec = self.book.classes[s.cls]
             if spec.entities is not None:
                 df = df[df["entity"].isin(spec.entities)]
+            # an action keeps its own date: for sessions m < s, m < d <= s exactly when m < action_session(d) <= s,
+            # so every growth sees it at its session, and two dates of one session add up (dividends) or multiply
+            # (splits) as two rows would; the cut at ``until`` (a session) is the same on either date
             if until is not None and len(df):
                 df = df[(df["valid_date"] <= until).to_numpy(dtype=bool)]
-            if spec.non_session_rows == "drop" and len(df):
+            if s.role not in _ACTION_ROLES and spec.non_session_rows == "drop" and len(df):
                 df = df[self.book._session_mask(df["valid_date"])]
             rank = 0 if s.role in _ACTION_ROLES else 1
             for e, d, v, k, o in zip(df["entity"], df["valid_date"], df["value"], df["known_at"], df["observed_at"],
@@ -488,7 +720,12 @@ class MarkTracker:
         delta = self._growth(st, seg[0], seg[1]) - before
         seg[2] += delta
         self.counts["late_actions"] += 1
-        return [SegmentDelta(e, k, seg[0], seg[1], x, delta, "action_revision" if revised else "late_action")]
+        session = self.book.action_session(x)
+        return [
+            SegmentDelta(
+                e, k, seg[0], seg[1], session, delta, "action_revision" if revised else "late_action"
+            )
+        ]
 
     def _on_value(self, st: _State, e: str, s: date, v: float, k: datetime, o: datetime) -> list:
         if st.kind == "return":
