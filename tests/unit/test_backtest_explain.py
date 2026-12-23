@@ -31,18 +31,18 @@ from quant_lab.backtest import (
 from quant_lab.backtest.explain import BLOCKS, EXPLORATORY_SENTENCE, fmt_number
 from quant_lab.errors import QuantLabError
 
-# The sheet hashes of the fixtures, recomputed when the schedule, execution, delisting, search and instrument
-# blocks gained their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
-# ledger_family_ratio, dated_after_known) and model params became hashed as the model validates them (a defaulted
-# field enters every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
+# The sheet hashes of the fixtures, recomputed when the schedule, execution, delisting and search blocks gained
+# their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
+# ledger_family_ratio) and model params became hashed as the model validates them (a defaulted field enters every
+# sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "5f8a28b6825f6551ec844169b526197086aed0bb49eabd8c4346ff6da0125082",
-    "text": "ec6d1a53d8eae5f2891778b3bbaca0a19ea9b5cbf5af26c7bb855f454d8cb0d0",
-    "alpha": "02668a77532b657fa9fa20a862c9d0ca313b8482514f4555d41f8d9f943110ef",
-    "less": "f6b0c9753ebcbb2ff418c65ccca59414f7a4c08cfb877bbbdab2989e3c4e846a",
-    "one_entity": "a14e833d00a760fe19bc9b6807f3328ad085ea4c34766e9ca05e001d69319b3d",
-    "active": "79b3b5eb74851974d581358f220dcf903823327b385a54f55bb048a66615a67c",
-    "no_hypothesis": "4328fe80708dcaf990fae6eb3a66bd91b254ee4783849108bd74dcca11ea244f",
+    "price": "ea41b2747d127753cbd837d53a0798ee761beb3a8225d5ac32a94603cac2194a",
+    "text": "47bcd8de7c999083e19306e8af3e19aad60c3b74441184995047ea090ef2584b",
+    "alpha": "bb2b2802138e109ea1874206bb2bd77f896d8d904c1ff0fb85eecc9cc143194c",
+    "less": "7f5baafb910d3bcab3e9aaede4f9c2963928dd64ea2ffbbe67d59efe96bd5966",
+    "one_entity": "1a09a9956f3dcb470a1e29a4ffa9600ed7a5b470a00cf3532358d5be882fdde3",
+    "active": "e1941f926e6481fa4cffbba5625335d270dfd137f50952c15c654d6c956f5e44",
+    "no_hypothesis": "d34a9e72258b8e2c3977a21f3d1b30edc2377463343b172168a8114810a09506",
 }
 
 

@@ -9,9 +9,9 @@ print to print, the growth the mark tracker books (``instruments.MarkTracker``):
   ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']`` (``pre_split`` dividends unscaled);
 - index: ``level(s') / level(m)``; return: ``1 + r(s')``.
 
-An action dated on a day that is not a session is read on the next session, as the tracker books it
-(``InstrumentBook.action_dates``; two rows landing on one session add up, dividends, or multiply, splits: the run
-refuses that case before any model reads it). Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
+An action dated on a day that is not a session keeps its own date, as the tracker books it: the cumulative
+split factors and dividends run over the sessions and the action dates together and are read at the sessions,
+so it counts at the next session, after a split dated before it and before one dated after it. Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
 return [OURS]), so a split or a dividend on a session with no print, or known before a close that is known
 late, never shows as a jump. Cells before an entity's first print are NaN. The values are 1.0 at the session
 before the window (the base) for an entity priced by then, else 1.0 at its first print in the window.
@@ -65,23 +65,21 @@ class MarketReader:
             sessions.pop()
         return sessions[-k:]
 
-    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float,
-              action: str | None = None) -> np.ndarray:  # fmt: skip
-        """sessions x ents values of one series (``fill`` where a cell has no visible row). An ``action`` series
-        (``"sum"`` for dividends, ``"prod"`` for splits) has its rows on their ``action_session``."""
-        out = np.full((len(idx), len(ents)), fill)
+    def _panel(self, source: str, sid: str | None, ents: list[str], idx: pd.Index) -> pd.DataFrame | None:
         if sid is None:
-            return out
+            return None
         p = self.view.panel(source, sid, entities=ents, start=idx[0], end=idx[-1])
-        if p.size == 0:
+        return None if p.size == 0 else p
+
+    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float,
+              p: pd.DataFrame | None = None) -> np.ndarray:  # fmt: skip
+        """``idx`` x ents values of one series (``fill`` where a cell has no visible row); ``p`` its panel when
+        already read."""
+        out = np.full((len(idx), len(ents)), fill)
+        if p is None:
+            p = self._panel(source, sid, ents, idx)
+        if p is None:
             return out
-        if action is not None:
-            sessions = self.book.action_dates(p.index)
-            if sessions != list(p.index):
-                p.index = pd.Index(sessions, dtype=object, name=p.index.name)
-                if p.index.has_duplicates:
-                    g = p.groupby(level=0, sort=True)
-                    p = g.sum(min_count=1) if action == "sum" else g.prod(min_count=1)
         v = p.to_numpy(dtype=float)
         ri = idx.get_indexer(p.index)
         ci = np.arange(len(ents)) if list(p.columns) == ents else pd.Index(ents).get_indexer(p.columns)
@@ -118,18 +116,29 @@ class MarketReader:
         if spec.kind == "index":
             g = p / pm
         else:
-            k = self._grid(spec.source, spec.splits, ents, idx, 1.0, "prod")
-            d = self._grid(spec.source, spec.dividends, ents, idx, 0.0, "sum")
+            # actions on their own dates (the tracker's rule): the cumulative factors run over the sessions and
+            # the action dates together, then are read at the sessions, so an action on a non-session counts
+            # between the two sessions around it, before or after a split exactly as its date says
+            ks = self._panel(spec.source, spec.splits, ents, idx)
+            ds = self._panel(spec.source, spec.dividends, ents, idx)
+            extra = {x for q in (ks, ds) if q is not None for x in q.index} - set(idx)
+            u = pd.Index(sorted({*idx, *extra}), dtype=object) if extra else idx
+            at = u.get_indexer(idx) if extra else None
+            k = self._grid(spec.source, spec.splits, ents, u, 1.0, ks)
+            d = self._grid(spec.source, spec.dividends, ents, u, 0.0, ds)
             splits = bool((k != 1.0).any())
             c = np.cumprod(k, axis=0) if splits else None  # F(m, x) = c[x] / c[m]
-            cm = at_m(c) if splits else None
-            g = p * (c / cm) if splits else p.copy()
+            cs = (c if at is None else c[at]) if splits else None
+            cm = at_m(cs) if splits else None
+            g = p * (cs / cm) if splits else p.copy()
             if (d != 0.0).any():
                 if spec.dividend_basis == "post_split" and splits:
                     cd = np.cumsum(d * c, axis=0)
+                    cd = cd if at is None else cd[at]
                     g += (cd - at_m(cd)) / cm
                 else:
                     sd = np.cumsum(d, axis=0)
+                    sd = sd if at is None else sd[at]
                     g += sd - at_m(sd)
             g /= pm
         return np.where(ok, g, 1.0), has

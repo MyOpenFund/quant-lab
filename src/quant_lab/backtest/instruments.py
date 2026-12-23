@@ -358,8 +358,7 @@ class InstrumentBook:
         return out
 
     def _reset_disclosures(self) -> None:
-        drop = ("non_session_rows_dropped", "actions_moved_to_session", "dated_after_known_allowed",
-                "value_rows_known_before_close")  # fmt: skip
+        drop = ("non_session_rows_dropped", "actions_moved_to_session", "value_rows_known_before_close")
         self.disclosures = [d for d in self.disclosures if d.code not in drop]
 
     def _check_series(self, view, s: _Series) -> None:
@@ -418,17 +417,23 @@ class InstrumentBook:
                 Disclosure("non_session_rows_dropped", f"{s.source}:{s.series_id}: {n} row(s) dropped", n)
             )
             df = df[ok]
-        self._check_dated_after_known(s, spec, df)
+        self._check_dated_after_known(s, df)
         return df
 
-    def _check_dated_after_known(self, s: _Series, spec, df: pd.DataFrame) -> None:
-        """``[dated_after_known]`` (or, with ``dated_after_known: allow``, a disclosure), and the count of rows
-        known before their session's close (the residual the slack lets through: disclosed)."""
+    def _check_dated_after_known(self, s: _Series, df: pd.DataFrame) -> None:
+        """``[dated_after_known]``, and the count of rows known before their session's close (the residual the
+        slack lets through: disclosed)."""
         if df.empty:
             return
         days = self.calendar.session_days()
-        known = df["known_at"].dt.tz_convert(self.calendar.tz).dt.tz_localize(None)
-        local = known.to_numpy().astype("datetime64[D]")
+        known_utc = df["known_at"].dt.tz_convert(None).to_numpy()
+        local = (
+            df["known_at"]
+            .dt.tz_convert(self.calendar.tz)
+            .dt.tz_localize(None)
+            .to_numpy()
+            .astype("datetime64[D]")
+        )
         pos = np.searchsorted(days, local, side="right") + (DATED_AFTER_KNOWN_SLACK_SESSIONS - 1)
         inside = pos < len(days)
         limit = np.where(inside, days[np.minimum(pos, len(days) - 1)], np.datetime64("9999-12-31", "D"))
@@ -436,31 +441,20 @@ class InstrumentBook:
         valid = np.array(list(uniq), dtype="datetime64[D]")[inv]
         bad = valid > limit
         if bad.any():
-            n = int(bad.sum())
-            if spec.dated_after_known == "allow":
-                self.disclosures.append(
-                    Disclosure(
-                        "dated_after_known_allowed",
-                        f"{s.source}:{s.series_id}: {n} row(s) dated more than {DATED_AFTER_KNOWN_SLACK_SESSIONS} "
-                        f"session(s) after the day they were known, allowed (dated_after_known: allow on class "
-                        f"{s.cls!r})",
-                        n,
-                    )
-                )
-            else:
-                r = df[bad].iloc[0]
-                raise QuantLabError(
-                    "dated_after_known",
-                    f"{s.source}:{s.series_id}: {n} row(s) dated more than {DATED_AFTER_KNOWN_SLACK_SESSIONS} "
-                    f"session(s) after the day they were known (first: {r['entity']} {r['valid_date']}, known at "
-                    f"{pd.Timestamp(r['known_at']).isoformat()}): stamp known_at when the value was published, its "
-                    "local date no earlier than the session before valid_date (a typed date or time is the usual "
-                    f"cause), or set dated_after_known: allow on class {s.cls!r} for values fixed in advance (a bill "
-                    "bought at a declared rate)",
-                )
-        closes = {d: self.calendar.close_utc(d) for d in uniq}
-        close = pd.DatetimeIndex([closes[d] for d in uniq]).to_numpy()[inv]
-        early = int((df["known_at"].to_numpy() < close).sum())
+            r = df[bad].iloc[0]
+            raise QuantLabError(
+                "dated_after_known",
+                f"{s.source}:{s.series_id}: {int(bad.sum())} row(s) dated more than "
+                f"{DATED_AFTER_KNOWN_SLACK_SESSIONS} session(s) after the day they were known (first: {r['entity']} "
+                f"{r['valid_date']}, known at {pd.Timestamp(r['known_at']).isoformat()}): stamp known_at when the "
+                "value was published, its local date no earlier than the session before valid_date (a typed date "
+                "or time is the usual cause); a value fixed in advance is still earned at its session: stamp "
+                "known_at at that session's close, and publish the declared rate as a separate series for the model",
+            )
+        uniq_close = np.array(
+            [np.datetime64(self.calendar.close_utc(d).replace(tzinfo=None), "ns") for d in uniq]
+        )
+        early = int((known_utc < uniq_close[inv]).sum())
         if early:
             self.disclosures.append(
                 Disclosure(
@@ -472,7 +466,7 @@ class InstrumentBook:
                 )
             )
 
-    def _latest_actions(self, view, s: _Series, spec, df: pd.DataFrame) -> pd.DataFrame:
+    def _latest_actions(self, s: _Series, df: pd.DataFrame) -> pd.DataFrame:
         """The latest value of each (entity, date) of an action series, neutral rows (a zero dividend, a split
         factor of 1) left out, with its session (``session``); rows taking effect after the period left out."""
         last = df.sort_values("known_at", kind="stable").drop_duplicates(
@@ -515,7 +509,7 @@ class InstrumentBook:
         is_moved = [a != b for a, b in zip(orig, moved, strict=True)]
         if not any(is_moved):
             return df
-        latest = self._latest_actions(view, s, spec, df)
+        latest = self._latest_actions(s, df)
         clash = latest[latest.duplicated(["entity", "session"], keep=False)]
         if not clash.empty:
             first = clash.sort_values(["entity", "session", "date"], kind="stable")
@@ -534,15 +528,17 @@ class InstrumentBook:
             and getattr(spec, "dividend_basis", "post_split") == "post_split"
         ):
             self._refuse_crossing(view, s, spec, latest)
-        n = len({(e, d) for e, d, m in zip(df["entity"], orig, is_moved, strict=True) if m})
-        self.disclosures.append(
-            Disclosure(
-                "actions_moved_to_session",
-                f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a {self.calendar.name} session "
-                "moved to the next session",
-                n,
+        # counted: the rows booked (the latest non-neutral value of each date, taking effect within the period)
+        n = int(sum(d != x for d, x in zip(latest["date"], latest["session"], strict=True)))
+        if n:
+            self.disclosures.append(
+                Disclosure(
+                    "actions_moved_to_session",
+                    f"{s.source}:{s.series_id}: {n} row(s) dated on a day that is not a {self.calendar.name} "
+                    "session moved to the next session",
+                    n,
+                )
             )
-        )
         return df.assign(valid_date=moved)
 
     def _refuse_crossing(self, view, s: _Series, spec, dividends: pd.DataFrame) -> None:

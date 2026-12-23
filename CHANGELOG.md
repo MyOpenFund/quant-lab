@@ -391,8 +391,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   dated on a day that is not a session moves to the next session in both `non_session_rows` modes
   (`actions_moved_to_session`), in the tracker, `MarketReader` and the reference path; two landing on one session
   are refused (`[action_session_collision]`), and so is a post-split dividend moved across a split
-  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. A class
-  takes `dated_after_known: allow` (values fixed in advance, disclosed `dated_after_known_allowed`); rows known
+  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. Rows known
   before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
   each series (`InstrumentBook.input_problems`).
 
@@ -466,10 +465,8 @@ written against the development tree:
   (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
 - `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
   dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
-  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (or set
-  `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
-  `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
-  change of its own).
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value fixed in advance is still earned at
+  its session: stamp `known_at` at that session's close).
 
 ## 0.1.0 (unreleased)
 

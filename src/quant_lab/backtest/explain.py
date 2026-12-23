@@ -343,13 +343,6 @@ def _class(name: str, c, d: _Defaults) -> list[str]:
         + d(c, "non_session_rows", f"{at}.non_session_rows")
         + "."
     )
-    # the default (refused) is stated in the docs, so a sheet at the default keeps its text
-    if c.dated_after_known == "allow":
-        out.append(
-            f"A class {name} value dated more than one session after it was known is allowed and disclosed"
-            + d(c, "dated_after_known", f"{at}.dated_after_known")
-            + " (values fixed in advance)."
-        )
     return out
 
 

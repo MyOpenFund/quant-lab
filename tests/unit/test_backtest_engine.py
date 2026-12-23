@@ -911,3 +911,16 @@ def test_a_saturday_dividend_moves_to_monday_through_the_engine():
     b = run_backtest(constant_sheet(_dividend_world(MON), kinds=kinds), _dividend_world(MON).catalog())
     np.testing.assert_array_equal(a.equity["attribution"].to_numpy(), b.equity["attribution"].to_numpy())
     assert {x.code: x.count for x in a.disclosures}["actions_moved_to_session"] == 1
+
+
+def test_a_return_known_early_cannot_be_earned_before_its_session():
+    """A return class at +0.1 % a session, every row known at the first close plus a minute: the run is refused
+    (booked, it would earn two months on the second day)."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    early = close_at(DAYS[0]) + timedelta(minutes=1)
+    for d in DAYS:
+        w.ret("A", d, 0.001, known=early if d > DAYS[1] else None)
+        w.ret("B", d, 0.0)
+    kinds = {"bill": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"}}
+    with pytest.raises(QuantLabError, match=r"^\[dated_after_known\]"):
+        run_backtest(constant_sheet(w, kinds=kinds), w.catalog())
