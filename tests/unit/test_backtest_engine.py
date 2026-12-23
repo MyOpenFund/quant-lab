@@ -280,11 +280,26 @@ def _skip_world():
 
 def test_a_skipped_decision_cancels_pending_orders():
     w = _skip_world()
-    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
+    s = constant_sheet(
+        w,
+        universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2},
+        execution={"unfilled": "cancel"},
+    )
     res = run_backtest(s, w.catalog())
     assert res.decision_lines[1]["skipped"] == "universe_too_small"
     assert not [t for rec in res.intervals[1:] for t in rec.trades if t.decision == 0]
     assert res.counters["unfilled_orders"] == 1
+
+
+def test_a_skipped_decision_keeps_an_order_whose_session_closed():  # its prints known late, its session closed
+    w = _skip_world()
+    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 2})
+    res = run_backtest(s, w.catalog())
+    assert res.decision_lines[1]["skipped"] == "universe_too_small"
+    assert [(t.decision, t.session) for t in res.intervals[1].trades if t.entity == "A"] == [
+        (0, date(2024, 1, 3))
+    ]
+    assert res.counters["unfilled_orders"] == 0 and res.counters["orders_carried"] == 1
 
 
 END = date(2024, 3, 28)  # a Thursday; Mar 29 is Good Friday, the next sessions are Apr 1, Apr 2, ...
@@ -797,17 +812,24 @@ def _unfilled_decisions(res) -> list[date]:
     return sorted({session[c[2]] for i in res.intervals for c in i.cancelled if c[1] == "unfilled"})
 
 
-# Closes published after the decision instant: until orders whose session closed are carried, every such order is
-# cancelled unfilled at the next decision. The carried-order change turns these counts to 0 (and the fills up).
+# Closes published after the decision instant: under unfilled: cancel every such order is cancelled unfilled at the
+# next decision; at the default (carry_closed) the same orders are carried and fill.
 def test_closes_known_a_minute_late_leave_daily_orders_unfilled():
     w = _stamped_world(lambda d: CAL.close_utc(d) + timedelta(minutes=1))
     res = run_backtest(
-        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+        constant_sheet(w, schedule={"daily": True}, execution={"unfilled": "cancel"}),
+        w.catalog(),
+        options=RunOptions(ledger=False),
     )
     n = len(res.decision_lines)
     # the first decision sees no price yet (no order); every later order is replaced unfilled at the next decision
     assert n == 252 and len(_unfilled_decisions(res)) == n - 2
     assert sum(len(i.trades) for i in res.intervals) == 0
+    carried = run_backtest(
+        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+    )
+    assert _unfilled_decisions(carried) == [] and carried.counters["orders_carried"] == 2 * (n - 2)
+    assert sum(len(i.trades) for i in carried.intervals) > 0
 
 
 def test_closes_stamped_21_utc_go_unfilled_in_summer_time_and_on_early_closes():
@@ -815,13 +837,19 @@ def test_closes_stamped_21_utc_go_unfilled_in_summer_time_and_on_early_closes():
 
     w = _stamped_world(lambda d: datetime.combine(d, time(21, 0), UTC))
     res = run_backtest(
-        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+        constant_sheet(w, schedule={"daily": True}, execution={"unfilled": "cancel"}),
+        w.catalog(),
+        options=RunOptions(ledger=False),
     )
     sessions = [date.fromisoformat(dl["session"]) for dl in res.decision_lines]
     late = [s for s in sessions[1:] if datetime.combine(s, time(21, 0), UTC) > CAL.close_utc(s)]
     assert date(2019, 3, 11) in late and date(2019, 11, 1) in late and date(2019, 11, 4) not in late
     assert date(2019, 12, 24) in late and date(2019, 12, 31) not in late  # early close 13:00 New York
     assert _unfilled_decisions(res) == late and len(late) == 168
+    carried = run_backtest(
+        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+    )
+    assert _unfilled_decisions(carried) == [] and carried.counters["orders_carried"] > 0
 
 
 def _members_world() -> World:
@@ -1205,3 +1233,46 @@ def test_a_late_dividend_through_a_corrected_print_is_disclosed():
     assert "late_dividend_through_bad_print" in codes(bad.disclosures)
     clean = revised_world(late_div=late).run()
     assert "late_dividend_through_bad_print" not in codes(clean.disclosures)
+
+
+# --- orders replaced before their session ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cal", ["XLON", "XPAR", "XETR", "24/7"])
+def test_explicit_16_daily_after_16_is_refused(cal):
+    w = world_on(cal, end=date(2019, 3, 29))
+    s = constant_sheet(w, schedule={"calendar": cal, "daily": True, "time": "16:00"},
+                       execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\].*close"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+
+
+def test_lag_one_daily_is_refused_on_xnys():
+    w = world_on("XNYS", end=date(2019, 3, 29))
+    s = constant_sheet(w, schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}})
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\]"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+
+
+def test_refused_before_the_ledger_records(tmp_path):
+    w = world_on("XLON", end=date(2019, 3, 29))
+    s = constant_sheet(w, schedule={"calendar": "XLON", "daily": True, "time": "16:00"},
+                       execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\]"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=tmp_path / "l", out_dir=tmp_path / "run"))
+    assert not (tmp_path / "l" / "entries.jsonl").exists()
+
+
+def test_xkrx_exam_day_is_disclosed_not_refused():
+    w = world_on("XKRX", start=date(2019, 10, 1), end=date(2019, 12, 31))
+    s = constant_sheet(w, schedule={"calendar": "XKRX", "daily": True, "time": "16:00"},
+                       execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+    d = {x.code: x for x in res.disclosures}["orders_replaced_before_session"]
+    assert d.count == 1 and "1 of" in d.message and "schedule.time" in d.message
+    # the replaced order is cancelled unfilled at the next decision (2019-11-14), its session still open
+    i = next(k for k, dl in enumerate(res.decision_lines) if dl["session"] == "2019-11-13")
+    assert any(c[1] == "unfilled" for c in res.intervals[i].cancelled)
+    clean = run_backtest(constant_sheet(w, schedule={"calendar": "XKRX", "daily": True}), w.catalog(),
+                         options=RunOptions(ledger=False))  # fmt: skip
+    assert "orders_replaced_before_session" not in {x.code for x in clean.disclosures}

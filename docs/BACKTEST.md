@@ -298,10 +298,49 @@ The executor `next_close` (`execution.fill`) applies the fill rule: an order pla
 first price that becomes known after `t_d`, for a session newer than the entity's mark, on or after
 `AvailabilityRule.first_tradable_session(t_d)`, with `observed_at` strictly after `t_d`; it is booked at that
 price's `known_at`, after the session's growth. A row known exactly at `t_d` is seen by the decision but cannot
-fill it. Orders are sized `w E(t_d) / L_e - u_e` (target weight, booking equity, synthetic level, units held);
-orders below `DUST_UNITS` are not placed. An order still unfilled at the next decision is cancelled and replaced
-(`unfilled_orders`); an order on a stale or delisted entity is cancelled. Costs are `cost_bp` of the traded
-value; a sheet without costs discloses `no_costs`.
+fill it. Orders are sized `w E(t_d) / L_e - u_e - c_e` (target weight, booking equity, synthetic level, units held,
+units of the entity's carried orders) over the target's names, the names held and the names with a carried
+order (a carried first buy dropped from the next target gets an offsetting order); orders below `DUST_UNITS` are
+not placed. Costs are `cost_bp` of the traded value; a sheet without costs discloses `no_costs`.
+
+**Carried orders** (`execution.unfilled`). At each decision, before sizing, the executor settles what is pending.
+An unfilled order whose first session closed at or before the decision (its close at or before `t_d`) executed
+in reality, only its price is not known yet: under `carry_closed` (the default) it is carried, kept pending with
+its units and its fill rule (`orders_carried`, each order counted once, and the disclosure of the same name);
+under `cancel` it is cancelled unfilled as before (`cancelled_after_session_closed`, disclosed). Any other
+unfilled order is cancelled and replaced (`unfilled_orders`). The test reads the calendar and the order, no price;
+sizing reads units. An entity can hold several pending orders (a delay longer than a decision gap): a mark fills
+every one the fill rule allows, oldest first, each its own trade and cost. A skipped decision keeps the carried
+orders; `equity_depleted` sizes its all-cash orders net of them. A carried order on a name that goes stale or is
+delisted is cancelled (`cancelled_stale`, one line per order: its price never came); every order still pending
+when the run ends is cancelled `end_of_run`. Turnover and exposure at a decision count the carried units as held,
+valued at the entity's last level, so the turnover is the new orders' value over the equity. A model sees the
+carried units in `ctx.state.pending`; `ctx.state.weights` stay the booked ones. `cancel` books as `7beb545` did
+(`tests/fixtures/runs_7beb545`).
+
+**Orders replaced before their session.** A decision's order is *replaced before its session* when the close of
+its first tradable session comes strictly after the next decision's instant (`execution.replaced_before_session`,
+which reads the calendar only; a close at the next decision counts as closed). When that holds for at least
+`ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions but the last, the run is refused (`[orders_cannot_fill]`,
+before the search ledger's start entry; `validate` reports it at `schedule.time`); below, and above zero, the run
+discloses `orders_replaced_before_session` with the count. Daily, explicit `time: "16:00"` and
+`cutoff_local: "16:00"`, 2015-2019:
+
+| Calendar | Replaced / decisions | Result |
+|---|---|---|
+| XNYS, XTKS, XHKG, XASX, XSHG, XTSE, XBOM (close at or before 16:00) | 0 | not replaced |
+| XKRX (the exam day closes at 16:30) | 5 / 1226 | disclosed |
+| XLON, XSWX | 1253 / 1263, 1253 / 1253 | refused |
+| XPAR, XAMS, XMAD | 1271 / 1277 | refused |
+| XETR | 1256 / 1261 | refused |
+| BVMF, `24/7` | every one | refused |
+| any calendar at the defaults (`close`) | 0 | not replaced |
+| XNYS daily, `lag_sessions: 1` | every one | refused |
+| weekly or monthly, any calendar, 16:00 | 0 | not replaced |
+
+With a catalog, `validate` warns `fills_wait_for_publication` when at least `FILLS_WAIT_WARN_SHARE` (0.1) of the
+closes the orders fill at (each decision's first tradable session, per name, first prints only) are known after
+the next decision, with the median delay after the close.
 
 ## The ledger
 
@@ -1917,6 +1956,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
+| orders replaced before their session | refused (`[orders_cannot_fill]`) from a share of 0.5 of the decisions but the last; disclosed below | `execution.ORDERS_REPLACED_REFUSE_SHARE` | [OURS] |
+| fills waiting for publication | warned from a share of 0.1 of the fill sessions' closes known after the next decision | `validate.FILLS_WAIT_WARN_SHARE` | [OURS]: one close in ten |
 | prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
@@ -1926,7 +1967,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | rows not on a session | a close, level or return refused (`[not_a_session]`), or dropped and disclosed per class; a dividend or split moved to the next session (its economic ex-date) in both modes, disclosed `actions_moved_to_session`; two action rows of one entity and series landing on one session refused (`[action_session_collision]`: one row with the summed dividend or the product of the split factors) | `non_session_rows`, `instruments.action_sessions` | [OURS] |
 | value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`, or allowed and disclosed (`dated_after_known_allowed`) per class; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1, `dated_after_known` (`refuse`) | [OURS] |
 | a dividend moved across a split | refused (`[dividend_crosses_split]`) when a post-split dividend on a non-session moves to a session with a split of its entity dated after it, up to that session; collisions and crossings read the latest non-neutral value of each date up to the period's end | `instruments.InstrumentBook.check_inputs` | [OURS] |
-| unfilled orders | cancelled and replaced at the next decision | `execution` | [OURS] |
+| unfilled orders | carried when their session closed before the next decision (`unfilled: carry_closed`), else cancelled and replaced at the next decision | `execution` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |

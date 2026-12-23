@@ -601,7 +601,8 @@ def _plant_trade_before_growth(monkeypatch):
         ex = state["ex"]
         if ex is not None and ex._pending:
             for j, e in enumerate(batch.entities):
-                o = ex._pending.get(e)
+                queue = ex._pending.get(e)
+                o = queue[0] if queue and len(queue) == 1 else None
                 if o is not None and execution._fills(
                     batch.known[j], batch.observed[j], batch.sessions[j], o
                 ):
@@ -954,9 +955,12 @@ def test_a_period_ending_near_the_calendars_end_checks(tmp_path, lag):
     for e, slope in (("A", 1.0), ("B", 0.5), ("C", -0.2)):
         for i, d in enumerate(hist):
             w.price(e, d, 100 + i * slope)
-    path = momentum(
-        w, tmp_path / "data", execution={"availability": {"lag_sessions": lag}}, schedule={"daily": True}
-    )
+    # daily with a lag of two sessions replaces every order before its session ([orders_cannot_fill]): weekly
+    schedule = {"daily": True} if lag == 0 else {"weekly": "wed"}
+    # the world's prints are known at 16:00 on early closes too, after the early close's decision: cancel keeps
+    # those orders out of the carried path, which this calendar test does not exercise
+    execution = {"availability": {"lag_sessions": lag}, "unfilled": "cancel"}
+    path = momentum(w, tmp_path / "data", execution=execution, schedule=schedule)
     res = run_sheet(path)
     c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
     assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}

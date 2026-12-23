@@ -408,6 +408,21 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `[ledger_rescale]`. A delisted holding's fill at its corrected stale mark is re-priced too, and its exit-return change goes
   to the delisting session. The registered statistic's booked returns place an older correction on its session.
   `repricing_large` and `benchmark_fills_repriced` are disclosed.
+- **Orders replaced before their session.** A schedule whose orders mostly go to a session that closes after the
+  next decision (an explicit 16:00 daily off XNYS, `lag_sessions: 1` daily) is refused, `[orders_cannot_fill]`,
+  before the ledger records it (`execution.ORDERS_REPLACED_REFUSE_SHARE`, 0.5); below the share the run discloses
+  `orders_replaced_before_session`. `validate` reports it at `schedule.time` and, with a catalog, warns
+  `fills_wait_for_publication` (`FILLS_WAIT_WARN_SHARE`, 0.1).
+- **Carried orders** (`execution.unfilled: carry_closed`, the default). An order still unfilled at the next
+  decision whose session has closed (its price published late) is kept pending, and the next orders are sized net
+  of it (`w E / L - u_held - u_carried`, over the target's names, the held names and the names with a carried
+  order); `orders_carried` counts and discloses them. `cancel` cancels them as before
+  (`cancelled_after_session_closed`) and reproduces the `7beb545` booking. Turnover and exposure at a decision count
+  carried units as held at the last level; `PortfolioState.pending` shows them to a model. The executor protocol
+  gains an optional `settle(at) -> (cancelled, carried)`; `DefaultExecutor` and `get_executor` take the required
+  keywords `calendar` and `unfilled`; `DefaultExecutor.pending()` returns a list of orders per entity (oldest first),
+  `pending_units()` their sum, `on_mark` a list of trades (every pending order the rule allows, oldest first), and
+  `cancel` the number of orders it cancelled.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -486,6 +501,12 @@ written against the development tree:
 - A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
   the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
   check unchanged (the missing leg reads as 0).
+- **Refused schedules and carried orders change bookings**: a daily sheet that wrote `time: "16:00"` off XNYS, or
+  daily with `lag_sessions` above 0, is refused (`[orders_cannot_fill]`); a sheet whose closes are known after its
+  next decision now carries those orders and fills them (it cancelled them); write `execution.unfilled: cancel` for
+  the earlier booking. Code that called `DefaultExecutor(rule, book)` or `get_executor(name, rule, book)` passes
+  `calendar=` and `unfilled=`; code that read `pending()[entity]` as one `Order`, `on_mark` as one trade or `cancel`
+  as a bool reads a list, a list and a count.
 
 ## 0.1.0 (unreleased)
 

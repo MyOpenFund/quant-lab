@@ -52,7 +52,7 @@ import math
 import operator
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import reduce
 from types import MappingProxyType
@@ -128,6 +128,7 @@ class PortfolioState:
     values: dict[str, float]
     weights: dict[str, float]
     marks: dict[str, date | None]
+    pending: dict[str, float] = field(default_factory=dict)  # units of carried orders, by entity
 
 
 class IntervalRecord:
@@ -142,6 +143,7 @@ class IntervalRecord:
         self.trades: list = []  # the TradeRecords of the interval (filled by the engine)
         self.cancelled: list[tuple[str, str, datetime]] = []  # (entity, reason, at), filled by the engine
         self.repriced: list[Repricing] = []  # the fills re-priced in the interval, in booking order
+        self.carried: list = []  # the orders the interval's decision carried (Orders), filled by the engine
         self._names = names if names is not None else []
         self._ops: list[tuple] = []
         self._end: np.ndarray | None = None
@@ -213,6 +215,7 @@ class IntervalRecord:
         out.trades = list(self.trades)
         out.cancelled = list(self.cancelled)
         out.repriced = list(self.repriced)
+        out.carried = list(self.carried)
         out._ops, out._end = self._ops, self._end
         return out
 

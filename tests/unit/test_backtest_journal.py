@@ -391,6 +391,7 @@ def test_unfilled_orders_are_journaled_as_cancelled():
     s = w.sheet(
         signal={"model": {"name": "constant", "version": "1", "params": {}}},
         portfolio={"score": {}, "long_only": True},
+        execution={"unfilled": "cancel"},  # its session closed: carried otherwise
         evaluation={"lookahead_check": "off"},
     )
     lines = run_backtest(s, w.catalog()).journal
@@ -577,7 +578,7 @@ def test_trade_session_and_cancellation_out_of_their_interval(messy):
                 w.price(e, d, 100.0, known=close_at(date(2024, 1, 10)), observed=close_at(d))
             else:
                 w.price(e, d, 100.0)
-    lines = _copy(run_backtest(_const_sheet(w), w.catalog()).journal)
+    lines = _copy(run_backtest(_const_sheet(w, execution={"unfilled": "cancel"}), w.catalog()).journal)
     assert lines[0].cancelled[0].reason == "unfilled"
     lines[0].cancelled[0].at = lines[0].t_d
     assert "line 0: unfilled cancellation of 'A'" in _detail(rehash(lines), "fills_after_decisions")
@@ -861,7 +862,8 @@ def test_stale_and_end_of_run_cancellations_are_journaled():
             if e == "A" and d > date(2024, 1, 2):
                 continue
             w.price(e, d, 100.0)
-    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    # cancel: the order's session closes before the next decision without a price (carried otherwise)
+    lines = run_backtest(_const_sheet(w, execution={"unfilled": "cancel"}), w.catalog()).journal
     stale = [(c.entity, c.reason, c.at) for c in lines[1].cancelled]
     assert ("A", "stale", close_at(date(2024, 1, 10))) in stale
     assert check_journal_lines(lines).ok
