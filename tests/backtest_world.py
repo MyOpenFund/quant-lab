@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from quant_lab.data.series import REQUIRED, SeriesFrame
@@ -300,3 +301,92 @@ def crash_universe_world(
     replay = {dl["decision"]: Prediction(dict(scores)) for dl in first.decision_lines}
     real = run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False))
     return s, cat, real
+
+
+class IndexBookWorld(World):
+    """``index_book_world``'s world: ``names``, ``long`` (the names the strategy holds), ``sheet(**over)`` (its
+    blocks merged over the defaults, ``evaluation`` merged into the evaluation block), ``real(sheet)`` (the run,
+    its scores replayed: 1 on the long names, 0 elsewhere) and ``evaluate(**over)``."""
+
+    def __init__(self, names, long, start, end, gross, cost_bp):
+        super().__init__(tuple(names), start=start, end=end)
+        self.names, self.long, self.gross, self.cost_bp = list(names), set(long), float(gross), float(cost_bp)
+
+    def sheet(self, *, hypothesis=None, evaluation=None, threshold=None, **over):
+        hyp = dict(hypothesis or {"quantity": "excess_return", "direction": "greater"})
+        if threshold is not None:
+            hyp["threshold"] = threshold
+        blocks = {
+            "kinds": {
+                "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close",
+                          "cost_bp": self.cost_bp},
+                "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+            },
+            "universe": {"static": {"entities": self.names}},
+            "schedule": {"weekly": "fri"},
+            "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+            "portfolio": {"score": {}, "long_only": True, "gross": self.gross},
+            "cash": {"financing_spread_bp": 0.0},
+            "evaluation": {"lookahead_check": "off", **(evaluation or {})},
+            "hypothesis": hyp,
+        }  # fmt: skip
+        blocks.update(over)
+        return super().sheet(**blocks)
+
+    def real(self, sheet=None, **options):
+        from quant_lab.backtest.engine import RunOptions, run_backtest
+        from quant_lab.backtest.models import Prediction
+
+        s = sheet if sheet is not None else self.sheet()
+        cat = self.catalog()
+        first = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False))
+        replay = {dl["decision"]: Prediction({e: 1.0 if e in self.long else 0.0 for e in dl["universe"]})
+                  for dl in first.decision_lines}  # fmt: skip
+        return run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared,
+                                                       **{"ledger": False, **options}))  # fmt: skip
+
+    def evaluate(self, **over):
+        from quant_lab.backtest import evaluate
+
+        s = self.sheet(**over)
+        return evaluate(s, self.catalog(), self.real(s))
+
+
+def index_book_world(
+    gross: float,
+    years: int,
+    drift_annual: float,
+    selection_annual: float = 0.0,
+    cost_bp: float = 0.0,
+    n_names: int = 1,
+    vol_annual: float = 0.05,
+    idio_annual: float = 0.0,
+    seed: int = 0,
+) -> IndexBookWorld:
+    """A one-factor market: every name earns the market return (``drift_annual``, ``vol_annual``) plus its own noise
+    (``idio_annual``); the first half of the names (all of them without a selection edge) are the strategy's long
+    book, held at ``gross`` (``{score: {}, long_only: true}``, weekly decisions), and earn ``selection_annual`` more
+    a year. An index ``SPX`` follows the market. Costs ``cost_bp`` a trade."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    start = date(2010, 1, 4)
+    end = date(2010 + years - 1, 12, 31)
+    hist = cal.sessions_in_range(date(2009, 12, 1), date(2009, 12, 31))
+    days = hist + cal.sessions_in_range(start, end)
+    names = [f"N{i:02d}" for i in range(n_names)]
+    long = names if selection_annual == 0.0 or n_names == 1 else names[: max(1, n_names // 2)]
+    w = IndexBookWorld(names + ["SPX"], long, start, end, gross, cost_bp)
+    w.names = names
+    rng = np.random.default_rng([seed, 20261223])
+    m = rng.normal(drift_annual / 252, vol_annual / np.sqrt(252), len(days))
+    e = rng.normal(0.0, idio_annual / np.sqrt(252), (len(days), n_names))
+    sel = np.array([selection_annual / 252 if n in long and len(long) < n_names else 0.0 for n in names])
+    px = 100.0 * np.cumprod(1.0 + m[:, None] + e + sel[None, :], axis=0)
+    lv = 100.0 * np.cumprod(1.0 + m)
+    for i, d in enumerate(days):
+        for j, n in enumerate(names):
+            w.price(n, d, float(px[i, j]))
+        w.level("SPX", d, float(lv[i]))
+    w.selection_per_session = selection_annual / 252
+    return w

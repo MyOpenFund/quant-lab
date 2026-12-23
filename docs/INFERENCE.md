@@ -199,6 +199,22 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
 - **Risk.** `benchmark_risk(real, benchmark)`: the Pearson correlation of the strategy's and the benchmark's
   attribution returns, the plain OLS beta of the excess returns and the Dimson beta β₀ + β₁, on the paired
   observations, with their count.
+- **The judged series of a long-biased book** (`evaluate.judged_series`, `evaluate.judged_inference`). A book
+  whose net exposure ν sits away from its quantity's reference exposure (`evaluate.REFERENCE_EXPOSURE`: 0 for the
+  excess return, 1 for the active return) earns the market on that gap, and its plain t measures the gap's beta,
+  not an edge. The judged series takes the gap out: against `equal_weight`, the strategy's attribution return
+  minus that of the equal-weight book of the same universe held at ν (`evaluate.equal_weight_run`, the cash
+  return cancelling), on the sessions both hold, both cut at the earlier of their bankruptcy sessions (a matched
+  book bankrupt first is disclosed, `net_leg_baseline_bankrupt`); for the active return, `r − c − ν (b − c)` on the
+  benchmark pairs (`scaled_benchmark`); against `alpha`, the registered alpha inference itself (`dimson_ewc`). Its
+  t is the EWC t of the mean on `values − threshold`: the threshold is the required margin over the matched book,
+  a return per session. A series without variance (a book that is its own matched baseline: one name at a constant
+  2x) answers no edge, t 0 and p 1, disclosed `net_leg_identical_to_baseline` and not degraded [OURS]; fewer than 20
+  values is `not_enough_data`. The matched book is held at the strategy's mean target net exposure
+  (`evaluate.target_exposure`: the targets' net weights, each weighted by the sessions it is held) [OURS]: the
+  realised ratio of net exposure to equity drifts with the market between decisions (a 2x long book reads about
+  1.998), and a book matched at that ratio keeps (2 − 1.998) of the market, whose t is the market's (measured:
+  1.73 against the plain 1.74 on a 2x index book), so the comparison would still pass on beta.
 
 ## The relabelling null of a backtest
 

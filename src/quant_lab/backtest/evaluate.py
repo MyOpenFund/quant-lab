@@ -57,6 +57,7 @@ import os
 import statistics
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -68,7 +69,9 @@ from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
 from quant_lab.backtest.inference import (
     INFERENCE_MIN_N,
     RegisteredInference,
+    _benchmark_pairs,
     _calendar,
+    _inference,
     bankruptcy_cut,
     benchmark_risk,
     benchmark_run,
@@ -113,6 +116,7 @@ from quant_lab.backtest.sheet import (
 )
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
+from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean
 from quant_lab.stats.multiple import sidak, sidak_level
 from quant_lab.stats.power import mde_t
 from quant_lab.stats.sharpe import DSRResult, deflated_sharpe, mde_sharpe, sharpe_moments, sharpe_se
@@ -127,19 +131,25 @@ __all__ = [
     "EXPLORATORY_REASON",
     "MDE_POWER",
     "NULL_DRAWS_MIN_P",
+    "REFERENCE_EXPOSURE",
     "STALE_SUFFIX",
     "BaselineResult",
     "Evaluation",
+    "JudgedSeries",
     "NullsBlock",
     "SearchBlock",
     "baseline_sheet",
     "cash_metrics",
     "declared_exposure",
     "equal_weight_exposure",
+    "equal_weight_run",
     "evaluate",
     "exposure_of",
+    "judged_inference",
+    "judged_series",
     "required_baselines",
     "run_baseline",
+    "target_exposure",
 ]
 
 DECISION_LEVEL = 0.05
@@ -352,23 +362,41 @@ def _realised(eq: pd.DataFrame, method: str) -> float | None:
     return float(x[live].sum() / b[live].sum())
 
 
-def _sd_decision(eq: pd.DataFrame, decisions, targets, n: int) -> float | None:
-    """The standard deviation of the targets' net weights over the first ``n`` decisions, each weighted by the
-    sessions of ``eq`` it is held (from its session to the next decision's, the last to the end of ``eq``); a
-    decision without a target counts as 0. ``None`` with fewer than two decisions held a session."""
+def _target_moments(eq: pd.DataFrame, decisions, targets, n: int) -> tuple[float | None, float | None]:
+    """The mean and the standard deviation of the targets' net weights over the first ``n`` decisions, each
+    weighted by the sessions of ``eq`` it is held (from its session to the next decision's, the last to the end of
+    ``eq``); a decision without a target counts as 0. The mean is ``None`` without a decision held a session, the
+    sd with fewer than two."""
     sess = list(eq["session"])
     if n < 1 or not sess:
-        return None
+        return None, None
     marks = [d.session for d in decisions[:n]]
     pos = np.searchsorted(np.array(sess, dtype=object), np.array(marks, dtype=object), side="left")
     ends = np.append(pos[1:], len(sess))
     w = np.maximum(ends - pos, 0).astype(float)
     x = np.array([float(sum(t.weights.values())) if (t := targets.get(d.index)) is not None else 0.0
                   for d in decisions[:n]])  # fmt: skip
-    if int((w > 0).sum()) < 2:
-        return None
+    if not (w > 0).any():
+        return None, None
     m = float((w * x).sum() / w.sum())
-    return float(math.sqrt(float((w * (x - m) ** 2).sum() / w.sum())))
+    if int((w > 0).sum()) < 2:
+        return m, None
+    return m, float(math.sqrt(float((w * (x - m) ** 2).sum() / w.sum())))
+
+
+def target_exposure(real: BacktestResult) -> float | None:
+    """The run's mean target net exposure: the targets' net weights, each weighted by the sessions it is held, over
+    the decisions before its bankruptcy close (``_target_moments``); ``None`` without one. A book held at a constant
+    gross reads that gross exactly, where the realised ratio drifts with the market between decisions."""
+    eq, n = _exposure_cut(real)
+    return _target_moments(eq, real.decisions, real.targets, n)[0]
+
+
+def _sd_decision(eq: pd.DataFrame, decisions, targets, n: int) -> float | None:
+    """The standard deviation of the targets' net weights over the first ``n`` decisions, each weighted by the
+    sessions of ``eq`` it is held (from its session to the next decision's, the last to the end of ``eq``); a
+    decision without a target counts as 0. ``None`` with fewer than two decisions held a session."""
+    return _target_moments(eq, decisions, targets, n)[1]
 
 
 def exposure_of(sheet: StrategySheet, real: BacktestResult) -> dict[str, Any]:
@@ -511,7 +539,7 @@ def run_baseline(
         bs,
         catalog,
         options=RunOptions(prepared=real.prepared, ledger=False, lookahead=False, statistic=False),
-    )
+    )  # equal_weight_run for the equal-weight book
     bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
     until = _strategy_cut(real)
     reg, why = _try_registered(bs, res, bench, until)
@@ -533,6 +561,134 @@ def run_baseline(
 def _bankrupt_on(res: BacktestResult) -> str | None:
     bk = getattr(res, "bankruptcy", None)
     return None if bk is None else bk.session.isoformat()
+
+
+def equal_weight_run(sheet: StrategySheet, catalog, real: BacktestResult, exposure: float) -> BacktestResult:
+    """The equal-weight book of ``baseline_sheet(sheet, "equal_weight", exposure)`` booked through the real run's
+    ``PreparedRun`` as an internal run (no ledger entry, no look-ahead test, no statistic, nothing written)."""
+    return run_backtest(
+        baseline_sheet(sheet, "equal_weight", exposure),
+        catalog,
+        options=RunOptions(prepared=real.prepared, ledger=False, lookahead=False, statistic=False),
+    )
+
+
+# --- the net leg of long-biased books ------------------------------------------------------------------------
+
+REFERENCE_EXPOSURE = {"excess_return": 0.0, "active_return": 1.0}
+"""The net exposure the registered quantity's plain leg is measured against: cash (0) for the excess return, the
+benchmark (1) for the active return; none for ``alpha`` (beta-adjusted already) and ``signal_link`` (no portfolio
+return)."""
+
+
+@dataclass(frozen=True)
+class JudgedSeries:
+    """The series the net leg judges: ``against`` (``equal_weight``, the strategy's return minus the matched
+    equal-weight book's, the cash return cancelling; ``scaled_benchmark``, the strategy's excess return minus
+    ``exposure`` times the benchmark's), the sessions ``dates``, the ``values`` (a return per session), ``cut_at``
+    (the earlier bankruptcy session of the two runs, ``None`` without one), the ``exposure`` the reference is held
+    at, and the ``disclosures`` (``net_leg_baseline_bankrupt``)."""
+
+    against: Literal["equal_weight", "scaled_benchmark"]
+    dates: tuple[date, ...]
+    values: np.ndarray
+    cut_at: date | None
+    exposure: float
+    disclosures: tuple[Disclosure, ...] = ()
+
+
+def _stop_session(res: BacktestResult) -> date | None:
+    return res.bankruptcy.session if bankruptcy_cut(res) is not None else None
+
+
+def judged_series(
+    sheet: StrategySheet,
+    real: BacktestResult,
+    *,
+    against: str,
+    exposure: float,
+    ew_matched: BacktestResult | None = None,
+    benchmark: BacktestResult | None = None,
+) -> JudgedSeries | RegisteredInference:
+    """The net leg's judged series of ``real``: ``equal_weight`` the strategy's attribution return minus the
+    matched book's (``ew_matched``, ``equal_weight_run`` at ``exposure``) on the sessions both frames hold, both cut
+    at the earlier of their bankruptcy sessions under ``on_bankrupt: stop`` (a matched book bankrupt first is
+    disclosed, ``net_leg_baseline_bankrupt``); ``scaled_benchmark`` ``r - c - exposure (b - c)`` on the benchmark
+    pairs (``inference._benchmark_pairs``, ``benchmark`` the benchmark run); ``alpha`` the registered ``alpha``
+    inference itself (``dimson_ewc`` on the sheet's benchmark, in the hypothesis' direction and threshold), not a
+    series. Refused: ``[bad_option]`` (a missing run, another ``against``)."""
+    if against == "alpha":
+        if benchmark is None:
+            raise QuantLabError("bad_option", "the alpha net leg needs the benchmark run")
+        h = sheet.hypothesis
+        ref = h.benchmark if h is not None and h.benchmark is not None else sheet.evaluation.benchmark
+        hyp = HypothesisSpec(quantity="alpha", benchmark=ref, direction=h.direction if h is not None else "greater",
+                             threshold=float(h.threshold) if h is not None else 0.0)  # fmt: skip
+        asheet = sheet.model_copy(update={"hypothesis": hyp})
+        series = statistic_series(asheet, real, benchmark=benchmark)
+        return registered_inference(asheet, real, series, benchmark=benchmark)
+    x = float(exposure)
+    if against == "scaled_benchmark":
+        if benchmark is None:
+            raise QuantLabError("bad_option", "the scaled-benchmark net leg needs the benchmark run")
+        p = _benchmark_pairs(real, benchmark)
+        v = (p.y - p.y_cash) - x * (p.x - p.x_cash)
+        ok = np.isfinite(v)
+        ends = [d for d in (_stop_session(real), _stop_session(benchmark)) if d is not None]
+        return JudgedSeries("scaled_benchmark", tuple(s for s, k in zip(p.sessions, ok, strict=True) if k), v[ok],
+                            min(ends) if ends else None, x)  # fmt: skip
+    if against != "equal_weight":
+        raise QuantLabError("bad_option", f"no judged series against {against!r}")
+    if ew_matched is None:
+        raise QuantLabError(
+            "bad_option", "the equal-weight net leg needs the matched book's run (equal_weight_run)"
+        )
+    a = real.equity.set_index("session")["attribution_return"]
+    b = ew_matched.equity.set_index("session")["attribution_return"]
+    rs, bs = _stop_session(real), _stop_session(ew_matched)
+    ends = [d for d in (rs, bs) if d is not None]
+    cut = min(ends) if ends else None
+    common = [s for s in a.index if s in b.index and (cut is None or s <= cut)]
+    v = a.loc[common].to_numpy(dtype=float) - b.loc[common].to_numpy(dtype=float)
+    ok = np.isfinite(v)
+    disc = []
+    if bs is not None and (rs is None or bs < rs):
+        disc.append(Disclosure("net_leg_baseline_bankrupt", f"the matched equal-weight book went bankrupt on "
+                               f"{bs.isoformat()}, before the strategy: both are judged up to that session"))  # fmt: skip
+    return JudgedSeries("equal_weight", tuple(s for s, k in zip(common, ok, strict=True) if k), v[ok], cut, x,
+                        tuple(disc))  # fmt: skip
+
+
+def judged_inference(sheet: StrategySheet, js: JudgedSeries) -> RegisteredInference:
+    """The analytic leg on a judged series: the EWC t of its mean (``ewc_mean``) on ``values - threshold`` in the
+    hypothesis' direction, the threshold being the required margin over the reference (a return per session).
+    A series without variance (a book that is its own matched baseline) answers no edge: ``t = 0``, both p values
+    1, no reason, disclosed ``net_leg_identical_to_baseline`` (not degraded); fewer than ``INFERENCE_MIN_N`` values
+    give ``not_enough_data``. ``extra`` names ``against`` and ``exposure``."""
+    h = sheet.hypothesis
+    quantity = h.quantity if h is not None else "excess_return"
+    direction = h.direction if h is not None else "greater"
+    threshold = float(h.threshold) if h is not None else 0.0
+    v = np.asarray(js.values, dtype=float)
+    n = int(v.size)
+    estimate = float(v.mean()) if n else math.nan
+    extra = {"against": js.against, "exposure": js.exposure, "cut_at": None if js.cut_at is None else
+             js.cut_at.isoformat()}  # fmt: skip
+    disc = list(js.disclosures)
+    if n < INFERENCE_MIN_N:
+        return _inference(quantity, direction, threshold, estimate, math.nan, ewc_nu(n) if n else None, n,
+                          "ewc_mean", "not_enough_data", extra, disc)  # fmt: skip
+    if float(np.ptp(v)) == 0.0:
+        disc.append(Disclosure("net_leg_identical_to_baseline", "the judged series does not vary (the book is its "
+                               "own matched reference): no edge over it, t 0 and p 1"))  # fmt: skip
+        return RegisteredInference(quantity, direction, threshold, estimate, 0.0, 0.0, ewc_nu(n), 1.0, 1.0, n,
+                                   "ewc_mean", None, extra, tuple(disc))  # fmt: skip
+    m = hac_mean(v - threshold)
+    if m.reason is not None:
+        return _inference(quantity, direction, threshold, estimate, math.nan, m.nu, n, "ewc_mean", m.reason, extra,
+                          disc)  # fmt: skip
+    se = math.sqrt(ewc_lrv(v - v.mean(), m.nu) / n)
+    return _inference(quantity, direction, threshold, estimate, se, m.nu, n, "ewc_mean", None, extra, disc)
 
 
 def _try_registered(sheet, res, bench, until=None) -> tuple[RegisteredInference | None, str | None]:
