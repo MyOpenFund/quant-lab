@@ -424,3 +424,54 @@ def test_a_carried_order_never_fills_on_the_new_instrument():
             assert t.decision_at.date() >= back, t  # placed after the resume, not carried across it
     cancels = [c for rec in r.intervals for c in rec.cancelled if c[0] == "A" and c[1] == "stale"]
     assert cancels and all(c[2].date() < back for c in cancels)
+
+
+# --- the first-known read is a logged, point-in-time read ------------------------------------------------------
+
+
+def _fk_world():
+    from backtest_world import MemSeries
+    from quant_lab.sources.registry import Catalog
+
+    w = gap_world(10)
+    early, late = close_at(DAYS[40]), close_at(DAYS[60])
+    rows = [dict(r) for r in w.rows if r["entity"] == "A" and r["valid_date"] <= DAYS[40]]
+    for r in rows:
+        r["series_id"], r["known_at"] = "members", late  # a table known only later
+        r["observed_at"] = min(r["observed_at"], late)
+    sk = Catalog({"mkt": MemSeries(w.rows + rows, name="mkt", system_knowledge={"members": "ex post list"})})
+    return w, sk, early, late
+
+
+def test_first_known_is_logged_like_panel():
+    w, _, early, _ = _fk_world()
+    view = PointInTimeView(w.catalog(), early)
+    out = view.panel_first_known("mkt", "close", entities=["A"], start=DAYS[30], end=DAYS[40])
+    log = [r for r in view.access_log if r.method == "panel_first_known"]
+    assert len(log) == 1 and log[0].n_items == int((out.to_numpy() != np.iinfo("int64").max).sum()) > 0
+    assert log[0].max_known_at <= early
+
+
+def test_first_known_on_a_system_knowledge_table_is_disclosed_and_never_after_as_of():
+    _, sk, early, _late = _fk_world()
+    view = PointInTimeView(sk, early)
+    out = view.panel_first_known("mkt", "members", entities=["A"], start=DAYS[0], end=DAYS[40])
+    assert out.size and int(out.to_numpy().max()) <= int(
+        np.datetime64(early.replace(tzinfo=None), "ns").view("int64")
+    )
+    assert any("members" in x for x in view.ex_post_metadata)
+
+
+def test_the_reader_s_first_known_read_enters_the_journal_fingerprint():
+    from quant_lab.backtest.journal import _reads
+
+    w, _, early, _ = _fk_world()
+    view = PointInTimeView(w.catalog(), early)
+    book = InstrumentBook.from_sheet(sheet(w))
+    MarketReader(view, book, book.calendar).total_return(["A", "B"], 10)
+    log = view.access_log
+    assert "panel_first_known" in {r.method for r in log}
+    with_fk = _reads(log, early, frozenset(), frozenset({("mkt", "close")}))[2]
+    without = _reads([r for r in log if r.method != "panel_first_known"], early, frozenset(),
+                     frozenset({("mkt", "close")}))[2]  # fmt: skip
+    assert with_fk != without

@@ -197,7 +197,7 @@ class PointInTimeView:
 
     def _system_read(self, r: AccessRecord) -> bool:
         """Whether a record reads a system-knowledge table (read latest, without the clock)."""
-        if r.method not in ("series", "panel") or len(r.args) < 2:
+        if r.method not in ("series", "panel", "panel_first_known") or len(r.args) < 2:
             return False
         try:
             src = self._catalog.get(r.args[0])
@@ -465,24 +465,38 @@ class PointInTimeView:
         end: date | None = None,
     ) -> pd.DataFrame:
         """The instant each cell of ``panel`` was first known (int64 ns since the epoch; ``np.iinfo("int64").max``
-        where a cell has no row), among the rows known at ``as_of`` (a system-knowledge table: every row). It is
-        metadata of the rows ``panel`` reads (the same table, window and clock), so it adds no access record of
-        its own: a reader calls it beside ``panel``."""
+        where a cell has no row), among the rows known at ``as_of``: what a reader that met the rows one by one saw
+        first. Logged as its own read (``panel_first_known``). A system-knowledge table is read latest and
+        disclosed, as in ``panel``, its instants clamped to ``as_of`` (a later arrival is never revealed)."""
         src = self._source(source, MarketSource, "panel")
         ents = None if entities is None else _ids(entities, "entities")
+        args = (source, series_id, ents, start, end)
+        empty = pd.DataFrame(index=pd.Index([], dtype=object, name="valid_date"), columns=pd.Index([], name="entity"))
         try:
             frame = src.series(series_id)
         except QuantLabError as e:
             if e.code != "unknown_series":
                 raise
-            return pd.DataFrame(index=pd.Index([], dtype=object, name="valid_date"),
-                                columns=pd.Index([], name="entity"))  # fmt: skip
+            self._push(AccessRecord("panel_first_known", args, 0, None))
+            return empty
         index = self._index(source, series_id, frame)
-        if src.table_roles().get(series_id) == "system_knowledge":
-            limit = int(index.known_sorted[-1]) if len(index.known_sorted) else to_ns(self._as_of)
+        now = to_ns(self._as_of)
+        system = src.table_roles().get(series_id) == "system_knowledge"
+        if system:
+            self._disclose(f"{source}:{series_id}")
+            limit = int(index.known_sorted[-1]) if len(index.known_sorted) else now
         else:
-            limit = to_ns(self._as_of)
-        return index.first_known(limit, None if ents is None else list(ents), start, end)
+            limit = now
+        out = index.first_known(limit, None if ents is None else list(ents), start, end)
+        none = np.iinfo("int64").max
+        arr = out.to_numpy(dtype=np.int64)
+        if system and arr.size:
+            arr = np.where(arr == none, none, np.minimum(arr, now))
+            out = pd.DataFrame(arr, index=out.index, columns=out.columns)
+        filled = arr != none
+        top = pd.Timestamp(int(arr[filled].max()), tz="UTC").to_pydatetime() if filled.any() else None
+        self._push(AccessRecord("panel_first_known", args, int(filled.sum()), top))
+        return out
 
     def events(self, source: str, event_type: str) -> list[Event]:
         """Events of one type with ``event_known_at(e) <= as_of``, in source order.
