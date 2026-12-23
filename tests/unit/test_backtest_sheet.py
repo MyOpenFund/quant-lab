@@ -402,6 +402,7 @@ def test_new_evaluation_defaults():
     ev = parse_sheet(sheet_dict()).evaluation
     assert (ev.on_bankrupt, ev.ruin_level) == ("stop", 0.0)
     assert ev.equal_weight.exposure == "realised_mean" and ev.equal_weight.cash_below == 0.05
+    assert ev.equal_weight.realised == "equity_weighted"
     assert (ev.net_leg.against, ev.net_leg.exposure_threshold) == ("equal_weight", 0.2)
     ts = ev.nulls.time_shift
     assert (ts.min_independent, ts.margin_sessions, ts.max_offsets) == (20, 20, 500)
@@ -510,6 +511,7 @@ def test_evaluation_only_edits_keep_the_variant_hash(patch):
         {"lookahead_check": "off"},
         {"benchmark": {"instrument": "stock", "entity": "SPX"}},
         {"equal_weight": {"cash_below": 0.1}},  # the matched book of the net leg can be cash
+        {"equal_weight": {"realised": "mean_of_ratios"}},  # the matched book's exposure
     ],
 )
 def test_edits_that_change_a_test_change_the_variant_hash(patch):

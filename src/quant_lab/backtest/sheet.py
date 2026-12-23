@@ -655,6 +655,12 @@ class EqualWeightSpec(_Strict):
         default=0.05, ge=0.0, description="An absolute exposure below this holds the baseline at cash (no "
         "portfolio is built).",
     )  # fmt: skip
+    realised: Literal["equity_weighted", "mean_of_ratios"] = Field(
+        default="equity_weighted",
+        description="How the realised net exposure is measured over the live sessions: equity_weighted (the sum "
+        "of net exposure over the sum of booking equity) or mean_of_ratios (the mean of the per-session ratios, "
+        "fragile when the equity collapses).",
+    )
 
 
 class NetLegSpec(_Strict):

@@ -335,10 +335,13 @@ written against the development tree:
   offsets than `max_offsets` are thinned evenly, both ends kept (`time_shift_offsets_thinned`), so a long daily run's
   p has another denominator; a parameter off its default is disclosed (`time_shift_parameters_changed`).
   `time_shift_plan(sheet)` gives the reach before a run (`ShiftPlan`). `shift_offsets` returns a list.
-- The equal-weight baseline is held at the strategy's realised mean net exposure by default
+- `evaluation.equal_weight.realised` (`equity_weighted` by default, `mean_of_ratios`) changes every sheet hash once
+  more (a defaulted field); it enters the variant hash (it moves the net leg's matched book).
+- The equal-weight baseline is held at the strategy's realised net exposure by default
   (`evaluation.equal_weight.exposure`: `realised_mean`, `declared` or a number), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and
-  `equal_weight_levered` is gone. `BaselineResult` gains `exposure`; `Evaluation` gains `exposure`.
+  `equal_weight_levered` is gone. `BaselineResult` gains `exposure` and `bankrupt`; `Evaluation` gains
+  `exposure`. Baselines are measured up to the strategy's bankruptcy session under `stop`.
 - Every null leg (relabelling, time shift, random text) now compares on gross returns for a strategy-return
   quantity (`nulls.NULL_COMPARED_ON`), the net p beside it. `NullReport` gains `compared_on`, `observed_net` and
   `p_net`; `observed_gross` and `p_gross` are gone (they are `observed` and `p` now), so `nulls.*.p` and

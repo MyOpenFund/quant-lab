@@ -759,7 +759,7 @@ class NullReport:
     each draw's ``statistic``), reported beside it for a strategy-return quantity, ``None`` for ``signal_link``.
     ``reruns`` says
     whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``.
-    ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
+    ``details`` holds the time shift's ``min_independent`` (the sheet's, read by the decision) and its mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
     ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets).
 
     On net returns the p of a rerun quantity carries the null's own turnover: the null's reassignments usually add

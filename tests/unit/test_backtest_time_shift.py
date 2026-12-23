@@ -644,3 +644,22 @@ def test_module_defaults_are_the_sheet_defaults():
 
     d = TimeShiftSpec()
     assert (d.min_independent, d.margin_sessions) == (TIME_SHIFT_MIN_INDEPENDENT, TIME_SHIFT_MARGIN_SESSIONS)
+
+
+@pytest.mark.parametrize(
+    ("need", "status", "reasons"),
+    [(30, "done", []), (31, "not_enough_data", ["independent_shifts_below_min"])],
+)
+def test_min_independent_end_to_end_through_the_decision(need, status, reasons):
+    """60 monthly decisions with a gap of 2: 30 independent shifts, enough for min_independent 30, one short
+    of 31; the decision names it against the leg's own parameter."""
+    import importlib
+
+    ev = importlib.import_module("quant_lab.backtest.evaluate")
+    w = one_entity_world(5, seed=7, evaluation={"nulls": {"time_shift": {"min_independent": need}}})
+    real = w.real()
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
+    assert rep.status == status and rep.n_independent == 30 and rep.details["min_independent"] == need
+    reg = registered_inference(w.sheet, real, real.statistic)
+    d = ev._decision(reg, "sidak", 0.001, None, ev.NullsBlock(rep, None))
+    assert [x for x in d["not_enough_data"] if x != "null_p_floor_above_level"] == reasons

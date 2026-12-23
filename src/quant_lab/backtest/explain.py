@@ -712,6 +712,8 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         f"The equal-weight baseline{ew_whole} is held at "
         + (f"a net exposure of {fmt_number(x)}" if isinstance(x, float) else f"the {x.replace('_', ' ')} net exposure")
         + ew("exposure")
+        + f", the realised one measured {ev.equal_weight.realised.replace('_', ' ')}"
+        + ew("realised")
         + f", at cash below an absolute exposure of {fmt_number(ev.equal_weight.cash_below)}"
         + ew("cash_below")
         + "."

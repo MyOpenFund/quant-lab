@@ -9,6 +9,7 @@ import math
 from datetime import date
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from backtest_world import World
@@ -703,23 +704,82 @@ def _baseline(e, name):
     return next(b for b in e.baselines if b.name == name)
 
 
-def test_realised_mean_drives_the_baseline(world, cat):
+def _equity_weighted(eq) -> float:
+    live = np.isfinite(eq["booking"]) & (eq["booking"] > 0)
+    return float(eq["net_exposure"][live].sum() / eq["booking"][live].sum())
+
+
+def test_realised_exposure_drives_the_baseline(world, cat):
     sh = _timing(world)
     real = run_backtest(sh, cat)
     e = evaluate(sh, cat, real)
     b = _baseline(e, "equal_weight")
     x = e.exposure
-    assert x["declared"] == 0.0 and x["source"] == "realised_mean"
-    assert x["realised_mean"] == pytest.approx(evaluate_mod._run_metrics(real)["net_exposure"], abs=1e-15)
-    assert abs(x["realised_mean"]) >= 0.05  # the world realises a net exposure above cash_below
-    assert b.exposure == x["realised_mean"] == x["equal_weight"] and b.sheet_hash is not None
+    assert (x["declared"], x["source"], x["realised_method"], x["clamped"]) == (0.0, "realised", "equity_weighted",
+                                                                                False)  # fmt: skip
+    assert x["realised"] == pytest.approx(_equity_weighted(real.equity), rel=1e-12)
+    assert 0.2 < x["realised"] < 0.3  # long half the book when the momentum is positive, short half otherwise
+    assert b.exposure == x["realised"] == x["equal_weight"] and b.sheet_hash is not None
     assert b.metrics["net_exposure"] == pytest.approx(b.exposure, rel=0.05)
-    nets = [sum(real.targets[dl["decision"]].weights.values()) for dl in real.decision_lines
-            if dl["decision"] in real.targets]  # fmt: skip
-    assert (
-        x["sd_decision"] == pytest.approx(float(np.std(nets, ddof=1)), rel=1e-12) and x["sd_decision"] > 0.1
-    )
+    assert "ex-post exposure-matched, not an investable benchmark" in b.note
     assert e.to_dict()["exposure"] == json.loads(json.dumps(x))
+
+
+def test_mean_of_ratios_is_kept_as_an_option(world, cat):
+    sh = _timing(world, ew={"realised": "mean_of_ratios"})
+    real = run_backtest(sh, cat)
+    x = evaluate_mod.exposure_of(sh, real)
+    eq = real.equity
+    live = eq["booking"] > 0
+    assert x["realised_method"] == "mean_of_ratios"
+    assert x["realised"] == pytest.approx(
+        float((eq["net_exposure"][live] / eq["booking"][live]).mean()), rel=1e-12
+    )
+
+
+def test_an_equity_collapse_does_not_inflate_the_realised_exposure():
+    """Adversarial: a 2.4x long book loses 96 % of its equity on one session (a -40 % fall) and lives on. That
+    session's exposure over its tiny equity is about 35, so the mean of ratios reads 2.9 for a 2.4x book; the
+    equity-weighted ratio stays near the declared 2.4 and the matched book does not go bankrupt."""
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world(gross=2.4, crash=-0.40)
+    r = w.run()
+    sh = r.result_inputs["sheet"]
+    assert r.bankruptcy is None
+    eq = r.equity
+    live = eq["booking"] > 0
+    assert float((eq["net_exposure"][live] / eq["booking"][live]).max()) > 30.0
+    x = evaluate_mod.exposure_of(sh, r)
+    assert x["realised"] == pytest.approx(2.4, abs=0.05) and x["declared"] == 2.4
+    assert float((eq["net_exposure"][live] / eq["booking"][live]).mean()) > 2.8  # what mean_of_ratios reads
+
+
+def test_a_huge_realised_exposure_is_clamped_and_disclosed(monkeypatch, world, cat):
+    sh = _timing(world)
+    real = run_backtest(sh, cat)
+    monkeypatch.setattr(evaluate_mod, "_realised", lambda eq, method: 12.5)
+    x = evaluate_mod.exposure_of(sh, real)
+    assert x["realised"] == evaluate_mod.EW_EXPOSURE_MAX == x["equal_weight"] and x["clamped"]
+    e = evaluate(sh, cat, real)
+    d = {c.code: c for c in e.disclosures}["exposure_clamped"]
+    assert "12.5" in d.message and "10" in d.message
+
+
+def test_sd_decision_is_holding_time_weighted():
+    """Two decisions a week apart then one alone: the sd weighs each target's net weight by the sessions it is
+    held, and a decision without a target counts as 0."""
+    from types import SimpleNamespace
+
+    sess = [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9, 10, 11, 12)]
+    eq = pd.DataFrame({"session": sess, "booking": 1.0, "net_exposure": 0.0})
+    decisions = [SimpleNamespace(index=0, session=sess[0]), SimpleNamespace(index=1, session=sess[6]),
+                 SimpleNamespace(index=2, session=sess[8])]  # fmt: skip
+    targets = {0: SimpleNamespace(weights={"A": 1.0}), 2: SimpleNamespace(weights={"A": 0.5, "B": -0.5})}
+    sd = evaluate_mod._sd_decision(eq, decisions, targets, 3)
+    x, w = np.array([1.0, 0.0, 0.0]), np.array([6, 2, 1])  # held 6, 2 and 1 sessions
+    m = float((w * x).sum() / w.sum())
+    assert sd == pytest.approx(math.sqrt(float((w * (x - m) ** 2).sum() / w.sum())), rel=1e-12)
 
 
 def test_declared_zero_is_cash_without_a_sheet(monkeypatch, world, cat):
@@ -728,15 +788,26 @@ def test_declared_zero_is_cash_without_a_sheet(monkeypatch, world, cat):
     calls = []
     orig = evaluate_mod.run_backtest
     monkeypatch.setattr(evaluate_mod, "run_backtest", lambda *a, **k: calls.append(1) or orig(*a, **k))
-    b = _baseline(evaluate(sh, cat, real), "equal_weight")
+    e = evaluate(sh, cat, real)
+    b = _baseline(e, "equal_weight")
+    assert e.exposure["source"] == "declared"
     assert calls == [] and b.sheet_hash is None and not b.reused_prepared and b.registered is None
     assert b.exposure == 0.0 and b.note == "held at cash: net exposure 0 below cash_below 0.05"
     eq, _ = evaluate_mod.metrics_cut(real)
     assert b.metrics["net_exposure"] == 0.0 and b.metrics["sessions"] == len(eq)
     assert b.metrics["sharpe_naive"] is None and b.metrics["turnover_per_decision"] == 0.0
     c = np.asarray(eq["cash_return"], dtype=float)
-    assert b.metrics["cagr"] == pytest.approx(float(np.prod(1.0 + c)) ** (252 / len(c)) - 1.0, rel=1e-12)
+    growth = float(np.prod(1.0 + c))
+    assert b.metrics["cagr"] == pytest.approx(growth ** (252 / len(c)) - 1.0, rel=1e-12)
+    assert b.metrics["interest"] == pytest.approx(growth - 1.0, rel=1e-12)  # as an all-cash run books it
     assert b.to_dict()["sheet_hash"] is None and b.to_dict()["exposure"] == 0.0
+
+
+def test_declared_reads_portfolio_net(world, cat):
+    sh = _sheet(world, NAMES[:4], portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}, "net": 0.3},
+                evaluation={"baselines": ["equal_weight"], "equal_weight": {"exposure": "declared"}})  # fmt: skip
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.exposure["declared"] == 0.3 and _baseline(e, "equal_weight").exposure == 0.3
 
 
 def test_cash_below_is_read(world, cat):
@@ -761,35 +832,76 @@ def test_negative_exposure_is_short_only(s):  # a short-only equal-weight book a
 
 def test_negative_exposure_books_short(world, cat):
     sh = _timing(world, names=NAMES[:4], ew={"exposure": -0.5})
-    b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
-    assert b.exposure == -0.5 and b.metrics["net_exposure"] == pytest.approx(-0.5, rel=0.05)
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert e.exposure["source"] == "number" and b.exposure == -0.5
+    assert b.metrics["net_exposure"] == pytest.approx(-0.5, rel=0.05)
     assert b.metrics["gross_exposure"] == pytest.approx(0.5, rel=0.05)
 
 
-def test_long_only_realises_its_drift(world, cat):  # long-only timing declares 1, realises the share of longs
+@pytest.mark.parametrize(
+    ("nu", "financing", "borrow"), [(1.5, True, False), (-0.5, False, True), (1.0, False, False)]
+)
+def test_the_matched_book_pays_what_its_exposure_costs(world, cat, nu, financing, borrow):
+    """Financing 100 bp over the cash rate, borrow 200 bp over a year: a 1.5x long book finances its extra half
+    (about 0.5 %), a short-only book at 0.5 pays borrow (about 1 %), a 1x long book neither (units sized at the
+    decision and filled at the next close leave a cash balance of a rounding: below 1e-5)."""
+    sh = _sheet(world, NAMES[:4], portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                cash={"financing_spread_bp": 100.0, "short_borrow_bp": 200.0})  # fmt: skip
+    real = run_backtest(sh, cat)
+    m = run_baseline(sh, cat, real, "equal_weight", exposure=nu).metrics
+    assert (m["financing"] > 1e-3) is financing and (m["borrow"] > 1e-3) is borrow
+    assert all(
+        0.0 <= m[k] < (0.02 if on else 1e-5) for k, on in (("financing", financing), ("borrow", borrow))
+    )
+
+
+def test_long_only_realises_its_drift(
+    world, cat
+):  # long-only timing declares 1, realises the share held long
     sh = _timing(world, long_only=True)
-    e = evaluate(sh, cat, run_backtest(sh, cat))
-    assert e.exposure["declared"] == 1.0 and 0.05 < e.exposure["realised_mean"] < 0.9
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    held = float(np.mean([bool(real.targets[d].weights) for d in real.targets]))
+    assert e.exposure["declared"] == 1.0 and e.exposure["realised"] == pytest.approx(held, abs=0.03)
 
 
 def test_number_exposure_is_used_as_given(world, cat):
     sh = _timing(world, names=NAMES[:4], ew={"exposure": 1.5})
     e = evaluate(sh, cat, run_backtest(sh, cat))
     b = _baseline(e, "equal_weight")
-    assert b.exposure == 1.5 == e.exposure["equal_weight"] and e.exposure["source"] == 1.5
+    assert b.exposure == 1.5 == e.exposure["equal_weight"] and e.exposure["source"] == "number"
     assert b.metrics["net_exposure"] == pytest.approx(1.5, rel=0.05)
+    assert "not an investable benchmark" not in (b.note or "")  # a number is not matched ex post
 
 
-def test_realised_exposure_stops_at_the_bankruptcy():
+def test_built_baselines_stop_at_the_strategy_bankruptcy():
+    """A 3x book bankrupt at session 30 of 60: the equal-weight book at 1x lives on, and is measured on the
+    strategy's 31 sessions only (metrics and registered quantity)."""
     from backtest_world import levered_crash_world
 
     w = levered_crash_world()
     r = w.run()
-    x = evaluate_mod.exposure_of(r.result_inputs["sheet"], r)
-    eq, _ = evaluate_mod.metrics_cut(r)
-    live = eq["booking"] > 0
-    assert x["realised_mean"] == pytest.approx(float((eq["net_exposure"][live] / eq["booking"][live]).mean()))
-    assert len(eq) == 31
+    sh = r.result_inputs["sheet"]
+    b = run_baseline(sh, w.catalog(), r, "equal_weight", exposure=1.0)
+    assert r.bankruptcy.row == 30 and b.bankrupt is None
+    assert b.metrics["sessions"] == 31 and b.registered.n <= 31
+
+
+def test_a_bankrupt_baseline_is_noted_and_disclosed():
+    """The matched book at 3x (the number given) goes bankrupt as the strategy does under continue."""
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world(on_bankrupt="continue")
+    sh0 = w.strategy_sheet()
+    d = sh0.model_dump(mode="json", by_alias=True, exclude_none=True)
+    d["evaluation"].update(baselines=["equal_weight"], equal_weight={"exposure": 3.0})
+    sh = parse_sheet(d)
+    cat = w.catalog()
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert b.bankrupt == w.sessions[30].isoformat() and "went bankrupt" in b.note
+    assert "baseline_bankrupt" in {c.code for c in e.disclosures}
 
 
 def test_coverage_below_one_and_a_singleton_class():
@@ -810,10 +922,13 @@ def test_coverage_below_one_and_a_singleton_class():
     sh = _sheet(w, names + ("SPX",), portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
                 evaluation={"baselines": ["equal_weight"], "equal_weight": {"cash_below": 0.0}})  # fmt: skip
     cat = w.catalog()
-    e = evaluate(sh, cat, run_backtest(sh, cat))
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
     b = _baseline(e, "equal_weight")
-    assert math.isfinite(e.exposure["realised_mean"]) and math.isfinite(e.exposure["sd_decision"])
-    assert b.exposure == e.exposure["realised_mean"] and b.metrics["sessions"] > 0
+    assert e.exposure["realised"] == pytest.approx(_equity_weighted(real.equity), rel=1e-12)
+    assert -1.0 < e.exposure["realised"] < 1.0 and math.isfinite(e.exposure["sd_decision"])
+    assert b.exposure == e.exposure["realised"] and b.metrics["sessions"] == len(real.equity)
+    assert b.metrics["net_exposure"] == pytest.approx(b.exposure, abs=0.05)
 
 
 def test_ledger_check_is_on_the_prefix(world, cat):

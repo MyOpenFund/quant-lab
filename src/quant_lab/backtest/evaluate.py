@@ -56,7 +56,7 @@ import math
 import os
 import statistics
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -68,6 +68,8 @@ from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
 from quant_lab.backtest.inference import (
     INFERENCE_MIN_N,
     RegisteredInference,
+    _calendar,
+    bankruptcy_cut,
     benchmark_risk,
     benchmark_run,
     metrics_cut,
@@ -99,6 +101,7 @@ from quant_lab.backtest.search import (
     search_counts,
 )
 from quant_lab.backtest.sheet import (
+    EW_EXPOSURE_MAX,
     EncoderFreeBaseline,
     HypothesisSpec,
     ModelRef,
@@ -130,7 +133,11 @@ __all__ = [
     "NullsBlock",
     "SearchBlock",
     "baseline_sheet",
+    "cash_metrics",
+    "declared_exposure",
+    "equal_weight_exposure",
     "evaluate",
+    "exposure_of",
     "required_baselines",
     "run_baseline",
 ]
@@ -176,7 +183,9 @@ class BaselineResult:
     (``performance_metrics``), the registered quantity measured on it (``None`` when it cannot be, ``note``
     says why), its sheet hash (``None`` for an equal-weight baseline held at cash: no sheet is built) and whether
     it was booked through the real run's ``PreparedRun``; ``exposure`` the net exposure the equal-weight baseline
-    is held at (``None`` for the other baselines)."""
+    is held at (``None`` for the other baselines); ``bankrupt`` the ISO date of the baseline's own bankruptcy
+    session (``None`` when it never reached zero equity). A built baseline is measured on the strategy's sessions:
+    up to the strategy's bankruptcy session under ``on_bankrupt: stop``."""
 
     name: str
     metrics: dict[str, float | None]
@@ -185,11 +194,13 @@ class BaselineResult:
     reused_prepared: bool
     note: str | None = None
     exposure: float | None = None
+    bankrupt: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe({
             "name": self.name, "metrics": dict(self.metrics), "sheet_hash": self.sheet_hash,
             "reused_prepared": self.reused_prepared, "note": self.note, "exposure": self.exposure,
+            "bankrupt": self.bankrupt,
             "registered": None if self.registered is None else self.registered.to_dict(),
         })  # fmt: skip
 
@@ -269,11 +280,28 @@ def baseline_sheet(sheet: StrategySheet, which: str, exposure: float | None = No
     raise QuantLabError("bad_option", f"no baseline sheet {which!r}: one of {BASELINES[:2]}")
 
 
-def _run_metrics(res: BacktestResult) -> dict[str, float | None]:
+def _cut_at(res: BacktestResult, until) -> tuple[pd.DataFrame, int]:
+    """``metrics_cut(res)``, cut further at the session ``until`` (another run's bankruptcy session): its rows up
+    to and including ``until``, its decisions strictly before that session's close."""
+    eq, n = metrics_cut(res)
+    if until is None:
+        return eq, n
+    close = _calendar(res, None).close_utc(until)
+    return eq[eq["session"] <= until], min(n, sum(1 for d in res.decisions if d.at < close))
+
+
+def _strategy_cut(real: BacktestResult):
+    """The session a baseline of ``real`` is measured up to: ``real``'s bankruptcy session under
+    ``on_bankrupt: stop``, else ``None``."""
+    return real.bankruptcy.session if bankruptcy_cut(real) is not None else None
+
+
+def _run_metrics(res: BacktestResult, until=None) -> dict[str, float | None]:
     """``performance_metrics`` as the result computes it: the journal's turnover (``sum |target - held|`` per
     decision) and the intervals' cash legs, without building the journal; up to the bankruptcy session under
-    ``on_bankrupt: stop`` (``inference.metrics_cut``: the sessions, the decisions and the intervals)."""
-    eq, n_decisions = metrics_cut(res)
+    ``on_bankrupt: stop`` (``inference.metrics_cut``: the sessions, the decisions and the intervals), and up to
+    the session ``until`` when given (``_cut_at``)."""
+    eq, n_decisions = _cut_at(res, until)
     turnover = []
     for dl in res.decision_lines[:n_decisions]:
         tg = res.targets.get(dl["decision"])
@@ -299,43 +327,87 @@ def declared_exposure(sheet: StrategySheet) -> float:
     return 0.0 if has_short_leg(p) else float(p.gross)
 
 
+def _exposure_cut(real: BacktestResult) -> tuple[pd.DataFrame, int]:
+    """The rows and decisions the realised exposure reads: up to the bankruptcy session in either
+    ``on_bankrupt`` mode (after it, exposure over a negative equity means nothing), the decisions strictly before
+    its close; every row and decision without a bankruptcy."""
+    bk = getattr(real, "bankruptcy", None)
+    if bk is None:
+        return real.equity, len(real.decisions)
+    close = _calendar(real, None).close_utc(bk.session)
+    return real.equity.iloc[: bk.row + 1], sum(1 for d in real.decisions if d.at < close)
+
+
+def _realised(eq: pd.DataFrame, method: str) -> float | None:
+    """The realised net exposure of the rows ``eq`` over their live sessions (booking equity above 0):
+    ``equity_weighted``, the sum of net exposure over the sum of booking equity, or ``mean_of_ratios``, the mean of
+    the per-session ratios (the result's ``metrics.net_exposure``); ``None`` without a live session."""
+    b = np.asarray(eq["booking"], dtype=float)
+    x = np.asarray(eq["net_exposure"], dtype=float)
+    live = np.isfinite(b) & (b > 0) & np.isfinite(x)
+    if not live.any():
+        return None
+    if method == "mean_of_ratios":
+        return float(np.mean(x[live] / b[live]))
+    return float(x[live].sum() / b[live].sum())
+
+
+def _sd_decision(eq: pd.DataFrame, decisions, targets, n: int) -> float | None:
+    """The standard deviation of the targets' net weights over the first ``n`` decisions, each weighted by the
+    sessions of ``eq`` it is held (from its session to the next decision's, the last to the end of ``eq``); a
+    decision without a target counts as 0. ``None`` with fewer than two decisions held a session."""
+    sess = list(eq["session"])
+    if n < 1 or not sess:
+        return None
+    marks = [d.session for d in decisions[:n]]
+    pos = np.searchsorted(np.array(sess, dtype=object), np.array(marks, dtype=object), side="left")
+    ends = np.append(pos[1:], len(sess))
+    w = np.maximum(ends - pos, 0).astype(float)
+    x = np.array([float(sum(t.weights.values())) if (t := targets.get(d.index)) is not None else 0.0
+                  for d in decisions[:n]])  # fmt: skip
+    if int((w > 0).sum()) < 2:
+        return None
+    m = float((w * x).sum() / w.sum())
+    return float(math.sqrt(float((w * (x - m) ** 2).sum() / w.sum())))
+
+
 def exposure_of(sheet: StrategySheet, real: BacktestResult) -> dict[str, Any]:
-    """The run's net exposure: ``realised_mean`` (the result's ``metrics.net_exposure``: the mean over sessions of
-    the net exposure over the booking equity, sessions at or below zero booking left out, up to the bankruptcy
-    session under ``on_bankrupt: stop``; ``None`` without a live session), ``declared`` (``declared_exposure``),
-    ``sd_decision`` (the standard deviation of the targets' net weights over the decisions with a target, the same
-    decisions; ``None`` below two), ``source`` (``evaluation.equal_weight.exposure``) and ``equal_weight`` (the net
-    exposure the equal-weight baseline is held at, ``equal_weight_exposure``)."""
-    realised = _run_metrics(real)["net_exposure"]
-    _, n = metrics_cut(real)
-    nets = [float(sum(t.weights.values())) for d in real.decisions[:n]
-            if (t := real.targets.get(d.index)) is not None]  # fmt: skip
-    sd = float(np.std(nets, ddof=1)) if len(nets) >= 2 else None
+    """The run's net exposure, on the rows up to its bankruptcy session in either ``on_bankrupt`` mode:
+    ``realised`` (by ``evaluation.equal_weight.realised``, ``realised_method``: ``equity_weighted``, the sum of net
+    exposure over the sum of booking equity over the live sessions, or ``mean_of_ratios``; clamped to
+    ``EW_EXPOSURE_MAX`` in absolute value, ``clamped`` then true, with ``realised_raw`` the value before; 0 without a
+    live session), ``declared`` (``declared_exposure``), ``sd_decision`` (``_sd_decision``: holding-time weighted
+    over the decisions before the bankruptcy close, a decision without a target counting as 0), ``source``
+    (``realised``, ``declared`` or ``number``, from ``evaluation.equal_weight.exposure``) and ``equal_weight`` (the net
+    exposure the equal-weight baseline is held at)."""
+    ew = sheet.evaluation.equal_weight
+    eq, n = _exposure_cut(real)
+    raw = _realised(eq, ew.realised)
+    realised = 0.0 if raw is None else max(-EW_EXPOSURE_MAX, min(EW_EXPOSURE_MAX, raw))
     declared = declared_exposure(sheet)
-    source = sheet.evaluation.equal_weight.exposure
+    if ew.exposure == "realised_mean":
+        source, used = "realised", realised
+    elif ew.exposure == "declared":
+        source, used = "declared", declared
+    else:
+        source, used = "number", float(ew.exposure)
     return json_safe({
-        "realised_mean": realised, "declared": declared, "sd_decision": sd, "source": source,
-        "equal_weight": _ew_exposure(source, realised, declared),
+        "realised": realised, "realised_method": ew.realised, "realised_raw": raw,
+        "clamped": raw is not None and realised != raw, "declared": declared,
+        "sd_decision": _sd_decision(eq, real.decisions, real.targets, n), "source": source, "equal_weight": used,
     })  # fmt: skip
-
-
-def _ew_exposure(source, realised: float | None, declared: float) -> float:
-    if source == "realised_mean":
-        return 0.0 if realised is None else float(realised)  # no live session: the baseline is cash
-    if source == "declared":
-        return float(declared)
-    return float(source)
 
 
 def equal_weight_exposure(sheet: StrategySheet, real: BacktestResult) -> float:
     """The net exposure the equal-weight baseline is held at, by ``evaluation.equal_weight.exposure``: the run's
-    ``realised_mean`` (0 without a live session), the ``declared`` one, or the number given."""
+    realised one (``exposure_of``; 0 without a live session), the ``declared`` one, or the number given."""
     return float(exposure_of(sheet, real)["equal_weight"])
 
 
 def cash_metrics(real: BacktestResult) -> dict[str, float | None]:
     """``performance_metrics`` of a book held at cash on the run's sessions (``metrics_cut``): each session earns
-    the run's cash return, no exposure, no trade, no cash leg."""
+    the run's cash return, no exposure, no trade; its cash legs book that return as interest, as an all-cash run
+    does."""
     eq, n = metrics_cut(real)
     c = np.asarray(eq["cash_return"], dtype=float)
     initial = float(real.result_inputs["initial_equity"])
@@ -343,7 +415,10 @@ def cash_metrics(real: BacktestResult) -> dict[str, float | None]:
     frame = pd.DataFrame({"session": list(eq["session"]), "booking": level, "attribution": level,
                           "attribution_return": c, "cash_return": c, "gross_exposure": 0.0,
                           "net_exposure": 0.0})  # fmt: skip
-    return performance_metrics(frame, initial_equity=initial, turnover=[0.0] * n, cash_legs={})
+    interest = float(level[-1] - initial) if len(level) else 0.0
+    return performance_metrics(
+        frame, initial_equity=initial, turnover=[0.0] * n, cash_legs={"interest": interest}
+    )
 
 
 def _names_benchmark(sheet: StrategySheet) -> bool:
@@ -384,6 +459,7 @@ def run_baseline(
     *,
     benchmark: BacktestResult | None = None,
     exposure: float | None = None,
+    source: str | None = None,
 ) -> BaselineResult:
     """The ``which`` baseline (``BASELINES``) of ``real``, a complete run of ``sheet``. ``equal_weight`` and
     ``encoder_free`` run ``baseline_sheet`` through ``real.prepared`` as internal runs (``ledger=False``,
@@ -391,7 +467,9 @@ def run_baseline(
     it (with the real run's benchmark run). ``benchmark`` is the benchmark run (``real.benchmark``, else
     ``inference.benchmark_run``), measured by its own excess return in the hypothesis' direction [OURS: the
     benchmark's alpha and active return on itself are zero by construction]. The ``equal_weight`` baseline is
-    held at ``exposure`` (default ``equal_weight_exposure``); below ``evaluation.equal_weight.cash_below`` in
+    held at ``exposure`` (default ``equal_weight_exposure``; ``source``, ``realised``, ``declared`` or
+    ``number`` (the default with an ``exposure``), says where it comes from: a realised one is noted ex-post
+    exposure-matched, not an investable benchmark); below ``evaluation.equal_weight.cash_below`` in
     absolute value it is held at cash (``cash_metrics``, no sheet built, no registered quantity, ``note`` says
     so). Refused: ``[baseline_missing]``
     (``encoder_free`` not declared, ``benchmark`` not named), ``[bad_option]``. ``benchmark`` passes the
@@ -410,11 +488,17 @@ def run_baseline(
             threshold=float(h.threshold) if h is not None and h.quantity != "signal_link" else 0.0,
         )
         bsheet = bench.result_inputs["sheet"].model_copy(update={"hypothesis": own})
-        reg, note = _try_registered(bsheet, bench, None)
-        return BaselineResult("benchmark", _run_metrics(bench), reg, bench.sheet_hash, False, note)
+        until = _strategy_cut(real)
+        reg, note = _try_registered(bsheet, bench, None, until)
+        return BaselineResult("benchmark", _run_metrics(bench, until), reg, bench.sheet_hash, False, note,
+                              None, _bankrupt_on(bench))  # fmt: skip
     x = None
     if which == "equal_weight":
-        x = float(exposure) if exposure is not None else equal_weight_exposure(sheet, real)
+        if exposure is None:
+            info = exposure_of(sheet, real)
+            x, src = float(info["equal_weight"]), info["source"]
+        else:
+            x, src = float(exposure), source or "number"
         below = float(sheet.evaluation.equal_weight.cash_below)
         if (
             not math.isfinite(x) or abs(x) < below or x == 0.0
@@ -429,13 +513,44 @@ def run_baseline(
         options=RunOptions(prepared=real.prepared, ledger=False, lookahead=False, statistic=False),
     )
     bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
-    reg, note = _try_registered(bs, res, bench)
-    return BaselineResult(which, _run_metrics(res), reg, sheet_hash(bs), True, note, x)
+    until = _strategy_cut(real)
+    reg, why = _try_registered(bs, res, bench, until)
+    notes = []
+    if which == "equal_weight":
+        held = f"held at net exposure {x:.4g}"
+        if src == "realised":
+            held += " (the strategy's realised one): ex-post exposure-matched, not an investable benchmark"
+        notes.append(held)
+    bankrupt = _bankrupt_on(res)
+    if bankrupt is not None:
+        notes.append(f"the baseline went bankrupt on {bankrupt}")
+    if why is not None:
+        notes.append(why)
+    return BaselineResult(which, _run_metrics(res, until), reg, sheet_hash(bs), True,
+                          "; ".join(notes) if notes else None, x, bankrupt)  # fmt: skip
 
 
-def _try_registered(sheet, res, bench) -> tuple[RegisteredInference | None, str | None]:
+def _bankrupt_on(res: BacktestResult) -> str | None:
+    bk = getattr(res, "bankruptcy", None)
+    return None if bk is None else bk.session.isoformat()
+
+
+def _try_registered(sheet, res, bench, until=None) -> tuple[RegisteredInference | None, str | None]:
+    """The registered quantity of ``sheet`` on ``res`` (a baseline's run), its series cut at the session
+    ``until`` when given (the strategy's bankruptcy session: observations dated after its close leave,
+    ``dropped["after_strategy_bankruptcy"]``); ``None`` and why when it cannot be measured."""
     try:
-        return _registered(sheet, res, bench), None
+        if until is None:
+            return _registered(sheet, res, bench), None
+        series = statistic_series(sheet, res, benchmark=bench)
+        close = _calendar(res, None).close_utc(until)
+        keep = [i for i, d in enumerate(series.dates) if d <= close]
+        out = len(series.dates) - len(keep)
+        if out:
+            series = replace(series, dates=tuple(series.dates[i] for i in keep),
+                             values=np.asarray(series.values, dtype=float)[keep],
+                             dropped={**series.dropped, "after_strategy_bankruptcy": out})  # fmt: skip
+        return registered_inference(sheet, res, series, benchmark=bench), None
     except QuantLabError as e:
         from quant_lab.backtest.jobs import scrub_paths
 
@@ -925,11 +1040,19 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
             warnings.append(missing)
             disclosures.append(missing)
     exposure = exposure_of(sheet, real)
+    if exposure["clamped"]:
+        disclosures.append(Disclosure("exposure_clamped", f"the realised net exposure {exposure['realised_raw']:.4g} "
+                                      f"is beyond +-{EW_EXPOSURE_MAX:g}: the equal-weight baseline is held at "
+                                      f"{exposure['realised']:g}"))  # fmt: skip
     baselines = []
     phase("baselines", 0, len(names))
     for i, name in enumerate(names):
         x = exposure["equal_weight"] if name == "equal_weight" else None
-        baselines.append(run_baseline(sheet, catalog, real, name, benchmark=bench, exposure=x))
+        b = run_baseline(sheet, catalog, real, name, benchmark=bench, exposure=x, source=exposure["source"])
+        baselines.append(b)
+        if b.bankrupt is not None:
+            disclosures.append(Disclosure("baseline_bankrupt", f"the {name} baseline went bankrupt on {b.bankrupt}: "
+                                          "its figures stop there"))  # fmt: skip
         phase("baselines", i + 1, len(names))
     # 4. the main null, then the random text
     ns = sheet.evaluation.nulls

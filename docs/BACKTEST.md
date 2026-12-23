@@ -1074,17 +1074,25 @@ The order is fixed:
 3. **Baselines**: those `evaluation.baselines` declares, in order, then the benchmark when the sheet names one.
    `equal_weight` is the sheet with the `constant` model of value sign(ν) and `{score: {}, long_only: ν > 0, gross:
    |ν|, net: ν}`, ν the net exposure of `evaluation.equal_weight.exposure`: `realised_mean` (the default, the run's
-   realised mean net exposure, the result's `metrics.net_exposure`: the mean over sessions of the net exposure
-   over the booking equity, sessions at or below zero booking left out, up to the bankruptcy session under
-   `on_bankrupt: stop`), `declared` (the constructor's net: `portfolio.net`, else the gross for a rule without a
+   realised net exposure, measured by `evaluation.equal_weight.realised` over the live sessions (booking equity
+   above 0) up to the bankruptcy session in either `on_bankrupt` mode: `equity_weighted` (the default [OURS]: the
+   sum of net exposure over the sum of booking equity) or `mean_of_ratios` (the mean of the per-session ratios, the
+   result's `metrics.net_exposure`; a session after the equity collapses can read 35 for a 2.4x book and pull the
+   mean to 2.9); clamped to ±`EW_EXPOSURE_MAX`, disclosed `exposure_clamped`), `declared` (the constructor's net: `portfolio.net`, else the gross for a rule without a
    short leg, else 0) or a number within ±`EW_EXPOSURE_MAX` (10). A negative ν is a short-only equal-weight book.
    Below `evaluation.equal_weight.cash_below` (0.05 [OURS]: a dollar-neutral book realises a few percent of drift
    between decisions) in absolute value, the baseline is held at cash with no sheet built (`evaluate.cash_metrics`:
    the run's cash return on its sessions, no exposure, no trade; `sheet_hash` null, no registered quantity, `note`
-   "held at cash: net exposure <ν> below cash_below <c>"). `Evaluation.exposure` (`evaluate.exposure_of`) holds
-   `realised_mean`, `declared`, `sd_decision` (the standard deviation of the targets' net weights over the
-   decisions with a target, the same decisions), `source` (the sheet's setting) and `equal_weight` (the ν used);
-   the baseline's `exposure` repeats ν;
+   "held at cash: net exposure <ν> below cash_below <c>"; the interest it earns is booked as an all-cash run
+   books it). The threshold is a cliff: a ν just above `cash_below` builds a book, one just below holds cash.
+   A built baseline is measured on the strategy's sessions (metrics and registered quantity cut at the strategy's
+   bankruptcy session under `on_bankrupt: stop`); one that goes bankrupt itself says so in its `note` and
+   `bankrupt` (its date), disclosed `baseline_bankrupt`. At the realised ν it is ex-post exposure-matched, not an
+   investable benchmark (its `note` says so). `Evaluation.exposure` (`evaluate.exposure_of`) holds `realised`,
+   `realised_method`, `realised_raw` (before the clamp), `clamped`, `declared`, `sd_decision` (the standard
+   deviation of the targets' net weights, each weighted by the sessions it is held, a decision without a target
+   counting as 0, over the decisions before the bankruptcy close), `source` (`realised`, `declared` or `number`)
+   and `equal_weight` (the ν used); the baseline's `exposure` repeats ν;
    `encoder_free` replaces the model's `measure` and `measure_params`. Both keep the booking blocks, so they rerun
    through the real run's `PreparedRun` as internal runs, and the sheet's registered quantity is measured on them.
    `benchmark` is the benchmark run, measured by its own excess return (its alpha and active return on itself are
@@ -1754,7 +1762,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | N_eff of exploratory quantities | one N_eff, from the trials of the stored (excess-return) series, for every quantity of a run without a hypothesis | `evaluate.evaluate` | [OURS] |
 | ledger check in the result | the run's prefix only: chain and the prefix's series files | `evaluate._prefix_check` | [OURS] |
 | equal-weight book | `constant` model of value sign(ν), `score` rule, long only for ν > 0, gross abs(ν), net ν (short only below 0); at cash below `cash_below`, no sheet built | `evaluate.baseline_sheet`, `evaluate.run_baseline`, `evaluate.cash_metrics` | the realised exposure from the spec; the short-only book and the cash book [OURS] |
-| realised net exposure | the mean over live sessions (booking above 0) of net exposure over booking equity, cut at the bankruptcy session; with the declared net and the sd of the targets' net weights | `evaluate.exposure_of`, `evaluate.declared_exposure` | spec |
+| realised net exposure | `equity_weighted`: the sum of net exposure over the sum of booking equity over the live sessions (booking above 0), cut at the bankruptcy session in either mode; `mean_of_ratios` kept; clamped to ±10 (`exposure_clamped`); with the declared net and the holding-time weighted sd of the targets' net weights (a decision without a target 0) | `evaluation.equal_weight.realised`, `evaluate.exposure_of`, `evaluate.declared_exposure` | spec (the realised exposure); the equity weighting, the clamp and the weighting of the sd [OURS] |
+| baselines on the strategy's sessions | a built or benchmark baseline is measured up to the strategy's bankruptcy session under `stop`; a baseline bankrupt itself is noted and disclosed (`baseline_bankrupt`) | `evaluate.run_baseline` | [OURS] |
 | required baselines | `validate` warns the baselines `evaluate.required_baselines` asks for (row above) and the sheet does not declare, the benchmark aside | `validate._required_baselines` | baselines from the spec; the rule [OURS] |
 | confirmatory null draws | at least 200, null and random-text draws | `study.validate.MIN_CONFIRMATORY_NULL_DRAWS` | phase 1 |
 | `measure_score` entity match | the member's value, any scheme unless `entity_scheme` is set | `models.builtin.MeasureScoreParams` | [OURS] |
