@@ -43,6 +43,7 @@ class _PanelState:
     pos: int = 0
     values: np.ndarray = field(default_factory=lambda: np.empty((0, 0)))
     known: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype="int64"))
+    first: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype="int64"))  # first known per cell
     seen_dates: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
     seen_entities: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
 
@@ -76,6 +77,7 @@ class SeriesIndex:
             0,
             np.full((nd, ne), np.nan),
             np.full((nd, ne), np.iinfo("int64").min, dtype="int64"),
+            np.full((nd, ne), np.iinfo("int64").max, dtype="int64"),
             np.zeros(nd, dtype=bool),
             np.zeros(ne, dtype=bool),
         )
@@ -104,22 +106,7 @@ class SeriesIndex:
         end: date | None,
     ) -> tuple[pd.DataFrame, int | None]:
         """The latest-version panel at ``as_of`` and the largest ``known_at`` (ns) among its cells."""
-        st = self._state
-        p = int(np.searchsorted(self.known_sorted, as_of_ns, side="right"))
-        if p < st.pos:
-            st = self._state = self._fresh()
-        if p > st.pos:
-            idx = self.order[st.pos : p]
-            d, e = self.date_code[idx], self.ent_code[idx]
-            cell = d * max(len(self.entities), 1) + e
-            # Keep the last row per cell: rows are in known_at order, so the last is the latest version.
-            _, last_rev = np.unique(cell[::-1], return_index=True)
-            keep = idx[::-1][last_rev]
-            st.values[self.date_code[keep], self.ent_code[keep]] = self.values[keep]
-            st.known[self.date_code[keep], self.ent_code[keep]] = self.known_src[keep]
-            st.seen_dates[d] = True
-            st.seen_entities[e] = True
-            st.pos = p
+        st = self._advance(as_of_ns)
         if st.pos and int(st.known.max()) > as_of_ns:
             raise LookAheadError("panel: a cell known after as_of survived the incremental update")
         dmask = st.seen_dates.copy()
@@ -146,23 +133,44 @@ class SeriesIndex:
         )
         return out, top
 
+    def _advance(self, as_of_ns: int) -> _PanelState:
+        """The panel state at ``as_of``: the newly known rows applied (an earlier instant resets it)."""
+        st = self._state
+        p = int(np.searchsorted(self.known_sorted, as_of_ns, side="right"))
+        if p < st.pos:
+            st = self._state = self._fresh()
+        if p > st.pos:
+            idx = self.order[st.pos : p]
+            d, e = self.date_code[idx], self.ent_code[idx]
+            cell = d * max(len(self.entities), 1) + e
+            # Keep the last row per cell: rows are in known_at order, so the last is the latest version.
+            _, last_rev = np.unique(cell[::-1], return_index=True)
+            keep = idx[::-1][last_rev]
+            st.values[self.date_code[keep], self.ent_code[keep]] = self.values[keep]
+            st.known[self.date_code[keep], self.ent_code[keep]] = self.known_src[keep]
+            # ... and the first row per cell its first known instant (kept when an earlier batch set it)
+            _, first_at = np.unique(cell, return_index=True)
+            head = idx[first_at]
+            r, c = self.date_code[head], self.ent_code[head]
+            st.first[r, c] = np.minimum(st.first[r, c], self.known_src[head])
+            st.seen_dates[d] = True
+            st.seen_entities[e] = True
+            st.pos = p
+        return st
+
     def first_known(
         self, as_of_ns: int, entities: list[str] | None, start: date | None, end: date | None
     ) -> pd.DataFrame:
         """The instant (ns) each (entity, valid_date) cell was first known, among rows known at ``as_of``: index
         ``valid_date``, columns ``entity`` (the cells ``panel`` gives), ``np.iinfo("int64").max`` where a cell has
         no row. Rows in arrival order replay how a reader that saw them one by one would have met them."""
+        st = self._advance(as_of_ns)
         lo = 0 if start is None else int(np.searchsorted(self.dates, start, side="left"))
         hi = len(self.dates) if end is None else int(np.searchsorted(self.dates, end, side="right"))
         ecodes = np.arange(len(self.entities)) if entities is None else np.flatnonzero(
             np.isin(self.entities, np.asarray(list(entities), dtype=str)))  # fmt: skip
-        emap = np.full(len(self.entities), -1, dtype=np.int64)
-        emap[ecodes] = np.arange(len(ecodes))
-        rows = (self.known_src <= as_of_ns) & (self.date_code >= lo) & (self.date_code < hi)
-        rows &= emap[self.ent_code] >= 0
         none = np.iinfo("int64").max
-        grid = np.full((hi - lo, len(ecodes)), none, dtype=np.int64)
-        np.minimum.at(grid, (self.date_code[rows] - lo, emap[self.ent_code[rows]]), self.known_src[rows])
+        grid = st.first[lo:hi][:, ecodes]  # the incremental state's slice: no pass over the rows
         keep_r, keep_c = (grid != none).any(axis=1), (grid != none).any(axis=0)
         return pd.DataFrame(
             grid[np.ix_(keep_r, keep_c)],

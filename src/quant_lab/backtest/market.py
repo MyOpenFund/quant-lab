@@ -51,8 +51,20 @@ def _restarts(has: np.ndarray, reuse: int | None, first: np.ndarray | None = Non
     if reuse is None or not has.any():
         return None
     n_rows = has.shape[0]
+    rows_ = np.arange(n_rows)[:, None]
+    if first is not None:
+        # a name whose prints arrived in session order (the common case) restarts where the visible gap does: no sort
+        low = np.iinfo("int64").min
+        seen = np.maximum.accumulate(np.where(has, first, low), axis=0)
+        ordered = ((first == seen) | ~has).all(axis=0)
+        if ordered.all():
+            first = None
     if first is None:
-        first = np.where(has, np.arange(n_rows)[:, None], np.iinfo("int64").max).astype(np.int64)
+        last = np.maximum.accumulate(np.where(has, rows_, -1), axis=0)
+        prev_ = np.full_like(last, -1)
+        prev_[1:] = last[:-1]
+        out = has & (rows_ - prev_ - 1 >= reuse)
+        return out if out.any() else None
     r, c = np.nonzero(has)
     f = first[r, c]
     order = np.lexsort((r, f, c))  # by name, then arrival (first-known, then session, as the tracker sorts)
@@ -220,9 +232,9 @@ class MarketReader:
         """``idx`` x ents: the prints that restart a name (``_restarts``), decided on a grid that reaches ``reuse``
         sessions before ``idx``, so a print whose previous one lies before the window is judged as the tracker
         judged it on arrival."""
-        ext = self._sessions(len(idx) + reuse)
-        ext = [d for d in ext if d <= idx[-1]]
-        ext_idx = pd.Index(ext, dtype=object, name=idx.name)
+        ext_idx = pd.Index(
+            self._sessions(len(idx) + reuse), dtype=object, name=idx.name
+        )  # ends where idx ends
         first = self._first_known(spec, ents, ext_idx)
         if first is None:
             return None
@@ -230,8 +242,7 @@ class MarketReader:
         out = _restarts(has, reuse, first)
         if out is None:
             return None
-        rows = ext_idx.get_indexer(idx)
-        keep = out[rows[rows >= 0]]
+        keep = out[len(ext_idx) - len(idx) :]
         return keep if keep.any() else None
 
     def _first_known(self, spec, ents: list[str], idx: pd.Index) -> np.ndarray | None:

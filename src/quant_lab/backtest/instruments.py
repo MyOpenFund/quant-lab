@@ -771,8 +771,10 @@ class MarkTracker:
         ``resume_beyond_bound`` is ``new_instrument``: the id names a new instrument. The state restarts (no
         growth across the gap, the old life's prices forgotten; actions dated after ``s``, the new life's, kept);
         counted. Returns the growth the gap would have carried (``FirstMark.across``), else None."""
-        if self.reuse is None or st.mark is None or s <= st.mark:
-            return None
+        if self.reuse is None or st.mark is None or s <= st.mark or (s - st.mark).days - 1 < self.reuse:
+            return (
+                None  # fewer calendar days than the bound between them: fewer sessions too (the common case)
+            )
         if getattr(self.book.classes[st.cls], "resume_beyond_bound", "new_instrument") != "new_instrument":
             return None
         if self.book.calendar.sessions_strictly_between(st.mark, s) < self.reuse:
