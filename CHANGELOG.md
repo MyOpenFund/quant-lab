@@ -161,7 +161,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   cannot be built, an undeclared text source, and with a catalog unknown series and entities; warnings
   (`no_costs`, `nulls_off`, `baseline_missing`, `lookahead_off`, `random_text_without_text`,
   `delisting_return_favourable`, `static_never_leaves`, `members_never_leave`, `catalog_not_checked`); the
-  eight questions with their options as sheet patches; and with `confirmatory` what the gate will require.
+  questions (eleven with the evaluation's) with their options as sheet patches; and with `confirmatory` what the gate will require.
 - **Command line**: `quant-lab schema strategy` (the bare `schema` prints every schema),
   `quant-lab backtest validate SHEET [--confirmatory]` (the validation as JSON, exit 1 with `[sheet_invalid]`
   on an error, 0 with warnings and questions only), `quant-lab backtest explain SHEET [--text]` (JSON with the
@@ -349,10 +349,21 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `family`, `family_variants`, `n_eff`) and `costs.break_even_bp`. `docs/BACKTEST.md` gains "For MCP clients".
 - **Fewer silent runs.** `validate` refuses what the run refuses first (an unknown calendar, a decision after
   `period.as_of`, an unknown executor, and with a catalog the input checks and the universe rule:
-  `validate.BUILD_PATHS`); a members universe naming entities without any price discloses `never_priced` (count,
-  share, names); `backtest status` reads a `running` status whose run lock nobody holds as `failed`,
+  `validate.BUILD_PATHS`); a universe (members or static) naming entities without any price discloses
+  `never_priced` (count, share, names); `backtest status` reads a `running` status whose run lock nobody holds as `failed`,
   "interrupted" (`jobs.observed_status`); a statistic series with a hole gives the reason `series_hole`, not
-  `zero_variance`. `docs/INFERENCE.md` states what the deflated Sharpe route assumes, with its measured rates.
+  `zero_variance` (kept by the decision when a null leg ran). `docs/INFERENCE.md` states what the deflated Sharpe route
+  assumes, with its measured rates.
+- **Surface consistency.** The null's plain words (`nulls.NULL_PLAIN_TEXT`) no longer name what is compared:
+  `nulls.null_compared_text(quantity)` says it per quantity (the signal itself for `signal_link`). `explain` and
+  the `hypothesis` answer promise a long-biased book the net leg, not the deflated Sharpe ratio. The declared net
+  exposure is the one the constructor builds (`portfolio.effective_net`: a short-only book reads `-gross / 2`).
+  The `timing` question is asked only with two real choices; the zero cost tier says what is warned; `*` is
+  refused as a sheet id (`reserved_id`). The plain box's `confidence` ends with "cannot answer: <reasons>" and
+  names a bankrupt reference; `n_variants` writes "1 variant"; the annualised MDE is a percentage. The run summary's
+  `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
+  `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
+  `observed_status` re-reads a status the probe found unlocked.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

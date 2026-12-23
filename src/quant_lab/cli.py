@@ -763,7 +763,8 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
     """``dry_run_sheet`` into ``--out`` (default ``runs/dryrun/<sheet id>/`` next to the sheet) with the default
     criteria; a summary as JSON. Exit 1 (``[dryrun_suspect]``) on a suspect verdict, after ``dryrun.json`` is
     written; else 3 when the real run's decision lists degraded reasons (``[degraded_data]`` for the
-    ``not_enough_data`` reasons, ``[bankrupt]`` for a bankruptcy); else 0."""
+    ``not_enough_data`` reasons, ``[bankrupt]``, ``[reference_bankrupt]``, ``[exposure_clamped]``), 0 with
+    ``--degraded-ok``; else 0."""
     from quant_lab.backtest import load_strategy_result
 
     base = args.sheet.parent

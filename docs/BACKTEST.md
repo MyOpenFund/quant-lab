@@ -250,7 +250,7 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
   -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
   equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
-- a member with no price known yet at a decision is left out of its universe; the run discloses `never_priced`
+- a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
   with the member-decisions concerned, their share of all member-decisions and the names never priced over the
   run (the first `engine.NEVER_PRICED_SHOWN`, sorted): a members table naming entities the price store lacks.
 
@@ -1704,8 +1704,10 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
-  the hash of the run's completion entry), `search` (`ledger_variants`, `family`, `family_variants`, `n_eff`,
-  each `None` when the run is not in a ledger), `costs` (`break_even_bp`), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
+  the hash of the run's completion entry), `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole
+  ledger), `family_variants`, `n_eff`; each `None` with `recorded: false`), `costs` (`break_even_bp`,
+  `loses_before_costs`), `warnings` and `disclosures` (codes). `degraded_reasons` lists the decision's reasons:
+  the `not_enough_data` ones, then `bankrupt`, `net_leg_reference_bankrupt` and `net_leg_exposure_clamped`. `--no-lookahead` skips the
   look-ahead test (the result discloses `lookahead_not_run`); without it the sheet's
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
   (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
@@ -1728,7 +1730,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
 - `quant-lab backtest status DIR` prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
   `done`, `total`, `error`, `updated_at`) through `jobs.observed_status`: a `running` status whose run lock no
   live process holds (the run was killed) reads `state: failed`, `error` "interrupted: ..." and `written_state:
-  running` (with `fcntl`; elsewhere as written). An MCP launches `run` in the background and polls it.
+  running` (with `fcntl`; elsewhere, or when the lock file cannot be read or locked, as written). A status that is
+  no longer `running` when re-read after the probe (the run just completed) is returned as it is. An MCP launches `run` in the background and polls it.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
   with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
@@ -1772,15 +1775,19 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    (`universe.static.selected_at`), `delisting_return` (`universe.delisting.delisting_return`), `benchmark`
    (`<hypothesis or evaluation>.benchmark.entity`), `fill_time` (`schedule.time`,
    `execution.availability.cutoff_local`), `model_card` (`signal.model`), `family` (`family`), `nulls`
-   (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`). Show the `warnings`, among them
-   `time_shift_unreachable`, `time_shift_tight`, `long_biased_net_leg`, `benchmark_explains_little`,
+   (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`, asked only when both nulls can run).
+   Hold the user's `nulls` answer until step 3: the estimate needs a sheet without draws. Show the `warnings`,
+   among them `time_shift_unreachable`, `time_shift_tight`, `long_biased_net_leg`, `benchmark_explains_little`,
    `no_costs` and `nulls_off`.
 2. `backtest explain SHEET --text` for the user's approval.
 3. A first exploratory run without null draws with `--null-estimate`: the summary's `null_estimate` gives the
-   seconds a null of 200 draws (or the time shift's offsets) would take with the workers.
+   seconds a null of 200 draws (or the time shift's offsets) would take with the workers. Then write the held
+   `nulls` answer (`evaluation.nulls.draws`).
 4. `backtest run SHEET`: show `plain.*`, `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`), `net_leg`,
    `comparisons`, `costs`, `exposure`, `nulls.*.compared_on` and `p_net`, and the summary's `search`. A
-   `timing_not_tested` disclosure is the cue to ask the `timing` question after the run.
+   `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
+   of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
+   validate again and read `time_shift_unreachable` before running it.
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
@@ -1977,7 +1984,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | look-ahead cold cache | the rerun's input services (or a factory's) with `cache=None`, so its engine makes a fresh `MeasureCache` | `lookahead._fresh_inputs` | cold cache from the spec; the route [OURS] |
 | `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
 | `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
-| validate questions | the eight questions, their wording, options and consequences; open while the field is not declared | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
+| validate questions | the eleven questions, their wording, options and consequences; open while the field is not declared (`timing` also needs two real choices) | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
+| run lock retry | `run_lock` retries the exclusive lock for 0.05 s (every 0.005 s) before `[run_in_progress]`, so a status probe's instant shared lock never refuses a starting run | `jobs.LOCK_RETRY_SECONDS`, `jobs.LOCK_RETRY_STEP` | [OURS] |
+| never-priced names shown | the first 5, sorted | `engine.NEVER_PRICED_SHOWN` | [OURS] |
 | validate answers | an option and the default are patches of dotted sheet paths; `<...>` strings are placeholders | `validate.Option`, `validate.Question` | [OURS] |
 | universe that never changes | warned over a period longer than 5 years; a static entity leaves when its last print is stale against the latest one (the sheet's `stale_sessions`), a members entity when a row is 0 or below | `validate.UNIVERSE_TURNOVER_MIN_YEARS` | 5 years from the spec; the leave rules [OURS] |
 | benchmark question options | the first 5 entities of the class with a price known at `period.as_of`, sorted | `validate.BENCHMARK_CANDIDATES_MAX` | [OURS] |
