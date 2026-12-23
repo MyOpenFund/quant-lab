@@ -26,6 +26,7 @@ __all__ = [
     "TextSource",
     "VectorSource",
     "event_known_at",
+    "source_inputs",
 ]
 
 TableRole = Literal["observations", "system_knowledge"]
@@ -78,6 +79,21 @@ class Source(Protocol):
     licence: str
 
     def fingerprint(self) -> list[SnapshotInput]: ...
+
+
+InputBasis = Literal["loaded", "disk", "read"]
+INPUT_BASES = ("loaded", "disk", "read")
+
+
+def source_inputs(src: Source, basis: InputBasis) -> list[SnapshotInput]:
+    """A source's inputs on one basis: ``loaded`` is ``fingerprint()`` (the bytes read, the disk checked);
+    ``disk`` is ``disk_fingerprint()`` (the files as they stand) and ``read`` is ``read_fingerprint()`` (the bytes
+    read, unchecked) where the source offers them, else ``fingerprint()``."""
+    if basis not in INPUT_BASES:
+        raise QuantLabError("bad_option", f"basis must be one of {INPUT_BASES}, got {basis!r}")
+    method = {"loaded": None, "disk": "disk_fingerprint", "read": "read_fingerprint"}[basis]
+    get = getattr(src, method, None) if method else None
+    return get() if callable(get) else src.fingerprint()
 
 
 @runtime_checkable

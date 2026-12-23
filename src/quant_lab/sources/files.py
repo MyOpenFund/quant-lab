@@ -52,10 +52,18 @@ def _existing(path: str | Path) -> Path:
     return p
 
 
+def _disk_bytes(path: Path) -> bytes:
+    """The file's bytes now; ``[source_not_found]`` when it is gone (also when deleted while being read)."""
+    try:
+        return path.read_bytes()
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as e:
+        raise QuantLabError(
+            "source_not_found", f"no file at {path.name!r} (it was read once, it is gone now)"
+        ) from e
+
+
 def _sha256(path: Path) -> str:
-    if not path.is_file():
-        raise QuantLabError("source_not_found", f"no file at {path.name!r}")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(_disk_bytes(path)).hexdigest()
 
 
 def _read_hashed(path: Path) -> tuple[bytes, str]:
@@ -74,14 +82,14 @@ def _stat(path: Path) -> tuple[int, int] | None:
 
 
 def _check_disk(path: Path, loaded: str) -> str:
-    """``loaded`` when the disk still holds the bytes the source read, else ``[source_changed]``."""
-    now = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    """``loaded`` when the disk still holds the bytes the source read, else ``[source_changed]`` (a file gone is
+    ``[source_not_found]``)."""
+    now = _sha256(path)
     if now != loaded:
-        what = "is gone" if now is None else f"changed (sha256 {loaded[:12]} when read, {now[:12]} now)"
         raise QuantLabError(
             "source_changed",
-            f"{path.name} {what} since the source read it: the run would not be the data it fingerprints; "
-            "rebuild the catalog to read the file again",
+            f"{path.name} changed (sha256 {loaded[:12]} when read, {now[:12]} now) since the source read it: the run "
+            "would not be the data it fingerprints; rebuild the catalog to read the file again",
         )
     return loaded
 
@@ -299,6 +307,10 @@ class FileDocuments:
         """``fingerprint()`` with the files hashed as they stand on disk."""
         return self._inputs(lambda p, _: _sha256(p))
 
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hashes of the bytes read."""
+        return self._inputs(lambda _, loaded: loaded)
+
 
 def chunk_document(doc: Document) -> list[Chunk]:
     out: list[Chunk] = []
@@ -405,6 +417,10 @@ class FileSeries:
     def disk_fingerprint(self) -> list[SnapshotInput]:
         """``fingerprint()`` with the file hashed as it stands on disk."""
         return self._inputs(_sha256(self._path))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hash of the bytes read."""
+        return self._inputs(self._sha)
 
 
 class FileEvents:
@@ -525,6 +541,13 @@ class FileEvents:
         assert self._path is not None
         return self._inputs(_sha256(self._path))
 
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hashes of the bytes read."""
+        if self._docs is not None:
+            return self._docs.read_fingerprint()
+        assert self._path is not None
+        return self._inputs(self._sha)
+
 
 class FileVectors:
     """Vectors from a directory written by ``save_embedding_set`` (``vectors.npy``, ``index.parquet``,
@@ -559,11 +582,14 @@ class FileVectors:
 
     def load(self) -> EmbeddingSet:
         """The set read at construction; ``[source_changed]`` once the disk no longer holds its files. A view
-        loads the set at every read, so the check hashes a file again only when its size or modification time
-        moved since it was read."""
+        loads the set at every read, so ``load()`` checks each file's size and modification time and hashes it
+        again only when they moved (a touched file with the same bytes keeps its new size and time: hashed once);
+        ``fingerprint()`` hashes every file in full."""
         for n, st in self._stats.items():
-            if _stat(self._dir / n) != st:
+            now = _stat(self._dir / n)
+            if now != st:
                 _check_disk(self._dir / n, self._shas[n])
+                self._stats[n] = now
         return self._set
 
     def _inputs(self, sha: Any) -> list[SnapshotInput]:
@@ -578,3 +604,7 @@ class FileVectors:
     def disk_fingerprint(self) -> list[SnapshotInput]:
         """``fingerprint()`` with the files hashed as they stand on disk."""
         return self._inputs(lambda p, _: _sha256(p))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hashes of the bytes read."""
+        return self._inputs(lambda _, loaded: loaded)

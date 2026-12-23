@@ -32,6 +32,7 @@ from quant_lab.data.series import SeriesFrame
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.invariance import assert_truncation_invariant, results_equal
 from quant_lab.pit.view import PointInTimeView
+from quant_lab.sources.base import source_inputs
 from quant_lab.sources.registry import Catalog
 
 __all__ = ["check_model"]
@@ -56,6 +57,12 @@ class _RandomPrices:
 
     def fingerprint(self):
         return self._inner.fingerprint()
+
+    def disk_fingerprint(self):
+        return source_inputs(self._inner, "disk")
+
+    def read_fingerprint(self):
+        return source_inputs(self._inner, "read")
 
     def series(self, series_id: str) -> SeriesFrame:
         frame = self._inner.series(series_id)

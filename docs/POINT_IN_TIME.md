@@ -148,12 +148,15 @@ registration commit. The dates are recorded in the result and printed in the rep
 
 `create_snapshot(catalog, dir)` writes a manifest of every input the catalog reads: its name (source name
 and file name, never a path), sha256, row count and latest known-at. Its id is the hash of those inputs,
-so the same data gives the same id. An input also carries the roles of its source's tables other than
+so the same data gives the same id: the same bytes under the same names (a file saved with CRLF line ends has
+another id than its LF copy). An input also carries the roles of its source's tables other than
 `observations` (`roles`, from the source's `table_roles()`, written only when there are some): a catalog that reads a
 table as system knowledge has another id than one that reads it on the clock, and a catalog without such a table
-keeps the id it had before roles were recorded. File sources read each file once, hash those bytes and parse them,
-so the fingerprint names the data served; `fingerprint()` refuses with `[source_changed]` a file the disk no longer
+keeps the id it had before roles were recorded. File sources read each file once, hash those bytes and parse them
+(peak memory at load holds the bytes and the parsed data together: about twice a multi-GB file), so the
+fingerprint names the data served; `fingerprint()` refuses with `[source_changed]` a file the disk no longer
 holds as read (rebuild the catalog), and a run takes that fingerprint (`collect_inputs(basis="loaded")`).
-`verify_snapshot` hashes the disk as it stands (`basis="disk"`, the sources' `disk_fingerprint()`) and refuses a
-catalog whose inputs differ (`[snapshot_mismatch]`, naming the changed, missing and added inputs). The gate requires the registration
+`verify_snapshot` hashes the disk as it stands (`basis="disk"`, the sources' `disk_fingerprint()`, forwarded by
+every catalog view) and refuses a catalog whose inputs differ (`[snapshot_mismatch]`, naming the changed, missing
+and added inputs), and one that read other bytes than the disk now holds (`basis="read"`: rebuild it). The gate requires the registration
 commit to predate the snapshot, and a confirmatory run checks that it read the snapshot the gate checked.

@@ -16,11 +16,11 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Literal
+from typing import Any
 
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
-from quant_lab.sources.base import SnapshotInput
+from quant_lab.sources.base import INPUT_BASES, InputBasis, SnapshotInput, source_inputs
 
 __all__ = [
     "FORMAT",
@@ -79,10 +79,6 @@ def _is_absolute(name: str) -> bool:
     return PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute() or name.startswith("~")
 
 
-Basis = Literal["loaded", "disk"]
-BASES = ("loaded", "disk")
-
-
 def _roles(src: Any) -> tuple[tuple[str, str], ...]:
     """The source's tables whose role is not ``observations``, as sorted ``(table, role)`` pairs (none for a
     source without ``table_roles()``)."""
@@ -92,22 +88,23 @@ def _roles(src: Any) -> tuple[tuple[str, str], ...]:
     return tuple(sorted((str(t), str(r)) for t, r in get().items() if r != "observations"))
 
 
-def collect_inputs(catalog: Any, *, basis: Basis = "loaded") -> list[SnapshotInput]:
+def collect_inputs(catalog: Any, *, basis: InputBasis = "loaded") -> list[SnapshotInput]:
     """Every input of every catalog source, qualified by source name and sorted by name, each with its source's
     table roles.
 
     ``basis="loaded"`` (a run) takes each source's ``fingerprint()``: the hash of the bytes it read, refused with
     ``[source_changed]`` by a file source whose disk differs. ``basis="disk"`` (``verify_snapshot``) takes
-    ``disk_fingerprint()`` where a source has one, the files as they stand; other sources give ``fingerprint()``.
+    ``disk_fingerprint()`` where a source has one, the files as they stand; ``basis="read"`` takes
+    ``read_fingerprint()``, the bytes read without the disk check; other sources give ``fingerprint()``
+    (``sources.base.source_inputs``).
     """
-    if basis not in BASES:
-        raise QuantLabError("bad_option", f"basis must be one of {BASES}, got {basis!r}")
+    if basis not in INPUT_BASES:
+        raise QuantLabError("bad_option", f"basis must be one of {INPUT_BASES}, got {basis!r}")
     out: dict[str, SnapshotInput] = {}
     for source_name in catalog.names():
         src = catalog.get(source_name)
-        disk = getattr(src, "disk_fingerprint", None) if basis == "disk" else None
         roles = _roles(src)
-        for i in disk() if callable(disk) else src.fingerprint():
+        for i in source_inputs(src, basis):
             if _is_absolute(i.name):
                 raise QuantLabError(
                     "absolute_path", f"source {source_name!r} names an input by an absolute path"
@@ -178,16 +175,21 @@ def verify_snapshot(snapshot: DataSnapshot, catalog: Any) -> None:
     """Refuse with ``[snapshot_mismatch]`` unless ``catalog``'s inputs are exactly the snapshot's.
 
     The catalog's files are hashed as they stand on disk (``collect_inputs(basis="disk")``), so a file changed
-    since the catalog read it is a changed input here, not ``[source_changed]``. The message names the changed,
-    missing (in the snapshot, not the catalog) and added inputs.
+    since the catalog read it is a changed input here, not ``[source_changed]``; and an input whose bytes the
+    catalog read differ from the disk's (``basis="read"``) is refused too, even when the disk matches the snapshot:
+    the catalog serves other data (rebuild it). The message names the changed, missing (in the snapshot, not the
+    catalog), added and stale inputs.
     """
     then = {i.name: i for i in snapshot.inputs}
     now = {i.name: i for i in collect_inputs(catalog, basis="disk")}
+    read = {i.name: i for i in collect_inputs(catalog, basis="read")}
     changed = sorted(n for n in then.keys() & now.keys() if then[n] != now[n])
     missing = sorted(then.keys() - now.keys())
     added = sorted(now.keys() - then.keys())
-    if changed or missing or added:
+    stale = sorted(n for n in now.keys() & read.keys() if now[n].sha256 != read[n].sha256)
+    if changed or missing or added or stale:
+        tail = f"; the catalog read other bytes than the disk holds for {stale}: rebuild it" if stale else ""
         raise QuantLabError(
             "snapshot_mismatch",
-            f"snapshot {snapshot.snapshot_id[:12]}: changed {changed}, missing {missing}, added {added}",
+            f"snapshot {snapshot.snapshot_id[:12]}: changed {changed}, missing {missing}, added {added}{tail}",
         )

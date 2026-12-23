@@ -50,7 +50,7 @@ from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.invariance import results_equal
-from quant_lab.sources.base import SnapshotInput, TextSource, VectorSource
+from quant_lab.sources.base import SnapshotInput, TextSource, VectorSource, source_inputs
 from quant_lab.sources.registry import Catalog
 
 __all__ = ["BOOKING_CUT_SESSIONS", "DETAIL_MAX", "JUNK_VECTOR_SCALE", "RERUNS_PER_CUT", "STATE_HINT", "LookaheadFailure",
@@ -244,11 +244,19 @@ class _VariantVectors:
             self._set = replace(es, **fields) if dataclasses.is_dataclass(es) else SimpleNamespace(**fields)
         return self._set
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own(self) -> SnapshotInput:
         es = self.load()
         sha = hashlib.sha256(repr(list(es.chunk_ids)).encode() + np.asarray(es.vectors).tobytes()).hexdigest()
-        name = f"{self._label}_vectors@{self._t.isoformat()}"
-        return [*self._inner.fingerprint(), SnapshotInput(name, sha, len(es.chunk_ids), None)]
+        return SnapshotInput(f"{self._label}_vectors@{self._t.isoformat()}", sha, len(es.chunk_ids), None)
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        return [*self._inner.fingerprint(), self._own()]
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        return [*source_inputs(self._inner, "disk"), self._own()]
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        return [*source_inputs(self._inner, "read"), self._own()]
 
 
 def _variant_catalog(

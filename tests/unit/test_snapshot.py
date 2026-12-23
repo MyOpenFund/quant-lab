@@ -318,3 +318,89 @@ def test_verify_reads_the_disk_and_names_the_input(work, tmp_path):
 def test_collect_inputs_basis_is_checked(work):
     with pytest.raises(QuantLabError, match=r"^\[bad_option\]"):
         collect_inputs(catalog(work), basis="cache")
+
+
+# --- stale catalogs, views, single reads -------------------------------------------------------------------
+
+
+def test_verify_refuses_a_catalog_that_serves_other_bytes_than_the_disk(work, tmp_path):
+    """A value edited on disk with the same row count, then a snapshot of the new bytes: the catalog still serves
+    the old value, so verify refuses it."""
+    import pandas as pd
+
+    cat = Catalog({"series": FileSeries(work / "series.csv")})
+    p = work / "series.csv"
+    df = pd.read_csv(p, dtype=str, keep_default_na=False)
+    df.loc[0, "value"] = "123.456"
+    df.to_csv(p, index=False, lineterminator="\n")
+    fresh = Catalog({"series": FileSeries(p)})
+    snap = create_snapshot(fresh, tmp_path / "snap")
+    verify_snapshot(snap, fresh)
+    with pytest.raises(QuantLabError, match=r"^\[snapshot_mismatch\].*series/series\.csv.*rebuild"):
+        verify_snapshot(snap, cat)
+
+
+def test_vectors_load_stores_the_stat_after_a_matching_rehash(work, monkeypatch):
+    import os
+
+    from quant_lab.sources import files
+
+    v = FileVectors(work / "vectors")
+    meta = work / "vectors" / "meta.json"
+    st = meta.stat()
+    os.utime(meta, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))  # touched, same bytes
+    calls = []
+    real = files._check_disk
+    monkeypatch.setattr(files, "_check_disk", lambda p, s: calls.append(p.name) or real(p, s))
+    v.load()
+    v.load()
+    assert calls == ["meta.json"]
+
+
+def test_views_forward_the_disk_fingerprint(work, tmp_path):
+    from fixtures import T0
+
+    cat = catalog(work)
+    for view in (cat.truncated(T0), cat.with_future_rows(T0, __import__("numpy").random.default_rng(1), 3)):
+        snap = create_snapshot(view, tmp_path / f"snap{id(view)}")
+        verify_snapshot(snap, view)
+    view = cat.truncated(T0)
+    snap = create_snapshot(view, tmp_path / "s2")
+    mutate_fixture(work)
+    with pytest.raises(QuantLabError, match=r"^\[snapshot_mismatch\].*events/events\.jsonl"):
+        verify_snapshot(snap, view)
+
+
+def test_the_model_contract_wrapper_forwards_the_disk_fingerprint(work):
+    from quant_lab.backtest.models.contract import _RandomPrices
+
+    fs = FileSeries(work / "series.csv")
+    wrapped = _RandomPrices(fs, {"level": "index"}, 1)
+    assert wrapped.disk_fingerprint() == fs.disk_fingerprint()
+
+
+def test_each_file_is_read_once_at_load(work, monkeypatch):
+    reads = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: reads.append(self.name) or real(self))
+    FileSeries(work / "series.csv")
+    FileDocuments(work / "docs_mixed.jsonl", exclusions=work / "exclusions.yaml")
+    FileEvents(work / "events.jsonl")
+    FileVectors(work / "vectors")
+    assert sorted(reads) == sorted(["series.csv", "docs_mixed.jsonl", "exclusions.yaml", "events.jsonl",
+                                    "index.parquet", "meta.json", "vectors.npy"])  # fmt: skip
+
+
+def test_a_file_deleted_during_the_check_is_source_not_found(work, monkeypatch):
+    fs = FileSeries(work / "series.csv")
+    real = Path.read_bytes
+
+    def gone(self):
+        if self.name == "series.csv":
+            raise FileNotFoundError(self.name)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", gone)
+    for f in (fs.fingerprint, fs.disk_fingerprint):
+        with pytest.raises(QuantLabError, match=r"^\[source_not_found\].*series\.csv"):
+            f()
