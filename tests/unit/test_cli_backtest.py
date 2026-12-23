@@ -1152,3 +1152,53 @@ def test_degraded_ok_turns_every_line_into_a_warning(capsys):
         f"quant-lab: warning [{c}"
         for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped", "not_recorded")
     ]
+
+
+# --- show -------------------------------------------------------------------------------------------------------
+
+
+def test_cli_show(tmp_path):
+    from ledger_game import LedgerGame
+
+    g = LedgerGame(tmp_path)
+    code, stdout, stderr = cli(["backtest", "show", g.dirs[0], "--ledger", g.ledger])
+    assert code == EXIT_OK, stderr
+    out = assert_clean_json(stdout, tmp_path)
+    assert out["since"]["runs_after"] == 19 and out["since"]["status"] == "runs_after"
+    assert out["plain"].startswith("corrected p now") and out["decision"]["correction"] == "sidak"
+    assert (
+        "runs_recorded_after" in {n["code"] for n in out["notices"]}
+        and out["run_id"] == g.first.result.run_id
+    )
+    code, stdout, _ = cli(["backtest", "show", g.dirs[0], "--ledger", "off"])
+    assert code == EXIT_OK and json.loads(stdout)["since"]["status"] == "not_checked"
+
+
+def test_cli_show_reads_the_default_ledger(tmp_path, monkeypatch):
+    from ledger_game import LedgerGame
+
+    g = LedgerGame(tmp_path, between=1)
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(g.ledger))
+    code, stdout, stderr = cli(["backtest", "show", g.dirs[-1]])
+    assert code == EXIT_OK, stderr
+    assert json.loads(stdout)["since"]["status"] == "current"
+
+
+def test_cli_show_on_a_failed_dir_exits_1(tmp_path):
+    write_status(tmp_path / "f", "failed", "decisions", 0, 1, error="boom")
+    code, stdout, stderr = cli(["backtest", "show", tmp_path / "f"])
+    assert code == EXIT_ERROR and "[run_not_completed]" in stderr and stdout == ""
+    code, _, stderr = cli(["backtest", "show", tmp_path / "missing"])
+    assert code == EXIT_ERROR and "[bad_result]" in stderr and str(tmp_path) not in stderr
+
+
+def test_cli_show_a_7beb545_run_directory(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    run, led = tmp_path / "run", tmp_path / "ledger"
+    shutil.copytree(fixtures / "run_7beb545", run)
+    shutil.copytree(fixtures / "ledger_7beb545", led, ignore=shutil.ignore_patterns("README"))
+    code, stdout, stderr = cli(["backtest", "show", run, "--ledger", led])
+    assert code == EXIT_OK, stderr
+    out = assert_clean_json(stdout, tmp_path)
+    assert out["since"]["status"] == "current" and out["decision"]["correction"] == "dsr"
+    assert "run_matched_by_content" in {n["code"] for n in out["notices"]}

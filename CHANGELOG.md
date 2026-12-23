@@ -377,6 +377,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **An unrecorded run is never attainable.** `decision.degraded_reasons` gains `not_recorded`
   (`evaluate.NOT_RECORDED_REASON`) for a run recorded in no search ledger; the command line prints `[not_recorded]`
   and exits 3 (`--degraded-ok` for 0).
+- **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
+  PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
+  runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain
+  line starts "corrected p now X (then Y)". `effective_trials(..., through="ledger")`. A recorded run's result
+  gains `ledger` (`{run_id, prefix_hash}`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -426,6 +431,7 @@ written against the development tree:
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
 - `--ledger off` runs (and `RunOptions(ledger=False)` evaluations) are degraded (`not_recorded`) and exit 3.
+- `result.json` gains `ledger` (absent in older results, which `read_result` matches by content).
 
 ## 0.1.0 (unreleased)
 

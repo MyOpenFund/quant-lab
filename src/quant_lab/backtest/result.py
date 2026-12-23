@@ -40,9 +40,17 @@ and the plain box answers "indication, not a test". Fields:
   without their timings), ``mde``, ``decision`` (the rule's components, ``analytic_leg``, ``verdict`` None),
   ``exposure`` and ``net_leg`` (``Evaluation.exposure``, ``Evaluation.net_leg``); ``None`` blocks for a cut run
   (``evaluation_not_run``);
+- ``ledger``: the run's search-ledger identity, ``{run_id, prefix_hash}`` (``None`` for a run recorded in no
+  ledger, and in results written before it), read by ``read_result``;
 - ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
   number a field of the result; the net leg's line when it judges the analytic leg) and what the run does not
   show.
+
+``read_result(run_dir, *, ledger=None)`` reads a completed run directory later: the result as written and the runs
+recorded after it in the ledger as it stands (``ReadResult``: ``result``, ``since`` (``search.SinceRun``),
+``notices``, ``plain``). It reads ``status.json`` and ``result.json`` only: the run's ledger run id, prefix hash,
+p and leg from the result, its sheet hash, variant and family from its start entry; ``sheet.yaml`` is never read
+or hashed.
 """
 
 from __future__ import annotations
@@ -70,14 +78,17 @@ from quant_lab.stats.hac import hac_mean
 __all__ = [
     "CANCELLED_WARN_SHARE",
     "EXPLORATORY_ANSWER",
+    "LEDGER_NOT_CHECKED",
     "STRATEGY_RESULT_SCHEMA",
     "CardSplit",
     "PlainBox",
+    "ReadResult",
     "SplitSide",
     "StrategyResult",
     "build_strategy_result",
     "first_release_curve",
     "load_strategy_result",
+    "read_result",
 ]
 
 STRATEGY_RESULT_SCHEMA = "quant-lab/backtest-result/v1"
@@ -252,6 +263,7 @@ class StrategyResult(_M):
     net_leg: dict[str, Any] | None = None
     comparisons: dict[str, dict[str, Any]] | None = None
     costs: dict[str, Any] | None = None
+    ledger: dict[str, str] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -604,6 +616,7 @@ def build_strategy_result(res) -> StrategyResult:
         "warnings": warnings,
         "licences": _licences(catalog),
         **_evaluation_blocks(ev, sheet),
+        "ledger": _ledger_record(res),
         "plain": {
             "question": sheet.question,
             "answer": EXPLORATORY_ANSWER,
@@ -613,6 +626,15 @@ def build_strategy_result(res) -> StrategyResult:
         },
     }
     return StrategyResult.model_validate(_safe(body))
+
+
+def _ledger_record(res) -> dict[str, str] | None:
+    """The run's search-ledger identity, ``{run_id, prefix_hash}`` (its start entry's run id and its completion
+    entry's hash), for a reader of the result later (``read_result``); ``None`` for a run recorded in no ledger."""
+    led = getattr(res, "ledger", None) or {}
+    if not led.get("recorded"):
+        return None
+    return {"run_id": str(led["run_id"]), "prefix_hash": str(led["prefix_hash"])}
 
 
 def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
@@ -831,3 +853,138 @@ def _safe(obj: Any) -> Any:
     if isinstance(obj, list | tuple):
         return [_safe(v) for v in obj]
     return json_safe(obj)
+
+
+# --- reading a result later ----------------------------------------------------------------------------------
+
+LEDGER_NOT_CHECKED = "off"
+"""``read_result(..., ledger=LEDGER_NOT_CHECKED)`` reads no ledger: ``since.status`` is ``not_checked``."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ReadResult:
+    """A run directory's result read later (``read_result``): the ``result`` as written, ``since`` (the runs
+    recorded after it, ``search.SinceRun``), ``notices`` (``runs_recorded_after``, ``variant_in_other_family``,
+    ``run_matched_by_content``, ``correction_route_changed``) and ``plain``: the result's plain confidence line
+    prefixed with the corrected p now and then ("corrected p now 0.486 (then 0.053); ...")."""
+
+    result: StrategyResult
+    since: Any
+    notices: tuple[Notice, ...]
+    plain: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return _safe({
+            "run_id": self.result.run_id, "sheet": self.result.sheet.model_dump(mode="json", by_alias=True),
+            "plain": self.plain, "decision": self.result.decision, "since": self.since.to_dict(),
+            "notices": [n.model_dump(mode="json") for n in self.notices],
+        })  # fmt: skip
+
+
+def _leg_of(result: StrategyResult) -> tuple[str, float | None, float | None]:
+    """``(leg, registered p, net leg p)`` from the result's recorded blocks: ``net_leg`` when the net leg judged the
+    analytic leg, ``full_n`` for a long-biased book's plain leg (beyond the threshold, the net leg not judging nor
+    clamped), else ``registered``."""
+    reg = result.registered or {}
+    p = reg.get("p_one_sided")
+    nl = result.net_leg or {}
+    d = result.decision or {}
+    judged = nl.get("judged") or {}
+    if d.get("analytic_leg") == "net_leg":
+        return "net_leg", p, judged.get("p_one_sided")
+    gap, thr = nl.get("gap"), nl.get("threshold")
+    if gap is not None and thr is not None and abs(float(gap)) > float(thr) and not nl.get("clamped"):
+        return "full_n", p, None
+    return "registered", p, None
+
+
+def _match_by_content(entries, result: StrategyResult) -> tuple[str | None, str | None, int]:
+    """A result written before results carried their ledger run id: the earliest completed run whose start entry
+    records the result's sheet hash and data fingerprint and whose completion records its registered estimate and
+    observation count (``(run id, completion hash, candidates)``; the earliest counts the most runs after it)."""
+    reg = result.registered or {}
+    starts = {e.run_id: e for e in entries if e.kind == "start" and e.kind_of_run == "run"
+              and e.sheet_hash == result.sheet.sheet_hash
+              and e.data_fingerprint == result.data_fingerprint.snapshot_id}  # fmt: skip
+    found = []
+    for e in entries:
+        if e.kind != "complete" or e.run_id not in starts:
+            continue
+        est, n = reg.get("estimate"), reg.get("n")
+        same_est = (
+            est is None or e.estimate is None or math.isclose(e.estimate, est, rel_tol=1e-12, abs_tol=0.0)
+        )
+        if same_est and (n is None or e.n == n):
+            found.append(e)
+    if not found:
+        return None, None, 0
+    return found[0].run_id, found[0].hash, len(found)
+
+
+def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> ReadResult:
+    """Read a completed run directory's ``result.json`` and the runs recorded after it in ``ledger`` (default
+    ``search.resolve_ledger``: ``QUANT_LAB_LEDGER``, else ``~/.quant-lab/ledger/``; ``"off"`` reads none). The
+    run's ledger run id and prefix hash, its p and its leg come from the result; its sheet hash, variant and family
+    from its start entry in the ledger (``search.since_run``): ``sheet.yaml`` is never read or hashed. A result
+    written before results carried their ledger run id (``ledger`` absent) is matched by content
+    (``_match_by_content``, notice ``run_matched_by_content``). ``[run_not_completed]`` for a directory whose
+    status is not ``completed``; ``[bad_result]`` for an unreadable result."""
+    from quant_lab.backtest.jobs import require_completed
+    from quant_lab.backtest.search import SearchLedger, SinceRun, since_run
+
+    d = Path(run_dir)
+    require_completed(d)
+    result = load_strategy_result(d / "result.json")
+    notices: list[Notice] = []
+    search = result.search
+    if search is None:
+        since = SinceRun("not_checked")
+    elif search.get("counts") is None:
+        since = SinceRun("not_recorded")
+    elif isinstance(ledger, str) and ledger == LEDGER_NOT_CHECKED:
+        since = SinceRun("not_checked")
+    else:
+        book = SearchLedger(ledger)
+        entries = book.entries()
+        rec = result.ledger or {}
+        run_id, prefix_hash = rec.get("run_id"), rec.get("prefix_hash")
+        matched = run_id is None
+        if matched:
+            run_id, prefix_hash, k = _match_by_content(entries, result)
+            if run_id is not None:
+                notices.append(Notice(code="run_matched_by_content", message=(
+                    "the result predates the ledger run id in results: its run was found by its sheet hash, data "
+                    f"fingerprint and estimate ({k} candidate{'s' if k != 1 else ''}, the earliest taken)"), count=k))  # fmt: skip
+        if run_id is None:  # an older result whose run no entry matches
+            since = SinceRun("run_not_in_ledger")
+        else:
+            leg, p, p_net = _leg_of(result)
+            first = search.get("first_entry_at")
+            trials = search.get("trials") or {}
+            since = since_run(
+                entries, run_id=run_id, prefix_hash=prefix_hash, p_one_sided=p, leg=leg, net_leg_p=p_net,
+                path=book.path, min_common=trials.get("min_common"),
+                first_entry_at=None if first is None else datetime.fromisoformat(first),
+            )  # fmt: skip
+    if since.ledger_runs_after:
+        notices.append(Notice(code="runs_recorded_after", message=(
+            f"{since.ledger_runs_after} run{'s' if since.ledger_runs_after != 1 else ''} recorded after this one "
+            f"({since.runs_after} in its family, {since.variants_after} new variant"
+            f"{'s' if since.variants_after != 1 else ''}): the corrected p is now {_num(since.corrected_p_now)}, "
+            f"{_num(since.ledger_wide_corrected_p_now)} over the whole ledger"), count=since.ledger_runs_after))  # fmt: skip
+    if since.renamed is not None:
+        r = since.renamed
+        notices.append(Notice(code="variant_in_other_family", message=(
+            f"this run's variant is also recorded in family {r['family']!r} ({r['variants']} variants): a renamed "
+            "family does not reset the search"), count=int(r["variants"])))  # fmt: skip
+    recorded = (result.decision or {}).get("correction")
+    if recorded not in (None, "sidak", "none"):
+        notices.append(Notice(code="correction_route_changed", message=(
+            f"the result was corrected by {recorded!r} (corrected p "
+            f"{_num((result.decision or {}).get('analytic_p_corrected'))}); now and then are the Sidak p on its "
+            "registered p")))  # fmt: skip
+    head = (f"corrected p now {_num(since.corrected_p_now)} (then {_num(since.corrected_p_then)})"
+            if since.corrected_p_now is not None or since.corrected_p_then is not None
+            else f"corrected p now not available ({since.status.replace('_', ' ')})")  # fmt: skip
+    plain = head if result.plain.confidence is None else f"{head}; {result.plain.confidence}"
+    return ReadResult(result, since, tuple(notices), plain)

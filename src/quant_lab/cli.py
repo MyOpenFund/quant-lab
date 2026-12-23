@@ -45,8 +45,10 @@ Subcommands (``quant-lab <command> --help`` for the options):
 - ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
   prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
   ``schema`` prints every one;
-- ``backtest run|status|journal check|validate|explain|dryrun``: strategy backtests (see "Strategy backtests" in
-  ``docs/BACKTEST.md``);
+- ``backtest run|status|show|journal check|validate|explain|dryrun``: strategy backtests (see "Strategy backtests"
+  in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
+  later (``read_result``: the plain line prefixed "corrected p now X (then Y)", the decision, ``since`` and the
+  notices), exit 1 on an error or a directory not ``completed``;
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -79,6 +81,7 @@ from quant_lab.backtest import (
     dry_run_sheet,
     explain_sheet,
     load_sheet,
+    read_result,
     read_status,
     run_backtest,
     sheet_hash,
@@ -834,6 +837,12 @@ def _backtest_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _backtest_show(args: argparse.Namespace) -> int:
+    ledger = "off" if args.ledger is False else args.ledger
+    _print_json(read_result(args.dir, ledger=ledger).to_dict())
+    return EXIT_OK
+
+
 def _backtest_journal_check(args: argparse.Namespace) -> int:
     if args.sheet is not None and not args.with_data:
         raise QuantLabError("usage", "--sheet goes with --with-data")
@@ -1013,7 +1022,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=_compare)
 
     bt = sub.add_parser(
-        "backtest", help="strategy backtests: run, status, journal check, validate, explain, dryrun"
+        "backtest", help="strategy backtests: run, status, show, journal check, validate, explain, dryrun"
     ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
@@ -1061,6 +1070,17 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("dir", type=Path)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_status))
+    sp = bt.add_parser("show", help="a completed run's result read later, with the runs recorded since")
+    sp.add_argument("dir", type=Path)
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger to read, or 'off' to read none (default: QUANT_LAB_LEDGER, else ~/.quant-lab/ledger/)",
+    )
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_show, unexpected="show_failed"))
     journal = bt.add_parser("journal", help="journal tools").add_subparsers(
         dest="journal_action", required=True, parser_class=_Parser
     )

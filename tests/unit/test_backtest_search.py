@@ -41,12 +41,14 @@ from quant_lab.backtest.search import (
     resolve_ledger,
     rho_bar_matrix,
     search_counts,
+    since_run,
     statistic_key,
     variant_key,
 )
 from quant_lab.backtest.sheet import sheet_hash, variant_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats.multiple import sidak
 from quant_lab.stats.sharpe import deflated_sharpe, psr, sharpe_moments
 
 CAL = TradingCalendar("XNYS")
@@ -1623,3 +1625,130 @@ def test_merge_is_disclosed_and_in_the_plain_box():
     d = next(x for x in r.evaluation.disclosures if x.code == "identical_series_merged")
     assert d.count == 1 and "1 variant" in d.message
     assert "1 identical series merged" in r.result.plain.n_variants
+
+
+# --- runs recorded after a result (since_run) --------------------------------------------------------------
+
+
+def _noise(seed: int, n: int = 600) -> np.ndarray:
+    return np.random.default_rng([seed, 31]).normal(0.0, 0.01, n)
+
+
+def _since(led: SearchLedger, rid: str, **kw):
+    entries = led.entries()
+    c = next(e for e in entries if e.kind == "complete" and e.run_id == rid)
+    kw = {"p_one_sided": 0.003, "leg": "registered", "net_leg_p": None, **kw}
+    return since_run(entries, run_id=rid, prefix_hash=kw.pop("prefix_hash", c.hash), path=led.path, **kw)
+
+
+def test_since_counts_the_family_and_the_ledger():
+    led = SearchLedger()
+    first = record(led, sheet(seed=0, family="f"), _noise(0))
+    for k in range(1, 4):
+        record(led, sheet(seed=k, family="f"), _noise(k))
+    for k in range(2):
+        record(led, sheet(seed=10 + k, family="g"), _noise(10 + k))
+    s = _since(led, first)
+    assert s.status == "runs_after" and s.counts == "n_eff"
+    assert (s.runs_after, s.variants_after, s.ledger_runs_after, s.ledger_variants_after) == (3, 3, 5, 5)
+    assert s.n_eff_then == 1.0 and 3.5 < s.n_eff_now <= 4.0  # independent noise: about four trials
+    assert s.corrected_p_then == sidak(0.003, 1.0) and s.corrected_p_now == sidak(0.003, s.n_eff_now)
+    assert s.corrected_p_now > s.corrected_p_then
+    assert s.ledger_wide_n_eff_now > s.n_eff_now and s.ledger_wide_corrected_p_now >= s.corrected_p_now
+    assert s.renamed is None
+
+
+def test_since_on_the_last_run_is_current():
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="f"), _noise(0))
+    last = record(led, sheet(seed=1, family="f"), _noise(1))
+    s = _since(led, last)
+    assert (s.status, s.runs_after, s.ledger_runs_after) == ("current", 0, 0)
+    assert s.n_eff_now == s.n_eff_then and s.corrected_p_now == s.corrected_p_then
+
+
+def test_since_a_rerun_adds_a_run_not_a_variant():
+    led = SearchLedger()
+    first = record(led, sheet(seed=0, family="f"), _noise(0))
+    other = record(led, sheet(seed=1, family="f"), _noise(1))
+    record(led, sheet(seed=0, family="f"), _noise(0))  # the first variant run again
+    s = _since(led, other)
+    assert (s.status, s.runs_after, s.variants_after) == ("runs_after", 1, 0)
+    assert s.n_eff_now == s.n_eff_then
+    assert _since(led, first).variants_after == 1
+
+
+def test_own_completion_represents_the_run():
+    """Two completions of one variant with different series: read later, each run is its variant's trial."""
+    led = SearchLedger()
+    base = _noise(1)
+    record(led, sheet(seed=5, family="f"), base + 0.002 * _noise(7))  # close to the first series
+    first = record(led, sheet(seed=0, family="f"), base)
+    second = record(led, sheet(seed=0, family="f"), _noise(2))
+    s = _since(led, first)
+    entries = led.entries()
+    own = effective_trials(entries, sheet(seed=0, family="f"), current_run_id=first, through="ledger").n_eff
+    latest = effective_trials(
+        entries, sheet(seed=0, family="f"), current_run_id=second, through="ledger"
+    ).n_eff
+    assert s.n_eff_now == own != latest and own < 1.2 < latest
+    assert effective_trials(entries, sheet(seed=0, family="f"), current_run_id=first).n_eff == own  # prefix
+
+
+def test_effective_trials_through_refuses_another_word():
+    led = SearchLedger()
+    rid = record(led, sheet(), _noise(0))
+    with pytest.raises(QuantLabError, match="bad_option"):
+        effective_trials(led.entries(), sheet(), current_run_id=rid, through="all")
+
+
+@pytest.mark.parametrize("leg", ["net_leg", "full_n"])
+def test_since_on_variants_for_the_net_leg_and_a_long_biased_plain_leg(leg):
+    led = SearchLedger()
+    first = record(led, sheet(seed=0, family="f"), _noise(0))
+    for k in range(1, 4):
+        record(led, sheet(seed=k, family="f"), _noise(0) + 0.001 * _noise(k))  # correlated: N_eff below 4
+    s = _since(led, first, leg=leg, net_leg_p=0.01 if leg == "net_leg" else None, p_one_sided=0.02)
+    p = 0.01 if leg == "net_leg" else 0.02
+    assert s.counts == "variants" and (s.n_eff_then, s.n_eff_now) == (1.0, 4.0)
+    assert s.corrected_p_now == sidak(p, 4) and s.corrected_p_then == sidak(p, 1)
+    assert _since(led, first).n_eff_now < 2.0  # the registered leg: N_eff
+
+
+def test_since_statuses():
+    led = SearchLedger()
+    rid = record(led, sheet(seed=0, family="f"), _noise(0))
+    record(led, sheet(seed=1, family="f"), _noise(1))
+    entries = led.entries()
+    first_at = entries[0].at
+    assert _since(led, rid, prefix_hash="0" * 64).status == "ledger_changed"
+    assert since_run(entries, run_id=None, prefix_hash=None, p_one_sided=0.1).status == "not_recorded"
+    gone = since_run(entries, run_id="nope", prefix_hash="0" * 64, p_one_sided=0.1, path=led.path)
+    assert gone.status == "run_not_in_ledger" and gone.corrected_p_now is None
+    same = since_run(entries, run_id="nope", prefix_hash="0" * 64, p_one_sided=0.1, path=led.path,
+                     first_entry_at=first_at)  # fmt: skip
+    assert same.status == "ledger_changed"  # the ledger the run was recorded in lost its entries
+    started = since_run(
+        entries[:-1], run_id=entries[-1].run_id, prefix_hash=None, p_one_sided=0.1, path=led.path
+    )
+    assert started.status == "ledger_changed"  # its start without its completion
+    broken = [entries[0], entries[2], entries[1], *entries[3:]]
+    assert (
+        since_run(broken, run_id=rid, prefix_hash=None, p_one_sided=0.1, path=led.path).status
+        == "ledger_changed"
+    )
+    assert (
+        since_run([], run_id=rid, prefix_hash=None, p_one_sided=0.1, path=led.path).status
+        == "run_not_in_ledger"
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):
+        _since(led, rid, leg="other")
+
+
+def test_since_finds_the_variant_in_another_family():
+    led = SearchLedger()
+    rid = record(led, sheet(seed=0, family="f"), _noise(0))
+    record(led, sheet(seed=9, family="g"), _noise(9))
+    assert _since(led, rid).renamed is None  # a new variant in a new family is not a rename
+    record(led, sheet(seed=0, family="g"), _noise(0))  # the same variant hash under family g
+    assert _since(led, rid).renamed == {"family": "g", "variants": 2}

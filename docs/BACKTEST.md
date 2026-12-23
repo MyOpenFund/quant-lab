@@ -1468,6 +1468,35 @@ it takes 77-102 s over two measurements: the journal build 16-20 s, its check wi
 first-release curve 0.5 s, the rest of the result 2.5 s and the journal write 6.6-8.5 s (197 MB). The journal
 format is unchanged.
 
+## Reading a result later
+
+A result's evaluation stays frozen on its ledger prefix. `read_result(run_dir, *, ledger=None)` (`quant-lab
+backtest show`) reads it against the ledger as it stands (`ReadResult`): `result`, `since`
+(`search.since_run`, `SinceRun`), `notices` and `plain`. It reads `status.json` and `result.json` only (a
+directory not `completed` is `[run_not_completed]`): the run's ledger run id and prefix hash (`result.ledger`), its
+registered p, the net leg's p and the leg that judged from the result; its sheet hash, variant hash and family from
+its start entry in the ledger. `sheet.yaml` is never read or hashed. `since`:
+
+- `status`: `current` (nothing recorded after the run's completion), `runs_after`, `run_not_in_ledger` (the ledger
+  holds no entry of the run and its first entry is not the one the result recorded: another or an empty ledger),
+  `ledger_changed` (a broken chain, a completion that is not the recorded one, or the ledger the run was recorded
+  in lost its entries), `not_recorded` (the run was recorded in no ledger) or `not_checked` (`--ledger off`);
+- `runs_after`, `variants_after` (new variant keys) in the run's family, `ledger_runs_after`,
+  `ledger_variants_after` in the whole ledger;
+- `counts` (`n_eff`, or `variants` when the net leg judged or a long-biased book's plain leg stood:
+  `net_leg_sidak_full_n`), `n_eff_then` and `n_eff_now` (on the prefix, and on every entry now with the run's
+  variant represented by its own completion: `effective_trials(..., through="ledger")`), `corrected_p_then`,
+  `corrected_p_now` (Šidák on the same p) and `ledger_wide_n_eff_now`, `ledger_wide_corrected_p_now` (every
+  family);
+- `renamed`: the run's variant hash recorded under another family (`{family, variants}`, exact).
+
+Notices: `runs_recorded_after`, `variant_in_other_family`, `run_matched_by_content` (a result written before
+results carried `ledger`: its run is the earliest completed run whose start entry records the result's sheet hash
+and data fingerprint and whose completion its registered estimate and count [OURS: the earliest counts the most
+runs after it]) and `correction_route_changed` (a result corrected by the DSR route: now and then are the Šidák p,
+the recorded value in the message). `backtest show` prints `run_id`, `sheet`, `plain`, `decision`, `since` and
+`notices` as JSON; exit 0, 1 on an error or a directory not `completed`. The 2c hold-out covers confirmatory runs.
+
 ## The search ledger
 
 Every top-level run is counted, so a correction knows how many variants were tried (`quant_lab.backtest.search`,
@@ -1753,6 +1782,9 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   after the probe: one no longer `running` (the run just completed) is returned as it is, one that moved (a live
   run wrote) is probed again, up to `jobs.OBSERVE_TRIES` times; a lock file unlinked under the probe (an orphaned
   inode) reads as written. An MCP launches `run` in the background and polls it.
+- `quant-lab backtest show DIR [--ledger PATH|off]` prints a completed run's result read later
+  ([Reading a result later](#reading-a-result-later)): `run_id`, `sheet`, `plain`, `decision`, `since` and `notices`;
+  exit 1 on an error or a directory not `completed`.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
   with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
@@ -1809,6 +1841,10 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
    of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
    validate again and read `time_shift_unreachable` before running it.
+5. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
+   starts with the corrected p now and then ("corrected p now 0.486 (then 0.053)"), `since` gives the runs and new
+   variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
+   `variant_in_other_family` (show both to the user). See [Reading a result later](#reading-a-result-later).
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,

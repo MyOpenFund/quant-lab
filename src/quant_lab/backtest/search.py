@@ -35,6 +35,8 @@ canonical JSON, so an older line re-hashes to its stored ``hash``. Counts and tr
 its **prefix** (``ledger_prefix``): the entries up to and including its own completion entry, so they do not
 move when later runs are recorded, and within its **family** (``effective_family``): the sheet's ``family``,
 else its id (``FAMILY_DEFAULT``; ``family: "*"`` the whole ledger), read at read time from each start entry's declared family and sheet id.
+A result read later is set against the ledger as it stands by ``since_run`` (``SinceRun``: the runs and variants
+recorded after the run, its corrected p then and now), from the run's start entry and recorded hashes alone.
 """
 
 from __future__ import annotations
@@ -75,11 +77,14 @@ __all__ = [
     "MERGE_MIN_DISTINCT",
     "MERGE_QUANTITIES",
     "NO_HYPOTHESIS_QUANTITY",
+    "SINCE_LEGS",
+    "SINCE_STATUSES",
     "LedgerCheck",
     "LedgerEntry",
     "RhoBar",
     "SearchCounts",
     "SearchLedger",
+    "SinceRun",
     "TrialSet",
     "check_ledger",
     "effective_family",
@@ -93,6 +98,7 @@ __all__ = [
     "resolve_ledger",
     "rho_bar_matrix",
     "search_counts",
+    "since_run",
     "statistic_key",
     "variant_key",
 ]
@@ -1043,25 +1049,34 @@ def _benchmark(start: LedgerEntry):
 
 
 def effective_trials(
-    entries: Sequence[LedgerEntry], sheet, *, current_run_id: str, path: str | Path | None = None
+    entries: Sequence[LedgerEntry],
+    sheet,
+    *,
+    current_run_id: str,
+    path: str | Path | None = None,
+    through: Literal["prefix", "ledger"] = "prefix",
 ) -> TrialSet:
-    """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)``, within the
-    sheet's family (``effective_family``). The prefix's hash chain is verified first
-    (``[ledger_chain_broken]``). Each variant is its latest completed uncut run in the prefix (its latest cut
-    run only when it has no uncut one); a variant without a completion counts as independent. Comparable
-    ``signal_link`` variants whose series files are read, hash-checked and identical (``statistic_key``), put to
-    the same test (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the ledger holding the series files."""
+    """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)`` (``through="prefix"``)
+    or on every entry now (``"ledger"``: the run read later, its own variant represented by its own completion),
+    within the sheet's family (``effective_family``). The hash chain read is verified first
+    (``[ledger_chain_broken]``). Each variant is its latest completed uncut run (its latest cut run only when it has
+    no uncut one); a variant without a completion counts as independent. Comparable ``signal_link`` variants whose
+    series files are read, hash-checked and identical (``statistic_key``), put to the same test
+    (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the
+    ledger holding the series files."""
     from quant_lab.backtest.sheet import sheet_hash
 
+    if through not in ("prefix", "ledger"):
+        raise QuantLabError("bad_option", f"through must be 'prefix' or 'ledger', got {through!r}")
     root = resolve_ledger(path)
     prefix = ledger_prefix(entries, current_run_id)
-    broken = _chain_problems(prefix)
+    window = prefix if through == "prefix" else list(entries)
+    broken = _chain_problems(window)
     if broken:
         raise QuantLabError(
             "ledger_chain_broken", f"the ledger's hash chain is broken ({broken[0]}): run check_ledger on it"
         )
-    starts = {e.run_id: e for e in prefix if e.kind == "start"}
-    cur_start = starts.get(current_run_id)
+    cur_start = next((e for e in prefix if e.kind == "start" and e.run_id == current_run_id), None)
     if cur_start is None:
         raise QuantLabError("ledger_unknown_run", f"no start entry for run {current_run_id!r} in the ledger")
     if cur_start.sheet_hash != sheet_hash(sheet):
@@ -1069,20 +1084,40 @@ def effective_trials(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )
     cur_c = prefix[-1]
-    family = effective_family(sheet)
+    return _trial_set(window, cur_start, cur_c, family=effective_family(sheet),
+                      min_common=_common_dates_min(sheet, cur_c.frequency), root=root,
+                      own=through == "ledger")  # fmt: skip
+
+
+def _trial_set(
+    window: Sequence[LedgerEntry],
+    cur_start: LedgerEntry,
+    cur_c: LedgerEntry,
+    *,
+    family: str | None,
+    min_common: int,
+    root: Path,
+    own: bool = False,
+) -> TrialSet:
+    """The ``TrialSet`` of the run whose start and completion entries are ``cur_start`` and ``cur_c``, on the
+    entries ``window`` and within ``family`` (``None``: the whole ledger); with ``own`` the run's variant is
+    represented by its own completion, not its latest."""
+    starts = {e.run_id: e for e in window if e.kind == "start"}
     order: list[tuple] = []
     fam_ids = set()
-    for s in _family_starts(prefix, family):
+    for s in _family_starts(window, family):
         fam_ids.add(s.run_id)
         if variant_key(s) not in order:
             order.append(variant_key(s))
     latest: dict[tuple, LedgerEntry] = {}  # variant -> its latest completion, uncut runs first
-    for e in prefix:
+    for e in window:
         if e.kind == "complete" and e.run_id in fam_ids:
             k = variant_key(starts[e.run_id])
             held = latest.get(k)
             if held is None or not starts[e.run_id].cut or starts[held.run_id].cut:
                 latest[k] = e
+    if own and variant_key(cur_start) in order:
+        latest[variant_key(cur_start)] = cur_c
     key = (cur_c.quantity, _benchmark(cur_start), cur_start.currency, cur_c.frequency)
     reasons: dict[str, int] = {}
     comparable: list[LedgerEntry] = []
@@ -1129,7 +1164,6 @@ def effective_trials(
         comparable.append(c)
         cols[c.run_id] = (dates, values)
     n, n_c = len(order) - merged, len(comparable)
-    min_common = _common_dates_min(sheet, cur_c.frequency)
     rb = rho_bar_matrix(_grid(cols), min_common) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
     t_obs = int(cur_c.n)
     if rb.n_measured >= 2:
@@ -1145,4 +1179,151 @@ def effective_trials(
         n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
         n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())), merged_identical=merged,
         min_common=min_common,
+    )  # fmt: skip
+
+
+# --- runs recorded after a result ----------------------------------------------------------------------------
+
+SINCE_STATUSES = (
+    "current",
+    "runs_after",
+    "run_not_in_ledger",
+    "ledger_changed",
+    "not_recorded",
+    "not_checked",
+)
+SINCE_LEGS = ("registered", "net_leg", "full_n")
+
+
+@dataclass(frozen=True)
+class SinceRun:
+    """A recorded run read later against the ledger as it stands (``since_run``).
+
+    - ``status``: ``current`` (nothing recorded after the run's completion), ``runs_after``, ``run_not_in_ledger``
+      (the ledger holds no entry of the run and is not the one it was recorded in: another ledger, or an empty
+      one), ``ledger_changed`` (its hash chain is broken, the run's completion is not the recorded one, or the
+      ledger the run was recorded in lost its entries), ``not_recorded`` (the run was recorded in no ledger) or
+      ``not_checked`` (no ledger was read).
+    - ``runs_after``, ``variants_after``: the runs started after the run's completion in its family, and the
+      variants among them not tried before; ``ledger_runs_after``, ``ledger_variants_after`` the same in the whole
+      ledger.
+    - ``counts``: ``n_eff`` (the registered p, Sidak over N_eff) or ``variants`` (the net leg, or the plain leg of
+      a long-biased book: Sidak over the family's variant count); ``n_eff_then`` and ``n_eff_now`` that count on
+      the run's prefix and on the whole ledger, the run's variant represented by its own completion;
+      ``corrected_p_then`` and ``corrected_p_now`` the Sidak p over them; ``ledger_wide_corrected_p_now`` over the
+      whole ledger's trials, every family.
+    - ``renamed``: the run's variant hash recorded in another family anywhere in the ledger (``{family,
+      variants}``, an exact match), else ``None``."""
+
+    status: Literal[
+        "current", "runs_after", "run_not_in_ledger", "ledger_changed", "not_recorded", "not_checked"
+    ]
+    counts: Literal["n_eff", "variants"] = "n_eff"
+    runs_after: int | None = None
+    variants_after: int | None = None
+    ledger_runs_after: int | None = None
+    ledger_variants_after: int | None = None
+    n_eff_then: float | None = None
+    n_eff_now: float | None = None
+    corrected_p_then: float | None = None
+    corrected_p_now: float | None = None
+    ledger_wide_n_eff_now: float | None = None
+    ledger_wide_corrected_p_now: float | None = None
+    renamed: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _p_sidak(p: float | None, n: float | None) -> float | None:
+    from quant_lab.stats.multiple import sidak
+
+    if p is None or n is None or not math.isfinite(float(p)):
+        return None
+    v = float(sidak(float(p), max(1.0, float(n))))
+    return v if math.isfinite(v) else None
+
+
+def _start_family(start: LedgerEntry) -> str | None:
+    """The family a run's own counts were taken in, from its start entry: ``family: "*"`` is the whole ledger."""
+    from quant_lab.backtest.sheet import FAMILY_WHOLE_LEDGER
+
+    return None if start.family == FAMILY_WHOLE_LEDGER else _entry_family(start)
+
+
+def _new_variants(
+    before: Sequence[LedgerEntry], after: Sequence[LedgerEntry], family: str | None
+) -> tuple[int, int]:
+    """The runs started in ``after`` within ``family`` (``None``: every family), and their variants not among
+    ``before``'s."""
+    seen = {variant_key(e) for e in _family_starts(before, family)}
+    later = _family_starts(after, family)
+    return len(later), len({variant_key(e) for e in later} - seen)
+
+
+def since_run(
+    entries: Sequence[LedgerEntry],
+    *,
+    run_id: str | None,
+    prefix_hash: str | None,
+    p_one_sided: float | None,
+    leg: str = "registered",
+    net_leg_p: float | None = None,
+    path: str | Path | None = None,
+    min_common: int | None = None,
+    first_entry_at: datetime | None = None,
+) -> SinceRun:
+    """The run ``run_id`` read against ``entries`` (the ledger as it stands; ``path`` holds its series files): its
+    sheet hash, variant and family come from its start entry, never from a sheet file, and its prefix must end at
+    its completion entry, whose hash is ``prefix_hash`` (the result's). ``leg``: ``registered`` (Sidak of
+    ``p_one_sided`` over N_eff), ``net_leg`` (Sidak of ``net_leg_p`` over the family's variants) or ``full_n``
+    (Sidak of ``p_one_sided`` over the family's variants: the plain leg of a long-biased book). ``min_common`` is
+    the run's common-dates minimum (its result's ``search.trials.min_common``; default ``COMMON_DATES_MIN`` for
+    its frequency); ``first_entry_at`` the ledger's first entry when the run was recorded (its result's
+    ``search.first_entry_at``), which tells a ledger that lost the run's entries from another ledger."""
+    if leg not in SINCE_LEGS:
+        raise QuantLabError("bad_option", f"leg must be one of {SINCE_LEGS}, got {leg!r}")
+    if run_id is None:
+        return SinceRun("not_recorded")
+    if _chain_problems(entries):
+        return SinceRun("ledger_changed")
+    done = next((i for i, e in enumerate(entries) if e.kind == "complete" and e.run_id == run_id), None)
+    start = next((e for e in entries if e.kind == "start" and e.run_id == run_id), None)
+    if done is None or start is None:
+        same = first_entry_at is not None and bool(entries) and entries[0].at == first_entry_at
+        return SinceRun("ledger_changed" if start is not None or same else "run_not_in_ledger")
+    if prefix_hash is not None and entries[done].hash != prefix_hash:
+        return SinceRun("ledger_changed")
+    root = resolve_ledger(path)
+    prefix, after = list(entries[: done + 1]), list(entries[done + 1 :])
+    family = _start_family(start)
+    cur_c = entries[done]
+    if min_common is None:
+        min_common = COMMON_DATES_MIN.get(cur_c.frequency, max(COMMON_DATES_MIN.values()))
+    then = _trial_set(prefix, start, cur_c, family=family, min_common=min_common, root=root)
+    now = _trial_set(entries, start, cur_c, family=family, min_common=min_common, root=root, own=True)
+    wide = _trial_set(entries, start, cur_c, family=None, min_common=min_common, root=root, own=True)
+    variants = leg != "registered"
+    p = net_leg_p if leg == "net_leg" else p_one_sided
+
+    def count(t: TrialSet) -> float:
+        return float(t.n) if variants else float(t.n_eff)
+
+    runs, new = _new_variants(prefix, after, family)
+    l_runs, l_new = _new_variants(prefix, after, None)
+    renamed = None
+    vh = start.variant_hash
+    if vh is not None:
+        for e in entries:
+            if e.kind == "start" and e.variant_hash == vh and _start_family(e) != family:
+                other = _start_family(e)
+                renamed = {
+                    "family": other,
+                    "variants": len({variant_key(x) for x in _family_starts(entries, other)}),
+                }
+                break
+    return SinceRun(
+        "runs_after" if l_runs else "current", "variants" if variants else "n_eff", runs, new, l_runs, l_new,
+        count(then), count(now), _p_sidak(p, count(then)), _p_sidak(p, count(now)), count(wide),
+        _p_sidak(p, count(wide)), renamed,
     )  # fmt: skip

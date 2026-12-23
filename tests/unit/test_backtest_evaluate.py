@@ -649,8 +649,9 @@ def test_double_run_results_differ_only_in_identity_and_counts(world, cat):
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}, "baselines": ["equal_weight"]})
     a = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
     b = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
-    keys = ("run_id", "created_at", "search.counts", "search.trials", "plain.n_variants")
+    keys = ("run_id", "created_at", "ledger", "search.counts", "search.trials", "plain.n_variants")
     assert a["search"]["counts"]["ledger_runs"] + 1 == b["search"]["counts"]["ledger_runs"]
+    assert a["ledger"]["run_id"] != b["ledger"]["run_id"]  # each run's own ledger identity
     assert _strip(a, *keys) == _strip(b, *keys)
 
 
@@ -745,7 +746,7 @@ def test_explicit_checkpoint_mismatch_stays_hard(tmp_path, world, cat):
         run_null(b, cat, run_backtest(b, cat), kind="relabel", draws=21, checkpoint=ck)
 
 
-KEYS = ("run_id", "created_at", "search.counts", "search.trials", "plain.n_variants")
+KEYS = ("run_id", "created_at", "ledger", "search.counts", "search.trials", "plain.n_variants")
 
 
 def test_result_does_not_depend_on_workers(tmp_path, world, cat):
