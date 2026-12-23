@@ -56,3 +56,25 @@ def test_another_sheet_still_mismatches(rundir):
     p.write_text(yaml.safe_dump(d, sort_keys=False), encoding="utf-8")
     with pytest.raises(QuantLabError, match=r"^\[sheet_mismatch\]"):
         check_journal(rundir / "run", sheet_path=p, with_data=True)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("schedule", "time", "close"),
+        ("execution", "unfilled", "carry_closed"),
+        ("schedule", "close_margin", 0),
+    ],
+)
+def test_a_sheet_that_writes_close_or_a_new_field_at_its_default_is_not_the_earlier_version(rundir, edit):
+    """That version had neither ``close`` nor these fields: writing them, even at today's default, is a sheet
+    of this version."""
+    import yaml
+
+    p = rundir / "data" / "sheet.yaml"
+    d = yaml.safe_load(p.read_text(encoding="utf-8"))
+    block, key, value = edit
+    d.setdefault(block, {})
+    d[block] = {**d[block], key: value}
+    p.write_text(yaml.safe_dump(d, sort_keys=False), encoding="utf-8")
+    assert earlier_sheet_hash(load_sheet(p)) is None
