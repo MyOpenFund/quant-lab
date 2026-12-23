@@ -481,7 +481,7 @@ def _recorded_run(
                        "the search counts do not include it")
         )  # fmt: skip
         return res
-    from quant_lab.backtest.search import SearchLedger, ledger_statistic, replay_hash, resolve_ledger
+    from quant_lab.backtest.search import SearchLedger, ledger_route, ledger_statistic, replay_hash
 
     book = SearchLedger(opts.ledger)
     run_id: list[str] = []
@@ -517,11 +517,7 @@ def _recorded_run(
                        "other predictions is another trial (a variant of its own); internal reruns pass "
                        "RunOptions(ledger=False)")
         )  # fmt: skip
-    if opts.ledger is not None and book.path.resolve() != resolve_ledger().resolve():
-        res.disclosures.append(
-            Disclosure("private_ledger", "the run was recorded in a ledger of its own (RunOptions.ledger), not "
-                       "the shared one: the shared counts do not include it")
-        )  # fmt: skip
+    res.ledger["route"] = ledger_route(opts.ledger)  # the evaluation discloses a ledger off the home one
     return res
 
 

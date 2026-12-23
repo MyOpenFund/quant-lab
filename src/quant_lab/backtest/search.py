@@ -72,6 +72,7 @@ __all__ = [
     "FAMILY_DEFAULT",
     "INFERENCE_HASH_BLOCKS",
     "LEDGER_ENV",
+    "LEDGER_ROUTES",
     "LEDGER_SCHEMA",
     "LOCK_TIMEOUT_S",
     "MERGE_MIN_DISTINCT",
@@ -91,15 +92,20 @@ __all__ = [
     "effective_trials",
     "entry_hash",
     "inference_hash",
+    "is_home_ledger",
     "ledger_genesis",
     "ledger_prefix",
+    "ledger_route",
     "ledger_statistic",
     "replay_hash",
     "resolve_ledger",
     "rho_bar_matrix",
     "search_counts",
+    "seed_twin_in_other_family",
+    "seedless_hash",
     "since_run",
     "statistic_key",
+    "variant_in_other_family",
     "variant_key",
 ]
 
@@ -177,6 +183,7 @@ class LedgerEntry(_Strict):
     sheet_hash: str | None = None
     variant_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     inference_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
+    seedless_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     family: str | None = None
     hypothesis: LedgerHypothesis | None = None
     currency: str | None = None
@@ -233,7 +240,7 @@ class LedgerEntry(_Strict):
         return json.loads(self.model_dump_json(by_alias=True, exclude=exclude or None))
 
 
-_OMIT_WHEN_NONE = ("variant_hash", "inference_hash")
+_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash")
 """Fields added to the entry after the ledger format was first written: dumped only when set."""
 
 
@@ -303,6 +310,66 @@ def inference_hash(sheet) -> str:
     fields = {k: v for k, v in variant_fields(sheet).items()
               if any(k == b or k.startswith(b + ".") for b in INFERENCE_HASH_BLOCKS)}  # fmt: skip
     return _sha(_dumps({"revision": VARIANT_REVISION, "fields": fields}))
+
+
+def seedless_hash(sheet) -> str:
+    """The variant hash of ``sheet`` with its seed set to 0: two variants that differ only by their seed share it
+    (recorded on start entries, read by ``seed_twin_in_other_family``)."""
+    from quant_lab.backtest.sheet import variant_hash
+
+    return variant_hash(sheet.model_copy(update={"seed": 0}))
+
+
+LEDGER_ROUTES = ("option", "environment", "home")
+
+
+def ledger_route(path: str | Path | None = None) -> str:
+    """How ``resolve_ledger(path)`` found its directory: ``option`` (``path``: ``RunOptions.ledger``, ``--ledger``),
+    ``environment`` (``QUANT_LAB_LEDGER``) or ``home`` (``~/.quant-lab/ledger/``)."""
+    if path is not None:
+        return "option"
+    return "environment" if os.environ.get(LEDGER_ENV) else "home"
+
+
+def is_home_ledger(path: str | Path | None = None) -> bool:
+    """The ledger ``path`` resolves to is the shared home ledger ``~/.quant-lab/ledger/``."""
+    home = Path.home() / ".quant-lab" / "ledger"
+    try:
+        return resolve_ledger(path).resolve() == home.resolve()
+    except OSError:
+        return False
+
+
+def variant_in_other_family(
+    entries: Sequence[LedgerEntry], start: LedgerEntry
+) -> tuple[str | None, int] | None:
+    """The first other family (``None``: a ``family: "*"`` run) in ``entries`` holding a start entry with
+    ``start``'s variant hash (an exact rename), with that family's variant count; ``None`` without one or for an
+    entry without a variant hash."""
+    return _twin(entries, start, "variant_hash", same_variant=True)
+
+
+def seed_twin_in_other_family(
+    entries: Sequence[LedgerEntry], start: LedgerEntry
+) -> tuple[str | None, int] | None:
+    """The first other family holding a start entry that differs from ``start`` only by its seed (the same
+    ``seedless_hash``, another variant hash), with that family's variant count."""
+    return _twin(entries, start, "seedless_hash", same_variant=False)
+
+
+def _twin(entries, start, field_name: str, *, same_variant: bool):
+    key = getattr(start, field_name)
+    if key is None:
+        return None
+    family = _start_family(start)
+    for e in entries:
+        if e.kind != "start" or getattr(e, field_name) != key or _start_family(e) == family:
+            continue
+        if not same_variant and e.variant_hash == start.variant_hash:
+            continue
+        other = _start_family(e)
+        return other, len({variant_key(x) for x in _family_starts(entries, other)})
+    return None
 
 
 def effective_family(sheet) -> str | None:
@@ -660,6 +727,7 @@ class SearchLedger:
             {
                 "kind": "start", "run_id": run_id, "sheet_id": sheet.id, "sheet_hash": sheet_hash(sheet),
                 "variant_hash": variant_hash(sheet), "inference_hash": inference_hash(sheet),
+                "seedless_hash": seedless_hash(sheet),
                 "family": sheet.family, "hypothesis": _hypothesis(sheet), "currency": _currency(sheet),
                 "data_fingerprint": data_fingerprint,
                 "model_code_version": {str(k): (None if v is None else str(v)) for k, v in model_code_version.items()},
@@ -1080,10 +1148,12 @@ def effective_trials(
     current_run_id: str,
     path: str | Path | None = None,
     through: Literal["prefix", "ledger"] = "prefix",
+    family: Any = "sheet",
 ) -> TrialSet:
     """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)`` (``through="prefix"``)
     or on every entry now (``"ledger"``: the run read later, its own variant represented by its own completion),
-    within the sheet's family (``effective_family``). The hash chain read is verified first
+    within the sheet's family (``effective_family``; ``family=None`` the whole ledger, another string that family).
+    The hash chain read is verified first
     (``[ledger_chain_broken]``). Each variant is its latest completed uncut run (its latest cut run only when it has
     no uncut one); a variant without a completion counts as independent. Comparable ``signal_link`` variants whose
     series files are read, hash-checked and identical (``statistic_key``), put to the same test
@@ -1109,7 +1179,8 @@ def effective_trials(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )
     cur_c = prefix[-1]
-    return _trial_set(window, cur_start, cur_c, family=effective_family(sheet),
+    fam = effective_family(sheet) if family == "sheet" else family
+    return _trial_set(window, cur_start, cur_c, family=fam,
                       min_common=_common_dates_min(sheet, cur_c.frequency), root=root,
                       own=through == "ledger")  # fmt: skip
 

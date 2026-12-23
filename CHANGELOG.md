@@ -384,6 +384,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   over the family's variants beyond the default gap 0.2 whatever its threshold (`evaluate.FULL_N_GAP`; a raised
   threshold is disclosed `net_leg_threshold_raised`; the field is capped at 1). `sidak_passes_dsr_does_not` flags
   a Šidák pass the DSR indication does not share. `mde_t` refuses an effect it did not solve.
+- **Family and ledger changes disclosed.** `ledger_not_default` (the ledger's route, first entry, runs and
+  variants; replaces `private_ledger`), `family_small_ledger_large` at `evaluation.search.ledger_family_ratio` with
+  `search.ledger_wide` (`{n_eff, corrected_p, counts}`), `variant_in_other_family` (an exact rename) and
+  `seed_twin_in_other_family` (another seed of the sheet in another family: start entries record `seedless_hash`).
+  Nothing is blocked. `effective_trials(..., family=)`; `search.ledger_route`, `is_home_ledger`.
 - **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
   PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
   runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain
@@ -466,6 +471,9 @@ written against the development tree:
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
 - `--ledger off` runs (and `RunOptions(ledger=False)` evaluations) are degraded (`not_recorded`) and exit 3.
+- `private_ledger` is now `ledger_not_default`, and it fires for a `QUANT_LAB_LEDGER` ledger too (every test run
+  under the per-test ledger carries it). Start entries gain `seedless_hash` (left out of the dump when absent, so
+  older entries keep their hashes; earlier code refuses a ledger holding new entries).
 - `result.json` gains `ledger` (absent in older results, which `read_result` matches by content). The schema id
   stays `backtest-result/v1` and its records forbid unknown fields, so code before this version refuses a new
   `result.json` (`[bad_result]`): read new results with this version.

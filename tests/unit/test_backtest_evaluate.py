@@ -653,6 +653,8 @@ def _strip(d: dict, *paths: str) -> dict:
         for k in head:
             x = x[k]
         x.pop(last)
+    # the ledger's size is a count: the disclosure that states it moves with every run recorded
+    d["disclosures"] = [x for x in d.get("disclosures", []) if x["code"] != "ledger_not_default"]
     return d
 
 
@@ -1707,3 +1709,85 @@ def test_sidak_passing_where_the_dsr_does_not_is_disclosed():
     assert evaluate_mod._route_disagreement(0.20, dsr(0.90)) is None  # neither: nothing to flag
     assert evaluate_mod._route_disagreement(0.01, None) is None
     assert evaluate_mod._route_disagreement(0.01, dsr(math.nan)) is None
+
+
+# --- the ledger, the family and renamed variants ---------------------------------------------------------------
+
+
+def _ratio_game(tmp_path, ledger_variants: int, family_variants: int, *, renamed_seed=None):
+    """A real run in family ``game`` after ``family_variants - 1`` noise variants of its family and the rest of
+    ``ledger_variants`` in other families; with ``renamed_seed``, a variant of that seed recorded in family ``old``
+    first (the same variant hash)."""
+    from ledger_game import game_sheet, game_world, noise, record_noise
+
+    w = game_world()
+    led = tmp_path / "ledger"
+    book = SearchLedger(led)
+    if renamed_seed is not None:
+        record_noise(book, game_sheet(w, renamed_seed, family="old"), noise(7))
+    for k in range(family_variants - 1):
+        record_noise(book, game_sheet(w, 100 + k), noise(k))
+    others = ledger_variants - family_variants - (renamed_seed is not None)
+    for k in range(others):
+        record_noise(book, game_sheet(w, 300 + k, family=f"other{k % 3}"), noise(300 + k))
+    s = game_sheet(w, 0)
+    return run_backtest(s, w.catalog(), options=RunOptions(ledger=led)).evaluation
+
+
+def _codes(e):
+    return {d.code: d for d in e.disclosures}
+
+
+@pytest.mark.parametrize(
+    ("ledger", "family", "fires"), [(5, 1, True), (4, 1, False), (16, 4, False), (100, 20, True)]
+)
+def test_family_small_ledger_large_at_the_ratio(tmp_path, ledger, family, fires):
+    e = _ratio_game(tmp_path, ledger, family)
+    assert (e.search.counts.ledger_variants, e.search.counts.family_variants) == (ledger, family)
+    assert ("family_small_ledger_large" in _codes(e)) is fires
+    assert (e.search.ledger_wide is not None) is fires
+    if fires:
+        lw = e.search.ledger_wide
+        assert lw["corrected_p"] == sidak(e.registered.p_one_sided, lw["n_eff"])
+        assert lw["n_eff"] > e.search.n_eff and lw["corrected_p"] >= e.decision["analytic_p_corrected"]
+        assert e.to_dict()["search"]["ledger_wide"] == lw
+
+
+def test_a_renamed_variant_is_disclosed_with_the_whole_ledger(tmp_path):
+    e = _ratio_game(tmp_path, 6, 1, renamed_seed=0)  # the run's own variant first recorded in family "old"
+    c = _codes(e)
+    assert "family_small_ledger_large" in c and "old" in c["variant_in_other_family"].message
+    assert c["variant_in_other_family"].count == 1
+    assert not set(c) & set(e.decision["disclosures"]) - {"nulls_not_run"}  # disclosed, nothing is blocked
+
+
+def test_a_new_variant_in_a_new_family_is_not_a_rename(tmp_path):
+    assert "variant_in_other_family" not in _codes(_ratio_game(tmp_path, 6, 1))
+
+
+def test_a_seed_twin_in_another_family_is_flagged(tmp_path):
+    e = _ratio_game(tmp_path, 6, 1, renamed_seed=9)  # another seed of the run's sheet, in family "old"
+    c = _codes(e)
+    assert "variant_in_other_family" not in c and "old" in c["seed_twin_in_other_family"].message
+
+
+def test_the_environment_ledger_discloses_its_age_and_size(monkeypatch, tmp_path, s, cat):
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(tmp_path / "x"))
+    run_backtest(s, cat)
+    e = run_backtest(s, cat).evaluation
+    m = _codes(e)["ledger_not_default"].message
+    assert "QUANT_LAB_LEDGER" in m and "2 runs" in m and "1 variant" in m and "first entry" in m
+
+
+def test_an_option_ledger_names_the_option(tmp_path, s, cat):
+    e = run_backtest(s, cat, options=RunOptions(ledger=tmp_path / "own")).evaluation
+    m = _codes(e)["ledger_not_default"].message
+    assert "RunOptions.ledger" in m and "1 run" in m
+    assert "private_ledger" not in _codes(e)
+
+
+def test_the_home_ledger_discloses_nothing(monkeypatch, tmp_path, s, cat):
+    monkeypatch.delenv("QUANT_LAB_LEDGER")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    e = run_backtest(s, cat).evaluation
+    assert "ledger_not_default" not in _codes(e) and e.search.counts is not None

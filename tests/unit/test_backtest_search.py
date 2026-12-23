@@ -654,7 +654,7 @@ def test_explicit_ledger_option(tmp_path):
     res = run_backtest(run_sheet(w), w.catalog(), options=RunOptions(ledger=tmp_path / "mine"))
     assert [e.run_id for e in SearchLedger(tmp_path / "mine").entries()] == [res.ledger["run_id"]] * 2
     assert SearchLedger().entries() == []
-    assert "private_ledger" in codes(res.disclosures)
+    assert "ledger_not_default" in codes(res.evaluation.disclosures) and res.ledger["route"] == "option"
 
 
 def test_not_recorded_is_disclosed():
@@ -663,7 +663,7 @@ def test_not_recorded_is_disclosed():
     assert "not_recorded" in codes(res.disclosures) and not res.ledger["recorded"]
     assert SearchLedger().entries() == []
     plain = codes(run_backtest(run_sheet(w), w.catalog()).disclosures)
-    assert not {"not_recorded", "private_ledger", "replayed_run_recorded"} & set(plain)
+    assert not {"not_recorded", "replayed_run_recorded"} & set(plain)
 
 
 def test_out_dir_run_is_recorded(tmp_path):
@@ -1810,3 +1810,47 @@ def test_seeds_on_one_series_stay_one_trial_and_are_counted():
         rid = record(led, sheet(seed=k), v)
     t = effective_trials(led.entries(), sheet(seed=5), current_run_id=rid, path=led.path)
     assert (t.n, t.seed_variants, t.test_variants) == (6, 5, 0) and t.n_eff == pytest.approx(1.0)
+
+
+def test_seedless_hash_joins_seeds_only():
+    from quant_lab.backtest.search import seedless_hash
+
+    assert (
+        seedless_hash(sheet(seed=1))
+        == seedless_hash(sheet(seed=2))
+        != seedless_hash(sheet(seed=1, hypothesis={"quantity": "excess_return", "direction": "less"}))
+    )
+    led = SearchLedger()
+    record(led, sheet(seed=3), np.zeros(5))
+    start = led.entries()[0]
+    assert start.seedless_hash == seedless_hash(sheet(seed=3)) and start.variant_hash == variant_hash(
+        sheet(seed=3)
+    )
+
+
+def test_rename_and_seed_twin_detectors():
+    from quant_lab.backtest.search import seed_twin_in_other_family, variant_in_other_family
+
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="old"), np.zeros(5))
+    record(led, sheet(seed=4, family="old"), np.zeros(5))
+    record(led, sheet(seed=0, family="new"), np.zeros(5))
+    record(led, sheet(seed=8, family="*"), np.zeros(5))
+    entries = led.entries()
+    starts = [e for e in entries if e.kind == "start"]
+    assert variant_in_other_family(entries, starts[2]) == ("old", 2)
+    assert seed_twin_in_other_family(entries, starts[2]) == ("old", 2)  # seed 4 differs only by its seed
+    assert variant_in_other_family(entries, starts[3]) is None
+    assert seed_twin_in_other_family(entries, starts[3])[0] == "old"
+    old = starts[0].model_copy(update={"variant_hash": None, "seedless_hash": None})
+    assert variant_in_other_family(entries, old) is None and seed_twin_in_other_family(entries, old) is None
+
+
+def test_ledger_route_and_home(monkeypatch, tmp_path):
+    from quant_lab.backtest.search import is_home_ledger, ledger_route
+
+    assert ledger_route(tmp_path) == "option" and ledger_route() == "environment"
+    monkeypatch.delenv("QUANT_LAB_LEDGER")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert ledger_route() == "home" and is_home_ledger() and not is_home_ledger(tmp_path / "x")
+    assert is_home_ledger(tmp_path / ".quant-lab" / "ledger")

@@ -25,7 +25,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `close`, or a local `"HH:MM"`; `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`), `unfilled` (`carry_closed`, or `cancel`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2, at most 1), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1) |
 
 `random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
 or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
@@ -1547,8 +1547,10 @@ Every top-level run is counted, so a correction knows how many variants were tri
 schema `quant-lab/ledger/v1`).
 
 **Where.** `RunOptions.ledger` names the ledger directory; unset, `resolve_ledger` takes `QUANT_LAB_LEDGER`, then
-`~/.quant-lab/ledger/`. It is created on the first write. A run recorded in another directory than that shared
-one discloses `private_ledger`: the shared counts do not include it. `RunOptions(ledger=False)` records nothing
+`~/.quant-lab/ledger/`. It is created on the first write (`search.ledger_route`: `option`, `environment` or
+`home`, in `BacktestResult.ledger["route"]`). A run recorded in another directory than the home ledger discloses
+`ledger_not_default` with its route (`RunOptions.ledger` / `--ledger`, or `QUANT_LAB_LEDGER`), its first entry's
+date and its size (runs and variants): the home counts do not include it (it replaces `private_ledger`). `RunOptions(ledger=False)` records nothing
 and the run discloses `not_recorded`; the look-ahead reruns pass it, and so must every internal rerun (nulls,
 baselines, the benchmark run), since they read no new real result. The tests point `QUANT_LAB_LEDGER` at a
 fresh directory per test (`tests/conftest.py`; module- and session-scoped fixtures use one per session), so no
@@ -1621,10 +1623,15 @@ ledgers consistently. Both counts are printed, the family's and the whole ledger
 the default discloses `family_defaulted` ("the family is the sheet id <id>: the ledger holds <n> variants in
 all"). Two moves escape the family count, and `validate` cannot see either: renaming the sheet id for each
 variant, and a sheet that ran under family F and then drops the line (it is then counted alone, in its sheet
-id's family). A new `family` name, or another ledger (a `QUANT_LAB_LEDGER` that points elsewhere, which is
-not disclosed as `private_ledger` since it is the ledger the run resolves as shared), restarts the count at one
-trial: the corrected p and `attainable` use the family's count, and the whole ledger's count printed beside it
-corrects nothing. A run's counts are also frozen at its own completion: variants recorded after it do not correct
+id's family). A new `family` name, or another ledger (a `QUANT_LAB_LEDGER` that points elsewhere), restarts the
+count at one trial: the corrected p and `attainable` use the family's count. Both are disclosed, nothing is
+blocked [OURS]: another ledger as `ledger_not_default` (its age and size); the run's variant hash recorded under
+another family of its prefix as `variant_in_other_family` (an exact rename, naming that family and its variant
+count), another seed of the run's sheet there as `seed_twin_in_other_family` (start entries record
+`seedless_hash`, the variant hash with the seed at 0); and a family small in a large ledger
+(ledger variants at least `evaluation.search.ledger_family_ratio`, 5, times the family's, and more) as
+`family_small_ledger_large`, with the whole ledger's N_eff and corrected p in `search.ledger_wide`
+(`{n_eff, corrected_p, counts}`; variant counts under the net leg or a long-biased book's plain leg). A run's counts are also frozen at its own completion: variants recorded after it do not correct
 it (rerun it to read the current count). Keep one `family` name across every variant of an idea, and one ledger.
 
 **Older ledgers.** A start entry written before entries carried a variant hash has none and keys by its sheet
@@ -1811,7 +1818,7 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `not_recorded`. `--no-lookahead` skips the
   look-ahead test (the result discloses `lookahead_not_run`); without it the sheet's
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
-  (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
+  (`RunOptions.ledger`; a ledger other than the home one is disclosed `ledger_not_default`), `--ledger off`
   records nothing: the result discloses `not_recorded`, the decision is degraded (`not_recorded`) and the run
   exits `3` with `[not_recorded]` (`--degraded-ok` for `0`; `./off` names a folder called `off`); without it
   the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--null-estimate` adds `null_estimate` to the
@@ -2179,7 +2186,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | lock failure other than held | `[ledger_lock_unsupported]` at once (a local disk is needed; NFS `nolock` locks per client) | `search._try_lock` | [OURS] |
 | ledger directory not writable | `[ledger_unwritable]` at once, naming `QUANT_LAB_LEDGER` and `ledger=False` | `search._ledger_io` | [OURS] |
 | interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
-| private ledger | a recorded run outside the shared ledger discloses `private_ledger` | `engine` | [OURS] |
+| ledger off the home one | a recorded run outside `~/.quant-lab/ledger/` discloses `ledger_not_default` (route, first entry, runs, variants) | `search.ledger_route`, `search.is_home_ledger`, `evaluate._ledger_disclosures` | [OURS] |
+| renamed and seed-twin variants | `variant_in_other_family` (the variant hash in another family of the prefix), `seed_twin_in_other_family` (the seedless hash) | `search.variant_in_other_family`, `search.seed_twin_in_other_family`, `search.seedless_hash` | [OURS] |
 | `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |
 | `explain` silent fields | `schema`, `sources.*.kind` | `explain.EXPLAIN_SILENT` | [OURS] |
 | `explain` numbers | `{:g}`, or the exact shortest form when `{:g}` would round | `explain.EXPLAIN_FORMAT`, `explain.fmt_number` | spec (`{:g}`); the exact fallback [OURS] |

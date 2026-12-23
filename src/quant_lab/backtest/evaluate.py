@@ -1115,7 +1115,9 @@ class SearchBlock:
     the run was not recorded), the ``correction`` (``sidak`` or ``none``; ``dsr`` in results written before the
     Sidak route), the Sidak-corrected one-sided p, the ``DSRResult`` (an indication, for a DSR-indicated hypothesis),
     the ledger check (``expect_hash`` the run's prefix hash) and,
-    per quantity reported, its estimate, t, one-sided p, correction and corrected p (``by_quantity``)."""
+    per quantity reported, its estimate, t, one-sided p, correction and corrected p (``by_quantity``);
+    ``ledger_wide`` (``{n_eff, corrected_p, counts}``) when the family is small in a large ledger
+    (``family_small_ledger_large``), else ``None``."""
 
     counts: SearchCounts | None
     trials: TrialSet | None
@@ -1124,6 +1126,7 @@ class SearchBlock:
     dsr: DSRResult | None
     ledger_check: LedgerCheck | None
     by_quantity: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ledger_wide: dict[str, Any] | None = None
 
     @property
     def n_eff(self) -> float:
@@ -1138,7 +1141,7 @@ class SearchBlock:
             "dsr": None if self.dsr is None else self.dsr.to_dict(),
             "first_entry_at": None if self.counts is None else self.counts.to_dict()["first_entry_at"],
             "ledger_check": None if self.ledger_check is None else {"ok": self.ledger_check.ok},
-            "by_quantity": self.by_quantity,
+            "by_quantity": self.by_quantity, "ledger_wide": self.ledger_wide,
         })  # fmt: skip
 
 
@@ -1311,6 +1314,56 @@ def _search(sheet: StrategySheet, real: BacktestResult) -> tuple[SearchCounts | 
     return counts, trials, _prefix_check(SearchLedger(path).path, prefix)
 
 
+def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: SearchCounts,
+                        trials: TrialSet) -> tuple[list[Disclosure], TrialSet | None]:  # fmt: skip
+    """``ledger_not_default`` (a ledger other than ``~/.quant-lab/ledger/``: its route, first entry and size),
+    ``variant_in_other_family`` and ``seed_twin_in_other_family`` (the run's variant, or another seed of its sheet,
+    recorded in another family of its prefix) and, beyond ``evaluation.search.ledger_family_ratio``, the whole
+    ledger's trials (``family_small_ledger_large``). Disclosures only: nothing is blocked [OURS]."""
+    from quant_lab.backtest.search import (
+        is_home_ledger,
+        seed_twin_in_other_family,
+        variant_in_other_family,
+    )
+
+    path = real.result_inputs.get("ledger_path")
+    run_id = real.ledger["run_id"]
+    entries = SearchLedger(path).entries()
+    prefix = ledger_prefix(entries, run_id)
+    start = next(e for e in prefix if e.kind == "start" and e.run_id == run_id)
+    out: list[Disclosure] = []
+    route = real.ledger.get("route")
+    if not is_home_ledger(path):
+        how = {"option": "RunOptions.ledger (--ledger)", "environment": "QUANT_LAB_LEDGER"}.get(
+            route, str(route)
+        )
+        first = counts.first_entry_at.date().isoformat() if counts.first_entry_at is not None else "none"
+        runs, var = counts.ledger_runs, counts.ledger_variants
+        out.append(Disclosure("ledger_not_default", f"the run is recorded in the ledger named by {how}, not the "
+                              f"home ledger ~/.quant-lab/ledger/: first entry {first}, {runs} run"
+                              f"{'s' if runs != 1 else ''} and {var} variant{'s' if var != 1 else ''} in it",
+                              runs))  # fmt: skip
+    twin = variant_in_other_family(prefix, start)
+    if twin is not None:
+        fam, k = twin
+        where = "the whole ledger (family '*')" if fam is None else f"family {fam!r}"
+        out.append(Disclosure("variant_in_other_family", f"this run's variant is also recorded in {where} ({k} "
+                              f"variant{'s' if k != 1 else ''}): a new family name does not reset the search", k))  # fmt: skip
+    seed = seed_twin_in_other_family(prefix, start)
+    if seed is not None:
+        fam, k = seed
+        where = "the whole ledger (family '*')" if fam is None else f"family {fam!r}"
+        out.append(Disclosure("seed_twin_in_other_family", f"another seed of this run's sheet is recorded in {where} "
+                              f"({k} variant{'s' if k != 1 else ''}): a near-duplicate under another family name",
+                              k))  # fmt: skip
+    ratio = float(sheet.evaluation.search.ledger_family_ratio)
+    wide = None
+    if counts.family is not None and counts.ledger_variants > counts.family_variants \
+            and counts.ledger_variants >= ratio * counts.family_variants:  # fmt: skip
+        wide = effective_trials(entries, sheet, current_run_id=run_id, path=path, family=None)
+    return out, wide
+
+
 def _search_changed(sheet: StrategySheet) -> str:
     """The ``evaluation.search`` fields at a non-default value, as ``name value`` pairs; empty at the defaults."""
     spec, default = sheet.evaluation.search, SearchSpec()
@@ -1339,6 +1392,10 @@ def _prefix_check(root: Path, prefix) -> LedgerCheck:
             problems.append(f"run {e.run_id}: series file missing or changed")
     return LedgerCheck(chain and series_ok, chain, series_ok, len(prefix), prefix[0].at if prefix else None,
                        "; ".join(problems[:10]) or None, 0, True)  # fmt: skip
+
+
+def _num_text(x) -> str:
+    return "not available" if x is None else f"{float(x):.4g}"
 
 
 def _f(x) -> float | None:
@@ -1737,6 +1794,10 @@ def _evaluate(
         disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable trials for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "
                                       "with more trials than observations"))  # fmt: skip
+    wide = None
+    if counts is not None:
+        found, wide = _ledger_disclosures(sheet, real, counts, trials)
+        disclosures.extend(found)
     n_eff = float(trials.n_eff) if trials is not None else 1.0
     correction, corrected_p, dsr = _route(sheet, registered, values, trials)
     indicated = dsr_indicated(sheet)
@@ -1877,6 +1938,19 @@ def _evaluate(
                 "annualised_reason": none,
             }
         mde[sheet.hypothesis.quantity] = m
+    if wide is not None and sheet.hypothesis is not None:  # the whole ledger beside the family
+        on_variants = nl.judged is not None or plain_leg_full_n(nl)
+        p_w = nl.judged.p_one_sided if nl.judged is not None else registered.p_one_sided
+        n_w = float(wide.n) if on_variants else float(wide.n_eff)
+        lw = json_safe({"n_eff": n_w, "corrected_p": _f(sidak(p_w, n_w)) if p_w is not None else None,
+                        "counts": "variants" if on_variants else "n_eff"})  # fmt: skip
+        search = replace(search, ledger_wide=lw)
+        c = search.counts
+        disclosures.append(Disclosure("family_small_ledger_large", f"the family {c.family!r} holds "
+                                      f"{c.family_variants} of the ledger's {c.ledger_variants} variants (at least "
+                                      f"{sheet.evaluation.search.ledger_family_ratio:g} times): over the whole "
+                                      f"ledger the count is {n_w:.4g} and the corrected p {_num_text(lw['corrected_p'])}",
+                                      c.ledger_variants))  # fmt: skip
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
     if decision["analytic_leg"] == "registered":
         disagree = _route_disagreement(corrected_p, dsr)

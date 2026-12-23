@@ -543,7 +543,7 @@ def test_run_records_in_the_given_ledger(folder, tmp_path, monkeypatch):
     assert search_counts(entries, load_sheet(folder / "strategy.yaml")).ledger_runs == 1
     assert body["ledger"]["recorded"] and body["ledger"]["prefix_hash"] == entries[-1].hash
     assert body["ledger"]["dir"] == "L"  # outside the sheet folder: its name only
-    assert "private_ledger" in body["disclosures"] and "not_recorded" not in body["disclosures"]
+    assert "ledger_not_default" in body["disclosures"] and "not_recorded" not in body["disclosures"]
     assert SearchLedger(shared).entries() == []
 
 
