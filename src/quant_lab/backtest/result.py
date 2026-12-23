@@ -20,9 +20,11 @@ and the plain box answers "indication, not a test". Fields:
   those after it; for a model without one whose params name a ``measure_params.vector_source``, the encoder's
   effective cutoff (``encoder_training_cutoff`` or ``encoder_release_date``). A side without a session has
   ``n = 0``, no numbers and a note, and the run discloses ``card_split_one_sided``; no cutoff gives ``None``
-  and ``no_card_cutoff``;
-- ``curves``: the final booking and attribution equity, their gap (final and largest absolute) and the
-  first-release gap (``first_release_curve``);
+  and ``no_card_cutoff``; the metrics, the inference and the split read the sessions up to and including the
+  bankruptcy session under ``on_bankrupt: stop`` (``inference.metrics_cut``);
+- ``curves``: the final booking and attribution equity (0 after a floor), their gap (final and largest
+  absolute) and the first-release gap (``first_release_curve``), both gaps on the attribution as booked
+  (``BacktestResult.raw_attribution`` after a floor: the floor is not a correction);
 - ``lookahead_test`` (the report and its box), ``journal`` (last hash, line count, the check without data);
 - ``diagnostics``: the run's counters, the measure cache's hits and misses, the age of the newest price the
   model read at each decision (min, median, max hours), the exits from the tradable universe,
@@ -32,11 +34,14 @@ and the plain box answers "indication, not a test". Fields:
 - ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
   when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
 - the evaluation blocks (``BacktestResult.evaluation``, ``evaluate.Evaluation``): ``hypothesis``, ``registered``,
-  ``risk``, ``search`` (counts, trials, correction, corrected p, DSR, ``first_entry_at``, ``ledger_check.ok``,
-  ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports without their timings), ``mde`` and
-  ``decision`` (the rule's components, ``verdict`` None); ``None`` blocks for a cut run (``evaluation_not_run``);
+  ``risk``, ``search`` (counts, trials, correction, the plain leg's corrected p, ``corrected_p_leg``, DSR,
+  ``first_entry_at``, ``ledger_check.ok``, ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports
+  without their timings), ``mde``, ``decision`` (the rule's components, ``analytic_leg``, ``verdict`` None),
+  ``exposure`` and ``net_leg`` (``Evaluation.exposure``, ``Evaluation.net_leg``); ``None`` blocks for a cut run
+  (``evaluation_not_run``);
 - ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
-  number a field of the result) and what the run does not show.
+  number a field of the result; the net leg's line when it judges the analytic leg) and what the run does not
+  show.
 """
 
 from __future__ import annotations
@@ -240,6 +245,8 @@ class StrategyResult(_M):
     mde: dict[str, dict[str, Any]]
     decision: dict[str, Any] | None
     plain: PlainBox
+    exposure: dict[str, Any] | None = None
+    net_leg: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -426,26 +433,33 @@ def build_strategy_result(res) -> StrategyResult:
     genesis = journal_genesis(res.sheet_hash, res.data_fingerprint)
     last_hash = lines[-1].hash if lines else genesis
     check = check_journal_lines(lines, last_hash=last_hash, genesis=genesis)
+    from quant_lab.backtest.inference import metrics_cut
+
+    eq_m, n_decisions = metrics_cut(res)  # up to the bankruptcy session under on_bankrupt: stop
     legs: dict[str, float] = {}
-    for rec in res.intervals:
+    for rec in res.intervals[:n_decisions]:
         for k, v in rec.cash_legs.items():
             legs[k] = legs.get(k, 0.0) + float(v)
     metrics = performance_metrics(
-        eq, initial_equity=initial, turnover=[x.turnover for x in lines], cash_legs=legs
+        eq_m, initial_equity=initial, turnover=[x.turnover for x in lines[:n_decisions]], cash_legs=legs
     )
     disclosures = [Notice(code=d.code, message=d.message, count=d.count) for d in res.disclosures]
     warnings: list[Notice] = []
 
-    x_all = excess_returns(eq) if len(eq) else np.zeros(0)
+    # the inference and the card split read the sessions the metrics read (up to the bankruptcy session)
+    x_all = excess_returns(eq_m) if len(eq_m) else np.zeros(0)
     ok = np.isfinite(x_all)
     x = x_all[ok]
     if sheet.cash.rate is None:
         disclosures.append(Notice(code="excess_is_raw", message="no cash rate: the excess returns are the raw "
                                   "returns (a cash return of zero)"))  # fmt: skip
     lv = np.asarray(eq["attribution"], dtype=float) if len(eq) else np.zeros(0)
-    if (lv <= 0).any():
+    # the attribution as booked (before a floor): the curve gaps and equity_not_positive count what the book did,
+    # so the floor never shows as a correction
+    raw = res.raw_attribution if res.raw_attribution is not None else lv
+    if (raw <= 0).any():
         disclosures.append(Notice(code="equity_not_positive", message="the attribution equity reached zero or "
-                                  "below: CAGR and Calmar are not defined", count=int((lv <= 0).sum())))  # fmt: skip
+                                  "below: CAGR and Calmar are not defined", count=int((raw <= 0).sum())))  # fmt: skip
 
     cut = _card_cutoff(mdl, catalog)
     split = None
@@ -455,7 +469,9 @@ def build_strategy_result(res) -> StrategyResult:
     else:
         c, basis, src = cut
         days = (
-            np.array([s <= c for s in eq["session"]], dtype=bool)[ok] if len(eq) else np.zeros(0, dtype=bool)
+            np.array([s <= c for s in eq_m["session"]], dtype=bool)[ok]
+            if len(eq_m)
+            else np.zeros(0, dtype=bool)
         )
         split = CardSplit(cutoff=c.isoformat(), basis=basis, source=src,
                           before=_side(x[days], "on or before"), after=_side(x[~days], "after"))  # fmt: skip
@@ -471,12 +487,12 @@ def build_strategy_result(res) -> StrategyResult:
         fr = None
         disclosures.append(Notice(code="first_release_gap_unavailable", message=scrub_paths(str(e))))
     if fr is not None:
-        first = _gap(lv, fr)
+        first = _gap(raw, fr)
     booking = np.asarray(eq["booking"], dtype=float) if len(eq) else np.zeros(0)
     curves = Curves(
         booking_final=_f(booking[-1]) if booking.size else None,
         attribution_final=_f(lv[-1]) if lv.size else None,
-        gap=_gap(booking, lv),
+        gap=_gap(booking, raw),
         first_release_gap=first,
         equity_sha256=hashlib.sha256(res.equity_parquet).hexdigest(),
     )
@@ -600,12 +616,15 @@ def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
     h = sheet.hypothesis
     out: dict[str, Any] = {"hypothesis": None if h is None else h.model_dump(mode="json")}
     if ev is None:
-        out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None)
+        out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None,
+                   exposure=None, net_leg=None)  # fmt: skip
         return out
+    nl = getattr(ev, "net_leg", None)
     out.update(
         registered=ev.registered.to_dict(), risk=ev.risk, search=ev.search.to_dict(),
         baselines=[b.to_dict() for b in ev.baselines], nulls=ev.nulls.to_dict(timings=False), mde=ev.mde,
-        decision=ev.decision,
+        decision=ev.decision, exposure=getattr(ev, "exposure", None) or None,
+        net_leg=None if nl is None else nl.to_dict(),
     )  # fmt: skip
     return out
 
@@ -626,18 +645,32 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         c = s.counts
         since = "" if c.first_entry_at is None else f" since {c.first_entry_at.date().isoformat()}"
         fam = "the whole ledger" if c.family is None else repr(c.family)
+        k = s.trials.merged_identical if s.trials is not None else 0
+        merged = f"; {k} identical series merged" if k else ""
         n_variants = (f"{c.ledger_variants} variants tried{since}; {c.family_variants} in family {fam} "
-                      f"(N_eff {_num(s.n_eff)})")  # fmt: skip
+                      f"(N_eff {_num(s.n_eff)}{merged})")  # fmt: skip
     q = ev.registered.quantity
     m = ev.mde.get(q) or {}
+    nl = getattr(ev, "net_leg", None)
+    judged = nl is not None and nl.judged is not None
+    # under the net leg the effect is the margin over the matched reference, not the registered quantity itself
+    on = f"over the matched {nl.against.replace('_', '-')} book" if judged else f"on {q}"
+    if judged and nl.against == "alpha":
+        on = "on the alpha"
+    elif judged and nl.against == "scaled_benchmark":
+        on = "over the benchmark scaled to the book's exposure"
     if m.get("value") is None:
-        mde_text = f"no minimum detectable effect for {q}: {m.get('reason') or 'not available'}"
+        mde_text = f"no minimum detectable effect {on}: {m.get('reason') or 'not available'}"
     else:
         beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
-        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) on {q} could not "
+        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) {on} could not "
                     f"have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
-    if s.correction == "dsr":
+    if nl is not None and nl.judged is not None:  # the analytic leg is the net leg: not the plain DSR or p
+        trials = "trial" if nl.n_trials == 1 else "trials"
+        first = (f"net leg vs {nl.against.replace('_', ' ')} at {_num(nl.exposure)}x: t {_num(nl.judged.t)}, "
+                 f"Sidak p {_num(nl.corrected_p)} over {nl.n_trials} {trials}")  # fmt: skip
+    elif s.correction == "dsr":
         first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
         first = f"Sidak-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"

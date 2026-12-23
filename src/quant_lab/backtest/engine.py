@@ -61,6 +61,7 @@ from quant_lab.backtest.models import (
     validate_prediction,
 )
 from quant_lab.backtest.portfolio import Target, build_constructor
+from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
 from quant_lab.backtest.schedule import decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
@@ -192,7 +193,9 @@ class RunOptions:
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
     ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the evaluation's
     null legs (``evaluate.evaluate``); the result does not depend on it. ``kind_of_run`` is the ledger entry's
-    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded)."""
+    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded).
+    ``null_estimate`` (off by default) asks the evaluation for the null legs' run-time estimate
+    (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -207,6 +210,7 @@ class RunOptions:
     ledger: str | Path | None | Literal[False] = None
     workers: int = 1
     kind_of_run: Literal["run", "dryrun"] = "run"
+    null_estimate: bool = False
 
     def __post_init__(self) -> None:
         w = self.workers
@@ -242,6 +246,11 @@ class BacktestResult:
     result_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     statistic: Any = None  # a StatisticSeries (inference.statistic_series), on complete top-level runs
     benchmark: BacktestResult | None = field(default=None, repr=False)  # the benchmark run, when declared
+    bankruptcy: Bankruptcy | None = None  # the first session at or below zero equity (``ruin.bankruptcy_of``)
+    ruin: Ruin | None = None  # the ruin flag (``evaluation.ruin_level``; ``ruin.ruin_of``)
+    # the attribution equity as booked, before the floor (``None`` when the frame was not floored): the result's
+    # curve gaps and ``equity_not_positive`` read it, so the floor never shows as a correction
+    raw_attribution: np.ndarray | None = field(default=None, repr=False)
     ledger: dict[str, Any] = field(
         default_factory=lambda: {"run_id": None, "recorded": False, "prefix_hash": None}
     )
@@ -275,7 +284,8 @@ class BacktestResult:
             return None
         from quant_lab.backtest.evaluate import evaluate
 
-        return evaluate(ri["sheet"], ri["catalog"], self, workers=ri.get("workers", 1))
+        return evaluate(ri["sheet"], ri["catalog"], self, workers=ri.get("workers", 1),
+                        null_estimate=bool(ri.get("null_estimate", False)))  # fmt: skip
 
     @cached_property
     def first_release(self):
@@ -437,7 +447,14 @@ def _run_backtest(sheet, catalog, options: RunOptions | None) -> BacktestResult:
                 from quant_lab.backtest.evaluate import evaluate
 
                 res.__dict__["evaluation"] = evaluate(
-                    sheet, catalog, res, workers=opts.workers, out_dir=out, progress=phase, lock_held=True
+                    sheet,
+                    catalog,
+                    res,
+                    workers=opts.workers,
+                    out_dir=out,
+                    progress=phase,
+                    lock_held=True,
+                    null_estimate=opts.null_estimate,
                 )  # the lazy property's slot: the result reads it
             phase("writing", 0, 4)
             jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
@@ -843,6 +860,11 @@ def _run(
 
     res.booking_curve = list(ledger.booking_curve)
     res.equity = _equity_frame(ledger, exposures, cash_returns, sheet.cash.initial_equity)
+    res.bankruptcy = bankruptcy_of(res.equity, sheet.evaluation.on_bankrupt)
+    res.ruin = ruin_of(res.equity, sheet.cash.initial_equity, sheet.evaluation.ruin_level)
+    if res.bankruptcy is not None and res.bankruptcy.mode == "stop":
+        res.raw_attribution = res.equity["attribution"].to_numpy(dtype=float).copy()
+        res.equity = floor_equity(res.equity, res.bankruptcy.row)
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     disc = list(book.disclosures) + list(rule_disclosures)
@@ -863,6 +885,17 @@ def _run(
     if counters.get("skipped_equity_depleted"):
         disc.append(Disclosure("equity_depleted", f"{counters['skipped_equity_depleted']} decision(s) skipped with "
                                "equity at or below zero: the book was sent to cash", counters["skipped_equity_depleted"]))  # fmt: skip
+    if res.bankruptcy is not None:
+        bk = res.bankruptcy
+        how = ("the attribution equity is floored at zero from then on and every statistic and metric stops there"
+               if bk.mode == "stop" else "on_bankrupt continue: the booked path is kept after it")  # fmt: skip
+        disc.append(Disclosure("bankrupt", f"bankrupt: the capital fell to zero on {bk.session.isoformat()}; raw "
+                               f"final attribution equity {bk.raw_final_attribution:.6g} ({how})"))  # fmt: skip
+    if res.ruin is not None:
+        fall = (f"fell {-res.ruin.drawdown:.1%} below its running peak" if res.ruin.drawdown >= -1.0
+                else "fell below zero: it lost more than its running peak")  # fmt: skip
+        disc.append(Disclosure("ruin_level_reached", f"the attribution equity {fall} on "
+                               f"{res.ruin.session.isoformat()} (ruin_level {res.ruin.level:g}): a flag only"))  # fmt: skip
     if counters.get("skipped_universe_too_small"):
         disc.append(Disclosure("universe_too_small", f"{counters['skipped_universe_too_small']} decision(s) skipped "
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
@@ -896,6 +929,7 @@ def _run(
         "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
         "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
         "names": ledger.entities, "initial_equity": sheet.cash.initial_equity, "workers": opts.workers,
+        "null_estimate": opts.null_estimate,
         "cut": opts.stop_after is not None or opts.stop_at is not None,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it

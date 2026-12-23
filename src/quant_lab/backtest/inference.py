@@ -78,6 +78,7 @@ from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean, ols_hac
 from quant_lab.stats.predictive import ah_statistic_series, amihud_hurvich
 
 __all__ = [
+    "AH_PERSISTENT_RHO",
     "BENCHMARK_MODEL",
     "IC_MIN_NAMES",
     "INFERENCE_MIN_N",
@@ -330,10 +331,17 @@ NO_HYPOTHESIS = ("excess_return", "greater", 0.0)
 """The quantity, direction and threshold of a run without a hypothesis [OURS: the excess return, as the
 deflated Sharpe ratio reads it]."""
 
+AH_PERSISTENT_RHO = 0.95
+"""The one-sided Amihud-Hurvich test discloses ``ah_one_sided_oversized_near_unit_root`` only when the score is
+this persistent or more (``rho_c``, the bias-corrected autoregression of the score; an unknown ``rho_c`` discloses)
+[OURS]: below it the test's size is near its level."""
+
 AH_ONE_SIDED_TEXT = (
-    "one-sided Amihud-Hurvich test: near a unit root its rate in the direction of the bias is above its level "
-    "(about 8 % of tested worlds at 5 % with 260 decisions, 6.4 % with 520, on Stambaugh's fixture rho 0.99, "
-    "innovation correlation -0.9), and about a quarter of such worlds give not enough data at 260"
+    f"one-sided Amihud-Hurvich test on a very persistent score (rho_c at or above {AH_PERSISTENT_RHO:g}): near a "
+    "unit root its rate in the direction of the bias is above its level (about 8 % of tested worlds at 5 % with "
+    "260 decisions, 6.4 % with 520, on Stambaugh's fixture rho 0.99, innovation correlation -0.9), and about a "
+    "quarter of such worlds give not enough data at 260; the decision also needs the time shift's null below the "
+    "level, and the two together reject about 5 % of such worlds at 260"
 )
 
 
@@ -674,6 +682,7 @@ class _Pairs:
     x_cash: np.ndarray
     dropped: dict[str, int]
     merged: int
+    benchmark_bankrupt: date | None = None  # the benchmark's bankruptcy session when it came first
 
 
 def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
@@ -683,7 +692,10 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     move, with the strategy's return compounded over the same sessions [OURS], so both sides of an observation
     cover the same stretch (``benchmark_missing`` counts the sessions without an observation of their own;
     stale sessions at the end, with no catch-up, are dropped). Sessions of one run missing in the other are
-    dropped (``benchmark_session_absent``)."""
+    dropped (``benchmark_session_absent``). The strategy keeps its sessions up to its own bankruptcy session under
+    ``on_bankrupt: stop``; a benchmark bankrupt first or on that session, in either mode, ends the pairs strictly
+    before its bankruptcy session (``after_bankruptcy`` counts what leaves; ``benchmark_bankrupt`` when it went
+    first)."""
     flags = benchmark_session_flags(benchmark)
     a = real.equity.set_index("session")
     b = benchmark.equity.set_index("session")
@@ -692,6 +704,24 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     absent = len(a) + len(b) - 2 * len(common)
     if absent:
         dropped["benchmark_session_absent"] = absent
+    rs = real.bankruptcy.session if bankruptcy_cut(real) is not None else None
+    bk = getattr(benchmark, "bankruptcy", None)
+    bs = None if bk is None else bk.session
+    bench_first = None
+    if rs is not None or bs is not None:
+        # the strategy keeps its own bankruptcy session (floored there, under stop); a benchmark that goes bankrupt
+        # first or on that session, in either mode, ends the pairs strictly before it: its fall to zero is not an
+        # observation of the strategy against it (one rule with the net leg's reference)
+        if bs is not None and (rs is None or bs <= rs):
+            keep = [s for s in common if s < bs]
+        else:
+            keep = [s for s in common if s <= rs]
+        if len(keep) < len(common):
+            dropped["after_bankruptcy"] = len(common) - len(keep)
+        common = keep
+        own = real.bankruptcy.session if getattr(real, "bankruptcy", None) is not None else None
+        if bs is not None and (own is None or bs < own):  # before the strategy's bankruptcy, in any mode
+            bench_first = bs
     uninvested = set(flags.uninvested)
     stale = set(flags.stale)
     cols = ("attribution_return", "cash_return")
@@ -721,7 +751,7 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     if n_uninv:
         dropped["benchmark_uninvested"] = n_uninv
     m = np.vstack(rows) if rows else np.zeros((0, 4))
-    return _Pairs(out_s, m[:, 0], m[:, 1], m[:, 2], m[:, 3], dropped, merged)
+    return _Pairs(out_s, m[:, 0], m[:, 1], m[:, 2], m[:, 3], dropped, merged, bench_first)
 
 
 def _alpha_design(real: BacktestResult, benchmark: BacktestResult) -> tuple[np.ndarray, np.ndarray]:
@@ -743,6 +773,21 @@ def _dimson(y: np.ndarray, x: np.ndarray) -> np.ndarray | None:
 
 def _closes(cal: TradingCalendar, sessions) -> tuple[datetime, ...]:
     return tuple(cal.close_utc(s) for s in sessions)
+
+
+def bankruptcy_cut(real: BacktestResult) -> int | None:
+    """The equity row the statistics stop at: the bankruptcy row under ``on_bankrupt: stop``
+    (``real.bankruptcy``), else ``None`` (no cut)."""
+    bk = getattr(real, "bankruptcy", None)
+    return bk.row if bk is not None and bk.mode == "stop" else None
+
+
+def bankruptcy_close(real: BacktestResult) -> datetime | None:
+    """The close of the bankruptcy session under ``on_bankrupt: stop`` (``bankruptcy_cut``): a decision series
+    keeps the decisions at or before it."""
+    if bankruptcy_cut(real) is None:
+        return None
+    return _calendar(real, None).close_utc(real.bankruptcy.session)
 
 
 def _universe_entities(real: BacktestResult) -> set[str]:
@@ -814,7 +859,37 @@ def _one_entity_xy(real: BacktestResult, cal: TradingCalendar):
     reason)``; a hole inside the stretch (an unscored decision, or a window without a return) is
     ``series_hole`` (a time series is never compacted)."""
     entity, oe = _one_entity_inputs(real, cal)
-    return _one_entity_stretch(_one_entity_scores(real, entity), oe)
+    x = _one_entity_scores(real, entity)
+    n = live_decisions(real)
+    if n == x.size:
+        return _one_entity_stretch(x, oe)
+    cut = _OneEntity(*(None if a is None else a[:n] for a in (oe.returns, oe.spans_fill, oe.partial, oe.after,
+                                                              oe.delisted)))  # fmt: skip
+    xs, ys, k0, dropped, meta, reason = _one_entity_stretch(x[:n], cut)
+    return xs, ys, k0, {**dropped, "after_bankruptcy": int(x.size - n)}, meta, reason
+
+
+def metrics_cut(real: BacktestResult) -> tuple[pd.DataFrame, int]:
+    """What ``performance_metrics`` reads of a run: its equity rows up to and including the bankruptcy row under
+    ``on_bankrupt: stop`` (``bankruptcy_cut``; every row otherwise), and ``n``, how many of its decisions (from the
+    first) enter the turnover and how many of its intervals (``BacktestResult.intervals``, decision ``i`` to
+    ``i + 1``) enter the cash legs: under ``stop``, the decisions strictly before the bankruptcy session's close
+    [OURS: a decision at that close trades after the fall to zero], whose intervals end with the one holding that
+    close (at the schedule's grain: a weekly schedule's last interval may book a few sessions after it)."""
+    b = bankruptcy_cut(real)
+    if b is None:
+        return real.equity, len(real.decisions)
+    cut = bankruptcy_close(real)
+    return real.equity.iloc[: b + 1], sum(1 for d in real.decisions if d.at < cut)
+
+
+def live_decisions(real: BacktestResult) -> int:
+    """How many decisions (from the first) a decision series keeps: those at or before the close of the
+    bankruptcy session under ``on_bankrupt: stop`` (``bankruptcy_close``), else all."""
+    cut = bankruptcy_close(real)
+    if cut is None:
+        return len(real.decisions)
+    return sum(1 for d in real.decisions if d.at <= cut)
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -837,7 +912,11 @@ def _ic_series(sheet: StrategySheet, real: BacktestResult, cal: TradingCalendar)
         dropped[code] = dropped.get(code, 0) + 1
 
     last = len(real.decisions) - 1
+    cut = bankruptcy_close(real)
     for k, d in enumerate(real.decisions):
+        if cut is not None and d.at > cut:
+            drop("after_bankruptcy")
+            continue
         if k == last:  # its window ends with the run, not at a next fill: a truncated period
             drop("ic_last_window")
             continue
@@ -906,11 +985,19 @@ def statistic_series(
     if quantity == "excess_return":
         eq = real.equity
         values = eq["attribution_return"].to_numpy(dtype=float) - eq["cash_return"].to_numpy(dtype=float)
-        return StatisticSeries(quantity, "session", _closes(cal, eq["session"]), values, bname, {},
+        sessions = list(eq["session"])
+        dropped0: dict[str, int] = {}
+        b = bankruptcy_cut(real)
+        if b is not None and b + 1 < len(sessions):
+            dropped0["after_bankruptcy"] = len(sessions) - (b + 1)
+            values, sessions = values[: b + 1], sessions[: b + 1]
+        return StatisticSeries(quantity, "session", _closes(cal, sessions), values, bname, dropped0,
                                {"no_cash_rate": sheet.cash.rate is None})  # fmt: skip
     if quantity in ("alpha", "active_return"):
         p = _benchmark_pairs(real, _need_benchmark(benchmark, quantity))
         meta: dict[str, Any] = {"benchmark_merged_sessions": p.merged}
+        if p.benchmark_bankrupt is not None:
+            meta["benchmark_bankrupt"] = p.benchmark_bankrupt.isoformat()
         dropped = dict(p.dropped)
         if quantity == "active_return":
             return StatisticSeries(
@@ -949,12 +1036,18 @@ def _one_entity_series(real: BacktestResult, xy) -> StatisticSeries:
 
 
 def series_disclosures(series: StatisticSeries) -> tuple[Disclosure, ...]:
-    """What a statistic series discloses: ``ic_delisting_return`` when a scored name's next-period return ends
-    in the delisting policy's return."""
+    """What a statistic series discloses: ``benchmark_bankrupt`` when the benchmark went bankrupt before the
+    strategy (the pairs stop at its bankruptcy session), ``ic_delisting_return`` when a scored name's next-period
+    return ends in the delisting policy's return."""
+    out: tuple[Disclosure, ...] = ()
+    bb = series.meta.get("benchmark_bankrupt")
+    if bb is not None:
+        out = (Disclosure("benchmark_bankrupt", f"the benchmark went bankrupt on {bb}, before the strategy: the "
+                          "paired series stops there (a disclosure, not a degraded reason)"),)  # fmt: skip
     n = int(series.meta.get("ic_delisted_names", 0) or 0)
     if not n:
-        return ()
-    return (
+        return out
+    return out + (
         Disclosure(
             "ic_delisting_return",
             f"{n} scored name-period(s) of the signal link end in the delisting policy's long return (the name "
@@ -991,14 +1084,18 @@ def _ah_leg(sheet: StrategySheet, x: np.ndarray, y: np.ndarray, hole: str | None
     (``_one_entity_stretch``; ``hole`` its reason)."""
     quantity, direction, threshold = _hypothesis(sheet)
     disc = list(disclosures)
-    if direction != "two_sided":
-        disc.append(Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT))
+    oversized = Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT)
     se_method = sheet.evaluation.predictive_se
     extra: dict[str, Any] = {"se_method": se_method}
     if hole is not None:
+        if direction != "two_sided":  # no rho_c measured: disclosed
+            disc.append(oversized)
         return _inference(quantity, direction, threshold, math.nan, math.nan, None, y.size, "amihud_hurvich",
                           hole, extra, disc)  # fmt: skip
     ah = amihud_hurvich(y, x, se=se_method)
+    rho_c = float(ah.rho_c) if ah.rho_c is not None else math.nan
+    if direction != "two_sided" and not (math.isfinite(rho_c) and rho_c < AH_PERSISTENT_RHO):
+        disc.append(oversized)
     extra.update(rho_c=ah.rho_c, phi=ah.phi, beta_ols=ah.beta_ols, rho_hat=ah.rho_hat,
                  assumptions=list(ah.assumptions), ah_reason=ah.reason)  # fmt: skip
     reason = {"too_few_observations": "not_enough_data"}.get(ah.reason, ah.reason)
@@ -1045,7 +1142,7 @@ def registered_inference(
     - the one-entity ``signal_link``: ``amihud_hurvich(y, x, se=evaluation.predictive_se)`` with t on
       ``beta_c - threshold`` referred to N(0, 1) (``amihud_hurvich``); ``extra`` ``rho_c``, ``phi``,
       ``beta_ols``, ``rho_hat``, ``se_method``, ``assumptions``, ``ah_reason``. A one-sided test discloses
-      ``ah_one_sided_oversized_near_unit_root``.
+      ``ah_one_sided_oversized_near_unit_root`` when ``rho_c`` is at least ``AH_PERSISTENT_RHO`` (or unknown).
 
     Fewer than ``INFERENCE_MIN_N`` observations (pairs for Amihud-Hurvich) give ``not_enough_data``: the
     estimate is kept, ``se``, ``t`` and the p values are NaN."""

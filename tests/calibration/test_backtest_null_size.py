@@ -81,8 +81,17 @@ def _excess_world(args):
     rep = run_null(w.sheet, w.catalog, real, kind="relabel", draws=DRAWS)
     if rep.status != "done":
         return None
-    return (rep.observed, rep.observed_gross, [d.statistic for d in rep.draws_detail],
-            [d.statistic_gross for d in rep.draws_detail], rep.real_turnover, rep.null_turnover_mean)  # fmt: skip
+    no_t = [d.bankrupt == "no_t" for d in rep.draws_detail]  # scored per tail when a rate is computed
+    return (rep.observed_net, rep.observed, [d.statistic for d in rep.draws_detail],
+            [d.statistic_gross for d in rep.draws_detail], rep.real_turnover, rep.null_turnover_mean, rep.p,
+            no_t)  # fmt: skip
+
+
+def scored(values, no_t, tail) -> np.ndarray:
+    """The draws as a p in ``tail`` reads them: a draw bankrupt before it has a t is that tail's worst value
+    (``nulls.WORST_VALUE``), whatever tail the run registered."""
+    v = np.asarray(values, dtype=float)
+    return np.where(np.asarray(no_t, dtype=bool), nulls.WORST_VALUE[tail], v)
 
 
 def _pool_map(fn, items):
@@ -160,22 +169,19 @@ def test_relabel_power_at_high_coverage():
 
 
 @pytest.mark.calibration
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="measured outside the band (9.50 % over 400 worlds with first_return, 2026-12-22): the null's reassignments "
-    "add turnover (null 0.552 against real 0.408 one-way per decision), so on net returns it is anti-conservative; "
-    "the gross rate is in range. The fallback to gross (net beside it) is pending a ruling",
-)
-def test_relabel_size_on_net_excess_return():
-    """400 factor worlds, 10 bp costs, quantile 5 long-short (the acceptance on net returns, in the recentred band);
-    the other tail, the two-sided rate and the gross rate are recorded beside it."""
+def test_relabel_size_on_excess_return():
+    """400 factor worlds, 10 bp costs, quantile 5 long-short: the acceptance on the compared p (gross returns,
+    ``nulls.NULL_COMPARED_ON``) in the recentred band. The other tails, the two-sided rate and the net rates are
+    recorded beside it. Measured on the gross comparison (all 400 worlds tested, 199 draws): gross 3.50 %
+    ``greater``, 6.00 % ``less``, 4.75 % two-sided; net 9.50 % ``greater``, 2.25 % ``less`` (the null's reassignments
+    add turnover: null 0.552 against real 0.408 one-way per decision).
+    The ``less`` tail on gross sits near the band top: a rate above it fails the run (a stop, never a widening)."""
     out = _pool_map(_excess_world, [(SEED0 + 5000 + i, 30, 5) for i in range(400)])
     tested = [x for x in out if x is not None]
     rates = {}
     for name, obs_i, null_i in (("net", 0, 2), ("gross", 1, 3)):
         for tail in ("positive", "negative", "abs"):
-            ps = [monte_carlo_p(np.asarray(x[null_i], dtype=float), x[obs_i], tail)[0] for x in tested]
+            ps = [monte_carlo_p(scored(x[null_i], x[7], tail), x[obs_i], tail)[0] for x in tested]
             k = float(np.sum(np.asarray(ps) < ALPHA))
             rates[(name, tail)] = (k / 400, k / max(len(tested), 1))
     for key, (u, c) in rates.items():
@@ -185,8 +191,11 @@ def test_relabel_size_on_net_excess_return():
     rt = np.nanmean([x[4] for x in tested])
     nt = np.nanmean([x[5] for x in tested])
     print(f"turnover real {rt:.4f}, null {nt:.4f}")
+    compared = float(np.sum(np.nan_to_num(np.asarray([x[6] for x in tested], dtype=float), nan=1.0) < ALPHA))
+    assert compared / 400 == rates[("gross", "positive")][0]  # the report's p is the gross one
     lo, hi = size_band(400)
-    assert lo <= rates[("net", "positive")][0] <= hi
+    assert lo <= rates[("gross", "positive")][0] <= hi
+    assert rates[("gross", "negative")][0] <= hi
 
 
 @pytest.mark.slow

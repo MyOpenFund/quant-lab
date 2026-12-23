@@ -26,10 +26,15 @@ aside to ``entries.partial-<instant>`` before appending (its run counts as kille
 newline that is a whole entry continuing the chain is not a crash: the next write refuses it
 (``[ledger_partial_line_valid]``). Entries carry no absolute path and no host name.
 
-A **variant** is a distinct ``(sheet hash, data fingerprint, model code version, replay hash)``: the same sheet
-on other data, with other model code, or replaying other predictions is another trial. Counts and trials of a
-run are computed on its **prefix** (``ledger_prefix``): the entries up to and including its own completion
-entry, so they do not move when later runs are recorded.
+A **variant** is a distinct ``(variant hash, data fingerprint, model code version, replay hash)``
+(``variant_key``): the same sheet on other data, with other model code, or replaying other predictions is
+another trial, while an edit of a field the variant hash leaves out (``sheet.VARIANT_HASH_EXCLUDED``: null
+draws, baselines, ...) is the same trial run again. A start entry written before entries carried a variant
+hash keys by its sheet hash. Optional fields absent from an entry (``variant_hash``) are left out of its
+canonical JSON, so an older line re-hashes to its stored ``hash``. Counts and trials of a run are computed on
+its **prefix** (``ledger_prefix``): the entries up to and including its own completion entry, so they do not
+move when later runs are recorded, and within its **family** (``effective_family``): the sheet's ``family``,
+else its id (``FAMILY_DEFAULT``; ``family: "*"`` the whole ledger), read at read time from each start entry's declared family and sheet id.
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ import io
 import json
 import math
 import os
+import struct
 import time
 import uuid
 import warnings
@@ -49,7 +55,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -61,9 +67,13 @@ from quant_lab.stats.sharpe import sharpe_moments
 
 __all__ = [
     "COMMON_DATES_MIN",
+    "FAMILY_DEFAULT",
+    "INFERENCE_HASH_BLOCKS",
     "LEDGER_ENV",
     "LEDGER_SCHEMA",
     "LOCK_TIMEOUT_S",
+    "MERGE_MIN_DISTINCT",
+    "MERGE_QUANTITIES",
     "NO_HYPOTHESIS_QUANTITY",
     "LedgerCheck",
     "LedgerEntry",
@@ -72,8 +82,10 @@ __all__ = [
     "SearchLedger",
     "TrialSet",
     "check_ledger",
+    "effective_family",
     "effective_trials",
     "entry_hash",
+    "inference_hash",
     "ledger_genesis",
     "ledger_prefix",
     "ledger_statistic",
@@ -81,6 +93,7 @@ __all__ = [
     "resolve_ledger",
     "rho_bar_matrix",
     "search_counts",
+    "statistic_key",
     "variant_key",
 ]
 
@@ -96,8 +109,20 @@ LOCK_TIMEOUT_S = 30.0
 LOCK_POLL_S = 0.01
 """The lock's retry interval [OURS]."""
 
-COMMON_DATES_MIN = 252
-"""The fewest common dates a pair of statistic series needs to enter the average correlation."""
+COMMON_DATES_MIN: dict[str, int] = {"session": 252, "decision": 60}
+"""The fewest common dates a pair of statistic series needs to enter the average correlation, by the series'
+frequency: 252 sessions (spec), 60 decisions [OURS: about 5 years of monthly or 14 months of weekly decisions]. The
+defaults of the sheet's ``evaluation.search`` (``common_dates_session``, ``common_dates_decision``), which a run
+reads; a frequency with no minimum of its own takes the larger of the two [OURS: fewer pairs, a larger N_eff]."""
+
+MERGE_MIN_DISTINCT = 2
+"""The fewest distinct finite values a stored series needs to merge with an identical one [OURS: a constant
+series, such as the zeros of a strategy that never trades, says nothing about the strategy behind it]."""
+
+FAMILY_DEFAULT: Literal["id", "ledger"] = "id"
+"""The family of a sheet that declares none: ``"id"``, its sheet id (a start entry without a family belongs to
+its sheet id's family), or ``"ledger"``, the whole ledger [OURS]. Read at read time, so changing it re-reads
+old ledgers consistently; the ledger-wide counts are printed beside the family's either way."""
 
 NO_HYPOTHESIS_QUANTITY = "excess_return"
 """The registered quantity of a run without a hypothesis, for comparability [OURS: the default series]."""
@@ -126,7 +151,8 @@ _COMPLETE = ("series_file", "series_sha256", "n", "frequency", "quantity")
 
 
 class LedgerEntry(_Strict):
-    """One ledger line. ``start``: the variant (sheet id and hash, family, hypothesis, currency), the data
+    """One ledger line. ``start``: the variant (sheet id, sheet hash, ``variant_hash`` and ``inference_hash``,
+    which entries written before them lack, the declared family, hypothesis, currency), the data
     fingerprint, the model code version, ``kind_of_run`` (``run`` or ``dryrun``), and how the run was driven:
     ``replay_sha256`` (the hash of the replayed predictions, or null), ``stop_after`` or ``stop_at`` (a cut
     run) and ``prepared`` (a prepared rerun). ``complete``: the series file (exactly
@@ -143,6 +169,8 @@ class LedgerEntry(_Strict):
     # start
     sheet_id: str | None = None
     sheet_hash: str | None = None
+    variant_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
+    inference_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     family: str | None = None
     hypothesis: LedgerHypothesis | None = None
     currency: str | None = None
@@ -180,6 +208,9 @@ class LedgerEntry(_Strict):
                 raise ValueError(f"{f} must be finite or null")
         if self.kind == "complete" and self.series_file != series_file_of(self.run_id):
             raise ValueError(f"series_file must be {series_file_of(self.run_id)!r}")
+        for f in _OMIT_WHEN_NONE:
+            if self.kind != "start" and getattr(self, f) is not None:
+                raise ValueError(f"{f} is written on start entries only")
         return self
 
     @property
@@ -188,7 +219,16 @@ class LedgerEntry(_Strict):
         return self.stop_after is not None or self.stop_at is not None
 
     def dump(self, *, with_hash: bool = True) -> dict:
-        return json.loads(self.model_dump_json(by_alias=True, exclude=None if with_hash else {"hash"}))
+        """The entry's canonical mapping; an absent optional field (``_OMIT_WHEN_NONE``) is left out, so an
+        entry written before the field existed re-hashes to its stored ``hash``."""
+        exclude = {f for f in _OMIT_WHEN_NONE if getattr(self, f) is None}
+        if not with_hash:
+            exclude.add("hash")
+        return json.loads(self.model_dump_json(by_alias=True, exclude=exclude or None))
+
+
+_OMIT_WHEN_NONE = ("variant_hash", "inference_hash")
+"""Fields added to the entry after the ledger format was first written: dumped only when set."""
 
 
 def series_file_of(run_id: str) -> str:
@@ -230,9 +270,58 @@ def _finite_or_none(x: float) -> float | None:
 
 
 def variant_key(start: LedgerEntry) -> tuple:
-    """What makes a start entry's run another trial: the sheet hash, the data fingerprint, the model code
-    version and the replay hash."""
-    return (start.sheet_hash, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
+    """What makes a start entry's run another trial: the variant hash (the sheet hash for an entry written
+    before it), the data fingerprint, the model code version and the replay hash."""
+    v = start.variant_hash if start.variant_hash is not None else start.sheet_hash
+    return (v, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
+
+
+INFERENCE_HASH_BLOCKS = ("hypothesis", "evaluation", "seed")
+"""The sheet fields whose variant leaves make the test a series is put to [OURS]: the hypothesis, every evaluation
+field the variant hash keeps (so a change that could move the p, or the search parameters, is never
+merge-neutral) and the seed, which draws every null (k seeds are k null p values)."""
+
+MERGE_QUANTITIES = ("signal_link",)
+"""The registered quantities whose identical series may merge [OURS]: a rank IC depends on the scores and the
+returns only, so two constructions on one signal are one test of it; a strategy-return series also feeds the
+null legs and the net leg through its construction, so identical return series stay separate trials."""
+
+
+def inference_hash(sheet) -> str:
+    """The identity of the test a run's series is put to: the sha256 of ``{"revision": VARIANT_REVISION,
+    "fields": <the variant fields (``sheet.variant_fields``) under INFERENCE_HASH_BLOCKS>}``: the hypothesis
+    (quantity, benchmark, direction, threshold), the evaluation fields in the variant hash (the predictive SE,
+    the null kind, the net leg, the search parameters, ...) and the seed."""
+    from quant_lab.backtest.sheet import VARIANT_REVISION, variant_fields
+
+    fields = {k: v for k, v in variant_fields(sheet).items()
+              if any(k == b or k.startswith(b + ".") for b in INFERENCE_HASH_BLOCKS)}  # fmt: skip
+    return _sha(_dumps({"revision": VARIANT_REVISION, "fields": fields}))
+
+
+def effective_family(sheet) -> str | None:
+    """The family a sheet's counts and trials are taken in, ``None`` for the whole ledger: ``family: "*"``
+    (``sheet.FAMILY_WHOLE_LEDGER``) is the whole ledger, any other declared ``family`` is itself; an undeclared
+    one is the sheet id under ``FAMILY_DEFAULT = "id"``, the whole ledger under ``"ledger"``."""
+    from quant_lab.backtest.sheet import FAMILY_WHOLE_LEDGER
+
+    family = getattr(sheet, "family", None)
+    if family == FAMILY_WHOLE_LEDGER:
+        return None
+    if family is not None:
+        return family
+    if FAMILY_DEFAULT == "id":
+        return sheet.id
+    if FAMILY_DEFAULT == "ledger":
+        return None
+    raise QuantLabError("bad_option", f"FAMILY_DEFAULT is {FAMILY_DEFAULT!r}: use 'id' or 'ledger'")
+
+
+def _entry_family(start: LedgerEntry) -> str | None:
+    """A start entry's family, read as ``effective_family`` reads a sheet's."""
+    if start.family is not None:
+        return start.family
+    return start.sheet_id if FAMILY_DEFAULT == "id" else None
 
 
 def replay_hash(replay: Mapping[int, Any] | None) -> str | None:
@@ -413,13 +502,17 @@ def ledger_statistic(res) -> Any:
     """The statistic series a run stores: ``res.statistic`` (the registered statistic series of a complete run,
     ``inference.statistic_series``) when the run carries one; else, for a run without one (cut by
     ``stop_after`` or ``stop_at``, or run with ``statistic=False``), its per-session excess return (attribution
-    return minus cash return), dated at the session closes as ``statistic_series`` dates it."""
+    return minus cash return), dated at the session closes as ``statistic_series`` dates it, up to the
+    bankruptcy session under ``on_bankrupt: stop``."""
     stat = getattr(res, "statistic", None)
     if stat is not None:
         return stat
     eq = res.equity
     if eq is None or not len(eq):
         return _ExcessSeries(NO_HYPOTHESIS_QUANTITY, "session", (), np.zeros(0))
+    bk = getattr(res, "bankruptcy", None)
+    if bk is not None and bk.mode == "stop":  # cut at the bankruptcy session, as statistic_series cuts
+        eq = eq.iloc[: bk.row + 1]
     values = eq["attribution_return"].to_numpy(dtype=float) - eq["cash_return"].to_numpy(dtype=float)
     cal = res.result_inputs.get("calendar")
     dates = tuple(cal.close_utc(s) for s in eq["session"]) if cal is not None else tuple(eq["session"])
@@ -554,12 +647,13 @@ class SearchLedger:
         prepared: bool = False,
     ) -> str:
         """Record a run's start; returns its run id."""
-        from quant_lab.backtest.sheet import sheet_hash
+        from quant_lab.backtest.sheet import sheet_hash, variant_hash
 
         run_id = f"{_now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:16]}"
         self._append(
             {
                 "kind": "start", "run_id": run_id, "sheet_id": sheet.id, "sheet_hash": sheet_hash(sheet),
+                "variant_hash": variant_hash(sheet), "inference_hash": inference_hash(sheet),
                 "family": sheet.family, "hypothesis": _hypothesis(sheet), "currency": _currency(sheet),
                 "data_fingerprint": data_fingerprint,
                 "model_code_version": {str(k): (None if v is None else str(v)) for k, v in model_code_version.items()},
@@ -761,8 +855,9 @@ def check_ledger(path: str | Path | None = None, *, expect_hash: str | None = No
 @dataclass(frozen=True)
 class SearchCounts:
     """Runs (start entries) and variants (distinct ``variant_key``) in the whole ledger and in the sheet's
-    family (the whole ledger when the sheet names none, ``family`` None); ``killed_or_failed`` counts the
-    family's runs without a completion, runs still in flight when the entries were read included;
+    family (``effective_family``: its ``family``, else its id, ``None`` for the whole ledger);
+    ``killed_or_failed`` counts the family's runs without a completion, runs still in flight when the entries
+    were read included;
     ``first_entry_at`` the ledger's first entry (both counts and the first date are printed)."""
 
     ledger_runs: int
@@ -780,14 +875,14 @@ class SearchCounts:
 
 
 def _family_starts(entries: Sequence[LedgerEntry], family: str | None) -> list[LedgerEntry]:
-    return [e for e in entries if e.kind == "start" and (family is None or e.family == family)]
+    return [e for e in entries if e.kind == "start" and (family is None or _entry_family(e) == family)]
 
 
 def search_counts(entries: Sequence[LedgerEntry], sheet) -> SearchCounts:
     """The counts of ``entries`` (pass a run's ``ledger_prefix`` to bind them to the run)."""
     starts = [e for e in entries if e.kind == "start"]
     done = {e.run_id for e in entries if e.kind == "complete"}
-    family = getattr(sheet, "family", None)
+    family = effective_family(sheet)
     fam = _family_starts(entries, family)
     return SearchCounts(
         ledger_runs=len(starts),
@@ -816,14 +911,20 @@ def ledger_prefix(entries: Sequence[LedgerEntry], run_id: str) -> list[LedgerEnt
 class TrialSet:
     """The trials behind a run's correction, on its ledger prefix and within its family.
 
-    - ``n``: the variants (``variant_key``) of the family.
-    - ``n_comparable``: those comparable to the run (same quantity, benchmark, currency and frequency, from
-      their chained completion entry), the run's own included; ``trial_sharpe_var`` is the ddof = 1 variance
-      of their ``trial_var_n`` non-annualised statistic Sharpes (None below 2).
-    - ``rho_bar``: the mean correlation of the comparable statistic series over the ``pairs_used`` pairs with
-      at least ``COMMON_DATES_MIN`` common dates (0 without such a pair), clipped to [0, 1]
-      (``rho_clipped``); ``n_measured`` the variants in at least one such pair.
-    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured)``: a variant no pair measured counts as
+    - ``n``: the trials of the family: its variants (``variant_key``), comparable variants of a
+      ``MERGE_QUANTITIES`` quantity that store the same series (``statistic_key`` of a read, hash-checked file
+      with at least ``MERGE_MIN_DISTINCT`` distinct finite values) put to the same test (the same
+      ``inference_hash``; an entry without one never merges) counting once; ``merged_identical`` counts the
+      variants merged into another.
+    - ``n_comparable``: the trials comparable to the run (same quantity, benchmark, currency and frequency,
+      from their chained completion entry), the run's own included; ``trial_sharpe_var`` is the ddof = 1
+      variance of their ``trial_var_n`` non-annualised statistic Sharpes, one per trial (None below 2).
+    - ``rho_bar``: the mean correlation of the comparable statistic series, one per trial, over the
+      ``pairs_used`` pairs with at least the sheet's common-dates minimum for the run's frequency
+      (``evaluation.search``: ``common_dates_session``, ``common_dates_decision``; ``COMMON_DATES_MIN``)
+      (0 without such a pair), clipped to [0, 1] (``rho_clipped``); ``min_common`` the minimum used;
+      ``n_measured`` the trials in at least one such pair.
+    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured)``: a trial no pair measured counts as
       independent; ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
     - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
       (independent) and ``no_series`` (no completion: killed, failed or in flight); ``series_missing`` and
@@ -841,6 +942,8 @@ class TrialSet:
     n_measured: int = 0
     not_comparable: dict[str, int] = field(default_factory=dict)
     drives: str = "n_eff"
+    merged_identical: int = 0
+    min_common: int = COMMON_DATES_MIN["session"]
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -853,7 +956,7 @@ class RhoBar(NamedTuple):
     n_measured: int
 
 
-def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN) -> RhoBar:
+def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["session"]) -> RhoBar:
     """The mean pairwise-complete Pearson correlation of the columns of ``frame`` (dates x variants, NaN where
     absent) over pairs with at least ``min_common`` common finite values and non-zero variance on them,
     clipped to [0, 1]; 0 without such a pair. ``n_measured`` counts the columns in at least one such pair.
@@ -889,6 +992,38 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN) -> R
     return RhoBar(min(1.0, max(0.0, raw)), used, clipped, measured)
 
 
+def statistic_key(dates: np.ndarray, values: np.ndarray) -> str:
+    """The identity of a statistic series: the sha256 of its finite pairs sorted by date then value, framed as
+    the pair count (little-endian uint64), the ISO dates joined by newlines, a NUL, then the values as
+    little-endian float64 bytes. Two series with the same key have the same dates and bit-identical values
+    (exact equality only). A date is a date, an aware instant or the ISO string the series file stores (a date
+    holding a newline or a NUL is ``[ledger_bad_series]``); ``-0.0`` reads as ``0.0``; NaN and infinite values
+    are dropped."""
+    vals = np.asarray(values, dtype=float)
+    if len(dates) != vals.size:
+        raise QuantLabError("ledger_bad_series", "the statistic series has as many dates as values")
+    ok = np.isfinite(vals)
+    d = np.asarray(dates, dtype=object)[ok]
+    if pd.api.types.infer_dtype(d, skipna=False) not in ("string", "empty"):
+        d = np.array([x if isinstance(x, str) else _key(x) for x in d], dtype=object)
+    keys = d.astype(str)
+    v = vals[ok] + 0.0
+    order = np.lexsort((v, keys))
+    joined = "\n".join(d[order].tolist())
+    if "\0" in joined or joined.count("\n") != max(keys.size - 1, 0):
+        raise QuantLabError("ledger_bad_series", "a series date holds a newline or a NUL")
+    head = struct.pack("<Q", keys.size) + joined.encode("utf-8")
+    return _sha(head + b"\0" + v[order].astype("<f8").tobytes())
+
+
+def _common_dates_min(sheet, frequency: str | None) -> int:
+    """The fewest common dates a pair of ``frequency`` series needs, from the sheet's ``evaluation.search``;
+    another frequency takes the larger minimum."""
+    spec = sheet.evaluation.search
+    by = {"session": spec.common_dates_session, "decision": spec.common_dates_decision}
+    return by.get(frequency, max(by.values()))
+
+
 def _grid(cols: dict[str, tuple[np.ndarray, np.ndarray]]) -> pd.DataFrame:
     """Keys x variants on the union key grid, NaN where a variant has no value."""
     if not cols:
@@ -911,9 +1046,11 @@ def effective_trials(
     entries: Sequence[LedgerEntry], sheet, *, current_run_id: str, path: str | Path | None = None
 ) -> TrialSet:
     """The run's ``TrialSet`` (see the class) on ``ledger_prefix(entries, current_run_id)``, within the
-    sheet's family. The prefix's hash chain is verified first (``[ledger_chain_broken]``). Each variant is
-    its latest completed uncut run in the prefix (its latest cut run only when it has no uncut one); a variant
-    without a completion counts as independent. ``path`` is the ledger holding the series files."""
+    sheet's family (``effective_family``). The prefix's hash chain is verified first
+    (``[ledger_chain_broken]``). Each variant is its latest completed uncut run in the prefix (its latest cut
+    run only when it has no uncut one); a variant without a completion counts as independent. Comparable
+    ``signal_link`` variants whose series files are read, hash-checked and identical (``statistic_key``), put to
+    the same test (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the ledger holding the series files."""
     from quant_lab.backtest.sheet import sheet_hash
 
     root = resolve_ledger(path)
@@ -932,7 +1069,7 @@ def effective_trials(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )
     cur_c = prefix[-1]
-    family = getattr(sheet, "family", None)
+    family = effective_family(sheet)
     order: list[tuple] = []
     fam_ids = set()
     for s in _family_starts(prefix, family):
@@ -950,6 +1087,8 @@ def effective_trials(
     reasons: dict[str, int] = {}
     comparable: list[LedgerEntry] = []
     cols: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    seen: set[tuple] = set()  # (test, statistic key) of the trials with a read series
+    merged = 0
     for v in order:
         c = latest.get(v)
         if c is None:
@@ -962,21 +1101,36 @@ def effective_trials(
         if why is not None:
             reasons[why] = reasons.get(why, 0) + 1
             continue
-        comparable.append(c)  # its Sharpe is in the chained entry: it enters V whatever its file
         f = root / c.series_file
         if not f.is_file():
             reasons["series_missing"] = reasons.get("series_missing", 0) + 1
+            comparable.append(c)  # its Sharpe is in the chained entry: it enters V whatever its file
             continue
         raw = f.read_bytes()
         if _sha(raw) != c.series_sha256:
             reasons["series_hash"] = reasons.get("series_hash", 0) + 1
+            comparable.append(c)
             continue
         df = pd.read_parquet(
             io.BytesIO(raw), columns=["date", "statistic"]
         )  # the bytes whose hash was checked
-        cols[c.run_id] = (df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float))
-    n, n_c = len(order), len(comparable)
-    rb = rho_bar_matrix(_grid(cols)) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
+        dates, values = df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float)
+        finite = values[np.isfinite(values)]
+        if (  # a merge needs a signal_link series that varies, from an entry that records its test
+            c.quantity in MERGE_QUANTITIES
+            and s.inference_hash is not None
+            and np.unique(finite + 0.0).size >= MERGE_MIN_DISTINCT
+        ):
+            sk = (s.inference_hash, statistic_key(dates, values))
+            if sk in seen:  # the same series put to the same test as an earlier trial: the same trial
+                merged += 1
+                continue
+            seen.add(sk)
+        comparable.append(c)
+        cols[c.run_id] = (dates, values)
+    n, n_c = len(order) - merged, len(comparable)
+    min_common = _common_dates_min(sheet, cur_c.frequency)
+    rb = rho_bar_matrix(_grid(cols), min_common) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
     t_obs = int(cur_c.n)
     if rb.n_measured >= 2:
         with warnings.catch_warnings():  # the flag carries the warning
@@ -989,5 +1143,6 @@ def effective_trials(
     return TrialSet(
         n=n, n_comparable=n_c, rho_bar=rb.rho_bar, pairs_used=rb.pairs_used, rho_clipped=rb.clipped,
         n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
-        n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())),
+        n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())), merged_identical=merged,
+        min_common=min_common,
     )  # fmt: skip

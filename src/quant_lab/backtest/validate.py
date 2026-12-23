@@ -47,6 +47,8 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.study.validate import MIN_CONFIRMATORY_NULL_DRAWS
 
 __all__ = [
+    "COST_TIERS",
+    "PROPOSED_NULL_DRAWS",
     "QUESTIONS",
     "UNIVERSE_TURNOVER_MIN_YEARS",
     "Option",
@@ -58,6 +60,19 @@ __all__ = [
 UNIVERSE_TURNOVER_MIN_YEARS = 5
 """Over a period longer than this many years, a universe where no entity ever leaves is warned about
 (``static_never_leaves``, ``members_never_leave``): it usually holds only today's survivors."""
+
+PROPOSED_NULL_DRAWS = MIN_CONFIRMATORY_NULL_DRAWS
+"""The null draws a ``nulls`` answer proposes, and the draws the evaluation's run-time estimate counts: the
+confirmatory minimum (200)."""
+
+COST_TIERS = (
+    (5.0, 25.0, "liquid large caps"),
+    (10.0, 50.0, "mid caps"),
+    (25.0, 150.0, "small caps or names hard to borrow"),
+    (0.0, 0.0, "frictionless on purpose (warned)"),
+)
+"""The cost tiers a ``costs`` answer offers [OURS]: ``(cost_bp, short_borrow_bp, what)``, the one-way trading cost
+in basis points of the traded value and the annual borrow fee of a short leg, each tier one patch of both."""
 
 DAYS_PER_YEAR = 365.25
 MAIN_SERIES = {"price": "close", "index": "level", "return": "returns"}

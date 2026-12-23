@@ -9,6 +9,7 @@ import math
 from datetime import date
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from backtest_world import World
@@ -130,9 +131,11 @@ def test_equal_weight_baseline_closed_form():
     ``c = 1.01 * 0.01 / 3``; flat B and C add nothing."""
     w = _ew_world()
     s = _sheet(w, ("A", "B", "C"), schedule={"daily": True}, signal=MOMENTUM,
-               portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}})  # fmt: skip
+               portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}},
+               evaluation={"equal_weight": {"exposure": 1.0}})  # fmt: skip
     real = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
     b = run_baseline(s, w.catalog(), real, "equal_weight")
+    assert b.exposure == 1.0
     eq = real.equity
     E = [1.0, 1.0]
     c = 1.01 * 0.01 / 3.0
@@ -146,11 +149,10 @@ def test_equal_weight_baseline_closed_form():
 
 
 def test_equal_weight_sheet_is_constant_score_long_only(s):
-    b = evaluate_mod.baseline_sheet(s, "equal_weight")
+    b = evaluate_mod.baseline_sheet(s, "equal_weight", 0.8)
     assert b.signal.model.name == "constant" and b.portfolio.rule == "score" and b.portfolio.long_only
-    assert (
-        b.portfolio.gross == s.portfolio.gross and b.universe == s.universe and b.instruments == s.instruments
-    )
+    assert (b.portfolio.gross, b.portfolio.net, b.signal.model.params["value"]) == (0.8, 0.8, 1.0)
+    assert b.universe == s.universe and b.instruments == s.instruments
     assert booking_hash(b) == booking_hash(s)
 
 
@@ -167,7 +169,7 @@ def test_baselines_reuse_the_prepared_run(monkeypatch, s, cat, real):
         return orig(*a, **k)
 
     monkeypatch.setattr(engine_mod, "_stream", spy)
-    b = run_baseline(s, cat, real, "equal_weight")
+    b = run_baseline(s, cat, real, "equal_weight", exposure=1.0)
     assert count == [] and b.reused_prepared
 
 
@@ -180,7 +182,7 @@ def test_baseline_runs_are_internal(monkeypatch, s, cat, real):
         return orig(sheet, catalog, options=options)
 
     monkeypatch.setattr(evaluate_mod, "run_backtest", spy)
-    run_baseline(s, cat, real, "equal_weight")
+    run_baseline(s, cat, real, "equal_weight", exposure=1.0)
     (o,) = seen
     assert (o.ledger, o.statistic, o.lookahead, o.out_dir, o.prepared) == (
         False,
@@ -291,11 +293,12 @@ def test_single_variant_is_psr(s, cat, real):
     assert e.search.trials.n == 1 and e.search.dsr.label == "psr" and e.search.dsr.floor_applied
 
 
-def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model that draws nothing: rho_bar 1
+def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model that draws nothing
     run_backtest(_sheet(world, seed=11), cat)
     sh = _sheet(world)
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    assert e.search.trials.n == 2 and e.search.trials.rho_bar == pytest.approx(1.0)
+    t = e.search.trials  # the same excess-return series: never merged, but rho_bar 1 gives N_eff 1
+    assert (t.n, t.merged_identical) == (2, 0) and t.rho_bar == pytest.approx(1.0)
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
 
 
@@ -443,7 +446,8 @@ def test_time_shift_not_enough_data_is_named(world, cat):
     sh = _sheet(world, NAMES[:4], evaluation={"nulls": {"draws": 20}})  # 52 weekly decisions: few shifts
     e = evaluate(sh, cat, run_backtest(sh, cat))
     assert e.nulls.main.status == "not_enough_data"
-    assert "independent_shifts_below_20" in e.decision["not_enough_data"] and e.degraded
+    assert "independent_shifts_below_min" in e.decision["not_enough_data"] and e.degraded
+    assert e.nulls.main.details["min_independent"] == 20
 
 
 def test_forced_relabel_on_one_entity_is_refused_not_raised(world, cat):
@@ -678,17 +682,299 @@ def test_no_hypothesis_is_not_attainable(world, cat):
     assert "no_hypothesis" in {d.code for d in e.disclosures}
 
 
-def test_levered_equal_weight_is_disclosed(world, cat):
+def test_levered_disclosure_is_gone(world, cat):
     sh = _sheet(world, portfolio={"quantile": {"n": 3, "long": "top", "short": "bottom"}, "gross": 2.0},
                 evaluation={"baselines": ["equal_weight"]})  # fmt: skip
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    lev = [d for d in e.disclosures if d.code == "equal_weight_levered"]
-    assert lev and "2" in lev[0].message
-    assert evaluate_mod.baseline_sheet(sh, "equal_weight").portfolio.gross == 2.0
-    plain = _sheet(world, evaluation={"baselines": ["equal_weight"]})
-    assert "equal_weight_levered" not in {
-        d.code for d in evaluate(plain, cat, run_backtest(plain, cat)).disclosures
+    assert "equal_weight_levered" not in {d.code for d in e.disclosures}
+
+
+# --- the realised exposure and the matched equal-weight baseline -----------------------------------------------
+
+
+def _timing(w, *, long_only=False, ew=None, names=("E00",)):
+    """One asset timed by the sign of its momentum: long when it is positive, short (or cash, long only) when
+    negative. The rule declares no net exposure (0 with a short leg, the gross long only)."""
+    ev = {"baselines": ["equal_weight"], **({"equal_weight": ew} if ew is not None else {})}
+    return _sheet(w, names, portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}, "long_only": long_only},
+                  evaluation=ev)  # fmt: skip
+
+
+def _baseline(e, name):
+    return next(b for b in e.baselines if b.name == name)
+
+
+def _equity_weighted(eq) -> float:
+    live = np.isfinite(eq["booking"]) & (eq["booking"] > 0)
+    return float(eq["net_exposure"][live].sum() / eq["booking"][live].sum())
+
+
+def test_target_mean_drives_the_baseline(world, cat):  # the default: the mean target net exposure
+    sh = _timing(world)
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    b = _baseline(e, "equal_weight")
+    x = e.exposure
+    assert (x["declared"], x["source"], x["realised_method"], x["clamped"]) == (0.0, "target_mean",
+                                                                                "equity_weighted", False)  # fmt: skip
+    assert x["target_mean"] == pytest.approx(evaluate_mod.target_exposure(real), rel=1e-12)
+    assert x["realised"] == pytest.approx(_equity_weighted(real.equity), rel=1e-12)  # a diagnostic beside it
+    assert (
+        0.2 < x["target_mean"] < 0.3
+    )  # long half the book when the momentum is positive, short half otherwise
+    assert b.exposure == x["target_mean"] == x["equal_weight"] and b.sheet_hash is not None
+    assert b.metrics["net_exposure"] == pytest.approx(b.exposure, rel=0.05)
+    assert "ex-post exposure-matched, not an investable benchmark" in b.note
+    assert e.to_dict()["exposure"] == json.loads(json.dumps(x))
+
+
+def test_realised_mean_is_kept_as_an_option(world, cat):
+    sh = _timing(world, ew={"exposure": "realised_mean"})
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    b = _baseline(e, "equal_weight")
+    assert e.exposure["source"] == "realised" and b.exposure == e.exposure["realised"]
+    assert "ex-post exposure-matched, not an investable benchmark" in b.note
+
+
+def test_a_target_realised_gap_is_disclosed(monkeypatch, world, cat):
+    """Unfilled orders or skipped decisions part the target mean from the realised exposure."""
+    sh = _timing(world)
+    real = run_backtest(sh, cat)
+    t = evaluate_mod.target_exposure(real)
+    monkeypatch.setattr(evaluate_mod, "_realised", lambda eq, method: t + 0.1)
+    d = {c.code: c for c in evaluate(sh, cat, real).disclosures}["exposure_target_realised_gap"]
+    assert f"{t:.4g}" in d.message and f"{t + 0.1:.4g}" in d.message
+    wide = _timing(world, ew={"target_gap": 0.5})
+    assert "exposure_target_realised_gap" not in {
+        c.code for c in evaluate(wide, cat, run_backtest(wide, cat)).disclosures
     }
+
+
+def test_mean_of_ratios_is_kept_as_an_option(world, cat):
+    sh = _timing(world, ew={"realised": "mean_of_ratios"})
+    real = run_backtest(sh, cat)
+    x = evaluate_mod.exposure_of(sh, real)
+    eq = real.equity
+    live = eq["booking"] > 0
+    assert x["realised_method"] == "mean_of_ratios"
+    assert x["realised"] == pytest.approx(
+        float((eq["net_exposure"][live] / eq["booking"][live]).mean()), rel=1e-12
+    )
+
+
+def test_an_equity_collapse_does_not_inflate_the_realised_exposure():
+    """Adversarial: a 2.4x long book loses 96 % of its equity on one session (a -40 % fall) and lives on. That
+    session's exposure over its tiny equity is about 35, so the mean of ratios reads 2.9 for a 2.4x book; the
+    equity-weighted ratio stays near the declared 2.4 and the matched book does not go bankrupt."""
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world(gross=2.4, crash=-0.40)
+    r = w.run()
+    sh = r.result_inputs["sheet"]
+    assert r.bankruptcy is None
+    eq = r.equity
+    live = eq["booking"] > 0
+    assert float((eq["net_exposure"][live] / eq["booking"][live]).max()) > 30.0
+    x = evaluate_mod.exposure_of(sh, r)
+    assert x["realised"] == pytest.approx(2.4, abs=0.05) and x["declared"] == 2.4
+    assert float((eq["net_exposure"][live] / eq["booking"][live]).mean()) > 2.8  # what mean_of_ratios reads
+
+
+def test_a_huge_realised_exposure_is_clamped_and_disclosed(monkeypatch, world, cat):
+    sh = _timing(world, ew={"exposure": "realised_mean"})
+    real = run_backtest(sh, cat)
+    monkeypatch.setattr(evaluate_mod, "_realised", lambda eq, method: 12.5)
+    x = evaluate_mod.exposure_of(sh, real)
+    assert x["realised"] == evaluate_mod.EW_EXPOSURE_MAX == x["equal_weight"] and x["clamped"]
+    e = evaluate(sh, cat, real)
+    d = {c.code: c for c in e.disclosures}["exposure_clamped"]
+    assert "12.5" in d.message and "10" in d.message
+    target = _timing(world)  # the realised exposure is a diagnostic here: nothing used is clamped
+    assert "exposure_clamped" not in {
+        c.code for c in evaluate(target, cat, run_backtest(target, cat)).disclosures
+    }
+
+
+def test_sd_decision_is_holding_time_weighted():
+    """Two decisions a week apart then one alone: the sd weighs each target's net weight by the sessions it is
+    held, and a decision without a target (holdings kept) carries the previous target's net weight."""
+    from types import SimpleNamespace
+
+    sess = [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9, 10, 11, 12)]
+    eq = pd.DataFrame({"session": sess, "booking": 1.0, "net_exposure": 0.0})
+    decisions = [SimpleNamespace(index=0, session=sess[0]), SimpleNamespace(index=1, session=sess[6]),
+                 SimpleNamespace(index=2, session=sess[8])]  # fmt: skip
+    targets = {0: SimpleNamespace(weights={"A": 1.0}), 2: SimpleNamespace(weights={"A": 0.5, "B": -0.5})}
+    sd = evaluate_mod._sd_decision(eq, decisions, targets, 3)
+    x, w = np.array([1.0, 1.0, 0.0]), np.array([6, 2, 1])  # held 6, 2 and 1 sessions; the second carries 1
+    m = float((w * x).sum() / w.sum())
+    assert sd == pytest.approx(math.sqrt(float((w * (x - m) ** 2).sum() / w.sum())), rel=1e-12)
+
+
+def test_a_skipped_decision_carries_the_previous_target():
+    """A 1x book that skips one decision in five (too small a universe: holdings kept) reads a mean target of 1,
+    not 0.8; before the first target the exposure is 0."""
+    from types import SimpleNamespace
+
+    sess = [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9, 10, 11, 12, 15)]
+    eq = pd.DataFrame({"session": sess, "booking": 1.0, "net_exposure": 0.0})
+    decisions = [SimpleNamespace(index=k, session=sess[2 * k]) for k in range(5)]
+    targets = {k: SimpleNamespace(weights={"A": 1.0}) for k in (0, 1, 2, 4)}
+    assert evaluate_mod._target_moments(eq, decisions, targets, 5) == (1.0, 0.0)
+    late = {k: SimpleNamespace(weights={"A": 1.0}) for k in (2, 3, 4)}  # no target before decision 2
+    assert evaluate_mod._target_moments(eq, decisions, late, 5)[0] == pytest.approx(0.6)
+
+
+def test_declared_zero_is_cash_without_a_sheet(monkeypatch, world, cat):
+    sh = _timing(world, ew={"exposure": "declared"})
+    real = run_backtest(sh, cat)
+    calls = []
+    orig = evaluate_mod.run_backtest
+    monkeypatch.setattr(evaluate_mod, "run_backtest", lambda *a, **k: calls.append(1) or orig(*a, **k))
+    b = run_baseline(
+        sh, cat, real, "equal_weight"
+    )  # the baseline alone: the net leg books its own matched book
+    assert evaluate_mod.exposure_of(sh, real)["source"] == "declared"
+    assert calls == [] and b.sheet_hash is None and not b.reused_prepared and b.registered is None
+    assert b.exposure == 0.0 and b.note == "held at cash: net exposure 0 below cash_below 0.05"
+    eq, _ = evaluate_mod.metrics_cut(real)
+    assert b.metrics["net_exposure"] == 0.0 and b.metrics["sessions"] == len(eq)
+    assert b.metrics["sharpe_naive"] is None and b.metrics["turnover_per_decision"] == 0.0
+    c = np.asarray(eq["cash_return"], dtype=float)
+    growth = float(np.prod(1.0 + c))
+    assert b.metrics["cagr"] == pytest.approx(growth ** (252 / len(c)) - 1.0, rel=1e-12)
+    assert b.metrics["interest"] == pytest.approx(growth - 1.0, rel=1e-12)  # as an all-cash run books it
+    assert b.to_dict()["sheet_hash"] is None and b.to_dict()["exposure"] == 0.0
+
+
+def test_declared_reads_portfolio_net(world, cat):
+    sh = _sheet(world, NAMES[:4], portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}, "net": 0.3},
+                evaluation={"baselines": ["equal_weight"], "equal_weight": {"exposure": "declared"}})  # fmt: skip
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.exposure["declared"] == 0.3 and _baseline(e, "equal_weight").exposure == 0.3
+
+
+def test_cash_below_is_read(world, cat):
+    sh = _timing(world, ew={"exposure": 0.3, "cash_below": 0.5})
+    b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
+    assert b.sheet_hash is None and b.note == "held at cash: net exposure 0.3 below cash_below 0.5"
+
+
+def test_negative_exposure_is_short_only(s):  # a short-only equal-weight book at net -0.5
+    bs = evaluate_mod.baseline_sheet(s, "equal_weight", -0.5)
+    p = bs.portfolio
+    assert (p.rule, p.long_only, p.gross, p.net, bs.signal.model.params["value"]) == (
+        "score",
+        False,
+        0.5,
+        -0.5,
+        -1.0,
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):
+        evaluate_mod.baseline_sheet(s, "equal_weight", 0.0)  # no book at zero exposure: cash
+
+
+def test_negative_exposure_books_short(world, cat):
+    sh = _timing(world, names=NAMES[:4], ew={"exposure": -0.5})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert e.exposure["source"] == "number" and b.exposure == -0.5
+    assert b.metrics["net_exposure"] == pytest.approx(-0.5, rel=0.05)
+    assert b.metrics["gross_exposure"] == pytest.approx(0.5, rel=0.05)
+
+
+@pytest.mark.parametrize(
+    ("nu", "financing", "borrow"), [(1.5, True, False), (-0.5, False, True), (1.0, False, False)]
+)
+def test_the_matched_book_pays_what_its_exposure_costs(world, cat, nu, financing, borrow):
+    """Financing 100 bp over the cash rate, borrow 200 bp over a year: a 1.5x long book finances its extra half
+    (about 0.5 %), a short-only book at 0.5 pays borrow (about 1 %), a 1x long book neither (units sized at the
+    decision and filled at the next close leave a cash balance of a rounding: below 1e-5)."""
+    sh = _sheet(world, NAMES[:4], portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                cash={"financing_spread_bp": 100.0, "short_borrow_bp": 200.0})  # fmt: skip
+    real = run_backtest(sh, cat)
+    m = run_baseline(sh, cat, real, "equal_weight", exposure=nu).metrics
+    assert (m["financing"] > 1e-3) is financing and (m["borrow"] > 1e-3) is borrow
+    assert all(
+        0.0 <= m[k] < (0.02 if on else 1e-5) for k, on in (("financing", financing), ("borrow", borrow))
+    )
+
+
+def test_long_only_realises_its_drift(
+    world, cat
+):  # long-only timing declares 1, realises the share held long
+    sh = _timing(world, long_only=True)
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    held = float(np.mean([bool(real.targets[d].weights) for d in real.targets]))
+    assert e.exposure["declared"] == 1.0 and e.exposure["realised"] == pytest.approx(held, abs=0.03)
+
+
+def test_number_exposure_is_used_as_given(world, cat):
+    sh = _timing(world, names=NAMES[:4], ew={"exposure": 1.5})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert b.exposure == 1.5 == e.exposure["equal_weight"] and e.exposure["source"] == "number"
+    assert b.metrics["net_exposure"] == pytest.approx(1.5, rel=0.05)
+    assert "not an investable benchmark" not in (b.note or "")  # a number is not matched ex post
+
+
+def test_built_baselines_stop_at_the_strategy_bankruptcy():
+    """A 3x book bankrupt at session 30 of 60: the equal-weight book at 1x lives on, and is measured on the
+    strategy's 31 sessions only (metrics and registered quantity)."""
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world()
+    r = w.run()
+    sh = r.result_inputs["sheet"]
+    b = run_baseline(sh, w.catalog(), r, "equal_weight", exposure=1.0)
+    assert r.bankruptcy.row == 30 and b.bankrupt is None
+    assert b.metrics["sessions"] == 31 and b.registered.n <= 31
+
+
+def test_a_bankrupt_baseline_is_noted_and_disclosed():
+    """The matched book at 3x (the number given) goes bankrupt as the strategy does under continue."""
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world(on_bankrupt="continue")
+    sh0 = w.strategy_sheet()
+    d = sh0.model_dump(mode="json", by_alias=True, exclude_none=True)
+    d["evaluation"].update(baselines=["equal_weight"], equal_weight={"exposure": 3.0})
+    sh = parse_sheet(d)
+    cat = w.catalog()
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert b.bankrupt == w.sessions[30].isoformat() and "went bankrupt" in b.note
+    assert "baseline_bankrupt" in {c.code for c in e.disclosures}
+
+
+def test_coverage_below_one_and_a_singleton_class():
+    """Adversarial: four of ten names have no price for the first 40 % of the year (unscored), and the universe
+    holds a one-name index class beside the stocks."""
+    names = tuple(f"E{i:02d}" for i in range(10))
+    rng = np.random.default_rng([3, 10])
+    w = World(names + ("SPX",), start=DAYS[0], end=DAYS[-1])
+    days = HIST + DAYS
+    late = days[int(0.4 * len(days))]
+    for j, e in enumerate(names):
+        p = 100.0 * np.cumprod(1.0 + rng.normal(0.0004, 0.012, len(days)))
+        for i, d in enumerate(days):
+            if j < 6 or d >= late:
+                w.price(e, d, float(p[i]))
+    for i, d in enumerate(days):
+        w.level("SPX", d, 100.0 * (1.0003**i))
+    sh = _sheet(w, names + ("SPX",), portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                evaluation={"baselines": ["equal_weight"],
+                            "equal_weight": {"cash_below": 0.0, "exposure": "realised_mean"}})  # fmt: skip
+    cat = w.catalog()
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    b = _baseline(e, "equal_weight")
+    assert e.exposure["realised"] == pytest.approx(_equity_weighted(real.equity), rel=1e-12)
+    assert -1.0 < e.exposure["realised"] < 1.0 and math.isfinite(e.exposure["sd_decision"])
+    assert b.exposure == e.exposure["realised"] and b.metrics["sessions"] == len(real.equity)
+    assert b.metrics["net_exposure"] == pytest.approx(b.exposure, abs=0.05)
 
 
 def test_ledger_check_is_on_the_prefix(world, cat):
@@ -746,25 +1032,20 @@ def test_benchmark_run_once_per_evaluation(monkeypatch, world, cat):
     assert len(calls) == 1 and [b.name for b in e.baselines] == ["equal_weight", "benchmark"]
 
 
-def test_an_anticonservative_net_leg_makes_the_rule_unattainable():
-    """A leg whose net p is anti-conservative in the registered direction gives no null p (NaN) and so no
-    attainable rule; the decision names why."""
+def test_decision_no_longer_notes_net_anticonservative():
+    """A leg whose net p is anti-conservative keeps its compared (gross) p: the decision reads it, attainable,
+    and does not list the net-bias disclosure (information on p_net only)."""
     from dataclasses import replace as dc_replace
 
     from quant_lab.backtest.inference import RegisteredInference
     from quant_lab.backtest.instruments import Disclosure
-    from quant_lab.backtest.nulls import NullReport
 
     r = RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, 5.0, None, 1e-6, 2e-6, 500,
                             "ewc_mean", None)  # fmt: skip
-    leg = NullReport("relabel", "done", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4, 0.55, None,
-                     0.0, 1, False)  # fmt: skip
-    ok = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
-    assert ok["attainable"] and ok["null_p"] == 0.01
-    bad = dc_replace(leg, disclosures=(Disclosure("null_net_anticonservative", "x"),))
+    bad = dc_replace(_leg(), disclosures=(Disclosure("null_net_anticonservative", "x"),))
     d = evaluate_mod._decision(r, "sidak", 0.001, None, evaluate_mod.NullsBlock(bad, None))
-    assert d["null_p"] is None and not d["attainable"]  # NaN is written as null
-    assert "null_net_anticonservative" in d["disclosures"]
+    assert d["null_p"] == 0.01 and d["attainable"]
+    assert "null_net_anticonservative" not in d["disclosures"]
 
 
 def _leg(**over):
@@ -772,8 +1053,8 @@ def _leg(**over):
 
     from quant_lab.backtest.nulls import NullReport
 
-    leg = NullReport("relabel", "done", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4, 0.55, None,
-                     0.0, 1, False)  # fmt: skip
+    leg = NullReport("relabel", "done", "gross", 200, 200, 0, 2.0, 1.9, 0.01, 0.02, 0.007, "positive", 0.4,
+                     0.55, None, 0.0, 1, False)  # fmt: skip
     return dc_replace(leg, **over)
 
 
@@ -890,3 +1171,400 @@ def test_runs_reruns_and_serial_null_draws_hold_one_blas_thread(monkeypatch, wor
         assert _blas_threads() == {2}  # the caller's limit is given back
     assert set(seen) == {"_run", "_draw_chunk", "_cut_failures"}
     assert all(v == {1} for v in seen.values()), seen
+
+
+# --- bankruptcy: metrics, the decision -----------------------------------------------------------------------
+
+
+def _crash_returns_up_to_30() -> np.ndarray:
+    from backtest_world import levered_crash_world
+
+    eq = levered_crash_world(on_bankrupt="continue").run().equity
+    r = eq["attribution_return"].to_numpy(dtype=float)[:31].copy()
+    r[30] = -1.0  # the fall to zero
+    return r
+
+
+def test_metrics_up_to_bankruptcy():  # pinned on the crash fixture: the result's and the baselines' metrics
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    evaluate_mod = importlib.import_module("quant_lab.backtest.evaluate")
+    vol = np.std(_crash_returns_up_to_30(), ddof=1) * math.sqrt(252)
+    for m in (dict(r.result.metrics), evaluate_mod._run_metrics(r)):
+        assert m["sessions"] == 31 and m["max_drawdown"] == -1.0 and m["cagr"] is None and m["calmar"] is None
+        assert m["volatility"] == pytest.approx(vol, rel=1e-12)
+    full = levered_crash_world(on_bankrupt="continue").run()
+    t_before = [dl for dl in r.decision_lines if dl["decision"] <= 30]
+    assert (
+        len(t_before) == 31
+        and evaluate_mod._run_metrics(r)["turnover_per_decision"]
+        != evaluate_mod._run_metrics(full)["turnover_per_decision"]
+    )  # the decisions after the bankruptcy session leave the turnover
+
+
+def test_metrics_continue_keep_every_session():
+    from backtest_world import levered_crash_world
+
+    m = levered_crash_world(on_bankrupt="continue").run().result.metrics
+    m = m.model_dump() if hasattr(m, "model_dump") else m
+    assert m["sessions"] == 60
+
+
+def test_bankrupt_is_its_own_reason_not_not_enough_data():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world()
+    d = w.run().evaluation.decision
+    assert d["degraded_reasons"] == ["bankrupt"] and "bankrupt" not in d["not_enough_data"]
+    assert d["attainable"] is False
+    assert d["bankrupt"] == {"session": w.sessions[30].isoformat(), "mode": "stop",
+                             "raw_final_attribution": pytest.approx(d["bankrupt"]["raw_final_attribution"])}  # fmt: skip
+    assert d["bankrupt"]["raw_final_attribution"] < 0 and d["ruin"] is None
+
+
+def test_continue_is_flagged_bankrupt():
+    from backtest_world import levered_crash_world
+
+    ev = levered_crash_world(on_bankrupt="continue").run().evaluation
+    assert ev.decision["degraded_reasons"] == ["bankrupt"] and ev.decision["bankrupt"]["mode"] == "continue"
+    assert ev.degraded and ev.to_dict()["degraded"] is True
+
+
+def test_bankrupt_too_early_lists_both_reasons():
+    from backtest_world import levered_crash_world
+
+    d = levered_crash_world(crash_row=5).run().evaluation.decision
+    assert d["degraded_reasons"] == ["too_few_observations", "bankrupt"]
+    assert d["not_enough_data"] == ["too_few_observations"]
+
+
+def test_never_bankrupt_is_not_degraded():
+    from backtest_world import levered_crash_world
+
+    ev = levered_crash_world(crash_row=None).run().evaluation
+    assert ev.decision["degraded_reasons"] == [] and ev.decision["bankrupt"] is None and not ev.degraded
+
+
+def test_ruin_flag_is_not_degraded():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9)
+    d = w.run().evaluation.decision
+    assert d["ruin"] == {"session": w.sessions[30].isoformat(), "drawdown": pytest.approx(d["ruin"]["drawdown"]),
+                         "level": 0.9}  # fmt: skip
+    assert d["ruin"]["drawdown"] < -0.9 and d["degraded_reasons"] == [] and d["bankrupt"] is None
+
+
+def test_result_carries_the_bankrupt_decision():
+    from backtest_world import levered_crash_world
+
+    res = levered_crash_world().run().result
+    assert res.decision["degraded_reasons"] == ["bankrupt"] and res.decision["bankrupt"]["mode"] == "stop"
+
+
+# --- after a bankruptcy: the result's other blocks, the cash legs, the turnover, attainability ----------------
+
+
+def test_result_blocks_after_bankruptcy_read_the_session_up_to_b():
+    from backtest_world import levered_crash_world
+
+    stop, cont = levered_crash_world().run(), levered_crash_world(on_bankrupt="continue").run()
+    rs, rc = stop.result, cont.result
+    # the gaps are on the raw attribution curve: the floor is not a correction
+    assert rs.curves.gap == rc.curves.gap and abs(rs.curves.gap.final) < 1e-9
+    assert rs.curves.first_release_gap == rc.curves.first_release_gap  # was +0.2115 against the floored curve
+    assert rs.curves.first_release_gap.final == pytest.approx(-0.0013446805738142054, rel=1e-9)
+    assert rs.curves.attribution_final == 0.0 and rs.curves.booking_final == rc.curves.booking_final
+    assert rs.inference.excess_return.n == 31 and rc.inference.excess_return.n == 60
+    count = {d.code: d.count for d in rs.disclosures}["equity_not_positive"]
+    assert count == {d.code: d.count for d in rc.disclosures}["equity_not_positive"] == 30  # raw rows
+
+
+def test_card_split_after_bankruptcy_reads_the_sessions_up_to_b(monkeypatch):
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest import result as result_mod
+
+    w = levered_crash_world()
+    monkeypatch.setattr(
+        result_mod, "_card_cutoff", lambda mdl, catalog: (w.sessions[10], "model_training_cutoff", None)
+    )
+    split = w.run().result.card_split
+    assert (split.before.n, split.after.n) == (11, 20)
+
+
+def test_cash_legs_and_turnover_stop_at_the_bankruptcy_session():
+    from backtest_world import close_at, levered_crash_world
+
+    stop, cont = levered_crash_world().run(), levered_crash_world(on_bankrupt="continue").run()
+    cut = close_at(stop.bankruptcy.session)
+    n = sum(1 for d in stop.decisions if d.at < cut)  # the decision at b's close trades after the bankruptcy
+    assert n == 30
+    financing = sum(rec.cash_legs["financing"] for rec in cont.intervals[:n])
+    turnover = [x.turnover for x in cont.journal[:n]]
+    evaluate_mod = importlib.import_module("quant_lab.backtest.evaluate")
+    for m in (dict(stop.result.metrics), evaluate_mod._run_metrics(stop)):
+        assert m["financing"] == pytest.approx(-financing, rel=1e-12) and m["financing"] > 0
+        assert m["turnover_per_decision"] == pytest.approx(np.mean(turnover) / 2, rel=1e-12)
+    assert dict(cont.result.metrics)["financing"] > dict(stop.result.metrics)["financing"]
+
+
+@pytest.mark.parametrize("mode", ["stop", "continue"])
+def test_a_bankruptcy_alone_makes_the_rule_unattainable(mode):
+    """Everything else passes (a done leg with null p 0.01, a corrected p, a hypothesis): the bankruptcy alone
+    flips attainable. The worst-value rule for null draws relies on this."""
+    from types import SimpleNamespace
+
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    nulls = evaluate_mod.NullsBlock(_leg(), None)
+    clean = SimpleNamespace(bankruptcy=None, ruin=None)
+    assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls, clean)["attainable"]
+    bk = Bankruptcy(30, date(2024, 2, 14), mode, -0.2, -0.3)
+    d = evaluate_mod._decision(
+        _inference(), "sidak", 0.001, None, nulls, SimpleNamespace(bankruptcy=bk, ruin=None)
+    )
+    assert not d["attainable"] and d["degraded_reasons"] == ["bankrupt"] and d["not_enough_data"] == []
+    assert d["bankrupt"]["mode"] == mode
+
+
+def test_ruin_text_when_the_fall_exceeds_the_peak():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(ruin_level=0.5).run()
+    assert r.ruin.drawdown < -1.0
+    msg = {d.code: d for d in r.disclosures}["ruin_level_reached"].message
+    assert "more than its running peak" in msg and "%" not in msg.split("(")[0]
+
+
+@pytest.mark.parametrize(
+    ("n_independent", "draws", "too_few_finite", "reason"),
+    [
+        (25, 100, False, "independent_shifts_below_min"),  # 25 shifts against min_independent 30
+        (31, 25, False, "independent_shifts_below_min"),  # enough shifts, 25 offsets
+        (31, 100, True, "finite_shifts_below_min"),  # enough offsets, 25 with a finite t
+    ],
+)
+def test_time_shift_reasons_read_the_legs_min_independent(n_independent, draws, too_few_finite, reason):
+    """The decision names a time shift short of its own min_independent (here 30, not the default 20), whatever
+    the default: 25 shifts or offsets are enough for 20 and too few here."""
+    from quant_lab.backtest.instruments import Disclosure
+
+    disc = (Disclosure("shift_too_few_finite", "x", 25),) if too_few_finite else ()
+    leg = _leg(kind="time_shift", status="not_enough_data", p=math.nan, n_used=25 if too_few_finite else 0,
+               draws=draws, n_independent=n_independent, mc_se=None, disclosures=disc,
+               details={"min_independent": 30})  # fmt: skip
+    d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == [reason] and not d["attainable"]
+
+
+def test_time_shift_below_20_finite_offsets_is_the_p_floor():  # min_independent 10, 15 offsets with a t: done
+    leg = _leg(kind="time_shift", status="done", n_used=15, draws=15, n_independent=12, mc_se=None,
+               details={"min_independent": 10})  # fmt: skip
+    d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["null_draws_below_20"]
+
+
+def test_zero_exposure_is_cash_even_with_cash_below_zero(world, cat):
+    sh = _timing(world, ew={"exposure": "declared", "cash_below": 0.0})
+    b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
+    assert b.sheet_hash is None and b.note == "held at cash: net exposure 0"
+
+
+# --- comparisons side by side, low beta, timing by the realised exposure -----------------------------------------
+
+
+def test_comparisons_in_order_with_no_benchmark(s, cat, real):
+    e = evaluate(s, cat, real)
+    c = e.comparisons
+    assert list(c) == list(evaluate_mod.COMPARISONS) == ["cash", "equal_weight", "benchmark", "alpha"]
+    assert c["benchmark"]["reason"] == c["alpha"]["reason"] == "no_benchmark"
+    assert c["benchmark"]["t"] is None and c["alpha"]["estimate"] is None
+    # beat cash is the net excess return, uncorrected, in the hypothesis' direction against 0
+    assert c["cash"]["t"] == pytest.approx(e.registered.t, rel=1e-12) and c["cash"]["n"] == e.registered.n
+    assert c["cash"]["p_one_sided"] == pytest.approx(e.registered.p_one_sided, rel=1e-12)
+    # a dollar-neutral book's matched equal-weight book is held at cash: the same figures as cash
+    assert {k: c["equal_weight"][k] for k in ("estimate", "t", "p_one_sided", "n")} == {
+        k: c["cash"][k] for k in ("estimate", "t", "p_one_sided", "n")
+    }
+    assert c["equal_weight"]["note"].startswith("held at cash")
+    assert json.loads(json.dumps(e.to_dict()["comparisons"])) == e.to_dict()["comparisons"]
+
+
+def test_comparisons_with_a_benchmark(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    c = e.comparisons
+    assert all(c[k]["reason"] is None for k in evaluate_mod.COMPARISONS)
+    assert c["alpha"]["estimate"] == pytest.approx(e.registered.estimate, rel=1e-12)
+    assert c["alpha"]["method"] == "dimson_ewc" and c["benchmark"]["method"] == "ewc_mean"
+    assert c["benchmark"]["n"] > 20 and math.isfinite(c["benchmark"]["t"])
+
+
+def test_comparisons_use_zero_and_the_hypothesis_direction(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "less", "threshold": 0.001})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    c = e.comparisons["cash"]
+    assert c["direction"] == "less" and c["threshold"] == 0.0
+    assert c["estimate"] == pytest.approx(e.registered.estimate, rel=1e-12)
+    assert c["t"] != pytest.approx(
+        e.registered.t
+    )  # the registered t is on the threshold, the comparison on 0
+    two = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
+    assert evaluate(two, cat, run_backtest(two, cat)).comparisons["cash"]["direction"] == "greater"
+
+
+def test_the_equal_weight_comparison_is_the_net_legs_matched_book(monkeypatch):
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=6, idio_annual=0.1)
+    calls = []
+    orig = evaluate_mod.equal_weight_run
+    monkeypatch.setattr(evaluate_mod, "equal_weight_run", lambda *a, **k: calls.append(a[3]) or orig(*a, **k))
+    e = w.evaluate()
+    c = e.comparisons["equal_weight"]
+    assert e.net_leg.against == "equal_weight" and len(calls) == 1  # one matched book for both
+    assert c["t"] == pytest.approx(e.net_leg.judged.t, rel=1e-12) and c["exposure"] == e.net_leg.exposure
+    assert c["n"] == e.net_leg.judged.n and c["reason"] is None
+
+
+def test_low_beta_disclosed_for_market_neutral(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert abs(e.risk["beta_dimson"]) < evaluate_mod.BENCHMARK_LOW_BETA == 0.2
+    d = {x.code: x for x in e.disclosures}["benchmark_explains_little"]
+    assert "0.2" in d.message
+    assert "benchmark_explains_little" not in {x.code for x in evaluate(_sheet(world), cat,
+                                                                        run_backtest(_sheet(world), cat)).disclosures}  # fmt: skip
+
+
+def test_a_book_on_the_market_is_not_low_beta():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=2, drift_annual=0.08, n_names=3)
+    e = w.evaluate(hypothesis={"quantity": "alpha", "benchmark": {"instrument": "idx", "entity": "SPX"},
+                               "direction": "greater"})  # fmt: skip
+    assert e.risk["beta_dimson"] == pytest.approx(1.0, abs=0.1)
+    assert "benchmark_explains_little" not in {x.code for x in e.disclosures}
+
+
+def _balanced_threshold(world, cat, names=NAMES):
+    """A threshold rule on fixed scores, half the names above 0 and half below at every decision: both legs are
+    never empty and the net exposure stays at 0."""
+    from quant_lab.backtest import Prediction
+
+    sh = _sheet(world, names, portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                evaluation={"nulls": {"draws": 20, "kind": "relabel"}})  # fmt: skip
+    first = run_backtest(sh, cat, options=RunOptions(ledger=False, statistic=False))
+    half = len(names) // 2
+    replay = {dl["decision"]: Prediction({e: (1.0 if i < half else -1.0) for i, e in enumerate(names)})
+              for dl in first.decision_lines}  # fmt: skip
+    return sh, run_backtest(sh, cat, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False))
+
+
+def test_threshold_rule_whose_legs_never_empty_is_not_flagged(world, cat):
+    sh, real = _balanced_threshold(world, cat)
+    e = evaluate(sh, cat, real)
+    assert e.exposure["sd_decision"] == pytest.approx(0.0, abs=1e-12)
+    assert e.nulls.main.kind == "relabel" and "timing_not_tested" not in {
+        x.code for x in e.nulls.main.disclosures
+    }
+
+
+def test_threshold_rule_that_empties_a_leg_is_flagged(monkeypatch, world, cat):
+    seen = []
+    orig = evaluate_mod.run_null
+    monkeypatch.setattr(evaluate_mod, "run_null", lambda *a, **k: seen.append(k) or orig(*a, **k))
+    sh = _sheet(world, NAMES[:4], portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                evaluation={"nulls": {"draws": 20, "kind": "relabel"}})  # fmt: skip
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    sd = e.exposure["sd_decision"]
+    assert sd > 0.1 and seen[-1]["exposure_sd"] == sd
+    d = {x.code: x for x in e.nulls.main.disclosures}["timing_not_tested"]
+    assert f"{sd:.2g}" in d.message and "0.1" in d.message
+
+
+# --- the null run-time estimate (opt-in) and the annualised minimum detectable effect ------------------------------
+
+nulls_mod = importlib.import_module("quant_lab.backtest.nulls")
+
+
+def test_estimate_scales_one_timed_draw(monkeypatch, s, cat, real):
+    from quant_lab.backtest.validate import PROPOSED_NULL_DRAWS
+
+    monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: 3.0)
+    e = evaluate(s, cat, real, workers=4, null_estimate=True).null_estimate
+    assert PROPOSED_NULL_DRAWS == 200
+    assert (e["kind"], e["status"], e["draws"], e["workers"], e["seconds_per_draw"], e["seconds"]) == (
+        "relabel", "timed", 200, 4, 3.0, 150.0)  # fmt: skip
+    assert e["reason"] is None and e["random_text"] is None  # momentum reads no text
+
+
+def test_estimate_is_opt_in_and_skipped_with_draws(monkeypatch, s, cat, real):
+    calls = []
+    monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: calls.append(1) or 1.0)
+    assert evaluate(s, cat, real).null_estimate is None and calls == []
+    s20 = _nulls(s, draws=20)
+    r20 = run_backtest(s20, cat)
+    assert evaluate(s20, cat, r20, null_estimate=True).null_estimate is None and calls == []
+
+
+def test_one_real_draw_is_timed_and_nothing_is_written(tmp_path, s, cat, real):
+    before = sorted(tmp_path.rglob("*"))
+    secs = nulls_mod.time_one_draw(s, cat, real, "relabel")
+    assert isinstance(secs, float) and 0.0 < secs < 60.0 and sorted(tmp_path.rglob("*")) == before
+
+
+def test_estimate_of_a_refused_leg(world, cat):
+    sh = _sheet(world, ("E00",), portfolio={"score": {}}, evaluation={"nulls": {"kind": "relabel"}})
+    e = evaluate(sh, cat, run_backtest(sh, cat), null_estimate=True).null_estimate
+    assert (e["kind"], e["status"], e["seconds"], e["seconds_per_draw"]) == ("relabel", "refused", None, None)
+    assert "one entity" in e["reason"]
+
+
+def test_estimate_of_a_time_shift_short_of_data(world, cat):
+    sh = _sheet(world, NAMES[:4])  # 52 weekly decisions: too few independent shifts
+    e = evaluate(sh, cat, run_backtest(sh, cat), null_estimate=True).null_estimate
+    assert (e["kind"], e["status"], e["seconds"]) == ("time_shift", "not_enough_data", None)
+    assert e["reason"] == "independent_shifts_below_min"
+
+
+def test_time_shift_estimate_counts_offsets(monkeypatch):
+    w = one_entity_world(15)
+    monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: 0.5)
+    e = evaluate(w.sheet, w.catalog, w.real(), null_estimate=True).null_estimate
+    plan = nulls_mod.time_shift_plan(w.sheet)
+    assert e["kind"] == "time_shift" and e["status"] == "timed" and e["draws"] == plan.offsets_used
+    assert e["seconds"] == pytest.approx(0.5 * plan.offsets_used)
+
+
+def test_estimate_never_in_the_result(s, cat):
+    r = run_backtest(s, cat, options=RunOptions(null_estimate=True))
+    assert r.evaluation.null_estimate is not None and r.evaluation.null_estimate["status"] == "timed"
+    assert "null_estimate" not in r.evaluation.to_dict()
+    assert "null_estimate" not in json.dumps(r.result.model_dump(mode="json"))
+    assert run_backtest(s, cat).evaluation.null_estimate is None  # off by default
+
+
+def test_plain_texts_cover_every_kind():
+    t = nulls_mod.NULL_PLAIN_TEXT
+    assert set(t) == {"relabel", "time_shift", "random_text"} == set(nulls_mod.NULL_KINDS)
+    assert "every allowed offset" in t["time_shift"] and "max_offsets" in t["time_shift"]
+    assert "at random" in t["relabel"] and "random words" in t["random_text"]
+    assert all("small p" in x for x in t.values())
+
+
+def test_mde_annualised(s, cat, real):
+    m = evaluate(s, cat, real).mde["excess_return"]
+    assert m["method"] == "dsr" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
+    assert m["sharpe_annualised"] == pytest.approx(m["sharpe"] * math.sqrt(252), rel=1e-12)
+
+
+def test_mde_annualised_on_the_t_form_and_not_for_a_rank_ic(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
+    m = evaluate(sh, cat, run_backtest(sh, cat)).mde["excess_return"]
+    assert m["method"] == "t" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
+    ic = _sheet(world, hypothesis={"quantity": "signal_link", "direction": "greater"})
+    mi = evaluate(ic, cat, run_backtest(ic, cat)).mde["signal_link"]
+    assert mi["annualised"] is None and mi["annualised_reason"] == "not a return"

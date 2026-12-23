@@ -865,3 +865,136 @@ def test_dryrun_ledger_reaches_the_dry_run(folder, tmp_path, monkeypatch, arg, e
                            "--ledger", ledger])  # fmt: skip
     assert code == EXIT_ERROR and "stopped by the test" in stderr
     assert seen["ledger"] == (False if expected is False else tmp_path / "L")
+
+
+# --- bankruptcy ---------------------------------------------------------------------------------------------
+
+
+def test_cli_bankrupt_exits_3(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world().write(tmp_path / "crash")
+    out = tmp_path / "run"
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off"])
+    assert code == EXIT_DEGRADED, stderr
+    assert "quant-lab: [bankrupt] " in stderr and "[degraded_data]" not in stderr
+    assert scrub_paths(stderr) == stderr
+    body = assert_clean_json(stdout, tmp_path)
+    assert body["degraded_reasons"] == ["bankrupt"] and body["not_enough_data"] == []
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result["decision"]["degraded_reasons"] == ["bankrupt"]
+
+
+def test_cli_bankrupt_and_too_few_print_both_lines(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world(crash_row=5).write(tmp_path / "crash")
+    code, _, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    assert code == EXIT_DEGRADED
+    assert "quant-lab: [degraded_data] " in stderr and "quant-lab: [bankrupt] " in stderr
+
+
+def test_cli_ruin_flag_alone_exits_0(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9).write(tmp_path / "ruin")
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    assert code == EXIT_OK, stderr
+    assert json.loads(stdout)["degraded_reasons"] == []
+
+
+def test_degraded_reasons_of_an_older_decision():
+    from quant_lab.cli import _degraded_reasons
+
+    assert _degraded_reasons({"not_enough_data": ["too_few_observations"]}) == ["too_few_observations"]
+    assert _degraded_reasons({"not_enough_data": [], "degraded_reasons": ["bankrupt"]}) == ["bankrupt"]
+    assert _degraded_reasons(None) == []
+
+
+def test_dryrun_bankrupt_exits_3(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world().write(tmp_path / "crash")
+    out = tmp_path / "dry"
+    code, stdout, stderr = cli(
+        ["backtest", "dryrun", sheet, "--out", out, "--workers", "1", "--ledger", "off"]
+    )
+    assert code == EXIT_DEGRADED, stderr
+    body = assert_clean_json(stdout, tmp_path)
+    assert body["verdict"] == "clean" and body["degraded_reasons"] == ["bankrupt"]
+    assert "quant-lab: [bankrupt] " in stderr and (out / "dryrun.json").exists()
+
+
+def test_backtest_run_null_estimate_is_opt_in_and_not_written(folder, tmp_path):
+    body = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
+    nulls = {k: v for k, v in body["evaluation"]["nulls"].items() if k != "draws"}
+    sheet = edit_sheet(folder, "no_draws.yaml", evaluation={**body["evaluation"], "nulls": nulls})
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "e", "--no-lookahead",
+                                "--null-estimate", "--workers", "2", "--json"])  # fmt: skip
+    assert code in (EXIT_OK, EXIT_DEGRADED), stderr
+    e = assert_clean_json(stdout, folder, tmp_path)["null_estimate"]
+    assert e["status"] == "timed" and e["workers"] == 2 and e["seconds"] > 0.0
+    assert e["seconds"] == pytest.approx(e["seconds_per_draw"] * e["draws"] / 2)
+    assert "null_estimate" not in (tmp_path / "e" / "result.json").read_text(encoding="utf-8")
+    code, stdout, _ = cli(["backtest", "run", sheet, "--out", tmp_path / "f", "--no-lookahead", "--json"])
+    assert "null_estimate" not in json.loads(stdout)
+
+
+def test_a_bankrupt_reference_has_its_own_line(capsys):
+    from quant_lab import cli
+
+    d = {"degraded_reasons": ["net_leg_reference_bankrupt"], "not_enough_data": []}
+    code = cli._report_degraded(d, "the result's decision", {"reference_bankrupt": "2024-01-31"})
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_DEGRADED
+    assert (
+        "[reference_bankrupt] the matched reference went bankrupt on 2024-01-31: the net leg cannot judge"
+        in err
+    )
+    assert "[degraded_data]" not in err
+
+
+def test_degraded_lines_follow_the_reasons_order(capsys):
+    import importlib
+
+    from quant_lab import cli
+
+    ev = importlib.import_module("quant_lab.backtest.evaluate")
+    assert cli.REFERENCE_BANKRUPT_REASON == ev.REFERENCE_BANKRUPT_REASON
+    assert cli.EXPOSURE_CLAMPED_REASON == ev.EXPOSURE_CLAMPED_REASON
+    d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
+                              "net_leg_exposure_clamped"],
+         "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
+    cli._report_degraded(
+        d, "the result's decision", {"reference_bankrupt": "2024-01-31", "exposure_raw": 12.0}
+    )
+    lines = capsys.readouterr().err.splitlines()
+    tags = [ln.split("]")[0].split("[")[-1] for ln in lines]
+    assert tags == ["degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped"]
+    assert "net_leg_reference_bankrupt" not in lines[0] and "net_leg_exposure_clamped" not in lines[0]
+    assert "12" in lines[3]
+
+
+def test_a_run_whose_matched_book_goes_bankrupt_exits_3(tmp_path):
+    """B rises a little, A is flat then falls 80 %: the 3x momentum book holds B only, the matched equal-weight
+    book at 3x holds 1.5x of A and goes bankrupt; the run exits 3 with its own line."""
+    from datetime import date
+
+    from backtest_world import CrashWorld
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 6, 28))
+    w = CrashWorld(days, signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 5, "skip": 0}}},
+                   portfolio={"top_k": {"k": 1}, "long_only": True, "gross": 3.0}, schedule={"daily": True},
+                   evaluation={"lookahead_check": "off"},
+                   hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
+    w.entities = ("A", "B")
+    pa = 100.0
+    for i, d in enumerate(days):
+        pa *= 0.2 if i == 60 else 1.0
+        w.price("A", d, pa)
+        w.price("B", d, 100.0 * 1.0005**i)
+    sheet = w.write(tmp_path / "w")
+    code, _, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    assert code == 3, stderr
+    assert "[reference_bankrupt] the matched reference went bankrupt on" in stderr

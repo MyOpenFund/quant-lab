@@ -318,9 +318,9 @@ def _journal_leg(run_dir: Path, sheet_path) -> dict[str, Any]:
 
 
 def _span(real: BacktestResult) -> tuple[int, int] | None:
-    from quant_lab.backtest.nulls import _shift_span, _skipped
+    from quant_lab.backtest.nulls import _scored_span
 
-    return _shift_span(real.predictions, _skipped(real))
+    return _scored_span(real)
 
 
 def _shift_draws(sheet, real, n: int) -> list[int]:

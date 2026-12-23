@@ -23,6 +23,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.search import effective_family
 from quant_lab.backtest.sheet import STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
 
 __all__ = [
@@ -198,12 +199,23 @@ def _one_entity(s: StrategySheet) -> bool:
 
 def _header(s: StrategySheet, d: _Defaults) -> list[str]:
     out = [f"Strategy {s.id}" + (f" ({s.label})." if s.label else "."), f"Question: {s.question}"]
-    if s.family is None:
+    if s.family is None and effective_family(s) is not None:
+        out.append(
+            "No family declared"
+            + d.note(s, "family", "family")
+            + f": the multiple-testing correction counts the variants of the sheet id {s.id}, and the whole "
+            "search ledger's count is printed beside it."
+        )
+    elif s.family is None:
         out.append(
             "No family declared"
             + d.note(s, "family", "family")
             + ": the multiple-testing correction counts every "
             "variant in the search ledger."
+        )
+    elif effective_family(s) is None:
+        out.append(
+            f"Family {s.family}: the multiple-testing correction counts every variant in the search ledger."
         )
     else:
         out.append(
@@ -613,7 +625,31 @@ def _nulls(s: StrategySheet, d: _Defaults) -> list[str]:
             ) + (nd or d(n, "random_text_draws", "evaluation.nulls.random_text_draws"))
         out.append(f"Random text auto{rd}: if the model reads text, a random-text leg reruns it on random text, "
                    f"with {draws}.")  # fmt: skip
+    ts = n.time_shift
+    td = nd or (
+        "" if "time_shift" in n.model_fields_set else d(n, "time_shift", "evaluation.nulls.time_shift")
+    )
+    out.append(
+        f"The time shift{td} needs {ts.min_independent} independent shifts"
+        + ("" if td else d(ts, "min_independent", "evaluation.nulls.time_shift.min_independent"))
+        + f", keeps a margin of {ts.margin_sessions} sessions in its gap"
+        + ("" if td else d(ts, "margin_sessions", "evaluation.nulls.time_shift.margin_sessions"))
+        + f" and enumerates at most {ts.max_offsets} offsets"
+        + ("" if td else d(ts, "max_offsets", "evaluation.nulls.time_shift.max_offsets"))
+        + "."
+    )
     return out
+
+
+def _block_default(d: _Defaults, ev: BaseModel, block: str):
+    """The marker of a whole block left out, else a marker per field."""
+    whole = "" if block in ev.model_fields_set else d(ev, block, f"evaluation.{block}")
+    sub = getattr(ev, block)
+
+    def field(name: str) -> str:
+        return "" if whole else d(sub, name, f"evaluation.{block}.{name}")
+
+    return whole, field
 
 
 def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
@@ -661,6 +697,47 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         )  # fmt: skip
     else:
         out.append(f"No look-ahead test (lookahead_check off; {ev.lookahead_cuts} cuts{cuts} when on).")
+    out.append(
+        f"On a bankruptcy: {ev.on_bankrupt}" + d(ev, "on_bankrupt", "evaluation.on_bankrupt")
+        + (" (the book is floored at zero from that session and every statistic is cut there)."
+           if ev.on_bankrupt == "stop" else " (the booked path is kept as it is, flagged).")
+    )  # fmt: skip
+    if ev.ruin_level == 0.0:
+        out.append("No ruin flag (ruin_level 0" + d(ev, "ruin_level", "evaluation.ruin_level") + ").")
+    else:
+        out.append(f"A ruin flag at a fall of {fmt_number(ev.ruin_level)} below the running peak of equity.")
+    ew_whole, ew = _block_default(d, ev, "equal_weight")
+    x = ev.equal_weight.exposure
+    out.append(
+        f"The equal-weight baseline{ew_whole} is held at "
+        + (f"a net exposure of {fmt_number(x)}" if isinstance(x, float) else f"the {x.replace('_', ' ')} net exposure")
+        + ew("exposure")
+        + f", the realised one measured {ev.equal_weight.realised.replace('_', ' ')}"
+        + ew("realised")
+        + f", at cash below an absolute exposure of {fmt_number(ev.equal_weight.cash_below)}"
+        + ew("cash_below")
+        + f"; a gap above {fmt_number(ev.equal_weight.target_gap)} between the mean target and the realised net "
+        "exposure is disclosed"
+        + ew("target_gap")
+        + "."
+    )  # fmt: skip
+    nl_whole, nl = _block_default(d, ev, "net_leg")
+    out.append(
+        f"A long-biased book's net leg{nl_whole} is judged against {ev.net_leg.against.replace('_', ' ')}"
+        + nl("against")
+        + f" when its net exposure is more than {fmt_number(ev.net_leg.exposure_threshold)} from the reference"
+        + nl("exposure_threshold")
+        + f", the matched book held at the {'mean target' if ev.net_leg.match == 'target_mean' else 'realised'} net"
+        " exposure" + nl("match") + "."
+    )
+    se_whole, se = _block_default(d, ev, "search")
+    out.append(
+        f"The search ledger's correlations{se_whole} need {ev.search.common_dates_session} common sessions"
+        + se("common_dates_session")
+        + f" or {ev.search.common_dates_decision} common decisions"
+        + se("common_dates_decision")
+        + "."
+    )
     out.append(EXPLORATORY_SENTENCE)
     return out
 

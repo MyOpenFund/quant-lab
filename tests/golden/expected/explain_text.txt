@@ -1,7 +1,7 @@
 Header
 Strategy text-novelty (Synthetic filing novelty).
 Question: Do the entities whose latest filing changed most beat those whose filing changed least over the next week?
-No family declared: the multiple-testing correction counts every variant in the search ledger.
+No family declared: the multiple-testing correction counts the variants of the sheet id text-novelty, and the whole search ledger's count is printed beside it.
 Seed 7: every random draw of the run derives from it.
 
 Period
@@ -58,7 +58,13 @@ Baselines beside the strategy: equal weight (the same universe, equally weighted
 200 null draws.
 Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
 Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with 20 draws.
+The time shift (default) needs 20 independent shifts, keeps a margin of 20 sessions in its gap and enumerates at most 500 offsets.
 Standard error of a one-entity signal_link slope: ols (default) (the paper's OLS part).
 No reporting benchmark.
 After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
+On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there).
+No ruin flag (ruin_level 0 (default)).
+The equal-weight baseline (default) is held at the target mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05; a gap above 0.05 between the mean target and the realised net exposure is disclosed.
+A long-biased book's net leg (default) is judged against equal weight when its net exposure is more than 0.2 from the reference, the matched book held at the mean target net exposure.
+The search ledger's correlations (default) need 252 common sessions or 60 common decisions.
 Every run is exploratory until pre-registration exists: no yes or no.

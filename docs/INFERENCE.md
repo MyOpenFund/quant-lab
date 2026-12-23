@@ -182,9 +182,12 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   t − 1, so the last decision's return (no next score) is unused. Leading and trailing unscored decisions are
   trimmed (`score_missing`); an unscored decision inside the stretch is `series_hole`: a time series is never
   compacted [OURS]. `extra`: `rho_c`, `phi`, `beta_ols`, `rho_hat`, `se_method`, `assumptions`, `ah_reason`
-  (Amihud–Hurvich's own reason; its `too_few_observations` reads `not_enough_data`). A one-sided test discloses
-  `ah_one_sided_oversized_near_unit_root` (on Stambaugh's fixture the bias-direction
-  tail rejects about 8 % of tested worlds at 5 % with 260 decisions, and a quarter of worlds are not tested).
+  (Amihud–Hurvich's own reason; its `too_few_observations` reads `not_enough_data`). A one-sided test on a very
+  persistent score (`rho_c` at least `AH_PERSISTENT_RHO`, 0.95, or not measured) discloses
+  `ah_one_sided_oversized_near_unit_root` (on Stambaugh's fixture, rho 0.99, the bias-direction tail rejects about
+  8 % of tested worlds at 5 % with 260 decisions, 6.4 % with 520, and a quarter of worlds are not tested); the
+  decision also needs the time shift's null below the level, and the two together reject about 5 % of such worlds
+  at 260. No minimum length is set for a one-entity test, and both legs stay mandatory.
 - **Holes.** The rank IC drops decisions with fewer than `IC_MIN_NAMES` = 3 usable names (`ic_too_few_names`),
   with every score or return tied (`ic_constant`), and skipped decisions (`decision_skipped`); names with a NaN
   score or return leave that decision's IC (`meta["score_missing_names"]`, `meta["return_missing_names"]`). The
@@ -199,6 +202,27 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
 - **Risk.** `benchmark_risk(real, benchmark)`: the Pearson correlation of the strategy's and the benchmark's
   attribution returns, the plain OLS beta of the excess returns and the Dimson beta β₀ + β₁, on the paired
   observations, with their count.
+- **The judged series of a long-biased book** (`evaluate.judged_series`, `evaluate.judged_inference`). A book
+  whose net exposure ν sits away from its quantity's reference exposure (`evaluate.REFERENCE_EXPOSURE`: 0 for the
+  excess return, 1 for the active return) earns the market on that gap, and its plain t measures the gap's beta,
+  not an edge. The judged series takes the gap out: against `equal_weight`, the strategy's attribution return
+  minus that of the equal-weight book of the same universe held at ν (`evaluate.equal_weight_run`, the cash
+  return cancelling), on the sessions both hold, the strategy's up to its own bankruptcy session (a matched
+  book or benchmark that goes bankrupt first or on that session, in either mode, ends the series strictly before
+  its bankruptcy session,
+  disclosed `net_leg_baseline_bankrupt`, and degrades the decision when it goes first,
+  `net_leg_reference_bankrupt`); for the active return, `r − c − ν (b − c)` on the
+  benchmark pairs (`scaled_benchmark`); against `alpha`, the registered alpha inference itself (`dimson_ewc`). Its
+  t is the EWC t of the mean on `values − threshold`: the threshold is the required margin over the matched book,
+  a return per session. A series without variance (a book that is its own matched baseline: one name at a constant
+  2x, or a rule that holds every name, which differs from the matched book by rounding; its sd at most
+  `NET_LEG_IDENTICAL_TOL`, 1e-9, times the strategy's returns') answers no edge, t 0 and p 1, no minimum
+  detectable effect, disclosed `net_leg_identical_to_baseline` and not degraded [OURS]; fewer than 20
+  values is `not_enough_data`. The matched book is held at the strategy's mean target net exposure
+  (`evaluate.target_exposure`: the targets' net weights, each weighted by the sessions it is held) [OURS]: the
+  realised ratio of net exposure to equity drifts with the market between decisions (a 2x long book reads about
+  1.998), and a book matched at that ratio keeps (2 − 1.998) of the market, whose t is the market's (measured:
+  1.73 against the plain 1.74 on a 2x index book), so the comparison would still pass on beta.
 
 ## The relabelling null of a backtest
 
@@ -213,12 +237,15 @@ when its earlier donor is still scored. The real run keeps every name's own scor
 the null's persistence is lower than the real run's wherever the scored set moves. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
 p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
 draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
-the cached predictions; the rank IC (`signal_link`) needs no rerun. Gross and net are both reported: the null's
-reassignments add turnover, which lowers its net t: on net returns it is anti-conservative for `greater` (9.50 %
+the cached predictions; the rank IC (`signal_link`) needs no rerun. Every leg compares on gross returns for a
+strategy-return quantity, with the net p beside it (`p_net`): the null's reassignments add turnover, which lowers
+its net t: on net returns it is anti-conservative for `greater` (9.50 %
 at a nominal 5 % on the calibration worlds) and conservative for `less` (2.25 %); two-sided follows the
 null's centre (2.25 % on the zero-drift worlds, anti-conservative when the extra costs pull the null toward 0); the report
-discloses the side that applies (`null_net_anticonservative`, which the combined null p reads as NaN pending a
-ruling, or `null_net_conservative`).
+discloses the side that applies to the net p (`null_net_anticonservative` or `null_net_conservative`), as
+information beside the compared gross p. On gross returns the relabelling's size is 3.50 % (`greater`, the
+compared p, inside the band [2.43 %, 6.57 %]), 6.00 % (`less`) and 4.75 % two-sided on the same 400 worlds, measured
+with the gross comparison, the bankruptcy cut and the worst-value rule in place (`NULL_REVISION` 2).
 
 A per-date shuffle (an independent permutation of the scores at every date) is not this null: it breaks the
 persistence of the scores, so on worlds where a name's score has a permanent component and its mean return
@@ -270,8 +297,8 @@ test alone rejects 6.0 / 8.1 % (`greater`, U / C) at T = 260 and 5.9 / 6.5 % at 
 in the bias direction as much as the analytic test, and their conjunction brings the rate under 5 % over all
 worlds. Power (AR(0.9) score, corr −0.9, β = 2.8·√((1 − ρ²)/T)): the conjunction rejects 85.1 % at T = 260 and
 88.9 % at 520 (bound > 50 %). The five-name cost-bearing world (threshold rule, 10 bp, excess return, every
-offset rerun; bound: net size U ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %, `less` tail 5.5 %. Those
-worlds were run with g = 4, before the extra decision period (now g = 5), and have not been rerun.
+offset rerun; bound: size U ≤ 8 % on the compared gross p), 200 worlds, all tested, rerun with g = 5 and the gross
+comparison: gross 6.0 %, `less` tail 6.0 %, net 5.5 %.
 
 **Random text** (`tests/calibration/test_random_text_size.py`, opt-in, no reduced copy since a draw is a full
 text run): 150 uninformative text worlds (10 names, monthly documents from one Zipf vocabulary with a permanent
@@ -413,14 +440,18 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
   four digits.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
-  variants in the run's ledger prefix and ρ̄ the mean correlation of the comparable variants' statistic series
-  over pairs with at least 252 common dates. A variant that no qualifying pair measures counts as independent
-  and does not inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the variants in at least one pair [OURS;
-  equal to eq. (9) when every variant is measured]. `n_eff_unreliable` compares the comparable variants with the
-  run's observation count. V is the ddof = 1 variance of the comparable variants' non-annualised statistic
-  Sharpes. The corrected p is 1 − DSR when DSR governs, else the Šidák p of the one-sided p (the two-sided p for
-  `two_sided`). Per-decision series (an IC per weekly or monthly decision) reach 252 common dates only after
-  about 5 or 21 years, so ρ̄ is usually 0 for them and N_eff = N: conservative.
+  trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
+  series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
+  statistic series over pairs with at least 252 common sessions or 60 common decisions (the sheet's
+  `evaluation.search`, at least 30). A trial that no qualifying pair measures counts as independent and does not
+  inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the trials in at least one pair [OURS; equal to eq. (9)
+  when every trial is measured]. `n_eff_unreliable` compares the comparable trials with the run's observation
+  count. V is the ddof = 1 variance of the comparable trials' non-annualised statistic Sharpes, one per trial (a
+  duplicate would shrink V and lower the hurdle). The corrected p is 1 − DSR when DSR governs, else the Šidák p
+  of the one-sided p (the two-sided p for `two_sided`). Per-decision series (an IC per weekly or monthly
+  decision) would reach 252 common dates only after about 5 or 21 years, so their minimum is 60 decisions
+  [OURS]; below it a pair does not qualify and N_eff counts its trials as independent: conservative. An IC on
+  overlapping return horizons is autocorrelated, so 60 decisions are fewer than 60 effective observations.
 
 ## Minimum detectable effect
 

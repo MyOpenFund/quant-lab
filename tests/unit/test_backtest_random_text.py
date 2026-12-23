@@ -197,7 +197,7 @@ def test_draws_are_internal(monkeypatch, s_excess, cat, real_excess):
         assert o.prepared is real_excess.prepared and o.measure_cache is True
         assert o.inputs.variant == f"random-text:{b}" and o.inputs.cache is None
     assert real_excess.equity.equals(before[0]) and real_excess.predictions == before[1]
-    assert rep.reruns and rep.p_gross is not None and rep.null_turnover_mean is not None
+    assert rep.reruns and rep.p_net is not None and rep.null_turnover_mean is not None
 
 
 def test_draw_statistic_is_the_registered_t(s_text, cat, real):
@@ -477,7 +477,7 @@ def real_t(day: int):
 
 def _rep(kind, status, p) -> NullReport:
     return NullReport(
-        kind, status, 99, 99, 0, 1.0, None, p, None, 0.0, "positive", None, None, None, 0.0, 1, False
+        kind, status, "gross", 99, 99, 0, 1.0, None, p, None, 0.0, "positive", None, None, None, 0.0, 1, False
     )
 
 
@@ -490,15 +490,15 @@ def test_combined_null_p():  # both legs must pass, so the larger p
     assert math.isnan(combined_null_p(_rep("relabel", "not_run", math.nan)))
 
 
-def test_combined_null_p_refuses_an_anticonservative_leg():
-    """A leg whose net p is anti-conservative in the registered direction gives NaN (pending a ruling on the
-    fallback to gross); a conservative disclosure does not."""
+def test_combined_null_p_reads_a_leg_with_a_net_bias_disclosure():
+    """The legs compare on gross returns: a net-bias disclosure (anti-conservative or conservative) is information
+    on the net p beside it and does not block the leg's p."""
     from dataclasses import replace
 
     from quant_lab.backtest.instruments import Disclosure
 
     anti = replace(_rep("relabel", "done", 0.01), disclosures=(Disclosure("null_net_anticonservative", "x"),))
     cons = replace(_rep("relabel", "done", 0.01), disclosures=(Disclosure("null_net_conservative", "x"),))
-    assert math.isnan(combined_null_p(anti, _rep("random_text", "done", 0.02)))
-    assert math.isnan(combined_null_p(_rep("random_text", "done", 0.02), anti))
+    assert combined_null_p(anti, _rep("random_text", "done", 0.02)) == 0.02
+    assert combined_null_p(_rep("random_text", "done", 0.002), anti) == 0.01
     assert combined_null_p(cons, _rep("random_text", "done", 0.02)) == 0.02

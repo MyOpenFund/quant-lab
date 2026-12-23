@@ -31,16 +31,17 @@ from quant_lab.backtest import (
 )
 from quant_lab.backtest.explain import BLOCKS, EXPLORATORY_SENTENCE, fmt_number
 
-# The sheet hashes of the fixtures, computed before the fields carried descriptions (commit bb1a66c): a
+# The sheet hashes of the fixtures, recomputed when the evaluation block gained its defaulted fields (on_bankrupt,
+# ruin_level, equal_weight, net_leg, search, nulls.time_shift: a defaulted field enters every sheet hash once). A
 # description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "3c1a04cb695e3be37dca4ec382c273ecdd7142505a47b08334ca8aea35e01909",
-    "text": "16137f3e41709dc5c59392f483cc778b5fad74bd7fb3f73c77a7989791ab59a8",
-    "alpha": "1db7d0e3754e2f74ef228f1248cd940883632b2b493fa99a7f561e245f84b473",
-    "less": "2aa95ad43b74662974fdb85d8f61b48ef6728b4cb20d9fcaf2b0694b09a34505",
-    "one_entity": "9492649cc345efec12b9205f23b7e7d9fba809b227bfa750151db97a42015c10",
-    "active": "ebf2c8930645f4f44342e5e60ede2d8629d9d40503c68bc5f0d4aaa5cf89fbde",
-    "no_hypothesis": "b19ea6063cb07e5b4a2adfd18cebb4a46fde8161808cbc716945cded9ee005bb",
+    "price": "4d1091c636aed51b18e6774f925f39e09c99996e2258c5143bb9e69498180de3",
+    "text": "1853d91804416d050e8e7c621710c7389736c9b7b56519788af98d71b6663bee",
+    "alpha": "9ff8d37112008f77279b4c8e8475ffb0c7de981938a926970eeaf556cfb8cf91",
+    "less": "ae606d663869795a58ed7ec04982ff13ea22e07fb95d65d36de2191c57f469a3",
+    "one_entity": "6bfbc2642d8721c172ccf41e1a7efb96519ddb334cd4d208600f93fffe81e946",
+    "active": "086007e388a26e36c7f13a39919fa0ceca5be50c3fe9616180bda7400d163c25",
+    "no_hypothesis": "2ac6aa06bb5262ec96d721a730da508f42173eec1ba1d34c9feec6cd5669e330",
 }
 
 
@@ -378,3 +379,19 @@ def test_text_example_parses_with_an_encoder_free_baseline_added():
     d["evaluation"]["baselines"].append({"encoder_free": {"measure": "novelty.terms", "measure_params": {}}})
     assert parse_sheet(d).evaluation.baselines[1].encoder_free.measure == "novelty.terms"
     assert parse_sheet(alpha_dict()).hypothesis.quantity == "alpha"
+
+
+def test_family_sentence_follows_the_family_default(monkeypatch):
+    from quant_lab.backtest import search
+
+    s = example_sheet("price")
+    assert s.family is None
+    assert "counts the variants of the sheet id price-momentum" in explain_sheet(s).text
+    monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
+    assert "counts every variant in the search ledger" in explain_sheet(s).text
+
+
+def test_family_star_sentence():
+    d = price_dict()
+    d["family"] = "*"
+    assert "counts every variant in the search ledger" in explain_sheet(parse_sheet(d)).text

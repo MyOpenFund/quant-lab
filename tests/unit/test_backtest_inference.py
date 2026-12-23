@@ -28,7 +28,7 @@ from quant_lab.backtest import (
     statistic_series,
 )
 from quant_lab.backtest.engine import RunOptions
-from quant_lab.backtest.inference import _alpha_design
+from quant_lab.backtest.inference import AH_PERSISTENT_RHO, _alpha_design
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.stats import amihud_hurvich, ols_hac
@@ -392,7 +392,7 @@ def test_ic_with_ties_uses_average_ranks():
 # --- one entity: Amihud-Hurvich ---------------------------------------------------------------------------------
 
 
-def _one_entity_run(predictive_se="ols", direction="greater", end=date(2025, 6, 30), seed=11):
+def _one_entity_run(predictive_se="ols", direction="greater", end=date(2025, 6, 30), seed=11, rho=0.9):
     days = CAL.sessions_in_range(date(2024, 1, 2), end)
     rng = np.random.default_rng(seed)
     w = World(("A",), start=days[0], end=days[-1])
@@ -408,7 +408,7 @@ def _one_entity_run(predictive_se="ols", direction="greater", end=date(2025, 6, 
     n = len(run_backtest(s, w.catalog(), options=RunOptions(statistic=False)).decisions)
     x = np.zeros(n)
     for i in range(1, n):
-        x[i] = 0.9 * x[i - 1] + rng.normal()
+        x[i] = rho * x[i - 1] + rng.normal()
     replay = {i: Prediction({"A": float(x[i])}) for i in range(n)}
     return s, run_backtest(s, w.catalog(), options=RunOptions(replay=replay)), x
 
@@ -429,7 +429,21 @@ def test_one_entity_signal_link_routes_to_ah():
     for k in ("rho_c", "phi", "beta_ols"):
         assert inf.extra[k] == pytest.approx(getattr(ah, k), rel=1e-12)
     assert inf.extra["se_method"] == "ols"
-    assert "ah_one_sided_oversized_near_unit_root" in [d.code for d in inf.disclosures]
+    assert inf.extra["rho_c"] < AH_PERSISTENT_RHO  # an AR(0.9) score: not persistent enough to disclose
+    assert "ah_one_sided_oversized_near_unit_root" not in [d.code for d in inf.disclosures]
+
+
+def test_ah_disclosure_only_when_persistent():
+    assert AH_PERSISTENT_RHO == 0.95
+    s, res, _ = _one_entity_run(rho=1.0, end=date(2027, 6, 30))  # a random-walk score
+    inf = registered_inference(s, res, res.statistic)
+    assert inf.extra["rho_c"] >= AH_PERSISTENT_RHO
+    d = {x.code: x for x in inf.disclosures}["ah_one_sided_oversized_near_unit_root"]
+    assert "time shift" in d.message and "5 %" in d.message and "0.95" in d.message
+    s2, res2, _ = _one_entity_run(rho=1.0, end=date(2027, 6, 30), direction="two_sided")
+    assert "ah_one_sided_oversized_near_unit_root" not in [
+        x.code for x in registered_inference(s2, res2, res2.statistic).disclosures
+    ]
 
 
 def test_predictive_se_maps_to_se():
@@ -945,3 +959,116 @@ def test_the_ledger_stores_the_registered_statistic():
     assert got["statistic"].to_numpy() == pytest.approx(st.values, abs=1e-15)
     # the returns sit at the session closes; these decisions are at the close, so they share rows
     assert len(df) == len(res.equity) and df["attribution_return"].notna().all()
+
+
+# --- the cut at a bankruptcy ---------------------------------------------------------------------------------
+
+
+def test_statistic_cut_at_bankruptcy():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world().run()
+    assert len(r.statistic.values) == 31 and r.statistic.dropped["after_bankruptcy"] == len(r.equity) - 31
+    assert r.statistic.values[30] == pytest.approx(-1.0) and r.statistic.dates[-1] == close_at(
+        r.bankruptcy.session
+    )
+
+
+def test_continue_keeps_the_full_statistic():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(on_bankrupt="continue").run()
+    assert len(r.statistic.values) == len(r.equity) and "after_bankruptcy" not in r.statistic.dropped
+
+
+def test_bankrupt_on_the_last_session_keeps_every_observation():
+    from backtest_world import levered_crash_world
+
+    r = levered_crash_world(crash_row=59).run()
+    assert r.bankruptcy.row == 59 and len(r.statistic.values) == 60
+    assert "after_bankruptcy" not in r.statistic.dropped
+
+
+def test_bankrupt_on_the_first_held_session_has_no_t():  # decision 0 fills at session 1: session 2 is held
+    from backtest_world import levered_crash_world
+
+    assert levered_crash_world(crash_row=1).run().bankruptcy is None  # not held yet
+    r = levered_crash_world(crash_row=2).run()
+    inf = registered_inference(r.result_inputs["sheet"], r, r.statistic)
+    assert r.bankruptcy.row == 2 and len(r.statistic.values) == 3
+    assert inf.reason == "not_enough_data" and math.isnan(inf.t)
+
+
+def test_alpha_pairs_cut_at_bankruptcy():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world()
+    alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
+    r = w.run(hypothesis=alpha)
+    s = r.statistic
+    assert s.dropped["after_bankruptcy"] > 0 and max(s.dates) <= close_at(r.bankruptcy.session)
+    inf = registered_inference(r.result_inputs["sheet"], r, s)  # the recomputed regression is cut alike
+    assert inf.n == len(s.values)
+
+
+def test_signal_link_and_its_null_plan_cut_at_bankruptcy():  # a decision series: decisions up to b's close
+    from backtest_world import crash_universe_world
+    from quant_lab.backtest import nulls
+
+    *_, real = crash_universe_world(quantity="signal_link", scores={"A": 5.0, "B": 4.0, "C": 1.0, "D": 2.0,
+                                                                         "E": 3.0})  # fmt: skip
+    b = close_at(real.bankruptcy.session)
+    after = sum(1 for d in real.decisions if d.at > b)
+    assert real.bankruptcy.row == 60 and after > 0
+    assert real.statistic.dropped["after_bankruptcy"] == after and max(real.statistic.dates) <= b
+    plan = nulls._ic_plan(real)
+    assert all(it is None for it, d in zip(plan, real.decisions, strict=True) if d.at > b)
+
+
+def test_benchmark_bankrupt_first_is_disclosed():
+    from dataclasses import replace
+
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.inference import series_disclosures
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
+    r = levered_crash_world(crash_row=None).run(hypothesis=alpha)
+    s10 = r.benchmark.equity["session"].iloc[10]
+    bench = replace(r.benchmark, bankruptcy=Bankruptcy(10, s10, "stop", -0.1, -0.1))
+    s = statistic_series(r.result_inputs["sheet"], r, benchmark=bench)
+    assert max(s.dates) < close_at(s10) and s.dropped["after_bankruptcy"] > 0  # strictly before its fall
+    d = {x.code: x for x in series_disclosures(s)}["benchmark_bankrupt"]
+    assert s10.isoformat() in d.message
+    assert "benchmark_bankrupt" not in {x.code for x in series_disclosures(r.statistic)}
+
+
+def test_strategy_bankrupt_first_is_not_a_benchmark_disclosure():
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.inference import series_disclosures
+
+    alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
+    r = levered_crash_world().run(hypothesis=alpha)
+    assert "benchmark_bankrupt" not in {x.code for x in series_disclosures(r.statistic)}
+
+
+@pytest.mark.parametrize("mode", ["stop", "continue"])
+def test_a_bankrupt_benchmark_ends_the_pairs_the_session_before(mode):
+    """One rule with the net leg: the benchmark's bankruptcy session is not an observation (its -100 % would read as
+    a +100 % active return), in either mode."""
+    from dataclasses import replace
+
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.inference import _benchmark_pairs
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    active = {
+        "quantity": "active_return",
+        "direction": "greater",
+        "benchmark": {"instrument": "stock", "entity": "A"},
+    }
+    r = levered_crash_world(crash_row=None).run(hypothesis=active)
+    s10 = r.benchmark.equity["session"].iloc[10]
+    bench = replace(r.benchmark, bankruptcy=Bankruptcy(10, s10, mode, -0.1, -0.1))
+    p = _benchmark_pairs(r, bench)
+    assert max(p.sessions) < s10 and p.benchmark_bankrupt == s10

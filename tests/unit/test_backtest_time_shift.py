@@ -345,7 +345,7 @@ def test_strategy_return_reruns_every_offset(excess5, spy_run):
     w, real = excess5
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
     assert rep.status == "done" and rep.reruns is True and spy_run.calls == rep.draws
-    assert rep.p_gross is not None and rep.null_turnover_mean > 0
+    assert rep.p_net is not None and rep.null_turnover_mean > 0
     assert "null_gross_from_net" in codes(rep.disclosures) and "timing_not_tested" not in codes(
         rep.disclosures
     )
@@ -367,8 +367,11 @@ def test_shifted_runs_are_internal(excess5, monkeypatch):
         return orig(sheet, catalog, options=options)
 
     monkeypatch.setattr(nulls, "run_backtest", spy)
-    monkeypatch.setattr(nulls, "shift_offsets", lambda g, n: range(g, g + 3))
-    monkeypatch.setattr(nulls, "TIME_SHIFT_MIN_INDEPENDENT", 2)  # three offsets are enough here
+    monkeypatch.setattr(nulls, "shift_offsets", lambda g, n, m=None: list(range(g, g + 3)))
+    three = _with_time_shift(w, min_independent=2)  # three offsets are enough here
+    real = three.real()
+    seen.clear()
+    w = three
     eq, preds, stat = real.equity.copy(), dict(real.predictions), real.statistic.values.copy()
     run_null(w.sheet, w.catalog, real, kind="time_shift")
     assert len(seen) == 3
@@ -384,11 +387,12 @@ def test_shifted_runs_are_internal(excess5, monkeypatch):
 def test_workers_do_not_change_offsets(which, request, monkeypatch):
     w, real = request.getfixturevalue(which)
     if which == "excess5":
-        monkeypatch.setattr(nulls, "shift_offsets", lambda g, n: range(g, g + 6))
-        monkeypatch.setattr(nulls, "TIME_SHIFT_MIN_INDEPENDENT", 2)
+        monkeypatch.setattr(nulls, "shift_offsets", lambda g, n, m=None: list(range(g, g + 6)))
+        w = _with_time_shift(w, min_independent=2)
+        real = w.real()
     a = run_null(w.sheet, w.catalog, real, kind="time_shift", workers=1)
     b = run_null(w.sheet, w.catalog, real, kind="time_shift", workers=2)
-    assert a.draws_detail == b.draws_detail and (a.p, a.p_gross) == (b.p, b.p_gross) and b.workers == 2
+    assert a.draws_detail == b.draws_detail and (a.p, a.p_net) == (b.p, b.p_net) and b.workers == 2
 
 
 def test_checkpoint_keyed_by_offset(tmp_path, ic6):
@@ -480,3 +484,182 @@ def test_less_direction_tail():
     rep = run_null(w.sheet, w.catalog, w.real(), kind="time_shift")
     assert rep.tail == "negative"
     assert rep.p == monte_carlo_p([d.statistic for d in rep.draws_detail], rep.observed, "negative")[0]
+
+
+# --- the parameters, the pre-run plan and the thinned offsets -----------------------------------------------------
+
+MA_20_200 = {"name": "moving_average", "version": "1", "params": {"fast": 20, "slow": 200}}
+MOM_12_1 = {"name": "momentum", "version": "1", "params": {"lookback": 252, "skip": 21}}
+
+
+def _sheet_of(model=None, schedule=None, years=20, **ev):
+    return one_entity_world(
+        years, model=model, schedule=schedule, evaluation=ev or None, first_year=2000
+    ).sheet
+
+
+def test_plan_ma_20_200_monthly_20y_is_reachable_but_tight():  # 240 decisions, g = ceil(220 / 21) + 1 = 12
+    from quant_lab.backtest.nulls import ShiftPlan, time_shift_plan
+
+    p = time_shift_plan(_sheet_of(MA_20_200))
+    assert isinstance(p, ShiftPlan)
+    assert (p.g_sessions, p.g_decisions, p.t_d, p.n_independent, p.spare, p.reachable, p.tight) == (
+        220, 12, 240, 20, 0, True, True)  # fmt: skip
+    assert (p.min_independent, p.lookback_sessions, p.sessions_per_decision) == (20, 200, 21.0)
+    assert p.years_needed == pytest.approx(20 * 12 * p.sessions_per_decision / 252)
+    assert p.years_available == pytest.approx(240 * 21 / 252)
+    assert (p.offsets, p.offsets_used) == (240 - 24 + 1, 240 - 24 + 1)
+
+
+def test_tight_plan_fails_when_the_first_score_is_late():
+    """No data before the period: the moving average's 200-session warm-up leaves about 10 monthly decisions
+    unscored, so the run's span holds 230 decisions and 19 independent shifts, where the plan counted 20."""
+    from quant_lab.backtest.nulls import time_shift_plan
+
+    w = one_entity_world(20, model=MA_20_200, lead_nan=10, first_year=2000)
+    assert time_shift_plan(w.sheet).reachable
+    rep = run_null(w.sheet, w.catalog, w.real(), kind="time_shift")
+    assert rep.status == "not_enough_data" and rep.n_independent == 19 and rep.draws == 0
+
+
+def test_plan_12_1_momentum_monthly_20y_is_unreachable():  # g = ceil(272 / 21) + 1 = 14
+    from quant_lab.backtest.nulls import time_shift_plan
+
+    p = time_shift_plan(_sheet_of(MOM_12_1))
+    assert (p.g_decisions, p.n_independent, p.spare, p.reachable, p.tight) == (14, 17, -3, False, False)
+    assert p.years_needed == pytest.approx(23.3, abs=0.2) and p.years_available == pytest.approx(20.0)
+
+
+def test_plan_matches_the_run_gap():  # the pre-run plan and the run's shift_gap agree
+    from quant_lab.backtest.nulls import time_shift_plan
+
+    w = one_entity_world(3, schedule={"weekly": "tue"})
+    real = w.real()
+    p, g = time_shift_plan(w.sheet), shift_gap(w.sheet, real)
+    assert (p.g_sessions, p.g_decisions, p.sessions_per_decision) == (g.g_sessions, g.g_decisions,
+                                                                      g.sessions_per_decision)  # fmt: skip
+    assert p.t_d == len(real.decisions)
+
+
+@pytest.mark.parametrize(
+    ("model", "schedule"),
+    [(MA_20_200, None), (MOM_12_1, None), (None, {"weekly": "tue"}), (None, {"daily": True}),
+     ({"name": "momentum", "version": "1", "params": {"lookback": 126, "skip": 5}}, {"weekly": "fri"})],
+)  # fmt: skip
+def test_nominal_plan_within_one_decision(model, schedule):
+    from quant_lab.backtest.nulls import NOMINAL_SESSIONS_PER_DECISION, time_shift_plan
+
+    s = _sheet_of(model, schedule, years=3)
+    nominal = time_shift_plan(s, nominal=True)
+    exact = time_shift_plan(s)
+    assert abs(nominal.g_decisions - exact.g_decisions) <= 1
+    assert nominal.sessions_per_decision in NOMINAL_SESSIONS_PER_DECISION.values()
+    assert abs(nominal.t_d - exact.t_d) <= max(2, 0.02 * exact.t_d)
+
+
+def test_nominal_plan_reads_no_calendar(monkeypatch):
+    from quant_lab.backtest.nulls import time_shift_plan
+
+    s = _sheet_of(MA_20_200)
+
+    def no_calendar(*a, **k):
+        raise AssertionError("a calendar was read")
+
+    monkeypatch.setattr(nulls, "decision_schedule", no_calendar)
+    monkeypatch.setattr("quant_lab.pit.calendar.TradingCalendar.__init__", no_calendar)
+    p = time_shift_plan(s, nominal=True)
+    assert (p.t_d, p.g_decisions, p.n_independent, p.tight) == (240, 12, 20, True)
+
+
+def test_plan_reads_the_sheet_parameters():
+    from quant_lab.backtest.nulls import time_shift_plan
+
+    p = time_shift_plan(_sheet_of(MA_20_200, nulls={"time_shift": {"min_independent": 10, "margin_sessions": 0,
+                                                                     "max_offsets": 100}}))  # fmt: skip
+    assert (p.g_sessions, p.g_decisions) == (200, 11)  # ceil(200 / 21) + 1
+    assert (p.min_independent, p.n_independent, p.spare, p.tight) == (10, 21, 11, False)
+    assert (p.offsets, p.offsets_used) == (240 - 22 + 1, 100)
+
+
+def test_shift_gap_reads_the_margin(one):
+    w, real = one
+    s = one_entity_world(5, seed=1, evaluation={"nulls": {"time_shift": {"margin_sessions": 50}}}).sheet
+    assert shift_gap(s, real).g_sessions == 50 and shift_gap(w.sheet, real).g_sessions == 20
+
+
+def test_thinned_offsets_keep_both_ends():
+    o = shift_offsets(2, 2400, 500)
+    assert len(o) == 500 and (o[0], o[-1]) == (2, 2398) and o == sorted(set(o))
+    assert list(shift_offsets(2, 100, 500)) == list(range(2, 99))  # fewer than max_offsets: all of them
+
+
+def _with_time_shift(w, **ts):
+    from dataclasses import replace as dc_replace
+
+    from quant_lab.backtest import parse_sheet
+
+    d = w.sheet.model_dump(mode="json", by_alias=True, exclude_none=True)
+    d.setdefault("evaluation", {}).setdefault("nulls", {})["time_shift"] = ts
+    return dc_replace(w, sheet=parse_sheet(d))
+
+
+def test_thinned_p_denominator(ic6):
+    w, _ = ic6
+    w20 = _with_time_shift(w, max_offsets=20)
+    real = w20.real()
+    g = shift_gap(w20.sheet, real).g_decisions
+    t_d = len(real.decisions)
+    full = len(range(g, t_d - g + 1))
+    assert full > 20
+    rep = run_null(w20.sheet, w20.catalog, real, kind="time_shift")
+    assert rep.status == "done" and rep.draws == 20 == len(rep.draws_detail)
+    assert [d.draw for d in rep.draws_detail] == list(shift_offsets(g, t_d, 20))
+    d = {x.code: x for x in rep.disclosures}
+    assert (
+        d["time_shift_offsets_thinned"].count == full and f"{full}" in d["time_shift_offsets_thinned"].message
+    )
+    hits = sum(1 for x in rep.draws_detail if x.statistic >= rep.observed)
+    assert rep.p == pytest.approx((1 + hits) / 21)
+    assert "time_shift_parameters_changed" in d  # max_offsets is not the default
+    assert "time_shift_offsets_thinned" not in codes(
+        run_null(w.sheet, w.catalog, ic6[1], kind="time_shift").disclosures
+    )
+
+
+def test_min_independent_parameter_is_read_and_disclosed(ic6):
+    w, real0 = ic6
+    g = shift_gap(w.sheet, real0).g_decisions
+    n_ind = len(real0.decisions) // g
+    strict = _with_time_shift(w, min_independent=n_ind + 1, max_offsets=500)
+    rep = run_null(strict.sheet, strict.catalog, strict.real(), kind="time_shift")
+    assert rep.status == "not_enough_data" and rep.n_independent == n_ind
+    d = {x.code: x for x in rep.disclosures}["time_shift_parameters_changed"]
+    assert f"min_independent {n_ind + 1}" in d.message
+    default = run_null(w.sheet, w.catalog, real0, kind="time_shift")
+    assert "time_shift_parameters_changed" not in codes(default.disclosures)
+
+
+def test_module_defaults_are_the_sheet_defaults():
+    from quant_lab.backtest.sheet import TimeShiftSpec
+
+    d = TimeShiftSpec()
+    assert (d.min_independent, d.margin_sessions) == (TIME_SHIFT_MIN_INDEPENDENT, TIME_SHIFT_MARGIN_SESSIONS)
+
+
+@pytest.mark.parametrize(
+    ("need", "status", "reasons"),
+    [(30, "done", []), (31, "not_enough_data", ["independent_shifts_below_min"])],
+)
+def test_min_independent_end_to_end_through_the_decision(need, status, reasons):
+    """60 monthly decisions with a gap of 2: 30 independent shifts, enough for min_independent 30, one short
+    of 31; the decision names it against the leg's own parameter."""
+    import importlib
+
+    ev = importlib.import_module("quant_lab.backtest.evaluate")
+    w = one_entity_world(5, seed=7, evaluation={"nulls": {"time_shift": {"min_independent": need}}})
+    real = w.real()
+    rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
+    assert rep.status == status and rep.n_independent == 30 and rep.details["min_independent"] == need
+    reg = registered_inference(w.sheet, real, real.statistic)
+    d = ev._decision(reg, "sidak", 0.001, None, ev.NullsBlock(rep, None))
+    assert [x for x in d["not_enough_data"] if x != "null_p_floor_above_level"] == reasons

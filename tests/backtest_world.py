@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from quant_lab.data.series import REQUIRED, SeriesFrame
@@ -175,3 +176,249 @@ class World:
         }
         d.update(over)
         return parse_sheet(d)
+
+
+class CrashWorld(World):
+    """``levered_crash_world``'s world: ``sessions`` (the run's sessions), ``sheet_kw`` (the sheet's blocks) and
+    ``run`` (one run, not recorded in a ledger unless ``options`` say so)."""
+
+    def __init__(self, sessions, **sheet_kw):
+        super().__init__(("A",), start=sessions[0], end=sessions[-1])
+        self.sessions = list(sessions)
+        self.sheet_kw = sheet_kw
+
+    def strategy_sheet(self, **over):
+        return self.sheet(**{**self.sheet_kw, **over})
+
+    def write(self, folder, **over):
+        """The world on disk: ``data/series.csv`` (a ``files.series`` source) and ``strategy.yaml``; returns the
+        sheet's path."""
+        import csv
+        import json
+        from pathlib import Path
+
+        folder = Path(folder)
+        (folder / "data").mkdir(parents=True, exist_ok=True)
+        with (folder / "data" / "series.csv").open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(REQUIRED), lineterminator="\n")
+            w.writeheader()
+            for r in self.rows:
+                iso = {k: r[k].isoformat() for k in ("valid_date", "observed_at", "known_at")}
+                w.writerow({**r, **iso, "value": repr(r["value"])})
+        d = sheet_dict(
+            mkt_path="data/series.csv",
+            period={
+                "start": self.start.isoformat(),
+                "end": self.end.isoformat(),
+                "as_of": "2030-01-01T00:00:00Z",
+            },
+            universe={"static": {"entities": list(self.entities)}},
+        )
+        d["instruments"] = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}}
+        d.update({**self.sheet_kw, **over})
+        path = folder / "strategy.yaml"
+        path.write_text(json.dumps(d, indent=1), encoding="utf-8")  # JSON is YAML
+        return path
+
+    def run(self, options=None, **over):
+        from quant_lab.backtest.engine import RunOptions, run_backtest
+
+        return run_backtest(
+            self.strategy_sheet(**over), self.catalog(), options=options or RunOptions(ledger=False)
+        )
+
+
+def levered_crash_world(
+    gross: float = 3.0,
+    crash: float = -0.40,
+    crash_row: int | None = 30,
+    n_sessions: int = 60,
+    on_bankrupt: str = "stop",
+    ruin_level: float = 0.0,
+    hypothesis: dict | None = None,
+) -> CrashWorld:
+    """One price entity ``A`` held long by the ``constant`` model at ``gross`` (``{score: {}, long_only: true}``),
+    decided every session from 2024-01-02: +0.1 % a session, ``crash`` at session ``crash_row`` (``None``: no
+    crash). The book is invested from row 1 (the first decision fills at its own close), so under 3x a fall of
+    40 % takes the attribution equity below zero at ``crash_row``. ``hypothesis`` defaults to the excess return,
+    greater."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))[:n_sessions]
+    w = CrashWorld(
+        days,
+        signal={"model": {"name": "constant", "version": "1", "params": {}}},
+        portfolio={"score": {}, "long_only": True, "gross": gross},
+        schedule={"daily": True},
+        evaluation={"lookahead_check": "off", "on_bankrupt": on_bankrupt, "ruin_level": ruin_level},
+        hypothesis=hypothesis or {"quantity": "excess_return", "direction": "greater"},
+    )
+    p = 100.0
+    for i, d in enumerate(days):
+        if i:
+            p *= 1.0 + (crash if i == crash_row else 0.001)
+        w.price("A", d, p)
+    return w
+
+
+def crash_universe_world(
+    jump_row: int = 60,
+    n_sessions: int = 120,
+    direction: str = "greater",
+    seed: int = 3,
+    on_bankrupt: str = "stop",
+    quantity: str = "excess_return",
+    scores: dict | None = None,
+):
+    """Five names ``A``..``E`` with small seeded daily moves; ``C`` jumps +150 % at session ``jump_row``. The real
+    run replays fixed scores (``A`` 5 down to ``E`` 1) into a 2x long-short of the top and bottom fifths (long
+    ``A``, short ``E``): it never goes bankrupt. A relabelling draw that gives ``C`` the lowest score shorts it
+    and goes bankrupt at ``jump_row``. ``scores`` replaces the real run's scores (``C`` lowest: the real run goes
+    bankrupt). Returns ``(sheet, catalog, real)``."""
+    import numpy as np
+
+    from quant_lab.backtest.engine import RunOptions, run_backtest
+    from quant_lab.backtest.models import Prediction
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))[:n_sessions]
+    w = World(tuple("ABCDE"), start=days[0], end=days[-1])
+    rng = np.random.default_rng(seed)
+    for e in w.entities:
+        p = 100.0
+        for i, d in enumerate(days):
+            if i:
+                p *= 2.5 if (e == "C" and i == jump_row) else 1.0 + 0.01 * rng.standard_normal()
+            w.price(e, d, p)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"quantile": {"n": 5, "long": "top", "short": "bottom"}, "gross": 2.0},
+                schedule={"daily": True}, cash={"financing_spread_bp": 0.0},
+                evaluation={"lookahead_check": "off", "on_bankrupt": on_bankrupt},
+                hypothesis={"quantity": quantity, "direction": direction})  # fmt: skip
+    cat = w.catalog()
+    first = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False))
+    scores = scores or {"A": 5.0, "B": 4.0, "C": 3.0, "D": 2.0, "E": 1.0}
+    replay = {dl["decision"]: Prediction(dict(scores)) for dl in first.decision_lines}
+    real = run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False))
+    return s, cat, real
+
+
+class IndexBookWorld(World):
+    """``index_book_world``'s world: ``names``, ``long`` (the names the strategy holds), ``scores`` (per decision
+    index, when the held set changes: rotation or timing), ``sheet(**over)`` (its blocks merged over the
+    defaults, ``evaluation`` merged into the evaluation block), ``real(sheet)`` (the run, its scores replayed: 1
+    on the held names, 0 elsewhere) and ``evaluate(**over)``."""
+
+    def __init__(self, names, long, start, end, gross, cost_bp):
+        super().__init__(tuple(names), start=start, end=end)
+        self.names, self.long, self.gross, self.cost_bp = list(names), set(long), float(gross), float(cost_bp)
+        self.scores: dict[int, dict[str, float]] = {}
+
+    def sheet(self, *, hypothesis=None, evaluation=None, threshold=None, **over):
+        hyp = dict(hypothesis or {"quantity": "excess_return", "direction": "greater"})
+        if threshold is not None:
+            hyp["threshold"] = threshold
+        blocks = {
+            "kinds": {
+                "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close",
+                          "cost_bp": self.cost_bp},
+                "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+            },
+            "universe": {"static": {"entities": self.names}},
+            "schedule": {"weekly": "fri"},
+            "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+            "portfolio": {"score": {}, "long_only": True, "gross": self.gross},
+            "cash": {"financing_spread_bp": 0.0},
+            "evaluation": {"lookahead_check": "off", **(evaluation or {})},
+            "hypothesis": hyp,
+        }  # fmt: skip
+        blocks.update(over)
+        return super().sheet(**blocks)
+
+    def _scores(self, d: int, universe) -> dict[str, float]:
+        held = self.scores.get(d)
+        held = {e: 1.0 if e in self.long else 0.0 for e in universe} if held is None else held
+        return {e: float(held.get(e, 0.0)) for e in universe}
+
+    def real(self, sheet=None, **options):
+        from quant_lab.backtest.engine import RunOptions, run_backtest
+        from quant_lab.backtest.models import Prediction
+
+        s = sheet if sheet is not None else self.sheet()
+        cat = self.catalog()
+        first = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False))
+        replay = {dl["decision"]: Prediction(self._scores(dl["decision"], dl["universe"]))
+                  for dl in first.decision_lines}  # fmt: skip
+        return run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared,
+                                                       **{"ledger": False, **options}))  # fmt: skip
+
+    def evaluate(self, **over):
+        from quant_lab.backtest import evaluate
+
+        s = self.sheet(**over)
+        return evaluate(s, self.catalog(), self.real(s))
+
+
+def index_book_world(
+    gross: float,
+    years: int,
+    drift_annual: float,
+    selection_annual: float = 0.0,
+    cost_bp: float = 0.0,
+    n_names: int = 1,
+    vol_annual: float = 0.05,
+    idio_annual: float = 0.0,
+    seed: int = 0,
+    n_long: int | None = None,
+    rotate: bool = False,
+    timing: bool = False,
+) -> IndexBookWorld:
+    """A one-factor market: every name earns the market return (``drift_annual``, ``vol_annual``) plus its own noise
+    (``idio_annual``). The strategy holds ``n_long`` names (default: every name without a selection edge, the first
+    half with one) at ``gross`` (``{score: {}, long_only: true}``, weekly decisions); the held names earn
+    ``selection_annual`` more a year while held. ``rotate``: a new random set of ``n_long`` names at every decision
+    (the edge follows it, so the book trades about its whole long leg each week); ``timing``: at each decision the
+    book holds its names or stays in cash, a coin flip independent of the returns. An index ``SPX`` follows the
+    market. Costs ``cost_bp`` a trade."""
+    from quant_lab.backtest.schedule import decision_schedule
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    start = date(2010, 1, 4)
+    end = date(2010 + years - 1, 12, 31)
+    hist = cal.sessions_in_range(date(2009, 12, 1), date(2009, 12, 31))
+    days = hist + cal.sessions_in_range(start, end)
+    names = [f"N{i:02d}" for i in range(n_names)]
+    if n_long is None:
+        n_long = n_names if selection_annual == 0.0 or n_names == 1 else max(1, n_names // 2)
+    w = IndexBookWorld(names + ["SPX"], names[:n_long], start, end, gross, cost_bp)
+    w.names = names
+    rng = np.random.default_rng([seed, 20261223])
+    m = rng.normal(drift_annual / 252, vol_annual / np.sqrt(252), len(days))
+    e = rng.normal(0.0, idio_annual / np.sqrt(252), (len(days), n_names))
+    held = np.zeros((len(days), n_names), dtype=bool)  # the names held over each session's return
+    pos = {d: i for i, d in enumerate(days)}
+    sched = decision_schedule(w.sheet())
+    for k, dec in enumerate(sched):
+        if rotate:
+            pick = set(rng.choice(names, size=n_long, replace=False).tolist())
+        else:
+            pick = set(names[:n_long])
+        if timing and rng.random() < 0.5:
+            pick = set()
+        if rotate or timing:
+            w.scores[dec.index] = {n: 1.0 if n in pick else 0.0 for n in names}
+        lo = pos[dec.session] + 2  # filled at the next close: held over the returns after it
+        hi = pos[sched[k + 1].session] + 2 if k + 1 < len(sched) else len(days)
+        cols = [j for j, n in enumerate(names) if n in pick]
+        held[lo:hi, cols] = True
+    edge = selection_annual / 252 if n_long < n_names or rotate else 0.0
+    px = 100.0 * np.cumprod(1.0 + m[:, None] + e + edge * held, axis=0)
+    lv = 100.0 * np.cumprod(1.0 + m)
+    for i, d in enumerate(days):
+        for j, n in enumerate(names):
+            w.price(n, d, float(px[i, j]))
+        w.level("SPX", d, float(lv[i]))
+    w.selection_per_session = selection_annual / 252
+    w.market = m
+    return w

@@ -23,6 +23,10 @@ year, ``r`` the finite attribution returns, ``T`` their count and ``x = r - cash
 - ``costs``, ``financing``, ``borrow`` (paid, positive when paid) and ``interest`` (earned): the cash legs'
   totals over the initial equity.
 
+The frame is read as given: a run floored at its bankruptcy session (``evaluation.on_bankrupt: stop``) passes its
+rows up to and including that session (``inference.metrics_cut``), so ``max_drawdown`` is -1 there, ``cagr`` and
+``calmar`` are ``None`` and the dispersions include the fall to zero.
+
 A quantity that is undefined is ``None``, never NaN or infinite: fewer than 2 returns for a dispersion, a
 standard deviation (or a long-run variance's square root) at or below ``ZERO_SD_TOL`` (a flat curve), no
 negative excess return for Sortino, no drawdown for Calmar.

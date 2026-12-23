@@ -58,6 +58,7 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -76,16 +77,22 @@ from quant_lab.backtest.engine import (
 )
 from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.jobs import PHASES, read_status, run_lock, write_status
+from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
-from quant_lab.backtest.sheet import StrategySheet, sheet_hash
+from quant_lab.backtest.schedule import decision_schedule
+from quant_lab.backtest.sheet import StrategySheet, TimeShiftSpec, sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
+    "NET_EXPOSURE_VARIES_SD",
     "NET_TURNOVER_RTOL",
+    "NOMINAL_SESSIONS_PER_DECISION",
     "NULL_CHECKPOINT_SCHEMA",
+    "NULL_COMPARED_ON",
     "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
+    "NULL_PLAIN_TEXT",
     "NULL_REVISION",
     "NULL_START_METHOD",
     "NULL_STATISTIC",
@@ -98,6 +105,7 @@ __all__ = [
     "NullDraw",
     "NullReport",
     "ShiftGap",
+    "ShiftPlan",
     "combined_null_p",
     "gross_returns",
     "needs_random_text",
@@ -108,12 +116,22 @@ __all__ = [
     "run_null",
     "shift_gap",
     "shift_offsets",
+    "shift_offsets_used",
     "shift_predictions",
+    "time_one_draw",
+    "time_shift_plan",
 ]
 
 NULL_STATISTIC = "t"
 """What a null draw compares [OURS]: the registered HAR t (studentised, closer to pivotal across null
 runs of different volatility and turnover) rather than the raw estimate, which each draw also stores."""
+
+NULL_COMPARED_ON = "gross"
+"""What every null leg (relabelling, time shift, random text) compares for a strategy-return quantity
+(``excess_return``, ``alpha``, ``active_return``): the HAR t on gross returns (``gross_returns``), the real run's
+against the draws', with the net p beside it (``p_net``). The null's reassignments trade differently from the real run,
+so on net returns its draws pay other costs than the real run and the net p carries that bias; costs are judged by
+the analytic leg on net returns. ``signal_link`` compares the signal itself (``compared_on="signal"``)."""
 
 RELABEL_MIN_SCORED = 2
 """A relabelling where every decision has fewer scored names than this is the identity: refused
@@ -126,10 +144,11 @@ per worker."""
 
 NULL_CHECKPOINT_SCHEMA = "quant-lab/backtest-null-checkpoint/v1"
 """The head of a backtest null checkpoint (distinct from the study runner's ``quant-lab/null-checkpoint/v1``)."""
-NULL_REVISION = 1
+NULL_REVISION = 2
 """The revision of the null's draws, bound by checkpoint heads [OURS]. Bump it on any change to what a draw
 computes (the maps, the seeding, the shift, the random text, the statistic of a draw), so that a resume never
-mixes draws of two revisions."""
+mixes draws of two revisions. Revision 2: a draw's rerun is floored and its statistic cut at its own bankruptcy
+(``evaluation.on_bankrupt: stop``), and a draw records ``bankrupt``."""
 NULL_DRAW_SCHEMA = "quant-lab/null-draw/v1"
 """The schema of a checkpoint's draw line (after the ``NULL_CHECKPOINT_SCHEMA`` head)."""
 
@@ -137,10 +156,16 @@ RANDOM_TEXT_INPUTS = ("documents", "vectors")
 """A model whose ``ModelInfo.inputs`` include one of these reads text: its sheet gets the random-text leg."""
 
 TIME_SHIFT_MARGIN_SESSIONS = 20
-"""The time shift's gap is ``lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` sessions (the specification's 20)."""
+"""The default of ``evaluation.nulls.time_shift.margin_sessions``: the time shift's gap is ``lookback + horizon +
+margin_sessions`` sessions (the specification's 20)."""
 
 TIME_SHIFT_MIN_INDEPENDENT = 20
-"""Fewer independent shifts (``T_d // g``) than this give ``not_enough_data`` (the specification's 20)."""
+"""The default of ``evaluation.nulls.time_shift.min_independent``: fewer independent shifts (``T_d // g``), fewer
+offsets, or fewer offsets with a t than this give ``not_enough_data`` (the specification's 20)."""
+
+NOMINAL_SESSIONS_PER_DECISION = {"daily": 1, "weekly": 5, "monthly": 21}
+"""Sessions per decision by frequency when no calendar is read (``time_shift_plan(nominal=True)``, ``explain``)
+[OURS]: within one decision of the calendar's gap (a test on the archetypes)."""
 
 TIME_SHIFT_EXTRA_PERIODS = 1
 """Decision periods added to the time shift's gap [OURS]: the registered statistic pairs a decision's score with
@@ -148,6 +173,31 @@ the return of the period after it (from the fill after the decision to the next 
 window, fill lag included. Conservative: it removes offsets, never adds one."""
 
 NULL_KINDS = ("relabel", "time_shift", "random_text")
+
+NULL_PLAIN_TEXT = {
+    "relabel": (
+        "A random draw hands the run's scores to other names at random, the same reassignment at every decision, "
+        "then rebuilds the portfolio and books it again. The real result is compared with the draws on returns "
+        "before costs: a small p means few random reassignments did as well, so the result depends on which names "
+        "got which scores, not only on the scores' spread or on the market."
+    ),
+    "time_shift": (
+        "Each draw shifts the scores in time against the returns, by one offset, and books the shifted run. The "
+        "test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns "
+        "they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no "
+        "number of draws, which only switches it on. The real result is compared with the shifted ones on returns "
+        "before costs: a small p means few shifts did as well, so the timing of the scores matters, not only "
+        "their level."
+    ),
+    "random_text": (
+        "Each draw replaces the text the model reads by random words of the same length and vocabulary, then "
+        "scores, builds and books the run again. The real result is compared with the draws: a small p means "
+        "random text rarely did as well, so the result depends on what the text says, not on its volume or form."
+    ),
+}
+"""The plain words of each null, one text per kind (``NULL_KINDS``), with no jargon: what a draw is, what is
+compared and what a small p means. The single source reused by ``validate``'s ``nulls`` question, ``explain`` and
+the result's plain box beside the null p."""
 
 RELABEL_MAP = "first_return"
 """The relabelling map [OURS] (see the module docstring): ``first_return`` (a global permutation contracted to each
@@ -172,6 +222,12 @@ def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
 
 _TAIL = {"greater": "positive", "less": "negative", "two_sided": "abs"}
 _TIMING_RULES = ("threshold", "score")
+
+NET_EXPOSURE_VARIES_SD = 0.1
+"""The book times the market when the standard deviation of its targets' net weights over the decisions
+(``evaluate.exposure_of``'s ``sd_decision``: holding-time weighted, a decision without a target counting as 0) is
+above this [OURS]: the relabelling then discloses ``timing_not_tested``. A caller that passes no ``exposure_sd``
+(a direct ``run_null``) falls back on the rule name (``threshold`` and ``score`` rules)."""
 
 
 # --- the relabelling ------------------------------------------------------------------------------------------
@@ -287,33 +343,124 @@ def relabel_predictions(real: BacktestResult, draw: int, seed: int) -> dict[int,
 
 @dataclass(frozen=True)
 class ShiftGap:
-    """The time shift's gap: ``g_sessions = lookback + horizon + TIME_SHIFT_MARGIN_SESSIONS`` (the sheet's model
-    ``ModelInfo``), ``sessions_per_decision`` the median count of sessions from one decision session to the next
-    [OURS], and ``g_decisions = max(1, ceil(g_sessions / sessions_per_decision)) + TIME_SHIFT_EXTRA_PERIODS``
-    (the statistic's own return window, one decision period [OURS])."""
+    """The time shift's gap: ``g_sessions = lookback + horizon + margin_sessions`` (the sheet's model
+    ``ModelInfo``, ``evaluation.nulls.time_shift.margin_sessions``), ``sessions_per_decision`` the median count of
+    sessions from one decision session to the next [OURS], and ``g_decisions = max(1, ceil(g_sessions /
+    sessions_per_decision)) + TIME_SHIFT_EXTRA_PERIODS`` (the statistic's own return window, one decision period
+    [OURS])."""
 
     g_sessions: int
     g_decisions: int
     sessions_per_decision: float
 
 
+def _sessions_per_decision(cal, sessions) -> float:
+    """The median count of sessions from one decision session to the next (1 for fewer than two decisions)."""
+    steps = [cal.sessions_strictly_between(a, b) + 1 for a, b in itertools.pairwise(sessions)]
+    return max(float(np.median(steps)), 1.0) if steps else 1.0
+
+
+def _gap(sheet: StrategySheet, spd: float) -> ShiftGap:
+    info = _model_info(sheet)
+    g_sessions = (
+        int(info.lookback) + int(info.horizon) + int(sheet.evaluation.nulls.time_shift.margin_sessions)
+    )
+    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)) + TIME_SHIFT_EXTRA_PERIODS, spd)
+
+
 def shift_gap(sheet: StrategySheet, real: BacktestResult) -> ShiftGap:
     """The time shift's gap of ``real`` (a run of ``sheet``); see ``ShiftGap``."""
     from quant_lab.backtest.inference import _calendar
 
-    m = sheet.signal.model
-    info = build_model(m.name, m.version, m.params).info
-    g_sessions = int(info.lookback) + int(info.horizon) + TIME_SHIFT_MARGIN_SESSIONS
-    cal = _calendar(real, None)
-    sess = [d.session for d in real.decisions]
-    steps = [cal.sessions_strictly_between(a, b) + 1 for a, b in itertools.pairwise(sess)]
-    spd = max(float(np.median(steps)), 1.0) if steps else 1.0
-    return ShiftGap(g_sessions, max(1, math.ceil(g_sessions / spd)) + TIME_SHIFT_EXTRA_PERIODS, spd)
+    return _gap(sheet, _sessions_per_decision(_calendar(real, None), [d.session for d in real.decisions]))
 
 
-def shift_offsets(g: int, t_d: int) -> range:
-    """Every offset of the time shift: ``[g, t_d - g]`` (the specification's range), empty when ``t_d < 2 g``."""
-    return range(int(g), int(t_d) - int(g) + 1)
+def shift_offsets(g: int, t_d: int, max_offsets: int | None = None) -> list[int]:
+    """The offsets of the time shift: every one of ``[g, t_d - g]`` (the specification's range, empty when
+    ``t_d < 2 g``), or, when the range holds more than ``max_offsets``, ``max_offsets`` of them evenly spaced with
+    both ends kept (``round(linspace(g, t_d - g, max_offsets))``: the spacing is then above 1, so they are
+    distinct)."""
+    g, t_d = int(g), int(t_d)
+    full = range(g, t_d - g + 1)
+    if max_offsets is None or len(full) <= int(max_offsets):
+        return list(full)
+    return sorted({int(x) for x in np.round(np.linspace(g, t_d - g, int(max_offsets)))})
+
+
+@dataclass(frozen=True)
+class ShiftPlan:
+    """The time shift's reach before a run (``time_shift_plan``). ``t_d`` the scheduled decisions (assuming the
+    first is scored: a model's warm-up without data before the period leaves early decisions unscored, and the run
+    counts only its scored span), ``sessions_per_decision`` the median sessions between scheduled decisions (the
+    calendar's, or ``NOMINAL_SESSIONS_PER_DECISION``), ``g_sessions`` and ``g_decisions`` the gap as ``shift_gap``,
+    ``n_independent = t_d // g_decisions`` against ``min_independent``, ``spare`` their difference, ``reachable``
+    when it is not negative, ``tight`` when reachable with ``spare * g_decisions * sessions_per_decision`` below
+    the model's ``lookback_sessions`` (one lost shift fails the leg unless the data holds the look-back before the
+    period start), ``years_needed = min_independent * g_decisions * sessions_per_decision / 252``,
+    ``years_available = t_d * sessions_per_decision / 252``, ``offsets = max(0, t_d - 2 g_decisions + 1)`` and
+    ``offsets_used`` at most ``max_offsets``."""
+
+    g_sessions: int
+    g_decisions: int
+    sessions_per_decision: float
+    t_d: int
+    n_independent: int
+    min_independent: int
+    spare: int
+    reachable: bool
+    tight: bool
+    lookback_sessions: int
+    years_needed: float
+    years_available: float
+    offsets: int
+    offsets_used: int
+
+
+def time_shift_plan(sheet: StrategySheet, *, nominal: bool = False) -> ShiftPlan:
+    """The time shift's ``ShiftPlan`` of ``sheet`` before any run: from ``decision_schedule(sheet)`` (its errors
+    raised as they are) and the sheet's ``evaluation.nulls.time_shift``. ``nominal`` reads no calendar: the
+    sessions per decision of ``NOMINAL_SESSIONS_PER_DECISION`` and a nominal ``t_d``, the period's calendar days
+    over the days of one decision (365.25 / 252 daily, 7 weekly, 365.25 / 12 monthly), rounded (at least 1); the
+    schedule's checks (``as_of``) are not made."""
+    if nominal:
+        sch = sheet.schedule
+        freq = "daily" if sch.daily else "monthly" if sch.monthly is not None else "weekly"
+        spd = float(NOMINAL_SESSIONS_PER_DECISION[freq])
+        days = (sheet.period.end - sheet.period.start).days + 1
+        per_decision = {"daily": 365.25 / PERIODS_PER_YEAR, "weekly": 7.0, "monthly": 365.25 / 12}[freq]
+        t_d = max(1, round(days / per_decision))
+    else:
+        from quant_lab.pit.calendar import TradingCalendar
+
+        sched = decision_schedule(sheet)
+        spd = _sessions_per_decision(TradingCalendar(sheet.schedule.calendar), [d.session for d in sched])
+        t_d = len(sched)
+    gap = _gap(sheet, spd)
+    ts = sheet.evaluation.nulls.time_shift
+    g = gap.g_decisions
+    n_ind = t_d // g
+    spare = n_ind - int(ts.min_independent)
+    lookback = int(_model_info(sheet).lookback)
+    offsets = max(0, t_d - 2 * g + 1)
+    return ShiftPlan(
+        g_sessions=gap.g_sessions, g_decisions=g, sessions_per_decision=spd, t_d=t_d, n_independent=n_ind,
+        min_independent=int(ts.min_independent), spare=spare, reachable=spare >= 0,
+        tight=spare >= 0 and spare * g * spd < lookback, lookback_sessions=lookback,
+        years_needed=int(ts.min_independent) * g * spd / PERIODS_PER_YEAR,
+        years_available=t_d * spd / PERIODS_PER_YEAR, offsets=offsets,
+        offsets_used=min(offsets, int(ts.max_offsets)),
+    )  # fmt: skip
+
+
+def _time_shift_changed(ts: TimeShiftSpec) -> Disclosure | None:
+    """``time_shift_parameters_changed`` when a time-shift parameter is not its default."""
+    default = TimeShiftSpec()
+    changed = [f"{k} {getattr(ts, k)} (default {getattr(default, k)})" for k in type(ts).model_fields
+               if getattr(ts, k) != getattr(default, k)]  # fmt: skip
+    if not changed:
+        return None
+    return Disclosure("time_shift_parameters_changed", "the time shift runs with " + ", ".join(changed),
+                      len(changed))  # fmt: skip
 
 
 def _shift_span(
@@ -324,6 +471,17 @@ def _shift_span(
         d for d, p in predictions.items() if not skipped.get(d) and any(_finite(v) for v in p.scores.values())
     ]
     return (min(scored), max(scored)) if scored else None
+
+
+def _scored_span(real: BacktestResult) -> tuple[int, int] | None:
+    """``_shift_span`` of the real run on the decisions a decision series keeps (``inference.live_decisions``:
+    those at or before the close of the bankruptcy session under ``on_bankrupt: stop``)."""
+    from quant_lab.backtest.inference import bankruptcy_cut, live_decisions
+
+    if bankruptcy_cut(real) is None:
+        return _shift_span(real.predictions, _skipped(real))
+    n = live_decisions(real)
+    return _shift_span({d: p for d, p in real.predictions.items() if d < n}, _skipped(real))
 
 
 def _source(d: int, span: tuple[int, int], offset: int) -> int:
@@ -362,10 +520,7 @@ def shift_predictions(real: BacktestResult, offset: int) -> dict[int, Prediction
     uncertainties move with the scores."""
     if isinstance(offset, bool) or not isinstance(offset, int | np.integer):
         raise QuantLabError("bad_option", f"offset must be an integer, got {offset!r}")
-    skipped = _skipped(real)
-    return _shift(
-        real.predictions, _universes(real), skipped, _shift_span(real.predictions, skipped), int(offset)
-    )
+    return _shift(real.predictions, _universes(real), _skipped(real), _scored_span(real), int(offset))
 
 
 def _mask_differs(predictions, universes, skipped, span, offsets) -> tuple[int, int, int]:
@@ -404,7 +559,8 @@ def gross_returns(res: BacktestResult) -> np.ndarray:
     """Per session of ``res.equity``: the attribution return plus that session's trading costs over the previous
     attribution equity [OURS: the net path's gross return, not a zero-cost rerun; sizing differs by
     the costs' path dependence]. Costs of a session without an equity row join the last row, as the equity frame
-    places late entries."""
+    places late entries. After a bankruptcy floored under ``on_bankrupt: stop`` (``res.bankruptcy``) the gross
+    return is 0, as the floored attribution return is: the book holds nothing to earn on."""
     eq = res.equity
     n = len(eq)
     if not n:
@@ -418,7 +574,11 @@ def gross_returns(res: BacktestResult) -> np.ndarray:
     initial = float(res.result_inputs["initial_equity"])
     prev = np.concatenate([[initial], lv[:-1]])
     with np.errstate(divide="ignore", invalid="ignore"):
-        return eq["attribution_return"].to_numpy(dtype=float) + cost / prev
+        g = eq["attribution_return"].to_numpy(dtype=float) + cost / prev
+    bk = getattr(res, "bankruptcy", None)
+    if bk is not None and bk.mode == "stop":
+        g[bk.row + 1 :] = 0.0
+    return g
 
 
 def _gross_view(res: BacktestResult) -> BacktestResult:
@@ -534,8 +694,8 @@ def random_text_inputs(sheet: StrategySheet, catalog, draw: int) -> InputService
 
 
 NET_ANTICONSERVATIVE = "null_net_anticonservative"
-"""The disclosure of a leg whose net p is anti-conservative in the registered direction (``_net_disclosure``):
-``combined_null_p`` gives NaN for it."""
+"""The disclosure of a leg whose net p (``p_net``) is anti-conservative in the registered direction
+(``_net_disclosure``): information on the net p only, the leg's p compares on gross returns."""
 
 
 NET_TURNOVER_RTOL = 0.01
@@ -568,27 +728,24 @@ def _net_disclosure(
             f"its net t {'down' if more else 'up'} (null centre {null_centre:.2f}); for the registered direction "
             f"({direction}) the net p is ")  # fmt: skip
     if anti:
-        return Disclosure(NET_ANTICONSERVATIVE, head + "anti-conservative and not to be trusted, pending a ruling "
-                          "on the fallback to gross (p_gross beside it; combined_null_p gives NaN)")  # fmt: skip
-    return Disclosure("null_net_conservative", head + "conservative (it loses power, not size); the other side "
-                      "would be anti-conservative (p_gross beside it)")  # fmt: skip
+        return Disclosure(NET_ANTICONSERVATIVE, head + "anti-conservative: the net p beside it (p_net) is not to "
+                          "be trusted; the decision compares on gross returns")  # fmt: skip
+    return Disclosure("null_net_conservative", head + "conservative: the net p beside it (p_net) loses power, not "
+                      "size; the decision compares on gross returns")  # fmt: skip
 
 
 def combined_null_p(*reports: NullReport) -> float:
-    """The null leg's p of the decision rule [OURS]: the largest p of the legs run (both must pass).
+    """The null leg's p of the decision rule [OURS]: the largest p of the legs run (both must pass), each leg's
+    compared p (``NullReport.p``: on gross returns for a strategy-return quantity, ``NULL_COMPARED_ON``).
     A leg ``not_run`` (not applicable, or off in the sheet) is left out; a leg ``refused`` or
-    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass). A leg that discloses
-    ``null_net_anticonservative`` (its net p is anti-conservative in the registered direction: the null's
-    turnover moves its net t away from the tested tail) also gives NaN: its p is not a valid test, and whether to
-    fall back to the gross p is pending a ruling, so nothing switches silently. A consumer tests the result with
-    ``math.isfinite(p) and p <= level``: a NaN compares false both ways."""
+    ``not_enough_data``, or no leg run, gives NaN (the leg cannot pass). A net-bias disclosure
+    (``null_net_anticonservative``, ``null_net_conservative``) bears on ``p_net`` only and does not block the leg.
+    A consumer tests the result with ``math.isfinite(p) and p <= level``: a NaN compares false both ways."""
     ps = []
     for r in reports:
         if r.status == "not_run":
             continue
         if r.status != "done" or not math.isfinite(r.p):
-            return math.nan
-        if any(d.code == NET_ANTICONSERVATIVE for d in r.disclosures):
             return math.nan
         ps.append(float(r.p))
     return max(ps) if ps else math.nan
@@ -603,8 +760,15 @@ class NullDraw:
     ``random-text:<b>``, the draw's input variant), the registered t (``NULL_STATISTIC``), the raw estimate, the
     gross t (``gross_returns``; ``None`` without a rerun or for ``signal_link``), the null run's turnover (likewise)
     and the number of decisions whose skip differs from the real run's. ``same_as_real``: the draw's predictions
-    equal the real run's at every decision (a random-text draw that never reached the text). ``seconds`` (the
-    draw's wall time) does not enter equality: draws are compared by what they computed."""
+    equal the real run's at every decision (a random-text draw that never reached the text). ``bankrupt`` is
+    ``None`` for a draw whose rerun never reached zero equity, else ``truncated`` (floored under ``on_bankrupt:
+    stop``, its statistics cut at its own bankruptcy session), ``no_t`` (likewise, with no registered net t left:
+    the report scores
+    it as the worst value in the tested direction, ``null_score``) or ``continued`` (``on_bankrupt: continue``:
+    the booked path kept). The draw holds what was computed (NaN without a t), as its checkpoint line and the
+    report's ``draws_detail`` do: only the p reads a ``no_t`` draw as ``WORST_VALUE[tail]`` (``null_score``), so a
+    reader recomputing the p from a written report applies that rule (the JSON writes NaN as null).
+    ``seconds`` (the draw's wall time) does not enter equality: draws are compared by what they computed."""
 
     draw: int
     label: str
@@ -614,34 +778,41 @@ class NullDraw:
     turnover: float | None
     skipped_differ: int
     same_as_real: bool = False
+    bankrupt: Literal["truncated", "no_t", "continued"] | None = None
     seconds: float = field(default=0.0, compare=False)
 
 
 @dataclass(frozen=True)
 class NullReport:
-    """A null leg. ``status`` is ``done``, ``not_run``, ``refused`` or ``not_enough_data`` (the observed
-    statistic has no t; for the time shift also too few independent shifts). ``p`` is the empirical p of
-    ``observed`` against the draws (Phipson and Smyth, the tail of the registered direction), ``mc_se`` its Monte
-    Carlo SE (``None`` for the time shift's enumeration); ``p_gross`` the same on gross returns. ``reruns`` says
+    """A null leg. ``status`` is ``done``, ``not_run``, ``refused`` or ``not_enough_data`` (the compared observed
+    statistic has no t; for the time shift also too few independent shifts). ``compared_on`` says what the leg
+    compares: ``gross`` for a strategy-return quantity (``NULL_COMPARED_ON``: the HAR t on ``gross_returns``, the
+    real run's and each draw's ``statistic_gross``), ``signal`` for ``signal_link``. ``p`` is the empirical p of
+    ``observed`` (the compared t of the real run) against the draws' compared t (Phipson and Smyth, the tail of the
+    registered direction), ``n_used`` and ``n_nan`` its counts, ``mc_se`` its Monte Carlo SE (``None`` for the
+    time shift's enumeration). ``observed_net`` and ``p_net`` are the same on net returns (the registered t and
+    each draw's ``statistic``), reported beside it for a strategy-return quantity, ``None`` for ``signal_link``.
+    ``reruns`` says
     whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``.
-    ``details`` holds the time shift's mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
+    ``details`` holds the time shift's ``min_independent`` (the sheet's, read by the decision) and its mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
     ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets).
 
     On net returns the p of a rerun quantity carries the null's own turnover: the null's reassignments usually add
     turnover, so its draws pay more costs than the real run and its net t sits lower. The bias is disclosed with
     both turnovers, by the registered direction: ``null_net_anticonservative`` where it makes the net p
-    anti-conservative (``greater`` with more null turnover; ``less`` or ``two_sided`` with less), which
-    ``combined_null_p`` reads as NaN pending a ruling, else ``null_net_conservative``; ``p_gross`` beside it."""
+    anti-conservative (``greater`` with more null turnover; ``less`` or ``two_sided`` with less), else
+    ``null_net_conservative``. Either bears on ``p_net`` only: ``p`` compares on gross returns."""
 
     kind: Literal["relabel", "time_shift", "random_text"]
     status: Literal["done", "not_run", "refused", "not_enough_data"]
+    compared_on: Literal["gross", "signal"]
     draws: int
     n_used: int
     n_nan: int
     observed: float
-    observed_gross: float | None
+    observed_net: float | None
     p: float
-    p_gross: float | None
+    p_net: float | None
     mc_se: float | None
     tail: str
     real_turnover: float | None
@@ -656,7 +827,7 @@ class NullReport:
 
     def to_dict(self) -> dict[str, Any]:
         d = {k: getattr(self, k) for k in (
-            "kind", "status", "draws", "n_used", "n_nan", "observed", "observed_gross", "p", "p_gross", "mc_se",
+            "kind", "status", "compared_on", "draws", "n_used", "n_nan", "observed", "observed_net", "p", "p_net", "mc_se",
             "tail", "real_turnover", "null_turnover_mean", "n_independent", "seconds", "workers", "reruns")}  # fmt: skip
         d["statistic"] = NULL_STATISTIC
         d["disclosures"] = [
@@ -733,10 +904,15 @@ def _payload(
                        for it in pl.ic if it is not None and len(it[2]) >= IC_MIN_NAMES}  # fmt: skip
     if kind == "time_shift":
         pl.universes = _universes(real)
-        pl.span = _shift_span(real.predictions, skipped)
-    if one:
-        entity, pl.one = _one_entity_inputs(real, _calendar(real, None))
-        pl.one_x = _one_entity_scores(real, entity)
+        pl.span = _scored_span(real)
+    if one:  # cut at the decisions a decision series keeps, as the observed series is (``_one_entity_xy``)
+        from quant_lab.backtest.inference import _OneEntity, live_decisions
+
+        n = live_decisions(real)
+        entity, oe = _one_entity_inputs(real, _calendar(real, None))
+        pl.one = _OneEntity(*(None if a is None else a[:n] for a in (oe.returns, oe.spans_fill, oe.partial,
+                                                                     oe.after, oe.delisted)))  # fmt: skip
+        pl.one_x = _one_entity_scores(real, entity)[:n]
     return pl
 
 
@@ -778,10 +954,11 @@ def _stat(sheet, res, bench) -> tuple[float, float]:
 
 def _ic_plan(real: BacktestResult, by_universe: bool = False) -> list:
     """Per decision, the names entering the rank IC and their next-period returns, as ``_ic_series`` selects them
-    (a selection by name only); ``None`` for a decision without an IC. The names are those with a finite real
-    score (the relabelling keeps the real NaN mask), or with ``by_universe`` every name of the decision's
-    universe (the time shift moves the mask: ``_ic_stat`` drops the names whose null score is NaN)."""
-    from quant_lab.backtest.inference import _calendar, _windows
+    (a selection by name only); ``None`` for a decision without an IC, a decision after the close of the
+    bankruptcy session included. The names are those with a finite real score (the relabelling keeps the real NaN
+    mask), or with ``by_universe`` every name of the decision's universe (the time shift moves the mask:
+    ``_ic_stat`` drops the names whose null score is NaN)."""
+    from quant_lab.backtest.inference import _calendar, _windows, bankruptcy_close
 
     w = _windows(real, _calendar(real, None))
     cols = {e: j for j, e in enumerate(w.names)}
@@ -789,9 +966,10 @@ def _ic_plan(real: BacktestResult, by_universe: bool = False) -> list:
     skipped = {d for d, s in _skipped(real).items() if s}
     plan: list = []
     last = len(real.decisions) - 1
+    cut = bankruptcy_close(real)  # the decisions after the bankruptcy session leave, as in ``_ic_series``
     for k, d in enumerate(real.decisions):
         p = real.predictions.get(d.index)
-        if k == last or d.index in skipped or p is None:
+        if k == last or d.index in skipped or p is None or (cut is not None and d.at > cut):
             plan.append(None)
             continue
         names, rets = [], []
@@ -977,7 +1155,7 @@ def _shift_draw(pl: _Payload, o: int) -> NullDraw:
             x = pl.one_x.copy()
             x[s0 : s1 + 1] = np.roll(pl.one_x[s0 : s1 + 1], o)
             for d, why in pl.skipped.items():
-                if why:
+                if why and d < x.size:
                     x[d] = math.nan
             t, est = _one_entity_t(pl, x)
             return NullDraw(o, label, t, est, None, None, 0)
@@ -1026,7 +1204,39 @@ def _rerun_draw(
     null_skipped = _skipped(res)
     differ = sum(1 for d in set(null_skipped) | set(pl.skipped) if null_skipped.get(d) != pl.skipped.get(d))
     same = inputs is not None and _same_scores(res.predictions, pl.predictions)
-    return NullDraw(b, label, t, est, tg, turnover, differ, same)
+    return NullDraw(b, label, t, est, tg, turnover, differ, same, _bankrupt_kind(res, t))
+
+
+def _bankrupt_kind(res: BacktestResult, t: float) -> str | None:
+    """``NullDraw.bankrupt`` of a draw's rerun ``res`` with registered t ``t``: ``no_t`` when the registered net t
+    is NaN (fewer than ``INFERENCE_MIN_N`` observations before the bankruptcy); the gross t of the same cut series
+    is then NaN too."""
+    bk = res.bankruptcy
+    if bk is None:
+        return None
+    if bk.mode == "continue":
+        return "continued"
+    return "no_t" if math.isnan(t) else "truncated"
+
+
+WORST_VALUE = {"positive": -math.inf, "negative": math.inf, "abs": 0.0}
+"""The statistic a draw bankrupt before it has a t takes when the p is computed, by tail [OURS]: the worst value in
+the tested direction (``-inf`` for ``greater``, ``+inf`` for ``less``, 0 for the two-sided |t|). Such a draw never
+counts as at least as extreme as the observed value, and it stays in the denominator rather than being dropped
+as a NaN draw, so the p is lower than with the draw dropped: the rule favours the strategy, it is not the
+conservative side. It is still a valid test: the real run and every draw go through the same path functional
+(floor at the bankruptcy, cut statistic, the worst value without a t), so they stay exchangeable under the null,
+and a real run that goes bankrupt is never attainable (``degraded_reasons`` ``bankrupt``), so the rule never
+rescues a strategy that went bankrupt itself."""
+
+
+def null_score(draw: NullDraw, tail: str) -> NullDraw:
+    """``draw`` as the p reads it: a draw bankrupt with no t (``bankrupt == "no_t"``) takes ``WORST_VALUE[tail]``
+    as its statistic and, when it has one, its gross statistic; any other draw is returned as it is."""
+    if draw.bankrupt != "no_t":
+        return draw
+    w = WORST_VALUE[tail]
+    return replace(draw, statistic=w, statistic_gross=None if draw.statistic_gross is None else w)
 
 
 def _same_scores(a: Mapping[int, Prediction], b: Mapping[int, Prediction]) -> bool:
@@ -1108,9 +1318,10 @@ def _is_num(v: Any, none: bool = False) -> bool:
 
 def _typed(x: Mapping[str, Any]) -> bool:
     """A draw line's types: ``draw`` and ``skipped_differ`` integers, ``label`` a string, ``same_as_real`` a
-    boolean, the statistics numbers or null (NaN is written as null)."""
+    boolean, ``bankrupt`` null or one of its codes, the statistics numbers or null (NaN is written as null)."""
     return (_is_int(x["draw"]) and _is_int(x["skipped_differ"]) and isinstance(x["label"], str)
             and isinstance(x["same_as_real"], bool) and _is_num(x["seconds"])
+            and x["bankrupt"] in (None, "truncated", "no_t", "continued")
             and all(_is_num(x[k], none=True) for k in ("statistic", "estimate", "statistic_gross", "turnover")))  # fmt: skip
 
 
@@ -1221,6 +1432,24 @@ def _empirical(values: list[float], observed: float, tail: str) -> tuple[float, 
     return monte_carlo_p(np.asarray(values, dtype=float), observed, tail)
 
 
+def _timing_disclosure(sheet: StrategySheet, exposure_sd: float | None) -> Disclosure | None:
+    """``timing_not_tested`` for a relabelling: on the realised variation of the net exposure when the caller gives
+    it (``exposure_sd`` above ``NET_EXPOSURE_VARIES_SD``), else on the rule name (``threshold``, ``score``); a
+    non-finite ``exposure_sd`` reads as not given [OURS: the rule name then decides, as before]."""
+    tail = ("the relabelling null holds each date's scores fixed as a set, so it tests the cross-sectional "
+            "assignment, not the timing")  # fmt: skip
+    if exposure_sd is not None and math.isfinite(float(exposure_sd)):
+        sd = float(exposure_sd)
+        if sd <= NET_EXPOSURE_VARIES_SD:
+            return None
+        return Disclosure("timing_not_tested", f"the book's net exposure varies across decisions (standard deviation "
+                          f"{sd:.2g} of the targets' net weights, above {NET_EXPOSURE_VARIES_SD:g}): it also times "
+                          f"the market, and {tail}")  # fmt: skip
+    if sheet.portfolio.rule not in _TIMING_RULES:
+        return None
+    return Disclosure("timing_not_tested", f"the {sheet.portfolio.rule!r} rule also times the market: {tail}")
+
+
 def _run_null(
     sheet: StrategySheet,
     catalog,
@@ -1234,18 +1463,24 @@ def _run_null(
     out_dir: Path | None = None,
     shared_cache=None,
     caller_status: bool = False,
+    exposure_sd: float | None = None,
+    probe: bool = False,
 ) -> NullReport:
     """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``).
 
     ``kind="relabel"`` takes ``draws`` draws, seeded by their index (``sheet.seed``, ``RELABEL_STREAM``).
-    ``kind="time_shift"`` enumerates every offset in ``[g, T_d - g]`` (``shift_gap``, ``shift_offsets``), each a
-    draw labelled ``offset:<o>``, so ``draws`` stays ``None``; ``n_independent = T_d // g`` below
-    ``TIME_SHIFT_MIN_INDEPENDENT``, fewer offsets than that, or fewer offsets with a t, give ``not_enough_data``; ``p`` is the enumeration's
-    ``(1 + #{at least as extreme}) / (1 + |O|)`` with no Monte Carlo SE (``mc_se`` None).
+    ``kind="time_shift"`` enumerates the offsets in ``[g, T_d - g]`` (``shift_gap``, ``shift_offsets``; at most
+    ``evaluation.nulls.time_shift.max_offsets``, evenly spaced with both ends kept, ``time_shift_offsets_thinned``),
+    each a draw labelled ``offset:<o>``, so ``draws`` stays ``None``; ``n_independent = T_d // g`` below
+    ``evaluation.nulls.time_shift.min_independent``, fewer offsets than that, or fewer offsets with a t, give
+    ``not_enough_data``; a time-shift parameter off its default is disclosed (``time_shift_parameters_changed``);
+    ``p`` is the enumeration's ``(1 + #{at least as extreme}) / (1 + |O|)``, ``|O|`` the offsets used, with no Monte
+    Carlo SE (``mc_se`` None).
     The relabelling and the time shift:
 
     - a strategy-return quantity (excess return, alpha, active return): one replay through ``real.prepared`` per
-      draw; the gross statistic (``gross_returns``) beside the net one; the null runs' turnover;
+      draw; the p compares the gross statistic (``gross_returns``, ``NULL_COMPARED_ON``), the net p beside it
+      (``p_net``); the null runs' turnover;
     - ``signal_link``: no rerun, the rank IC of the null scores on the real next-period returns (on one entity, the
       Amihud-Hurvich t of the shifted score path).
 
@@ -1267,7 +1502,10 @@ def _run_null(
     disclosure ``null_identity``): the model does not read the text through the input services. ``shared_cache`` is a test hook: the
     random-text draws use that cache (serial only). The relabelling of one entity, or where every decision has
     fewer than ``RELABEL_MIN_SCORED`` scored names, is the identity: ``status="refused"``, disclosure
-    ``null_identity``, as the random text's. Refused: ``[random_text_no_source]`` (a text model
+    ``null_identity``, as the random text's. A relabelling of a book that times the market discloses
+    ``timing_not_tested``: ``exposure_sd`` (the standard deviation of the targets' net weights, ``evaluate`` passes
+    ``exposure_of(...)["sd_decision"]``) above ``NET_EXPOSURE_VARIES_SD``, or, without it, a ``threshold`` or
+    ``score`` rule. Refused: ``[random_text_no_source]`` (a text model
     naming no ``text_source`` or ``vector_source``), ``[not_yet_supported]`` (another
     kind), ``[bad_option]`` (a run of another sheet, a cut run, ``workers`` below 1, ``draws`` below 1 for the
     relabelling and the random text, ``draws`` given for the time shift, a shared cache with ``workers > 1`` or
@@ -1294,14 +1532,15 @@ def _run_null(
     quantity, direction = _quantity(sheet)
     tail = _TAIL[direction]
     strategy = quantity != "signal_link"
+    compared_on = NULL_COMPARED_ON if strategy else "signal"
     text = kind == "random_text"
     reruns = strategy or text
     disclosures: list[Disclosure] = []
     threshold = float(sheet.hypothesis.threshold) if sheet.hypothesis is not None else 0.0
     if threshold != 0.0:
-        disclosures.append(Disclosure("null_tests_zero_not_threshold", f"the hypothesis' threshold is {threshold:g}: "
-                                      "the null draws carry no effect at all, so the null leg tests against 0, not "
-                                      "against the threshold (an open question)"))  # fmt: skip
+        disclosures.append(Disclosure("null_tests_zero_not_threshold", "the null leg tests that a signal exists (the "
+                                      "draws carry no effect at all, so its null is an effect of 0); the analytic "
+                                      f"leg tests the threshold {threshold:g}"))  # fmt: skip
     sizes: list[int] = []
     if text:
         if not needs_random_text(sheet):
@@ -1309,7 +1548,8 @@ def _run_null(
             code = "random_text_off" if off else "random_text_not_applicable"
             why = ("evaluation.nulls.random_text is off" if off
                    else "the model reads no text (documents or vectors)")  # fmt: skip
-            return NullReport(kind, "not_run", draws, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None,
+            return NullReport(kind, "not_run", compared_on, draws, 0, 0, math.nan, None, math.nan, None, math.nan,
+                              tail, None,
                               None, None, time.perf_counter() - t0, 1, False,
                               (*disclosures, Disclosure(code, f"no random-text leg: {why}")))  # fmt: skip
         text_spec = _random_text_spec(sheet, catalog)  # [random_text_no_source] before any work
@@ -1324,7 +1564,8 @@ def _run_null(
         elif not sizes or max(sizes) < RELABEL_MIN_SCORED:
             why = f"every decision has fewer than {RELABEL_MIN_SCORED} scored names: the relabelling is the identity"
         if why is not None:  # refused as the random text's identity is: a report, no draw, no p
-            return NullReport(kind, "refused", draws, 0, 0, math.nan, None, math.nan, None, math.nan, tail, None,
+            return NullReport(kind, "refused", compared_on, draws, 0, 0, math.nan, None, math.nan, None, math.nan,
+                              tail, None,
                               None, None, time.perf_counter() - t0, 1, False,
                               (*disclosures, Disclosure("null_identity", f"{why} (refused)")))  # fmt: skip
     bench = None
@@ -1336,13 +1577,14 @@ def _run_null(
     from quant_lab.backtest.inference import statistic_series
 
     series = real.statistic if real.statistic is not None else statistic_series(sheet, real, benchmark=bench)
-    observed, _ = _t(sheet, real, series, bench)
-    observed_gross = _stat(sheet, _gross_view(real), bench)[0] if strategy else None
+    registered_t, _ = _t(sheet, real, series, bench)
+    # the compared statistic (NULL_COMPARED_ON): gross for a strategy-return quantity, the net t beside it
+    observed = _stat(sheet, _gross_view(real), bench)[0] if strategy else registered_t
+    observed_net = registered_t if strategy else None
     real_turnover = _turnover(real) if strategy else None
-    if kind == "relabel" and sheet.portfolio.rule in _TIMING_RULES:
-        disclosures.append(Disclosure("timing_not_tested", f"the {sheet.portfolio.rule!r} rule also times the "
-                                      "market: the relabelling null holds each date's scores fixed as a set, so "
-                                      "it tests the cross-sectional assignment, not the timing"))  # fmt: skip
+    timing = _timing_disclosure(sheet, exposure_sd) if kind == "relabel" else None
+    if timing is not None:
+        disclosures.append(timing)
     degenerate = sum(1 for n in sizes if n < RELABEL_MIN_SCORED) if kind == "relabel" else 0
     if degenerate:
         disclosures.append(Disclosure("relabel_identity_decisions", f"{degenerate} decision(s) with fewer than "
@@ -1364,13 +1606,17 @@ def _run_null(
 
     keys: list[int] = [] if kind == "time_shift" else list(range(draws))
     n_independent = None
+    need = int(sheet.evaluation.nulls.time_shift.min_independent)
     skipped = _skipped(real)
     span = None
     if kind == "time_shift":
         disclosures.append(Disclosure("stationarity_assumed", "the time shift compares the real alignment of scores "
                                       "and returns with circularly shifted ones: it assumes the joint process is "
                                       "stationary, so that every offset is a draw of the same law"))  # fmt: skip
-        span = _shift_span(real.predictions, skipped)
+        changed = _time_shift_changed(sheet.evaluation.nulls.time_shift)
+        if changed is not None:
+            disclosures.append(changed)
+        span = _scored_span(real)
         if span is not None:
             t_d = span[1] - span[0] + 1
             g = shift_gap(sheet, real).g_decisions
@@ -1378,19 +1624,26 @@ def _run_null(
             if span != (0, len(real.decisions) - 1):
                 out = len(real.decisions) - t_d
                 disclosures.append(Disclosure("shift_span", f"{out} decision(s) outside the scored span (before "
-                                              "the first or after the last finite score) are not shifted",
+                                              "the first or after the last finite score, or after the bankruptcy "
+                                              "session) are not shifted",
                                               out))  # fmt: skip
-            offsets = list(shift_offsets(g, t_d))
-            if n_independent >= TIME_SHIFT_MIN_INDEPENDENT and len(offsets) >= TIME_SHIFT_MIN_INDEPENDENT:
-                keys = offsets
+            every = len(shift_offsets(g, t_d))
+            if n_independent >= need and every >= need:
+                keys = shift_offsets(g, t_d, sheet.evaluation.nulls.time_shift.max_offsets)
+                if len(keys) < every:
+                    disclosures.append(Disclosure("time_shift_offsets_thinned", f"{len(keys)} of the {every} "
+                                                  "offsets are used, evenly spaced with both ends kept "
+                                                  "(evaluation.nulls.time_shift.max_offsets)", every))  # fmt: skip
     total = len(keys)
 
     def report(status: str, detail: list[NullDraw], used_workers: int) -> NullReport:
-        stats = [d.statistic for d in detail]
-        p, n_used, n_nan = _empirical(stats, observed, tail) if detail else (math.nan, 0, 0)
-        p_gross = None
-        if strategy and detail:
-            p_gross = _empirical([d.statistic_gross for d in detail], observed_gross, tail)[0]
+        # the draws stay as computed (NaN without a t); only the p reads a "no_t" draw as the worst value
+        scored = [null_score(d, tail) for d in detail]
+        compared = [d.statistic_gross if strategy else d.statistic for d in scored]
+        p, n_used, n_nan = _empirical(compared, observed, tail) if detail else (math.nan, 0, 0)
+        p_net = None
+        if strategy:
+            p_net = _empirical([d.statistic for d in scored], observed_net, tail)[0] if detail else math.nan
         skips = sum(1 for d in detail if d.skipped_differ)
         disc = list(disclosures)
         if skips:
@@ -1400,7 +1653,23 @@ def _run_null(
             disc.append(
                 Disclosure("null_draws_nan", f"{n_nan} null draw(s) gave no t: left out of the p", n_nan)
             )
-        details: dict[str, Any] = {}
+        bk = Counter(d.bankrupt for d in detail if d.bankrupt is not None)
+        if bk:
+            parts = (
+                [f"{bk['truncated']} kept their statistic cut at their own bankruptcy"]
+                if bk["truncated"]
+                else []
+            )
+            if bk["no_t"]:
+                parts.append(
+                    f"{bk['no_t']} had no t left and count as the worst value in the tested direction"
+                )
+            if bk["continued"]:
+                parts.append(f"{bk['continued']} kept their booked path (on_bankrupt continue)")
+            n_bk = sum(bk.values())
+            disc.append(Disclosure("null_draws_bankrupt", f"{n_bk} null draw(s) went bankrupt: "
+                                   + "; ".join(parts), n_bk))  # fmt: skip
+        details: dict[str, Any] = {"min_independent": need} if kind == "time_shift" else {}
         if kind == "time_shift" and detail:
             moved, lost, cells = _mask_differs(real.predictions, _universes(real), skipped, span,
                                                [d.draw for d in detail])  # fmt: skip
@@ -1414,10 +1683,10 @@ def _run_null(
                 disc.append(Disclosure("shift_nan_cells", f"{share:.1%} of the (decision, name) cells with a finite "
                                        "real score get a NaN shifted score, over all offsets (the name is absent or "
                                        "unscored at the source decision)", lost))  # fmt: skip
-        if kind == "time_shift" and status == "done" and n_used < TIME_SHIFT_MIN_INDEPENDENT:
-            status, p, p_gross = "not_enough_data", math.nan, None if p_gross is None else math.nan
+        if kind == "time_shift" and status == "done" and n_used < need:
+            status, p, p_net = "not_enough_data", math.nan, None if p_net is None else math.nan
             disc.append(Disclosure("shift_too_few_finite", f"only {n_used} offset(s) gave a t: fewer than "
-                                   f"{TIME_SHIFT_MIN_INDEPENDENT}, so no p", n_used))  # fmt: skip
+                                   f"{need}, so no p", n_used))  # fmt: skip
         turns = [d.turnover for d in detail if d.turnover is not None]
         null_turn = float(np.mean(turns)) if turns else None
         if null_turn is not None and real_turnover is not None:
@@ -1429,13 +1698,15 @@ def _run_null(
         n_draws = len(keys) if kind == "time_shift" else draws
         se = None if kind == "time_shift" else mc_se(p, n_used)
         return NullReport(
-            kind, status, n_draws, n_used, n_nan, observed, observed_gross, p, p_gross, se, tail, real_turnover,
+            kind, status, compared_on, n_draws, n_used, n_nan, observed, observed_net, p, p_net, se, tail, real_turnover,
             null_turn, n_independent, time.perf_counter() - t0, used_workers, reruns,
             tuple(disc), detail, details,
         )  # fmt: skip
 
-    if math.isnan(observed) or (kind == "time_shift" and not keys):
+    if math.isnan(observed) or (kind == "time_shift" and not keys):  # no compared t: no p
         return report("not_enough_data", [], 1)
+    if probe:  # time_one_draw: the first draw (or offset) alone, serial, nothing written
+        keys, total, checkpoint, out_dir, workers = keys[:1], 1, None, None, 1
     payload = _payload(sheet, catalog, real, quantity, bench, kind, shared_cache, text_spec)
     if out_dir is not None and checkpoint is None:
         checkpoint = Path(out_dir) / "nulls" / f"{kind}.jsonl"
@@ -1443,9 +1714,14 @@ def _run_null(
     if checkpoint is not None:
         checkpoint = Path(checkpoint)
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        head = _checkpoint_head(sheet, real, kind, observed)
+        head = _checkpoint_head(sheet, real, kind, registered_t)
         wanted = set(keys)
         done = {b: x for b, x in _read_checkpoint(checkpoint, head, kind).items() if b in wanted}
+        if (
+            strategy
+        ):  # a checkpoint writes a NaN gross t as null: a rerun draw's gross t is a number, NaN or not
+            done = {b: x if x.statistic_gross is not None else replace(x, statistic_gross=math.nan)
+                    for b, x in done.items()}  # fmt: skip
         if not checkpoint.exists() or not checkpoint.stat().st_size:
             _write_checkpoint_line(checkpoint, head)
     todo = [b for b in keys if b not in done]
@@ -1518,7 +1794,7 @@ def _run_null(
                                       "every decision: the model does not read the text through the input "
                                       "services, so the leg tests nothing (refused)"))  # fmt: skip
         out = report("refused", [], used)
-        return replace(out, p=math.nan, mc_se=math.nan, p_gross=None if out.p_gross is None else math.nan)
+        return replace(out, p=math.nan, mc_se=math.nan, p_net=None if out.p_net is None else math.nan)
     except BaseException as e:
         if status_phase is not None:
             write_status(out_dir, "failed", status_phase, len(done), total, error=f"{type(e).__name__}: {e}")
@@ -1543,23 +1819,25 @@ def run_null(
     out_dir: Path | None = None,
     shared_cache=None,
     lock_held: bool = False,
+    exposure_sd: float | None = None,
 ) -> NullReport:
     with one_blas_thread():  # a serial draw is compared with the real run, which holds one BLAS thread too
         return _locked_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
                             checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
-                            lock_held=lock_held)  # fmt: skip
+                            lock_held=lock_held, exposure_sd=exposure_sd)  # fmt: skip
 
 
 def _locked_null(sheet, catalog, real, *, kind, draws, workers, progress, checkpoint, out_dir, shared_cache,
-                 lock_held) -> NullReport:  # fmt: skip
+                 lock_held, exposure_sd=None) -> NullReport:  # fmt: skip
     if out_dir is None or lock_held:
         return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
                          checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
-                         caller_status=lock_held)  # fmt: skip
+                         caller_status=lock_held, exposure_sd=exposure_sd)  # fmt: skip
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     with run_lock(out_dir):
         return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
-                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache)  # fmt: skip
+                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
+                         exposure_sd=exposure_sd)  # fmt: skip
 
 
 run_null.__doc__ = (
@@ -1577,6 +1855,36 @@ run_null.__doc__ = (
     reports no draw and names none (``draws_detail`` empty, ``n_used`` 0): which identical draw a pool finishes
     first is chance, so the report does not depend on ``workers``."""
 )
+
+
+def time_one_draw(sheet: StrategySheet, catalog, real: BacktestResult, kind: str) -> float | NullReport:
+    """The seconds one draw of the ``kind`` null of ``real`` takes: draw 0 of the relabelling or the random text,
+    the first offset of the time shift, through the leg's own path (``run_null``'s checks, payload and draw), serial,
+    with no checkpoint and nothing written. A leg that would be refused, not run or short of data (no compared t,
+    too few independent shifts or offsets) returns its report instead, without timing; a random-text draw equal to
+    the real run returns the refused report. Wall-clock: never part of a result."""
+    draws = None if kind == "time_shift" else 1
+    with one_blas_thread():
+        rep = _run_null(sheet, catalog, real, kind=kind, draws=draws, probe=True)
+    if rep.status in ("refused", "not_run") or not rep.draws_detail:
+        return rep
+    return float(rep.draws_detail[0].seconds)
+
+
+def shift_offsets_used(sheet: StrategySheet, real: BacktestResult) -> int:
+    """The offsets the time shift of ``real`` would use (``run_null``'s enumeration over the scored span, at most
+    ``evaluation.nulls.time_shift.max_offsets``), 0 when it is short of data (fewer independent shifts or offsets
+    than ``min_independent``, or no scored decision)."""
+    span = _scored_span(real)
+    if span is None:
+        return 0
+    ts = sheet.evaluation.nulls.time_shift
+    t_d = span[1] - span[0] + 1
+    g = shift_gap(sheet, real).g_decisions
+    need = int(ts.min_independent)
+    if t_d // g < need or len(shift_offsets(g, t_d)) < need:
+        return 0
+    return len(shift_offsets(g, t_d, ts.max_offsets))
 
 
 class _SameAsReal(Exception):

@@ -175,16 +175,17 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `NullReport`, `NullDraw`): the null leg of a cross-sectional run on its cached predictions. A stateless map per draw
   reassigns each date's real scores (a global permutation contracted to each date's scored set; or a circular
   order, `RELABEL_MAP`), replacing the specification's stateful donor map, which drifts toward the identity; the statistic is the registered HAR t,
-  gross and net, with the null's turnover. Strategy-return quantities replay through the real run's
+  compared on gross returns for a strategy-return quantity with the net p beside it, and the null's turnover. Strategy-return quantities replay through the real run's
   `PreparedRun` as internal runs (no ledger entry, no statistic, nothing written); `signal_link` needs no rerun
   and is computed in batches. Draws are seeded by index, run in a process pool (`workers`, fork on Linux, spawn
   elsewhere) independent of the worker count, and resume from a checkpoint bound to the real run. On factor worlds with
   persistent means and permanent score components, the rank-IC size is in its band (4.0 % at the attainable 4.5 %)
   with no slope of the null on the observed t, and power is above 90 %; on net excess returns the null is
-  anti-conservative for `greater` (its reassignments add turnover), so that calibration is a strict expected
-  failure and the fallback to gross is pending a ruling. The net bias is disclosed by the registered direction
-  (`null_net_anticonservative`, for which `combined_null_p` gives NaN, or `null_net_conservative`; two-sided by
-  the null's centre; a gap within `NET_TURNOVER_RTOL` is not disclosed). A relabelling
+  anti-conservative for `greater` (its reassignments add turnover: 9.50 %), so every leg compares on gross returns
+  (3.50 % `greater`, 6.00 % `less` on the same worlds) and the calibration accepts on the gross p. The net bias
+  is disclosed on the net p by the registered direction (`null_net_anticonservative` or `null_net_conservative`,
+  information beside the compared p; two-sided by the null's centre; a gap within `NET_TURNOVER_RTOL` is not
+  disclosed). A relabelling
   that is the identity is a refused leg; a non-zero threshold is disclosed (`null_tests_zero_not_threshold`). The
   checkpoint head (`quant-lab/backtest-null-checkpoint/v1`) binds the real predictions for every kind, the null's
   revision (`NULL_REVISION`) and numpy's version; a checkpoint is checked whole (UTF-8, every line, no draw
@@ -249,6 +250,53 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   the Amihud–Hurvich slope, the Dimson alpha, Šidák, PSR and DSR (the paper's example), the effective number of
   trials and the minimum detectable effect, the time-shift null, the backtest decision rule and the calibration
   of the backtest legs. `docs/PUBLIC_API.md`: the search ledger's and the null checkpoints' files.
+- **Evaluation parameters and the variant hash.** The sheet's `evaluation` gains `on_bankrupt` (`stop`),
+  `ruin_level` (0, off), `equal_weight` (`exposure` `target_mean` by default, `realised_mean`, `declared` or a
+  number within ±`EW_EXPOSURE_MAX`; `cash_below` 0.05), `net_leg` (`against` `equal_weight`, `alpha` with a benchmark, or
+  `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) and
+  `nulls.time_shift` (`min_independent` 20, `margin_sessions` 20, `max_offsets` 500), with their blocks
+  `EqualWeightSpec`, `NetLegSpec`, `SearchSpec` and `TimeShiftSpec`. `variant_hash` (with
+  `VARIANT_HASH_EXCLUDED`, `VARIANT_REVISION` and `variant_fields`) hashes the sheet's leaves that differ from
+  their own field's default, at every depth, without the question's wording, the family and the fields that change only a
+  result's precision or display (null and random-text draws, `max_offsets`, baselines, the equal-weight
+  baseline's `exposure`, look-ahead cuts, `ruin_level`, metrics). Every sheet hash changes once (the new fields have
+  defaults, and defaults are hashed); the goldens carrying one are regenerated.
+- **Search ledger variants.** A start entry records `variant_hash`; `variant_key` reads it (the sheet hash
+  for an entry written before it), so an evaluation-only edit of a precision field is the same variant run
+  again. `LedgerEntry.dump()` leaves an absent `variant_hash` out, so older ledgers keep their chain. A sheet
+  without a `family` is counted in the family of its sheet id (`search.FAMILY_DEFAULT = "id"`, `"ledger"` for
+  the whole ledger; `effective_family`), disclosed `family_defaulted`; both counts are printed. `family: "*"`
+  (`FAMILY_WHOLE_LEDGER`) counts the whole ledger; a declared `family` is stripped and never empty.
+- **N_eff per frequency and identical series.** A ρ̄ pair needs the sheet's common dates for the run's frequency:
+  `evaluation.search.common_dates_session` (252) or `common_dates_decision` (60), so monthly and weekly decision
+  series pair; `search.COMMON_DATES_MIN` is now `{"session": 252, "decision": 60}` (was 252), and a non-default
+  `evaluation.search` is disclosed `search_parameters_changed` on a recorded run. Comparable variants whose read,
+  hash-checked `signal_link` series are identical (`statistic_key`, exact equality, at least 2 distinct finite
+  values) and that are put to the same test are one trial in N, ρ̄ and the DSR trial-Sharpe variance, disclosed
+  `identical_series_merged` and named on the plain box's N_eff line; strategy-return series and a variant without a
+  readable series never merge. A start entry records `inference_hash` (the variant fields of the hypothesis, the
+  evaluation and the seed, `search.inference_hash`), left out of the dump when absent; an older entry never merges.
+  `result.json`'s `search.trials` gains `merged_identical` and `min_common` (the minimum used). `evaluation.search`
+  minimums are at least `COMMON_DATES_FLOOR` (30).
+- **Bankruptcy.** Under `evaluation.on_bankrupt: stop` the engine floors the equity frame at the first session
+  whose attribution equity is at or below zero (attribution 0, its return -1 there and 0 after; the null's gross
+  return 0 after it), on every run and rerun; `continue` keeps the booked path. `BacktestResult.bankruptcy`
+  (`Bankruptcy`) and the disclosure `bankrupt` in both modes; `evaluation.ruin_level` flags a fall below the
+  running peak (`BacktestResult.ruin`, `Ruin`, disclosure `ruin_level_reached`). Module `quant_lab.backtest.ruin`
+  (`bankruptcy_row`, `ruin_row`, `floor_equity`).
+- **After a bankruptcy.** Under `stop` the registered series stops at the bankruptcy session (a decision series at
+  the decisions up to its close; `dropped["after_bankruptcy"]`), benchmark pairs at the earlier bankruptcy of the
+  two, and the metrics read the sessions up to and including it. The decision gains `degraded_reasons` (the
+  `not_enough_data` reasons, then `bankrupt` in either mode), `bankrupt` and `ruin`; a bankrupt run is not
+  attainable and `Evaluation.degraded` reads `degraded_reasons`. `backtest run` and `backtest dryrun` exit 3 on
+  any degraded reason, `[degraded_data]` for data reasons and `[bankrupt]` for a bankruptcy, and print
+  `degraded_reasons`. A null draw records `bankrupt` (`truncated`, `no_t`, `continued`); a draw bankrupt before
+  it has a t scores as the worst value in the tested direction (`nulls.WORST_VALUE`, `null_score`), never dropped;
+  `null_draws_bankrupt` counts them. `NULL_REVISION` is 2. The result's inference and card split, the
+  turnover (decisions strictly before the bankruptcy session's close), the cash legs (their intervals up to it)
+  and the ledger's fallback series stop there too; the curve gaps and `equity_not_positive` read the attribution
+  as booked (`BacktestResult.raw_attribution`). A benchmark bankrupt first is disclosed `benchmark_bankrupt`.
+  `cash_below`, `exposure_threshold` and `ruin_level` refuse a quoted number.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code
 written against the development tree:
@@ -261,6 +309,75 @@ written against the development tree:
   least 20 when set (was 1).
 - Every 0.2.0 sheet hash changed before release: the hash dumps defaults, and the new fields have some. A
   search ledger or a run directory written before this change counts the same sheet as another variant.
+- Every sheet hash changes once more with the evaluation parameters (`on_bankrupt`, `ruin_level`,
+  `equal_weight`, `net_leg`, `search`, `nulls.time_shift`): a run directory written before it is bound to its old
+  sheet hash; rerun the sheet.
+- A search ledger written before the variant hash keeps its chain and counts its entries by sheet hash; a
+  sheet rerun after it is one more variant there: start a fresh ledger, or declare a family. An earlier install
+  refuses a ledger with entries that carry a variant hash: do not share a ledger between versions.
+- `family` leaves the variant hash: a ledger start entry of a sheet that declared a family, written before this
+  change, carries another variant hash than a rerun of the same sheet now (one more variant there); start a
+  fresh ledger.
+- A sheet without `family` is now counted in its sheet id's family, not the whole ledger
+  (`search.FAMILY_DEFAULT`).
+- `search.COMMON_DATES_MIN` is a dict by frequency (was the int 252); `rho_bar_matrix` keeps 252 as its default.
+  A ledger re-read under this version can give, for per-decision series, a smaller N_eff (pairs from 60 common
+  decisions) than before; its entries never merge (they carry no inference hash).
+- `evaluation.search` minimums are at least `COMMON_DATES_FLOOR` (30): a stored sheet that set one between 2
+  and 29 is refused; raise it to 30 or more.
+- A run whose attribution equity reaches zero now has a floored equity frame by default (`on_bankrupt: stop`):
+  its `equity.parquet`, the returns the ledger stores and every figure read from them stop at the bankruptcy
+  session. `on_bankrupt: continue` gives the earlier frame.
+- `NULL_REVISION` 2: a null checkpoint written before it is refused by its head (a run directory's is moved
+  aside and the leg reruns); its draw lines lack `bankrupt`.
+- `decision["degraded_reasons"]` is what a client reads for exit 3 (`not_enough_data` alone misses a bankruptcy).
+- The time shift reads `evaluation.nulls.time_shift` (`min_independent`, `margin_sessions`, `max_offsets`): more
+  offsets than `max_offsets` are thinned evenly, both ends kept (`time_shift_offsets_thinned`), so a long daily run's
+  p has another denominator; a parameter off its default is disclosed (`time_shift_parameters_changed`).
+  `time_shift_plan(sheet)` gives the reach before a run (`ShiftPlan`). `shift_offsets` returns a list.
+- `evaluation.equal_weight.realised` (`equity_weighted` by default, `mean_of_ratios`) and
+  `evaluation.net_leg.match` (`target_mean` by default, `realised`) change every sheet hash once more (defaulted
+  fields); both enter the variant hash.
+- **The net leg of long-biased books**: beyond `evaluation.net_leg.exposure_threshold` from the reference
+  exposure, the decision's analytic leg judges the book against the equal-weight book at its exposure (or the
+  scaled benchmark, or the registered alpha), corrected by Šidák over the family's variants
+  (`decision.analytic_leg`, `Evaluation.net_leg`, the result's `net_leg` and `exposure` blocks; `decision.dsr`
+  null then; a reference bankrupt first degrades it, `net_leg_reference_bankrupt`, `[reference_bankrupt]` on the
+  command line; a matched book beyond ±10 cannot judge, `net_leg_exposure_clamped`, `[exposure_clamped]`); a benchmark bankrupt first or on the strategy's session now ends the plain legs' pairs strictly
+  before its session too; the cost multiples name their side (`direction` `greater`) and a non-positive gross
+  mean reads "does not beat cash before costs"; a long-only or levered book's `decision.analytic_p_corrected`
+  and the registered quantity's minimum detectable effect change.
+- `Evaluation.comparisons` reports beat cash, beat the matched equal-weight book, beat the benchmark and the Dimson
+  alpha side by side (`evaluate.COMPARISONS`, uncorrected, against 0); the net leg and the comparison share one
+  matched book, booked whenever the net exposure is at or above `cash_below`. `benchmark_explains_little` is
+  disclosed when the Dimson beta is below `evaluate.BENCHMARK_LOW_BETA` (0.2). `timing_not_tested` now reads the
+  realised variation of the net exposure in an evaluation (`nulls.NET_EXPOSURE_VARIES_SD`, `run_null(...,
+  exposure_sd=)`): a threshold or score rule whose exposure stays put loses it, any rule whose exposure moves gets it;
+  a direct `run_null` without `exposure_sd` keeps the rule-name trigger.
+- `Evaluation.costs` (`quant_lab.backtest.costs`): the break-even cost in bp of the traded value, the break-even
+  multiple of the declared costs and the net excess at 2x and 5x them, from the booked costs (no rerun), disclosed
+  `costs_scaled_first_order`; a non-positive gross mean reads "the strategy loses before costs".
+  `validate.COST_TIERS` holds the cost and borrow tiers a costs answer offers.
+- An opt-in run-time estimate of the null legs (`evaluate(null_estimate=True)`, `RunOptions.null_estimate`,
+  `backtest run --null-estimate`): one timed draw (`nulls.time_one_draw`) scaled to `validate.PROPOSED_NULL_DRAWS`
+  (200) or the time shift's offsets, held as `Evaluation.null_estimate` and printed, never written to a result.
+  `nulls.NULL_PLAIN_TEXT` holds the plain words of each null. Every minimum detectable effect gains `annualised`.
+  `ah_one_sided_oversized_near_unit_root` is now disclosed only for a score with `rho_c` at or above
+  `inference.AH_PERSISTENT_RHO` (0.95), and its text gives the joint size with the time shift.
+- The equal-weight baseline is held at the strategy's mean target net exposure by default
+  (`evaluation.equal_weight.exposure`: `target_mean` by default, `realised_mean`, `declared` or a number; a
+  target-realised gap disclosed, `target_gap`), short only below 0 and at cash
+  below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and
+  `equal_weight_levered` is gone. `BaselineResult` gains `exposure` and `bankrupt`; `Evaluation` gains
+  `exposure`. Baselines are measured up to the strategy's bankruptcy session under `stop`.
+- Every null leg (relabelling, time shift, random text) now compares on gross returns for a strategy-return
+  quantity (`nulls.NULL_COMPARED_ON`), the net p beside it. `NullReport` gains `compared_on`, `observed_net` and
+  `p_net`; `observed_gross` and `p_gross` are gone (they are `observed` and `p` now), so `nulls.*.p` and
+  `decision["null_p"]` are the compared p. `combined_null_p` no longer gives NaN for a leg disclosing
+  `null_net_anticonservative`, and the decision's disclosures no longer list it. The decision's time-shift reasons are
+  `independent_shifts_below_min` (was `independent_shifts_below_20`) and `finite_shifts_below_min` (was
+  `null_draws_below_20`), against the leg's own `min_independent` (in its `details`). A `no_t` bankrupt draw stays NaN
+  in `draws_detail`; the p scores it `nulls.WORST_VALUE[tail]`.
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
 

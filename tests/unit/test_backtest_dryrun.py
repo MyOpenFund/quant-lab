@@ -682,8 +682,8 @@ def test_a_refused_main_null_is_no_comparison(monkeypatch, clean):
     real = run_backtest(s, cat, options=RunOptions(ledger=False, lookahead=False))
 
     def report(kind, status):
-        return NullReport(kind, status, 20, 0, 0, 1.0, None, math.nan, None, math.nan, "positive", None, None,
-                          None, 0.0, 1, False)  # fmt: skip
+        return NullReport(kind, status, "gross", 20, 0, 0, 1.0, None, math.nan, None, math.nan, "positive", None,
+                          None, None, 0.0, 1, False)  # fmt: skip
 
     def fake(sheet, catalog, real, **kw):
         if kw["kind"] == "random_text":

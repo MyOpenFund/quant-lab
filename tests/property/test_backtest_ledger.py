@@ -1,8 +1,10 @@
-"""Ledger identity and batch path."""
+"""Ledger identity and batch path; the search ledger's hash chain with an optional start field."""
 
 from __future__ import annotations
 
+import tempfile
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from hypothesis import given, settings
@@ -116,3 +118,47 @@ def test_late_entries_known_at_the_end_match_the_reinvested_truth(segments):
         if d:
             led.apply(SegmentDelta("A", AT, days[j], days[j + 1], days[j + 1], d, "late_action"))
     assert led.equity == pytest.approx(100 * math.prod(r + d for r, d in segments), rel=1e-12)
+
+
+# --- the search ledger's chain, entries with and without a variant hash ------------------------------------
+
+
+@settings(max_examples=50, deadline=None)
+@given(st.lists(st.tuples(st.booleans(), st.sampled_from("abc")), min_size=1, max_size=8))
+def test_search_chain_mixes_entries_with_and_without_variant_hash(starts):
+    """A ledger whose start entries carry a variant hash or not (entries written before it) chains, and
+    every line re-hashes to its stored hash once parsed."""
+    from quant_lab.backtest.search import (
+        LedgerEntry,
+        _dumps,
+        _parse,
+        check_ledger,
+        entry_hash,
+        ledger_genesis,
+        search_counts,
+        variant_key,
+    )
+
+    prev, lines, entries = ledger_genesis(), [], []
+    for i, (new, h) in enumerate(starts):
+        e = LedgerEntry(kind="start", run_id=f"r{i}", at=AT + timedelta(seconds=i), prev_hash=prev, sheet_id="s",
+                        sheet_hash=h * 64, variant_hash=("d" + h) * 32 if new else None, data_fingerprint="fp",
+                        model_code_version={}, kind_of_run="run", prepared=False)  # fmt: skip
+        e = e.model_copy(update={"hash": entry_hash(e)})
+        prev = e.hash
+        entries.append(e)
+        lines.append(_dumps(e.dump()))
+        assert ("variant_hash" in e.dump()) == new
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "entries.jsonl").write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+        assert check_ledger(root).ok
+    for line, e in zip(lines, entries, strict=True):
+        assert entry_hash(_parse(line)) == e.hash
+    keys = {variant_key(e)[0] for e in entries}
+    assert keys == {(("d" + h) * 32 if new else h * 64) for new, h in starts}
+
+    class _Sheet:
+        id, family = "s", None
+
+    assert search_counts(entries, _Sheet()).family_variants == len(keys)

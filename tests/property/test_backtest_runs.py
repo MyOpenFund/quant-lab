@@ -6,9 +6,12 @@ from collections import Counter
 from datetime import date
 
 import numpy as np
+from hypothesis import given
+from hypothesis import strategies as st
 
 from backtest_world import World
 from quant_lab.backtest.engine import run_backtest
+from quant_lab.backtest.nulls import shift_offsets
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.invariance import results_equal
 
@@ -223,3 +226,11 @@ def test_the_journal_does_not_depend_on_the_hash_seed():
                           capture_output=True, text=True, check=True).stdout.strip()
            for seed in ("0", "1")]  # fmt: skip
     assert len(out[0]) == 64 and out[0] == out[1]
+
+
+@given(g=st.integers(1, 50), t_d=st.integers(2, 5000), m=st.integers(20, 600))
+def test_time_shift_thinning_property(g, t_d, m):  # unique, inside the range, both ends kept, as many as fit
+    o = list(shift_offsets(g, t_d, m))
+    full = list(range(g, t_d - g + 1))
+    assert o == sorted(set(o)) and set(o) <= set(full) and len(o) == min(len(full), m)
+    assert not full or (o[0], o[-1]) == (full[0], full[-1])
