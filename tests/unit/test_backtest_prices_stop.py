@@ -322,3 +322,41 @@ def test_the_first_close_reads_the_session_before_it_on_any_calendar():
                 portfolio={"score": {}, "long_only": True}, schedule={"weekly": "tue", "calendar": "XSHG"},
                 evaluation={"lookahead_check": "off"})  # fmt: skip
     assert run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, statistic=False))
+
+
+# --- renames with no gap, the window's width -----------------------------------------------------------------
+
+
+def _rename(new_from, known=None, n_new=10):
+    """10 ids E000.. stop on S; ``n_new`` new ids N0.. print from ``new_from`` (``known``: their rows' known_at)."""
+    days = CAL.sessions_in_range(START - timedelta(days=30), END)
+    w = custom(10, lambda i, d: d > S)
+    for j in range(n_new):
+        for i, d in enumerate(days):
+            if d >= new_from:
+                w.price(f"N{j}", d, 100.0 + 0.01 * i, known=known(d) if known else None)
+    w.entities = (*w.entities, *(f"N{j}" for j in range(n_new)))
+    return w
+
+
+@pytest.mark.parametrize("case", ["no_gap", "no_gap_backfilled", "nine_of_ten"])
+def test_a_rename_with_no_gap_is_a_stop(case):
+    nxt = after(S, 1)
+    if case == "no_gap":
+        w = _rename(nxt)
+    elif case == "no_gap_backfilled":
+        w = _rename(START - timedelta(days=30), known=lambda d: max(close_at(d), close_at(nxt)))
+    else:
+        w = _rename(nxt, n_new=9)
+        days = CAL.sessions_in_range(START - timedelta(days=30), END)
+        w.rows = [r for r in w.rows if not (r["entity"] == "E009" and r["valid_date"] > S)]
+        for i, d in enumerate(days):
+            if d > S:
+                w.price("E009", d, 100.0 + 0.01 * i)
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\]"):
+        run_quiet(w)
+
+
+def test_a_five_session_closure_passes_with_the_wider_window():
+    w = custom(10, lambda i, d: date(2024, 9, 10) < d < date(2024, 9, 18))
+    assert run_quiet(w)

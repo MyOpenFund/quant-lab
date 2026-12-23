@@ -15,7 +15,7 @@
 ``return_short``, default 0 %, no windfall). It is stale when at least ``stale_sessions`` sessions lie strictly
 between its mark and the session [OURS: the open interval leaves one session of grace for publication].
 
-A price file that stops is not a wave of delistings: when, within a window of ``stale_sessions`` closes, a share of
+A price file that stops is not a wave of delistings: when, within a window of ``stale_sessions + 1`` closes, a share of
 at least the class's ``prices_stop_share`` (its own, else ``universe.delisting.prices_stop_share``, 0.9) of the
 names live at the window's start goes stale, the run is refused (``[prices_stop]``, ``StopWindow``,
 ``prices_stop_check``). ``pre_run_checks`` replays the same rule before the run on the root view, close by close on
@@ -177,13 +177,16 @@ def prices_stop_error(cls: str, k: int, n: int, share: float, last: date, at: st
 
 class StopWindow:
     """The rolling price-stop rule shared by the run and the pre-run scan: at each close, per class, the names
-    live at the close ``stale_sessions`` closes back (a mark, not stale; a name first printed or first known
+    live at the close ``stale_sessions + 1`` closes back (a mark, not stale; a name first printed or first known
     since is not counted) against those of them that went stale since; a share of at least the class's
     ``prices_stop_share`` is ``[prices_stop]``. A stop staggered over a few sessions, or ids renamed with their
     history backfilled, fall in one window."""
 
-    def __init__(self, width: int) -> None:
-        self.width = width
+    def __init__(self, stale_sessions: int) -> None:
+        # the window spans stale_sessions + 1 closes: a name that prints on its last session goes stale
+        # stale_sessions + 1 closes later, so a name replaced the next session is still live at the window's start
+        # (derived from the stale rule, not a parameter)
+        self.width = stale_sessions + 1
         self._live: list[np.ndarray] = []  # live at each close (by code), the oldest first
         self._newly: list[np.ndarray] = []  # went stale at each close
 

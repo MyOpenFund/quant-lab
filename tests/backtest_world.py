@@ -506,7 +506,10 @@ def badprint_world(
         kw["cash"] = {"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}}
     if stop_after_bad:
         # a one-name class that stops is a price stop: off, so the name is delisted
-        kw["universe"] = {"static": {"entities": ["A"]}, "delisting": {"stale_sessions": 2, "prices_stop_share": None}}
+        kw["universe"] = {
+            "static": {"entities": ["A"]},
+            "delisting": {"stale_sessions": 2, "prices_stop_share": None},
+        }
     w = BadPrintWorld(("A",), start, end, kw)
     w.fill_session, w.bad_session = fill, bad
     p = 100.0

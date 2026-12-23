@@ -440,7 +440,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **A price file that stops, sparse prints.** A share of at least `prices_stop_share` of a class's live names going
   stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
   ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
-  reports both. The stop is measured over a window of `stale_sessions` closes (staggered stops, renamed ids) and
+  reports both. The stop is measured over a window of `stale_sessions + 1` closes (staggered stops, renamed ids) and
   replayed before the run close by close on the prints known then (publication lags); a class whose prices all
   stop before the period is refused; sparse prints are measured per name; `names_stopped_together`,
   `sparse_names` and `constant_prints_at_end` are disclosed; a class may set its own `prices_stop_share` (`off`
