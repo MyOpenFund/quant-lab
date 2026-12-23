@@ -1324,3 +1324,117 @@ def test_zero_exposure_is_cash_even_with_cash_below_zero(world, cat):
     sh = _timing(world, ew={"exposure": "declared", "cash_below": 0.0})
     b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
     assert b.sheet_hash is None and b.note == "held at cash: net exposure 0"
+
+
+# --- comparisons side by side, low beta, timing by the realised exposure -----------------------------------------
+
+
+def test_comparisons_in_order_with_no_benchmark(s, cat, real):
+    e = evaluate(s, cat, real)
+    c = e.comparisons
+    assert list(c) == list(evaluate_mod.COMPARISONS) == ["cash", "equal_weight", "benchmark", "alpha"]
+    assert c["benchmark"]["reason"] == c["alpha"]["reason"] == "no_benchmark"
+    assert c["benchmark"]["t"] is None and c["alpha"]["estimate"] is None
+    # beat cash is the net excess return, uncorrected, in the hypothesis' direction against 0
+    assert c["cash"]["t"] == pytest.approx(e.registered.t, rel=1e-12) and c["cash"]["n"] == e.registered.n
+    assert c["cash"]["p_one_sided"] == pytest.approx(e.registered.p_one_sided, rel=1e-12)
+    # a dollar-neutral book's matched equal-weight book is held at cash: the same figures as cash
+    assert {k: c["equal_weight"][k] for k in ("estimate", "t", "p_one_sided", "n")} == {
+        k: c["cash"][k] for k in ("estimate", "t", "p_one_sided", "n")
+    }
+    assert c["equal_weight"]["note"].startswith("held at cash")
+    assert json.loads(json.dumps(e.to_dict()["comparisons"])) == e.to_dict()["comparisons"]
+
+
+def test_comparisons_with_a_benchmark(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    c = e.comparisons
+    assert all(c[k]["reason"] is None for k in evaluate_mod.COMPARISONS)
+    assert c["alpha"]["estimate"] == pytest.approx(e.registered.estimate, rel=1e-12)
+    assert c["alpha"]["method"] == "dimson_ewc" and c["benchmark"]["method"] == "ewc_mean"
+    assert c["benchmark"]["n"] > 20 and math.isfinite(c["benchmark"]["t"])
+
+
+def test_comparisons_use_zero_and_the_hypothesis_direction(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "less", "threshold": 0.001})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    c = e.comparisons["cash"]
+    assert c["direction"] == "less" and c["threshold"] == 0.0
+    assert c["estimate"] == pytest.approx(e.registered.estimate, rel=1e-12)
+    assert c["t"] != pytest.approx(
+        e.registered.t
+    )  # the registered t is on the threshold, the comparison on 0
+    two = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
+    assert evaluate(two, cat, run_backtest(two, cat)).comparisons["cash"]["direction"] == "greater"
+
+
+def test_the_equal_weight_comparison_is_the_net_legs_matched_book(monkeypatch):
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=6, idio_annual=0.1)
+    calls = []
+    orig = evaluate_mod.equal_weight_run
+    monkeypatch.setattr(evaluate_mod, "equal_weight_run", lambda *a, **k: calls.append(a[3]) or orig(*a, **k))
+    e = w.evaluate()
+    c = e.comparisons["equal_weight"]
+    assert e.net_leg.against == "equal_weight" and len(calls) == 1  # one matched book for both
+    assert c["t"] == pytest.approx(e.net_leg.judged.t, rel=1e-12) and c["exposure"] == e.net_leg.exposure
+    assert c["n"] == e.net_leg.judged.n and c["reason"] is None
+
+
+def test_low_beta_disclosed_for_market_neutral(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert abs(e.risk["beta_dimson"]) < evaluate_mod.BENCHMARK_LOW_BETA == 0.2
+    d = {x.code: x for x in e.disclosures}["benchmark_explains_little"]
+    assert "0.2" in d.message
+    assert "benchmark_explains_little" not in {x.code for x in evaluate(_sheet(world), cat,
+                                                                        run_backtest(_sheet(world), cat)).disclosures}  # fmt: skip
+
+
+def test_a_book_on_the_market_is_not_low_beta():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=2, drift_annual=0.08, n_names=3)
+    e = w.evaluate(hypothesis={"quantity": "alpha", "benchmark": {"instrument": "idx", "entity": "SPX"},
+                               "direction": "greater"})  # fmt: skip
+    assert e.risk["beta_dimson"] == pytest.approx(1.0, abs=0.1)
+    assert "benchmark_explains_little" not in {x.code for x in e.disclosures}
+
+
+def _balanced_threshold(world, cat, names=NAMES):
+    """A threshold rule on fixed scores, half the names above 0 and half below at every decision: both legs are
+    never empty and the net exposure stays at 0."""
+    from quant_lab.backtest import Prediction
+
+    sh = _sheet(world, names, portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                evaluation={"nulls": {"draws": 20, "kind": "relabel"}})  # fmt: skip
+    first = run_backtest(sh, cat, options=RunOptions(ledger=False, statistic=False))
+    half = len(names) // 2
+    replay = {dl["decision"]: Prediction({e: (1.0 if i < half else -1.0) for i, e in enumerate(names)})
+              for dl in first.decision_lines}  # fmt: skip
+    return sh, run_backtest(sh, cat, options=RunOptions(replay=replay, prepared=first.prepared, ledger=False))
+
+
+def test_threshold_rule_whose_legs_never_empty_is_not_flagged(world, cat):
+    sh, real = _balanced_threshold(world, cat)
+    e = evaluate(sh, cat, real)
+    assert e.exposure["sd_decision"] == pytest.approx(0.0, abs=1e-12)
+    assert e.nulls.main.kind == "relabel" and "timing_not_tested" not in {
+        x.code for x in e.nulls.main.disclosures
+    }
+
+
+def test_threshold_rule_that_empties_a_leg_is_flagged(monkeypatch, world, cat):
+    seen = []
+    orig = evaluate_mod.run_null
+    monkeypatch.setattr(evaluate_mod, "run_null", lambda *a, **k: seen.append(k) or orig(*a, **k))
+    sh = _sheet(world, NAMES[:4], portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                evaluation={"nulls": {"draws": 20, "kind": "relabel"}})  # fmt: skip
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    sd = e.exposure["sd_decision"]
+    assert sd > 0.1 and seen[-1]["exposure_sd"] == sd
+    d = {x.code: x for x in e.nulls.main.disclosures}["timing_not_tested"]
+    assert f"{sd:.2g}" in d.message and "0.1" in d.message

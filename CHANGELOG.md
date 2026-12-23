@@ -343,6 +343,13 @@ written against the development tree:
   scaled benchmark, or the registered alpha), corrected by Šidák over the family's variants
   (`decision.analytic_leg`, `Evaluation.net_leg`); a long-only or levered book's `decision.analytic_p_corrected`
   and the registered quantity's minimum detectable effect change.
+- `Evaluation.comparisons` reports beat cash, beat the matched equal-weight book, beat the benchmark and the Dimson
+  alpha side by side (`evaluate.COMPARISONS`, uncorrected, against 0); the net leg and the comparison share one
+  matched book, booked whenever the net exposure is at or above `cash_below`. `benchmark_explains_little` is
+  disclosed when the Dimson beta is below `evaluate.BENCHMARK_LOW_BETA` (0.2). `timing_not_tested` now reads the
+  realised variation of the net exposure in an evaluation (`nulls.NET_EXPOSURE_VARIES_SD`, `run_null(...,
+  exposure_sd=)`): a threshold or score rule whose exposure stays put loses it, any rule whose exposure moves gets it;
+  a direct `run_null` without `exposure_sd` keeps the rule-name trigger.
 - The equal-weight baseline is held at the strategy's realised net exposure by default
   (`evaluation.equal_weight.exposure`: `realised_mean`, `declared` or a number), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and

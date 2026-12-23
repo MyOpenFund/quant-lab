@@ -716,9 +716,12 @@ bijection after a return; a skipped decision leaving the map unchanged) have no 
 A decision the real run skipped replays `Prediction({})` [OURS]. A decision with
 zero or one scored name is the identity there (`relabel_identity_decisions` counts them); a null where every
 decision has fewer than `RELABEL_MIN_SCORED` (2) scored names, or a run on one entity, is refused
-(`[null_identity]`). For the `threshold` and `score` rules, which also time the market, the report discloses
-`timing_not_tested`: the relabelling holds each date's scores as a set, so it tests the assignment, not the
-timing.
+(`[null_identity]`). A book that also times the market gets `timing_not_tested`: the relabelling holds each date's
+scores as a set, so it tests the assignment, not the timing. In an evaluation the trigger is the realised variation of
+the net exposure: the standard deviation of the targets' net weights (`exposure_of(...)["sd_decision"]`, each
+weighted by the sessions it is held) above `nulls.NET_EXPOSURE_VARIES_SD` (0.1), whatever the rule, so a 500-name
+threshold rule whose legs never empty is not flagged; a direct `run_null` without `exposure_sd` falls back on the
+rule name (`threshold`, `score`).
 
 **A non-zero threshold.** The two legs test different things: the null leg tests that a signal exists (its draws
 carry no effect at all, so its null is an effect of 0), and the analytic leg tests the threshold. Nothing is
@@ -1129,7 +1132,17 @@ The order is fixed:
    too few observations is `too_few_observations`. The threshold is the required margin over the matched book.
    `net_leg_exposure_matched` names the exposure, the gap and the reference. Within the threshold (a
    market-neutral book), `against: cash`, `judged` none, `analytic_leg: "registered"`; `alpha` and `signal_link`
-   are `not_applicable`. The matched book is one more internal run through the real run's `PreparedRun`.
+   are `not_applicable`. The matched book is one more internal run through the real run's `PreparedRun`, booked
+   whenever its exposure is at or above `cash_below` (the comparisons read it too).
+6. **Comparisons side by side** (`evaluate.comparisons`, `Evaluation.comparisons`, in the order of
+   `evaluate.COMPARISONS`): `cash` (the net excess return), `equal_weight` (the return over the net leg's matched
+   equal-weight book at its exposure; the `cash` figures with a `note` when that book is held at cash),
+   `benchmark` (the active return) and `alpha` (Dimson), each with `estimate`, `t`, `p_one_sided`, `n`, `method`,
+   `direction`, `threshold`, `reason`, `note` and `exposure`. They are uncorrected indications against 0 in the
+   hypothesis' direction (`greater` without one or for `two_sided` [OURS]); the registered quantity's threshold and
+   corrected p stay in `decision`. Without a benchmark the last two carry `reason: "no_benchmark"`. With one, a
+   Dimson beta (`risk.beta_dimson`) below `evaluate.BENCHMARK_LOW_BETA` (0.2) in absolute value is disclosed
+   `benchmark_explains_little`: alpha and the active return then say little more than the excess return.
 
 An evaluation that raises, during `run_backtest(out_dir=...)`, fails the run after the search ledger recorded
 it: the ledger holds a complete run (its completion entry and series, so later corrections count it) and the
@@ -1737,6 +1750,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | net-leg exposure | the mean target net exposure (`target_mean`), or the realised one | `evaluation.net_leg.match` | [OURS] |
 | net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | [OURS] |
 | reference exposure | 0 for `excess_return`, 1 for `active_return`; none for `alpha` and `signal_link` | `evaluate.REFERENCE_EXPOSURE` | spec |
+| comparisons | cash, matched equal-weight, benchmark, alpha; against 0, uncorrected, the hypothesis' direction (`greater` for `two_sided` or none) | `evaluate.COMPARISONS` | spec; the direction rule [OURS] |
+| low beta | `|beta_dimson| < 0.2` discloses `benchmark_explains_little` | `evaluate.BENCHMARK_LOW_BETA` | [OURS] |
+| varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series without variance: t 0, p 1, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |
 | time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |

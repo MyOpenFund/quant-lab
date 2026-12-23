@@ -538,3 +538,28 @@ def test_time_shift_on_a_bankrupt_real_run():  # the scored span stops at the ba
     disc = {d.code: d for d in rep.disclosures}
     assert rep.status == "not_enough_data" and rep.n_independent == 1 and not rep.draws_detail
     assert disc["shift_span"].count == 30  # the decisions from the bankruptcy session's close on
+
+
+# --- timing by the realised exposure ------------------------------------------------------------------------
+
+
+def _codes(rep) -> set[str]:
+    return {x.code for x in rep.disclosures}
+
+
+def test_timing_not_tested_reads_the_exposure_sd_when_given():
+    w = no_effect_world(8, 1, seed=15, portfolio={"score": {}}, hypothesis=EXCESS)
+    real = w.real()
+    assert nulls.NET_EXPOSURE_VARIES_SD == 0.1
+    assert "timing_not_tested" in _codes(
+        run_null(w.sheet, w.catalog, real, kind="relabel", draws=2)
+    )  # rule name
+    flat = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2, exposure_sd=0.0)
+    edge = run_null(w.sheet, w.catalog, real, kind="relabel", draws=2, exposure_sd=0.1)
+    assert "timing_not_tested" not in _codes(flat) | _codes(edge)  # a timing rule whose exposure never moves
+    q = no_effect_world(8, 1, seed=15, hypothesis=EXCESS)  # a quantile rule whose exposure moves
+    qreal = q.real()
+    assert "timing_not_tested" not in _codes(run_null(q.sheet, q.catalog, qreal, kind="relabel", draws=2))
+    moved = run_null(q.sheet, q.catalog, qreal, kind="relabel", draws=2, exposure_sd=0.25)
+    assert "timing_not_tested" in _codes(moved)
+    assert "0.25" in {x.code: x for x in moved.disclosures}["timing_not_tested"].message

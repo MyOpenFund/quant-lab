@@ -123,6 +123,8 @@ from quant_lab.stats.sharpe import DSRResult, deflated_sharpe, mde_sharpe, sharp
 
 __all__ = [
     "BASELINES",
+    "BENCHMARK_LOW_BETA",
+    "COMPARISONS",
     "CROSS_SECTIONAL_RULES",
     "DECISION_LEVEL",
     "DECISION_RULE",
@@ -141,6 +143,7 @@ __all__ = [
     "SearchBlock",
     "baseline_sheet",
     "cash_metrics",
+    "comparisons",
     "declared_exposure",
     "equal_weight_exposure",
     "equal_weight_run",
@@ -149,6 +152,7 @@ __all__ = [
     "judged_inference",
     "judged_series",
     "net_leg",
+    "net_leg_exposure",
     "required_baselines",
     "run_baseline",
     "target_exposure",
@@ -724,6 +728,21 @@ class NetLeg:
         })  # fmt: skip
 
 
+def net_leg_exposure(sheet: StrategySheet, real: BacktestResult) -> float:
+    """The net exposure the net leg matches (``evaluation.net_leg.match``): the mean target net exposure
+    (``target_exposure``, 0 without a target) or the realised one (``exposure_of``)."""
+    if sheet.evaluation.net_leg.match == "realised":
+        return float(exposure_of(sheet, real)["realised"])
+    t = target_exposure(real)
+    return 0.0 if t is None else float(t)
+
+
+def _matched_at_cash(sheet: StrategySheet, nu: float) -> bool:
+    """The matched equal-weight book at ``nu`` is held at cash: below ``evaluation.equal_weight.cash_below`` in
+    absolute value, at zero, or not finite."""
+    return not math.isfinite(nu) or nu == 0.0 or abs(nu) < float(sheet.evaluation.equal_weight.cash_below)
+
+
 def net_leg(
     sheet: StrategySheet,
     catalog,
@@ -745,11 +764,7 @@ def net_leg(
     spec = sheet.evaluation.net_leg
     h = sheet.hypothesis
     n_trials = max(1, int(n_trials))
-    if spec.match == "realised":
-        nu = float(exposure_of(sheet, real)["realised"])
-    else:
-        t = target_exposure(real)
-        nu = 0.0 if t is None else float(t)
+    nu = net_leg_exposure(sheet, real)
     threshold = float(spec.exposure_threshold)
     ref = REFERENCE_EXPOSURE.get(h.quantity) if h is not None else None
     if ref is None:
@@ -772,7 +787,7 @@ def net_leg(
         against, judged = "scaled_benchmark", judged_inference(sheet, js)
     else:
         below = float(sheet.evaluation.equal_weight.cash_below)
-        if abs(nu) < below or nu == 0.0:
+        if _matched_at_cash(sheet, nu):
             disc = (Disclosure("net_leg_matched_at_cash", f"{what}, but the matched book would be held at cash "
                                f"(below cash_below {below:g}): the analytic leg is the plain one"),)  # fmt: skip
             return NetLeg(nu, ref, gap, threshold, "cash", None, "none", n_trials, None, spec.match, disc)
@@ -812,6 +827,105 @@ def _try_registered(sheet, res, bench, until=None) -> tuple[RegisteredInference 
         from quant_lab.backtest.jobs import scrub_paths
 
         return None, scrub_paths(f"[{e.code}] {e.message}")  # the result names no host path
+
+
+# --- comparisons side by side -----------------------------------------------------------------------------------
+
+COMPARISONS = ("cash", "equal_weight", "benchmark", "alpha")
+"""The comparisons ``Evaluation.comparisons`` reports side by side, in this order: ``cash`` (the net excess
+return), ``equal_weight`` (the return over the matched equal-weight book), ``benchmark`` (the active return) and
+``alpha`` (Dimson). Each is an uncorrected indication against 0; the registered quantity's corrected p stays in
+``decision``."""
+
+BENCHMARK_LOW_BETA = 0.2
+"""A run whose Dimson beta to its benchmark is below this in absolute value discloses
+``benchmark_explains_little`` [OURS]: the benchmark explains little of the book, so alpha and the active return
+say little more than the excess return."""
+
+_COMPARED = {"cash": "excess_return", "benchmark": "active_return", "alpha": "alpha"}
+
+
+def _benchmark_ref(sheet: StrategySheet):
+    h = sheet.hypothesis
+    return h.benchmark if h is not None and h.benchmark is not None else sheet.evaluation.benchmark
+
+
+def _comparison_direction(sheet: StrategySheet) -> str:
+    """The hypothesis' direction, ``greater`` without a hypothesis or for ``two_sided`` [OURS: each comparison asks
+    whether the book beats its reference, a one-sided question]."""
+    h = sheet.hypothesis
+    return h.direction if h is not None and h.direction in ("greater", "less") else "greater"
+
+
+def _comparison_sheet(sheet: StrategySheet, quantity: str) -> StrategySheet:
+    ref = _benchmark_ref(sheet) if quantity in ("alpha", "active_return") else None
+    hyp = HypothesisSpec(
+        quantity=quantity, benchmark=ref, direction=_comparison_direction(sheet), threshold=0.0
+    )
+    return sheet.model_copy(update={"hypothesis": hyp})
+
+
+def _comparison_entry(inf: RegisteredInference | None, direction: str, *, reason: str | None = None,
+                      note: str | None = None, exposure: float | None = None) -> dict[str, Any]:  # fmt: skip
+    return json_safe({
+        "estimate": None if inf is None else _f(inf.estimate), "t": None if inf is None else _f(inf.t),
+        "p_one_sided": None if inf is None else _f(inf.p_one_sided), "n": None if inf is None else int(inf.n),
+        "method": None if inf is None else inf.method, "direction": direction, "threshold": 0.0,
+        "reason": reason if reason is not None or inf is None else inf.reason, "note": note, "exposure": exposure,
+    })  # fmt: skip
+
+
+def _compare(sheet: StrategySheet, real: BacktestResult, bench, quantity: str) -> dict[str, Any]:
+    direction = _comparison_direction(sheet)
+    try:
+        cs = _comparison_sheet(sheet, quantity)
+        return _comparison_entry(_registered(cs, real, bench), direction)
+    except QuantLabError as e:
+        from quant_lab.backtest.jobs import scrub_paths
+
+        return _comparison_entry(None, direction, reason=scrub_paths(f"[{e.code}] {e.message}"))
+
+
+def comparisons(
+    sheet: StrategySheet,
+    real: BacktestResult,
+    *,
+    benchmark: BacktestResult | None,
+    exposure: float,
+    ew_matched: BacktestResult | None,
+) -> dict[str, dict[str, Any]]:
+    """The ``COMPARISONS`` of ``real`` side by side, each against 0 in the hypothesis' direction (``greater``
+    without one or for ``two_sided``), uncorrected: ``estimate``, ``t``, ``p_one_sided``, ``n``, ``method``,
+    ``direction``, ``threshold`` (0), ``reason``, ``note`` and ``exposure``. ``cash`` is the net excess return;
+    ``equal_weight`` the strategy's return over the matched equal-weight book at ``exposure`` (``ew_matched``, the
+    net leg's matched run: ``judged_series`` and ``judged_inference``), or, when that book is held at cash (below
+    ``evaluation.equal_weight.cash_below``, ``ew_matched`` ``None``), the ``cash`` figures with a ``note``;
+    ``benchmark`` the active return and ``alpha`` the Dimson alpha on ``benchmark`` (the sheet's benchmark run),
+    both ``reason: "no_benchmark"`` without one. A quantity that cannot be measured carries its reason."""
+    direction = _comparison_direction(sheet)
+    out: dict[str, dict[str, Any]] = {"cash": _compare(sheet, real, benchmark, "excess_return")}
+    if ew_matched is None or _matched_at_cash(sheet, exposure):
+        below = float(sheet.evaluation.equal_weight.cash_below)
+        out["equal_weight"] = {**out["cash"], "exposure": exposure,
+                               "note": f"held at cash: net exposure {exposure:.4g} below cash_below {below:g}"}  # fmt: skip
+    else:
+        cs = _comparison_sheet(sheet, "excess_return")
+        js = judged_series(cs, real, against="equal_weight", exposure=exposure, ew_matched=ew_matched)
+        out["equal_weight"] = _comparison_entry(judged_inference(cs, js), direction, exposure=exposure,
+                                                note=f"over the equal-weight book at {exposure:.4g}x")  # fmt: skip
+    for k in ("benchmark", "alpha"):
+        out[k] = (_compare(sheet, real, benchmark, _COMPARED[k]) if benchmark is not None
+                  else _comparison_entry(None, direction, reason="no_benchmark"))  # fmt: skip
+    return {k: out[k] for k in COMPARISONS}
+
+
+def _low_beta(risk: dict[str, Any] | None) -> Disclosure | None:
+    beta = None if risk is None else _f(risk.get("beta_dimson"))
+    if beta is None or abs(beta) >= BENCHMARK_LOW_BETA:
+        return None
+    return Disclosure("benchmark_explains_little", f"the book's Dimson beta to its benchmark is {beta:.3g}, below "
+                      f"{BENCHMARK_LOW_BETA:g} in absolute value: the benchmark explains little of it, so alpha and "
+                      "the active return say little more than the excess return")  # fmt: skip
 
 
 # --- the evaluation -------------------------------------------------------------------------------------------
@@ -886,6 +1000,7 @@ class Evaluation:
     warnings: list[Disclosure] = field(default_factory=list)
     exposure: dict[str, Any] = field(default_factory=dict)
     net_leg: NetLeg | None = None
+    comparisons: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def degraded(self) -> bool:
@@ -903,6 +1018,7 @@ class Evaluation:
             "decision": self.decision, "disclosures": notes(self.disclosures), "warnings": notes(self.warnings),
             "degraded": self.degraded, "exposure": self.exposure,
             "net_leg": None if self.net_leg is None else self.net_leg.to_dict(),
+            "comparisons": self.comparisons,
         })  # fmt: skip
 
 
@@ -1294,6 +1410,9 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
     risk = None
     if bench is not None:
         risk = json_safe(benchmark_risk(real, bench))
+        low = _low_beta(risk)
+        if low is not None:
+            disclosures.append(low)
     # 3. baselines
     names = [b if isinstance(b, str) else "encoder_free" for b in sheet.evaluation.baselines]
     if bench is not None:
@@ -1334,7 +1453,8 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         phase("nulls", 0, total)
         disclosures.extend(_fresh_checkpoint(out, sheet, real, kind))
         main = _run_leg(sheet, catalog, real, out, disclosures, kind=kind, draws=draws, workers=workers,
-                        lock_held=lock_held, progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None)  # fmt: skip
+                        lock_held=lock_held, progress=(lambda d, t: phase("nulls", d, t)) if kind == "relabel" else None,
+                        exposure_sd=exposure["sd_decision"])  # fmt: skip
         phase("nulls", total, total)
         if _reads_text(sheet):
             rt_draws = ns.random_text_draws if ns.random_text_draws is not None else ns.draws
@@ -1352,8 +1472,13 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
     nulls = NullsBlock(main, text)
     # 5. the net leg of a long-biased book (the matched reference instead of the plain one)
-    nl = net_leg(sheet, catalog, real, benchmark=bench, n_trials=trials.n if trials is not None else 1)
+    # one matched equal-weight book for the net leg and the comparison beside it (none when held at cash)
+    nu = net_leg_exposure(sheet, real)
+    matched = None if _matched_at_cash(sheet, nu) else equal_weight_run(sheet, catalog, real, nu)
+    nl = net_leg(sheet, catalog, real, benchmark=bench, n_trials=trials.n if trials is not None else 1,
+                 ew_matched=matched)  # fmt: skip
     disclosures.extend(nl.disclosures)
+    compared = comparisons(sheet, real, benchmark=bench, exposure=nu, ew_matched=matched)
     if nl.judged is not None and sheet.hypothesis is not None:
         mde[sheet.hypothesis.quantity] = _mde(nl.judged, np.zeros(0), "sidak", None, float(nl.n_trials))
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
@@ -1363,5 +1488,16 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "
                                       "the rule is not attainable"))  # fmt: skip
     return Evaluation(
-        registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings, exposure, nl
+        registered,
+        risk,
+        search,
+        baselines,
+        nulls,
+        mde,
+        decision,
+        disclosures,
+        warnings,
+        exposure,
+        nl,
+        compared,
     )

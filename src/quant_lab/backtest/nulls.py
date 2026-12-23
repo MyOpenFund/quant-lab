@@ -85,6 +85,7 @@ from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
 __all__ = [
+    "NET_EXPOSURE_VARIES_SD",
     "NET_TURNOVER_RTOL",
     "NOMINAL_SESSIONS_PER_DECISION",
     "NULL_CHECKPOINT_SCHEMA",
@@ -193,6 +194,12 @@ def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
 
 _TAIL = {"greater": "positive", "less": "negative", "two_sided": "abs"}
 _TIMING_RULES = ("threshold", "score")
+
+NET_EXPOSURE_VARIES_SD = 0.1
+"""The book times the market when the standard deviation of its targets' net weights over the decisions
+(``evaluate.exposure_of``'s ``sd_decision``: holding-time weighted, a decision without a target counting as 0) is
+above this [OURS]: the relabelling then discloses ``timing_not_tested``. A caller that passes no ``exposure_sd``
+(a direct ``run_null``) falls back on the rule name (``threshold`` and ``score`` rules)."""
 
 
 # --- the relabelling ------------------------------------------------------------------------------------------
@@ -1397,6 +1404,24 @@ def _empirical(values: list[float], observed: float, tail: str) -> tuple[float, 
     return monte_carlo_p(np.asarray(values, dtype=float), observed, tail)
 
 
+def _timing_disclosure(sheet: StrategySheet, exposure_sd: float | None) -> Disclosure | None:
+    """``timing_not_tested`` for a relabelling: on the realised variation of the net exposure when the caller gives
+    it (``exposure_sd`` above ``NET_EXPOSURE_VARIES_SD``), else on the rule name (``threshold``, ``score``); a
+    non-finite ``exposure_sd`` reads as not given [OURS: the rule name then decides, as before]."""
+    tail = ("the relabelling null holds each date's scores fixed as a set, so it tests the cross-sectional "
+            "assignment, not the timing")  # fmt: skip
+    if exposure_sd is not None and math.isfinite(float(exposure_sd)):
+        sd = float(exposure_sd)
+        if sd <= NET_EXPOSURE_VARIES_SD:
+            return None
+        return Disclosure("timing_not_tested", f"the book's net exposure varies across decisions (standard deviation "
+                          f"{sd:.2g} of the targets' net weights, above {NET_EXPOSURE_VARIES_SD:g}): it also times "
+                          f"the market, and {tail}")  # fmt: skip
+    if sheet.portfolio.rule not in _TIMING_RULES:
+        return None
+    return Disclosure("timing_not_tested", f"the {sheet.portfolio.rule!r} rule also times the market: {tail}")
+
+
 def _run_null(
     sheet: StrategySheet,
     catalog,
@@ -1410,6 +1435,7 @@ def _run_null(
     out_dir: Path | None = None,
     shared_cache=None,
     caller_status: bool = False,
+    exposure_sd: float | None = None,
 ) -> NullReport:
     """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``).
 
@@ -1447,7 +1473,10 @@ def _run_null(
     disclosure ``null_identity``): the model does not read the text through the input services. ``shared_cache`` is a test hook: the
     random-text draws use that cache (serial only). The relabelling of one entity, or where every decision has
     fewer than ``RELABEL_MIN_SCORED`` scored names, is the identity: ``status="refused"``, disclosure
-    ``null_identity``, as the random text's. Refused: ``[random_text_no_source]`` (a text model
+    ``null_identity``, as the random text's. A relabelling of a book that times the market discloses
+    ``timing_not_tested``: ``exposure_sd`` (the standard deviation of the targets' net weights, ``evaluate`` passes
+    ``exposure_of(...)["sd_decision"]``) above ``NET_EXPOSURE_VARIES_SD``, or, without it, a ``threshold`` or
+    ``score`` rule. Refused: ``[random_text_no_source]`` (a text model
     naming no ``text_source`` or ``vector_source``), ``[not_yet_supported]`` (another
     kind), ``[bad_option]`` (a run of another sheet, a cut run, ``workers`` below 1, ``draws`` below 1 for the
     relabelling and the random text, ``draws`` given for the time shift, a shared cache with ``workers > 1`` or
@@ -1524,10 +1553,9 @@ def _run_null(
     observed = _stat(sheet, _gross_view(real), bench)[0] if strategy else registered_t
     observed_net = registered_t if strategy else None
     real_turnover = _turnover(real) if strategy else None
-    if kind == "relabel" and sheet.portfolio.rule in _TIMING_RULES:
-        disclosures.append(Disclosure("timing_not_tested", f"the {sheet.portfolio.rule!r} rule also times the "
-                                      "market: the relabelling null holds each date's scores fixed as a set, so "
-                                      "it tests the cross-sectional assignment, not the timing"))  # fmt: skip
+    timing = _timing_disclosure(sheet, exposure_sd) if kind == "relabel" else None
+    if timing is not None:
+        disclosures.append(timing)
     degenerate = sum(1 for n in sizes if n < RELABEL_MIN_SCORED) if kind == "relabel" else 0
     if degenerate:
         disclosures.append(Disclosure("relabel_identity_decisions", f"{degenerate} decision(s) with fewer than "
@@ -1760,23 +1788,25 @@ def run_null(
     out_dir: Path | None = None,
     shared_cache=None,
     lock_held: bool = False,
+    exposure_sd: float | None = None,
 ) -> NullReport:
     with one_blas_thread():  # a serial draw is compared with the real run, which holds one BLAS thread too
         return _locked_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
                             checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
-                            lock_held=lock_held)  # fmt: skip
+                            lock_held=lock_held, exposure_sd=exposure_sd)  # fmt: skip
 
 
 def _locked_null(sheet, catalog, real, *, kind, draws, workers, progress, checkpoint, out_dir, shared_cache,
-                 lock_held) -> NullReport:  # fmt: skip
+                 lock_held, exposure_sd=None) -> NullReport:  # fmt: skip
     if out_dir is None or lock_held:
         return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
                          checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
-                         caller_status=lock_held)  # fmt: skip
+                         caller_status=lock_held, exposure_sd=exposure_sd)  # fmt: skip
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     with run_lock(out_dir):
         return _run_null(sheet, catalog, real, kind=kind, draws=draws, workers=workers, progress=progress,
-                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache)  # fmt: skip
+                         checkpoint=checkpoint, out_dir=out_dir, shared_cache=shared_cache,
+                         exposure_sd=exposure_sd)  # fmt: skip
 
 
 run_null.__doc__ = (
