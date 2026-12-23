@@ -70,6 +70,13 @@ the output is deterministic.
   parameters included), at `signal.model.name`, `.version` or `.params`.
 - A `text_source` or `measure_params.vector_source` the model reads but the sheet does not declare
   (`unknown_source`).
+- What the run builds before its first decision, refused as the run would refuse it (`validate.BUILD_PATHS`): an
+  unknown calendar (`unknown_calendar` at `schedule.calendar`; the data checks and the questions are then
+  skipped, `catalog_not_checked`), the decision schedule (`decision_after_as_of` at `period.as_of`,
+  `no_decisions`), and the executor (`unknown_executor` at `execution.executor`). With a catalog whose declared
+  series all exist, the run's input checks (`InstrumentBook.check_inputs`: `not_a_session`, `bad_price`,
+  `observed_after_known`, ... at `instruments`) and its universe rule (`UniverseRule.from_sheet`, at `universe`)
+  on the data known at `period.as_of`.
 - With a catalog (given, or built from the sources against `base_dir`, by default the sheet's folder): a
   source the catalog lacks (`unknown_source`), a class, rate or members series it lacks (`unknown_series`),
   and an entity of `instruments.<class>.entities`, `universe.static.entities` or `cash.rate.entity` with no row

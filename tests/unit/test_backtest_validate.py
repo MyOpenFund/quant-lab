@@ -807,3 +807,31 @@ def test_question_order_is_fixed():  # static 5 names, threshold rule, nothing d
     ids_ = qids(validate_sheet(static_raw(5)))
     assert {"family", "nulls", "timing"} <= set(ids_) and ids_ == sorted(ids_, key=list(QUESTIONS).index)
     assert list(QUESTIONS)[-3:] == ["family", "nulls", "timing"]
+
+
+# --- validate builds what the run builds first ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("over", "path", "code"),
+    [
+        ({"period": {"start": "2020-01-02", "end": "2020-12-31", "as_of": "2020-06-01T00:00:00Z"}},
+         "period.as_of", "decision_after_as_of"),
+        ({"schedule": {"weekly": "tue", "calendar": "XXXX"}}, "schedule.calendar", "unknown_calendar"),
+        ({"execution": {"executor": "foo"}}, "execution.executor", "unknown_executor"),
+    ],
+)  # fmt: skip
+def test_validate_reports_what_the_run_refuses_before_it_starts(over, path, code):
+    v = validate_sheet(sheet_dict(**over))
+    assert not v.ok and (path, code) in {(p.path, p.code) for p in v.errors}
+
+
+def test_validate_runs_the_input_checks_on_the_catalog():
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.price("A", date(2024, 3, 2), 100.0)  # a Saturday
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert ("instruments", "not_a_session") in {(p.path, p.code) for p in v.errors}
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.price("B", date(2024, 3, 6), 0.0)  # a Wednesday, between the weekly prints
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert ("instruments", "bad_price") in {(p.path, p.code) for p in v.errors}

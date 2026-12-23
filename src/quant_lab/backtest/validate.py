@@ -2,7 +2,9 @@
 
 - **Errors** are what stops a run: every sheet problem (later-version features, schema, cross checks) in one
   list, the signal model that cannot be built (``unknown_model``, ``model_version_mismatch``,
-  ``bad_model_params``), a text source the model names but the sheet does not declare, and, with a catalog,
+  ``bad_model_params``), a text source the model names but the sheet does not declare, what the run builds first
+  (the calendar, the decision schedule, the executor: ``BUILD_PATHS``), and, with a catalog, the run's input
+  checks, its universe rule and the
   series and entities the sheet names but the data lacks (``unknown_series``, ``unknown_entity``). With
   ``confirmatory`` it adds what a confirmatory run will require: a hypothesis, a cash rate for
   ``excess_return`` and ``alpha``, ``MIN_CONFIRMATORY_NULL_DRAWS`` null draws, the required baselines, the
@@ -630,6 +632,72 @@ def _confirmatory_errors(s: StrategySheet, reads_text: bool | None) -> list[Shee
     return out
 
 
+# --- what the run builds first --------------------------------------------------------------------------------
+
+BUILD_PATHS = {
+    "unknown_calendar": "schedule.calendar",
+    "decision_after_as_of": "period.as_of",
+    "no_decisions": "period",
+    "unknown_executor": "execution.executor",
+}
+"""Where a refusal of the run's first steps lands (``schedule``, else, for a refusal of the input checks or the
+universe rule on the catalog, ``instruments`` and ``universe``)."""
+
+
+def _build_errors(s: StrategySheet) -> list[SheetProblem]:
+    """What ``run_backtest`` builds before its first decision without data: the calendar, the decision schedule
+    and the executor; each refusal is an error at its sheet path (``BUILD_PATHS``)."""
+    from quant_lab.backtest.execution import get_executor
+    from quant_lab.backtest.instruments import InstrumentBook
+    from quant_lab.backtest.schedule import decision_schedule
+    from quant_lab.pit.availability import AvailabilityRule
+
+    out = []
+
+    def check(fn, default_path: str) -> bool:
+        try:
+            fn()
+        except QuantLabError as e:
+            out.append(_p(BUILD_PATHS.get(e.code, default_path), e.code, e.message))
+            return False
+        return True
+
+    if not check(lambda: TradingCalendar(s.schedule.calendar), "schedule.calendar"):
+        return out  # the schedule and the executor need the calendar
+    check(lambda: decision_schedule(s), "schedule")
+    av = s.execution.availability
+    hh, mm = (int(x) for x in av.cutoff_local.split(":"))
+    check(
+        lambda: get_executor(
+            s.execution.executor,
+            AvailabilityRule(s.schedule.calendar, time(hh, mm), av.lag_sessions),
+            InstrumentBook.from_sheet(s),
+        ),
+        "execution.executor",
+    )
+    return out
+
+
+def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
+    """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.check_inputs``,
+    ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or ``universe``."""
+    from quant_lab.backtest.instruments import InstrumentBook
+    from quant_lab.backtest.universe import UniverseRule
+    from quant_lab.pit.view import PointInTimeView
+
+    root = PointInTimeView(catalog, s.period.as_of)
+    book = InstrumentBook.from_sheet(s)
+    try:
+        book.check_inputs(root)
+    except QuantLabError as e:
+        return [_p("instruments", e.code, e.message)]
+    try:
+        UniverseRule.from_sheet(s, book, root)
+    except QuantLabError as e:
+        return [_p("universe", e.code, e.message)]
+    return []
+
+
 # --- catalog checks -----------------------------------------------------------------------------------------
 
 
@@ -1244,6 +1312,13 @@ def validate_sheet(
     warnings += _exposure_warnings(sheet)
     if confirmatory:
         errors += _confirmatory_errors(sheet, reads_text)
+    built = _build_errors(sheet)
+    errors += built
+    if any(p.code == "unknown_calendar" for p in built):  # the data checks and questions read the calendar
+        warnings.append(
+            _p("sources", "catalog_not_checked", "the calendar is unknown: the data was not checked")
+        )
+        return _done(errors, warnings, [], False, confirmatory)
 
     checked = False
     benchmark_q = None
@@ -1274,6 +1349,8 @@ def validate_sheet(
             data = _Data(catalog, sheet.period.as_of)
             found, printed = _series_problems(sheet, data)
             errors += found
+            if not found:  # the run's own checks, on data whose series exist
+                errors += _input_errors(sheet, catalog)
             absent = _benchmark_absent(sheet, printed)
             if absent is not None:
                 path, b, candidates = absent
