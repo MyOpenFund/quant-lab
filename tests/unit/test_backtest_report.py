@@ -509,3 +509,107 @@ def test_the_report_names_are_public():
 
     for name in ("render_backtest_report", "write_backtest_report", "backtest_report_name"):
         assert name in qr.__all__ and callable(getattr(qr, name))
+
+
+# --- review fixes: bindings, initial equity, continue mode ---------------------------------------------------
+
+
+def _rebind_equity(d: Path) -> None:
+    sha = hashlib.sha256((d / "equity.parquet").read_bytes()).hexdigest()
+    _edit_result(d, lambda r: r["curves"].update(equity_sha256=sha))
+
+
+def _lines_edit(fn):
+    return lambda lines: fn([json.loads(x) for x in lines])
+
+
+@pytest.mark.parametrize(
+    ("breakage", "reason"),
+    [
+        (lambda lines: lines[-1:], "journal_unbound"),  # the last line alone: its hash binds, the count does not
+        (_lines_edit(lambda recs: [json.dumps({**r, "prev_hash": "0" * 64}) if i == 5 else json.dumps(r)
+                                   for i, r in enumerate(recs)]), "journal_unbound"),
+        (_lines_edit(lambda recs: [json.dumps({**r, "trades": []}) if i < len(recs) - 1 else json.dumps(r)
+                                   for i, r in enumerate(recs)]), "journal_costs_differ"),
+    ],
+)  # fmt: skip
+def test_the_journal_binding_follows_the_chain_and_the_costs(costly, tmp_path, breakage, reason):
+    d = _copy(costly[0], tmp_path)
+    _rewrite_journal(d, breakage)
+    rd = rb._load_run_dir(d)
+    assert rd.costs is None and rd.missing["gross_curve"] == reason
+
+
+def test_a_cost_that_is_not_a_number_drops_the_gross_curve(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+
+    def bad(recs):
+        recs[0]["trades"][0]["cost"] = "0.5"
+        return [json.dumps(r) for r in recs]
+
+    _rewrite_journal(d, _lines_edit(bad))
+    assert rb._load_run_dir(d).missing["gross_curve"].startswith("unreadable journal")
+
+
+def test_a_deeply_nested_result_is_bad_result(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    (d / "result.json").write_text("[" * 100000 + "]" * 100000)
+    with pytest.raises(QuantLabError) as e:
+        rb._load_run_dir(d)
+    assert e.value.code == "bad_result"
+
+
+def test_a_non_numeric_equity_column_drops_the_curves(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    eq = pd.read_parquet(d / "equity.parquet")
+    eq["cash_return"] = eq["cash_return"].astype(str)
+    eq.loc[2, "cash_return"] = "x"
+    eq.to_parquet(d / "equity.parquet")
+    _rebind_equity(d)
+    rd = rb._load_run_dir(d)
+    assert rd.equity is None and rd.missing["equity"] == "columns"
+
+
+def test_an_unbound_equity_is_drawn_and_said(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    _edit_result(d, lambda r: r["curves"].update(equity_sha256=None))
+    rd = rb._load_run_dir(d)
+    assert rd.equity is not None and "equity_binding" in rd.missing and rb._curves(rd) is not None
+
+
+def test_the_initial_equity_is_divided_back_from_the_first_row(costly, tmp_path):
+    d = _copy(costly[0], tmp_path)
+    eq = pd.read_parquet(d / "equity.parquet")
+    eq.loc[0, "attribution_return"] = 0.01
+    eq.loc[0, "attribution"] = 2.02
+    eq.loc[0, "cash_return"] = 0.001
+    eq.to_parquet(d / "equity.parquet")
+    _rebind_equity(d)
+    rd = rb._load_run_dir(d)
+    assert rd.initial_source == "row0" and rd.initial_equity == pytest.approx(2.0, rel=1e-14)
+    assert rb._curves(rd).cash[0] == pytest.approx(2.0 * 1.001, rel=1e-14)
+
+
+def test_a_run_from_another_initial_equity(tmp_path):
+    w, s = _costly_world()
+    s = w.sheet(portfolio={"quantile": {"n": 3, "long": "top", "short": "bottom"}},
+                signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 20, "skip": 0}}},
+                cash={"financing_spread_bp": 0.0, "initial_equity": 2.5})  # fmt: skip
+    out = tmp_path / "run"
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False, out_dir=out))
+    rd = rb._load_run_dir(out)
+    c = rb._curves(rd)
+    assert rd.initial_equity == pytest.approx(2.5, rel=1e-12) and rd.missing == {}
+    np.testing.assert_allclose(
+        c.cash, 2.5 * np.cumprod(1.0 + res.equity["cash_return"].to_numpy()), rtol=1e-12
+    )
+    prev = np.concatenate([[2.5], c.gross[:-1]])
+    np.testing.assert_allclose(c.gross / prev - 1.0, gross_returns(res), rtol=1e-10, atol=1e-13)
+
+
+def test_continue_mode_gross_matches_the_engine_up_to_the_bankruptcy(crash_continue):
+    d, res = crash_continue
+    c = rb._curves(rb._load_run_dir(d))
+    g = gross_returns(res)[:31]
+    prev = np.concatenate([[1.0], c.gross[:30]])
+    np.testing.assert_allclose(c.gross[:31] / prev - 1.0, g, rtol=1e-10, atol=1e-13)

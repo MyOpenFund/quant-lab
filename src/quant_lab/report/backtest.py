@@ -39,6 +39,9 @@ INITIAL_EQUITY_SOURCES = ("row0", "sheet")
 # [OURS] A non-finite return (NaN off an equity of exactly zero, or inf) carries the curve flat (D5); the count
 # is stated under the chart.
 CARRY_NONFINITE = True
+# [OURS] The first row gives the initial equity only when its growth ``1 + r0`` is above this: a first session
+# that lost (almost) everything cannot be divided back to the equity it started from.
+ROW0_MIN_GROWTH = 1e-6
 
 _MISSING = object()
 
@@ -83,7 +86,7 @@ def _load_result(d: Path) -> tuple[dict, str]:
     try:
         raw = p.read_bytes()
         result = json.loads(raw)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         raise QuantLabError("bad_result", f"{d.name}/{RESULT_FILE} cannot be read: {type(e).__name__}") from e
     if not isinstance(result, dict) or result.get("schema") != RESULT_SCHEMA:
         got = result.get("schema") if isinstance(result, dict) else type(result).__name__
@@ -100,11 +103,17 @@ def _load_equity(d: Path, result: dict, missing: dict[str, str]):
     if not p.is_file():
         missing["equity"] = f"no {EQUITY_FILE}"
         return None
-    raw = p.read_bytes()
+    try:
+        raw = p.read_bytes()
+    except OSError as e:
+        missing["equity"] = f"unreadable: {type(e).__name__}"
+        return None
     bound = _get(result, "curves.equity_sha256")
     if isinstance(bound, str) and hashlib.sha256(raw).hexdigest() != bound:
         missing["equity"] = "equity_unbound"
         return None
+    if not isinstance(bound, str):  # drawn, but said: nothing binds the file to this result
+        missing["equity_binding"] = "the result names no equity sha256: the curves are not bound to it"
     try:
         eq = pd.read_parquet(p)
     except Exception as e:  # noqa: BLE001 - an unreadable file drops the curves, not the report
@@ -113,17 +122,28 @@ def _load_equity(d: Path, result: dict, missing: dict[str, str]):
     if not all(c in eq.columns for c in EQUITY_COLUMNS):
         missing["equity"] = "columns"
         return None
-    return eq.reset_index(drop=True)
+    eq = eq.reset_index(drop=True)
+    try:
+        for c in EQUITY_COLUMNS[1:]:
+            eq[c] = pd.to_numeric(eq[c], errors="raise").astype(float)
+    except (ValueError, TypeError):
+        missing["equity"] = "columns"
+        return None
+    return eq
 
 
 def _iso(x: Any) -> str:
+    """A session as its ISO date (``YYYY-MM-DD``): a ``datetime.date``, a timestamp read back as
+    ``datetime64`` or a string all give the journal's key."""
     iso = getattr(x, "isoformat", None)
-    return iso() if callable(iso) else str(x)
+    return (iso() if callable(iso) else str(x))[:10]
 
 
 def _load_costs(d: Path, result: dict, sessions: list[str], missing: dict[str, str]):
     """The booked trading costs per equity row, streamed from the journal (only ``trades[].session``,
-    ``trades[].cost`` and ``hash`` are kept), bound by the result's ``journal.last_hash``."""
+    ``trades[].cost``, ``hash`` and ``prev_hash`` are kept), bound by the result's ``journal.last_hash`` and
+    ``journal.lines``, each line's ``prev_hash`` the previous line's ``hash`` (the chain is followed, not
+    recomputed: an edit inside a line that keeps its hash is not seen; ``backtest journal check`` recomputes it)."""
     p = d / JOURNAL_FILE
     if not p.is_file():
         missing["gross_curve"] = f"no {JOURNAL_FILE}"
@@ -132,26 +152,31 @@ def _load_costs(d: Path, result: dict, sessions: list[str], missing: dict[str, s
     n = len(sessions)
     costs = np.zeros(n)
     orphans = 0
-    last = None
+    last, lines, broken = None, 0, False
     try:
         with p.open(encoding="utf-8") as fh:
             for line in fh:
                 if not line.strip():
                     continue
                 rec = json.loads(line)
+                if lines and rec.get("prev_hash") != last:
+                    broken = True
                 last = rec.get("hash")
+                lines += 1
                 for tr in rec.get("trades") or ():
-                    c = float(tr["cost"])
+                    c = _num(tr["cost"])
+                    if c is None:
+                        raise ValueError("a trade cost that is not a finite number")
                     i = pos.get(str(tr["session"]))
                     if i is None:
                         orphans += 1
                         i = n - 1
                     costs[i] += c
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError) as e:
         missing["gross_curve"] = f"unreadable journal: {type(e).__name__}"
         return None, 0
     bound = _get(result, "journal.last_hash")
-    if last is None or last != bound:
+    if last is None or last != bound or broken or lines != _get(result, "journal.lines"):
         missing["gross_curve"] = "journal_unbound"
         return None, 0
     return costs, orphans
@@ -160,7 +185,7 @@ def _load_costs(d: Path, result: dict, sessions: list[str], missing: dict[str, s
 def _initial_equity(d: Path, eq, missing: dict[str, str]) -> tuple[float | None, str | None]:
     a0 = _num(float(eq["attribution"].iloc[0])) if len(eq) else None
     r0 = _num(float(eq["attribution_return"].iloc[0])) if len(eq) else None
-    if a0 is not None and r0 is not None and 1.0 + r0 != 0.0:
+    if a0 is not None and r0 is not None and 1.0 + r0 > ROW0_MIN_GROWTH:
         e0 = a0 / (1.0 + r0)
         if math.isfinite(e0) and e0 > 0:
             return e0, "row0"
@@ -175,6 +200,23 @@ def _initial_equity(d: Path, eq, missing: dict[str, str]) -> tuple[float | None,
         return e0, "sheet"
     missing["initial_equity"] = "neither the first equity row nor sheet.yaml gives it"
     return None, None
+
+
+# [OURS] Relative tolerance of the journal's summed trade costs against the result's ``metrics.costs`` times the
+# initial equity (a cross-check of the journal against a stored field; skipped for a bankrupt run, whose cash legs
+# stop at the bankruptcy interval).
+COSTS_RTOL = 1e-9
+
+
+def _cross_check_costs(result: dict, costs, e0, missing: dict[str, str]):
+    stored = _num(_get(result, "metrics.costs"))
+    if costs is None or e0 is None or stored is None or _get(result, "decision.bankrupt") is not None:
+        return costs
+    total, want = float(costs.sum()), stored * e0
+    if abs(total - want) > COSTS_RTOL * max(abs(want), 1e-12):
+        missing["gross_curve"] = "journal_costs_differ"  # the journal's trade costs are not the run's
+        return None
+    return costs
 
 
 def _load_run_dir(run_dir: str | Path) -> _RunDir:
@@ -193,6 +235,7 @@ def _load_run_dir(run_dir: str | Path) -> _RunDir:
     if eq is not None and len(eq):
         costs, orphans = _load_costs(d, result, sessions, missing)
         e0, src = _initial_equity(d, eq, missing)
+        costs = _cross_check_costs(result, costs, e0, missing)
     elif eq is not None:
         missing["equity"] = "no rows"
         eq = None
@@ -229,7 +272,7 @@ def _curves(rd: _RunDir) -> _Curves | None:
         return None
     eq, e0 = rd.equity, rd.initial_equity
     net = eq["attribution"].to_numpy(dtype=float)
-    cash, _ = _compound(e0, eq["cash_return"].to_numpy(dtype=float))
+    cash, cash_nonfinite = _compound(e0, eq["cash_return"].to_numpy(dtype=float))
     session = _get(rd.result, "decision.bankrupt.session")
     mode = _get(rd.result, "decision.bankrupt.mode")
     b = rd.sessions.index(session) if isinstance(session, str) and session in rd.sessions else None
@@ -258,10 +301,10 @@ def _curves(rd: _RunDir) -> _Curves | None:
             )
         if nonfinite:
             notes.append(f"{nonfinite} session(s) with a non-finite gross return carried flat")
-        if rd.orphan_trades:
-            notes.append(
-                f"{rd.orphan_trades} trade(s) on a session without an equity row booked on the last row"
-            )
+    if cash_nonfinite:
+        notes.append(f"{cash_nonfinite} session(s) with a non-finite cash return carried flat")
+    if rd.costs is not None and rd.orphan_trades:
+        notes.append(f"{rd.orphan_trades} trade(s) on a session without an equity row booked on the last row")
     return _Curves(list(rd.sessions), net, gross, cash, e0, b, mode if b is not None else None, ends,
                    nonfinite, rd.orphan_trades, notes)  # fmt: skip
 

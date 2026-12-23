@@ -1466,9 +1466,13 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
 
 - **What it reads.** `status.json` through `jobs.require_completed` (`[run_not_completed]`, `[bad_status]`; a
   directory without a status is read), `result.json` (`[bad_result]` unless `quant-lab/backtest-result/v1`),
-  `equity.parquet` (bound by `curves.equity_sha256`: a mismatch or a missing file drops the curves, not the
-  report), `journal.jsonl` (streamed for the trades' sessions and costs, bound by `journal.last_hash`: a
-  mismatch, a cut line or a missing file drops the gross curve only) and `sheet.yaml` (the initial equity's second
+  `equity.parquet` (bound by `curves.equity_sha256`: a mismatch, a missing file or a non-numeric column drops
+  the curves, not the report; a result without the hash draws them and says so, `equity_binding`),
+  `journal.jsonl` (streamed for the trades' sessions and costs; bound by `journal.last_hash` and
+  `journal.lines`, each line's `prev_hash` the previous line's `hash`, and, for a run that did not go bankrupt,
+  its summed trade costs equal to `metrics.costs` times the initial equity within `COSTS_RTOL` [OURS]: any
+  mismatch, a cut line, a cost that is not a finite number or a missing file drops the gross curve only. The chain
+  is followed, not recomputed: `backtest journal check` recomputes it) and `sheet.yaml` (the initial equity's second
   source). Every result field is read defensively: a field missing, `None` or of another type prints `n/a` or "not
   reported by this run", and its section's code joins `missing`.
 - **Curves.** On the equity rows: **net**, the attribution curve; **gross**, the net path with each session's
@@ -1478,7 +1482,8 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
   `on_bankrupt: stop` the gross return is 0 after the bankruptcy row, so with costs on that session the gross line
   stays just above zero; under `continue` it ends at the bankruptcy row (returns off a negative equity do not
   compound). **Cash**, the initial equity grown by `cash_return`. The initial equity is the first row's
-  `attribution / (1 + attribution_return)` (exact), else `sheet.yaml`'s `cash.initial_equity`, else no curves
+  `attribution / (1 + attribution_return)` (exact; only when `1 + attribution_return` is above `ROW0_MIN_GROWTH`
+  [OURS]), else `sheet.yaml`'s `cash.initial_equity`, else no curves
   (`INITIAL_EQUITY_SOURCES` [OURS]); a non-finite return carries a curve flat (`CARRY_NONFINITE` [OURS], counted).
   The benchmark and the matched equal-weight book have no curve in the run directory: they appear in the side by
   side tables only.
@@ -1912,6 +1917,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | a run directory whose status is not `completed` | `[run_not_completed]` in `check_journal` and `journal check`; no status file is accepted | `jobs.require_completed` | [OURS] |
 | unexpected exception in `backtest run` | `[run_failed] <type>: <message>`, paths scrubbed, exit 1 | `cli` | [OURS] |
 | report: initial equity | the first equity row, else `sheet.yaml`, else no curves | `report.backtest.INITIAL_EQUITY_SOURCES` | [OURS] |
+| report: first-row initial equity | used when the first row's growth is above `1e-6` | `report.backtest.ROW0_MIN_GROWTH` | [OURS] |
+| report: journal costs cross-check | the journal's trade costs equal `metrics.costs` times the initial equity within a relative `1e-9` (not for a bankrupt run) | `report.backtest.COSTS_RTOL` | [OURS] |
 | report: non-finite return | carries the curve flat, counted under the chart | `report.backtest.CARRY_NONFINITE` | [OURS] |
 | report: number formats | 4 significant digits; percentages with 2 decimals | `report.backtest.SIG_DIGITS`, `PCT_DECIMALS` | [OURS] |
 | report: file names | `backtest-report-<run id[:12]>.<md\|html>` in the run directory | `report.backtest.RUN_ID_CHARS` | [OURS] |
