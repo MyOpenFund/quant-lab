@@ -133,12 +133,16 @@ of each valid date, for `cash.rate.entity`, else the series' first entity, as th
   "check cash.rate.units and the series".
 
 `Validation.checked["cash_rate"]` (in the JSON, `checked.cash_rate`) always states the period's mean annual cash
-rate: each calendar day from `period.start` to `period.end` earns the latest rate dated on or before it, and the
-mean is over the days with a rate ("cash earns 1.50 % a year on average over the period (2015-01-01 to
-2019-12-31)"; days before the first rate are counted apart: cash earns nothing then). Without a declared rate
-it says "no cash rate declared: cash earns nothing"; without the data, "not read". `explain` states the same
-sentence when given the data (`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`), else "not
-read".
+rate as the run accrues it (`validate.cash_accrual`): at each session close from `period.start` to `period.end`
+the rate known at that close (the engine's reader, so a rate published late counts from its publication, and
+without `cash.rate.entity` the first entity visible then) earns over the calendar days since the previous close
+(none at the first close); the mean is over the days accrued at a known rate ("cash earns 1.50 % a year on
+average over the period (2015-01-01 to 2019-12-31)"), and the days accrued with no known rate are counted apart
+(cash earns nothing on them). Without a declared rate it says "no cash rate declared: cash earns nothing";
+without the data, "not read"; with a `cash.rate` error, "not read (cash.rate has errors)". The warnings read
+every entity of the series when the sheet names none. `explain` states the same sentence when given the data
+(`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`; data that cannot be read is said, with its
+error code), else "not read".
 
 **Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
 `hypothesis`, `costs` (a traded class leaves `cost_bp` undeclared, or a book with a short leg leaves
@@ -160,7 +164,9 @@ placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
   with the data, none of the entities its main series prints at `period.as_of` (within its `entities`) is a
   universe name (a static list, or a members entity with a row above 0 dated on or before `period.end`). So an
   index class that only a benchmark reads does not keep the question open; without the data an unrestricted
-  class counts as traded, and the question's `why` says so when the sheet has several classes.
+  class counts as traded, and the question's `why` says so when the sheet has several classes. A class whose
+  series cannot be read counts as traded, an empty members table tells nothing of reach, and when no class is
+  reachable every class counts as traded (the universe matches no class).
 - `family`: the sheet id first ("count only the variants of this idea; keep this name across every variant of
   it"), a project name, and `"*"` (`sheet.FAMILY_WHOLE_LEDGER`, the whole ledger); the default is the sheet id
   (`search.FAMILY_DEFAULT = "id"`; `"*"` under `"ledger"`), disclosed `family_defaulted` by the run.
@@ -2050,7 +2056,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | break-even cost | `1e4 mean(g) / mean(v)` bp of the traded value; `mean(g) / mean(k)` of the declared costs; a non-positive gross mean reported as computed | `costs.cost_sensitivity` | spec |
 | decimal cash rate above one | under `cash.rate.units: decimal`, a rate whose absolute value is above 1.0 on the series known at `period.as_of` warns `decimal_rate_above_one` ("did you mean units: percent?") | `validate.DECIMAL_RATE_WARN_ABOVE` | spec |
 | high cash rate | a rate above 0.15 a year (15 %), read in the declared units, anywhere on the series known at `period.as_of` warns `cash_rate_high` | `validate.CASH_RATE_WARN_ABOVE` | [OURS] |
-| traded class | a class no universe name can reach (its `entities` disjoint from a static list or, with the data, none of its printed entities a universe name) does not keep the costs question open; without the data an unrestricted class counts as traded | `validate.traded_classes` | the strictness rule; the reach rule [OURS] |
+| traded class | a class no universe name can reach (its `entities` disjoint from a static list or, with the data, none of its printed entities a universe name) does not keep the costs question open; without the data an unrestricted class counts as traded | `validate.traded_classes` | spec; the reach rule and "none reachable counts all" [OURS] |
 | cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless: `no_costs` warned for the trading cost; free borrowing is not warned) | `validate.COST_TIERS` | [OURS] |
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series whose sd is at most 1e-9 times the strategy's returns' (rounding: a rule holding every name): t 0, p 1, no MDE, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference`, `evaluate.NET_LEG_IDENTICAL_TOL` | [OURS] |

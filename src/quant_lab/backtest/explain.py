@@ -556,13 +556,14 @@ def _cash_mean_sentence(s: StrategySheet, catalog) -> str | None:
         return None
     if catalog is None:
         return CASH_MEAN_NOT_READ
-    from quant_lab.backtest.validate import cash_rate_series, mean_cash_rate_text
+    from quant_lab.backtest.validate import mean_cash_rate_text
     from quant_lab.errors import QuantLabError
 
     try:
-        text = mean_cash_rate_text(s, cash_rate_series(s, catalog))
-    except QuantLabError as e:
-        return f"The period's mean cash rate is not read: the data cannot be read ([{e.code}])."
+        text = mean_cash_rate_text(s, catalog)
+    except Exception as e:  # noqa: BLE001 - data that cannot be read is said, never a crash
+        code = f"[{e.code}]" if isinstance(e, QuantLabError) else type(e).__name__
+        return f"The period's mean cash rate is not read: the data cannot be read ({code})."
     return text[0].upper() + text[1:] + "."
 
 

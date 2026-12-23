@@ -71,9 +71,11 @@ __all__ = [
     "PROPOSED_NULL_DRAWS",
     "QUESTIONS",
     "UNIVERSE_TURNOVER_MIN_YEARS",
+    "CashAccrual",
     "Option",
     "Question",
     "Validation",
+    "cash_accrual",
     "cash_rate_series",
     "mean_cash_rate_text",
     "traded_classes",
@@ -163,7 +165,7 @@ class Validation:
     questions: tuple[Question, ...]
     checked_catalog: bool
     confirmatory: bool = False
-    checked: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    checked: Mapping[str, str] = dataclasses.field(default_factory=dict, hash=False)
 
     @property
     def ok(self) -> bool:
@@ -963,44 +965,82 @@ def _turnover_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str
 
 CASH_RATE_NOT_READ = "the period's mean cash rate: not read (the data was not checked)"
 CASH_RATE_NONE = "no cash rate declared: cash earns nothing"
+CASH_RATE_HAS_ERRORS = "the period's mean cash rate: not read (cash.rate has errors)"
 
 
 def cash_rate_series(s: StrategySheet, catalog) -> pd.Series:
-    """The sheet's cash rate as known at ``period.as_of``, an annual decimal (``units`` applied): the latest
-    version of each valid date, for ``cash.rate.entity`` (else the series' first entity, as the run reads it),
-    indexed by valid date in order. Empty when the sheet declares no rate or the series holds no row for it."""
+    """The sheet's cash rate rows known at ``period.as_of``, annual decimals (``units`` applied): the latest version
+    of each valid date, for ``cash.rate.entity``, or for every entity of the series when the sheet names none (the
+    run reads the first entity visible at each close), indexed by valid date. Empty when the sheet declares no rate
+    or the series holds no row for it."""
     from quant_lab.pit.view import PointInTimeView
 
     r = s.cash.rate
     if r is None:
         return pd.Series(dtype=float)
     p = PointInTimeView(catalog, s.period.as_of).panel(r.source, r.series_id)
-    col = r.entity if r.entity is not None else (p.columns[0] if len(p.columns) else None)
-    if col is None or col not in p.columns:
-        return pd.Series(dtype=float)
-    v = p[col].dropna().astype(float)
+    cols = [r.entity] if r.entity is not None else list(p.columns)
+    parts = [p[c].dropna().astype(float) for c in cols if c in p.columns]
+    v = pd.concat(parts) if parts else pd.Series(dtype=float)
     return v / 100.0 if r.units == "percent" else v
 
 
-def mean_cash_rate_text(s: StrategySheet, rates: pd.Series) -> str:
-    """The period's mean annual cash rate in plain words: each calendar day from ``period.start`` to
-    ``period.end`` earns the latest rate dated on or before it (the run accrues actual/365 at the rate known
-    then); days before the first such rate earn nothing and are counted apart."""
+@dataclass(frozen=True)
+class CashAccrual:
+    """How the run accrues cash over the period: ``mean`` the annual rate (a decimal) averaged over the calendar
+    days accrued at a known rate (``None`` when none is), ``days`` those days, ``days_without`` the days accrued
+    with no known rate (cash earns nothing on them)."""
+
+    mean: float | None
+    days: int
+    days_without: int
+
+
+def cash_accrual(s: StrategySheet, catalog) -> CashAccrual:
+    """The run's own accrual: at each session close from ``period.start`` to ``period.end`` the rate known at that
+    close (the engine's reader: the series' latest value dated on or before the session, for ``cash.rate.entity``,
+    else the first entity visible then) earns over the calendar days since the previous close (none at the first
+    close), actual/365."""
+    from quant_lab.backtest.engine import _rate_reader
+    from quant_lab.pit.view import PointInTimeView
+
+    cal = TradingCalendar(s.schedule.calendar)
+    read = _rate_reader(s, PointInTimeView(catalog, s.period.as_of))
+    units = s.cash.rate.units if s.cash.rate is not None else "percent"
+    total = days = without = 0
+    prev = None
+    for session in cal.sessions_in_range(s.period.start, s.period.end):
+        n = (session - prev).days if prev is not None else 0
+        prev = session
+        if not n:
+            continue
+        r = read(cal.close_utc(session), session)
+        if r is None:  # the reader drops NaN values
+            without += n
+            continue
+        total += (r / 100.0 if units == "percent" else r) * n
+        days += n
+    return CashAccrual(total / days if days else None, days, without)
+
+
+def mean_cash_rate_text(s: StrategySheet, catalog) -> str:
+    """The period's mean annual cash rate in plain words (``cash_accrual``), with the days accrued without a known
+    rate counted apart."""
     start, end = s.period.start, s.period.end
-    days = pd.date_range(start, end, freq="D")
-    when = pd.to_datetime(pd.Index(rates.index)).to_numpy()
-    pos = when.searchsorted(days.to_numpy(), side="right") - 1
-    known = pos >= 0
-    if not known.any():
+    if s.cash.rate is None:
+        return CASH_RATE_NONE
+    a = cash_accrual(s, catalog)
+    if a.mean is None:
+        if not a.days_without:
+            return f"no cash accrues over the period ({start} to {end}): it holds one session or none"
         return f"no cash rate known over the period ({start} to {end}): cash earns nothing"
-    mean = float(rates.to_numpy()[pos[known]].mean())
-    n_known, n_missing = int(known.sum()), int((~known).sum())
-    text = f"cash earns {100.0 * mean:.2f} % a year on average over the period ({start} to {end}"
-    if not n_missing:
+    text = f"cash earns {100.0 * a.mean:.2f} % a year on average over the period ({start} to {end}"
+    if not a.days_without:
         return text + ")"
     return (
-        text + f"), over its {n_known} day(s) with a known rate; on its first {n_missing} day(s) no rate is "
-        "known and cash earns nothing"
+        text
+        + f"), over its {a.days} day(s) accrued at a known rate; on its other {a.days_without} day(s) no rate "
+        "is known and cash earns nothing"
     )
 
 
@@ -1086,7 +1126,7 @@ def _universe_names(s: StrategySheet, data: _Data) -> set[str] | None:
         return None
     df = data.frame(m.source, m.series_id)
     df = df[(df["value"] > 0) & (df["valid_date"] <= s.period.end)]
-    return set(df["entity"].astype(str))
+    return set(df["entity"].astype(str)) or None  # an empty members table tells nothing of reach
 
 
 def traded_classes(s: StrategySheet, reach=None) -> list[str]:
@@ -1094,7 +1134,8 @@ def traded_classes(s: StrategySheet, reach=None) -> list[str]:
     ``entities`` list is declared and disjoint from a static universe's list, or, with the data (``reach``:
     the entities each class's main series prints known at ``period.as_of``, within its ``entities``, and the
     universe's names), when none of its entities is a universe name. Without the data an unrestricted class
-    counts as traded, and so does a class whose series could not be read."""
+    counts as traded, and so does a class whose series could not be read; when no class is reachable, every class
+    counts as traded."""
     static = set(s.universe.static.entities) if s.universe.static is not None else None
     printed, names = reach if reach is not None else (None, None)
     out = []
@@ -1104,7 +1145,8 @@ def traded_classes(s: StrategySheet, reach=None) -> list[str]:
         if printed is not None and names is not None and n in printed and not printed[n] & names:
             continue
         out.append(n)
-    return out
+    # no class reachable is a universe that matches no class (its own refusal), not a book that trades nothing
+    return out or list(s.instruments)
 
 
 def _costs_question(s: StrategySheet, reach=None) -> Question | None:
@@ -1130,7 +1172,9 @@ def _costs_question(s: StrategySheet, reach=None) -> Question | None:
         who = (
             "No class declares cost_bp"
             if none_declared
-            else f"Class {', '.join(open_classes)} can be traded and declares no cost_bp"
+            else f"Class {open_classes[0]} can be traded and declares no cost_bp"
+            if len(open_classes) == 1
+            else f"Classes {', '.join(open_classes)} can be traded and declare no cost_bp"
         )
         why.append(
             f"{who}, so trades are booked free: returns are gross of costs and turnover is free, which flatters a "
@@ -1139,8 +1183,11 @@ def _costs_question(s: StrategySheet, reach=None) -> Question | None:
         guessed = [n for n in open_classes if s.instruments[n].entities is None]
         if reach is None and len(s.instruments) > 1 and guessed:
             why.append(
-                f"Class {', '.join(guessed)} lists no entities and the data was not read, so it counts as traded: "
-                "declare its entities (or validate with the data) when only a benchmark uses it."
+                f"Class {guessed[0]} lists no entities and the data was not read, so it counts as traded: declare "
+                "its entities (or validate with the data) when only a benchmark uses it."
+                if len(guessed) == 1
+                else f"Classes {', '.join(guessed)} list no entities and the data was not read, so they count as "
+                "traded: declare their entities (or validate with the data) when only a benchmark uses them."
             )
     if borrow_open:
         why.append(
@@ -1548,9 +1595,10 @@ def validate_sheet(
             warnings += _turnover_warnings(sheet, data, printed)
             reach = (printed, _universe_names(sheet, data))
             if sheet.cash.rate is not None and not any(p.path.startswith("cash.rate") for p in found):
-                rates = cash_rate_series(sheet, catalog)
-                warnings += _cash_rate_warnings(sheet, rates)
-                said["cash_rate"] = mean_cash_rate_text(sheet, rates)
+                warnings += _cash_rate_warnings(sheet, cash_rate_series(sheet, catalog))
+                said["cash_rate"] = mean_cash_rate_text(sheet, catalog)
+            elif sheet.cash.rate is not None:
+                said["cash_rate"] = CASH_RATE_HAS_ERRORS
             checked = True
         except Exception as e:  # noqa: BLE001 - a source that fails on read is a warning, never a crash
             unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))

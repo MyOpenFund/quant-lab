@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from datetime import date, timedelta
 
 import pytest
 
-from backtest_world import World, sheet_dict
+from backtest_world import World, close_at, sheet_dict
 from examples_util import materialise
 from quant_lab.backtest import Validation, load_sheet, parse_sheet, required_baselines, validate_sheet
 from quant_lab.backtest.validate import MIN_CONFIRMATORY_NULL_DRAWS, QUESTIONS
@@ -959,8 +960,6 @@ def rate_world(*rates, as_of_rows=()) -> World:
     for d, v in rates:
         w.rate(d, v)
     for d, v in as_of_rows:
-        from backtest_world import close_at
-
         w.rate(d, v, known=close_at(date(2031, 1, 2)))
     return w
 
@@ -1031,26 +1030,83 @@ def test_mean_cash_rate_printed():
     )
 
 
-def test_mean_cash_rate_weights_calendar_days():
-    # 1 % from 2 January, 3 % from 1 July 2024: 181 days at 1 %, 184 at 3 % over 2 January to 31 December
+def engine_mean_pct(d: dict, w: World) -> float:
+    """The run's own mean annual cash rate in percent: its cash returns over the calendar days it accrued."""
+    from quant_lab.backtest import parse_sheet, run_backtest
+
+    eq = run_backtest(parse_sheet(d), w.catalog()).equity
+    days = (eq["session"].iloc[-1] - eq["session"].iloc[0]).days
+    return 100.0 * float(eq["cash_return"].sum()) * 365.0 / days
+
+
+def test_mean_cash_rate_weights_the_days_each_close_accrues():
+    # 1 % from 2 January, 3 % from Monday 1 July 2024: the closes accrue 178 days at 1 % (2 January to Friday 28
+    # June), then 186 at 3 % (the weekend before 1 July included); none at the first close
     w = rate_world((date(2024, 1, 2), 1.0), (date(2024, 7, 1), 3.0))
-    got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
-    assert f"{(181 * 1.0 + 184 * 3.0) / 365:.2f} % a year" in got  # 2.01, not the 2.00 of the two prints
+    d = rate_sheet(w)
+    got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
+    assert f"{(178 * 1.0 + 186 * 3.0) / 364:.2f} % a year" in got  # 2.02: not the 2.01 of calendar dates
+    assert f"{engine_mean_pct(d, w):.2f} % a year" in got
+
+
+def test_mean_cash_rate_reads_the_rate_known_at_each_close():
+    # 3 % dated 1 July but published 1 October: the run earns 1 % until the 1 October close
+    w = rate_world((date(2024, 1, 2), 1.0))
+    w.rate(date(2024, 7, 1), 3.0, known=close_at(date(2024, 10, 1)))
+    d = rate_sheet(w)
+    got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
+    assert f"{(272 * 1.0 + 92 * 3.0) / 364:.2f} % a year" in got
+    assert f"{engine_mean_pct(d, w):.2f} % a year" in got
+
+
+def test_mean_cash_rate_without_an_entity_follows_the_run():
+    # no cash.rate.entity: the run reads the first entity visible at each close ("aaa" from 2 September)
+    w = rate_world((date(2024, 1, 2), 2.0))
+    w._add("rate", "aaa", date(2024, 9, 2), 40.0)
+    d = rate_sheet(w)
+    del d["cash"]["rate"]["entity"]
+    v = validate_sheet(d, catalog=w.catalog())
+    assert f"{engine_mean_pct(d, w):.2f} % a year" in v.checked["cash_rate"]
+    assert "cash_rate_high" in wcodes(v)  # the whole series: any entity the run may read
 
 
 def test_mean_cash_rate_starts_at_the_last_value_before_the_period():
     w = rate_world((date(2023, 6, 1), 4.0), (date(2024, 7, 1), 2.0))  # 4 % holds into the period
     got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
-    assert f"{(181 * 4.0 + 184 * 2.0) / 365:.2f} % a year" in got
+    assert f"{(178 * 4.0 + 186 * 2.0) / 364:.2f} % a year" in got
 
 
 def test_mean_cash_rate_says_the_days_without_a_rate():
     w = rate_world((date(2024, 7, 1), 2.0))  # nothing known before July: cash earns nothing then
     got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
-    assert "2.00 % a year" in got and "181 day(s)" in got and "earns nothing" in got
+    assert "2.00 % a year" in got and "186 day(s)" in got and "178 day(s)" in got and "earns nothing" in got
     w = rate_world((date(2025, 3, 3), 2.0))  # after the period only
     got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
     assert "no cash rate known over the period" in got
+
+
+def test_mean_cash_rate_on_a_nan_rate():
+    w = rate_world((date(2024, 1, 2), float("nan")))
+    v = validate_sheet(rate_sheet(w), catalog=w.catalog())
+    assert "no cash rate known over the period" in v.checked["cash_rate"] and "cash_rate_high" not in wcodes(
+        v
+    )
+
+
+def test_mean_cash_rate_on_a_rate_with_errors():
+    w = rate_world((date(2024, 1, 2), 1.5))
+    for key, value in (("series_id", "nope"), ("entity", "nope")):
+        d = rate_sheet(w)
+        d["cash"]["rate"][key] = value
+        v = validate_sheet(d, catalog=w.catalog())
+        assert v.checked_catalog and v.checked["cash_rate"].endswith("not read (cash.rate has errors)")
+
+
+def test_validation_stays_hashable():
+    w = rate_world((date(2024, 1, 2), 1.5))
+    v = validate_sheet(rate_sheet(w), catalog=w.catalog())
+    hash(dataclasses.replace(v, questions=()))  # a frozen record: checked is compared, not hashed
+    assert v == validate_sheet(rate_sheet(w), catalog=w.catalog())
 
 
 def test_mean_cash_rate_without_data_or_without_a_rate():
@@ -1072,7 +1128,7 @@ INDEX = {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"}
 
 def classes_sheet(classes: dict, universe: dict | None = None, **over) -> dict:
     return sheet_dict(
-        instruments=classes,
+        instruments=copy.deepcopy(classes),
         universe=universe or {"static": {"entities": ["A", "B"]}},
         cash={"short_borrow_bp": 25},
         **over,
@@ -1128,7 +1184,7 @@ def idx_sheet(w: World, universe: dict | None = None) -> dict:
     stock = {**STOCK, "cost_bp": 5, "entities": ["A", "B"]}
     return world_sheet(
         w,
-        instruments={"stock": stock, "idx": INDEX},
+        instruments={"stock": stock, "idx": dict(INDEX)},
         universe=universe or {"members": {"source": "mkt", "series_id": "members"}},
         cash={"short_borrow_bp": 25},
         evaluation={"benchmark": {"instrument": "idx", "entity": "spx"}},
@@ -1166,3 +1222,37 @@ def test_short_book_borrow_half_unchanged():
     assert q.field == "cash.short_borrow_bp" and all(
         set(o.value) == {"cash.short_borrow_bp"} for o in q.options
     )
+
+
+def test_an_empty_members_table_keeps_the_classes_traded():
+    w = idx_world()
+    w.rows = [r for r in w.rows if r["series_id"] != "members"]
+    w.member("A", date(2026, 1, 2))  # members only after the period: no reachable name
+    d = idx_sheet(w)
+    q = question(validate_sheet(d, catalog=w.catalog()), "costs")
+    assert [*q.default] == ["instruments.idx.cost_bp"]
+
+
+def test_no_reachable_class_keeps_every_class_traded():
+    d = classes_sheet({"stock": {**STOCK, "entities": ["X"]}}, {"static": {"entities": ["A", "B"]}})
+    assert [*question(validate_sheet(d), "costs").default] == ["instruments.stock.cost_bp"]
+
+
+def test_a_class_the_data_lacks_counts_as_traded():
+    w = idx_world()
+    d = idx_sheet(w)
+    d["instruments"]["idx"]["level"] = "no_level"  # unknown series: its reach cannot be read
+    v = validate_sheet(d, catalog=w.catalog())
+    assert "unknown_series" in codes(v.errors) and [*question(v, "costs").default] == [
+        "instruments.idx.cost_bp"
+    ]
+
+
+def test_the_why_names_several_open_classes_in_the_plural():
+    d = classes_sheet(
+        {"stock": {**STOCK, "cost_bp": 5}, "etf": {**STOCK, "close": "e"}, "idx": INDEX},
+        {"static": {"entities": ["A", "B"]}},
+    )
+    q = question(validate_sheet(d), "costs")
+    assert "Classes etf, idx can be traded and declare no cost_bp" in q.why
+    assert "Classes etf, idx list no entities" in q.why
