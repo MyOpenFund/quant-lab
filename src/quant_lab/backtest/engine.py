@@ -625,7 +625,7 @@ def _run(
     cash_returns: list[float] = []
     last_accrued: list[date | None] = [None]
     interval_trades: list = []
-    interval_cancels: list[tuple[str, str, datetime]] = []
+    interval_cancels: list[tuple[str, str, datetime, int]] = []  # (entity, reason, at, the order's decision)
     carried_at: list[list[Order]] = []  # per decision: the orders it carried
     stream_out: list[tuple] = []
     universes: list[tuple[str, ...]] = []
@@ -709,8 +709,9 @@ def _run(
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
                         if stale[ledger.code(e)]:  # every pending order of the entity, one line each
-                            n_cancelled = int(executor.cancel(e, "stale", it.at))
-                            interval_cancels.extend([(e, "stale", it.at)] * n_cancelled)
+                            queue = _as_list(pend[e])
+                            if executor.cancel(e, "stale", it.at):
+                                interval_cancels.extend((e, "stale", it.at, o.decision) for o in queue)
                 ledger.check_identity()
                 ledger.sample(it.at)
                 gross, net = ledger.exposures()
@@ -792,12 +793,14 @@ def _run(
             gone, carried = [o for v_ in executor.pending().values() for o in _as_list(v_)], []
         if d.index > 0:
             res.intervals[-1].cancelled.extend(
-                (o.entity, "unfilled", d.at) for o in sorted(gone, key=lambda o: o.entity)
+                (o.entity, "unfilled", d.at, o.decision) for o in sorted(gone, key=lambda o: o.entity)
             )
         carried_at.append(list(carried))
         carried_units: dict[str, float] = {}
         for o in carried:  # oldest first, per entity
             carried_units[o.entity] = carried_units.get(o.entity, 0.0) + o.units
+        # each carried order's value at its entity's last level (counted as held at the decision)
+        carried_values = [(o.entity, o.units * ledger.level(o.entity)) for o in carried]
         v = root.at(d.at, track=True)
         if prepared is not None:
             members = prepared.universes[d.index]
@@ -887,8 +890,11 @@ def _run(
                 "t_d": d.at,
                 "view_as_of": v.as_of,
                 "universe": universe,
-                "held": _held_with_carried(ctx.state, carried_units, ledger),
-                "carried": tuple((o.entity, o.decision, o.units, o.first_session) for o in carried),
+                "held": _held_with_carried(ctx.state, carried_values),
+                "carried": tuple(
+                    (o.entity, o.decision, o.units, o.first_session, value)
+                    for o, (_, value) in zip(carried, carried_values, strict=True)
+                ),
                 "replayed": replayed,
                 "mark_known_at": newest_mark[0],
             }
@@ -909,7 +915,7 @@ def _run(
     rec.trades = list(interval_trades)
     pend = executor.pending()
     rec.cancelled = list(interval_cancels) + [
-        (e, "end_of_run", root_at) for e in sorted(pend) for _ in _as_list(pend[e])
+        (e, "end_of_run", root_at, o.decision) for e in sorted(pend) for o in _as_list(pend[e])
     ]
     rec.carried = carried_at[-1] if carried_at else []
     res.intervals.append(rec)
@@ -1056,16 +1062,17 @@ def _as_list(pending) -> list:
     return list(pending) if isinstance(pending, list | tuple) else [pending]
 
 
-def _held_with_carried(state, carried_units: Mapping[str, float], ledger: Ledger) -> dict[str, float]:
-    """The weights held at a decision with the carried orders counted as held, valued at the entity's last level
-    (``units L / E``): what turnover and exposure read, so the turnover equals the new orders' value. The model's
-    ``ctx.state.weights`` stay the booked ones (``ctx.state.pending`` holds the carried units)."""
-    if not carried_units:
+def _held_with_carried(state, carried_values: list[tuple[str, float]]) -> dict[str, float]:
+    """The weights held at a decision with the carried orders counted as held, each at its value at the entity's
+    last level (``units L``, the journal's carried ``value``) over the equity: what turnover and exposure read, so
+    the turnover equals the new orders' value. The model's ``ctx.state.weights`` stay the booked ones
+    (``ctx.state.pending`` holds the carried units)."""
+    if not carried_values:
         return state.weights
     held = dict(state.weights)
     eq = state.equity
-    for e, u in carried_units.items():
-        held[e] = held.get(e, 0.0) + (u * ledger.level(e) / eq if eq else 0.0)
+    for e, value in carried_values:
+        held[e] = held.get(e, 0.0) + (value / eq if eq else 0.0)
     return held
 
 

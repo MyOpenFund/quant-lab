@@ -113,7 +113,7 @@ def trades(res):
 
 
 def cancellations(res):
-    return [(e, r) for rec in res.intervals for e, r, _ in rec.cancelled]
+    return [(c[0], c[1]) for rec in res.intervals for c in rec.cancelled]
 
 
 def final_units(res, entity):
@@ -162,7 +162,7 @@ def test_sizing_net_of_carried_orders(spy):  # A: 100 (history), 105, 110, 121; 
     assert res.intervals[0].carried == [] and [(x.entity, x.decision) for x in res.intervals[1].carried] == [
         ("A", 0)
     ]
-    assert res.decision_lines[1]["carried"] == (("A", 0, 1.0, w.days[2]),)
+    assert [c[:4] for c in res.decision_lines[1]["carried"]] == [("A", 0, 1.0, w.days[2])]
 
 
 def test_turnover_counts_carried_units(spy):
@@ -299,7 +299,7 @@ def test_cancel_mode_reproduces_7beb545(kind):
     got = [[t.decision, t.entity, float(t.units).hex(), float(t.value).hex(), float(t.cost).hex(),
             t.session.isoformat()] for t in trades(res)]  # fmt: skip
     assert got == want["trades"]
-    assert [[e, r, at.isoformat()] for rec in res.intervals for e, r, at in rec.cancelled] == want[
+    assert [[c[0], c[1], c[2].isoformat()] for rec in res.intervals for c in rec.cancelled] == want[
         "cancelled"
     ]
     assert {k: v for k, v in res.counters.items() if k in want["counters"]} == want["counters"]

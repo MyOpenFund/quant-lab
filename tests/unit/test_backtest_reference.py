@@ -947,8 +947,9 @@ def test_a_delisting_step_before_the_last_growth_fails(tmp_path):
     assert not c.checks["delistings_rederived"].ok and "2024-01-10" in c.checks["delistings_rederived"].detail
 
 
+@pytest.mark.parametrize("unfilled", ["carry_closed", "cancel"])
 @pytest.mark.parametrize("lag", [0, 2])
-def test_a_period_ending_near_the_calendars_end_checks(tmp_path, lag):
+def test_a_period_ending_near_the_calendars_end_checks(tmp_path, lag, unfilled):
     end = date(2028, 12, 15)
     hist = CAL.sessions_in_range(date(2028, 7, 1), end)
     w = World(("A", "B", "C"), start=date(2028, 9, 1), end=end)
@@ -957,9 +958,9 @@ def test_a_period_ending_near_the_calendars_end_checks(tmp_path, lag):
             w.price(e, d, 100 + i * slope)
     # daily with a lag of two sessions replaces every order before its session ([orders_cannot_fill]): weekly
     schedule = {"daily": True} if lag == 0 else {"weekly": "wed"}
-    # the world's prints are known at 16:00 on early closes too, after the early close's decision: cancel keeps
-    # those orders out of the carried path, which this calendar test does not exercise
-    execution = {"availability": {"lag_sessions": lag}, "unfilled": "cancel"}
+    # the world's prints are known at 16:00 on early closes too, after the early close's decision: carried, or
+    # cancelled unfilled under cancel
+    execution = {"availability": {"lag_sessions": lag}, "unfilled": unfilled}
     path = momentum(w, tmp_path / "data", execution=execution, schedule=schedule)
     res = run_sheet(path)
     c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)

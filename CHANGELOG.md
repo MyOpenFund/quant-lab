@@ -423,6 +423,14 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   keywords `calendar` and `unfilled`; `DefaultExecutor.pending()` returns a list of orders per entity (oldest first),
   `pending_units()` their sum, `on_mark` a list of trades (every pending order the rule allows, oldest first), and
   `cancel` the number of orders it cancelled.
+- **The journal of carried orders.** Journal lines gain `carried` (omitted when empty: `{entity, decision, units,
+  first_session, value}`) and each cancellation its order's `decision` (omitted when unknown), so a journal
+  written before hashes as written. The check without data accepts a trade of an earlier decision through a
+  carried line of the same units only, trades of carried orders on a skipped decision, a filled order beside a
+  cancelled one of the same name, adds the carried values to the held weights of exposure and turnover, and
+  follows each carried order to its fill, the next carried line or its cancellation; with data, a carried
+  order's session had closed by the carrying decision and, under `carry_closed`, an `unfilled` cancellation's
+  had not.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

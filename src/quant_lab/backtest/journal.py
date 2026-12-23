@@ -78,7 +78,10 @@ TOP_N = 5  # the prediction's top and bottom names listed (the v1 field names to
 # on max(1, |V|), cash on max(1, |start|, sum |legs|, sum |cash moves|), equity on the gross book]
 VALUE_TOL = 1e-10
 MAX_DETAILS = 5  # failing lines named in a check's detail, then a count of the rest
-_OMITTED_WHEN_EMPTY = ("repriced",)  # optional line fields left out of the JSON (and the hash) when empty
+_OMITTED_WHEN_EMPTY = (
+    "repriced",
+    "carried",
+)  # optional line fields left out of the JSON (and the hash) when empty
 
 Step = tuple[Literal["g", "t", "c", "d"], FiniteFloat]
 
@@ -133,6 +136,18 @@ class CancelLine(_Rec):
     entity: str
     reason: Literal["stale", "unfilled", "end_of_run"]
     at: UTCDatetime
+    decision: int | None = None  # the cancelled order's decision (omitted when None: journals written before)
+
+
+class CarriedLine(_Rec):
+    """An order of an earlier ``decision`` carried at this line's decision: its session had closed, its price
+    was not known yet. ``value`` is ``units`` at the entity's last level then, the value counted as held."""
+
+    entity: str
+    decision: int
+    units: FiniteFloat
+    first_session: date
+    value: FiniteFloat
 
 
 class RepricedLine(_Rec):
@@ -188,6 +203,7 @@ class JournalLine(_Rec):
     positions: dict[str, PositionRecord]
     growths: dict[str, list[tuple[date, FiniteFloat]]]
     repriced: list[RepricedLine] = Field(default_factory=list)  # omitted from the JSON when empty
+    carried: list[CarriedLine] = Field(default_factory=list)  # omitted from the JSON when empty
     equity_end: FiniteFloat
     # chain
     prev_hash: str
@@ -238,6 +254,9 @@ def _line_json(line: JournalLine, *, with_hash: bool) -> str:
     for key in _OMITTED_WHEN_EMPTY:  # a journal without them hashes as it did before they existed
         if not raw.get(key, True):
             del raw[key]
+    for c in raw.get("cancelled", ()):
+        if c.get("decision", 0) is None:
+            del c["decision"]
     return _dumps(raw)
 
 
@@ -350,6 +369,11 @@ def _trade(t) -> TradeLine:
     )  # fmt: skip
 
 
+def _cancel(c: tuple) -> CancelLine:
+    """A cancellation ``(entity, reason, at)`` or ``(entity, reason, at, decision)``."""
+    return CancelLine(entity=c[0], reason=c[1], at=c[2], decision=c[3] if len(c) > 3 else None)
+
+
 def build_journal(
     *,
     sheet_hash: str,
@@ -407,7 +431,11 @@ def build_journal(
                 turnover=turnover,
                 skipped=dl["skipped"],
                 trades=[_trade(t) for t in rec.trades],
-                cancelled=[CancelLine(entity=e, reason=r, at=at) for e, r, at in rec.cancelled],
+                cancelled=[_cancel(c) for c in rec.cancelled],
+                carried=[
+                    CarriedLine(entity=e, decision=k_, units=u, first_session=fs, value=v)
+                    for e, k_, u, fs, v in dl.get("carried", ())
+                ],
                 cash=CashRecord(start=rec.cash_start, legs=dict(rec.cash_legs), end=rec.cash_end),
                 positions={
                     e: PositionRecord(start=p["start"], steps=p["steps"], end=p["end"])
@@ -547,6 +575,7 @@ def check_journal_lines(
     )
     fills, weights, pos, cash, equity = (f[n] for n in names[4:])
     prev = genesis
+    decision_at = {x.decision_id: x.t_d for x in lines}  # a carried trade's decision instant
     for i, x in enumerate(lines):
         # chain
         if x.schema_ != JOURNAL_SCHEMA:
@@ -612,27 +641,59 @@ def check_journal_lines(
             and (max(s for _, s in bottom) > top[0][1] or min(s for _, s in top) < bottom[0][1])
         ):
             summary.add(i, "bottom names score above the top or top names below the bottom")
-        # fills after decisions
+        # fills after decisions: a trade of this decision, or of an earlier one through a carried line
+        carried = {(c.entity, c.decision): c for c in x.carried}
+        for c in x.carried:
+            if not 0 <= c.decision < x.decision_id:
+                fills.add(
+                    i, f"carried order on {c.entity!r} of decision {c.decision}, not an earlier decision"
+                )
         for t in x.trades:
-            if t.decision != x.decision_id or t.decision_at != x.t_d:
+            own = t.decision == x.decision_id
+            via = carried.get((t.entity, t.decision))
+            if not own and via is None:
+                fills.add(i, f"trade on {t.entity!r} of decision {t.decision} without a carried order")
+            elif own and t.decision_at != x.t_d:
                 fills.add(
                     i,
                     f"trade on {t.entity!r} belongs to decision {t.decision} at {t.decision_at.isoformat()}",
                 )
-            if not (t.fill_at > x.t_d and t.observed_at > x.t_d):
+            elif not own and (
+                t.decision_at != decision_at.get(t.decision, t.decision_at) or t.units != via.units
+            ):
+                fills.add(i, f"trade on {t.entity!r} of decision {t.decision} is not its carried order on "
+                             f"{t.entity!r} of decision {t.decision} ({via.units!r} units)")  # fmt: skip
+            if not (t.fill_at > x.t_d and t.observed_at > t.decision_at):  # observed after its own decision
                 fills.add(i, f"trade on {t.entity!r} filled at {t.fill_at.isoformat()} (observed "
                              f"{t.observed_at.isoformat()}), not after the decision")  # fmt: skip
             elif after is not None and t.fill_at > after.t_d:
                 fills.add(i, f"trade on {t.entity!r} filled after the next decision")
-            if t.session < x.t_d.date():  # no upper bound: a print may be known before its session's UTC date
+            if (
+                t.session < t.decision_at.date()
+            ):  # no upper bound: a print may be known before its session's date
                 fills.add(i, f"trade on {t.entity!r} at session {t.session}, before the decision date")
             if t.cost < 0:
                 cash.add(i, f"trade on {t.entity!r} has a negative cost {t.cost!r}")
-        if x.target is None and x.trades:
+        if x.target is None and any(t.decision == x.decision_id or (t.entity, t.decision) not in carried
+                                    for t in x.trades):  # fmt: skip
             fills.add(i, "trades on a decision without a target")
-        filled = {t.entity for t in x.trades}
-        for e in sorted(filled & {c.entity for c in x.cancelled}):
-            fills.add(i, f"{e!r} is both filled and cancelled")
+        if all(c.decision is not None for c in x.cancelled):  # per order
+            both = sorted(
+                {(t.entity, t.decision) for t in x.trades} & {(c.entity, c.decision) for c in x.cancelled}
+            )
+            for e, k in both:
+                fills.add(i, f"{e!r} of decision {k} is both filled and cancelled")
+        else:  # a journal written before cancellations named their decision: per entity
+            filled = {t.entity for t in x.trades}
+            for e in sorted(filled & {c.entity for c in x.cancelled}):
+                fills.add(i, f"{e!r} is both filled and cancelled")
+        # every carried order of the line fills in its interval, is carried on by the next decision or is cancelled
+        moved = {(t.entity, t.decision) for t in x.trades} | {(c.entity, c.decision) for c in x.cancelled}
+        if after is not None:
+            moved |= {(c.entity, c.decision) for c in after.carried}
+        for key in sorted(set(carried) - moved):
+            fills.add(i, f"carried order on {key[0]!r} of decision {key[1]} neither filled, carried on nor "
+                         "cancelled")  # fmt: skip
         for c in x.cancelled:
             if c.reason == "unfilled":
                 ok = after is not None and c.at == after.t_d
@@ -658,6 +719,8 @@ def check_journal_lines(
                     weights.add(i, f"target weights outside the universe: {outside[:5]}")
         eq0 = x.equity_at_decision
         held = {e: (p.start / eq0 if eq0 else 0.0) for e, p in x.positions.items()}
+        for c in x.carried:  # a carried order counts as held, at its value at the decision
+            held[c.entity] = held.get(c.entity, 0.0) + (c.value / eq0 if eq0 else 0.0)
         gross, net, turnover = _exposure_and_turnover(None if x.target is None else x.target.weights, held)
         if not (_close(gross, x.exposure.gross, gross) and _close(net, x.exposure.net, gross)):
             weights.add(i, f"exposure recomputes to gross {gross!r}, net {net!r}; the line says "
@@ -927,6 +990,8 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
     # entity -> [exit value, exit return, value held at the resume, exit mark, resume session, resume known_at]
     resumed: dict[str, list] = {}
     _repricing_checks(lines, ref, root, f["repricing_rederived"])
+    t_of = {x.decision_id: x.t_d for x in lines}  # a cancelled or carried order's decision instant
+    carry = sheet.execution.unfilled == "carry_closed"
     for i, x in enumerate(lines):
         lo = x.t_d
         hi = lines[i + 1].t_d if i + 1 < len(lines) else root
@@ -959,13 +1024,19 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                 fills.add(i, f"trade on {t.entity!r} fills at {t.fill_at.isoformat()}, after its order went stale "
                              f"at {stale[0].isoformat()}")  # fmt: skip
         for c in x.cancelled:
-            stale = ref.stale_closes(c.entity, x.t_d, c.at)
+            placed = t_of.get(c.decision, x.t_d) if c.decision is not None else x.t_d  # the order's decision
+            stale = ref.stale_closes(c.entity, placed, c.at)
             if c.reason == "stale":
                 if c.at not in stale:
                     fills.add(i, f"order on {c.entity!r} cancelled stale at {c.at.isoformat()}, the entity is not "
                                  "stale then")  # fmt: skip
                 continue
-            fill = ref.fill(c.entity, x.t_d)
+            if c.reason == "unfilled" and carry:  # carried, never cancelled, once its session has closed
+                fs = ref.first_tradable_session(placed)
+                if ref.close(fs) <= c.at:
+                    fills.add(i, f"order on {c.entity!r} cancelled (unfilled) at {c.at.isoformat()}, its session "
+                                 f"{fs} had closed: it is carried (execution.unfilled: carry_closed)")  # fmt: skip
+            fill = ref.fill(c.entity, placed)
             if fill is not None and fill.fill_at <= c.at and not (stale and stale[0] < fill.fill_at):
                 fills.add(
                     i, f"order on {c.entity!r} cancelled ({c.reason}) at {c.at.isoformat()}, the reference fills "
@@ -974,6 +1045,15 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
             elif stale:
                 fills.add(i, f"order on {c.entity!r} cancelled ({c.reason}) at {c.at.isoformat()}, it went stale "
                              f"at {stale[0].isoformat()}")  # fmt: skip
+        for c in x.carried:  # its first session, closed by the decision that carries it
+            placed = t_of.get(c.decision)
+            fs = ref.first_tradable_session(placed) if placed is not None else None
+            if fs != c.first_session:
+                fills.add(i, f"carried order on {c.entity!r} of decision {c.decision}: first session "
+                             f"{c.first_session}, the reference's first tradable session {fs}")  # fmt: skip
+            elif ref.close(fs) > x.t_d:
+                fills.add(i, f"carried order on {c.entity!r} of decision {c.decision}: its session {fs} had not "
+                             f"closed at {x.t_d.isoformat()}")  # fmt: skip
         # delistings: a held stale entity is closed at its first stale close, at its exit value
         dl = f["delistings_rederived"]
         exit_leg, reversal_leg, terms = 0.0, 0.0, []

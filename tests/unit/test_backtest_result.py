@@ -208,6 +208,10 @@ def test_cancelled_warning_follows_its_share(monkeypatch):
     assert "most_orders_cancelled" not in codes(result_mod.build_strategy_result(res).warnings)
     monkeypatch.setattr(result_mod, "CANCELLED_WARN_SHARE", share - 1e-9)
     assert "most_orders_cancelled" in codes(result_mod.build_strategy_result(res).warnings)
+    carried = run_backtest(s.model_copy(update={"execution": s.execution.model_copy(update={"unfilled": "carry_closed"})}),
+                           late.catalog())  # fmt: skip
+    assert carried.counters["unfilled_orders"] == 0 and carried.counters["orders_carried"] > 0
+    assert "most_orders_cancelled" not in codes(result_mod.build_strategy_result(carried).warnings)
 
 
 def test_diagnostics_count_universe_exits_and_price_ages():

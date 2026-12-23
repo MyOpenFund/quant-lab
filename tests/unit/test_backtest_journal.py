@@ -397,6 +397,14 @@ def test_unfilled_orders_are_journaled_as_cancelled():
     lines = run_backtest(s, w.catalog()).journal
     assert [(c.entity, c.reason, c.at) for c in lines[0].cancelled] == [("A", "unfilled", lines[1].t_d)]
     assert check_journal_lines(lines).ok
+    s = w.sheet(
+        signal={"model": {"name": "constant", "version": "1", "params": {}}},
+        portfolio={"score": {}, "long_only": True},
+        evaluation={"lookahead_check": "off"},
+    )
+    lines = run_backtest(s, w.catalog()).journal  # carry_closed: carried at decision 1, it fills on Jan 10
+    assert lines[0].cancelled == [] and [(c.entity, c.decision) for c in lines[1].carried] == [("A", 0)]
+    assert any(t.decision == 0 for t in lines[1].trades) and check_journal_lines(lines).ok
 
 
 # --- review fixes ---------------------------------------------------------------------------------------------
@@ -661,7 +669,10 @@ def test_trade_of_another_decision_breaks_fills(messy):
     lines = _copy(messy.journal)
     i = next(k for k, x in enumerate(lines) if x.trades)
     lines[i].trades[0].decision = 99
-    assert "belongs to decision 99" in _detail(rehash(lines), "fills_after_decisions")
+    assert "of decision 99 without a carried order" in _detail(rehash(lines), "fills_after_decisions")
+    lines = _copy(messy.journal)
+    lines[i].trades[0].decision_at -= timedelta(seconds=1)
+    assert f"belongs to decision {lines[i].decision_id} at" in _detail(rehash(lines), "fills_after_decisions")
 
 
 def test_view_not_at_the_decision_breaks_monotone(messy):
@@ -867,6 +878,9 @@ def test_stale_and_end_of_run_cancellations_are_journaled():
     stale = [(c.entity, c.reason, c.at) for c in lines[1].cancelled]
     assert ("A", "stale", close_at(date(2024, 1, 10))) in stale
     assert check_journal_lines(lines).ok
+    carried = run_backtest(_const_sheet(w), w.catalog()).journal  # carried, then cancelled stale as such
+    stale = [(c.entity, c.reason, c.decision) for x in carried for c in x.cancelled if c.reason == "stale"]
+    assert ("A", "stale", 0) in stale and check_journal_lines(carried).ok
     w = _messy_world()
     cut = run_backtest(_messy_sheet(w), w.catalog(), options=RunOptions(stop_after=2)).journal
     ends = cut[-1].cancelled
