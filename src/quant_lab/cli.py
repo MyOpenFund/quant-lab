@@ -9,7 +9,8 @@ is not degraded data (panel methods have none): the report lists it under limita
 exits ``3`` too, after writing the run directory, when the run's decision lists degraded reasons
 (``degraded_reasons``: the ``not_enough_data`` reasons, ``[degraded_data]`` on stderr, then ``bankrupt``,
 ``[bankrupt]``, then ``net_leg_reference_bankrupt``, ``[reference_bankrupt]``, then ``net_leg_exposure_clamped``,
-``[exposure_clamped]``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
+``[exposure_clamped]``, then ``not_recorded``, ``[not_recorded]``: a run recorded in no search ledger, so
+``--ledger off`` exits ``3``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
 ``--degraded-ok`` on either exits ``0`` and prints those lines as warnings. A ``suspect`` dry run exits ``1``
 (``[dryrun_suspect]``) after writing ``dryrun.json``.
 
@@ -500,10 +501,11 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 # ``readable`` [OURS: a client gets one signal for a journal that does not check].
 UNREADABLE_CHECK = "readable"
 # A complete run whose decision lists degraded reasons (``degraded_reasons``: the ``not_enough_data`` reasons, then
-# ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``; exploratory runs included)
-# exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that order: ``quant-lab:
-# [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``, ``[reference_bankrupt] ...``
-# and ``[exposure_clamped] ...``: "the run cannot answer" is not a success [OURS]. ``--degraded-ok`` exits
+# ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``, then ``not_recorded``;
+# exploratory runs included) exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that
+# order: ``quant-lab: [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``,
+# ``[reference_bankrupt] ...``, ``[exposure_clamped] ...`` and ``[not_recorded] ...`` (``--ledger off``): "the run
+# cannot answer" is not a success [OURS]. ``--degraded-ok`` exits
 # ``EXIT_OK`` instead and prints the same lines as warnings (``quant-lab: warning [<code>] ...``). An error exit (a
 # failed look-ahead test or journal check, a suspect dry run) takes precedence either way.
 DEGRADED_CODE = "degraded_data"
@@ -512,6 +514,9 @@ REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"  # evaluate.REFERENCE_B
 REFERENCE_BANKRUPT_CODE = "reference_bankrupt"
 EXPOSURE_CLAMPED_REASON = "net_leg_exposure_clamped"  # evaluate.EXPOSURE_CLAMPED_REASON (a test checks)
 EXPOSURE_CLAMPED_CODE = "exposure_clamped"
+NOT_RECORDED_REASON = (
+    "not_recorded"  # evaluate.NOT_RECORDED_REASON (a test checks); its line has the same code
+)
 
 
 def _degraded_reasons(decision: dict | None) -> list[str]:
@@ -530,9 +535,8 @@ def _degraded_lines(decision: dict | None, where: str, net_leg: dict | None = No
     result's block) and ``exposure_clamped`` (a book beyond the matched book's bound; its raw exposure)."""
     reasons = _degraded_reasons(decision)
     out = []
-    data = [
-        r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON)
-    ]
+    own = (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON, NOT_RECORDED_REASON)
+    data = [r for r in reasons if r not in own]
     if data:
         out.append((DEGRADED_CODE, f"the data cannot answer: {data} (see {where})"))
     if BANKRUPT_CODE in reasons:
@@ -550,6 +554,10 @@ def _degraded_lines(decision: dict | None, where: str, net_leg: dict | None = No
         what = "an exposure" if raw is None else f"the exposure {raw:g}x"
         msg = f"{what} is beyond the matched book's bound: the net leg cannot judge"
         out.append((EXPOSURE_CLAMPED_CODE, f"{msg} (see {where})"))
+    if NOT_RECORDED_REASON in reasons:
+        msg = ("the run is recorded in no search ledger (--ledger off): nothing counts the variants tried, so "
+               "the rule is never attainable")  # fmt: skip
+        out.append((NOT_RECORDED_REASON, f"{msg} (see {where})"))
     return out
 
 

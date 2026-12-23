@@ -374,6 +374,9 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   over the family's full variant count (`net_leg_sidak_full_n`, `evaluate.plain_leg_full_n`). `stats.mde_t` solves
   the noncentral t for its stated power (new `stats.power_noncentral_t`). A calibration measures the route's size on
   autocorrelated families (`tests/calibration/test_sidak_route.py`: 6.1 % at N 5, 5.7 % at N 20).
+- **An unrecorded run is never attainable.** `decision.degraded_reasons` gains `not_recorded`
+  (`evaluate.NOT_RECORDED_REASON`) for a run recorded in no search ledger; the command line prints `[not_recorded]`
+  and exits 3 (`--degraded-ok` for 0).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -422,6 +425,7 @@ written against the development tree:
   `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
+- `--ledger off` runs (and `RunOptions(ledger=False)` evaluations) are degraded (`not_recorded`) and exit 3.
 
 ## 0.1.0 (unreleased)
 

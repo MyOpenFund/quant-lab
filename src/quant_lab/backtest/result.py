@@ -738,6 +738,7 @@ REASON_WORDS = {
     "bankrupt": "a bankruptcy",
     "net_leg_reference_bankrupt": "the net leg's reference went bankrupt first",
     "net_leg_exposure_clamped": "an exposure beyond the matched book's bound",
+    "not_recorded": "a run not recorded in a search ledger",
 }
 """The plain words of each degraded reason in the plain box (another reason reads with its underscores as spaces)."""
 

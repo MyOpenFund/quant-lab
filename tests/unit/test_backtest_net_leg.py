@@ -223,7 +223,7 @@ def test_a_2x_index_book_is_judged_against_its_matched_book():
     assert nl.judged.t == 0.0 and nl.corrected_p == 1.0 and nl.match == "target_mean"
     d = e.decision
     assert d["analytic_leg"] == "net_leg" and d["analytic_p_corrected"] == 1.0 and d["correction"] == "sidak"
-    assert d["degraded_reasons"] == []
+    assert d["degraded_reasons"] == ["not_recorded"]  # the world's runs are recorded in no ledger
     c = {x.code for x in e.disclosures}
     assert {"net_leg_exposure_matched", "net_leg_sidak_full_n", "net_leg_identical_to_baseline"} <= c
     assert e.to_dict()["net_leg"]["against"] == "equal_weight"

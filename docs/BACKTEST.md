@@ -1293,10 +1293,11 @@ module's constants are reached with `importlib.import_module("quant_lab.backtest
 run's attribution equity reached zero ([bankruptcy](#bankruptcy), in either `on_bankrupt` mode), then
 `net_leg_reference_bankrupt` when the net leg's reference went bankrupt first, then `net_leg_exposure_clamped`
 when the matched equal-weight book would sit beyond ±10 (the net leg cannot judge: `analytic_leg` `net_leg`, no
-corrected p): each is its own reason, never a `not_enough_data` one, and `attainable` is false when
+corrected p), then `not_recorded` for a run recorded in no search ledger (`RunOptions(ledger=False)`, `--ledger
+off`: nothing counts the variants tried, so its correction over one trial is unchecked [OURS]): each is its own reason, never a `not_enough_data` one, and `attainable` is false when
 `degraded_reasons` is not empty. The command line prints `[degraded_data]` for the `not_enough_data` reasons,
-`[bankrupt]`, `[reference_bankrupt]` (the reference's date) and `[exposure_clamped]` (the book's exposure) on their
-own lines, in that order. `bankrupt` is `{session, mode,
+`[bankrupt]`, `[reference_bankrupt]` (the reference's date), `[exposure_clamped]` (the book's exposure) and
+`[not_recorded]` on their own lines, in that order. `bankrupt` is `{session, mode,
 raw_final_attribution}` or `None`; `ruin` is `{session, drawdown, level}` or `None` (`evaluation.ruin_level`: a
 flag, not a degraded reason). `Evaluation.degraded` is true when `degraded_reasons` is not empty.
 
@@ -1707,8 +1708,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   status (`journal.jsonl`, `result.json`, ...: a run directory, not a dry run's) is `[bad_out_dir]`, nothing
   removed. A `suspect` verdict exits `1` with `[dryrun_suspect]`
   (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists degraded
-  reasons exits `3` with `[degraded_data]`, `[bankrupt]`, `[reference_bankrupt]` and `[exposure_clamped]` as `run`
-  does: the run cannot
+  reasons exits `3` with `[degraded_data]`, `[bankrupt]`, `[reference_bankrupt]`, `[exposure_clamped]` and
+  `[not_recorded]` as `run` does: the run cannot
   answer, which is not a success; `--degraded-ok` exits `0` there with the same lines as warnings; else `0`.
 - `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]
   [--degraded-ok]` runs the sheet on the catalog it builds
@@ -1723,11 +1724,13 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   the hash of the run's completion entry), `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole
   ledger), `family_variants`, `n_eff`; each `None` with `recorded: false`), `costs` (`break_even_bp`,
   `loses_before_costs`), `warnings` and `disclosures` (codes). `degraded_reasons` lists the decision's reasons:
-  the `not_enough_data` ones, then `bankrupt`, `net_leg_reference_bankrupt` and `net_leg_exposure_clamped`. `--no-lookahead` skips the
+  the `not_enough_data` ones, then `bankrupt`, `net_leg_reference_bankrupt`, `net_leg_exposure_clamped` and
+  `not_recorded`. `--no-lookahead` skips the
   look-ahead test (the result discloses `lookahead_not_run`); without it the sheet's
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
   (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
-  records nothing and the result discloses `not_recorded` (`./off` names a folder called `off`); without it
+  records nothing: the result discloses `not_recorded`, the decision is degraded (`not_recorded`) and the run
+  exits `3` with `[not_recorded]` (`--degraded-ok` for `0`; `./off` names a folder called `off`); without it
   the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--null-estimate` adds `null_estimate` to the
   summary (the evaluation's run-time estimate of the null legs for a sheet without `nulls.draws`; never written
   to the run directory). `--workers N` (at least 1, `[usage]`
@@ -1809,7 +1812,8 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
-`[bankrupt]`, `[reference_bankrupt]` or `[exposure_clamped]` on stderr). `--degraded-ok` on `run` and `dryrun` turns `3` into `0` and
+`[bankrupt]`, `[reference_bankrupt]`, `[exposure_clamped]` or `[not_recorded]` on stderr: a `--ledger off` run
+exits `3`). `--degraded-ok` on `run` and `dryrun` turns `3` into `0` and
 prints the same lines as warnings; it never hides a `1`.
 
 ## Examples
@@ -2014,7 +2018,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | benchmark baseline's quantity | its own excess return, in the hypothesis' direction and threshold (0 for `signal_link`) | `evaluate.run_baseline` | [OURS] |
 | baseline metrics | `performance_metrics` with the journal's turnover and the cash legs, without building the journal | `evaluate.run_baseline` | as the result |
 | search correction | `sidak` with N_eff on the registered p for every hypothesis (the family's full n for a long-biased book's plain leg [OURS]); the DSR beside it for `excess_return` and `alpha`, `greater`, threshold 0, an indication; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; the Šidák route's size measured in `tests/calibration/test_sidak_route.py` |
-| unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded` | `evaluate.evaluate` | [OURS] |
+| unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % exact power on the noncentral t, t form; the Sharpe form beside it (`dsr_form`) for DSR-indicated hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |

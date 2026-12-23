@@ -51,7 +51,9 @@ observed t is missing), ``zero_variance`` (a null whose observed t is missing be
 ``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
 ``degraded_reasons`` (the ``not_enough_data`` reasons, then ``bankrupt`` for a run whose attribution equity
 reached zero, in either ``on_bankrupt`` mode, then ``net_leg_reference_bankrupt`` for a net leg whose reference
-went bankrupt first; ``attainable`` is false when it is not empty), ``analytic_leg`` (``net_leg`` when the net leg
+went bankrupt first, then ``net_leg_exposure_clamped``, then ``not_recorded`` for a run recorded in no search
+ledger (``NOT_RECORDED_REASON``); ``attainable`` is false when it is not empty), ``analytic_leg`` (``net_leg``
+when the net leg
 judges the analytic leg, with ``correction`` ``sidak`` and ``dsr`` None, else ``registered``), ``bankrupt`` (``{session, mode,
 raw_final_attribution}`` or ``None``), ``ruin`` (``{session, drawdown, level}`` or ``None``: a flag, no
 degradation), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when ``degraded_reasons`` is not
@@ -144,6 +146,7 @@ __all__ = [
     "DSR_QUANTITIES",
     "EXPLORATORY_REASON",
     "MDE_POWER",
+    "NOT_RECORDED_REASON",
     "NULL_DRAWS_MIN_P",
     "REFERENCE_EXPOSURE",
     "STALE_SUFFIX",
@@ -1454,11 +1457,13 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
     bk = None if real is None else real.bankruptcy
     ruin = None if real is None else real.ruin
     broke = judged is not None and net_leg.reference_bankrupt is not None
+    unrecorded = real is not None and not (getattr(real, "ledger", None) or {}).get("recorded")
     degraded = (
         reasons
         + ([BANKRUPT_REASON] if bk is not None else [])
         + ([REFERENCE_BANKRUPT_REASON] if broke else [])
         + ([EXPOSURE_CLAMPED_REASON] if clamped else [])
+        + ([NOT_RECORDED_REASON] if unrecorded else [])
     )
     attainable = (
         bool(ran) and all(r.status == "done" for r in ran) and not degraded and correction != "none"
@@ -1479,6 +1484,10 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         "analytic_leg": "net_leg" if on_net else "registered",
     })  # fmt: skip
 
+
+NOT_RECORDED_REASON = "not_recorded"
+"""The degraded reason of a run recorded in no search ledger (``RunOptions(ledger=False)``, ``--ledger off``): its
+correction counts it as the only trial, which nothing checks, so it is never attainable [OURS]."""
 
 EXPOSURE_CLAMPED_REASON = "net_leg_exposure_clamped"
 """The degraded reason of a net leg whose matched equal-weight book would be held beyond ``EW_EXPOSURE_MAX``: at

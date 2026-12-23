@@ -180,7 +180,8 @@ class World:
 
 class CrashWorld(World):
     """``levered_crash_world``'s world: ``sessions`` (the run's sessions), ``sheet_kw`` (the sheet's blocks) and
-    ``run`` (one run, not recorded in a ledger unless ``options`` say so)."""
+    ``run`` (one run, recorded in the test's search ledger unless ``options`` say otherwise: an unrecorded run is
+    degraded, ``not_recorded``)."""
 
     def __init__(self, sessions, **sheet_kw):
         super().__init__(("A",), start=sessions[0], end=sessions[-1])
@@ -223,9 +224,7 @@ class CrashWorld(World):
     def run(self, options=None, **over):
         from quant_lab.backtest.engine import RunOptions, run_backtest
 
-        return run_backtest(
-            self.strategy_sheet(**over), self.catalog(), options=options or RunOptions(ledger=False)
-        )
+        return run_backtest(self.strategy_sheet(**over), self.catalog(), options=options or RunOptions())
 
 
 def levered_crash_world(

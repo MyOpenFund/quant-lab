@@ -368,6 +368,28 @@ def test_unrecorded_run_counts_as_one_trial(s, cat):
     assert e.search.dsr.label == "psr" and "search_not_recorded" in {d.code for d in e.disclosures}
 
 
+def test_unrecorded_is_degraded(s, cat):
+    e = run_backtest(s, cat, options=RunOptions(ledger=False)).evaluation
+    assert "not_recorded" in e.decision["degraded_reasons"] and not e.decision["attainable"]
+    assert e.decision["degraded_reasons"][-1] == evaluate_mod.NOT_RECORDED_REASON == "not_recorded"
+    assert "not_recorded" not in e.decision["not_enough_data"] and e.degraded
+
+
+def test_unrecorded_with_nulls_is_never_attainable(world, cat):
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    e = run_backtest(sh, cat, options=RunOptions(ledger=False)).evaluation
+    assert e.nulls.main.status == "done" and e.decision["not_enough_data"] == []
+    assert e.decision["degraded_reasons"] == ["not_recorded"] and not e.decision["attainable"]
+    assert (
+        "a run not recorded in a search ledger"
+        in run_backtest(sh, cat, options=RunOptions(ledger=False)).result.plain.confidence
+    )
+
+
+def test_recorded_runs_unchanged(real):
+    assert "not_recorded" not in real.evaluation.decision["degraded_reasons"]
+
+
 def test_lazy_evaluation_is_bound_to_its_ledger_prefix(world, cat):
     a_sheet = _sheet(world)
     run_a = run_backtest(a_sheet, cat)
@@ -1384,11 +1406,16 @@ def test_a_bankruptcy_alone_makes_the_rule_unattainable(mode):
     from quant_lab.backtest.ruin import Bankruptcy
 
     nulls = evaluate_mod.NullsBlock(_leg(), None)
-    clean = SimpleNamespace(bankruptcy=None, ruin=None)
+    clean = SimpleNamespace(bankruptcy=None, ruin=None, ledger={"recorded": True})
     assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls, clean)["attainable"]
     bk = Bankruptcy(30, date(2024, 2, 14), mode, -0.2, -0.3)
     d = evaluate_mod._decision(
-        _inference(), "sidak", 0.001, None, nulls, SimpleNamespace(bankruptcy=bk, ruin=None)
+        _inference(),
+        "sidak",
+        0.001,
+        None,
+        nulls,
+        SimpleNamespace(bankruptcy=bk, ruin=None, ledger={"recorded": True}),
     )
     assert not d["attainable"] and d["degraded_reasons"] == ["bankrupt"] and d["not_enough_data"] == []
     assert d["bankrupt"]["mode"] == mode

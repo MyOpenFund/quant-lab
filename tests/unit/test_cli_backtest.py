@@ -482,6 +482,21 @@ def test_journal_check_sheet_needs_with_data(ran, folder):
 # --- run --ledger --------------------------------------------------------------------------------------------
 
 
+def test_cli_ledger_off_exits_3(folder, tmp_path):
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r",
+                                "--no-lookahead", "--ledger", "off"])  # fmt: skip
+    assert code == EXIT_DEGRADED, stderr
+    assert "quant-lab: [not_recorded] " in stderr and "[degraded_data]" not in stderr
+    assert json.loads(stdout)["degraded_reasons"] == ["not_recorded"]
+
+
+def test_degraded_ok_turns_not_recorded_into_a_warning(folder, tmp_path):
+    code, _, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r", "--no-lookahead",
+                           "--ledger", "off", "--degraded-ok"])  # fmt: skip
+    assert code == EXIT_OK, stderr
+    assert "quant-lab: warning [not_recorded] " in stderr
+
+
 def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
@@ -497,7 +512,7 @@ def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
             "off",
         ]
     )
-    assert code == EXIT_OK, stderr
+    assert code == EXIT_DEGRADED, stderr  # an unrecorded run is never attainable
     body = assert_clean_json(stdout, folder, tmp_path)
     assert "not_recorded" in body["disclosures"]
     assert body["ledger"] == {"dir": "off", "recorded": False, "prefix_hash": None}
@@ -718,9 +733,7 @@ def test_run_workers_default_is_min_of_4_and_the_cpu_count(folder, tmp_path, mon
     seen = _spy_run_backtest(monkeypatch)
     monkeypatch.setattr("os.cpu_count", lambda: cpus)
     sheet = folder / "strategy.yaml"
-    code, stdout, stderr = cli(
-        ["backtest", "run", sheet, "--out", tmp_path / "r", "--no-lookahead", "--ledger", "off"]
-    )
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "r", "--no-lookahead"])
     assert code == EXIT_OK, stderr
     assert [o.workers for o in seen] == [expected]
     assert json.loads(stdout)["workers"] == expected
@@ -736,8 +749,6 @@ def test_run_workers_is_passed_to_the_run_options(folder, tmp_path, monkeypatch)
         "--out",
         tmp_path / "r",
         "--no-lookahead",
-        "--ledger",
-        "off",
         "--workers",
         "3",
     ]
@@ -896,7 +907,7 @@ def test_cli_bankrupt_exits_3(tmp_path):
 
     sheet = levered_crash_world().write(tmp_path / "crash")
     out = tmp_path / "run"
-    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off"])
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out])
     assert code == EXIT_DEGRADED, stderr
     assert "quant-lab: [bankrupt] " in stderr and "[degraded_data]" not in stderr
     assert scrub_paths(stderr) == stderr
@@ -919,7 +930,7 @@ def test_cli_ruin_flag_alone_exits_0(tmp_path):
     from backtest_world import levered_crash_world
 
     sheet = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9).write(tmp_path / "ruin")
-    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run"])
     assert code == EXIT_OK, stderr
     assert json.loads(stdout)["degraded_reasons"] == []
 
@@ -937,9 +948,7 @@ def test_dryrun_bankrupt_exits_3(tmp_path):
 
     sheet = levered_crash_world().write(tmp_path / "crash")
     out = tmp_path / "dry"
-    code, stdout, stderr = cli(
-        ["backtest", "dryrun", sheet, "--out", out, "--workers", "1", "--ledger", "off"]
-    )
+    code, stdout, stderr = cli(["backtest", "dryrun", sheet, "--out", out, "--workers", "1"])
     assert code == EXIT_DEGRADED, stderr
     body = assert_clean_json(stdout, tmp_path)
     assert body["verdict"] == "clean" and body["degraded_reasons"] == ["bankrupt"]
@@ -1022,7 +1031,7 @@ def test_degraded_ok_exits_0_and_warns(tmp_path):
 
     sheet = levered_crash_world().write(tmp_path / "crash")
     out = tmp_path / "run"
-    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off", "--degraded-ok"])
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--degraded-ok"])
     assert code == EXIT_OK, stderr
     assert "quant-lab: warning [bankrupt] " in stderr and "quant-lab: [bankrupt]" not in stderr
     assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
@@ -1079,15 +1088,17 @@ def test_degraded_lines_follow_the_reasons_order(capsys):
     ev = importlib.import_module("quant_lab.backtest.evaluate")
     assert cli.REFERENCE_BANKRUPT_REASON == ev.REFERENCE_BANKRUPT_REASON
     assert cli.EXPOSURE_CLAMPED_REASON == ev.EXPOSURE_CLAMPED_REASON
+    assert cli.NOT_RECORDED_REASON == ev.NOT_RECORDED_REASON
     d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
-                              "net_leg_exposure_clamped"],
+                              "net_leg_exposure_clamped", "not_recorded"],
          "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
     cli._report_degraded(
         d, "the result's decision", {"reference_bankrupt": "2024-01-31", "exposure_raw": 12.0}
     )
     lines = capsys.readouterr().err.splitlines()
     tags = [ln.split("]")[0].split("[")[-1] for ln in lines]
-    assert tags == ["degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped"]
+    assert tags == ["degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped", "not_recorded"]
+    assert "not_recorded" not in lines[0]
     assert "net_leg_reference_bankrupt" not in lines[0] and "net_leg_exposure_clamped" not in lines[0]
     assert "12" in lines[3]
 
@@ -1127,7 +1138,7 @@ def test_degraded_ok_turns_every_line_into_a_warning(capsys):
     from quant_lab import cli
 
     d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
-                              "net_leg_exposure_clamped"],
+                              "net_leg_exposure_clamped", "not_recorded"],
          "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
     code = cli._report_degraded(
         d,
@@ -1139,5 +1150,5 @@ def test_degraded_ok_turns_every_line_into_a_warning(capsys):
     assert code == cli.EXIT_OK
     assert [ln.split("]")[0] for ln in lines] == [
         f"quant-lab: warning [{c}"
-        for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped")
+        for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped", "not_recorded")
     ]
