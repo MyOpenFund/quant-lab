@@ -474,12 +474,46 @@ def test_the_matched_run_is_reused_under_the_realised_match(monkeypatch):
     assert e.net_leg.exposure == e.exposure["equal_weight"] and len(calls) == 1
 
 
-def test_the_net_leg_exposure_is_clamped_and_disclosed():
+def test_a_clamped_matched_book_cannot_judge():
+    """A book holding every name at 12x: a matched book at the 10x bound would leave 2x of the market in the
+    judged series (a leverage-only t near 19). The net leg cannot judge: the decision degrades
+    (net_leg_exposure_clamped), the equal-weight comparison carries the reason, the raw exposure is kept."""
     w = index_book_world(gross=12.0, years=1, drift_annual=0.02, n_names=4, vol_annual=0.001)
     e = w.evaluate()
-    assert e.net_leg.exposure == ev.EW_EXPOSURE_MAX
-    d = {x.code: x for x in e.disclosures}
-    assert "exposure_clamped" in d and "12" in d["exposure_clamped"].message
+    nl = e.net_leg
+    assert (nl.exposure, nl.exposure_raw, nl.gap, nl.against) == (
+        ev.EW_EXPOSURE_MAX,
+        12.0,
+        12.0,
+        "equal_weight",
+    )
+    assert nl.judged is None and nl.corrected_p is None
+    d = e.decision
+    assert "net_leg_exposure_clamped" in d["degraded_reasons"] and not d["attainable"]
+    assert d["analytic_leg"] == "net_leg" and d["analytic_p_corrected"] is None
+    msg = {x.code: x for x in nl.disclosures}["net_leg_exposure_clamped"].message
+    assert "12" in msg and "10" in msg
+    assert [x.code for x in e.disclosures].count("net_leg_exposure_clamped") == 1
+    c = e.comparisons["equal_weight"]
+    assert c["reason"] == "net_leg_exposure_clamped" and c["t"] is None
+
+
+def test_the_scaled_benchmark_is_not_clamped():  # it builds no book: the raw exposure is the reference's
+    hyp = {"quantity": "active_return", "direction": "greater", "benchmark": SPX}
+    e = index_book_world(gross=12.0, years=1, drift_annual=0.02, n_names=4, vol_annual=0.001).evaluate(
+        hypothesis=hyp)  # fmt: skip
+    nl = e.net_leg
+    assert nl.against == "scaled_benchmark" and nl.exposure == nl.exposure_raw == 12.0
+    assert "net_leg_exposure_clamped" not in e.decision["degraded_reasons"]
+
+
+def test_no_net_leg_clamp_without_a_matched_book():
+    w = index_book_world(gross=12.0, years=1, drift_annual=0.02, n_names=4, vol_annual=0.001)
+    for over in ({"hypothesis": {"quantity": "signal_link", "direction": "greater"}},
+                 {"evaluation": {"net_leg": {"against": "cash"}}}):  # fmt: skip
+        e = w.evaluate(**over)
+        assert "net_leg_exposure_clamped" not in {x.code for x in e.disclosures}
+        assert "net_leg_exposure_clamped" not in e.decision["degraded_reasons"]
 
 
 def test_the_plain_box_names_the_margin_over_the_matched_book():
@@ -500,3 +534,39 @@ def test_the_equal_weight_comparison_carries_a_reference_bankruptcy():
 
     c = evaluate(s, w.catalog(), w.real(s)).comparisons["equal_weight"]
     assert c["reason"] == "net_leg_reference_bankrupt" and days[20].isoformat() in c["note"]
+
+
+def test_the_benchmark_comparisons_carry_a_benchmark_bankruptcy(monkeypatch):
+    """A benchmark bankrupt before the strategy: the benchmark and alpha comparisons say so."""
+    from dataclasses import replace
+
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.08, n_names=4, idio_annual=0.1)
+    s = w.sheet(hypothesis={**EXCESS, "benchmark": SPX})
+    real = w.real(s)
+    from quant_lab.backtest.inference import benchmark_run
+
+    bench = benchmark_run(s, w.catalog(), real=real)
+    s10 = bench.equity["session"].iloc[100]
+    broke = replace(bench, bankruptcy=Bankruptcy(100, s10, "stop", -0.1, -0.1))
+    c = ev.comparisons(s, real, benchmark=broke, exposure=1.0, ew_matched=None)
+    assert c["benchmark"]["reason"] == "benchmark_bankrupt" == c["alpha"]["reason"]
+    assert c["cash"]["reason"] is None
+
+
+def test_identical_needs_a_mean_within_the_tolerance():
+    s, js = _fake(np.zeros(60))
+    r = np.random.default_rng(4).normal(0.0, 0.01, 60)
+    shifted = ev.JudgedSeries(
+        "equal_weight", js.dates, r * 1e-12 + 1e-6, None, 1.0, strategy_sd=float(np.std(r))
+    )
+    inf = ev.judged_inference(s, shifted)
+    assert "net_leg_identical_to_baseline" not in codes(inf.disclosures) and inf.t != 0.0
+
+
+def test_a_non_finite_exposure_is_not_clamped_to_the_bound(monkeypatch):
+    monkeypatch.setattr(ev, "target_exposure", lambda real: float("nan"))
+    w = index_book_world(gross=2.0, years=1, drift_annual=0.02, n_names=4)
+    s = w.sheet()
+    assert ev._net_leg_raw_exposure(s, w.real(s)) == 0.0

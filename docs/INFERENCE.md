@@ -207,8 +207,9 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   excess return, 1 for the active return) earns the market on that gap, and its plain t measures the gap's beta,
   not an edge. The judged series takes the gap out: against `equal_weight`, the strategy's attribution return
   minus that of the equal-weight book of the same universe held at ν (`evaluate.equal_weight_run`, the cash
-  return cancelling), on the sessions both hold, both cut at the earlier of their bankruptcy sessions (a matched
-  book or benchmark that goes bankrupt, in either mode, ends the series strictly before its bankruptcy session,
+  return cancelling), on the sessions both hold, the strategy's up to its own bankruptcy session (a matched
+  book or benchmark that goes bankrupt first or on that session, in either mode, ends the series strictly before
+  its bankruptcy session,
   disclosed `net_leg_baseline_bankrupt`, and degrades the decision when it goes first,
   `net_leg_reference_bankrupt`); for the active return, `r − c − ν (b − c)` on the
   benchmark pairs (`scaled_benchmark`); against `alpha`, the registered alpha inference itself (`dimson_ewc`). Its

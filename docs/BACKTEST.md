@@ -1231,10 +1231,12 @@ names why: the DSR's reason or the registered inference's), `no_hypothesis`; `ra
 module's constants are reached with `importlib.import_module("quant_lab.backtest.evaluate")` (the package's
 `evaluate` is the function). `degraded_reasons` is the `not_enough_data` list followed by `bankrupt` when the
 run's attribution equity reached zero ([bankruptcy](#bankruptcy), in either `on_bankrupt` mode), then
-`net_leg_reference_bankrupt` when the net leg's reference went bankrupt first: each is its own reason, never a
-`not_enough_data` one, and `attainable` is false when `degraded_reasons` is not empty. The command line prints
-`[degraded_data]` for the `not_enough_data` reasons, `[bankrupt]` and `[reference_bankrupt]` (the reference's
-date) on their own lines. `bankrupt` is `{session, mode,
+`net_leg_reference_bankrupt` when the net leg's reference went bankrupt first, then `net_leg_exposure_clamped`
+when the matched equal-weight book would sit beyond ±10 (the net leg cannot judge: `analytic_leg` `net_leg`, no
+corrected p): each is its own reason, never a `not_enough_data` one, and `attainable` is false when
+`degraded_reasons` is not empty. The command line prints `[degraded_data]` for the `not_enough_data` reasons,
+`[bankrupt]`, `[reference_bankrupt]` (the reference's date) and `[exposure_clamped]` (the book's exposure) on their
+own lines, in that order. `bankrupt` is `{session, mode,
 raw_final_attribution}` or `None`; `ruin` is `{session, drawdown, level}` or `None` (`evaluation.ruin_level`: a
 flag, not a degraded reason). `Evaluation.degraded` is true when `degraded_reasons` is not empty.
 
@@ -1819,7 +1821,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series whose sd is at most 1e-9 times the strategy's returns' (rounding: a rule holding every name): t 0, p 1, no MDE, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference`, `evaluate.NET_LEG_IDENTICAL_TOL` | [OURS] |
 | exposure rounding | net exposures rounded to 12 decimals, so a mean target of 1.1 matches a baseline declared at 1.1 | `evaluate.EXPOSURE_DECIMALS` | [OURS] |
-| net leg exposure bound | clamped to ±10 (`exposure_clamped`), so the matched book's gross stays bounded | `evaluate.net_leg_exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
+| net leg exposure bound | the matched equal-weight book is held within ±10; a book beyond it cannot be judged: decision degraded (`net_leg_exposure_clamped`, `[exposure_clamped]` on the command line, the equal-weight comparison's `reason`), `NetLeg.exposure` the bound and `exposure_raw` the book's; the scaled benchmark and the alpha build no book and read the raw exposure | `evaluate.net_leg_exposure`, `evaluate.EXPOSURE_CLAMPED_REASON`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |
 | reference bankrupt in the net leg | the judged series ends strictly before the reference's bankruptcy session, in either mode; a reference bankrupt first degrades the decision (`net_leg_reference_bankrupt`, `[reference_bankrupt]` on the command line) and the equal-weight comparison carries it as its `reason` | `evaluate.judged_series`, `evaluate.REFERENCE_BANKRUPT_REASON` | [OURS] |
 | time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |

@@ -343,7 +343,7 @@ written against the development tree:
   scaled benchmark, or the registered alpha), corrected by Šidák over the family's variants
   (`decision.analytic_leg`, `Evaluation.net_leg`, the result's `net_leg` and `exposure` blocks; `decision.dsr`
   null then; a reference bankrupt first degrades it, `net_leg_reference_bankrupt`, `[reference_bankrupt]` on the
-  command line); a benchmark bankrupt first or on the strategy's session now ends the plain legs' pairs strictly
+  command line; a matched book beyond ±10 cannot judge, `net_leg_exposure_clamped`, `[exposure_clamped]`); a benchmark bankrupt first or on the strategy's session now ends the plain legs' pairs strictly
   before its session too; the cost multiples name their side (`direction` `greater`) and a non-positive gross
   mean reads "does not beat cash before costs"; a long-only or levered book's `decision.analytic_p_corrected`
   and the registered quantity's minimum detectable effect change.

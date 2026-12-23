@@ -8,8 +8,9 @@ below the floor at the declared effect, or too many skipped periods). A missing 
 is not degraded data (panel methods have none): the report lists it under limitations. ``backtest run``
 exits ``3`` too, after writing the run directory, when the run's decision lists degraded reasons
 (``degraded_reasons``: the ``not_enough_data`` reasons, ``[degraded_data]`` on stderr, then ``bankrupt``,
-``[bankrupt]``, then ``net_leg_reference_bankrupt``, ``[reference_bankrupt]``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``; a ``suspect`` dry run exits ``1``
-(``[dryrun_suspect]``) after writing ``dryrun.json``.
+``[bankrupt]``, then ``net_leg_reference_bankrupt``, ``[reference_bankrupt]``, then ``net_leg_exposure_clamped``,
+``[exposure_clamped]``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
+a ``suspect`` dry run exits ``1`` (``[dryrun_suspect]``) after writing ``dryrun.json``.
 
 A study or pre-registration argument may be a file or a folder (its ``prereg.yaml`` when present, else
 its ``study.yaml``); a file is recognised by its ``schema``. Relative paths in the study's source configs
@@ -496,14 +497,17 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 # ``readable`` [OURS: a client gets one signal for a journal that does not check].
 UNREADABLE_CHECK = "readable"
 # A complete run whose decision lists degraded reasons (``degraded_reasons``: the ``not_enough_data`` reasons, then
-# ``bankrupt``, then ``net_leg_reference_bankrupt``; exploratory runs included) exits ``EXIT_DEGRADED`` after every file
-# is written, with ``quant-lab: [degraded_data] ...`` on stderr for the data reasons (phase 1's line),
-# ``quant-lab: [bankrupt] ...`` for a bankruptcy and ``quant-lab: [reference_bankrupt] ...`` for a net leg's reference: "the run cannot answer" is not a success [OURS]. An error exit (a failed look-ahead test or
-# journal check, a suspect dry run) takes precedence.
+# ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``; exploratory runs included)
+# exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that order: ``quant-lab:
+# [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``, ``[reference_bankrupt] ...``
+# and ``[exposure_clamped] ...``: "the run cannot answer" is not a success [OURS]. An error exit (a failed
+# look-ahead test or journal check, a suspect dry run) takes precedence.
 DEGRADED_CODE = "degraded_data"
 BANKRUPT_CODE = "bankrupt"
-REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"
+REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"  # evaluate.REFERENCE_BANKRUPT_REASON (a test checks)
 REFERENCE_BANKRUPT_CODE = "reference_bankrupt"
+EXPOSURE_CLAMPED_REASON = "net_leg_exposure_clamped"  # evaluate.EXPOSURE_CLAMPED_REASON (a test checks)
+EXPOSURE_CLAMPED_CODE = "exposure_clamped"
 
 
 def _degraded_reasons(decision: dict | None) -> list[str]:
@@ -521,11 +525,9 @@ def _report_degraded(decision: dict | None, where: str, net_leg: dict | None = N
     first (``net_leg_reference_bankrupt``; ``net_leg`` the result's block, for its date) has its own line,
     ``[reference_bankrupt]``."""
     reasons = _degraded_reasons(decision)
-    data = [r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON)]
-    if REFERENCE_BANKRUPT_REASON in reasons:
-        on = (net_leg or {}).get("reference_bankrupt") or "an unknown session"
-        msg = f"the matched reference went bankrupt on {on}: the net leg cannot judge (see {where})"
-        print(f"{PROG}: [{REFERENCE_BANKRUPT_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+    data = [
+        r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON)
+    ]
     if data:
         msg = f"the data cannot answer: {data} (see {where})"
         print(f"{PROG}: [{DEGRADED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
@@ -534,6 +536,16 @@ def _report_degraded(decision: dict | None, where: str, net_leg: dict | None = N
         msg = (f"the capital fell to zero on {bk.get('session')} (on_bankrupt {bk.get('mode')}): the run cannot "
                f"answer (see {where})")  # fmt: skip
         print(f"{PROG}: [{BANKRUPT_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+    nl = net_leg or {}
+    if REFERENCE_BANKRUPT_REASON in reasons:
+        on = nl.get("reference_bankrupt") or "an unknown session"
+        msg = f"the matched reference went bankrupt on {on}: the net leg cannot judge (see {where})"
+        print(f"{PROG}: [{REFERENCE_BANKRUPT_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+    if EXPOSURE_CLAMPED_REASON in reasons:
+        raw = nl.get("exposure_raw")
+        what = "an exposure" if raw is None else f"the exposure {raw:g}x"
+        msg = (f"{what} is beyond the matched book's bound: the net leg cannot judge (see {where})")  # fmt: skip
+        print(f"{PROG}: [{EXPOSURE_CLAMPED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
     return EXIT_DEGRADED if reasons else EXIT_OK
 
 

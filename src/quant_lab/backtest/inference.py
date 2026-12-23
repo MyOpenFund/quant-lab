@@ -719,7 +719,8 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
         if len(keep) < len(common):
             dropped["after_bankruptcy"] = len(common) - len(keep)
         common = keep
-        if bs is not None and (rs is None or bs < rs):
+        own = real.bankruptcy.session if getattr(real, "bankruptcy", None) is not None else None
+        if bs is not None and (own is None or bs < own):  # before the strategy's bankruptcy, in any mode
             bench_first = bs
     uninvested = set(flags.uninvested)
     stale = set(flags.stale)
