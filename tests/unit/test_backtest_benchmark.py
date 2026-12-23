@@ -82,6 +82,11 @@ def sheet(w: World, *, bench=BENCH, kinds=None, where="hypothesis", **over):
     return w.sheet(**d)
 
 
+def stop_off(w: World) -> dict:
+    """The delisting path of a one-name index class: the price-stop refusal off (it refuses such a gap first)."""
+    return {"universe": {"static": {"entities": list(w.entities)}, "delisting": {"prices_stop_share": None}}}
+
+
 def first_fill(res) -> date:
     return next(t.session for rec in res.intervals for t in rec.trades)
 
@@ -245,6 +250,10 @@ def test_benchmark_gap_refused_not_delisted():
     and a close, which would book the -30 % delisting return to the benchmark."""
     w = world(skip=_gap(6))
     with pytest.raises(QuantLabError, match="benchmark_delisted"):
+        benchmark_run(sheet(w, **stop_off(w)), w.catalog())
+    with pytest.raises(
+        QuantLabError, match=r"^\[prices_stop\] class 'idx': 1 of 1"
+    ):  # at the defaults, first
         benchmark_run(sheet(w), w.catalog())
 
 
@@ -352,7 +361,7 @@ def test_benchmark_order_cancelled_stale_after_decision_0():
     i = LONG.index(date(2024, 1, 31))
     gap = tuple(LONG[i + 1 : i + 7])
     w = world(days=LONG, skip=gap)
-    b = benchmark_run(sheet(w, schedule=MONTHLY), w.catalog())
+    b = benchmark_run(sheet(w, schedule=MONTHLY, **stop_off(w)), w.catalog())
     f = benchmark_session_flags(b)
     assert b.counters.get("cancelled_stale") == 1 and b.counters.get("delistings", 0) == 0
     assert f.first_fill == date(2024, 3, 1)
@@ -419,7 +428,7 @@ def test_benchmark_delisting_threshold_follows_publication_time(missing, refused
     w = world(skip=_gap(missing), lag=timedelta(hours=2))
     if refused:
         with pytest.raises(QuantLabError, match="benchmark_delisted"):
-            benchmark_run(sheet(w), w.catalog())
+            benchmark_run(sheet(w, **stop_off(w)), w.catalog())
     else:
         b = benchmark_run(sheet(w), w.catalog())
         assert b.counters["benchmark_stale_sessions"] == missing

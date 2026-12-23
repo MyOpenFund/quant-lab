@@ -32,6 +32,12 @@
       "code": "benchmark_absent",
       "message": "'NDX' has no stock price known at period.as_of",
       "fix": "pick an entity of the class with prices (see the benchmark question)"
+    },
+    {
+      "path": "universe.delisting.stale_sessions",
+      "code": "sparse_prints",
+      "message": "class 'stock': prices print every 62 sessions (median over 4 name(s)), so 61 sessions without a price lie between prints, at or above stale_sessions 5: every name would go stale between prints; set universe.delisting.stale_sessions to at least 62 and reuse_after_sessions above it",
+      "fix": "raise stale_sessions to the print spacing and reuse_after_sessions above it"
     }
   ],
   "warnings": [

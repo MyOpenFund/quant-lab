@@ -704,7 +704,8 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
 def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
     """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.input_problems``,
     the first refusal of each series; ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or
-    ``universe``."""
+    ``universe``; then the run's two pre-run data checks, ``[sparse_prints]`` (at
+    ``universe.delisting.stale_sessions``) and ``[prices_stop]`` for data that ends early (at ``period.end``)."""
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.universe import UniverseRule
     from quant_lab.pit.view import PointInTimeView
@@ -718,7 +719,20 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
         UniverseRule.from_sheet(s, book, root)
     except QuantLabError as e:
         return [_p("universe", e.code, e.message)]
-    return []
+    from quant_lab.backtest.universe import data_end_check, sparse_prints_check
+
+    out = []
+    checks = (
+        (sparse_prints_check, "universe.delisting.stale_sessions",
+         "raise stale_sessions to the print spacing and reuse_after_sessions above it"),
+        (data_end_check, "period.end",
+         "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"),
+    )  # fmt: skip
+    for check, path, fix in checks:
+        err = check(root, book, s)
+        if err is not None:
+            out.append(_p(path, err.code, err.message, fix))
+    return out
 
 
 # --- catalog checks -----------------------------------------------------------------------------------------

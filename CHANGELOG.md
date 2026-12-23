@@ -394,6 +394,10 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. Rows known
   before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
   each series (`InstrumentBook.input_problems`).
+- **A price file that stops, sparse prints.** A share of at least `prices_stop_share` of a class's live names going
+  stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
+  ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
+  reports both (`universe.prices_stop_check`, `data_end_check`, `sparse_prints_check`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -467,6 +471,10 @@ written against the development tree:
   dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
   dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value fixed in advance is still earned at
   its session: stamp `known_at` at that session's close).
+- **New refusals for stopping and sparse data**: a sheet whose class has every name (or 90 %) stop on one close,
+  a one-name class included, is `[prices_stop]` (it booked delistings); monthly or quarterly prints are
+  `[sparse_prints]` (they booked churn at -30 %). Raise `stale_sessions`, extend or cut the data, or set
+  `prices_stop_share: null`.
 
 ## 0.1.0 (unreleased)
 

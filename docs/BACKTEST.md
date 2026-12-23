@@ -288,6 +288,18 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
   `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
 - an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
   -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
+- a price file that stops is not a wave of delistings: at a period close where a share of at least
+  `prices_stop_share` (0.9) of a class's live names (a mark, not delisted, not stale at the previous close) goes
+  stale, the run is refused (`[prices_stop]`, naming the class, `k of n`, the last session with their prices and
+  the benign causes: another calendar's holiday, prices published `stale_sessions` sessions late). Every class
+  counts (a benchmark-only index class too), whatever its size: a one-name class is refused by its own stop (set
+  `prices_stop_share: null` to book it as a delisting). Data that ends before `period.end` is refused before the
+  search ledger's start entry, on the root view, with the same division (no trial recorded); `validate` reports it
+  at `period.end`. Archetypes at `stale_sessions` 5: 27 of 30 names stale on one close refuse, 26 of 30 book 26
+  delistings; data ending 5 sessions or fewer before the period's end is not refused (the marks are carried);
+- prints spaced so that at least `stale_sessions` sessions lie between two of them (median over a class's names,
+  monthly or quarterly data) are refused before the run (`[sparse_prints]`, quoting the spacing; `validate` at
+  `universe.delisting.stale_sessions`): raise `stale_sessions` to the spacing and `reuse_after_sessions` above it;
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
   equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
 - a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
@@ -1885,7 +1897,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
-| prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
+| prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run (`[prices_stop]`, in the run and, for data that ends early, before it); no minimum class size; none: off | `DelistingSpec.prices_stop_share`, `universe.prices_stop_check`, `universe.data_end_check` | [OURS] |
+| sparse prints | a class whose median print spacing leaves at least `stale_sessions` sessions between prints is refused before the run (`[sparse_prints]`) | `universe.sparse_prints_check` | [OURS] |
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |

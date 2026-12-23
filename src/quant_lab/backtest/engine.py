@@ -64,7 +64,14 @@ from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
 from quant_lab.backtest.schedule import availability_rule, decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
-from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
+from quant_lab.backtest.universe import (
+    DelistingPolicy,
+    UniverseRule,
+    data_end_check,
+    members_hash,
+    prices_stop_check,
+    sparse_prints_check,
+)
 from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
@@ -592,6 +599,11 @@ def _run(
     else:
         booking_read(book.check_inputs, root)
         rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
+        # refused before the search ledger's start entry: data that cannot make a run (no trial recorded)
+        for check in (sparse_prints_check, data_end_check):
+            err = booking_read(check, root, book, sheet)
+            if err is not None:
+                raise err
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
     avail = availability_rule(sheet)
@@ -622,6 +634,8 @@ def _run(
     stream_out: list[tuple] = []
     universes: list[tuple[str, ...]] = []
     newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
+    live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
+    stop_share = sheet.universe.delisting.prices_stop_share
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
@@ -688,7 +702,20 @@ def _run(
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
                 cash_returns.append(per_year * days / 365.0)
             elif kind is CloseEnd:
-                stale = policy.stale_mask(cal, ledger.mark_days(), it.session)
+                marks = ledger.mark_days()
+                stale = policy.stale_mask(cal, marks, it.session)
+                live = ~np.isnat(marks) & ~ledger.delisted_mask()
+                prev = live_prev[0]
+                if prev is None:  # the period's first close: live at the session before it
+                    prev = live & ~policy.stale_mask(cal, marks, cal.sessions_in_range(
+                        it.session - timedelta(days=10), it.session - timedelta(days=1))[-1])  # fmt: skip
+                elif len(prev) < len(live):
+                    prev = np.concatenate([prev, np.zeros(len(live) - len(prev), dtype=bool)])
+                err = prices_stop_check(prev, stale, lambda: [book.class_of(e) for e in ledger.entities], stop_share,
+                                        it.session, marks, policy.stale_sessions)  # fmt: skip
+                if err is not None:
+                    raise err
+                live_prev[0] = live & ~stale
                 if stale.any():
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
