@@ -64,6 +64,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from quant_lab.backtest.costs import cost_sensitivity, costs_text, session_cost_terms
 from quant_lab.backtest.engine import BacktestResult, RunOptions, one_blas_thread, run_backtest
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
 from quant_lab.backtest.inference import (
@@ -88,6 +89,7 @@ from quant_lab.backtest.nulls import (
     _checkpoint_head,
     _model_info,
     combined_null_p,
+    gross_returns,
     needs_random_text,
     run_null,
 )
@@ -144,6 +146,7 @@ __all__ = [
     "baseline_sheet",
     "cash_metrics",
     "comparisons",
+    "declared_cost_bp",
     "declared_exposure",
     "equal_weight_exposure",
     "equal_weight_run",
@@ -155,6 +158,7 @@ __all__ = [
     "net_leg_exposure",
     "required_baselines",
     "run_baseline",
+    "run_costs",
     "target_exposure",
 ]
 
@@ -919,6 +923,28 @@ def comparisons(
     return {k: out[k] for k in COMPARISONS}
 
 
+def declared_cost_bp(sheet: StrategySheet) -> dict[str, float]:
+    """The instrument classes that declare a non-zero ``cost_bp``, by class name."""
+    return {name: float(c.cost_bp) for name, c in sheet.instruments.items()
+            if getattr(c, "cost_bp", None) is not None and float(c.cost_bp) > 0.0}  # fmt: skip
+
+
+def run_costs(sheet: StrategySheet, real: BacktestResult) -> dict[str, Any]:
+    """The cost sensitivity of ``real`` from its booked costs (``costs.cost_sensitivity``, no rerun) on the rows
+    the statistics read (up to the bankruptcy row under ``on_bankrupt: stop``): the gross excess return
+    (``nulls.gross_returns`` minus the cash return), the booked trading costs and the traded value over the
+    previous attribution equity (``costs.session_cost_terms``). Adds ``declared_bp`` (``declared_cost_bp``) and
+    ``text`` (``costs.costs_text``); the multiples are computed only with declared costs."""
+    k, v = session_cost_terms(real)
+    n = len(k)
+    g = gross_returns(real)[:n] - real.equity["cash_return"].to_numpy(dtype=float)[:n]
+    declared = declared_cost_bp(sheet)
+    out = cost_sensitivity(g, k, v, has_costs=bool(declared))
+    out["declared_bp"] = declared
+    out["text"] = costs_text(out)
+    return out
+
+
 def _low_beta(risk: dict[str, Any] | None) -> Disclosure | None:
     beta = None if risk is None else _f(risk.get("beta_dimson"))
     if beta is None or abs(beta) >= BENCHMARK_LOW_BETA:
@@ -1001,6 +1027,7 @@ class Evaluation:
     exposure: dict[str, Any] = field(default_factory=dict)
     net_leg: NetLeg | None = None
     comparisons: dict[str, dict[str, Any]] = field(default_factory=dict)
+    costs: dict[str, Any] = field(default_factory=dict)
 
     @property
     def degraded(self) -> bool:
@@ -1018,7 +1045,7 @@ class Evaluation:
             "decision": self.decision, "disclosures": notes(self.disclosures), "warnings": notes(self.warnings),
             "degraded": self.degraded, "exposure": self.exposure,
             "net_leg": None if self.net_leg is None else self.net_leg.to_dict(),
-            "comparisons": self.comparisons,
+            "comparisons": self.comparisons, "costs": self.costs,
         })  # fmt: skip
 
 
@@ -1479,6 +1506,12 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
                  ew_matched=matched)  # fmt: skip
     disclosures.extend(nl.disclosures)
     compared = comparisons(sheet, real, benchmark=bench, exposure=nu, ew_matched=matched)
+    # 6. the cost sensitivity, from the booked costs
+    costs = run_costs(sheet, real)
+    if costs["net_at"] is not None:
+        disclosures.append(Disclosure("costs_scaled_first_order", "the net excess at twice and five times the "
+                                      "declared costs subtracts the scaled booked costs: the run's sizing does not "
+                                      "follow them (first order); borrow and financing are not scaled"))  # fmt: skip
     if nl.judged is not None and sheet.hypothesis is not None:
         mde[sheet.hypothesis.quantity] = _mde(nl.judged, np.zeros(0), "sidak", None, float(nl.n_trials))
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
@@ -1500,4 +1533,5 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         exposure,
         nl,
         compared,
+        costs,
     )

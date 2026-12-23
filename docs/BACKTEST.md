@@ -1143,6 +1143,22 @@ The order is fixed:
    corrected p stay in `decision`. Without a benchmark the last two carry `reason: "no_benchmark"`. With one, a
    Dimson beta (`risk.beta_dimson`) below `evaluate.BENCHMARK_LOW_BETA` (0.2) in absolute value is disclosed
    `benchmark_explains_little`: alpha and the active return then say little more than the excess return.
+7. **Costs** (`evaluate.run_costs`, `Evaluation.costs`, from the booked costs: no rerun; the formulas in
+   `quant_lab.backtest.costs`). On the rows the statistics read (up to the bankruptcy row under `stop`), per
+   session `g` the gross excess return (`nulls.gross_returns` minus the cash return), `k` the booked trading costs
+   and `v` the traded value (the sum of `|trade.value|`), both over the previous attribution equity
+   (`costs.session_cost_terms`; a row without equity to scale by is dropped, a row with a NaN in any of the three
+   leaves all three). `break_even_bp = 1e4 mean(g) / mean(v)` is the flat one-way cost, in bp of the traded value,
+   that takes the mean gross excess to 0 (`None` without trading; it comes from the traded value, so it is there
+   with no cost declared); `break_even_multiple = mean(g) / mean(k)` the multiple of the declared costs that does it
+   (`None` without declared or booked costs); `net_at` holds, for each multiple of `costs.COST_MULTIPLES` (2 and 5),
+   the series `g − m k` with its `mean`, `annual` (× 252), EWC `t` and one-sided `p_one_sided` (`greater`: does the
+   book still beat cash), `None` when no class declares a non-zero `cost_bp` (`declared_bp` lists those that do). A
+   non-positive gross mean sets `loses_before_costs` and the break-even is reported as computed (at or below 0);
+   `text` (`costs.costs_text`) says "the strategy loses before costs: no cost level breaks even", else "break-even
+   cost <x> bp of the traded value; at twice the declared costs the mean excess is <y> a year, at five times <z>".
+   The scaling is first order (the sizing does not follow the scaled costs) and borrow and financing, cash legs,
+   are not scaled: disclosed `costs_scaled_first_order`.
 
 An evaluation that raises, during `run_backtest(out_dir=...)`, fails the run after the search ledger recorded
 it: the ledger holds a complete run (its completion entry and series, so later corrections count it) and the
@@ -1752,6 +1768,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | reference exposure | 0 for `excess_return`, 1 for `active_return`; none for `alpha` and `signal_link` | `evaluate.REFERENCE_EXPOSURE` | spec |
 | comparisons | cash, matched equal-weight, benchmark, alpha; against 0, uncorrected, the hypothesis' direction (`greater` for `two_sided` or none) | `evaluate.COMPARISONS` | spec; the direction rule [OURS] |
 | low beta | `|beta_dimson| < 0.2` discloses `benchmark_explains_little` | `evaluate.BENCHMARK_LOW_BETA` | [OURS] |
+| cost multiples | the net excess at 2x and 5x the declared costs, from the booked costs (first order: the sizing does not follow; borrow and financing not scaled) | `costs.COST_MULTIPLES` | spec |
+| break-even cost | `1e4 mean(g) / mean(v)` bp of the traded value; `mean(g) / mean(k)` of the declared costs; a non-positive gross mean reported as computed | `costs.cost_sensitivity` | spec |
+| cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless, warned) | `validate.COST_TIERS` | [OURS] |
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series without variance: t 0, p 1, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |

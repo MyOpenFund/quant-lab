@@ -350,6 +350,10 @@ written against the development tree:
   realised variation of the net exposure in an evaluation (`nulls.NET_EXPOSURE_VARIES_SD`, `run_null(...,
   exposure_sd=)`): a threshold or score rule whose exposure stays put loses it, any rule whose exposure moves gets it;
   a direct `run_null` without `exposure_sd` keeps the rule-name trigger.
+- `Evaluation.costs` (`quant_lab.backtest.costs`): the break-even cost in bp of the traded value, the break-even
+  multiple of the declared costs and the net excess at 2x and 5x them, from the booked costs (no rerun), disclosed
+  `costs_scaled_first_order`; a non-positive gross mean reads "the strategy loses before costs".
+  `validate.COST_TIERS` holds the cost and borrow tiers a costs answer offers.
 - The equal-weight baseline is held at the strategy's realised net exposure by default
   (`evaluation.equal_weight.exposure`: `realised_mean`, `declared` or a number), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and
