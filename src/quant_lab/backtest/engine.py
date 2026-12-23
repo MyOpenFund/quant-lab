@@ -40,7 +40,7 @@ import pandas as pd
 
 from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
-from quant_lab.backtest.execution import Order, get_executor
+from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -531,6 +531,7 @@ def _run(
     on_start: Callable[[str, Any], None] | None = None,
 ) -> BacktestResult:
     decisions = decision_schedule(sheet)
+    replaced = check_orders_can_fill(sheet, decisions)  # reads no data: refused before the ledger records
     if opts.stop_at is not None:
         stop_at = ensure_utc(opts.stop_at, "stop_at")
         if opts.stop_after is not None:
@@ -872,6 +873,11 @@ def _run(
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     disc = list(book.disclosures) + list(rule_disclosures)
+    if replaced:
+        disc.append(Disclosure("orders_replaced_before_session", f"{replaced} of {len(decisions) - 1} order(s) "
+                               "were replaced before their session closed (schedule.time "
+                               f"{sheet.schedule.time}, cutoff_local {sheet.execution.availability.cutoff_local}): "
+                               "the next decision came first and cancelled them unfilled", replaced))  # fmt: skip
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",

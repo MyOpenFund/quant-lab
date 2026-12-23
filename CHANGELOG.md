@@ -378,6 +378,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   default; `cutoff_instant(day)`), which fixes `24/7`, where every decision went to the next session. Daily
   sheets off XNYS at the defaults now fill (at 16:00 their orders were replaced before their session).
   `validate`'s `fill_time` question is worded from the calendar's close.
+- **Orders replaced before their session.** A schedule whose orders mostly go to a session that closes after the
+  next decision (an explicit 16:00 daily off XNYS, `lag_sessions: 1` daily) is refused, `[orders_cannot_fill]`,
+  before the ledger records it (`execution.ORDERS_REPLACED_REFUSE_SHARE`, 0.5); below the share the run discloses
+  `orders_replaced_before_session`. `validate` reports it at `schedule.time` and, with a catalog, warns
+  `fills_wait_for_publication` (`FILLS_WAIT_WARN_SHARE`, 0.1).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

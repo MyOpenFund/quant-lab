@@ -954,9 +954,9 @@ def test_a_period_ending_near_the_calendars_end_checks(tmp_path, lag):
     for e, slope in (("A", 1.0), ("B", 0.5), ("C", -0.2)):
         for i, d in enumerate(hist):
             w.price(e, d, 100 + i * slope)
-    path = momentum(
-        w, tmp_path / "data", execution={"availability": {"lag_sessions": lag}}, schedule={"daily": True}
-    )
+    # daily with a lag of two sessions replaces every order before its session ([orders_cannot_fill]): weekly
+    schedule = {"daily": True} if lag == 0 else {"weekly": "wed"}
+    path = momentum(w, tmp_path / "data", execution={"availability": {"lag_sessions": lag}}, schedule=schedule)
     res = run_sheet(path)
     c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
     assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}

@@ -254,6 +254,30 @@ orders below `DUST_UNITS` are not placed. An order still unfilled at the next de
 (`unfilled_orders`); an order on a stale or delisted entity is cancelled. Costs are `cost_bp` of the traded
 value; a sheet without costs discloses `no_costs`.
 
+**Orders replaced before their session.** A decision's order is *replaced before its session* when the close of
+its first tradable session comes strictly after the next decision's instant (`execution.replaced_before_session`,
+which reads the calendar only; a close at the next decision counts as closed). When that holds for at least
+`ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions but the last, the run is refused (`[orders_cannot_fill]`,
+before the search ledger's start entry; `validate` reports it at `schedule.time`); below, and above zero, the run
+discloses `orders_replaced_before_session` with the count. Daily, explicit `time: "16:00"` and
+`cutoff_local: "16:00"`, 2015-2019:
+
+| Calendar | Replaced / decisions | Result |
+|---|---|---|
+| XNYS, XTKS, XHKG, XASX, XSHG, XTSE, XBOM (close at or before 16:00) | 0 | not replaced |
+| XKRX (the exam day closes at 16:30) | 5 / 1226 | disclosed |
+| XLON, XSWX | 1253 / 1263, 1253 / 1253 | refused |
+| XPAR, XAMS, XMAD | 1271 / 1277 | refused |
+| XETR | 1256 / 1261 | refused |
+| BVMF, `24/7` | every one | refused |
+| any calendar at the defaults (`close`) | 0 | not replaced |
+| XNYS daily, `lag_sessions: 1` | every one | refused |
+| weekly or monthly, any calendar, 16:00 | 0 | not replaced |
+
+With a catalog, `validate` warns `fills_wait_for_publication` when at least `FILLS_WAIT_WARN_SHARE` (0.1) of the
+closes the orders fill at (each decision's first tradable session, per name, first prints only) are known after
+the next decision, with the median delay after the close.
+
 ## The ledger
 
 One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 at the first mark) and units
@@ -1861,6 +1885,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | decision time and price cutoff | `close`: each session's close (early closes included); a local `HH:MM` when written | `ScheduleSpec.time`, `AvailabilityBlock.cutoff_local` | [OURS]: a decision sees its own session's close on every calendar |
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
+| orders replaced before their session | refused (`[orders_cannot_fill]`) from a share of 0.5 of the decisions but the last; disclosed below | `execution.ORDERS_REPLACED_REFUSE_SHARE` | [OURS] |
+| fills waiting for publication | warned from a share of 0.1 of the fill sessions' closes known after the next decision | `validate.FILLS_WAIT_WARN_SHARE` | [OURS]: one close in ten |
 | prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |

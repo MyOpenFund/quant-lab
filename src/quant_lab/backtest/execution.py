@@ -15,6 +15,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import pairwise
 from typing import Protocol
 
 import numpy as np
@@ -23,7 +24,13 @@ from quant_lab.backtest.instruments import MarkBatch, NewMark
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
 
-__all__ = ["DefaultExecutor", "Executor", "Order", "TradeRecord", "get_executor"]
+__all__ = ["ORDERS_REPLACED_REFUSE_SHARE", "DefaultExecutor", "Executor", "Order", "TradeRecord",
+           "check_orders_can_fill", "get_executor", "replaced_before_session"]  # fmt: skip
+
+ORDERS_REPLACED_REFUSE_SHARE = 0.5
+"""[OURS] A schedule whose orders are replaced before their session closes at this share of its decisions (all
+but the last) or more is refused (``[orders_cannot_fill]``): most of its orders could never fill. Below it, and
+above zero, the run discloses ``orders_replaced_before_session``."""
 
 COUNTERS = ("unfilled_orders", "orders_placed", "cancelled_stale", "cancelled_delisted")
 CANCEL_REASONS = ("stale", "delisted")
@@ -175,6 +182,55 @@ class DefaultExecutor:
 def _fills(known_at: datetime, observed_at: datetime, session: date, o: Order) -> bool:
     """The fill rule: known and observed after the decision, on or after its first tradable session."""
     return known_at > o.placed_at and observed_at > o.placed_at and session >= o.first_session
+
+
+def replaced_before_session(decisions, rule: AvailabilityRule, calendar) -> tuple[int, ...]:
+    """The indices ``d`` (every decision but the last) whose order is replaced before its session: the close of
+    its first tradable session ``fs(d) = rule.first_tradable_session(t_d)`` comes strictly after the next
+    decision's instant ``t_{d+1}`` (a close at the next decision counts as closed). Reads the calendar only."""
+    out = []
+    for d, nxt in pairwise(decisions):
+        if calendar.close_utc(rule.first_tradable_session(d.at)) > nxt.at:
+            out.append(d.index)
+    return tuple(out)
+
+
+def check_orders_can_fill(sheet, decisions=None) -> int:
+    """The number of the sheet's orders replaced before their session (``replaced_before_session`` on
+    ``decisions``, by default the sheet's whole schedule); ``[orders_cannot_fill]`` when they are at least
+    ``ORDERS_REPLACED_REFUSE_SHARE`` of the decisions but the last. Reads no data."""
+    from quant_lab.backtest.schedule import (
+        availability_rule,
+        calendar_place,
+        decision_schedule,
+        regular_close,
+    )
+    from quant_lab.pit.calendar import TradingCalendar
+
+    ds = decision_schedule(sheet) if decisions is None else decisions
+    name = sheet.schedule.calendar
+    rule = availability_rule(sheet)
+    replaced = replaced_before_session(ds, rule, TradingCalendar(name))
+    n = len(ds) - 1
+    if n <= 0 or len(replaced) < ORDERS_REPLACED_REFUSE_SHARE * n:
+        return len(replaced)
+    close = regular_close(name, sheet.period.start, sheet.period.end).strftime("%H:%M")
+    av = sheet.execution.availability
+    lag = f", lag_sessions {av.lag_sessions}" if av.lag_sessions else ""
+    fixes = ["leave schedule.time and execution.availability.cutoff_local at close"]
+    if av.lag_sessions:
+        fixes.append("lower execution.availability.lag_sessions")
+    if av.cutoff_local != "close":
+        fixes.append(f"set cutoff_local to {close} (the close) to trade the same session")
+    fixes.append("decide less often")
+    raise QuantLabError(
+        "orders_cannot_fill",
+        f"{len(replaced)} of {n} orders ({len(replaced) / n:.1%}) on {name} are replaced before their session "
+        f"closes (refused from {ORDERS_REPLACED_REFUSE_SHARE:.0%}): with schedule.time {sheet.schedule.time} and "
+        f"cutoff_local {av.cutoff_local}{lag}, each order goes to a session whose close ({close} "
+        f"{calendar_place(name)} on a regular day) comes after the next decision, which replaces it; "
+        + ", or ".join(fixes),
+    )
 
 
 def get_executor(name: str, rule: AvailabilityRule, book=None) -> Executor:

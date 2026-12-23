@@ -761,3 +761,46 @@ def test_weekly_xlon_now_sees_the_decision_days_close():
     assert all(
         dl["mark_known_at"].date() < date.fromisoformat(dl["session"]) for dl in old.decision_lines[1:]
     )
+
+
+# --- orders replaced before their session ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cal", ["XLON", "XPAR", "XETR", "24/7"])
+def test_explicit_16_daily_after_16_is_refused(cal):
+    w = world_on(cal, end=date(2019, 3, 29))
+    s = constant_sheet(w, schedule={"calendar": cal, "daily": True, "time": "16:00"},
+                       execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\].*close"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+
+
+def test_lag_one_daily_is_refused_on_xnys():
+    w = world_on("XNYS", end=date(2019, 3, 29))
+    s = constant_sheet(w, schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}})
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\]"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+
+
+def test_refused_before_the_ledger_records(tmp_path):
+    w = world_on("XLON", end=date(2019, 3, 29))
+    s = constant_sheet(w, schedule={"calendar": "XLON", "daily": True, "time": "16:00"},
+                       execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\]"):
+        run_backtest(s, w.catalog(), options=RunOptions(ledger=tmp_path / "l", out_dir=tmp_path / "run"))
+    assert not (tmp_path / "l" / "entries.jsonl").exists()
+
+
+def test_xkrx_exam_day_is_disclosed_not_refused():
+    w = world_on("XKRX", start=date(2019, 10, 1), end=date(2019, 12, 31))
+    s = constant_sheet(w, schedule={"calendar": "XKRX", "daily": True, "time": "16:00"},
+                       execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+    d = {x.code: x for x in res.disclosures}["orders_replaced_before_session"]
+    assert d.count == 1 and "1 of" in d.message and "schedule.time" in d.message
+    # the replaced order is cancelled unfilled at the next decision (2019-11-14), its session still open
+    i = next(k for k, dl in enumerate(res.decision_lines) if dl["session"] == "2019-11-13")
+    assert any(c[1] == "unfilled" for c in res.intervals[i].cancelled)
+    clean = run_backtest(constant_sheet(w, schedule={"calendar": "XKRX", "daily": True}), w.catalog(),
+                         options=RunOptions(ledger=False))  # fmt: skip
+    assert "orders_replaced_before_session" not in {x.code for x in clean.disclosures}

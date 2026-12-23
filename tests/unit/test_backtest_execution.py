@@ -14,6 +14,7 @@ from quant_lab.backtest.execution import DefaultExecutor, Order, get_executor
 from quant_lab.backtest.instruments import FirstMark, NewMark
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.availability import AvailabilityRule
+from quant_lab.pit.calendar import TradingCalendar
 
 TUE, WED, THU, FRI = date(2024, 1, 9), date(2024, 1, 10), date(2024, 1, 11), date(2024, 1, 12)
 MON = date(2024, 1, 8)
@@ -188,3 +189,105 @@ def test_fill_is_the_first_eligible_event(stream, minutes, lag):
     oracle = next((e for e in events if e.known_at > t and e.observed_at > t and e.session >= fs), None)
     fills = [f for f in (feed(led, ex, e) for e in events) if f]
     assert (fills[0].session if fills else None) == (oracle.session if oracle else None)
+
+
+# ---------------------------------------------------------------- orders replaced before their session
+
+
+def _daily_sheet(cal, start=date(2015, 1, 1), end=date(2019, 12, 31), **schedule):
+    from backtest_world import sheet_dict
+    from quant_lab.backtest import parse_sheet
+
+    availability = schedule.pop("availability", {})
+    d = sheet_dict(
+        period={"start": start.isoformat(), "end": end.isoformat(), "as_of": "2030-01-01T00:00:00Z"},
+        schedule={"calendar": cal, **({} if "weekly" in schedule else {"daily": True}), **schedule},
+    )
+    d["execution"] = {"availability": availability}
+    return parse_sheet(d)
+
+
+def _replaced(sheet):
+    from quant_lab.backtest.execution import replaced_before_session
+    from quant_lab.backtest.schedule import availability_rule, decision_schedule
+
+    ds = decision_schedule(sheet)
+    return replaced_before_session(ds, availability_rule(sheet), TradingCalendar(sheet.schedule.calendar)), ds
+
+
+# measured on each calendar for 2015-01-01..2019-12-31 (24 and 31 December inside), daily, 16:00 and cutoff 16:00
+@pytest.mark.parametrize(
+    "cal,replaced,total",
+    [("XLON", 1253, 1263), ("XPAR", 1271, 1277), ("XAMS", 1271, 1277), ("XMAD", 1271, 1277),
+     ("XETR", 1256, 1261), ("XKRX", 5, 1226), ("XSWX", 1253, 1253), ("BVMF", 1233, 1233), ("24/7", 1825, 1825),
+     ("XNYS", 0, 1257), ("XTKS", 0, 1221), ("XHKG", 0, 1229), ("XASX", 0, 1264), ("XSHG", 0, 1218),
+     ("XTSE", 0, 1253), ("XBOM", 0, 1227)],
+)  # fmt: skip
+def test_replaced_counts_on_a_period_with_early_closes(cal, replaced, total):
+    idx, ds = _replaced(_daily_sheet(cal, time="16:00", availability={"cutoff_local": "16:00"}))
+    assert len(idx) == replaced and len(ds) - 1 == total
+    assert all(0 <= i < len(ds) - 1 for i in idx) and list(idx) == sorted(set(idx))
+
+
+def test_xkrx_replaced_orders_are_the_late_exam_days():  # the Korean exam day closes at 16:30
+    idx, ds = _replaced(_daily_sheet("XKRX", time="16:00", availability={"cutoff_local": "16:00"}))
+    assert [ds[i + 1].session for i in idx] == [date(2016, 11, 17), date(2017, 11, 16), date(2017, 11, 23),
+                                                date(2018, 11, 15), date(2019, 11, 14)]  # fmt: skip
+
+
+@pytest.mark.parametrize("cal", ["XNYS", "XLON", "XPAR", "XETR", "XKRX", "XTKS", "BVMF", "XSWX", "24/7"])
+def test_defaults_replace_nothing_anywhere(cal):
+    assert _replaced(_daily_sheet(cal))[0] == ()
+    assert _replaced(_daily_sheet(cal, close_margin=15))[0] == ()
+
+
+def test_weekly_at_16_replaces_nothing():
+    assert _replaced(_daily_sheet("XLON", time="16:00", availability={"cutoff_local": "16:00"},
+                                  weekly="tue"))[0] == ()  # fmt: skip
+
+
+def test_lag_one_daily_replaces_all_but_the_last():
+    idx, ds = _replaced(_daily_sheet("XNYS", end=date(2015, 3, 31), availability={"lag_sessions": 1}))
+    assert len(idx) == len(ds) - 1
+
+
+def test_the_replaced_test_reads_the_calendar_only():  # equality counts as closed: no price is involved
+    from quant_lab.backtest.execution import replaced_before_session
+    from quant_lab.backtest.schedule import Decision
+
+    cal = TradingCalendar("XNYS")
+    rule = AvailabilityRule()
+    tue, wed = date(2024, 1, 9), date(2024, 1, 10)
+    at_close = (Decision(0, tue, cal.close_utc(tue)), Decision(1, wed, cal.close_utc(wed)))
+    assert replaced_before_session(at_close, rule, cal) == ()
+    a_minute_early = (at_close[0], Decision(1, wed, cal.close_utc(wed) - timedelta(minutes=1)))
+    assert replaced_before_session(a_minute_early, rule, cal) == (0,)
+    assert replaced_before_session(at_close[:1], rule, cal) == ()
+
+
+def test_orders_cannot_fill_names_the_calendar_and_the_fixes():
+    from quant_lab.backtest.execution import ORDERS_REPLACED_REFUSE_SHARE, check_orders_can_fill
+
+    assert ORDERS_REPLACED_REFUSE_SHARE == 0.5
+    s = _daily_sheet("XLON", end=date(2015, 3, 31), time="16:00", availability={"cutoff_local": "16:00"})
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\]") as e:
+        check_orders_can_fill(s)
+    msg = str(e.value)
+    assert (
+        "XLON" in msg
+        and "16:30 London" in msg
+        and "schedule.time 16:00" in msg
+        and "cutoff_local 16:00" in msg
+    )
+    assert "leave schedule.time and execution.availability.cutoff_local at close" in msg
+    assert "decide less often" in msg
+    assert check_orders_can_fill(_daily_sheet("XLON", end=date(2015, 3, 31))) == 0
+    s = _daily_sheet("XKRX", start=date(2019, 10, 1), time="16:00", availability={"cutoff_local": "16:00"})
+    assert check_orders_can_fill(s) == 1
+
+
+def test_lag_refusal_names_lag_sessions():
+    from quant_lab.backtest.execution import check_orders_can_fill
+
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\].*lag_sessions 1"):
+        check_orders_can_fill(_daily_sheet("XNYS", end=date(2015, 3, 31), availability={"lag_sessions": 1}))
