@@ -709,3 +709,36 @@ def test_never_priced_lists_the_first_names_only():
     msg = {x.code: x for x in res.disclosures}["never_priced"].message
     assert f"{len(ghosts)} name(s) never priced" in msg and ", ...)" in msg
     assert all(g in msg for g in ghosts[:NEVER_PRICED_SHOWN]) and ghosts[-1] not in msg
+
+
+def _members_world() -> World:
+    w = flat_world(growth={"A": 1.002, "B": 0.999})
+    for e in ("A", "B"):
+        w.member(e, DAYS[0])
+    return w
+
+
+def test_prepared_of_an_ex_post_run_is_refused_for_the_honest_catalog():
+    """The roles of the tables enter the data fingerprint: a run prepared on a catalog that reads ``members`` as
+    system knowledge is not the honest catalog's run."""
+    w = _members_world()
+    s = constant_sheet(w)
+    ex = run_backtest(
+        s, w.catalog(system_knowledge={"members": "ex post"}), options=RunOptions(lookahead=False)
+    )
+    honest = run_backtest(s, w.catalog(), options=RunOptions(lookahead=False))
+    assert ex.data_fingerprint != honest.data_fingerprint
+    with pytest.raises(QuantLabError, match=r"^\[prepared_mismatch\]"):
+        run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, prepared=ex.prepared))
+
+
+def test_a_changed_disk_refuses_the_run(tmp_path):
+    w = flat_world()
+    cat = w.file_catalog(tmp_path)
+    s = constant_sheet(w)
+    assert run_backtest(s, cat, options=RunOptions(lookahead=False)).data_fingerprint
+    p = tmp_path / "series.csv"
+    p.write_text(p.read_text(encoding="utf-8") + "close,A,2024-04-01,2024-04-01T20:00:00+00:00,"
+                 "2024-04-01T20:00:00+00:00,published,test,100.0\n", encoding="utf-8")  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[source_changed\].*series\.csv"):
+        run_backtest(s, cat, options=RunOptions(lookahead=False))

@@ -367,6 +367,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **The data fingerprint identifies the data.** Snapshot inputs carry their source's table roles other than
+  `observations` (`SnapshotInput.roles`), so reading a table as system knowledge changes the fingerprint (a prepared
+  run of the other reading is `[prepared_mismatch]`). File sources hash the bytes they parse; a file changed on disk
+  after it was read refuses the run (`[source_changed]`); `collect_inputs(basis="disk")` and the sources'
+  `disk_fingerprint()` hash the disk as it stands (`verify_snapshot`). `load_embedding_set` takes `files=` (bytes
+  already read).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -409,6 +415,9 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- **Data fingerprints change only for a catalog with a `system_knowledge` table** (its roles enter the fingerprint);
+  a manifest without `roles` reads and keeps its id. A file source edited after it was built is `[source_changed]`
+  (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
 
 ## 0.1.0 (unreleased)
 

@@ -148,6 +148,12 @@ registration commit. The dates are recorded in the result and printed in the rep
 
 `create_snapshot(catalog, dir)` writes a manifest of every input the catalog reads: its name (source name
 and file name, never a path), sha256, row count and latest known-at. Its id is the hash of those inputs,
-so the same data gives the same id. `verify_snapshot` refuses a catalog whose inputs differ
-(`[snapshot_mismatch]`, naming the changed, missing and added inputs). The gate requires the registration
+so the same data gives the same id. An input also carries the roles of its source's tables other than
+`observations` (`roles`, from the source's `table_roles()`, written only when there are some): a catalog that reads a
+table as system knowledge has another id than one that reads it on the clock, and a catalog without such a table
+keeps the id it had before roles were recorded. File sources read each file once, hash those bytes and parse them,
+so the fingerprint names the data served; `fingerprint()` refuses with `[source_changed]` a file the disk no longer
+holds as read (rebuild the catalog), and a run takes that fingerprint (`collect_inputs(basis="loaded")`).
+`verify_snapshot` hashes the disk as it stands (`basis="disk"`, the sources' `disk_fingerprint()`) and refuses a
+catalog whose inputs differ (`[snapshot_mismatch]`, naming the changed, missing and added inputs). The gate requires the registration
 commit to predate the snapshot, and a confirmatory run checks that it read the snapshot the gate checked.

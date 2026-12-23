@@ -674,7 +674,9 @@ def test_file_vectors_fingerprint_one_input_per_file(tmp_path):
     assert copy.fingerprint() == fp
     meta = tmp_path / "v" / "meta.json"
     meta.write_text(meta.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    assert copy.fingerprint()[1].sha256 != fp[1].sha256
+    assert copy.disk_fingerprint()[1].sha256 != fp[1].sha256
+    with pytest.raises(QuantLabError, match=r"^\[source_changed\]"):  # the set read is no longer the disk's
+        copy.fingerprint()
 
 
 def test_file_vectors_refuses_missing_or_tampered_sets(tmp_path):

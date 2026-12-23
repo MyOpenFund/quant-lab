@@ -1871,6 +1871,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | reference growth tolerance | a journal growth re-derives within `1e-10 * max(1, |R|)` (the reference sums in its own order) | `reference.GROWTH_TOL` | [OURS] (1e-10 as the value recompute) |
 | reference fills | session, fill instant, `observed_at` and price equal, exactly | `journal.check_journal` | [OURS] |
 | check with data on other data | refused (`[data_mismatch]`): the catalog the sheet builds must carry the run's data fingerprint | `journal.check_journal` | [OURS] |
+| data fingerprint | the sorted inputs of every source (name, sha256 of the bytes read, rows, latest known-at, and the roles of the tables other than `observations`); a file changed on disk after its source read it refuses the run (`[source_changed]`) | `snapshot.collect_inputs`, `sources.files` | [OURS] |
 | unfilled orders re-derived | an `unfilled` or `end_of_run` cancellation fails when the reference fills the order at or before it | `journal.check_journal` | [OURS] |
 | reference staleness | at least `stale_sessions` sessions strictly between the mark known at a close and that close's session | `reference.ReferencePath.stale_closes` | `stale_sessions` from the sheet; the open interval [OURS], as the engine's register row |
 | reference session margin | sessions listed 60 days (plus twice the lag) past the period's end, up to the calendar's last session, for a late decision's first tradable session (still missing: `[calendar_out_of_range]`) | `reference.SESSION_MARGIN_DAYS` | [OURS] |

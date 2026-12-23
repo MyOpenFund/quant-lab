@@ -16,7 +16,9 @@ four and refuses any difference with ``[embedding_mismatch]``, so any edit of an
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -159,8 +161,11 @@ def save_embedding_set(es: EmbeddingSet, directory: str | Path) -> None:
     )
 
 
-def load_embedding_set(directory: str | Path) -> EmbeddingSet:
+def load_embedding_set(directory: str | Path, *, files: Mapping[str, bytes] | None = None) -> EmbeddingSet:
     """Read a set written by ``save_embedding_set``; the returned vectors are read-only.
+
+    ``files`` gives the three files' bytes already read (by name), for a caller that hashed them: the set is
+    parsed from those bytes, never read again from the directory.
 
     Missing files → ``[embedding_not_found]``; a ``meta.json`` without format ``quant-lab/embeddings/v1``
     → ``[bad_format]``; an unreadable file or any difference between the stored hashes, row count or
@@ -168,7 +173,8 @@ def load_embedding_set(directory: str | Path) -> EmbeddingSet:
     exception type only (no library text, no host path).
     """
     d = Path(directory)
-    missing = [n for n in (VECTORS_FILE, INDEX_FILE, META_FILE) if not (d / n).is_file()]
+    names = (VECTORS_FILE, INDEX_FILE, META_FILE)
+    missing = [n for n in names if (n not in files if files is not None else not (d / n).is_file())]
     if missing:
         raise QuantLabError("embedding_not_found", f"embedding set {d.name!r} lacks {missing}")
 
@@ -178,8 +184,15 @@ def load_embedding_set(directory: str | Path) -> EmbeddingSet:
     def unreadable(name: str, e: BaseException) -> QuantLabError:
         return mismatch(f"unreadable {name} ({type(e).__name__})")
 
+    def raw(name: str) -> io.BytesIO | Path:
+        return io.BytesIO(files[name]) if files is not None else d / name
+
     try:
-        meta = json.loads((d / META_FILE).read_text(encoding="utf-8"))
+        meta = json.loads(
+            files[META_FILE].decode("utf-8")
+            if files is not None
+            else (d / META_FILE).read_text(encoding="utf-8")
+        )
     except Exception as e:
         raise unreadable(META_FILE, e) from e
     if not isinstance(meta, dict):
@@ -202,11 +215,11 @@ def load_embedding_set(directory: str | Path) -> EmbeddingSet:
     if meta.get("revision") != card.revision or meta.get("dtype") != DTYPE:
         raise mismatch(f"{META_FILE} revision or dtype disagrees with the card or {DTYPE}")
     try:
-        vectors = np.load(d / VECTORS_FILE, allow_pickle=False)
+        vectors = np.load(raw(VECTORS_FILE), allow_pickle=False)
     except Exception as e:
         raise unreadable(VECTORS_FILE, e) from e
     try:
-        index = pd.read_parquet(d / INDEX_FILE)
+        index = pd.read_parquet(raw(INDEX_FILE))
         chunk_ids = [str(x) for x in index["chunk_id"]]
         text_sha = [str(x) for x in index["text_sha256"]]
     except Exception as e:

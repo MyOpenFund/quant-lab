@@ -54,16 +54,26 @@ def event_known_at(event: Event) -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class SnapshotInput:
-    """One input of a snapshot: a file (or view) with its content hash, row count and latest known_at."""
+    """One input of a snapshot: a file (or view) with its content hash, row count and latest known_at.
+
+    ``roles`` lists, as sorted ``(table, role)`` pairs, the tables of the input's source whose role is not
+    ``observations`` (``collect_inputs`` fills it from the source's ``table_roles()``): reading a table as
+    system knowledge changes what a run may see, so it changes the data fingerprint.
+    """
 
     name: str
     sha256: str
     rows: int
     max_known_at: datetime | None
+    roles: tuple[tuple[str, str], ...] = ()
 
 
 @runtime_checkable
 class Source(Protocol):
+    """``fingerprint()`` identifies the data the source serves. A file source hashes its bytes when it reads
+    them and refuses with ``[source_changed]`` when the disk no longer holds them; it may also offer
+    ``disk_fingerprint()``, the same inputs hashed from the disk as it stands (``verify_snapshot`` reads it)."""
+
     name: str
     licence: str
 

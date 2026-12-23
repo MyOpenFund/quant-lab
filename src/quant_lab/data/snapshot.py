@@ -3,6 +3,10 @@
 Each input is named ``"<catalog source name>/<input name>"``; input names are file names or view labels,
 never paths, so a manifest carries no host path. ``snapshot_id`` is the sha256 of the canonical JSON of
 the sorted inputs, so the same data gives the same id whenever it is taken.
+
+An input carries the roles of its source's tables other than ``observations`` (``SnapshotInput.roles``), so a
+catalog that reads a table as system knowledge has another id than one that reads it on the clock. A manifest
+writes ``roles`` only when there are some: an input without them keeps the id it had before roles were recorded.
 """
 
 from __future__ import annotations
@@ -12,7 +16,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
@@ -47,13 +51,17 @@ class DataSnapshot:
 
 
 def input_dict(i: SnapshotInput) -> dict[str, Any]:
-    """One input as the manifest writes it (name, sha256, rows, latest known-at in UTC)."""
-    return {
+    """One input as the manifest writes it (name, sha256, rows, latest known-at in UTC, and ``roles`` as
+    ``[[table, role], ...]`` only when non-empty)."""
+    out: dict[str, Any] = {
         "name": i.name,
         "sha256": i.sha256,
         "rows": i.rows,
         "max_known_at": i.max_known_at.astimezone(UTC).isoformat() if i.max_known_at else None,
     }
+    if i.roles:
+        out["roles"] = [[t, r] for t, r in i.roles]
+    return out
 
 
 def _input_from(d: dict[str, Any]) -> SnapshotInput:
@@ -63,6 +71,7 @@ def _input_from(d: dict[str, Any]) -> SnapshotInput:
         d["sha256"],
         int(d["rows"]),
         ensure_utc(datetime.fromisoformat(known), f"input {d['name']!r} max_known_at") if known else None,
+        tuple((str(t), str(r)) for t, r in d.get("roles", ())),
     )
 
 
@@ -70,11 +79,35 @@ def _is_absolute(name: str) -> bool:
     return PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute() or name.startswith("~")
 
 
-def collect_inputs(catalog: Any) -> list[SnapshotInput]:
-    """Every input of every catalog source, qualified by source name and sorted by name."""
+Basis = Literal["loaded", "disk"]
+BASES = ("loaded", "disk")
+
+
+def _roles(src: Any) -> tuple[tuple[str, str], ...]:
+    """The source's tables whose role is not ``observations``, as sorted ``(table, role)`` pairs (none for a
+    source without ``table_roles()``)."""
+    get = getattr(src, "table_roles", None)
+    if not callable(get):
+        return ()
+    return tuple(sorted((str(t), str(r)) for t, r in get().items() if r != "observations"))
+
+
+def collect_inputs(catalog: Any, *, basis: Basis = "loaded") -> list[SnapshotInput]:
+    """Every input of every catalog source, qualified by source name and sorted by name, each with its source's
+    table roles.
+
+    ``basis="loaded"`` (a run) takes each source's ``fingerprint()``: the hash of the bytes it read, refused with
+    ``[source_changed]`` by a file source whose disk differs. ``basis="disk"`` (``verify_snapshot``) takes
+    ``disk_fingerprint()`` where a source has one, the files as they stand; other sources give ``fingerprint()``.
+    """
+    if basis not in BASES:
+        raise QuantLabError("bad_option", f"basis must be one of {BASES}, got {basis!r}")
     out: dict[str, SnapshotInput] = {}
     for source_name in catalog.names():
-        for i in catalog.get(source_name).fingerprint():
+        src = catalog.get(source_name)
+        disk = getattr(src, "disk_fingerprint", None) if basis == "disk" else None
+        roles = _roles(src)
+        for i in disk() if callable(disk) else src.fingerprint():
             if _is_absolute(i.name):
                 raise QuantLabError(
                     "absolute_path", f"source {source_name!r} names an input by an absolute path"
@@ -83,7 +116,7 @@ def collect_inputs(catalog: Any) -> list[SnapshotInput]:
             if name in out:
                 raise QuantLabError("duplicate_input", f"input {name!r} appears twice")
             known = ensure_utc(i.max_known_at, f"input {name!r} max_known_at") if i.max_known_at else None
-            out[name] = SnapshotInput(name, i.sha256, i.rows, known)
+            out[name] = SnapshotInput(name, i.sha256, i.rows, known, roles)
     return [out[n] for n in sorted(out)]
 
 
@@ -144,10 +177,12 @@ def read_snapshot(out_dir: str | Path) -> DataSnapshot:
 def verify_snapshot(snapshot: DataSnapshot, catalog: Any) -> None:
     """Refuse with ``[snapshot_mismatch]`` unless ``catalog``'s inputs are exactly the snapshot's.
 
-    The message names the changed, missing (in the snapshot, not the catalog) and added inputs.
+    The catalog's files are hashed as they stand on disk (``collect_inputs(basis="disk")``), so a file changed
+    since the catalog read it is a changed input here, not ``[source_changed]``. The message names the changed,
+    missing (in the snapshot, not the catalog) and added inputs.
     """
     then = {i.name: i for i in snapshot.inputs}
-    now = {i.name: i for i in collect_inputs(catalog)}
+    now = {i.name: i for i in collect_inputs(catalog, basis="disk")}
     changed = sorted(n for n in then.keys() & now.keys() if then[n] != now[n])
     missing = sorted(then.keys() - now.keys())
     added = sorted(now.keys() - then.keys())
