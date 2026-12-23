@@ -397,7 +397,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **A price file that stops, sparse prints.** A share of at least `prices_stop_share` of a class's live names going
   stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
   ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
-  reports both (`universe.prices_stop_check`, `data_end_check`, `sparse_prints_check`).
+  reports both. The stop is measured over a window of `stale_sessions` closes (staggered stops, renamed ids) and
+  replayed before the run close by close on the prints known then (publication lags); a class whose prices all
+  stop before the period is refused; sparse prints are measured per name; `names_stopped_together`,
+  `sparse_names` and `constant_prints_at_end` are disclosed; a class may set its own `prices_stop_share` (`off`
+  to disable it) (`universe.pre_run_checks`, `StopWindow`, `prices_stop_check`, `class_share`).
 - **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
   without a price is a new instrument (tracker, `MarketReader`, ledger and reference alike; `prices_resumed_as_new`,
   `late_after_reuse`); shorter gaps book the reversal, now disclosed (`delisting_reversed`, `reversals`).

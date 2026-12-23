@@ -66,11 +66,12 @@ from quant_lab.backtest.schedule import availability_rule, decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import (
     DelistingPolicy,
+    StopWindow,
     UniverseRule,
-    data_end_check,
+    class_share,
     members_hash,
+    pre_run_checks,
     prices_stop_check,
-    sparse_prints_check,
 )
 from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
@@ -623,10 +624,10 @@ def _run(
         booking_read(book.check_inputs, root)
         rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
         # refused before the search ledger's start entry: data that cannot make a run (no trial recorded)
-        for check in (sparse_prints_check, data_end_check):
-            err = booking_read(check, root, book, sheet)
-            if err is not None:
-                raise err
+        err, notes = booking_read(pre_run_checks, root, book, sheet)
+        if err is not None:
+            raise err
+        book.disclosures.extend(notes)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
     avail = availability_rule(sheet)
@@ -659,7 +660,7 @@ def _run(
     newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
     live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
     flagged: list[tuple[str, date, date, float]] = []  # growths beyond IMPLAUSIBLE_GROWTH, split or not
-    stop_share = sheet.universe.delisting.prices_stop_share
+    stop_window = StopWindow(policy.stale_sessions)
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
@@ -736,13 +737,14 @@ def _run(
                 stale = policy.stale_mask(cal, marks, it.session)
                 live = ~np.isnat(marks) & ~ledger.delisted_mask()
                 prev = live_prev[0]
-                if prev is None:  # the period's first close: live at the session before it
-                    prev = live & ~policy.stale_mask(cal, marks, cal.sessions_in_range(
-                        it.session - timedelta(days=10), it.session - timedelta(days=1))[-1])  # fmt: skip
-                elif len(prev) < len(live):
-                    prev = np.concatenate([prev, np.zeros(len(live) - len(prev), dtype=bool)])
-                err = prices_stop_check(prev, stale, lambda: [book.class_of(e) for e in ledger.entities], stop_share,
-                                        it.session, marks, policy.stale_sessions)  # fmt: skip
+                if prev is None:  # the period's first close: live at the session before it (by session index)
+                    days_ = cal.session_days()
+                    k_ = int(np.searchsorted(days_, np.datetime64(it.session, "D")))
+                    before = days_[k_ - 1].astype(date) if k_ else it.session
+                    prev = live & ~policy.stale_mask(cal, marks, before)
+                start, hit = stop_window.step(prev, live & ~stale, stale)
+                err = prices_stop_check(start, hit, lambda: [book.class_of(e) for e in ledger.entities],
+                                        lambda c: class_share(book, c, sheet), it.session, marks)  # fmt: skip
                 if err is not None:
                     raise err
                 live_prev[0] = live & ~stale

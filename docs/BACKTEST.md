@@ -17,7 +17,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | top level | `schema`, `id`, `label`, `question`, `family`, `seed` (0), `description` |
 | `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
-| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `resume_beyond_bound` (`new_instrument`, or `reverse`) |
+| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `resume_beyond_bound` (`new_instrument`, or `reverse`), `prices_stop_share` (none: the universe's; a share; `off`) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
 | `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`)) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
@@ -302,18 +302,28 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
   or quarterly prints (spacing 21 or 63) raise `stale_sessions` above their spacing and `reuse_after_sessions` to
   at least `stale_sessions + 2`. A single booked growth beyond x5 or /5 with no split in its segment (a reused id
   inside the bound, a missing split, a bad print) is disclosed (`implausible_growth`), never refused;
-- a price file that stops is not a wave of delistings: at a period close where a share of at least
-  `prices_stop_share` (0.9) of a class's live names (a mark, not delisted, not stale at the previous close) goes
-  stale, the run is refused (`[prices_stop]`, naming the class, `k of n`, the last session with their prices and
-  the benign causes: another calendar's holiday, prices published `stale_sessions` sessions late). Every class
-  counts (a benchmark-only index class too), whatever its size: a one-name class is refused by its own stop (set
-  `prices_stop_share: null` to book it as a delisting). Data that ends before `period.end` is refused before the
-  search ledger's start entry, on the root view, with the same division (no trial recorded); `validate` reports it
-  at `period.end`. Archetypes at `stale_sessions` 5: 27 of 30 names stale on one close refuse, 26 of 30 book 26
-  delistings; data ending 5 sessions or fewer before the period's end is not refused (the marks are carried);
-- prints spaced so that at least `stale_sessions` sessions lie between two of them (median over a class's names,
-  monthly or quarterly data) are refused before the run (`[sparse_prints]`, quoting the spacing; `validate` at
-  `universe.delisting.stale_sessions`): raise `stale_sessions` to the spacing and `reuse_after_sessions` above it;
+- a price file that stops is not a wave of delistings: when, within a window of `stale_sessions` closes, a share of
+  at least the class's `prices_stop_share` (its own, `off` to disable it, else the universe's 0.9) of the names
+  live at the window's start (a mark, not delisted, not stale; a name first printed or first known since is not
+  counted) goes stale, the run is refused (`[prices_stop]`, naming the class, `k of n`, the newest session with
+  their prices and the benign causes: another calendar's holiday, a publication lag that adds to the sessions
+  without a price). A stop staggered over a few sessions falls in one window, and so do ids renamed with their
+  history backfilled (the old ids stop, the new ones were not live at the window's start). Every class counts (a
+  benchmark-only index class too), whatever its size: a one-name class is refused by its own stop (set
+  `prices_stop_share: null` to book it as a delisting). The same rule is replayed before the run, before the search
+  ledger's start entry (no trial recorded), on the root view close by close with the prints known by each close (a
+  publication lag included), and `validate` reports it at `period.end`; it also refuses a class none of whose names
+  has a price within `stale_sessions` of any close of the period (data that ends before the period). Archetypes at
+  `stale_sessions` 5: 27 of 30 names stale in one window refuse, 26 of 30 book 26 delistings; data ending 5 sessions
+  or fewer before the period's end is not refused (the marks are carried). Disclosed, never refused: at least
+  three names of a class going stale with one last price on one close (`names_stopped_together`), and live names
+  whose prices, after moving, print one identical value for more than `stale_sessions` sessions to the end
+  (`constant_prints_at_end`, a forward fill?);
+- a name is sparse when its own median print spacing leaves at least `stale_sessions` sessions without a price
+  between prints (monthly or quarterly data). A share of sparse names of at least the class's price-stop share is
+  refused before the run (`[sparse_prints]`, naming them; `validate` at `universe.delisting.stale_sessions`): raise
+  `stale_sessions` to at least the longest spacing (a publication lag adds to it) and `reuse_after_sessions` at
+  least 2 above it; fewer sparse names are disclosed (`sparse_names`);
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
   equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
 - a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
@@ -1911,8 +1921,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
-| prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run (`[prices_stop]`, in the run and, for data that ends early, before it); no minimum class size; none: off | `DelistingSpec.prices_stop_share`, `universe.prices_stop_check`, `universe.data_end_check` | [OURS] |
-| sparse prints | a class whose median print spacing leaves at least `stale_sessions` sessions between prints is refused before the run (`[sparse_prints]`) | `universe.sparse_prints_check` | [OURS] |
+| prices stop | a share of at least 0.9 of the names live at the start of a window of `stale_sessions` closes going stale in it refuses the run (`[prices_stop]`), replayed before the run on the prints known by each close; no minimum class size; per class `prices_stop_share` (`off`, a share, or none: the universe's); none: off | `DelistingSpec.prices_stop_share`, `universe.StopWindow`, `universe.pre_run_checks` | [OURS] |
+| names stopped together | at least 3 names of a class going stale with one last price on one close is disclosed (`names_stopped_together`) | `universe.NAMES_STOPPED_TOGETHER` | [OURS] |
+| sparse prints | names whose own median print spacing leaves at least `stale_sessions` sessions between prints: refused before the run at the class's price-stop share (`[sparse_prints]`), else disclosed (`sparse_names`) | `universe.pre_run_checks` | [OURS] |
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (at least `stale_sessions + 2`); per class `resume_beyond_bound` (`new_instrument`, or `reverse` for permanent ids) | `DelistingSpec.reuse_after_sessions`, `resume_beyond_bound` | [OURS]: about 12 weeks on a weekday calendar |
 | implausible growth | a single booked growth beyond x5 or /5 with no split in its segment is disclosed (`implausible_growth`) | `engine.IMPLAUSIBLE_GROWTH` = 5 | [OURS] |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |

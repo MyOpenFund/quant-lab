@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from backtest_world import World
+from backtest_world import World, close_at
 from quant_lab.backtest import validate_sheet
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.errors import QuantLabError
@@ -151,3 +151,174 @@ def test_a_mixed_class_counts_each_class_apart():
     )
     with pytest.raises(QuantLabError, match=r"^\[prices_stop\] class 'a': 10 of 10"):
         run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, statistic=False))
+
+
+# --- staggered stops, renames, per-name spacing, forward-filled ends, per-class shares, lags -----------------
+
+S = date(2024, 6, 14)
+
+
+def after(d: date, k: int) -> date:
+    days = CAL.sessions_in_range(START - timedelta(days=30), END)
+    return days[days.index(d) + k]
+
+
+def custom(
+    n: int, skip, price=lambda e, i, d: 100.0 + 0.01 * i, known=lambda e, d: None, start=START, end=END
+):
+    names = tuple(f"E{i:03d}" for i in range(n))
+    w = World(names, start=start, end=end)
+    days = CAL.sessions_in_range(START - timedelta(days=30), END)
+    for e in names:
+        for i, d in enumerate(days):
+            if not skip(int(e[1:]), d):
+                w.price(e, d, price(e, i, d), known=known(e, d))
+    return w
+
+
+def disclosures(r):
+    return {d.code: d for d in r.disclosures}
+
+
+@pytest.mark.parametrize(
+    ("shares", "refused"), [((30, 30, 30), True), ((45, 44), False), ((34, 33, 33), True)]
+)
+def test_a_staggered_stop_is_measured_over_a_window(shares, refused, tmp_path):
+    def skip(i, d):
+        acc = 0
+        for j, s in enumerate(shares):
+            acc += s
+            if i < acc:
+                return d > after(S, j)
+        return False
+
+    w = custom(100, skip)
+    if refused:
+        with pytest.raises(QuantLabError, match=r"^\[prices_stop\]") as e:
+            run_backtest(sheet(w), w.catalog(), options=RunOptions(lookahead=False, ledger=tmp_path / "l"))
+        assert f"{sum(shares)} of 100" in str(e.value)
+        assert not (tmp_path / "l" / "entries.jsonl").exists()
+    else:
+        assert run_quiet(w).counters["delistings"] == sum(shares)
+
+
+def test_renamed_ids_with_backfilled_history_are_a_stop():
+    """Every id stops on S; the same names come back under new ids, their history backfilled after S."""
+    w = custom(20, lambda i, d: d > S)
+    days = CAL.sessions_in_range(START - timedelta(days=30), END)
+    for j in range(20):
+        for i, d in enumerate(days):
+            w.price(f"N{j:03d}", d, 100.0 + 0.01 * i, known=close_at(max(d, after(S, 3))))
+    w.entities = (*w.entities, *(f"N{j:03d}" for j in range(20)))
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\].*20 of 20"):
+        run_quiet(w)
+
+
+def test_names_that_stop_together_are_disclosed():
+    r = run_quiet(custom(30, lambda i, d: i < 5 and d > S))
+    d = disclosures(r)["names_stopped_together"]
+    assert d.count == 1 and "5 names" in d.message and str(S) in d.message
+
+
+def _monthly(d: date) -> bool:
+    days = CAL.sessions_in_range(START - timedelta(days=30), END)
+    i = days.index(d)
+    return i == 0 or d.month != days[i - 1].month
+
+
+@pytest.mark.parametrize(("monthly", "refused"), [(15, False), (18, True)])
+def test_sparse_prints_are_measured_per_name(monthly, refused):
+    w = custom(20, lambda i, d: i < monthly and not _monthly(d))
+    if refused:
+        with pytest.raises(QuantLabError, match=r"^\[sparse_prints\].*18 of 20.*E000") as e:
+            run_quiet(w)
+        assert "at least 2" in str(e.value)  # the longest spacing (23), not the median
+    else:
+        d = disclosures(run_quiet(w, prices_stop_share=None))["sparse_names"]
+        assert d.count == 15
+
+
+def test_a_staggered_end_and_a_late_listing_divide_like_the_run():
+    end = date(2024, 12, 13)
+    w = custom(20, lambda i, d: d > (end if i < 10 else after(end, -2)))
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\].*20 of 20"):
+        run_quiet(w)
+    w = custom(11, lambda i, d: (i < 10 and d > end) or (i == 10 and d < after(end, 2)))
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\].*10 of 10"):  # the new listing is not live yet
+        run_quiet(w)
+
+
+@pytest.mark.parametrize("back", [7, 20])
+def test_data_that_ends_before_the_period_is_refused(back):
+    days = CAL.sessions_in_range(START - timedelta(days=60), END)
+    last = days[days.index(CAL.sessions_in_range(START, END)[0]) - back]
+    w = World(tuple(f"E{i:02d}" for i in range(10)), start=START, end=END)
+    for e in w.entities:
+        for i, d in enumerate(days):
+            if d <= last:
+                w.price(e, d, 100.0 + i)
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\].*no name"):
+        run_quiet(w)
+
+
+def test_a_class_listing_later_in_the_period_is_not_refused():
+    w = custom(10, lambda i, d: d < date(2024, 6, 3))
+    assert run_quiet(w).counters.get("delistings", 0) == 0
+
+
+def test_forward_filled_prices_at_the_end_are_disclosed():
+    days = CAL.sessions_in_range(START - timedelta(days=30), END)
+    si = days.index(S)
+    w = custom(20, lambda i, d: False, price=lambda e, i, d: 100.0 * 1.001 ** min(i, si))
+    assert disclosures(run_quiet(w))["constant_prints_at_end"].count == 20  # disclosed, never refused
+    w = custom(20, lambda i, d: False,
+               price=lambda e, i, d: 100.0 * 1.001 ** (min(i, si) if int(e[1:]) < 3 else i))  # fmt: skip
+    d = disclosures(run_quiet(w))["constant_prints_at_end"]
+    assert d.count == 3
+
+
+def test_the_share_is_settable_per_class():
+    w = world_n(20, data_end=date(2024, 12, 13))
+    names = list(w.entities)
+    kinds = {
+        "a": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "entities": names[:10],
+              "prices_stop_share": "off"},
+        "b": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "entities": names[10:]},
+    }  # fmt: skip
+    for d in CAL.sessions_in_range(date(2024, 12, 16), END):
+        for e in names[10:]:
+            w.price(e, d, 100.0)
+    s = w.sheet(kinds=kinds, signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, evaluation={"lookahead_check": "off"})  # fmt: skip
+    r = run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, statistic=False))
+    assert r.counters["delistings"] == 10
+    kinds["a"]["prices_stop_share"] = 0.95
+    s = w.sheet(kinds=kinds, signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, evaluation={"lookahead_check": "off"})  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\] class 'a'.*0.95"):
+        run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, statistic=False))
+
+
+def test_weekly_prints_published_late_are_refused_before_the_ledger(tmp_path):
+    """Wednesday NAVs known two sessions later: at a Thursday close five sessions lie past the newest known
+    print, so every name goes stale at once; the scan replays publication and refuses before the ledger."""
+    w = custom(10, lambda i, d: d.weekday() != 2, known=lambda e, d: close_at(after(d, 2)))
+    with pytest.raises(QuantLabError, match=r"^\[prices_stop\].*published") as e:
+        run_backtest(sheet(w), w.catalog(), options=RunOptions(lookahead=False, ledger=tmp_path / "l"))
+    assert "10 of 10" in str(e.value)
+    assert not (tmp_path / "l" / "entries.jsonl").exists()
+
+
+def test_the_first_close_reads_the_session_before_it_on_any_calendar():
+    """XSHG is closed from 24 January to 2 February 2020: the session before 3 February is 23 January."""
+    cal = TradingCalendar("XSHG")
+    days = cal.sessions_in_range(date(2019, 12, 2), date(2020, 3, 31))
+    w = World(("A", "B"), start=date(2020, 2, 3), end=date(2020, 3, 31))
+    for e in ("A", "B"):
+        for i, d in enumerate(days):
+            w.price(e, d, 100.0 + i)
+    s = w.sheet(kinds={"stock": {"kind": "price", "source": "mkt", "currency": "CNY", "close": "close"}},
+                signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, schedule={"weekly": "tue", "calendar": "XSHG"},
+                evaluation={"lookahead_check": "off"})  # fmt: skip
+    assert run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, statistic=False))

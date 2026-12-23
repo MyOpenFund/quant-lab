@@ -704,8 +704,8 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
 def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
     """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.input_problems``,
     the first refusal of each series; ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or
-    ``universe``; then the run's two pre-run data checks, ``[sparse_prints]`` (at
-    ``universe.delisting.stale_sessions``) and ``[prices_stop]`` for data that ends early (at ``period.end``)."""
+    ``universe``; then the run's pre-run data checks (``universe.pre_run_checks``): ``[sparse_prints]`` (at
+    ``universe.delisting.stale_sessions``) and ``[prices_stop]`` (at ``period.end``)."""
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.universe import UniverseRule
     from quant_lab.pit.view import PointInTimeView
@@ -719,19 +719,18 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
         UniverseRule.from_sheet(s, book, root)
     except QuantLabError as e:
         return [_p("universe", e.code, e.message)]
-    from quant_lab.backtest.universe import data_end_check, sparse_prints_check
+    from quant_lab.backtest.universe import pre_run_checks
 
     out = []
-    checks = (
-        (sparse_prints_check, "universe.delisting.stale_sessions",
-         "raise stale_sessions to the print spacing and reuse_after_sessions above it"),
-        (data_end_check, "period.end",
-         "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"),
-    )  # fmt: skip
-    for check, path, fix in checks:
-        err = check(root, book, s)
-        if err is not None:
-            out.append(_p(path, err.code, err.message, fix))
+    err, _ = pre_run_checks(root, book, s)
+    if err is not None:
+        if err.code == "sparse_prints":
+            path = "universe.delisting.stale_sessions"
+            fix = "raise stale_sessions to the longest print spacing and reuse_after_sessions at least 2 above it"
+        else:
+            path = "period.end"
+            fix = "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"
+        out.append(_p(path, err.code, err.message, fix))
     return out
 
 

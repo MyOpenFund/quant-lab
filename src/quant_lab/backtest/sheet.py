@@ -206,6 +206,11 @@ class _ClassCommon(_Strict):
         gt=0.0,
         description="The relative tolerance of the common factor in the re-basing check.",
     )
+    prices_stop_share: Annotated[float, Field(gt=0.0, le=1.0)] | Literal["off"] | None = Field(
+        default=None,
+        description="This class's price-stop share (see universe.delisting.prices_stop_share): none uses the "
+        "universe's, off disables the refusal for the class.",
+    )
     resume_beyond_bound: Literal["new_instrument", "reverse"] = Field(
         default="new_instrument",
         description="A name that prints again after reuse_after_sessions without a price: a new instrument (a "
