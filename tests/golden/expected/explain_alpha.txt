@@ -52,6 +52,7 @@ Cash and costs
 Trades in class idx cost 1.5 bp of the traded value.
 Trades in class stock cost 5 bp of the traded value.
 Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in decimal, accrued actual/365 over calendar days at the rate known then.
+The period's mean cash rate is not read here: explain was given no data (validate states it).
 Negative cash pays that rate plus 60 bp a year; short positions pay 30 bp a year on their value.
 The result reports the break-even cost (the one-way cost per traded value that takes the mean gross excess return to 0) and, with declared costs, the net excess return at 2 and 5 times the declared trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not scaled).
 The run starts with equity 100.

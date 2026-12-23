@@ -373,6 +373,14 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **Run status, cash rate and costs checks.** `backtest status` exits 1 when the observed state is `failed` (an
+  interrupted run included), 0 otherwise. With the data, `validate` warns `decimal_rate_above_one` (a decimal rate
+  above 1.0 in absolute value: "did you mean units: percent?") and `cash_rate_high` (a rate above 15 % a year in
+  either unit, on the whole series known at `period.as_of`), and `Validation.checked["cash_rate"]` always states
+  the period's mean annual cash rate; `explain_sheet(sheet, catalog=...)` and `backtest explain --with-data` state
+  it too ("not read" without the data). The `costs` question stays open while any traded class leaves `cost_bp`
+  undeclared (`validate.traded_classes`: a class no universe name can reach, such as an index class only the
+  benchmark reads, does not count).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -415,6 +423,10 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- `backtest status` exits 1 on a failed or interrupted run (a client that read only the JSON is unchanged). The
+  `validate` JSON gains `checked` (`cash_rate`); `explain` with a cash rate gains one sentence (the mean rate,
+  "not read" without the data); a sheet whose other classes declare costs reopens the `costs` question for a
+  traded class without one.
 
 ## 0.1.0 (unreleased)
 

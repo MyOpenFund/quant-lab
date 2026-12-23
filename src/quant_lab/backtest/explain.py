@@ -1,7 +1,9 @@
 """A deterministic plain-language restatement of a strategy sheet, and the published JSON schemas.
 
 ``explain_sheet(sheet)`` reads only the frozen ``StrategySheet`` (no catalog, no file, no network): the same
-object the engine runs, so what it says is what the engine does. A client (the MCP) shows it to the user for
+object the engine runs, so what it says is what the engine does. Given a ``catalog``, it also reads the cash rate
+known at ``period.as_of`` and states the period's mean annual rate (without one it says "not read"); nothing
+else changes. A client (the MCP) shows it to the user for
 approval before a run. The sentences come in ``BLOCKS`` order; every field of the canonical sheet is stated
 except ``EXPLAIN_SILENT`` (a test changes each other field and checks that the text changes). A field the sheet
 leaves at its default is said, marked "(default)", and listed in ``defaults_applied`` by its dotted path;
@@ -14,6 +16,7 @@ exploratory result and the journal line, each with its name as ``$id``.
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -540,7 +543,30 @@ def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
     ]
 
 
-def _cash(s: StrategySheet, d: _Defaults) -> list[str]:
+CASH_MEAN_NOT_READ = (
+    "The period's mean cash rate is not read here: explain was given no data (validate states it)."
+)
+
+
+def _cash_mean_sentence(s: StrategySheet, catalog) -> str | None:
+    """The period's mean annual cash rate as a sentence (``validate.mean_cash_rate_text`` on the rate known at
+    ``period.as_of``); ``None`` without a declared rate; "not read" without a catalog or on data that cannot be
+    read."""
+    if s.cash.rate is None:
+        return None
+    if catalog is None:
+        return CASH_MEAN_NOT_READ
+    from quant_lab.backtest.validate import cash_rate_series, mean_cash_rate_text
+    from quant_lab.errors import QuantLabError
+
+    try:
+        text = mean_cash_rate_text(s, cash_rate_series(s, catalog))
+    except QuantLabError as e:
+        return f"The period's mean cash rate is not read: the data cannot be read ([{e.code}])."
+    return text[0].upper() + text[1:] + "."
+
+
+def _cash(s: StrategySheet, d: _Defaults, mean_said: str | None = None) -> list[str]:
     out = []
     names = sorted(s.instruments)
     if all(s.instruments[n].cost_bp is None for n in names):
@@ -574,6 +600,7 @@ def _cash(s: StrategySheet, d: _Defaults) -> list[str]:
             f"Cash earns the annualised rate of series {r.series_id} of source {r.source}{ent}, quoted in {r.units}{units}, "
             "accrued actual/365 over calendar days at the rate known then."
         )
+        out.append(mean_said or CASH_MEAN_NOT_READ)
         rate = "that rate"
     out.append(
         f"Negative cash pays {rate} plus {_bp(cs.financing_spread_bp)} a year"
@@ -950,10 +977,15 @@ _BUILDERS = {
 }
 
 
-def explain_sheet(sheet: StrategySheet) -> Explanation:
-    """The plain-language restatement of ``sheet`` (see the module docstring)."""
+def explain_sheet(sheet: StrategySheet, catalog=None) -> Explanation:
+    """The plain-language restatement of ``sheet`` (see the module docstring); ``catalog`` adds the period's
+    mean cash rate."""
     d = _Defaults()
-    sections = tuple(Section(b, tuple(_BUILDERS[b](sheet, d))) for b in BLOCKS)
+    builders = {
+        **_BUILDERS,
+        "cash and costs": functools.partial(_cash, mean_said=_cash_mean_sentence(sheet, catalog)),
+    }
+    sections = tuple(Section(b, tuple(builders[b](sheet, d))) for b in BLOCKS)
     text = (
         "\n\n".join(f"{s.block[0].upper()}{s.block[1:]}\n" + "\n".join(s.sentences) for s in sections) + "\n"
     )

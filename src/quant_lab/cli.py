@@ -811,9 +811,11 @@ def _backtest_validate(args: argparse.Namespace) -> int:
 
 
 def _backtest_explain(args: argparse.Namespace) -> int:
-    """``explain_sheet`` as JSON with the sheet's id and hash, or (``--text``) its text alone."""
+    """``explain_sheet`` as JSON with the sheet's id and hash, or (``--text``) its text alone; ``--with-data``
+    builds the sheet's sources (paths relative to the sheet) so the text states the period's mean cash rate."""
     sheet = load_sheet(args.sheet)
-    ex = explain_sheet(sheet)
+    catalog = build_sheet_catalog(sheet, Path(args.sheet).parent) if args.with_data else None
+    ex = explain_sheet(sheet, catalog=catalog)
     if args.text:
         sys.stdout.write(ex.text)
     else:
@@ -822,8 +824,11 @@ def _backtest_explain(args: argparse.Namespace) -> int:
 
 
 def _backtest_status(args: argparse.Namespace) -> int:
-    _print_json(observed_status(args.dir))
-    return EXIT_OK
+    """``observed_status`` as JSON; exit 1 when the run failed (an interrupted run included), else 0, so a
+    client polling a run reads the outcome from the exit code."""
+    body = observed_status(args.dir)
+    _print_json(body)
+    return EXIT_ERROR if body["state"] == "failed" else EXIT_OK
 
 
 def _backtest_journal_check(args: argparse.Namespace) -> int:
@@ -1059,7 +1064,7 @@ def _parser() -> argparse.ArgumentParser:
     degraded_ok_flag(sp)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
-    sp = bt.add_parser("status", help="the status file of a run directory")
+    sp = bt.add_parser("status", help="the status file of a run directory; exit 1 when the run failed")
     sp.add_argument("dir", type=Path)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_status))
@@ -1082,6 +1087,11 @@ def _parser() -> argparse.ArgumentParser:
     fmt = sp.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="the default: JSON with the text and its sections")
     fmt.add_argument("--text", action="store_true", help="print the plain text alone")
+    sp.add_argument(
+        "--with-data",
+        action="store_true",
+        help="read the sheet's sources to state the period's mean cash rate",
+    )
     sp.set_defaults(fn=_json_errors(_backtest_explain, unexpected="explain_failed"))
     sp = bt.add_parser("dryrun", help="the dry run of a sheet; writes dryrun.json; exit 1 when suspect")
     sp.add_argument("sheet", type=Path)

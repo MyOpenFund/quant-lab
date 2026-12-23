@@ -259,10 +259,15 @@ def test_explicit_zero_costs_closes_the_question_keeps_the_warning():
 def test_one_class_with_costs_closes_the_question_and_the_warning():
     d = sheet_dict(instruments={
         "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 5},
-        "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+        "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level", "entities": ["SPX"]},
     }, cash={"short_borrow_bp": 25})  # fmt: skip
-    v = validate_sheet(d)
+    v = validate_sheet(d)  # idx lists no universe name: never traded
     assert "costs" not in ids(v.questions) and "no_costs" not in codes(v.warnings)
+    del d["instruments"]["idx"]["entities"]  # unrestricted: without the data it counts as traded
+    v = validate_sheet(d)
+    assert question(v, "costs").default == {"instruments.idx.cost_bp": None} and "no_costs" not in codes(
+        v.warnings
+    )
 
 
 def test_costs_question_writes_every_class():
@@ -942,3 +947,222 @@ def test_the_unreachable_time_shift_names_the_relabel_patch():
     assert "evaluation.nulls.kind: relabel" in question(v, "nulls").options[0].consequence
     one = one_entity_raw()  # one name: no relabel patch to name
     assert "evaluation.nulls.kind: relabel" not in warning(validate_sheet(one), "time_shift_unreachable").fix
+
+
+# --- cash-rate warnings and the period's mean cash rate -----------------------------------------------------
+
+
+def rate_world(*rates, as_of_rows=()) -> World:
+    """Prices for A, B, C over 2024 and a cash rate: each ``(date, value)`` of ``rates`` known at its close;
+    ``as_of_rows`` are rows known only after ``period.as_of``."""
+    w = priced(World(("A", "B", "C")), ("A", "B", "C"), date(2024, 1, 2), date(2024, 12, 31))
+    for d, v in rates:
+        w.rate(d, v)
+    for d, v in as_of_rows:
+        from backtest_world import close_at
+
+        w.rate(d, v, known=close_at(date(2031, 1, 2)))
+    return w
+
+
+def rate_sheet(w: World, units: str | None = None, **over) -> dict:
+    rate = {"source": "mkt", "series_id": "rate", "entity": "cash"}
+    if units is not None:
+        rate["units"] = units
+    return world_sheet(w, cash={"rate": rate}, **over)
+
+
+def test_decimal_rate_above_one_warned():  # 1.5 declared decimal: 150 % a year
+    w = rate_world((date(2024, 1, 2), 1.5))
+    v = validate_sheet(rate_sheet(w, "decimal"), catalog=w.catalog())
+    got = warning(v, "decimal_rate_above_one")
+    assert got.path == "cash.rate" and "units: percent" in got.fix and "1.5" in got.message
+    assert "cash_rate_high" in wcodes(v)  # 150 % a year is also above the high mark
+    v = validate_sheet(rate_sheet(w, "percent"), catalog=w.catalog())  # 1.5 % a year: neither
+    assert not {"decimal_rate_above_one", "cash_rate_high"} & wcodes(v)
+
+
+def test_decimal_rate_reads_the_absolute_value():
+    w = rate_world((date(2024, 1, 2), -1.2))
+    assert "decimal_rate_above_one" in wcodes(validate_sheet(rate_sheet(w, "decimal"), catalog=w.catalog()))
+    w = rate_world((date(2024, 1, 2), 1.0))  # exactly at the mark: not above
+    assert "decimal_rate_above_one" not in wcodes(
+        validate_sheet(rate_sheet(w, "decimal"), catalog=w.catalog())
+    )
+
+
+@pytest.mark.parametrize(
+    ("rate", "units", "high"),
+    [(0.25, "decimal", True), (20.0, "percent", True), (5.0, "percent", False), (0.05, "decimal", False),
+     (15.0, "percent", False), (0.15, "decimal", False)],
+)  # fmt: skip
+def test_cash_rate_high_in_both_units(rate, units, high):
+    w = rate_world((date(2024, 1, 2), rate))
+    v = validate_sheet(rate_sheet(w, units), catalog=w.catalog())
+    assert high == ("cash_rate_high" in wcodes(v))
+    if high:
+        got = warning(v, "cash_rate_high")
+        assert got.path == "cash.rate" and "cash.rate.units" in got.fix
+
+
+def test_cash_rate_high_reads_the_whole_series_known_at_as_of():
+    # a 20 % print in 2019, long before the period, is warned; a print known only after as_of is not
+    w = rate_world((date(2019, 6, 3), 20.0), (date(2024, 1, 2), 2.0))
+    assert "cash_rate_high" in wcodes(validate_sheet(rate_sheet(w), catalog=w.catalog()))
+    w = rate_world((date(2024, 1, 2), 2.0), as_of_rows=[(date(2024, 6, 3), 30.0)])
+    assert "cash_rate_high" not in wcodes(validate_sheet(rate_sheet(w), catalog=w.catalog()))
+
+
+def test_cash_rate_warnings_read_the_rate_entity_only():
+    w = rate_world((date(2024, 1, 2), 2.0))
+    w._add("rate", "other", date(2024, 1, 2), 40.0)  # another entity of the same series
+    v = validate_sheet(rate_sheet(w), catalog=w.catalog())
+    assert "cash_rate_high" not in wcodes(v) and "2.00 % a year" in v.checked["cash_rate"]
+
+
+def test_mean_cash_rate_printed():
+    w = rate_world((date(2024, 1, 2), 1.5))
+    v = validate_sheet(rate_sheet(w), catalog=w.catalog())
+    assert "cash earns 1.50 % a year on average over the period" in v.checked["cash_rate"]
+    assert v.to_dict()["checked"]["cash_rate"] == v.checked["cash_rate"]
+    w = rate_world((date(2024, 1, 2), 0.015))
+    assert (
+        "1.50 % a year" in validate_sheet(rate_sheet(w, "decimal"), catalog=w.catalog()).checked["cash_rate"]
+    )
+
+
+def test_mean_cash_rate_weights_calendar_days():
+    # 1 % from 2 January, 3 % from 1 July 2024: 181 days at 1 %, 184 at 3 % over 2 January to 31 December
+    w = rate_world((date(2024, 1, 2), 1.0), (date(2024, 7, 1), 3.0))
+    got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
+    assert f"{(181 * 1.0 + 184 * 3.0) / 365:.2f} % a year" in got  # 2.01, not the 2.00 of the two prints
+
+
+def test_mean_cash_rate_starts_at_the_last_value_before_the_period():
+    w = rate_world((date(2023, 6, 1), 4.0), (date(2024, 7, 1), 2.0))  # 4 % holds into the period
+    got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
+    assert f"{(181 * 4.0 + 184 * 2.0) / 365:.2f} % a year" in got
+
+
+def test_mean_cash_rate_says_the_days_without_a_rate():
+    w = rate_world((date(2024, 7, 1), 2.0))  # nothing known before July: cash earns nothing then
+    got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
+    assert "2.00 % a year" in got and "181 day(s)" in got and "earns nothing" in got
+    w = rate_world((date(2025, 3, 3), 2.0))  # after the period only
+    got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
+    assert "no cash rate known over the period" in got
+
+
+def test_mean_cash_rate_without_data_or_without_a_rate():
+    w = rate_world((date(2024, 1, 2), 1.5))
+    assert "not read" in validate_sheet(rate_sheet(w)).checked["cash_rate"]  # no catalog
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert "no cash rate declared" in v.checked["cash_rate"]
+    raw = sheet_dict()
+    del raw["question"]  # a sheet with errors still says it
+    assert "not read" in validate_sheet(raw).checked["cash_rate"]
+
+
+# --- the costs question: every traded class ------------------------------------------------------------------
+
+
+STOCK = {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}
+INDEX = {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"}
+
+
+def classes_sheet(classes: dict, universe: dict | None = None, **over) -> dict:
+    return sheet_dict(
+        instruments=classes,
+        universe=universe or {"static": {"entities": ["A", "B"]}},
+        cash={"short_borrow_bp": 25},
+        **over,
+    )
+
+
+def test_costs_question_open_while_a_traded_class_lacks_cost():
+    d = classes_sheet(
+        {"stock": {**STOCK, "cost_bp": 5, "entities": ["A"]}, "etf": {**STOCK, "close": "etf_close"}},
+        {"static": {"entities": ["A", "SPY"]}},
+    )
+    q = question(validate_sheet(d), "costs")
+    assert q.field == "instruments.etf.cost_bp"
+    assert all(set(o.value) == {"instruments.etf.cost_bp"} for o in q.options)
+    assert q.default == {"instruments.etf.cost_bp": None} and "(etf)" in q.question
+    assert "stock" not in q.question and "etf" in q.why
+    for o in q.options:  # every answer closes it
+        assert "costs" not in qids(validate_sheet(patch(d, o.value)))
+
+
+def test_benchmark_only_index_class_does_not_keep_it_open():
+    d = classes_sheet(
+        {"stock": {**STOCK, "cost_bp": 5}, "idx": {**INDEX, "entities": ["spx"]}},
+        hypothesis={"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "idx", "entity": "spx"}},
+    )  # fmt: skip
+    assert "costs" not in qids(validate_sheet(d))
+
+
+def test_unrestricted_index_class_counts_as_traded_without_catalog():
+    d = classes_sheet(
+        {"stock": {**STOCK, "cost_bp": 5}, "idx": INDEX},
+        {"members": {"source": "mkt", "series_id": "members"}},
+        evaluation={"benchmark": {"instrument": "idx", "entity": "spx"}},
+    )
+    q = question(validate_sheet(d), "costs")
+    assert [*q.default] == ["instruments.idx.cost_bp"] and "entities" in q.why
+
+
+def idx_world() -> World:
+    """Members A and B priced; an index series holding spx only."""
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    for e in ("A", "B"):
+        w.member(e, date(2024, 1, 2))
+    d = date(2024, 1, 2)
+    while d <= date(2024, 12, 31):
+        if d.weekday() < 5:
+            w.level("spx", d, 1000.0)
+        d += timedelta(days=7)
+    return w
+
+
+def idx_sheet(w: World, universe: dict | None = None) -> dict:
+    stock = {**STOCK, "cost_bp": 5, "entities": ["A", "B"]}
+    return world_sheet(
+        w,
+        instruments={"stock": stock, "idx": INDEX},
+        universe=universe or {"members": {"source": "mkt", "series_id": "members"}},
+        cash={"short_borrow_bp": 25},
+        evaluation={"benchmark": {"instrument": "idx", "entity": "spx"}},
+    )
+
+
+def test_catalog_shows_the_class_unreachable():
+    w = idx_world()
+    d = idx_sheet(w)
+    assert "costs" in qids(validate_sheet(d))  # without the data the class counts as traded
+    v = validate_sheet(d, catalog=w.catalog())
+    assert v.checked_catalog and "costs" not in qids(v)
+
+
+def test_catalog_shows_the_class_reachable():
+    w = idx_world()
+    w.member("spx", date(2024, 1, 2))  # a member the index class prices: it can be traded
+    q = question(validate_sheet(idx_sheet(w), catalog=w.catalog()), "costs")
+    assert [*q.default] == ["instruments.idx.cost_bp"]
+    d = idx_sheet(w, {"static": {"entities": ["A", "spx"]}})  # a static universe naming it, too
+    assert "costs" in qids(validate_sheet(d, catalog=w.catalog()))
+
+
+def test_explicit_zero_closes_it():
+    d = classes_sheet(
+        {"stock": {**STOCK, "cost_bp": 5}, "etf": {**STOCK, "close": "etf_close", "cost_bp": 0}}
+    )
+    assert "costs" not in qids(validate_sheet(d))
+
+
+def test_short_book_borrow_half_unchanged():
+    d = classes_sheet({"stock": {**STOCK, "cost_bp": 5}})
+    del d["cash"]
+    q = question(validate_sheet(d), "costs")
+    assert q.field == "cash.short_borrow_bp" and all(
+        set(o.value) == {"cash.short_borrow_bp"} for o in q.options
+    )
