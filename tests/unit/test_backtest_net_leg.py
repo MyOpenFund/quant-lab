@@ -580,3 +580,19 @@ def test_the_plain_box_says_a_clamped_net_leg_cannot_judge():
     w = index_book_world(gross=12.0, years=1, drift_annual=0.02, n_names=4, vol_annual=0.001)
     r = w.real(w.sheet()).result
     assert r.plain.confidence.startswith("the net leg cannot judge: the book's exposure 12x is beyond ±10")
+
+
+def test_a_short_only_book_declares_the_net_it_builds():
+    """A threshold book with a short leg only: half the gross stays in cash, the declared net is -0.5, the
+    declared equal-weight baseline a -0.5x book, and explain expects the net leg to judge."""
+    from quant_lab.backtest.explain import net_leg_judges
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.08, n_names=4, n_long=2)
+    pf = {"threshold": {"short_below": 0.5}, "long_only": False}
+    assert ev.declared_exposure(w.sheet(portfolio=pf)) == -0.5
+    e = w.evaluate(
+        portfolio=pf, evaluation={"baselines": ["equal_weight"], "equal_weight": {"exposure": "declared"}}
+    )
+    assert e.exposure["declared"] == -0.5
+    assert next(b for b in e.baselines if b.name == "equal_weight").exposure == -0.5
+    assert net_leg_judges(w.sheet(portfolio=pf))

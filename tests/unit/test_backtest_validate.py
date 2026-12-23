@@ -808,10 +808,10 @@ def test_time_shift_warnings_only_when_it_is_the_main_null():
 
 
 def test_long_biased_and_low_beta_warnings():
-    w = warning(validate_sheet(long_only_raw(gross=2.0)), "long_biased_net_leg")
+    w = warning(validate_sheet(long_only_raw(gross=2.0)), "net_leg_will_judge")
     assert w.path == "evaluation.net_leg" and "equal-weight" in w.message
-    assert "long_biased_net_leg" not in wcodes(validate_sheet(long_short_raw()))
-    assert "long_biased_net_leg" not in wcodes(validate_sheet(long_only_raw(hypothesis="signal_link")))
+    assert "net_leg_will_judge" not in wcodes(validate_sheet(long_short_raw()))
+    assert "net_leg_will_judge" not in wcodes(validate_sheet(long_only_raw(hypothesis="signal_link")))
     w = warning(validate_sheet(long_short_raw(hypothesis="alpha")), "benchmark_explains_little")
     assert w.path == "hypothesis.benchmark"
     assert "benchmark_explains_little" not in wcodes(validate_sheet(long_short_raw()))
@@ -900,7 +900,7 @@ def test_a_short_only_book_is_read_at_the_net_the_constructor_builds():
     d = sheet_dict(portfolio={"quantile": {"n": 3, "long": "none", "short": "bottom"}},
                    hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
     assert effective_net(parse_sheet(d).portfolio) == -0.5
-    assert "declared net exposure -0.5" in warning(validate_sheet(d), "long_biased_net_leg").message
+    assert "declared net exposure -0.5" in warning(validate_sheet(d), "net_leg_will_judge").message
     assert effective_net(parse_sheet(BARE).portfolio) == 0.0
     assert effective_net(parse_sheet(long_only_raw(gross=2.0)).portfolio) == 2.0
 

@@ -113,8 +113,10 @@ Before a run, `validate` also warns about what the run will disclose:
   sessions of data before the period start".
 - `time_shift_parameters_changed` and `search_parameters_changed` when `evaluation.nulls.time_shift` or
   `evaluation.search` holds a non-default value (the run discloses them under the same codes).
-- `long_biased_net_leg` (path `evaluation.net_leg`) when the declared net exposure (`portfolio.net`, else the
-  gross without a short leg, else 0) is more than `evaluation.net_leg.exposure_threshold` from the registered
+- `net_leg_will_judge` (path `evaluation.net_leg`; a long-biased or a short book) when the declared net exposure
+  (`evaluate.declared_exposure`, `portfolio.effective_net`: `portfolio.net`, else the gross without a short leg,
+  else 0, a leg the rule cannot hold leaving its share in cash, so a short-only book declares `-gross / 2`) is
+  more than `evaluation.net_leg.exposure_threshold` from the registered
   quantity's reference exposure (`evaluate.REFERENCE_EXPOSURE`): the net leg will judge the book against the
   matched reference (the run measures the gap on the exposure `net_leg.match` names, which can differ).
 - `benchmark_explains_little` (path `hypothesis.benchmark`) when an `alpha` or `active_return` hypothesis is
@@ -1136,8 +1138,9 @@ The order is fixed:
    above 0) up to the bankruptcy session in either `on_bankrupt` mode: `equity_weighted` (the default [OURS]: the
    sum of net exposure over the sum of booking equity) or `mean_of_ratios` (the mean of the per-session ratios, the
    result's `metrics.net_exposure`; a session after the equity collapses can read 35 for a 2.4x book and pull the
-   mean to 2.9)), both clamped to ±`EW_EXPOSURE_MAX` when used (disclosed `exposure_clamped`), `declared` (the constructor's net: `portfolio.net`, else the gross for a rule without a
-   short leg, else 0) or a number within ±`EW_EXPOSURE_MAX` (10). A negative ν is a short-only equal-weight book.
+   mean to 2.9)), both clamped to ±`EW_EXPOSURE_MAX` when used (disclosed `exposure_clamped`), `declared` (the constructor's net,
+   `declared_exposure`: `portfolio.net`, else the gross for a rule without a short leg, else 0; a leg the rule
+   cannot hold leaves its share in cash, so a short-only book declares `-gross / 2`) or a number within ±`EW_EXPOSURE_MAX` (10). A negative ν is a short-only equal-weight book.
    Below `evaluation.equal_weight.cash_below` (0.05 [OURS]: a dollar-neutral book realises a few percent of drift
    between decisions) in absolute value, the baseline is held at cash with no sheet built (`evaluate.cash_metrics`:
    the run's cash return on its sessions, no exposure, no trade; `sheet_hash` null, no registered quantity, `note`
@@ -1780,7 +1783,7 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `execution.availability.cutoff_local`), `model_card` (`signal.model`), `family` (`family`), `nulls`
    (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`, asked when there is a choice that changes what runs).
    Hold the user's `nulls` answer until step 3: the estimate needs a sheet without draws. Show the `warnings`,
-   among them `time_shift_unreachable`, `time_shift_tight`, `long_biased_net_leg`, `benchmark_explains_little`,
+   among them `time_shift_unreachable`, `time_shift_tight`, `net_leg_will_judge`, `benchmark_explains_little`,
    `no_costs` and `nulls_off`.
 2. `backtest explain SHEET --text` for the user's approval.
 3. A first exploratory run without null draws with `--null-estimate`: the summary's `null_estimate` gives the

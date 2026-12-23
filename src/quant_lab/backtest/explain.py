@@ -202,9 +202,8 @@ def _one_entity(s: StrategySheet) -> bool:
 
 
 def declared_net(s: StrategySheet) -> float:
-    """The declared net exposure: the net the constructor builds with both legs filled
-    (``portfolio.effective_net``: ``portfolio.net``, else 0 with a short leg or the gross without; a leg the rule
-    cannot hold leaves its share in cash)."""
+    """The declared net exposure: ``evaluate.declared_exposure`` (``portfolio.effective_net``, the net the
+    constructor builds with both legs filled), the one source the run reads too."""
     return effective_net(s.portfolio)
 
 

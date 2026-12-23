@@ -16,7 +16,7 @@
   was not checked, a time shift that is the main null and cannot run or runs only if the first decision is scored
   (``time_shift_unreachable``, ``time_shift_tight``: ``nulls.time_shift_plan(nominal=True)``, no calendar read),
   time-shift or search parameters changed from their defaults, a declared net exposure beyond the net leg's
-  threshold (``long_biased_net_leg``) and a market-neutral book tested against a benchmark
+  threshold (``net_leg_will_judge``) and a market-neutral book tested against a benchmark
   (``benchmark_explains_little``, the pre-run proxy of the measured low beta).
 - **Questions** are the decisions the sheet leaves to a default and that change the result. Each names its
   sheet ``field``, why it matters, its options and the default that applies. Every option's ``value`` and the
@@ -1269,7 +1269,7 @@ def _exposure_warnings(s: StrategySheet) -> list[SheetProblem]:
         out.append(
             _p(
                 "evaluation.net_leg",
-                "long_biased_net_leg",
+                "net_leg_will_judge",
                 f"the declared net exposure {fmt_number(net)} is {fmt_number(abs(net - ref))} from the reference "
                 f"exposure {fmt_number(ref)} of {h.quantity}, beyond evaluation.net_leg.exposure_threshold "
                 f"{fmt_number(threshold)}: the net leg will judge the book against {what} (the run measures the "

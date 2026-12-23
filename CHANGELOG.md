@@ -337,7 +337,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   proposed) and `timing` (a static universe below 10 names) after `model_card`; the `costs` answer writes
   `validate.COST_TIERS` (cost and borrow) and stays open for a book with a short leg until `cash.short_borrow_bp`
   is declared. New warnings: `time_shift_unreachable`, `time_shift_tight`, `time_shift_parameters_changed`,
-  `search_parameters_changed`, `long_biased_net_leg`, `benchmark_explains_little`. `explain` states the
+  `search_parameters_changed`, `net_leg_will_judge`, `benchmark_explains_little`. `explain` states the
   bankruptcy policy, the net leg on the declared exposure, the null's plain words and gross comparison, the time
   shift's reach with the sheet's numbers, the threshold sentence, the comparisons and the cost sensitivity.
 - **Result, plain box and command line.** The result gains `comparisons` and `costs`; the plain box gains
@@ -357,7 +357,10 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **Surface consistency.** The null's plain words (`nulls.NULL_PLAIN_TEXT`) no longer name what is compared:
   `nulls.null_compared_text(quantity)` says it per quantity (the signal itself for `signal_link`). `explain` and
   the `hypothesis` answer promise a long-biased book the net leg, not the deflated Sharpe ratio. The declared net
-  exposure is the one the constructor builds (`portfolio.effective_net`: a short-only book reads `-gross / 2`).
+  exposure is the one the constructor builds (`portfolio.effective_net`, read by `evaluate.declared_exposure`,
+  `validate` and `explain` alike: a short-only book declares `-gross / 2`, so its `exposure.declared` and its
+  equal-weight baseline under `exposure: declared` move from 0). The warning `long_biased_net_leg` is now
+  `net_leg_will_judge` (it fires for a short book too).
   The `timing` question is asked only with two real choices; the zero cost tier says what is warned; `*` is
   refused as a sheet id (`reserved_id`). The plain box's `confidence` ends with "cannot answer: <reasons>" and
   names a bankrupt reference; `n_variants` writes "1 variant"; the annualised MDE is a percentage. The run summary's
