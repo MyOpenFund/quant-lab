@@ -2,6 +2,9 @@
   "ok": true,
   "confirmatory": false,
   "checked_catalog": true,
+  "checked": {
+    "cash_rate": "cash earns 1.50 % a year on average over the period (2015-01-01 to 2019-12-31)"
+  },
   "errors": [],
   "warnings": [],
   "questions": [

@@ -429,6 +429,14 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   takes `dated_after_known: allow` (values fixed in advance, disclosed `dated_after_known_allowed`); rows known
   before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
   each series (`InstrumentBook.input_problems`).
+- **Run status, cash rate and costs checks.** `backtest status` exits 1 when the observed state is `failed` (an
+  interrupted run included), 0 otherwise. With the data, `validate` warns `decimal_rate_above_one` (a decimal rate
+  above 1.0 in absolute value: "did you mean units: percent?") and `cash_rate_high` (a rate above 15 % a year in
+  either unit, on the whole series known at `period.as_of`), and `Validation.checked["cash_rate"]` always states
+  the period's mean annual cash rate; `explain_sheet(sheet, catalog=...)` and `backtest explain --with-data` state
+  it too ("not read" without the data). The `costs` question stays open while any traded class leaves `cost_bp`
+  undeclared (`validate.traded_classes`: a class no universe name can reach, such as an index class only the
+  benchmark reads, does not count).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -521,6 +529,10 @@ written against the development tree:
   `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
   `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
   change of its own).
+- `backtest status` exits 1 on a failed or interrupted run (a client that read only the JSON is unchanged). The
+  `validate` JSON gains `checked` (`cash_rate`); `explain` with a cash rate gains one sentence (the mean rate,
+  "not read" without the data); a sheet whose other classes declare costs reopens the `costs` question for a
+  traded class without one.
 
 ## 0.1.0 (unreleased)
 

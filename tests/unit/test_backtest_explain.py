@@ -294,7 +294,8 @@ def test_numbers_and_dates_formatted():
 
 def test_explain_reads_only_the_sheet(monkeypatch):
     s = example_sheet("text")
-    assert list(inspect.signature(explain_sheet).parameters) == ["sheet"]
+    params = inspect.signature(explain_sheet).parameters
+    assert list(params) == ["sheet", "catalog"] and params["catalog"].default is None  # data only when given
 
     def refuse(*a, **k):
         raise AssertionError("explain touched a file or the network")
@@ -535,3 +536,63 @@ def test_explain_names_the_net_leg_fallbacks_once():
     d["portfolio"] = {"quantile": {"n": 5, "long": "top", "short": "none"}, "gross": 2.0}
     t = explain_sheet(parse_sheet(d)).text
     assert t.count("beyond ±10 the net leg cannot judge") == 1 and "below cash_below 0.05" in t
+
+
+# --- the period's mean cash rate ----------------------------------------------------------------------------
+
+
+def _rate_world(pct: float):
+    from backtest_world import World
+
+    w = World(("A", "B", "C"))
+    w.rate(w.start, pct)
+    return w
+
+
+def _rate_sheet(w, **cash):
+    return w.sheet(cash={"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}, **cash})
+
+
+def _cash_block(ex) -> tuple[str, ...]:
+    return next(s.sentences for s in ex.sections if s.block == "cash and costs")
+
+
+def test_mean_cash_rate_printed_with_the_data():
+    w = _rate_world(1.5)
+    ex = explain_sheet(_rate_sheet(w), catalog=w.catalog())
+    (said,) = [x for x in _cash_block(ex) if "on average" in x]
+    assert "1.50 % a year" in said and "2024-01-02 to 2024-12-31" in said and said in ex.text
+
+
+def test_mean_cash_rate_not_read_without_the_data():
+    w = _rate_world(1.5)
+    (said,) = [x for x in _cash_block(explain_sheet(_rate_sheet(w))) if "mean cash rate" in x]
+    assert "not read" in said and "%" not in said
+
+
+def test_no_rate_declared_says_nothing_of_a_mean():
+    w = _rate_world(1.5)
+    sentences = _cash_block(explain_sheet(w.sheet(), catalog=w.catalog()))
+    assert not [x for x in sentences if "mean cash rate" in x or "on average" in x]
+    assert any("cash earns nothing" in x for x in sentences)
+
+
+def test_mean_cash_rate_on_data_that_cannot_be_read_is_not_read():
+    from quant_lab.sources.registry import Catalog
+
+    w = _rate_world(1.5)
+    (said,) = [
+        x for x in _cash_block(explain_sheet(_rate_sheet(w), catalog=Catalog({}))) if "mean cash rate" in x
+    ]
+    assert "not read" in said and "[" in said  # a catalog without the rate's source names the refusal code
+    sheet = w.sheet(cash={"rate": {"source": "mkt", "series_id": "no_rate", "entity": "cash"}})
+    (said,) = [x for x in _cash_block(explain_sheet(sheet, catalog=w.catalog())) if "No cash rate known" in x]
+    assert "No cash rate known over the period" in said  # a series without rows: cash earns nothing
+
+
+def test_explain_with_data_changes_only_the_mean_rate_sentence():
+    w = _rate_world(1.5)
+    bare, read = explain_sheet(_rate_sheet(w)), explain_sheet(_rate_sheet(w), catalog=w.catalog())
+    a, b = bare.text.splitlines(), read.text.splitlines()
+    assert len(a) == len(b) and sum(x != y for x, y in zip(a, b, strict=True)) == 1
+    assert bare.defaults_applied == read.defaults_applied

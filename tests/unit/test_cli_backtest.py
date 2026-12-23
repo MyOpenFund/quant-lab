@@ -311,7 +311,7 @@ def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(
     left = sorted(p.name for p in run_copy.iterdir())
     assert left == ["nulls", "status.json"]  # the completed run's files are gone; its null checkpoints stay
     code, stdout, stderr = cli(["backtest", "status", run_copy])
-    assert code == EXIT_OK and json.loads(stdout)["state"] == "failed"
+    assert code == EXIT_ERROR and json.loads(stdout)["state"] == "failed"  # a failed run exits 1
     code, stdout, stderr = cli(["backtest", "journal", "check", run_copy])
     assert code == EXIT_ERROR and stderr.startswith("quant-lab: [run_not_completed]")
 
@@ -412,12 +412,28 @@ def test_a_killed_run_reads_as_interrupted(tmp_path):
     (d / ".run.lock").write_text("")  # left by the killed process, its flock gone with it
     code, stdout, _ = cli(["backtest", "status", d])
     body = json.loads(stdout)
-    assert code == EXIT_OK and body["state"] == "failed" and body["written_state"] == "running"
+    assert code == EXIT_ERROR and body["state"] == "failed" and body["written_state"] == "running"
     assert body["error"].startswith("interrupted") and body["phase"] == "nulls" and body["done"] == 7
     with run_lock(d):  # a live run holds the lock: running stays running
         write_status(d, "running", "nulls", 8, 20)
-        body = json.loads(cli(["backtest", "status", d])[1])
-    assert body["state"] == "running" and "written_state" not in body
+        code, stdout, _ = cli(["backtest", "status", d])
+        body = json.loads(stdout)
+    assert code == EXIT_OK and body["state"] == "running" and "written_state" not in body
+
+
+@pytest.mark.parametrize(
+    ("state", "phase", "error", "code"),
+    [("completed", "done", None, EXIT_OK), ("failed", "decisions", "X: y", EXIT_ERROR)],
+)
+def test_status_exit_code_follows_the_observed_state(tmp_path, state, phase, error, code):
+    """``backtest status`` exits 1 on a failed run (its status JSON still on stdout), 0 otherwise."""
+    from quant_lab.backtest import write_status
+
+    write_status(tmp_path, state, phase, 1, 1, error)
+    got, stdout, stderr = cli(["backtest", "status", tmp_path])
+    body = json.loads(stdout)
+    assert got == code and body["state"] == state and stderr == ""
+    assert body["error"] == error
 
 
 def test_backtest_status_missing_dir_is_a_coded_error(tmp_path):
@@ -632,7 +648,15 @@ def test_validate_the_text_example(text_example):
     assert code == EXIT_OK, stderr
     body = assert_clean_json(stdout, text_example)
     assert body["ok"] and body["checked_catalog"] and body["questions"]
-    assert set(body) == {"ok", "confirmatory", "checked_catalog", "errors", "warnings", "questions"}
+    assert set(body) == {
+        "ok",
+        "confirmatory",
+        "checked_catalog",
+        "checked",
+        "errors",
+        "warnings",
+        "questions",
+    }
 
 
 def test_validate_with_errors_prints_the_json_then_exits_1(price_example):
@@ -692,6 +716,20 @@ def test_explain_text_prints_the_golden_text(price_example):
     code, stdout, stderr = cli(["backtest", "explain", price_example / "strategy.yaml", "--text"])
     assert code == EXIT_OK and stderr == ""
     assert stdout == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
+
+
+def test_explain_with_data_states_the_mean_cash_rate(price_example):
+    sheet = price_example / "strategy.yaml"
+    code, stdout, stderr = cli(["backtest", "explain", sheet, "--text", "--with-data"])
+    assert code == EXIT_OK, stderr
+    golden = (GOLDEN / "explain_price.txt").read_text(encoding="utf-8").splitlines()
+    got = stdout.splitlines()
+    (changed,) = [i for i, (a, b) in enumerate(zip(golden, got, strict=True)) if a != b]
+    assert "not read" in golden[changed] and re.search(
+        r"Cash earns \d+\.\d\d % a year on average", got[changed]
+    )
+    v = json.loads(cli(["backtest", "validate", sheet])[1])
+    assert v["checked"]["cash_rate"][0].upper() + v["checked"]["cash_rate"][1:] + "." == got[changed]
 
 
 def test_explain_the_text_example(text_example):

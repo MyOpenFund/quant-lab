@@ -2,6 +2,9 @@
   "ok": true,
   "confirmatory": false,
   "checked_catalog": false,
+  "checked": {
+    "cash_rate": "no cash rate declared: cash earns nothing"
+  },
   "errors": [],
   "warnings": [
     {

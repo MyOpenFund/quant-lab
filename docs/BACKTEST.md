@@ -105,6 +105,7 @@ names (a members universe counts), and an `encoder_free` sibling for an encoder-
 baseline is never declared (the evaluation adds it).
 
 **Warnings** are accepted and disclosed: `no_costs` (every `cost_bp` none or 0), `nulls_off`,
+`decimal_rate_above_one` and `cash_rate_high` (path `cash.rate`, with the data: see below),
 `baseline_missing` and `lookahead_off` (exploratory), `random_text_without_text` (`random_text_draws` on a
 model that reads no text: neither documents nor vectors, `nulls.RANDOM_TEXT_INPUTS`, as the evaluation decides), `delisting_return_favourable` (a long return above 0 or a short return below 0),
 `static_never_leaves` and `members_never_leave` (with the catalog, over a period longer than
@@ -137,9 +138,29 @@ Before a run, `validate` also warns about what the run will disclose:
   tested on a book whose declared net exposure is within the threshold of 0: the pre-run proxy; the measured
   low beta is the evaluation's disclosure.
 
+**The cash rate.** With the data, `validate` reads the cash rate as known at `period.as_of` (the latest version
+of each valid date, for `cash.rate.entity`, else the series' first entity, as the run reads it;
+`validate.cash_rate_series`) and warns, on the whole series:
+- `decimal_rate_above_one` under `units: decimal` when a rate's absolute value is above `DECIMAL_RATE_WARN_ABOVE`
+  (1.0): "did you mean units: percent?";
+- `cash_rate_high` when a rate is above `CASH_RATE_WARN_ABOVE` (0.15 a year), read in the declared units:
+  "check cash.rate.units and the series".
+
+`Validation.checked["cash_rate"]` (in the JSON, `checked.cash_rate`) always states the period's mean annual cash
+rate as the run accrues it (`validate.cash_accrual`): at each session close from `period.start` to `period.end`
+the rate known at that close (the engine's reader, so a rate published late counts from its publication, and
+without `cash.rate.entity` the first entity visible then) earns over the calendar days since the previous close
+(none at the first close); the mean is over the days accrued at a known rate ("cash earns 1.50 % a year on
+average over the period (2015-01-01 to 2019-12-31)"), and the days accrued with no known rate are counted apart
+(cash earns nothing on them). Without a declared rate it says "no cash rate declared: cash earns nothing";
+without the data, "not read"; with a `cash.rate` error, "not read (cash.rate has errors)". The warnings read
+every entity of the series when the sheet names none. `explain` states the same sentence when given the data
+(`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`; data that cannot be read is said, with its
+error code), else "not read".
+
 **Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
-`hypothesis`, `costs` (no class declares `cost_bp`, or a book with a short leg leaves `cash.short_borrow_bp`
-undeclared), `cash` (no `cash.rate`), `selected_at` (a static universe), `delisting_return` (a members universe),
+`hypothesis`, `costs` (a traded class leaves `cost_bp` undeclared, or a book with a short leg leaves
+`cash.short_borrow_bp` undeclared), `cash` (no `cash.rate`), `selected_at` (a static universe), `delisting_return` (a members universe),
 `benchmark` (the named benchmark absent from the catalog), `fill_time` (`schedule.time` or
 `execution.availability.cutoff_local` not declared; worded from the calendar's regular close, with the options
 `close`, `close` plus a 15-minute margin and an hour before the close), `model_card` (a model whose `ModelInfo.card` is none),
@@ -152,7 +173,15 @@ mapping of dotted sheet paths to the value to write; a string in angle brackets 
 placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
 
 - `costs`: one option per `COST_TIERS` row (`cost_bp`, `short_borrow_bp`, what), written to the undeclared fields
-  only: every class's `cost_bp` while none declares one, and `cash.short_borrow_bp` for a book with a short leg.
+  only: the `cost_bp` of every traded class that leaves it undeclared (an explicit 0 closes it), and
+  `cash.short_borrow_bp` for a book with a short leg. A class is traded unless no universe name can reach it
+  (`validate.traded_classes`): its `entities` list is declared and disjoint from a static universe's list, or,
+  with the data, none of the entities its main series prints at `period.as_of` (within its `entities`) is a
+  universe name (a static list, or a members entity with a row above 0 dated on or before `period.end`). So an
+  index class that only a benchmark reads does not keep the question open; without the data an unrestricted
+  class counts as traded, and the question's `why` says so when the sheet has several classes. A class whose
+  series cannot be read counts as traded, an empty members table tells nothing of reach, and when no class is
+  reachable every class counts as traded (the universe matches no class).
 - `family`: the sheet id first ("count only the variants of this idea; keep this name across every variant of
   it"), a project name, and `"*"` (`sheet.FAMILY_WHOLE_LEDGER`, the whole ledger); the default is the sheet id
   (`search.FAMILY_DEFAULT = "id"`; `"*"` under `"ledger"`), disclosed `family_defaulted` by the run.
@@ -1769,8 +1798,11 @@ below 60 and ρ̄ is noisier; raise `common_dates_decision` for such series.
 
 `explain_sheet(sheet)` restates a sheet in plain words, for a client (the MCP) to show the user for approval
 before a run. It reads only the frozen `StrategySheet` the engine runs (no catalog, file or network), so it
-says what the engine will do, and the same sheet always reads the same (parameter keys sorted). It returns an
-`Explanation`:
+says what the engine will do, and the same sheet always reads the same (parameter keys sorted). Given a catalog
+(`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`) it also reads the cash rate known at
+`period.as_of` and states the period's mean annual rate in the cash block (the sentence of `validate`'s
+`checked.cash_rate`); without one, a sheet with a cash rate says it is not read. Nothing else changes. It
+returns an `Explanation`:
 
 - `sections`: one `Section(block, sentences)` per block, in a fixed order: header, period, universe (with the
   sources and the instrument classes), schedule, signal, portfolio, execution, cash and costs, hypothesis,
@@ -1887,7 +1919,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
   one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
   `[bad_out_dir]` before anything is written.
-- `quant-lab backtest status DIR` prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
+- `quant-lab backtest status DIR` exits 1 when the observed state is `failed` (an interrupted run included), 0
+  otherwise, the status printed either way. It prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
   `done`, `total`, `error`, `updated_at`) through `jobs.observed_status`: a `running` status whose run lock no
   live process holds (the run was killed) reads `state: failed`, `error` "interrupted: ..." and `written_state:
   running` (with `fcntl`; elsewhere, or when the lock file cannot be read or locked, as written). The status is re-read
@@ -2149,6 +2182,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | Amihud–Hurvich oversize disclosure | one-sided, `rho_c` at least 0.95 (or unknown) | `inference.AH_PERSISTENT_RHO` | [OURS] |
 | cost multiples | the net excess at 2x and 5x the declared costs, from the booked costs (first order: the sizing does not follow; borrow and financing not scaled); each tests beating cash (`direction` `greater`, whatever the hypothesis' direction), and a non-positive gross mean reads "does not beat cash before costs" | `costs.COST_MULTIPLES` | spec |
 | break-even cost | `1e4 mean(g) / mean(v)` bp of the traded value; `mean(g) / mean(k)` of the declared costs; a non-positive gross mean reported as computed | `costs.cost_sensitivity` | spec |
+| decimal cash rate above one | under `cash.rate.units: decimal`, a rate whose absolute value is above 1.0 on the series known at `period.as_of` warns `decimal_rate_above_one` ("did you mean units: percent?") | `validate.DECIMAL_RATE_WARN_ABOVE` | spec |
+| high cash rate | a rate above 0.15 a year (15 %), read in the declared units, anywhere on the series known at `period.as_of` warns `cash_rate_high` | `validate.CASH_RATE_WARN_ABOVE` | [OURS] |
+| traded class | a class no universe name can reach (its `entities` disjoint from a static list or, with the data, none of its printed entities a universe name) does not keep the costs question open; without the data an unrestricted class counts as traded | `validate.traded_classes` | spec; the reach rule and "none reachable counts all" [OURS] |
 | cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless: `no_costs` warned for the trading cost; free borrowing is not warned) | `validate.COST_TIERS` | [OURS] |
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series whose sd is at most 1e-9 times the strategy's returns' (rounding: a rule holding every name): t 0, p 1, no MDE, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference`, `evaluate.NET_LEG_IDENTICAL_TOL` | [OURS] |
