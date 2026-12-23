@@ -96,16 +96,50 @@ code, never a path). With `confirmatory`, sources that cannot be built or read a
 error instead (a confirmatory run needs its data checked); without a catalog or a base directory it stays a
 warning (the caller chose a check of the sheet alone) [OURS].
 
+Before a run, `validate` also warns about what the run will disclose:
+- `time_shift_unreachable` and `time_shift_tight` (path `evaluation.nulls.time_shift`) when the time shift is the
+  main null (`nulls.kind: time_shift`, or `auto` on a static universe below `RELABEL_MEDIAN_MIN` names; a members
+  universe is taken as relabelled before a run [OURS]): from `nulls.time_shift_plan(sheet, nominal=True)`, which
+  reads no calendar. Unreachable: "the time shift needs <y> years of decisions for <n> independent shifts (a gap
+  of <g> decisions); the period gives <a> years", one decimal. Tight (reachable with spare shifts covering less
+  than the look-back): the same, then "reachable only if the first decision is scored, which needs <lookback>
+  sessions of data before the period start".
+- `time_shift_parameters_changed` and `search_parameters_changed` when `evaluation.nulls.time_shift` or
+  `evaluation.search` holds a non-default value (the run discloses them under the same codes).
+- `long_biased_net_leg` (path `evaluation.net_leg`) when the declared net exposure (`portfolio.net`, else the
+  gross without a short leg, else 0) is more than `evaluation.net_leg.exposure_threshold` from the registered
+  quantity's reference exposure (`evaluate.REFERENCE_EXPOSURE`): the net leg will judge the book against the
+  matched reference (the run measures the gap on the exposure `net_leg.match` names, which can differ).
+- `benchmark_explains_little` (path `hypothesis.benchmark`) when an `alpha` or `active_return` hypothesis is
+  tested on a book whose declared net exposure is within the threshold of 0: the pre-run proxy; the measured
+  low beta is the evaluation's disclosure.
+
 **Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
-`hypothesis`, `costs` (no class declares `cost_bp`), `cash` (no `cash.rate`), `selected_at` (a static universe),
-`delisting_return` (a members universe), `benchmark` (the named benchmark absent from the catalog),
-`fill_time` (`schedule.time` or `execution.availability.cutoff_local` not declared) and `model_card` (a model
-whose `ModelInfo.card` is none). A question is open while its field is not declared in the sheet: writing any
-answer, the default or an explicit null included, closes it. Each `Question` has `id`, `field` (the sheet
-path), `question`, `why`, `options` (each an `Option(value, consequence)`), `default` and
-`default_consequence`. An option's `value` and the `default` are patches: a mapping of dotted sheet paths to
-the value to write (the `costs` answer writes every class); a string in angle brackets (`<rate series id>`)
-is a placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
+`hypothesis`, `costs` (no class declares `cost_bp`, or a book with a short leg leaves `cash.short_borrow_bp`
+undeclared), `cash` (no `cash.rate`), `selected_at` (a static universe), `delisting_return` (a members universe),
+`benchmark` (the named benchmark absent from the catalog), `fill_time` (`schedule.time` or
+`execution.availability.cutoff_local` not declared), `model_card` (a model whose `ModelInfo.card` is none),
+`family` (no `family`), `nulls` (no `evaluation.nulls.draws`) and `timing` (no `evaluation.nulls.kind` on a
+static universe below `RELABEL_MEDIAN_MIN` names, one entity included). A question is open while its field is
+not declared in the sheet: writing any answer, the default or an explicit null included, closes it. Each
+`Question` has `id`, `field` (the sheet path), `question`, `why`, `options` (each an `Option(value,
+consequence)`), `default` and `default_consequence`. An option's `value` and the `default` are patches: a
+mapping of dotted sheet paths to the value to write; a string in angle brackets (`<rate series id>`) is a
+placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
+
+- `costs`: one option per `COST_TIERS` row (`cost_bp`, `short_borrow_bp`, what), written to the undeclared fields
+  only: every class's `cost_bp` while none declares one, and `cash.short_borrow_bp` for a book with a short leg.
+- `family`: the sheet id first ("count only the variants of this idea; keep this name across every variant of
+  it"), a project name, and `"*"` (`sheet.FAMILY_WHOLE_LEDGER`, the whole ledger); the default is the sheet id
+  (`search.FAMILY_DEFAULT = "id"`; `"*"` under `"ledger"`), disclosed `family_defaulted` by the run.
+- `nulls`: its `why` is the plain words of the main null (`nulls.NULL_PLAIN_TEXT`, the random-text text too for
+  a model that reads text) and the cost rule, "about one replay of the run per draw (per offset for the time
+  shift)": a number comes only from a first run with `--null-estimate`. Options: `PROPOSED_NULL_DRAWS` (200)
+  draws, whose consequence says that the time shift enumerates its offsets and, when it is the main null and
+  unreachable, that it cannot run and how to reach it; or none.
+- `timing`: `time_shift` only when the nominal plan is reachable, `relabel` only with at least
+  `nulls.RELABEL_MIN_SCORED` names, and `auto` (the default). The rule name is not a condition; after the run,
+  `timing_not_tested` covers a larger book whose realised exposure varies.
 
 ## Clocks
 

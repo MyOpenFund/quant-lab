@@ -36,6 +36,18 @@
   ],
   "warnings": [
     {
+      "path": "evaluation.nulls.time_shift",
+      "code": "time_shift_unreachable",
+      "message": "the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 0.5 years: the main null cannot run (not_enough_data)",
+      "fix": "use a longer period, a model with a shorter look-back, or a lower evaluation.nulls.time_shift.min_independent (disclosed time_shift_parameters_changed), or relabel with at least 10 names"
+    },
+    {
+      "path": "hypothesis.benchmark",
+      "code": "benchmark_explains_little",
+      "message": "the declared net exposure 0 is within 0.2 of 0 (a market-neutral book): the benchmark likely explains little of its returns, so alpha says little more than the excess return; the run discloses the measured beta",
+      "fix": "test excess_return instead, or keep the benchmark knowingly"
+    },
+    {
       "path": "instruments",
       "code": "no_costs",
       "message": "no class books a cost: returns are gross of costs",
@@ -52,38 +64,43 @@
     {
       "id": "costs",
       "field": "instruments.stock.cost_bp",
-      "question": "What does a trade cost, one way, in basis points of the traded value (stock)?",
-      "why": "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is free, which flatters a strategy that trades often.",
+      "question": "What does a trade cost, one way, in basis points of the traded value (stock); and what does borrowing a short position cost, in basis points a year of its value?",
+      "why": "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is free, which flatters a strategy that trades often. The book holds a short leg and cash.short_borrow_bp is not declared: shorts pay the default 25 bp a year, cheap for small or hard-to-borrow names.",
       "options": [
         {
           "value": {
-            "instruments.stock.cost_bp": 5.0
+            "instruments.stock.cost_bp": 5.0,
+            "cash.short_borrow_bp": 25.0
           },
-          "consequence": "about the cost of liquid large-cap equities"
+          "consequence": "5 bp a trade and 25 bp a year to borrow: liquid large caps"
         },
         {
           "value": {
-            "instruments.stock.cost_bp": 10.0
+            "instruments.stock.cost_bp": 10.0,
+            "cash.short_borrow_bp": 50.0
           },
-          "consequence": "a mid-cap or a broader market"
+          "consequence": "10 bp a trade and 50 bp a year to borrow: mid caps"
         },
         {
           "value": {
-            "instruments.stock.cost_bp": 25.0
+            "instruments.stock.cost_bp": 25.0,
+            "cash.short_borrow_bp": 150.0
           },
-          "consequence": "small caps or less liquid names"
+          "consequence": "25 bp a trade and 150 bp a year to borrow: small caps or names hard to borrow"
         },
         {
           "value": {
-            "instruments.stock.cost_bp": 0.0
+            "instruments.stock.cost_bp": 0.0,
+            "cash.short_borrow_bp": 0.0
           },
-          "consequence": "frictionless on purpose: results stay gross of costs and the no_costs warning stays"
+          "consequence": "0 bp a trade and 0 bp a year to borrow: frictionless on purpose (warned): results stay gross of costs and the no_costs warning stays"
         }
       ],
       "default": {
-        "instruments.stock.cost_bp": null
+        "instruments.stock.cost_bp": null,
+        "cash.short_borrow_bp": 25.0
       },
-      "default_consequence": "no cost booked: returns gross of costs (disclosed no_costs)"
+      "default_consequence": "no trading cost booked: returns gross of costs (disclosed no_costs); shorts pay 25 bp a year to borrow"
     },
     {
       "id": "cash",
@@ -226,6 +243,60 @@
         "execution.availability.cutoff_local": "16:00"
       },
       "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close"
+    },
+    {
+      "id": "family",
+      "field": "family",
+      "question": "Which family of variants does this sheet belong to?",
+      "why": "The multiple-testing correction counts the variants tried in the sheet's family: every variant of the idea must carry the same family, or the correction counts too few. The whole search ledger's count is printed beside the family's either way.",
+      "options": [
+        {
+          "value": {
+            "family": "momentum-test"
+          },
+          "consequence": "count only the variants of this idea; keep this name across every variant of it"
+        },
+        {
+          "value": {
+            "family": "<a project name>"
+          },
+          "consequence": "count the variants of a project: every sheet that declares the same name"
+        },
+        {
+          "value": {
+            "family": "*"
+          },
+          "consequence": "the whole ledger: every variant counts, unrelated ones included"
+        }
+      ],
+      "default": {
+        "family": "momentum-test"
+      },
+      "default_consequence": "the family is the sheet id momentum-test: only the variants with this id count, the whole ledger's count is printed beside it (disclosed family_defaulted); a renamed id is a new family"
+    },
+    {
+      "id": "timing",
+      "field": "evaluation.nulls.kind",
+      "question": "With 3 names, which null should test the scores: their timing or their cross-section?",
+      "why": "With few names the relabelling has few reassignments and cannot test when the book is in the market; the time shift tests timing and selection together but needs a long history. auto takes the time shift below 10 names. A book whose realised net exposure varies is flagged after the run (timing_not_tested) when the relabelling runs.",
+      "options": [
+        {
+          "value": {
+            "evaluation.nulls.kind": "relabel"
+          },
+          "consequence": "the relabelling: tests only which of the 3 names get which scores, not when the book is in the market (timing_not_tested when its exposure varies)"
+        },
+        {
+          "value": {
+            "evaluation.nulls.kind": "auto"
+          },
+          "consequence": "auto: the time shift, which cannot run here (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 0.5 years)"
+        }
+      ],
+      "default": {
+        "evaluation.nulls.kind": "auto"
+      },
+      "default_consequence": "auto: the time shift, which cannot run here (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 0.5 years)"
     }
   ]
 }
