@@ -947,7 +947,8 @@ def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants record
     assert s.corrected_p_now > s.corrected_p_then
     assert "runs_recorded_after" in {n.code for n in r.notices}
     assert r.plain.startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
-                              f"{s.corrected_p_then:.4g}; recorded {s.corrected_p_then:.4g} by Šidák); ")  # fmt: skip
+                              f"{s.corrected_p_then:.4g}; at the run: recorded {s.corrected_p_then:.4g} by Šidák); "
+                              "at the run: ")  # fmt: skip
     assert s.corrected_p_recorded == s.corrected_p_then and s.correction_recorded == "sidak"
     assert "then_differs_from_recorded" not in {n.code for n in r.notices}
     assert r.plain.endswith(ledger_game.first.result.plain.confidence)
@@ -964,6 +965,41 @@ def test_last_run_is_current(ledger_game):
     r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
     assert r.since.status == "current" and "runs_recorded_after" not in {n.code for n in r.notices}
     assert r.since.corrected_p_now == r.since.corrected_p_then == r.result.decision["analytic_p_corrected"]
+    assert ", unchanged since the run (at the run: recorded " in r.plain
+
+
+def test_show_carries_the_runs_search_disclosures(ledger_game):
+    r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
+    notes = {n.code: n for n in r.notices}
+    assert notes["ledger_not_default"].message.startswith("at the run: ")  # the game's ledger is its own
+
+
+def test_an_identical_series_in_another_family_is_a_rename(ledger_game):
+    from datetime import datetime
+
+    import pandas as pd
+
+    from quant_lab.backtest.search import series_file_of
+
+    first = ledger_game.first
+    df = pd.read_parquet(ledger_game.ledger / series_file_of(first.ledger["run_id"]))
+    df = df[df["statistic"].notna()]
+    dates = [datetime.fromisoformat(x) for x in df["date"]]
+    other = game_sheet(ledger_game.w, 0, family="elsewhere",
+                       signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 40, "skip": 0}}})  # fmt: skip
+    record_noise(SearchLedger(ledger_game.ledger), other, df["statistic"].to_numpy(dtype=float), dates)
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.renamed == {"family": "elsewhere", "variants": 1, "by": "series"}
+    note = {n.code: n for n in r.notices}["variant_in_other_family"]
+    assert "stored series" in note.message and "(1 variant)" in note.message
+
+
+def test_show_on_a_missing_directory_or_file_names_it(tmp_path):
+    with pytest.raises(QuantLabError, match="no run directory 'nowhere'"):
+        read_result(tmp_path / "nowhere")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(QuantLabError, match="no result.json in the run directory 'empty'"):
+        read_result(tmp_path / "empty")
 
 
 def test_a_rerun_adds_a_run_not_a_variant(ledger_game):
@@ -1043,9 +1079,8 @@ def test_7beb545_run_directory(tmp_path):
     assert (
         s.corrected_p_recorded == r.result.decision["analytic_p_corrected"] and s.correction_recorded == "dsr"
     )
-    assert r.plain.startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
-                              f"{s.corrected_p_then:.4g}; recorded {s.corrected_p_recorded:.4g} by the deflated "
-                              "Sharpe ratio")  # fmt: skip
+    assert r.plain.startswith(f"Šidák p {s.corrected_p_now:.4g}, unchanged since the run (at the run: recorded "
+                              f"{s.corrected_p_recorded:.4g} by the deflated Sharpe ratio")  # fmt: skip
     assert json.loads(json.dumps(r.to_dict()))["since"]["status"] == "current"
 
 
@@ -1122,7 +1157,7 @@ def test_a_renamed_variant_headlines_the_whole_ledger(ledger_game):
     book = SearchLedger(ledger_game.ledger)
     record_noise(book, game_sheet(ledger_game.w, 0, family="renamed"), noise(0))  # the first variant, renamed
     r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
-    assert r.since.renamed == {"family": "renamed", "variants": 1}
+    assert r.since.renamed == {"family": "renamed", "variants": 1, "by": "variant"}
     assert r.plain.startswith(f"Šidák p on the whole ledger's count {r.since.ledger_wide_corrected_p_now:.4g} "
                               "(the variant is also in family 'renamed'")  # fmt: skip
 
@@ -1150,8 +1185,10 @@ def test_a_result_without_hypothesis_names_the_registered_quantity(tmp_path):
     led = tmp_path / "ledger"
     run_backtest(game_sheet(w, 0, hypothesis=None), w.catalog(), options=RunOptions(ledger=led, out_dir=out))
     r = read_result(out, ledger=led)
-    assert r.plain.startswith("Šidák p of the registered quantity on today's count ")
-    assert "no corrected p recorded: no hypothesis" in r.plain and "corrected p " not in r.plain.split(";")[0]
+    assert r.plain.startswith("Šidák p of the registered quantity ")
+    assert (
+        "no corrected p recorded (no hypothesis)" in r.plain and "corrected p " not in r.plain.split("(")[0]
+    )
 
 
 def test_correlated_variants_correct_over_n_eff_below_n(tmp_path):

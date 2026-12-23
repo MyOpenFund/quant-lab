@@ -531,7 +531,13 @@ def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
     assert code == EXIT_DEGRADED, stderr  # an unrecorded run is never attainable
     body = assert_clean_json(stdout, folder, tmp_path)
     assert "not_recorded" in body["disclosures"]
-    assert body["ledger"] == {"dir": "off", "recorded": False, "prefix_hash": None}
+    assert body["ledger"] == {
+        "dir": "off",
+        "recorded": False,
+        "run_id": None,
+        "route": None,
+        "prefix_hash": None,
+    }
     result = json.loads((tmp_path / "r" / "result.json").read_text(encoding="utf-8"))
     assert "not_recorded" in {d["code"] for d in result["disclosures"]}
     assert SearchLedger(shared).entries() == []
@@ -571,7 +577,9 @@ def test_run_default_ledger_is_the_shared_one(folder, tmp_path, monkeypatch):
     )
     assert code == EXIT_OK, stderr
     body = assert_clean_json(stdout, folder, tmp_path)
-    assert body["ledger"]["dir"] == "default" and body["ledger"]["recorded"]
+    assert body["ledger"]["dir"] == "environment" and body["ledger"]["recorded"]
+    assert body["ledger"]["route"] == "environment" and body["ledger"]["run_id"] != body["run_id"]
+    assert body["ledger"]["run_id"] == SearchLedger(shared).entries()[0].run_id
     assert len([e for e in SearchLedger(shared).entries() if e.kind == "start"]) == 1
 
 
@@ -637,10 +645,8 @@ def test_validate_prints_the_validation_and_exits_0_without_errors(price_example
     assert code == EXIT_OK and stderr == ""
     body = assert_clean_json(stdout, price_example)
     assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
-    assert body["ok"] and body["questions"] and not body["errors"] and body["checked_catalog"]
-    q = body["questions"][0]
-    assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
-    assert all(set(o) == {"value", "consequence"} for o in q["options"])
+    assert body["ok"] and not body["errors"] and body["checked_catalog"]
+    assert body["questions"] == []  # the example writes out the defaults that close them
 
 
 def test_validate_the_text_example(text_example):
@@ -648,6 +654,9 @@ def test_validate_the_text_example(text_example):
     assert code == EXIT_OK, stderr
     body = assert_clean_json(stdout, text_example)
     assert body["ok"] and body["checked_catalog"] and body["questions"]
+    q = body["questions"][0]
+    assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
+    assert all(set(o) == {"value", "consequence"} for o in q["options"])
     assert set(body) == {
         "ok",
         "confirmatory",

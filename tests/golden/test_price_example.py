@@ -5,7 +5,7 @@ sheet (``strategy_costly.yaml``, the same data at 55 bp a trade, above the run's
 family's one variant (the dry run's real run is the same variant): Šidák corrects over one trial and the PSR is
 shown beside it. The relabelling null (200 draws, compared on gross returns) and the Šidák p both find the drift;
 the costly sheet keeps it before costs (its own gross null) and loses it after them (its corrected net p). The band
-of the owner's pass rule (net Sharpe 0.75-1.25, break-even 30-45 bp) is kept as a regression.
+of the example's pass rule (net Sharpe 0.75-1.25, break-even 30-45 bp) is kept as a regression.
 
 The CLI path (``backtest run`` / ``status`` / ``journal check``) on this example is in the CLI tests.
 """
@@ -126,7 +126,7 @@ def test_costly_variant_is_significant_gross_not_net(run):
 
 
 @pytest.mark.slow
-def test_price_example_band_holds(run):  # the owner's pass rule, kept as a regression
+def test_price_example_band_holds(run):  # the example's pass rule, kept as a regression
     r = run[0]
     assert 0.75 <= r.result.metrics["sharpe_lo"] <= 1.25
     assert 30.0 <= r.evaluation.costs["break_even_bp"] <= 45.0

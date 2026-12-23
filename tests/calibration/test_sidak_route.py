@@ -27,7 +27,9 @@ least once), and every drifted family is rejected. Every rate is a function of t
 Measured (seed 20261223, full size, the route's false-alarm rate with its Wilson upper bound; uncorrected; Sidak over
 the full N): equicorrelated N 5, 6.1 % (7.2 %; 14.7 %; 4.3 %); N 20, 5.7 % (6.8 %; 33.3 %; 3.9 %); period, 3.7 %
 (4.6 %; 23.5 %; 3.4 %); staggered near-twins, 2.4 % (3.2 %; 40.8 %; 2.1 %); skewed monthly (10,000 series), the
-route 6.7 % (7.2 %), the PSR 5.1 %. Reduced copy (300 families): route hits 27, 15, 6 and 9.
+route 6.7 % (7.2 %), the PSR 5.1 %. Reduced copy (300 families): route hits 27, 15, 6 and 9; 27 of 300 (9 %) at N 5
+is 2.1 binomial standard errors above the full-size 6.1 %: a draw that happens about once in fifty, the first 300
+families of the 2,000 the full-size test measures.
 """
 
 from __future__ import annotations

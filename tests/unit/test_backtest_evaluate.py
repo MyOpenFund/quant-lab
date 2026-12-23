@@ -349,7 +349,11 @@ def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model 
     assert (t.n, t.merged_identical) == (2, 0) and t.n_eff == pytest.approx(1.0)
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
     d = {x.code: x for x in e.disclosures}["seed_variants"]
-    assert d.count == 1 and "same settings and another seed" in d.message and t.seed_variants == 1
+    assert (
+        d.count == 1
+        and "same settings under another seed or another sheet id" in d.message
+        and t.seed_variants == 1
+    )
 
 
 def test_a_direction_flip_on_one_series_is_disclosed_and_counted(world, cat):
@@ -1704,7 +1708,10 @@ def test_sidak_passing_where_the_dsr_does_not_is_disclosed():
         return DSRResult(x, 0.0, 0.01, False, "psr", 1.0, False, None)
 
     d = evaluate_mod._route_disagreement(0.01, dsr(0.90))
-    assert d.code == "sidak_passes_dsr_does_not" and "0.1" in d.message
+    assert d.code == "sidak_passes_dsr_does_not" and "0.1" in d.message and "Šidák" in d.message
+    assert "hurdle" not in d.message  # one trial: no search to raise it
+    many = evaluate_mod._route_disagreement(0.01, DSRResult(0.90, 0.1, 0.01, False, "dsr", 3.0, False, None))
+    assert "variance of the trials' Sharpe ratios" in many.message
     assert evaluate_mod._route_disagreement(0.01, dsr(0.97)) is None  # both pass
     assert evaluate_mod._route_disagreement(0.20, dsr(0.90)) is None  # neither: nothing to flag
     assert evaluate_mod._route_disagreement(0.01, None) is None

@@ -1777,10 +1777,11 @@ its start entry in the ledger. `sheet.yaml` is never read or hashed. `since`:
   for a `family: "*"` run, read "the whole ledger"); `unhashed_starts` the start entries without a variant hash,
   which the check cannot see.
 
-`plain` starts "Šidák p on today's count X (on the count then Y; recorded Z by <route>)" ("Šidák p of the registered
-quantity ...; no corrected p recorded: no hypothesis" without a hypothesis; "Šidák p on the whole ledger's count
-..." when the variant is also in another family; "Šidák p not available (<status>)" without one), then the result's
-confidence line. Notices: `runs_recorded_after`, `variant_in_other_family`, `starts_without_variant_hash`,
+`plain` starts "Šidák p on today's count X (on the count then Y; at the run: recorded Z by <route>)" ("Šidák p of the registered
+quantity ... (at the run: no corrected p recorded (no hypothesis))" without a hypothesis; "Šidák p X, unchanged
+since the run (...)" when nothing moved; "Šidák p on the whole ledger's count ..." when the variant is also in
+another family; "Šidák p not available (<status>)" without one), then "at the run:" and the result's confidence
+line. Notices: `runs_recorded_after`, `variant_in_other_family`, `starts_without_variant_hash`,
 `ledger_unreadable`, `then_differs_from_recorded` (the count or the p recomputed on the prefix with today's route is
 not what the result recorded, as for a result of the DSR route) and `run_matched_by_content`: a result written
 before results carried `ledger` is matched to the earliest completed run whose start entry records its sheet hash
@@ -1788,7 +1789,12 @@ and data fingerprint, whose completion records its registered estimate and count
 counts the result records (ledger runs, family runs, first entry) [OURS]; without a match it reads
 `ledger_changed` when a start of that sheet and data is there or the ledger's first entry is the result's, else
 `run_not_in_ledger`. `backtest show` prints `run_id`, `sheet`, `plain`, `decision`, `since` and `notices` as JSON;
-exit 0, 1 on an error or a directory not `completed`. The 2c hold-out covers confirmatory runs.
+exit 0, 1 on an error, a missing directory or result (named), or a directory not `completed`. Its `notices` also
+carry the run's own search disclosures, prefixed "at the run:" (`ledger_not_default`, `family_small_ledger_large`,
+`variant_in_other_family`, `seed_twin_in_other_family`, `test_variants`, `seed_variants`; `SEARCH_NOTICE_CODES`), and
+`renamed` also reads an identical stored series in another family (`by: series`; `by: variant` for the variant
+fields but the sheet id, `rename_hash`). When nothing moved, `plain` says "unchanged since the run"; the whole
+ledger's p is added whenever it differs from the family's.
 
 ## The search ledger
 
@@ -1874,10 +1880,11 @@ all"). Two moves escape the family count, and `validate` cannot see either: rena
 variant, and a sheet that ran under family F and then drops the line (it is then counted alone, in its sheet
 id's family). A new `family` name, or another ledger (a `QUANT_LAB_LEDGER` that points elsewhere), restarts the
 count at one trial: the corrected p and `attainable` use the family's count. Both are disclosed, nothing is
-blocked [OURS]: another ledger as `ledger_not_default` (its age and size); the run's variant hash recorded under
-another family of its prefix as `variant_in_other_family` (an exact rename, naming that family and its variant
-count), another seed of the run's sheet there as `seed_twin_in_other_family` (start entries record
-`seedless_hash`, the variant hash with the seed at 0); and a family small in a large ledger
+blocked [OURS]: another ledger as `ledger_not_default` (its age and size); the run's variant fields but its sheet
+id recorded under another family of its prefix as `variant_in_other_family` (an exact rename of the id, the family
+or both, naming that family and its variant count), another seed of the run's sheet there as
+`seed_twin_in_other_family` (start entries record `rename_hash`, the variant fields without the sheet id, and
+`seedless_hash`, without the seed either: `search.NEUTRAL_FIELDS`); and a family small in a large ledger
 (ledger variants at least `evaluation.search.ledger_family_ratio`, 5, times the family's, and more) as
 `family_small_ledger_large`, with the whole ledger's N_eff and corrected p in `search.ledger_wide`
 (`{n_eff, corrected_p, counts}`; variant counts under the net leg or a long-biased book's plain leg). A run's counts are also frozen at its own completion: variants recorded after it do not correct
@@ -1948,10 +1955,11 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
 - N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M) + `test_variants`, N the trials of the family and N_M (`n_measured`)
   those in at least one qualifying pair: a trial no pair measured counts as independent and does not inherit ρ̄.
   Identical series (`statistic_key`) are one column of ρ̄. `test_variants` counts the extra settings an identical
-  series was put to (any variant field but the seed, by the start entry's `seedless_hash`: a direction, a
-  threshold, an evaluation setting; entries written before it, by direction and threshold): each is a trial
-  [OURS: a setting picked after the data is a search], disclosed `test_variants`. Variants storing an identical
-  series with the same settings and another seed are no trial, disclosed `seed_variants`. N_eff never exceeds N.
+  series was put to (any variant field but the seed and the sheet id, by the start entry's `seedless_hash`: a
+  direction, a threshold, an evaluation setting; entries written before it, by direction and threshold, so the
+  same sheet recorded by an earlier version counts once more): each is a trial [OURS: a setting picked after the
+  data is a search], disclosed `test_variants`. Variants storing an identical series with the same settings under
+  another seed or another sheet id are no trial, disclosed `seed_variants`. N_eff never exceeds N.
   The linear formula over-corrects clustered families: two clusters of 25 near-identical variants give ρ̄ 0.49 and
   N_eff 26 where 2 trials are true, so the false-alarm rate falls to about 0.4 % (inherited from eq. (9)).
   `family_small_ledger_large` reads every comparable series file of the ledger again (the family's are read for
@@ -2040,7 +2048,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   questions exit `0`, so a client asks the questions before running; any error exits `1` with
   `[sheet_invalid]` (its error codes) on stderr after the JSON. A sheet that does not parse, or a missing file,
   is a list of errors too, not a crash.
-- `quant-lab backtest explain SHEET [--text]` loads the sheet (`[bad_sheet]` with its problems when it does
+- `quant-lab backtest explain SHEET [--text] [--with-data]` (`--with-data`: the sheet's sources are read to state
+  the period's mean cash rate) loads the sheet (`[bad_sheet]` with its problems when it does
   not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
   `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
   for approval before `run`.
@@ -2066,8 +2075,11 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   when the data can answer), `degraded_reasons` (the decision's list: `not_enough_data`, then `bankrupt`),
   `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
-  `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
-  the hash of the run's completion entry), `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole
+  `ledger` (`dir`: `environment` (`QUANT_LAB_LEDGER`), `home` (`~/.quant-lab/ledger/`), `off` or the given
+  directory as `run_dir` is shown; `recorded`; `run_id`, the run's id in the ledger, and `route` (`option`,
+  `environment`, `home`); `prefix_hash`, the hash of the run's completion entry). A run has two ids: `run_id`, the
+  result's own (random), and `ledger.run_id`, its start entry's in the search ledger (`result.ledger.run_id`,
+  what `backtest show` reads); `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole
   ledger), `family_variants`, `n_eff`; each `None` with `recorded: false`), `costs` (`break_even_bp`,
   `loses_before_costs`), `warnings` and `disclosures` (codes). `degraded_reasons` lists the decision's reasons:
   the `not_enough_data` ones, then `bankrupt`, `net_leg_reference_bankrupt`, `net_leg_exposure_clamped` and
@@ -2189,7 +2201,7 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `decisions_without_own_close` (closes known after the decision taken at them).
 7. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
    starts with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
-   (on the count then 0.053; recorded 0.053 by Šidák)"), `since` gives the runs and new
+   (on the count then 0.053; at the run: recorded 0.053 by Šidák)"), `since` gives the runs and new
    variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
    `variant_in_other_family` (show both to the user). See [Reading a result later](#reading-a-result-later).
    Show the search disclosures of a run too: `ledger_not_default` (another ledger than the home one, with its age
@@ -2231,16 +2243,17 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
   averages 0.088 over 90 decisions (14 with fewer than 3 scored names dropped). `strategy.yaml` registers
   `signal_link`, `greater`, with the `equal_weight` baseline, 200 relabelling draws and 20 random-text draws
   (`random_text_draws`, below the confirmatory 200 to keep CI short); on seed 7 its relabelling null p is
-  0.080 and its random-text p 0.143 (indicative: measured before the relabelling's first-return map), and its
-  dry run is clean. The price example registers `excess_return`,
-  `greater`, in the family `price-momentum`, with the `equal_weight` baseline and 200 relabelling draws, at
+  0.0348 (6 of its 200 draws at or above the observed) and its random-text p 0.143, and its dry run is clean. The price example registers `excess_return`,
+  `greater`, in the family `price-momentum`, writing out the defaults that close `validate`'s questions
+  (`cash.short_borrow_bp` 25, `universe.delisting.delisting_return`, `schedule.time` and `cutoff_local` `close`:
+  the same hashes and bookings), with the `equal_weight` baseline and 200 relabelling draws, at
   5 bp a trade; `strategy_costly.yaml` is the same sheet at 55 bp (the first multiple of 5 bp at or above 1.25
   times the run's break-even), the family's second variant. Its planted drift (`DRIFT`, 0.0006 a session per unit
   of the AR(1) score) was chosen on a grid fixed before any row was run (seed 7, 200 draws, one fresh ledger per
   row, the main sheet then its costly sheet, without the dry run or the look-ahead test), by the rule: net Sharpe
   0.75-1.25, break-even 30-45 bp, gross null p and Šidák p below 0.01, the costly sheet's own gross null p below
   0.01 and its corrected net p above 0.05; among passing rows one with no null draw at or above the observed, then
-  the net Sharpe closest to 1 [OURS: the owner's rule]. Sharpe ratios are annual (√252, excess over cash; gross:
+  the net Sharpe closest to 1 [OURS: the example's pass rule]. Sharpe ratios are annual (√252, excess over cash; gross:
   costs added back, `nulls.gross_returns`); "above" counts the draws at or above the observed gross t.
 
   | DRIFT | Sharpe gross | Sharpe net (Lo) | break-even bp | null p (above) | Šidák p | DSR | costly bp | costly null p | costly net p | passes |
@@ -2523,7 +2536,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | ledger directory not writable | `[ledger_unwritable]` at once, naming `QUANT_LAB_LEDGER` and `ledger=False` | `search._ledger_io` | [OURS] |
 | interrupted write | moved aside to `entries.partial-<instant>`; a whole entry without its newline refused (`[ledger_partial_line_valid]`) | `search.SearchLedger` | [OURS] |
 | ledger off the home one | a recorded run outside `~/.quant-lab/ledger/` discloses `ledger_not_default` (route, first entry, runs, variants) | `search.ledger_route`, `search.is_home_ledger`, `evaluate._ledger_disclosures` | [OURS] |
-| renamed and seed-twin variants | `variant_in_other_family` (the variant hash in another family of the prefix), `seed_twin_in_other_family` (the seedless hash) | `search.variant_in_other_family`, `search.seed_twin_in_other_family`, `search.seedless_hash` | [OURS] |
+| renamed and seed-twin variants | `variant_in_other_family` (the variant fields without the sheet id in another family of the prefix; read later, an identical stored series too), `seed_twin_in_other_family` (without the seed either) | `search.variant_in_other_family`, `search.seed_twin_in_other_family`, `search.rename_hash`, `search.seedless_hash`, `search.NEUTRAL_FIELDS` | [OURS] |
 | `n_eff_unreliable` | comparable variants more than the run's observations | `search.effective_trials` | Bailey and López de Prado 2014 |
 | `explain` silent fields | `schema`, `sources.*.kind` | `explain.EXPLAIN_SILENT` | [OURS] |
 | `explain` numbers | `{:g}`, or the exact shortest form when `{:g}` would round | `explain.EXPLAIN_FORMAT`, `explain.fmt_number` | spec (`{:g}`); the exact fallback [OURS] |

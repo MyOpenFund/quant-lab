@@ -732,8 +732,9 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
             over = f"over the family's {_count(nl.n_trials, 'variant')}, not N_eff"
         first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} ({over})"
         if s.dsr is not None:  # a DSR-indicated hypothesis: the DSR beside it, never the rule
-            first += (f"; {s.dsr.label.upper()} {_num(d['dsr'])}: an indication only (it assumes independent "
-                      "returns and is conservative after a search)")  # fmt: skip
+            why = ("it assumes independent returns" if s.dsr.label == "psr"
+                   else "it assumes independent returns and is conservative after a search")  # fmt: skip
+            first += f"; {s.dsr.label.upper()} {_num(d['dsr'])}: an indication only ({why})"
     else:
         first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
     null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"
@@ -875,7 +876,7 @@ class ReadResult:
     ``variant_in_other_family``, ``starts_without_variant_hash``, ``run_matched_by_content``,
     ``then_differs_from_recorded``, ``ledger_unreadable``) and ``plain``: the result's plain confidence line
     prefixed with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
-    (on the count then 0.053; recorded 0.053 by Šidák); ...")."""
+    (on the count then 0.053; at the run: recorded 0.053 by Šidák); ...")."""
 
     result: StrategyResult
     since: Any
@@ -963,6 +964,16 @@ def _match_by_content(entries, result: StrategyResult) -> tuple[str | None, str 
     return None, None, 0, "ledger_changed" if starts or same else "run_not_in_ledger"
 
 
+SEARCH_NOTICE_CODES = (
+    "ledger_not_default",
+    "family_small_ledger_large",
+    "variant_in_other_family",
+    "seed_twin_in_other_family",
+    "test_variants",
+    "seed_variants",
+)
+"""The run's search disclosures that ``read_result`` carries into its notices."""
+
 _ROUTE_WORDS = {"sidak": "Šidák", "dsr": "the deflated Sharpe ratio (1 − DSR)", "none": "no correction"}
 
 
@@ -975,18 +986,24 @@ def _headline(result: StrategyResult, since) -> str:
     if since.corrected_p_now is None and since.corrected_p_then is None:
         return f"{what} not available ({since.status.replace('_', ' ')})"
     if hyp:
-        rec = (f"recorded {_num(since.corrected_p_recorded)} by "
+        rec = (f"at the run: recorded {_num(since.corrected_p_recorded)} by "
                f"{_ROUTE_WORDS.get(since.correction_recorded, since.correction_recorded)}")  # fmt: skip
     else:
-        rec = "no corrected p recorded: no hypothesis"
+        rec = "at the run: no corrected p recorded (no hypothesis)"
+    now, then, wide = since.corrected_p_now, since.corrected_p_then, since.ledger_wide_corrected_p_now
     if since.renamed is not None:
         fam = since.renamed["family"]
         where = "the whole ledger" if fam is None else f"family {fam!r}"
-        return (f"{what} on the whole ledger's count {_num(since.ledger_wide_corrected_p_now)} (the variant is also "
-                f"in {where}; on today's family count {_num(since.corrected_p_now)}, on the count then "
-                f"{_num(since.corrected_p_then)}; {rec})")  # fmt: skip
-    return (f"{what} on today's count {_num(since.corrected_p_now)} (on the count then "
-            f"{_num(since.corrected_p_then)}; {rec})")  # fmt: skip
+        return (f"{what} on the whole ledger's count {_num(wide)} (the variant is also in {where}; on today's "
+                f"family count {_num(now)}, on the count then {_num(then)}; {rec})")  # fmt: skip
+    ledger = (
+        ""
+        if wide is None or now is None or _num(wide) == _num(now)
+        else f"; over the whole ledger {_num(wide)}"
+    )
+    if since.status == "current" and _num(now) == _num(then):
+        return f"{what} {_num(now)}, unchanged since the run{ledger} ({rec})"
+    return f"{what} on today's count {_num(now)} (on the count then {_num(then)}{ledger}; {rec})"
 
 
 def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> ReadResult:
@@ -1002,7 +1019,11 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     from quant_lab.backtest.search import SearchLedger, SinceRun, since_run
 
     d = Path(run_dir)
+    if not d.is_dir():
+        raise QuantLabError("bad_result", f"no run directory {d.name!r}")
     require_completed(d)
+    if not (d / "result.json").is_file():
+        raise QuantLabError("bad_result", f"no result.json in the run directory {d.name!r}")
     result = load_strategy_result(d / "result.json")
     notices: list[Notice] = []
     search = result.search
@@ -1061,8 +1082,20 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
         r = since.renamed
         where = "the whole ledger (family '*')" if r["family"] is None else f"family {r['family']!r}"
         notices.append(Notice(code="variant_in_other_family", message=(
-            f"this run's variant is also recorded in {where} ({r['variants']} variants): a renamed family does not "
-            "reset the search"), count=int(r["variants"])))  # fmt: skip
+            f"this run's {'stored series' if r.get('by') == 'series' else 'variant'} is also recorded in {where} "
+            f"({r['variants']} variant{'s' if r['variants'] != 1 else ''}): a renamed family does not reset the "
+            "search"), count=int(r["variants"])))  # fmt: skip
+    if since.seed_twin is not None and since.renamed is None:
+        t = since.seed_twin
+        where = "the whole ledger (family '*')" if t["family"] is None else f"family {t['family']!r}"
+        notices.append(Notice(code="seed_twin_in_other_family", message=(
+            f"another seed of this run's sheet is recorded in {where} ({t['variants']} variant"
+            f"{'s' if t['variants'] != 1 else ''}): a near-duplicate under another family name"),
+            count=int(t["variants"])))  # fmt: skip
+    have = {n.code for n in notices}
+    for d in result.disclosures:  # the run's own search disclosures, as the result recorded them
+        if d.code in SEARCH_NOTICE_CODES and d.code not in have:
+            notices.append(Notice(code=d.code, message=f"at the run: {d.message}", count=d.count))
     if since.unhashed_starts:
         notices.append(Notice(code="starts_without_variant_hash", message=(
             f"{since.unhashed_starts} start entr{'ies' if since.unhashed_starts != 1 else 'y'} of the ledger carry "
@@ -1070,7 +1103,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
             count=since.unhashed_starts))  # fmt: skip
     _then_vs_recorded(result, since, leg, notices)
     head = _headline(result, since)
-    plain = head if result.plain.confidence is None else f"{head}; {result.plain.confidence}"
+    plain = head if result.plain.confidence is None else f"{head}; at the run: {result.plain.confidence}"
     return ReadResult(result, since, tuple(notices), plain)
 
 

@@ -224,6 +224,17 @@ def net_leg_judges(s: StrategySheet) -> bool:
     )
 
 
+def plain_leg_full_n_declared(s: StrategySheet) -> bool:
+    """On the declared net exposure: a quantity with a reference exposure, a gap beyond ``evaluate.FULL_N_GAP`` and
+    a net leg that does not judge (``against: cash`` or a raised threshold): the plain leg is corrected over the
+    family's full variant count."""
+    from quant_lab.backtest.evaluate import FULL_N_GAP, REFERENCE_EXPOSURE
+
+    h = s.hypothesis
+    ref = None if h is None else REFERENCE_EXPOSURE.get(h.quantity)
+    return ref is not None and not net_leg_judges(s) and abs(declared_net(s) - ref) > FULL_N_GAP
+
+
 def main_null(s: StrategySheet) -> str:
     """The main null before a run: the declared kind, else ``auto``'s rule on a static universe's size (the time
     shift below ``RELABEL_MEDIAN_MIN`` names); a members universe, whose size is known only after the run, is taken
@@ -777,6 +788,12 @@ def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
         corrected = (
             "a p value below 0.05 after the Šidák correction over the family's variants, on the net leg"
         )
+    elif plain_leg_full_n_declared(s):  # a long-biased book's plain leg: the family's full variant count
+        corrected = (
+            "a p value below 0.05 after the Šidák correction over the family's full variant count "
+            "(net_leg_sidak_full_n)"
+            + (" (the deflated Sharpe ratio is shown as an indication)" if dsr else "")
+        )
     elif dsr:
         corrected = (
             "a p value below 0.05 after the Šidák correction over the family's effective trials (the deflated "
@@ -827,7 +844,7 @@ def _net_leg(s: StrategySheet) -> list[str]:
             if nl.against == "cash":
                 how = (
                     "the analytic leg stays the plain one (net_leg against cash), which measures the exposure's "
-                    "beta with any edge, Šidák-corrected over the family's variants (its full count, not N_eff)"
+                    "beta with any edge, Šidák-corrected over the family's full variant count (net_leg_sidak_full_n)"
                 )
             else:
                 if nl.against == "alpha":

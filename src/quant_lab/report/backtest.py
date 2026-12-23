@@ -366,7 +366,7 @@ REASON_TEXT = {
     "null_refused": "a null leg was refused",
     "analytic_leg_unavailable": "the corrected analytic leg is missing",
     "no_hypothesis": "the sheet registers no hypothesis",
-    "not_recorded": "a run not recorded in a search ledger (nothing counts the variants tried)",
+    "not_recorded": "not recorded: the run went to no search ledger (`--ledger off`), so nothing counts the variants tried",
 }
 """Plain words for the decision's ``not_enough_data``, ``degraded_reasons`` and ``disclosures`` codes; an
 unknown code is printed as itself."""
@@ -533,7 +533,8 @@ class _Sections:
                 route = f"Šidák over N_eff {fmt_num(_get(r, 'search.dsr.n_eff'))}"
             wide = _get(r, "search.ledger_wide")
             if isinstance(wide, Mapping):
-                route += (f"; over the whole ledger: N_eff {fmt_num(wide.get('n_eff'))}, corrected p "
+                what = "variants" if wide.get("counts") == "variants" else "N_eff"
+                route += (f"; over the whole ledger: {what} {fmt_num(wide.get('n_eff'))}, corrected p "
                           f"{fmt_num(wide.get('corrected_p'))}")  # fmt: skip
             dsr = _get(r, "decision.dsr", _get(r, "search.dsr.dsr"))
             if (
@@ -580,7 +581,7 @@ class _Sections:
             dict.fromkeys(_codes(dec.get("not_enough_data")) + _codes(dec.get("degraded_reasons")))
         )
         if reasons:
-            self.add(Para("Why the data cannot answer:"), Bullets([_reason(c) for c in reasons]))
+            self.add(Para("Why it cannot answer:"), Bullets([_reason(c) for c in reasons]))
         notes = _codes(dec.get("disclosures"))
         if notes:
             lead = "The decision's disclosures" + (
@@ -884,7 +885,14 @@ def _md_text(x: str) -> str:
     rule)."""
     s = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join(x.split()))
     s = re.sub(r"([\[\]!])", r"\\\1", s)
-    return re.sub(r"^([#>+*=~`_-]|\d+[.)])", r"\\\1", s)
+    return _BLOCK.sub(r"\\\1", s)
+
+
+# a line that Markdown would read as a block: a heading, a quote, a list item (a marker then a space, or alone), a
+# fence or a rule; a number ("2.274", "-0.5") or a code span stays as written
+_BLOCK = re.compile(
+    r"^(#{1,6}(?=\s|$)|>|[-+*](?=\s|$)|\d+[.)](?=\s|$)|```|~~~|[-*_=](?=(?:\s*[-*_=]){2,}\s*$))"
+)
 
 
 def to_markdown(blocks: list[Any]) -> str:

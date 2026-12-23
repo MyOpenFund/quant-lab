@@ -47,8 +47,8 @@ Subcommands (``quant-lab <command> --help`` for the options):
   ``schema`` prints every one;
 - ``backtest run|status|show|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy
   backtests" in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
-  later (``read_result``: the plain line prefixed "Šidák p on today's count X (on the count then Y; recorded Z by
-  <route>)", the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+  later (``read_result``: the plain line prefixed "Šidák p on today's count X (on the count then Y; at the run: recorded
+  Z by <route>)", the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -606,11 +606,13 @@ def _workers_arg(text: str) -> int:
 
 
 def _ledger_shown(arg: Path | Literal[False] | None, base: Path) -> str:
-    """Where the run was recorded, without an absolute path: ``off``, ``default`` (``QUANT_LAB_LEDGER``, else
-    ``~/.quant-lab/ledger/``) or the given directory as ``_shown`` prints it."""
+    """Where the run was recorded, without an absolute path: ``off``, ``environment`` (``QUANT_LAB_LEDGER``),
+    ``home`` (``~/.quant-lab/ledger/``) or the given directory as ``_shown`` prints it."""
     if arg is False:
         return LEDGER_OFF
-    return "default" if arg is None else _shown(arg, base)
+    if arg is None:
+        return "environment" if os.environ.get("QUANT_LAB_LEDGER") else "home"
+    return _shown(arg, base)
 
 
 def _warn(code: str, message: str) -> None:
@@ -713,6 +715,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
             "ledger": {
                 "dir": _ledger_shown(args.ledger, base),
                 "recorded": res.ledger["recorded"],
+                "run_id": res.ledger["run_id"],
+                "route": res.ledger.get("route"),
                 "prefix_hash": res.ledger["prefix_hash"],
             },
             "search": _search_summary(result.search),

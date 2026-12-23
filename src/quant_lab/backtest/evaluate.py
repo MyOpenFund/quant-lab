@@ -1249,9 +1249,11 @@ def _route_disagreement(corrected_p, dsr: DSRResult | None) -> Disclosure | None
     if dsr is None or corrected_p is None or not math.isfinite(float(dsr.dsr)):
         return None
     if float(corrected_p) < DECISION_LEVEL and 1.0 - float(dsr.dsr) >= DECISION_LEVEL:
-        return Disclosure("sidak_passes_dsr_does_not", f"the Sidak-corrected p {float(corrected_p):.4g} passes but "
-                          f"the deflated Sharpe ratio's 1 - {dsr.label.upper()} {1.0 - float(dsr.dsr):.4g} does not: "
-                          "on a short or skewed series the t test can be oversized (see docs/INFERENCE.md)")  # fmt: skip
+        hurdle = ("" if dsr.label == "psr" else "; or the DSR's hurdle, which rises with the variance of the trials' "
+                  "Sharpe ratios, is higher than Šidák's")  # fmt: skip
+        return Disclosure("sidak_passes_dsr_does_not", f"the Šidák-corrected p {float(corrected_p):.4g} passes but "
+                          f"1 - {dsr.label.upper()} {1.0 - float(dsr.dsr):.4g} does not: on a short or skewed series "
+                          f"the t test can be oversized (see docs/INFERENCE.md){hurdle}")  # fmt: skip
     return None
 
 
@@ -1341,7 +1343,7 @@ def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: Sear
         first = counts.first_entry_at.date().isoformat() if counts.first_entry_at is not None else "none"
         runs, var = counts.ledger_runs, counts.ledger_variants
         out.append(Disclosure("ledger_not_default", f"the run is recorded in the ledger named by {how}, not the "
-                              f"home ledger ~/.quant-lab/ledger/: first entry {first}, {runs} run"
+                              f"home directory's ledger: first entry {first}, {runs} run"
                               f"{'s' if runs != 1 else ''} and {var} variant{'s' if var != 1 else ''} in it",
                               runs))  # fmt: skip
     twin = variant_in_other_family(prefix, start)
@@ -1785,13 +1787,14 @@ def _evaluate(
     if counts is not None and trials.seed_variants:
         k = trials.seed_variants
         disclosures.append(Disclosure("seed_variants", f"{k} variant{'s' if k > 1 else ''} stored a series another "
-                                      "variant stored with the same settings and another seed: they count as one "
-                                      "trial", k))  # fmt: skip
+                                      "variant stored with the same settings under another seed or another sheet id: "
+                                      "they count as one trial", k))  # fmt: skip
     if counts is not None and trials.test_variants:
         k = trials.test_variants
         disclosures.append(Disclosure("test_variants", f"an identical series was put to {k} other setting"
-                                      f"{'s' if k > 1 else ''} (a direction, a threshold or another sheet field "
-                                      f"than the seed): each is a trial ({k} added to N_eff)", k))  # fmt: skip
+                                      f"{'s' if k > 1 else ''} (a direction, a threshold, another sheet field "
+                                      "than the seed and the id, or the same sheet recorded by an earlier version): "
+                                      f"each is a trial ({k} added to N_eff)", k))  # fmt: skip
     if counts is not None and trials.n_eff_unreliable:
         disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable trials for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "

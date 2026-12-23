@@ -292,7 +292,7 @@ def test_the_decision_in_plain_words_on_the_sidak_route(costly):
     assert dec["rule"] in md
     assert "by Šidák over N_eff 1 (the run is in no search ledger)" in md
     assert f"the probabilistic Sharpe ratio {rb.fmt_num(dec['dsr'])} is shown as an indication" in md
-    assert "a run not recorded in a search ledger" in md  # its degraded reason in words
+    assert "Why it cannot answer:" in md and "not recorded: the run went to no search ledger" in md
     assert rb.fmt_num(dec["analytic_p_corrected"]) in md and rb.fmt_num(dec["null_p"]) in md
     assert "compared on gross returns (before costs)" in md
     assert f"net p {rb.fmt_num(main['p_net'])}" in md
@@ -769,3 +769,28 @@ def test_links_and_images_are_escaped():
     out = rb._md_text("see ![i](http://evil/t.png) and [ok](http://evil)")
     assert "![" not in out and "](" not in out.replace("\\](", "") and "\\[ok\\]" in out
     assert rb._md_text("p < 0.05") == "p < 0.05"
+
+
+@pytest.mark.parametrize(
+    "text", ["2.274 a year", "-0.5 of the equity", "`excess_return` registered", "#3 run"]
+)
+def test_numbers_and_code_spans_are_not_escaped(text):
+    assert rb._md_text(text) == text
+
+
+def test_a_rendered_report_has_no_stray_backslash(costly):
+    import re
+
+    md, _ = _report(costly[0])
+    full = rb.to_markdown(rb._build_report(rb._load_run_dir(costly[0]))[0])
+    assert not re.search(r"\\\d", full) and not re.search(r"\\`", full)
+    assert "`" in md  # code spans stay
+
+
+def test_the_whole_ledger_count_names_variants_on_the_net_leg_count(costly, tmp_path):
+    def wide(r):
+        r["search"]["trials"] = {"n": 4, "n_eff": 3.25}
+        r["search"]["ledger_wide"] = {"n_eff": 40.0, "corrected_p": 0.5, "counts": "variants"}
+
+    md, _ = _report(_variant(costly[0], tmp_path, wide))
+    assert "over the whole ledger: variants 40, corrected p 0.5" in md

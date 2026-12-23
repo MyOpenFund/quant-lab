@@ -394,7 +394,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **Family and ledger changes disclosed.** `ledger_not_default` (the ledger's route, first entry, runs and
   variants; replaces `private_ledger`), `family_small_ledger_large` at `evaluation.search.ledger_family_ratio` with
   `search.ledger_wide` (`{n_eff, corrected_p, counts}`), `variant_in_other_family` (an exact rename) and
-  `seed_twin_in_other_family` (another seed of the sheet in another family: start entries record `seedless_hash`).
+  `seed_twin_in_other_family` (another seed of the sheet in another family: start entries record `seedless_hash`;
+  `rename_hash` keys the rename without the sheet id).
   Nothing is blocked. `effective_trials(..., family=)`; `search.ledger_route`, `is_home_ledger`.
 - **Run-side cost and cash-rate disclosures.** A run discloses `traded_without_cost` (the classes that traded with
   no `cost_bp` declared, with their trade counts, beside `no_costs`), and `decimal_rate_above_one` and
@@ -409,7 +410,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
   PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
   runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain
-  line starts "Šidák p on today's count X (on the count then Y; recorded Z by <route>)". `effective_trials(..., through="ledger")`. A recorded run's result
+  line starts "Šidák p on today's count X (on the count then Y; at the run: recorded Z by <route>)". `effective_trials(..., through="ledger")`. A recorded run's result
   gains `ledger` (`{run_id, prefix_hash}`).
 - **Sheet fields for closes, carried orders, stopped prices and reused ids.** `schedule.time` and
   `execution.availability.cutoff_local` default to `close`, with `schedule.close_margin` (0 minutes);
@@ -555,20 +556,22 @@ written against the development tree:
   `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
-- `--ledger off` runs (and `RunOptions(ledger=False)` evaluations) are degraded (`not_recorded`) and exit 3.
+- `--ledger off` runs (and runs of the library with `RunOptions(ledger=False)`) are degraded (`not_recorded`)
+  and exit 3.
 - Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar
   they are not a calendar year's.
-- `private_ledger` is now `ledger_not_default`, and it fires for a `QUANT_LAB_LEDGER` ledger too (every test run
-  under the per-test ledger carries it). Start entries gain `seedless_hash` (left out of the dump when absent, so
-  older entries keep their hashes; earlier code refuses a ledger holding new entries).
+- `private_ledger` is now `ledger_not_default`, and it fires for a `QUANT_LAB_LEDGER` ledger too (a run recorded
+  in any ledger other than `~/.quant-lab/ledger/` carries it). Start entries gain `seedless_hash` and `rename_hash`
+  (the variant fields without the seed and the sheet id, and without the sheet id; left out of the dump when absent,
+  so older entries keep their hashes; earlier code refuses a ledger holding new entries). A sheet whose id alone
+  changed on an identical series adds no trial (`seed_variants`), and an id and family rename is detected.
 - `result.json` gains `ledger` (absent in older results, which `read_result` matches by content). The schema id
   stays `backtest-result/v1` and its records forbid unknown fields, so code before this version refuses a new
   `result.json` (`[bad_result]`): read new results with this version.
 - N_eff moves: each pair's correlation is scaled by its overlap share (partly overlapping series count as more
-  trials), and a series put to another direction or threshold adds a trial (`test_variants`); a ledger re-read
-  gives a larger N_eff for such families. `evaluation.net_leg.exposure_threshold` is at most 1: a stored sheet
-  above it is refused.
-- **Sheet and variant hashes change once more**: the new defaulted fields enter every sheet hash, model params
+  trials), and an identical series under another setting than the seed or the sheet id adds a trial
+  (`test_variants`); a ledger re-read gives a larger N_eff for such families.
+  `evaluation.net_leg.exposure_threshold` is at most 1: a stored sheet above it is refused.
 - **Sheet, booking and variant hashes change once more**: the new defaulted fields (`schedule.time` and
   `close_margin`, `execution.availability.cutoff_local` and `unfilled`, `universe.delisting.prices_stop_share`,
   `reuse_after_sessions`, `implausible_growth`, `names_stopped_together` and `sparse_share`,
@@ -602,16 +605,12 @@ written against the development tree:
   (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
 - `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
   dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
-  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (or set
-  `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
-  `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
-  change of its own).
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value
+  fixed in advance is still earned at its session: stamp `known_at` at that session's close).
 - `backtest status` exits 1 on a failed or interrupted run (a client that read only the JSON is unchanged). The
   `validate` JSON gains `checked` (`cash_rate`); `explain` with a cash rate gains one sentence (the mean rate,
   "not read" without the data); a sheet whose other classes declare costs reopens the `costs` question for a
   traded class without one.
-  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value fixed in advance is still earned at
-  its session: stamp `known_at` at that session's close).
 - A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
   the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
   check unchanged (the missing leg reads as 0).

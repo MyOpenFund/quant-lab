@@ -523,7 +523,9 @@ def test_explain_promises_the_net_leg_not_the_dsr_to_a_long_biased_book():
         next(sec for sec in explain_sheet(parse_sheet(d)).sections if sec.block == "hypothesis").sentences
     )
     assert "the deflated Sharpe ratio is shown as an indication" in hyp  # the plain leg stands
-    assert "Šidák-corrected over the family's variants (its full count, not N_eff)" in hyp
+    assert "Šidák-corrected over the family's full variant count (net_leg_sidak_full_n)" in hyp
+    assert "after the Šidák correction over the family's full variant count" in hyp
+    assert "over the family's effective trials" not in hyp
     price = explain_sheet(example_sheet("price")).text  # market-neutral: Šidák over N_eff, the DSR beside it
     assert (
         "Šidák correction over the family's effective trials (the deflated Sharpe ratio is shown as an "

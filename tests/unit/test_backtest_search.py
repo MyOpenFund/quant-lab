@@ -1781,7 +1781,7 @@ def test_since_finds_the_variant_in_another_family():
     record(led, sheet(seed=9, family="g"), _noise(9))
     assert _since(led, rid).renamed is None  # a new variant in a new family is not a rename
     record(led, sheet(seed=0, family="g"), _noise(0))  # the same variant hash under family g
-    assert _since(led, rid).renamed == {"family": "g", "variants": 2}
+    assert _since(led, rid).renamed == {"family": "g", "variants": 2, "by": "variant"}
 
 
 def test_a_direction_or_threshold_picked_after_the_data_is_another_trial():
@@ -1841,7 +1841,7 @@ def test_rename_and_seed_twin_detectors():
     assert seed_twin_in_other_family(entries, starts[2]) == ("old", 2)  # seed 4 differs only by its seed
     assert variant_in_other_family(entries, starts[3]) is None
     assert seed_twin_in_other_family(entries, starts[3])[0] == "old"
-    old = starts[0].model_copy(update={"variant_hash": None, "seedless_hash": None})
+    old = starts[0].model_copy(update={"variant_hash": None, "seedless_hash": None, "rename_hash": None})
     assert variant_in_other_family(entries, old) is None and seed_twin_in_other_family(entries, old) is None
 
 
@@ -1910,3 +1910,39 @@ def test_identical_short_series_of_two_seeds_are_one_trial():
     rid = record(led, sheet(seed=2), v)
     t = effective_trials(led.entries(), sheet(seed=2), current_run_id=rid, path=led.path)
     assert (t.seed_variants, t.n_eff) == (1, 1.0)
+
+
+def _with_id(s, new_id):
+    return s.model_copy(update={"id": new_id})
+
+
+def test_an_id_only_change_on_one_series_adds_no_trial():
+    from quant_lab.backtest.search import rename_hash, seedless_hash
+
+    assert seedless_hash(sheet(seed=1)) == seedless_hash(_with_id(sheet(seed=1), "other-id"))
+    assert rename_hash(sheet(seed=1)) == rename_hash(_with_id(sheet(seed=1), "other-id"))
+    assert rename_hash(sheet(seed=1)) != rename_hash(sheet(seed=2))
+    v = np.random.default_rng(98).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    record(led, sheet(seed=1, family="f"), v)
+    other = _with_id(sheet(seed=1, family="f"), "other-id")
+    rid = record(led, other, v)
+    t = effective_trials(led.entries(), other, current_run_id=rid, path=led.path)
+    assert (t.n, t.test_variants, t.seed_variants) == (2, 0, 1) and t.n_eff == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("seed", [0, 5])
+def test_an_id_and_family_rename_is_detected(seed):
+    from quant_lab.backtest.search import seed_twin_in_other_family, variant_in_other_family
+
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="old"), np.zeros(5))
+    record(led, _with_id(sheet(seed=seed, family="new"), "new-id"), np.zeros(5))
+    entries = led.entries()
+    start = [e for e in entries if e.kind == "start"][-1]
+    if seed == 0:  # id and family renamed: the same variant otherwise
+        assert variant_in_other_family(entries, start) == ("old", 1)
+        assert seed_twin_in_other_family(entries, start) is None
+    else:  # id, family and seed: a seed twin
+        assert variant_in_other_family(entries, start) is None
+        assert seed_twin_in_other_family(entries, start) == ("old", 1)

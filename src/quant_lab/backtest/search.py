@@ -97,6 +97,7 @@ __all__ = [
     "ledger_prefix",
     "ledger_route",
     "ledger_statistic",
+    "rename_hash",
     "replay_hash",
     "resolve_ledger",
     "rho_bar_matrix",
@@ -184,6 +185,7 @@ class LedgerEntry(_Strict):
     variant_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     inference_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     seedless_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
+    rename_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     family: str | None = None
     hypothesis: LedgerHypothesis | None = None
     currency: str | None = None
@@ -240,7 +242,7 @@ class LedgerEntry(_Strict):
         return json.loads(self.model_dump_json(by_alias=True, exclude=exclude or None))
 
 
-_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash")
+_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash", "rename_hash")
 """Fields added to the entry after the ledger format was first written: dumped only when set."""
 
 
@@ -312,12 +314,31 @@ def inference_hash(sheet) -> str:
     return _sha(_dumps({"revision": VARIANT_REVISION, "fields": fields}))
 
 
-def seedless_hash(sheet) -> str:
-    """The variant hash of ``sheet`` with its seed set to 0: two variants that differ only by their seed share it
-    (recorded on start entries, read by ``seed_twin_in_other_family``)."""
-    from quant_lab.backtest.sheet import variant_hash
+NEUTRAL_FIELDS = ("id",)
+"""The variant fields that a renamed sheet changes and that the rename and seed keys leave out: the sheet id (the
+label and the family already leave the variant hash) [OURS: a new id on an identical sheet is a new name, not a new
+idea]."""
 
-    return variant_hash(sheet.model_copy(update={"seed": 0}))
+
+def _neutral_hash(sheet, kind: str, drop: tuple[str, ...]) -> str:
+    from quant_lab.backtest.sheet import VARIANT_REVISION, variant_fields
+
+    fields = {k: v for k, v in variant_fields(sheet).items()
+              if not any(k == d or k.startswith(d + ".") for d in drop)}  # fmt: skip
+    return _sha(_dumps({"revision": VARIANT_REVISION, "key": kind, "fields": fields}))
+
+
+def rename_hash(sheet) -> str:
+    """The variant fields of ``sheet`` without ``NEUTRAL_FIELDS``: a sheet renamed (another id, another family)
+    keeps it (recorded on start entries, read by ``variant_in_other_family``)."""
+    return _neutral_hash(sheet, "rename", NEUTRAL_FIELDS)
+
+
+def seedless_hash(sheet) -> str:
+    """The variant fields of ``sheet`` without ``NEUTRAL_FIELDS`` and the seed: two variants that differ only by
+    their seed or their id share it (recorded on start entries, read by ``seed_twin_in_other_family`` and the trial
+    count's settings)."""
+    return _neutral_hash(sheet, "seedless", NEUTRAL_FIELDS + ("seed",))
 
 
 LEDGER_ROUTES = ("option", "environment", "home")
@@ -344,28 +365,35 @@ def variant_in_other_family(
     entries: Sequence[LedgerEntry], start: LedgerEntry
 ) -> tuple[str | None, int] | None:
     """The first other family (``None``: a ``family: "*"`` run) in ``entries`` holding a start entry with
-    ``start``'s variant hash (an exact rename), with that family's variant count; ``None`` without one or for an
-    entry without a variant hash."""
-    return _twin(entries, start, "variant_hash", same_variant=True)
+    ``start``'s variant fields but its id (``rename_hash``; the variant hash for an entry written before it): an
+    exact rename, with that family's variant count; ``None`` without one or for an entry without either hash."""
+    return _twin(entries, start, "rename", same_variant=True)
 
 
 def seed_twin_in_other_family(
     entries: Sequence[LedgerEntry], start: LedgerEntry
 ) -> tuple[str | None, int] | None:
-    """The first other family holding a start entry that differs from ``start`` only by its seed (the same
-    ``seedless_hash``, another variant hash), with that family's variant count."""
+    """The first other family holding a start entry that differs from ``start`` only by its seed (and maybe its
+    id: the same ``seedless_hash``, another ``rename_hash``), with that family's variant count."""
     return _twin(entries, start, "seedless_hash", same_variant=False)
 
 
+def _rename_key(e: LedgerEntry) -> str | None:
+    return e.rename_hash if e.rename_hash is not None else e.variant_hash
+
+
 def _twin(entries, start, field_name: str, *, same_variant: bool):
-    key = getattr(start, field_name)
+    def key_of(e):
+        return _rename_key(e) if field_name == "rename" else getattr(e, field_name)
+
+    key = key_of(start)
     if key is None:
         return None
     family = _start_family(start)
     for e in entries:
-        if e.kind != "start" or getattr(e, field_name) != key or _start_family(e) == family:
+        if e.kind != "start" or key_of(e) != key or _start_family(e) == family:
             continue
-        if not same_variant and e.variant_hash == start.variant_hash:
+        if not same_variant and _rename_key(e) == _rename_key(start):
             continue
         other = _start_family(e)
         return other, len({variant_key(x) for x in _family_starts(entries, other)})
@@ -727,7 +755,7 @@ class SearchLedger:
             {
                 "kind": "start", "run_id": run_id, "sheet_id": sheet.id, "sheet_hash": sheet_hash(sheet),
                 "variant_hash": variant_hash(sheet), "inference_hash": inference_hash(sheet),
-                "seedless_hash": seedless_hash(sheet),
+                "seedless_hash": seedless_hash(sheet), "rename_hash": rename_hash(sheet),
                 "family": sheet.family, "hypothesis": _hypothesis(sheet), "currency": _currency(sheet),
                 "data_fingerprint": data_fingerprint,
                 "model_code_version": {str(k): (None if v is None else str(v)) for k, v in model_code_version.items()},
@@ -1069,6 +1097,9 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["sess
         vi = ss / n - mi * mi
         vj = ss.T / n - mj * mj
         r = cov / np.sqrt(vi * vj)
+        share = n / np.sqrt(
+            np.outer(cnt, cnt)
+        )  # the overlap share of each pair (an empty column: NaN, unused)
     iu = np.triu_indices(x.shape[1], k=1)
     sel = (n[iu] >= min_common) & np.isfinite(r[iu]) & (vi[iu] > 0) & (vj[iu] > 0)
     used = int(sel.sum())
@@ -1076,7 +1107,6 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["sess
         return RhoBar(0.0, 0, False, 0)
     cols = np.unique(np.concatenate([iu[0][sel], iu[1][sel]]))
     measured = int(cols.size)
-    share = n / np.sqrt(np.outer(cnt, cnt))  # the overlap share of each pair
     # every pair of measured trials: a qualifying pair its share times its correlation, a pair it cannot measure 0
     # (as a trial no pair measures counts as independent)
     both = np.isin(iu[0], cols) & np.isin(iu[1], cols)
@@ -1327,7 +1357,9 @@ class SinceRun:
       ``corrected_p_then`` and ``corrected_p_now`` the Sidak p over them; ``ledger_wide_corrected_p_now`` over the
       whole ledger's trials, every family.
     - ``renamed``: the run's variant hash recorded in another family anywhere in the ledger (``{family,
-      variants}``, an exact match; ``family`` ``None`` is a ``family: "*"`` run, the whole ledger), else ``None``;
+      variants, by}``, an exact match: ``by`` ``variant``, its variant fields but the id, ``rename_hash``, or
+      ``series``, an identical stored series; ``family`` ``None`` is a ``family: "*"`` run, the whole ledger), else
+      ``None``; ``seed_twin`` another seed of its sheet in another family (``{family, variants}``);
       ``unhashed_starts`` the start entries without a variant hash (written before it), which the detector cannot
       see.
     - ``completed_after``: the completions recorded after the run's own.
@@ -1352,9 +1384,43 @@ class SinceRun:
     completed_after: int | None = None
     corrected_p_recorded: float | None = None
     correction_recorded: str | None = None
+    seed_twin: dict[str, Any] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _series_key(root: Path, c: LedgerEntry) -> str | None:
+    """The ``statistic_key`` of a completion's series file when it reads and checks, else ``None``."""
+    f = root / c.series_file
+    if not f.is_file():
+        return None
+    raw = f.read_bytes()
+    if _sha(raw) != c.series_sha256:
+        return None
+    df = pd.read_parquet(io.BytesIO(raw), columns=["date", "statistic"])
+    values = df["statistic"].to_numpy(dtype=float)
+    if np.unique(values[np.isfinite(values)] + 0.0).size < MERGE_MIN_DISTINCT:
+        return None
+    return statistic_key(df["date"].to_numpy(dtype=object), values)
+
+
+def _series_in_other_family(entries, start, cur_c, root: Path) -> tuple[str | None, int] | None:
+    """The first other family holding a completed run whose stored series is identical to the run's own
+    (``statistic_key``): a rename under other settings, with that family's variant count."""
+    own = _series_key(root, cur_c)
+    if own is None:
+        return None
+    family = _start_family(start)
+    starts = {e.run_id: e for e in entries if e.kind == "start"}
+    for e in entries:
+        s = starts.get(e.run_id) if e.kind == "complete" else None
+        if s is None or e.run_id == cur_c.run_id or _start_family(s) == family:
+            continue
+        if _series_key(root, e) == own:
+            other = _start_family(s)
+            return other, len({variant_key(x) for x in _family_starts(entries, other)})
+    return None
 
 
 def _p_sidak(p: float | None, n: float | None) -> float | None:
@@ -1434,20 +1500,19 @@ def since_run(
     runs, new = _new_variants(prefix, after, family)
     l_runs, l_new = _new_variants(prefix, after, None)
     renamed = None
-    vh = start.variant_hash
-    if vh is not None:
-        for e in entries:
-            if e.kind == "start" and e.variant_hash == vh and _start_family(e) != family:
-                other = _start_family(e)
-                renamed = {
-                    "family": other,
-                    "variants": len({variant_key(x) for x in _family_starts(entries, other)}),
-                }
-                break
+    twin = variant_in_other_family(entries, start)
+    if twin is not None:
+        renamed = {"family": twin[0], "variants": twin[1], "by": "variant"}
+    else:
+        other = _series_in_other_family(entries, start, cur_c, root)
+        if other is not None:
+            renamed = {"family": other[0], "variants": other[1], "by": "series"}
+    seed = seed_twin_in_other_family(entries, start)
+    seed_twin = None if seed is None else {"family": seed[0], "variants": seed[1]}
     unhashed = sum(1 for e in entries if e.kind == "start" and e.variant_hash is None)
     completed = sum(1 for e in after if e.kind == "complete")
     return SinceRun(
         "runs_after" if after else "current", "variants" if variants else "n_eff", runs, new, l_runs, l_new,
         count(then), count(now), _p_sidak(p, count(then)), _p_sidak(p, count(now)), count(wide),
-        _p_sidak(p, count(wide)), renamed, unhashed, completed,
+        _p_sidak(p, count(wide)), renamed, unhashed, completed, seed_twin=seed_twin,
     )  # fmt: skip

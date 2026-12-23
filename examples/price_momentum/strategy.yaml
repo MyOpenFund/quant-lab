@@ -25,10 +25,16 @@ instruments:
     cost_bp: 5
 cash:
   rate: {source: mkt, series_id: rate, entity: cash, units: percent}
+  short_borrow_bp: 25
 universe:
   members: {source: mkt, series_id: members}
+  delisting:
+    delisting_return: {long: -0.3, short: 0.0}
 schedule:
   weekly: tue
+  time: close
+execution:
+  availability: {cutoff_local: close}
 signal:
   model:
     name: momentum
