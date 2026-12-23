@@ -1814,8 +1814,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
   0.080 and its random-text p 0.143 (indicative: measured before the relabelling's first-return map), and its
   dry run is clean. The price example registers `excess_return`,
   `greater`, with the `equal_weight` baseline and 200 relabelling draws; on seed 7 the planted momentum is
-  weak net of costs (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p is 0.0896 under the
-  first-return map.
+  weak (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p, compared on gross returns, is
+  0.0746 (0.0896 on net returns). Strengthening `DRIFT` is pending the owner's choice (a grid of six drifts is
+  recorded): the null's rejection stays an expected failure until then.
 
 ## Parameters register
 

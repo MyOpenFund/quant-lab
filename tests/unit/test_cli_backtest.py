@@ -13,6 +13,7 @@ import contextlib
 import csv
 import io
 import json
+import re
 import shutil
 from datetime import timedelta
 from pathlib import Path
@@ -986,7 +987,8 @@ def test_plain_box_costs_and_null_text(ran):
     assert plain["costs_text"] == costs_text(result["costs"]) and "before costs" in plain["costs_text"]
     assert NULL_PLAIN_TEXT["relabel"] in plain["null_text"]
     assert "compared on gross returns (before costs); net p " in plain["null_text"]
-    assert "a year" in plain["mde_text"]
+    assert re.search(r"about -?\d+\.\d\d% a year", plain["mde_text"]), plain["mde_text"]
+    assert "Sidak" not in plain["confidence"]
 
 
 def test_summary_prints_both_counts_and_the_break_even(ran):
@@ -1006,7 +1008,7 @@ def test_degraded_ok_exits_0_and_warns(tmp_path):
     assert "quant-lab: warning [bankrupt] " in stderr and "quant-lab: [bankrupt]" not in stderr
     assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
     plain = json.loads((out / "result.json").read_text(encoding="utf-8"))["plain"]
-    assert "bankrupt on 2024-" in plain["confidence"]
+    assert "bankrupt on 2024-" in plain["confidence"] and plain["confidence"].endswith("; cannot answer: bankrupt")
 
 
 def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
@@ -1091,6 +1093,10 @@ def test_a_run_whose_matched_book_goes_bankrupt_exits_3(tmp_path):
     code, _, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
     assert code == 3, stderr
     assert "[reference_bankrupt] the matched reference went bankrupt on" in stderr
+    result = json.loads((tmp_path / "run" / "result.json").read_text(encoding="utf-8"))
+    on = result["net_leg"]["reference_bankrupt"]
+    assert f"; the reference went bankrupt on {on}: the net leg cannot judge" in result["plain"]["confidence"]
+    assert "cannot answer: " in result["plain"]["confidence"] and "net_leg_reference_bankrupt" in result["plain"]["confidence"]
 
 
 def test_degraded_ok_turns_every_line_into_a_warning(capsys):

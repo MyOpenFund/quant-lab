@@ -660,7 +660,7 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
             fam += " (the sheet id: no family declared)"
         k = s.trials.merged_identical if s.trials is not None else 0
         merged = f"; {k} identical series merged" if k else ""
-        n_variants = (f"{c.ledger_variants} variants tried{since}; {c.family_variants} in family {fam} "
+        n_variants = (f"{_count(c.ledger_variants, 'variant')} tried{since}; {c.family_variants} in family {fam} "
                       f"(N_eff {_num(s.n_eff)}{merged})")  # fmt: skip
     q = ev.registered.quantity
     m = ev.mde.get(q) or {}
@@ -677,7 +677,12 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
     else:
         beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
         a = m.get("annualised")
-        year = "" if a is None else f", about {_num(a)} {m.get('annualised_units') or 'a year'}"
+        if a is None:
+            year = ""
+        elif m.get("annualised_units") == "return a year" and math.isfinite(float(a)):
+            year = f", about {float(a):.2%} a year"
+        else:
+            year = f", about {_num(a)} {m.get('annualised_units') or 'a year'}"
         mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}{year}) {on} could "
                     f"not have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
@@ -693,7 +698,7 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
     elif s.correction == "dsr":
         first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
-        first = f"Sidak-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
+        first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
     else:
         first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
     null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"
@@ -701,11 +706,20 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
 
     bk = d.get("bankrupt")
     broke = "" if not bk else f"; bankrupt on {bk['session']}"
+    if nl is not None and getattr(nl, "reference_bankrupt", None):
+        broke += f"; the reference went bankrupt on {nl.reference_bankrupt}: the net leg cannot judge"
+    reasons = d.get("degraded_reasons") or []
+    if reasons:
+        broke += f"; cannot answer: {', '.join(reasons)}"
     costs = getattr(ev, "costs", None) or {}
     return {
         "n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}{broke}",
         "costs_text": costs_text(costs) if costs else None, "null_text": _null_text(ev, sheet),
     }  # fmt: skip
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
 def _judged_against(nl, sheet) -> str:
