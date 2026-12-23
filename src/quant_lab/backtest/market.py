@@ -63,7 +63,9 @@ def _restarts(has: np.ndarray, reuse: int | None, first: np.ndarray | None = Non
     same = np.zeros(len(r), dtype=bool)
     same[1:] = c[1:] == c[:-1]
     prev[1:] = np.where(same[1:], run[:-1] - c[1:] * (n_rows + 1), -1)
-    hit = (prev >= 0) & (r > prev) & (r - prev - 1 >= reuse)
+    # no print known before it within ``reuse`` sessions (none at all counts: the grid reaches ``reuse`` sessions
+    # before the rows the caller keeps, so an older print could only be further back)
+    hit = (r > prev) & (r - prev - 1 >= reuse)
     out = np.zeros(has.shape, dtype=bool)
     out[r[hit], c[hit]] = True
     return out if out.any() else None
@@ -196,7 +198,7 @@ class MarketReader:
                 reuse is not None
                 and getattr(spec, "resume_beyond_bound", "new_instrument") == "new_instrument"
             )
-            fresh = _restarts(has, reuse, self._first_known(spec, ents, idx)) if new else None
+            fresh = self._fresh(spec, ents, idx, reuse) if new else None
             if fresh is not None:
                 g = np.where(fresh, 1.0, g)
             tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
@@ -213,6 +215,24 @@ class MarketReader:
             out = out / np.where(np.isfinite(base), base, 1.0)
         out = out[:, [pos[e] for e in entities]]
         return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
+
+    def _fresh(self, spec, ents: list[str], idx: pd.Index, reuse: int) -> np.ndarray | None:
+        """``idx`` x ents: the prints that restart a name (``_restarts``), decided on a grid that reaches ``reuse``
+        sessions before ``idx``, so a print whose previous one lies before the window is judged as the tracker
+        judged it on arrival."""
+        ext = self._sessions(len(idx) + reuse)
+        ext = [d for d in ext if d <= idx[-1]]
+        ext_idx = pd.Index(ext, dtype=object, name=idx.name)
+        first = self._first_known(spec, ents, ext_idx)
+        if first is None:
+            return None
+        has = first != np.iinfo("int64").max
+        out = _restarts(has, reuse, first)
+        if out is None:
+            return None
+        rows = ext_idx.get_indexer(idx)
+        keep = out[rows[rows >= 0]]
+        return keep if keep.any() else None
 
     def _first_known(self, spec, ents: list[str], idx: pd.Index) -> np.ndarray | None:
         """sessions x ents: the instant each value print was first known (int64 ns), as the tracker met them."""

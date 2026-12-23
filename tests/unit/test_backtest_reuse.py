@@ -346,10 +346,10 @@ def _random_world(seed: int, basis: str):
     return w, {"stock": {**ACTIONS["stock"], "dividend_basis": basis}}, lo, hi
 
 
-def _disagreements(seed: int, basis: str) -> int | None:
+def _disagreements(seed: int, basis: str, world=None) -> int | None:
     from quant_lab.errors import QuantLabError
 
-    w, kinds, lo, hi = _random_world(seed, basis)
+    w, kinds, lo, hi = world if world is not None else _random_world(seed, basis)
     s = sheet(w, kinds, stale_sessions=3, reuse_after_sessions=8)
     cat, trk, after, state, bad = w.catalog(), MarkTracker(InstrumentBook.from_sheet(s)), None, {}, 0
     try:
@@ -481,3 +481,40 @@ def test_the_implausible_bound_is_a_sheet_field():
     w = gap_world(30, resume_price=3 * 106.0)
     assert disclosure(run_quiet(w), "implausible_growth") is None  # x3 is within the default x5
     assert disclosure(run_quiet(w, implausible_growth=2.0), "implausible_growth").count == 1
+
+
+def _holes_world(seed: int, mode: str = "new_instrument"):
+    """Returns of three names with holes never filled, repaired after the resume, or printed with a long lag."""
+    import random
+
+    rnd = random.Random(1000 + seed)
+    w = World(("A", "B", "C"), start=START, end=END)
+    lo, hi = DAYS.index(date(2024, 2, 1)), DAYS.index(date(2024, 9, 30))
+    for e in ("A", "B", "C"):
+        lag = rnd.choice([0, 0, 1, 2, 4])
+        skip: dict[int, tuple[str, int]] = {}
+        for _ in range(rnd.randint(1, 4)):
+            s0, n = rnd.randint(lo, hi), rnd.choice([1, 3, 6, 8, 9, 10, 12, 20, 30])
+            fate = rnd.choice(["never", "never", "repair", "longlag"])
+            for i in range(s0, s0 + n):
+                skip[i] = (fate, s0 + n + rnd.randint(0, 6))
+        for i in range(lo - 10, hi):
+            rnd.gauss(0, 0.02)  # the price path's draw, kept so the seed gives the world it was found on
+            val = round(rnd.gauss(0, 0.02), 5)
+            if i in skip:
+                fate, at = skip[i]
+                if fate == "never":
+                    continue
+                k = at if fate == "repair" else i + rnd.randint(5, 14)
+                w.ret(e, DAYS[i], val, known=close_at(DAYS[min(k, len(DAYS) - 1)]))
+                continue
+            w.ret(e, DAYS[i], val, known=close_at(DAYS[i + lag]) if lag else None)
+    kinds = {"stock": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns",
+                       "resume_beyond_bound": mode}}  # fmt: skip
+    return w, kinds, lo, hi
+
+
+def test_the_reader_judges_a_restart_whose_previous_print_is_before_its_window():
+    """A world where a name's print before a restart falls before the reader's window (seed 18): the reader judges
+    the restart on prints reaching reuse sessions before its window, as the tracker did on arrival."""
+    assert _disagreements(0, "post_split", world=_holes_world(18)) == 0
