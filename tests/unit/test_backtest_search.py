@@ -337,9 +337,9 @@ def test_a282090_ledger_still_chains(tmp_path, monkeypatch):  # bytes written be
     stored = {e.run_id: e.sheet_hash for e in starts}[last.run_id]
     monkeypatch.setattr(sheet_module, "sheet_hash", lambda _s: stored)
     t = effective_trials(entries, s, current_run_id=last.run_id, path=led)
-    # a rerun of one sheet, and another sheet hash: two variants. Their stored series are identical, so they
-    # are one trial
-    assert (t.n, t.n_comparable, t.merged_identical, t.n_eff) == (1, 1, 1, 1.0)
+    # a rerun of one sheet, and another sheet hash: two variants. Their stored series are identical, but entries
+    # written before the inference hash cannot show they were put to the same test: they never merge
+    assert (t.n, t.n_comparable, t.merged_identical) == (2, 2, 0)
     c = search_counts(entries, s)
     assert (c.ledger_runs, c.ledger_variants, c.family, c.family_variants) == (3, 2, "momentum-test", 2)
 
@@ -354,10 +354,9 @@ def test_appending_to_a282090_ledger_keeps_the_chain(tmp_path):
     assert entries[-1].run_id == r.ledger["run_id"] and entries[-2].variant_hash == variant_hash(s)
     # the old starts key by their sheet hash, the new one by its variant hash: one more variant
     assert search_counts(entries, s).family_variants == 3
-    # the three variants stored the same series; the old two merge on their hypothesis, the new one carries an
-    # inference hash they lack, so it stays a trial of its own
+    # the three variants stored the same series, but older entries never merge: three trials
     t = effective_trials(entries, s, current_run_id=r.ledger["run_id"], path=led)
-    assert (t.n, t.merged_identical) == (2, 1)
+    assert (t.n, t.merged_identical) == (3, 0)
 
 
 def test_dump_omits_absent_variant_hash():
@@ -1338,13 +1337,22 @@ def test_common_dates_min_are_the_sheet_defaults():
     assert COMMON_DATES_MIN == {"session": 252, "decision": 60}
 
 
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri")
+
+
+def construction(k: int, *, hypothesis=IC, evaluation=None, seed=0):
+    """Variant ``k`` of one signal: another construction (here its decision weekday), the same test."""
+    return run_sheet(world(), seed=seed, hypothesis=hypothesis, schedule={"weekly": WEEKDAYS[k]},
+                     evaluation=evaluation or {"lookahead_check": "off"})  # fmt: skip
+
+
 def same_ic_two_portfolios(led: SearchLedger) -> tuple[str, object]:
-    """Two portfolio rules on one signal: their IC series are the same, their sheets two variants."""
+    """Two constructions on one signal: their IC series are the same, their sheets two variants."""
     ic = np.random.default_rng(31).normal(0.02, 0.1, 120)
     ic[[3, 40]] = np.nan
     rid = s = None
-    for n in (5, 10):
-        s = sheet(seed=n, hypothesis=IC)  # the seed stands for the portfolio rule
+    for k in (0, 1):
+        s = construction(k)
         rid = record(led, s, ic, dates=MONTHS, frequency="decision")
     return rid, s
 
@@ -1360,11 +1368,11 @@ def test_identical_series_are_one_trial():
 def test_identical_series_leave_the_trial_variance():  # 3 variants, two identical: 2 Sharpes in V
     led = SearchLedger()
     rng = np.random.default_rng(32)
-    x, y = rng.normal(0.01, 1, 300), rng.normal(0.2, 1, 300)
-    record(led, sheet(seed=0), x)
-    record(led, sheet(seed=1), y)
-    rid = record(led, sheet(seed=2), x)
-    t = trials_of(led, rid, sheet(seed=2))
+    x, y = rng.normal(0.01, 1, 120), rng.normal(0.2, 1, 120)
+    record(led, construction(0), x, dates=MONTHS, frequency="decision")
+    record(led, construction(1), y, dates=MONTHS, frequency="decision")
+    rid = record(led, construction(2), x, dates=MONTHS, frequency="decision")
+    t = trials_of(led, rid, construction(2))
     assert (t.n, t.n_comparable, t.merged_identical, t.trial_var_n) == (2, 2, 1, 2)
     sh = [e.sharpe for e in led.entries() if e.kind == "complete"][:2]
     assert t.trial_sharpe_var == pytest.approx(float(np.var(sh, ddof=1)))
@@ -1390,20 +1398,46 @@ def test_changed_file_never_merges():
     assert t.n == 2 and t.merged_identical == 0 and t.not_comparable["series_hash"] == 1
 
 
+def ic_pair(led: SearchLedger, first, second, *, dates=MONTHS, second_dates=None) -> tuple[str, object]:
+    record(led, construction(0), first, dates=dates, frequency="decision")
+    rid = record(led, construction(1), second, dates=second_dates or dates, frequency="decision")
+    return rid, construction(1)
+
+
 def test_series_without_a_finite_value_never_merge():
     led = SearchLedger()
-    record(led, sheet(seed=0), np.full(10, np.nan))
-    rid = record(led, sheet(seed=1), np.full(10, np.nan))
-    t = trials_of(led, rid, sheet(seed=1))
+    rid, s = ic_pair(led, np.full(10, np.nan), np.full(10, np.nan))
+    t = trials_of(led, rid, s)
     assert t.n == 2 and t.merged_identical == 0
 
 
 def test_shifted_dates_are_not_identical():
     led = SearchLedger()
-    x = np.random.default_rng(33).normal(size=300)
-    record(led, sheet(seed=0), x, dates=DATES[:300])
-    rid = record(led, sheet(seed=1), x, dates=DATES[1:301])
-    assert trials_of(led, rid, sheet(seed=1)).merged_identical == 0
+    x = np.random.default_rng(33).normal(size=100)
+    rid, s = ic_pair(led, x, x, dates=MONTHS[:100], second_dates=MONTHS[1:101])
+    assert trials_of(led, rid, s).merged_identical == 0
+
+
+def test_seed_only_difference_is_another_trial():  # the seed draws every null: k seeds are k null p values
+    led = SearchLedger()
+    ic = np.random.default_rng(35).normal(0.02, 0.1, 120)
+    for seed in (0, 1):
+        s = construction(0, seed=seed)
+        rid = record(led, s, ic, dates=MONTHS, frequency="decision")
+    assert (trials_of(led, rid, s).n, trials_of(led, rid, s).merged_identical) == (2, 0)
+
+
+def test_identical_return_series_never_merge():  # their nulls and net legs differ with the construction
+    led = SearchLedger()
+    x = np.random.default_rng(36).normal(0.001, 0.01, 300)
+    record(led, construction(0, hypothesis=None), x)
+    rid = record(led, construction(1, hypothesis=None), x)
+    t = trials_of(led, rid, construction(1, hypothesis=None))
+    assert (t.n, t.merged_identical) == (2, 0)
+    alpha_led = SearchLedger(led.path.parent / "alpha")
+    record(alpha_led, construction(0, hypothesis=alpha()), x)
+    rid = record(alpha_led, construction(1, hypothesis=alpha()), x)
+    assert trials_of(alpha_led, rid, construction(1, hypothesis=alpha())).n == 2
 
 
 def test_statistic_key_ignores_nan():
@@ -1416,6 +1450,17 @@ def test_statistic_key_ignores_nan():
         d3, np.array([0.1, 0.0, 0.2 + 1e-16])
     )
     assert statistic_key(d3, np.array([0.1, 0.0, 0.2])) != statistic_key(d3, np.array([0.1, 0.0, np.inf]))
+
+
+def test_statistic_key_is_injective_and_order_free():
+    same = np.array(["2024-01-02", "2024-01-02"], dtype=object)  # equal dates: their order is irrelevant
+    assert statistic_key(same, np.array([0.1, 0.2])) == statistic_key(same, np.array([0.2, 0.1]))
+    assert statistic_key(np.array(["a"], dtype=object), np.array([0.1])) != statistic_key(
+        np.array([], dtype=object), np.array([])
+    )
+    for bad in ("2024-01-02\n2024-01-03", "2024-01-02\0"):
+        with pytest.raises(QuantLabError, match="ledger_bad_series"):
+            statistic_key(np.array([bad], dtype=object), np.array([0.1]))
 
 
 def test_draws_edit_on_short_signal_link_does_not_double_n_eff():
@@ -1471,7 +1516,7 @@ def one_series_two_tests(led: SearchLedger, first: dict, second: dict) -> tuple[
     for k, over in enumerate((first, second)):
         hyp = {**IC, **over.get("hypothesis", {})}
         ev = {"lookahead_check": "off", **over.get("evaluation", {})}
-        s = sheet(seed=k, hypothesis=hyp, evaluation=ev)
+        s = construction(k, hypothesis=hyp, evaluation=ev)
         rid = record(led, s, ic, dates=MONTHS, frequency="decision")
     return rid, s
 
@@ -1505,7 +1550,10 @@ def test_start_entry_records_the_inference_hash():
     led.start(s, data_fingerprint="fp", model_code_version={})
     e = led.entries()[0]
     assert e.inference_hash == search.inference_hash(s)
-    assert search.inference_hash(sheet(seed=5, hypothesis=IC)) == e.inference_hash  # the seed is not the test
+    assert search.inference_hash(construction(2)) == search.inference_hash(
+        construction(3)
+    )  # the construction
+    assert search.inference_hash(sheet(seed=5, hypothesis=IC)) != e.inference_hash  # the seed draws the nulls
     other = sheet(hypothesis={**IC, "direction": "less"})
     assert search.inference_hash(other) != e.inference_hash
 
@@ -1519,37 +1567,58 @@ def test_dump_omits_absent_inference_hash():
         LedgerEntry(kind="fail", run_id="r", at=e.at, prev_hash="p", error_code="x", inference_hash="c" * 64)
 
 
-def test_entries_without_inference_hash_merge_on_direction_and_threshold(monkeypatch):
+def test_entries_without_inference_hash_never_merge(monkeypatch):
     monkeypatch.setattr(search, "inference_hash", lambda _s: None)  # entries as written before it
     led = SearchLedger()
-    rid, s = one_series_two_tests(
-        led, {"hypothesis": {"direction": "greater"}}, {"hypothesis": {"direction": "less"}}
-    )
-    assert trials_of(led, rid, s).n == 2
-    led2 = SearchLedger(led.path.parent / "legacy-same")
-    rid, s = one_series_two_tests(
-        led2, {"evaluation": {"predictive_se": "ols"}}, {"evaluation": {"predictive_se": "ewc"}}
-    )
-    assert trials_of(led2, rid, s).n == 1  # the older entries cannot tell these apart
+    rid, s = one_series_two_tests(led, {}, {})  # one series, one test: the older entries cannot show it
+    assert (trials_of(led, rid, s).n, trials_of(led, rid, s).merged_identical) == (2, 0)
 
 
-def test_constant_series_never_merge():  # e.g. two strategies that never trade
+def test_an_older_entry_never_merges_with_a_newer_one(monkeypatch):
     led = SearchLedger()
-    record(led, sheet(seed=0), np.zeros(300))
-    rid = record(led, sheet(seed=1), np.zeros(300))
-    assert trials_of(led, rid, sheet(seed=1)).n == 2
+    ic = np.random.default_rng(37).normal(0.02, 0.1, 120)
+    real = search.inference_hash
+    monkeypatch.setattr(search, "inference_hash", lambda _s: None)
+    record(led, construction(0), ic, dates=MONTHS, frequency="decision")
+    monkeypatch.setattr(search, "inference_hash", real)
+    rid = record(led, construction(1), ic, dates=MONTHS, frequency="decision")
+    starts = [e for e in led.entries() if e.kind == "start"]
+    assert [e.inference_hash is None for e in starts] == [True, False]
+    assert trials_of(led, rid, construction(1)).n == 2
+
+
+def test_constant_series_never_merge():  # e.g. two signals that score every name alike
+    led = SearchLedger()
+    rid, s = ic_pair(led, np.zeros(120), np.zeros(120))
+    assert trials_of(led, rid, s).n == 2
     led2 = SearchLedger(led.path.parent / "one-value")
-    one = np.full(300, np.nan)
+    one = np.full(120, np.nan)
     one[7] = 0.3
-    record(led2, sheet(seed=0), one)
-    rid = record(led2, sheet(seed=1), one)
-    assert trials_of(led2, rid, sheet(seed=1)).n == 2
+    rid, s = ic_pair(led2, one, one)
+    assert trials_of(led2, rid, s).n == 2
+
+
+def noisy_world(entities=("A", "B", "C", "D", "E")) -> World:
+    """Random daily returns, so a rank IC varies from decision to decision."""
+    rng = np.random.default_rng(38)
+    w = World(entities, start=DAYS[0], end=DAYS[-1])
+    for e in entities:
+        p = 100.0
+        for d in DAYS:
+            p *= 1.0 + rng.normal(0.0, 0.02)
+            w.price(e, d, p)
+    return w
 
 
 def test_merge_is_disclosed_and_in_the_plain_box():
-    w = world()
-    run_backtest(run_sheet(w, seed=11), w.catalog())  # a model that draws nothing: the same series
-    r = run_backtest(run_sheet(w), w.catalog())
+    w = noisy_world()
+    sig = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 5, "skip": 0}}}
+    # one signal, two constructions: the same rank IC series
+    run_backtest(
+        run_sheet(w, signal=sig, hypothesis=IC, portfolio={"score": {}, "long_only": True}), w.catalog()
+    )
+    r = run_backtest(run_sheet(w, signal=sig, hypothesis=IC, portfolio={"score": {}, "long_only": False}),
+                     w.catalog())  # fmt: skip
     assert r.evaluation.search.trials.merged_identical == 1
     d = next(x for x in r.evaluation.disclosures if x.code == "identical_series_merged")
     assert d.count == 1 and "1 variant" in d.message

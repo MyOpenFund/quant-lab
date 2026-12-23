@@ -1392,21 +1392,24 @@ the prefix (a cut run stands for its variant only when the variant has no uncut 
 completion counts as independent (`no_series`). A variant is comparable when the quantity of its stored series
 (no hypothesis: `excess_return`), its benchmark, currency and frequency, read from its chained completion entry,
 equal the run's; otherwise it counts as independent, by reason (`not_comparable`).
-- **Identical series under one test are one trial.** Two comparable variants whose series files are read, check
-  against their sha256 and hold the same series (`statistic_key(dates, values)`: the sha256 of the finite pairs in
-  date order, the ISO dates then the values as float64 bytes, `-0.0` read as `0.0`), and whose start entries
-  carry the same `inference_hash`, are one trial: N, `n_comparable`, ρ̄ (one column per trial) and the
-  trial-Sharpe variance (one Sharpe per trial: a duplicate would shrink the variance and lower the DSR hurdle)
-  count it once, and `merged_identical` counts the variants merged into an earlier one. Two portfolio rules on one
-  signal store the same IC series and are one trial of a `signal_link` hypothesis.
-  - `inference_hash(sheet)` hashes the variant fields of the `hypothesis` and `evaluation` blocks
-    (`search.INFERENCE_HASH_BLOCKS`): the same series tested `greater` and `less`, against another threshold, with
-    another `predictive_se`, null kind, net leg or `evaluation.search` is two tests, so two trials. A start entry
-    written before it has none and merges only with another such entry of the same direction and threshold
-    (it cannot tell a `predictive_se` apart); an entry with the hash never merges with one without.
-  - Never merged: a variant whose file is missing or changed (it stays a trial of its own), and a series with
-    fewer than `search.MERGE_MIN_DISTINCT` (2) distinct finite values, such as the zeros of a strategy that never
-    trades.
+- **Identical IC series under one test are one trial.** Two comparable variants merge into one trial when, and
+  only when, all of these hold: the registered quantity is `signal_link` (`search.MERGE_QUANTITIES`); both
+  series files are read and check against their sha256; both series are the same (`statistic_key(dates,
+  values)`: the sha256 of the finite pairs sorted by date then value, framed by their count, the ISO dates then
+  the values as float64 bytes, `-0.0` read as `0.0`) with at least `search.MERGE_MIN_DISTINCT` (2) distinct
+  finite values; and both start entries carry the same `inference_hash`. The merged trial counts once in N,
+  `n_comparable`, ρ̄ (one column per trial) and the trial-Sharpe variance (one Sharpe per trial: a duplicate
+  would shrink the variance and lower the DSR hurdle); `merged_identical` counts the variants merged into an
+  earlier one. Two portfolio rules on one signal store the same IC series and are one test of that signal.
+  - `inference_hash(sheet)` hashes the variant fields of the `hypothesis` and `evaluation` blocks and the `seed`
+    (`search.INFERENCE_HASH_BLOCKS`): the same series tested `greater` and `less`, against another threshold,
+    with another `predictive_se`, null kind, net leg, `evaluation.search` or seed (the seed draws every null) is
+    another test, so another trial.
+  - Never merged: a strategy-return series (`excess_return`, `alpha`, `active_return`: its construction also
+    drives the null legs and the net leg, so two constructions with the same returns are two tests); a variant
+    whose file is missing or changed; a constant series (fewer than 2 distinct finite values); and any start
+    entry written before the inference hash (it cannot show its test), with another old entry or a new one.
+    A rerun of one variant is already one variant (`variant_key`).
   - Equality is exact: a rerun on another platform whose values differ in the last bit counts twice. A tolerance
     for near-equal series is not implemented (open: it would need a bound that a variant cannot exploit).
   - A merge is disclosed `identical_series_merged` (its count) and the plain box's N_eff line says
@@ -1425,7 +1428,7 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
   parameters enter the inference hash, so a variant that changes only them is a trial of its own. ρ̄ is one set
   of masked matrix products on the dates × trials grid (`rho_bar_matrix`). For 5,000 variants on 1,260 dates
   the products take about 9 s on 4 cores, and `effective_trials` about 17 s with 2 threads (chain check,
-  reading, checking and keying the 5,000 series files included).
+  reading and checking the 5,000 series files included; keying a `signal_link` series adds about 0.5 ms each).
 - N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N the trials of the family and N_M (`n_measured`) those in at least
   one qualifying pair: a trial no pair measured counts as independent and does not inherit ρ̄.
   `n_eff_unreliable` when the comparable trials exceed the run's observation count.
@@ -1781,9 +1784,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | ledger lock | exclusive, `fcntl.flock` (POSIX) or `msvcrt.locking` (Windows), 30 s timeout (`[ledger_locked]`), polled every 10 ms | `search.LOCK_TIMEOUT_S`, `search.LOCK_POLL_S` | [OURS] |
 | ledger chain | entries hash-chained as the journal; a partial last line ignored, then removed by the next write | `search` | [OURS] |
 | ρ̄ pairs | at least 252 common sessions (`evaluation.search.common_dates_session`) or 60 common decisions (`common_dates_decision`) by the run's frequency, the larger for another frequency (60 decisions: below 60 effective observations for an IC on overlapping return horizons); clipped to [0, 1]; 0 without a pair; the minimum used in `TrialSet.min_common`; a non-default value disclosed `search_parameters_changed` on a recorded run | `search.COMMON_DATES_MIN`, `search._common_dates_min`, `evaluate._search_changed` | 252 spec; 60 and the fallback [OURS] |
-| identical statistic series | comparable variants with read, hash-checked, identical series (`statistic_key`, finite pairs, `-0.0` as `0.0`, exact equality) and the same inference hash (an older entry: the same direction and threshold) are one trial in N, ρ̄ and the trial-Sharpe variance (`merged_identical`, disclosed `identical_series_merged`); a missing or changed file never merges | `search.statistic_key`, `search.effective_trials`, `evaluate.evaluate` | [OURS] |
+| identical statistic series | comparable `signal_link` variants with read, hash-checked, identical series (`statistic_key`, finite pairs, `-0.0` as `0.0`, exact equality) and the same inference hash are one trial in N, ρ̄ and the trial-Sharpe variance (`merged_identical`); a strategy-return series, a missing or changed file and an entry without an inference hash never merge | `search.statistic_key`, `search.effective_trials`, `search.MERGE_QUANTITIES` | [OURS] |
+| `identical_series_merged` | disclosed with the count of merged variants when `merged_identical > 0`; the plain box's N_eff line names it | `evaluate.evaluate`, `result` | [OURS] |
+| `search_parameters_changed` | disclosed on a recorded run whose `evaluation.search` is not the default, naming the minimum its own pairs need | `evaluate.evaluate` | spec |
 | constant series | a series with fewer than 2 distinct finite values never merges | `search.MERGE_MIN_DISTINCT` | [OURS] |
-| the test of a series | the variant fields of `hypothesis` and `evaluation` | `search.inference_hash`, `search.INFERENCE_HASH_BLOCKS` | [OURS] |
+| the test of a series | the variant fields of `hypothesis`, `evaluation` and `seed` | `search.inference_hash`, `search.INFERENCE_HASH_BLOCKS` | [OURS] |
 | common-dates floor | `evaluation.search` minimums at least 30 (correlation SE about 0.18) | `sheet.COMMON_DATES_FLOOR` | [OURS] |
 | quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
 | stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
