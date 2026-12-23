@@ -1438,3 +1438,88 @@ def test_threshold_rule_that_empties_a_leg_is_flagged(monkeypatch, world, cat):
     assert sd > 0.1 and seen[-1]["exposure_sd"] == sd
     d = {x.code: x for x in e.nulls.main.disclosures}["timing_not_tested"]
     assert f"{sd:.2g}" in d.message and "0.1" in d.message
+
+
+# --- the null run-time estimate (opt-in) and the annualised minimum detectable effect ------------------------------
+
+nulls_mod = importlib.import_module("quant_lab.backtest.nulls")
+
+
+def test_estimate_scales_one_timed_draw(monkeypatch, s, cat, real):
+    from quant_lab.backtest.validate import PROPOSED_NULL_DRAWS
+
+    monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: 3.0)
+    e = evaluate(s, cat, real, workers=4, null_estimate=True).null_estimate
+    assert PROPOSED_NULL_DRAWS == 200
+    assert (e["kind"], e["status"], e["draws"], e["workers"], e["seconds_per_draw"], e["seconds"]) == (
+        "relabel", "timed", 200, 4, 3.0, 150.0)  # fmt: skip
+    assert e["reason"] is None and e["random_text"] is None  # momentum reads no text
+
+
+def test_estimate_is_opt_in_and_skipped_with_draws(monkeypatch, s, cat, real):
+    calls = []
+    monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: calls.append(1) or 1.0)
+    assert evaluate(s, cat, real).null_estimate is None and calls == []
+    s20 = _nulls(s, draws=20)
+    r20 = run_backtest(s20, cat)
+    assert evaluate(s20, cat, r20, null_estimate=True).null_estimate is None and calls == []
+
+
+def test_one_real_draw_is_timed_and_nothing_is_written(tmp_path, s, cat, real):
+    before = sorted(tmp_path.rglob("*"))
+    secs = nulls_mod.time_one_draw(s, cat, real, "relabel")
+    assert isinstance(secs, float) and 0.0 < secs < 60.0 and sorted(tmp_path.rglob("*")) == before
+
+
+def test_estimate_of_a_refused_leg(world, cat):
+    sh = _sheet(world, ("E00",), portfolio={"score": {}}, evaluation={"nulls": {"kind": "relabel"}})
+    e = evaluate(sh, cat, run_backtest(sh, cat), null_estimate=True).null_estimate
+    assert (e["kind"], e["status"], e["seconds"], e["seconds_per_draw"]) == ("relabel", "refused", None, None)
+    assert "one entity" in e["reason"]
+
+
+def test_estimate_of_a_time_shift_short_of_data(world, cat):
+    sh = _sheet(world, NAMES[:4])  # 52 weekly decisions: too few independent shifts
+    e = evaluate(sh, cat, run_backtest(sh, cat), null_estimate=True).null_estimate
+    assert (e["kind"], e["status"], e["seconds"]) == ("time_shift", "not_enough_data", None)
+    assert e["reason"] == "independent_shifts_below_min"
+
+
+def test_time_shift_estimate_counts_offsets(monkeypatch):
+    w = one_entity_world(15)
+    monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: 0.5)
+    e = evaluate(w.sheet, w.catalog, w.real(), null_estimate=True).null_estimate
+    plan = nulls_mod.time_shift_plan(w.sheet)
+    assert e["kind"] == "time_shift" and e["status"] == "timed" and e["draws"] == plan.offsets_used
+    assert e["seconds"] == pytest.approx(0.5 * plan.offsets_used)
+
+
+def test_estimate_never_in_the_result(s, cat):
+    r = run_backtest(s, cat, options=RunOptions(null_estimate=True))
+    assert r.evaluation.null_estimate is not None and r.evaluation.null_estimate["status"] == "timed"
+    assert "null_estimate" not in r.evaluation.to_dict()
+    assert "null_estimate" not in json.dumps(r.result.model_dump(mode="json"))
+    assert run_backtest(s, cat).evaluation.null_estimate is None  # off by default
+
+
+def test_plain_texts_cover_every_kind():
+    t = nulls_mod.NULL_PLAIN_TEXT
+    assert set(t) == {"relabel", "time_shift", "random_text"} == set(nulls_mod.NULL_KINDS)
+    assert "every allowed offset" in t["time_shift"] and "max_offsets" in t["time_shift"]
+    assert "at random" in t["relabel"] and "random words" in t["random_text"]
+    assert all("small p" in x for x in t.values())
+
+
+def test_mde_annualised(s, cat, real):
+    m = evaluate(s, cat, real).mde["excess_return"]
+    assert m["method"] == "dsr" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
+    assert m["sharpe_annualised"] == pytest.approx(m["sharpe"] * math.sqrt(252), rel=1e-12)
+
+
+def test_mde_annualised_on_the_t_form_and_not_for_a_rank_ic(world, cat):
+    sh = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
+    m = evaluate(sh, cat, run_backtest(sh, cat)).mde["excess_return"]
+    assert m["method"] == "t" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
+    ic = _sheet(world, hypothesis={"quantity": "signal_link", "direction": "greater"})
+    mi = evaluate(ic, cat, run_backtest(ic, cat)).mde["signal_link"]
+    assert mi["annualised"] is None and mi["annualised_reason"] == "not a return"

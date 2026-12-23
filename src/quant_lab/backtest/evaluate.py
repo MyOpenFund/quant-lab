@@ -64,6 +64,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from quant_lab.backtest import nulls as nulls_mod
 from quant_lab.backtest.costs import cost_sensitivity, costs_text, session_cost_terms
 from quant_lab.backtest.engine import BacktestResult, RunOptions, one_blas_thread, run_backtest
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
@@ -82,7 +83,7 @@ from quant_lab.backtest.inference import (
 )
 from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.journal import _exposure_and_turnover
-from quant_lab.backtest.metrics import performance_metrics
+from quant_lab.backtest.metrics import PERIODS_PER_YEAR, performance_metrics
 from quant_lab.backtest.nulls import (
     RANDOM_TEXT_INPUTS,
     NullReport,
@@ -156,6 +157,7 @@ __all__ = [
     "judged_series",
     "net_leg",
     "net_leg_exposure",
+    "null_run_estimate",
     "required_baselines",
     "run_baseline",
     "run_costs",
@@ -1028,6 +1030,9 @@ class Evaluation:
     net_leg: NetLeg | None = None
     comparisons: dict[str, dict[str, Any]] = field(default_factory=dict)
     costs: dict[str, Any] = field(default_factory=dict)
+    null_estimate: dict[str, Any] | None = field(default=None, compare=False)
+    """The opt-in run-time estimate of the null legs (``evaluate(null_estimate=True)``); wall-clock, so never in
+    ``to_dict()``, the result, a golden or anything hashed."""
 
     @property
     def degraded(self) -> bool:
@@ -1155,6 +1160,7 @@ def _mde(inf: RegisteredInference, values: np.ndarray, correction: str, dsr: DSR
             "se_sharpe": sharpe_se(m, sr0) if ok else math.nan, "nu": None, "method": "dsr", "sided": "one",
             "reason": None if ok else (inf.reason or (dsr.reason if dsr is not None else None)
                                        or m.degenerate_reason),
+            **_annualised(units, sr * sd), "sharpe_annualised": sr * math.sqrt(PERIODS_PER_YEAR),
         })  # fmt: skip
     level = sidak_level(DECISION_LEVEL, n_eff)
     sided = "two" if inf.direction == "two_sided" else "one"
@@ -1163,8 +1169,21 @@ def _mde(inf: RegisteredInference, values: np.ndarray, correction: str, dsr: DSR
     value = mde_t(se, inf.nu, level, power=MDE_POWER, sided=sided) if ok else math.nan
     return json_safe({
         "value": value, "units": units, "level": level, "power": MDE_POWER, "se": se, "nu": inf.nu,
-        "method": "t", "sided": sided, "reason": None if ok else inf.reason,
+        "method": "t", "sided": sided, "reason": None if ok else inf.reason, **_annualised(units, value),
     })  # fmt: skip
+
+
+def _annualised(units: str, value: float) -> dict[str, Any]:
+    """The annualised form of a minimum detectable effect: a return per session times ``PERIODS_PER_YEAR``
+    (``annualised_units`` "return a year"); a rank correlation or a slope is not a return and has none
+    (``annualised_reason`` "not a return") [OURS: a mean IC times the decisions of a year is not a quantity]."""
+    if units != _UNITS["excess_return"]:
+        return {"annualised": None, "annualised_units": None, "annualised_reason": "not a return"}
+    return {
+        "annualised": value * PERIODS_PER_YEAR,
+        "annualised_units": "return a year",
+        "annualised_reason": None,
+    }
 
 
 def _no_dsr(label: str, n_eff: float, reason: str) -> DSRResult:
@@ -1330,6 +1349,7 @@ def evaluate(
     out_dir: str | Path | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     lock_held: bool = False,
+    null_estimate: bool = False,
 ) -> Evaluation:
     """The ``Evaluation`` of ``real``, a complete run of ``sheet`` on ``catalog`` (see the module docstring).
     ``workers`` goes to the null legs; ``out_dir`` (the run directory) keeps their checkpoints in ``nulls/``
@@ -1341,7 +1361,14 @@ def evaluate(
     it evaluates does."""
     with one_blas_thread():
         return _evaluate(
-            sheet, catalog, real, workers=workers, out_dir=out_dir, progress=progress, lock_held=lock_held
+            sheet,
+            catalog,
+            real,
+            workers=workers,
+            out_dir=out_dir,
+            progress=progress,
+            lock_held=lock_held,
+            null_estimate=null_estimate,
         )
 
 
@@ -1366,7 +1393,57 @@ def _run_leg(sheet, catalog, real, out: Path | None, disclosures: list[Disclosur
     return run_null(sheet, catalog, real, kind=kind, out_dir=out, **kw)
 
 
-def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) -> Evaluation:
+def _estimate_reason(r: NullReport, registered: RegisteredInference) -> str:
+    if r.status == "not_enough_data":
+        return ", ".join(_leg_reasons(r, registered)) or "not_enough_data"
+    codes = ("null_identity", "random_text_off", "random_text_not_applicable")
+    return "; ".join(d.message for d in r.disclosures if d.code in codes) or r.status
+
+
+def _estimate_leg(sheet, catalog, real, kind: str, draws: int, workers: int,
+                  registered: RegisteredInference) -> dict[str, Any]:  # fmt: skip
+    """One leg of the run-time estimate: ``nulls.time_one_draw`` scaled to ``draws`` over the workers a leg of that
+    many draws would use (``min(workers, draws)``, at least 1)."""
+    used = max(1, min(int(workers), int(draws)))
+    got = nulls_mod.time_one_draw(sheet, catalog, real, kind)
+    if isinstance(got, NullReport):
+        return {"kind": kind, "status": got.status, "reason": _estimate_reason(got, registered),
+                "seconds_per_draw": None, "draws": int(draws), "workers": used, "seconds": None}  # fmt: skip
+    each = float(got)
+    return {"kind": kind, "status": "timed", "reason": None, "seconds_per_draw": each, "draws": int(draws),
+            "workers": used, "seconds": each * int(draws) / used}  # fmt: skip
+
+
+def null_run_estimate(sheet: StrategySheet, catalog, real: BacktestResult, *, workers: int = 1,
+                      registered: RegisteredInference | None = None) -> dict[str, Any]:  # fmt: skip
+    """The run-time estimate of the null legs a sheet without ``evaluation.nulls.draws`` would run: one timed draw
+    of the main null (``nulls.time_one_draw``; ``kind`` as ``evaluation.nulls.kind`` resolves on this run) and, for
+    a model that reads text, one of the random text. ``kind``, ``status`` (``timed``, or the leg's ``refused``,
+    ``not_run`` or ``not_enough_data`` with its ``reason`` and no seconds), ``seconds_per_draw``, ``draws``
+    (``validate.PROPOSED_NULL_DRAWS``, or the offsets the time shift would use, ``nulls.shift_offsets_used``),
+    ``workers`` and ``seconds = seconds_per_draw * draws / workers``; ``random_text`` the same for the random-text
+    leg (its draws ``random_text_draws``, else ``PROPOSED_NULL_DRAWS``) or ``None``. Wall-clock: held in memory
+    and shown, never written to a result."""
+    from quant_lab.backtest.validate import PROPOSED_NULL_DRAWS
+
+    reg = (
+        registered
+        if registered is not None
+        else _registered(sheet, real, _benchmark_of(sheet, catalog, real))
+    )
+    kind = _main_kind(sheet, real)
+    draws = nulls_mod.shift_offsets_used(sheet, real) if kind == "time_shift" else PROPOSED_NULL_DRAWS
+    out = _estimate_leg(sheet, catalog, real, kind, draws, workers, reg)
+    rt = None
+    if _reads_text(sheet):
+        n = sheet.evaluation.nulls.random_text_draws or PROPOSED_NULL_DRAWS
+        rt = _estimate_leg(sheet, catalog, real, "random_text", n, workers, reg)
+    return {**out, "random_text": rt}
+
+
+def _evaluate(
+    sheet, catalog, real, *, workers, out_dir, progress, lock_held, null_estimate=False
+) -> Evaluation:
     _check_real(sheet, real)
     out = None if out_dir is None else Path(out_dir)
 
@@ -1505,6 +1582,9 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
     nl = net_leg(sheet, catalog, real, benchmark=bench, n_trials=trials.n if trials is not None else 1,
                  ew_matched=matched)  # fmt: skip
     disclosures.extend(nl.disclosures)
+    estimate = None
+    if null_estimate and ns.draws is None:
+        estimate = null_run_estimate(sheet, catalog, real, workers=workers, registered=registered)
     compared = comparisons(sheet, real, benchmark=bench, exposure=nu, ew_matched=matched)
     # 6. the cost sensitivity, from the booked costs
     costs = run_costs(sheet, real)
@@ -1534,4 +1614,5 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         nl,
         compared,
         costs,
+        estimate,
     )

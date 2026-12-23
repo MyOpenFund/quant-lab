@@ -923,3 +923,18 @@ def test_dryrun_bankrupt_exits_3(tmp_path):
     body = assert_clean_json(stdout, tmp_path)
     assert body["verdict"] == "clean" and body["degraded_reasons"] == ["bankrupt"]
     assert "quant-lab: [bankrupt] " in stderr and (out / "dryrun.json").exists()
+
+
+def test_backtest_run_null_estimate_is_opt_in_and_not_written(folder, tmp_path):
+    body = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
+    nulls = {k: v for k, v in body["evaluation"]["nulls"].items() if k != "draws"}
+    sheet = edit_sheet(folder, "no_draws.yaml", evaluation={**body["evaluation"], "nulls": nulls})
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "e", "--no-lookahead",
+                                "--null-estimate", "--workers", "2", "--json"])  # fmt: skip
+    assert code in (EXIT_OK, EXIT_DEGRADED), stderr
+    e = assert_clean_json(stdout, folder, tmp_path)["null_estimate"]
+    assert e["status"] == "timed" and e["workers"] == 2 and e["seconds"] > 0.0
+    assert e["seconds"] == pytest.approx(e["seconds_per_draw"] * e["draws"] / 2)
+    assert "null_estimate" not in (tmp_path / "e" / "result.json").read_text(encoding="utf-8")
+    code, stdout, _ = cli(["backtest", "run", sheet, "--out", tmp_path / "f", "--no-lookahead", "--json"])
+    assert "null_estimate" not in json.loads(stdout)

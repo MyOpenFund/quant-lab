@@ -28,7 +28,7 @@ from quant_lab.backtest import (
     statistic_series,
 )
 from quant_lab.backtest.engine import RunOptions
-from quant_lab.backtest.inference import _alpha_design
+from quant_lab.backtest.inference import AH_PERSISTENT_RHO, _alpha_design
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.stats import amihud_hurvich, ols_hac
@@ -392,7 +392,7 @@ def test_ic_with_ties_uses_average_ranks():
 # --- one entity: Amihud-Hurvich ---------------------------------------------------------------------------------
 
 
-def _one_entity_run(predictive_se="ols", direction="greater", end=date(2025, 6, 30), seed=11):
+def _one_entity_run(predictive_se="ols", direction="greater", end=date(2025, 6, 30), seed=11, rho=0.9):
     days = CAL.sessions_in_range(date(2024, 1, 2), end)
     rng = np.random.default_rng(seed)
     w = World(("A",), start=days[0], end=days[-1])
@@ -408,7 +408,7 @@ def _one_entity_run(predictive_se="ols", direction="greater", end=date(2025, 6, 
     n = len(run_backtest(s, w.catalog(), options=RunOptions(statistic=False)).decisions)
     x = np.zeros(n)
     for i in range(1, n):
-        x[i] = 0.9 * x[i - 1] + rng.normal()
+        x[i] = rho * x[i - 1] + rng.normal()
     replay = {i: Prediction({"A": float(x[i])}) for i in range(n)}
     return s, run_backtest(s, w.catalog(), options=RunOptions(replay=replay)), x
 
@@ -429,7 +429,21 @@ def test_one_entity_signal_link_routes_to_ah():
     for k in ("rho_c", "phi", "beta_ols"):
         assert inf.extra[k] == pytest.approx(getattr(ah, k), rel=1e-12)
     assert inf.extra["se_method"] == "ols"
-    assert "ah_one_sided_oversized_near_unit_root" in [d.code for d in inf.disclosures]
+    assert inf.extra["rho_c"] < AH_PERSISTENT_RHO  # an AR(0.9) score: not persistent enough to disclose
+    assert "ah_one_sided_oversized_near_unit_root" not in [d.code for d in inf.disclosures]
+
+
+def test_ah_disclosure_only_when_persistent():
+    assert AH_PERSISTENT_RHO == 0.95
+    s, res, _ = _one_entity_run(rho=1.0, end=date(2027, 6, 30))  # a random-walk score
+    inf = registered_inference(s, res, res.statistic)
+    assert inf.extra["rho_c"] >= AH_PERSISTENT_RHO
+    d = {x.code: x for x in inf.disclosures}["ah_one_sided_oversized_near_unit_root"]
+    assert "time shift" in d.message and "5 %" in d.message and "0.95" in d.message
+    s2, res2, _ = _one_entity_run(rho=1.0, end=date(2027, 6, 30), direction="two_sided")
+    assert "ah_one_sided_oversized_near_unit_root" not in [
+        x.code for x in registered_inference(s2, res2, res2.statistic).disclosures
+    ]
 
 
 def test_predictive_se_maps_to_se():

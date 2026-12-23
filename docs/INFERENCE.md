@@ -182,9 +182,12 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   t − 1, so the last decision's return (no next score) is unused. Leading and trailing unscored decisions are
   trimmed (`score_missing`); an unscored decision inside the stretch is `series_hole`: a time series is never
   compacted [OURS]. `extra`: `rho_c`, `phi`, `beta_ols`, `rho_hat`, `se_method`, `assumptions`, `ah_reason`
-  (Amihud–Hurvich's own reason; its `too_few_observations` reads `not_enough_data`). A one-sided test discloses
-  `ah_one_sided_oversized_near_unit_root` (on Stambaugh's fixture the bias-direction
-  tail rejects about 8 % of tested worlds at 5 % with 260 decisions, and a quarter of worlds are not tested).
+  (Amihud–Hurvich's own reason; its `too_few_observations` reads `not_enough_data`). A one-sided test on a very
+  persistent score (`rho_c` at least `AH_PERSISTENT_RHO`, 0.95, or not measured) discloses
+  `ah_one_sided_oversized_near_unit_root` (on Stambaugh's fixture, rho 0.99, the bias-direction tail rejects about
+  8 % of tested worlds at 5 % with 260 decisions, 6.4 % with 520, and a quarter of worlds are not tested); the
+  decision also needs the time shift's null below the level, and the two together reject about 5 % of such worlds
+  at 260. No minimum length is set for a one-entity test, and both legs stay mandatory.
 - **Holes.** The rank IC drops decisions with fewer than `IC_MIN_NAMES` = 3 usable names (`ic_too_few_names`),
   with every score or return tied (`ic_constant`), and skipped decisions (`decision_skipped`); names with a NaN
   score or return leave that decision's IC (`meta["score_missing_names"]`, `meta["return_missing_names"]`). The

@@ -193,7 +193,9 @@ class RunOptions:
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
     ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the evaluation's
     null legs (``evaluate.evaluate``); the result does not depend on it. ``kind_of_run`` is the ledger entry's
-    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded)."""
+    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded).
+    ``null_estimate`` (off by default) asks the evaluation for the null legs' run-time estimate
+    (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result)."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -208,6 +210,7 @@ class RunOptions:
     ledger: str | Path | None | Literal[False] = None
     workers: int = 1
     kind_of_run: Literal["run", "dryrun"] = "run"
+    null_estimate: bool = False
 
     def __post_init__(self) -> None:
         w = self.workers
@@ -281,7 +284,8 @@ class BacktestResult:
             return None
         from quant_lab.backtest.evaluate import evaluate
 
-        return evaluate(ri["sheet"], ri["catalog"], self, workers=ri.get("workers", 1))
+        return evaluate(ri["sheet"], ri["catalog"], self, workers=ri.get("workers", 1),
+                        null_estimate=bool(ri.get("null_estimate", False)))  # fmt: skip
 
     @cached_property
     def first_release(self):
@@ -443,7 +447,14 @@ def _run_backtest(sheet, catalog, options: RunOptions | None) -> BacktestResult:
                 from quant_lab.backtest.evaluate import evaluate
 
                 res.__dict__["evaluation"] = evaluate(
-                    sheet, catalog, res, workers=opts.workers, out_dir=out, progress=phase, lock_held=True
+                    sheet,
+                    catalog,
+                    res,
+                    workers=opts.workers,
+                    out_dir=out,
+                    progress=phase,
+                    lock_held=True,
+                    null_estimate=opts.null_estimate,
                 )  # the lazy property's slot: the result reads it
             phase("writing", 0, 4)
             jobs.write_run_files(out, res, sheet, on_file=lambda k: phase("writing", k, 4))
@@ -918,6 +929,7 @@ def _run(
         "sheet": sheet, "catalog": catalog, "root": root, "model": mdl, "book": book, "calendar": cal,
         "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
         "names": ledger.entities, "initial_equity": sheet.cash.initial_equity, "workers": opts.workers,
+        "null_estimate": opts.null_estimate,
         "cut": opts.stop_after is not None or opts.stop_at is not None,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it

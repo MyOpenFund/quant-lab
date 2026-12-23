@@ -78,6 +78,7 @@ from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean, ols_hac
 from quant_lab.stats.predictive import ah_statistic_series, amihud_hurvich
 
 __all__ = [
+    "AH_PERSISTENT_RHO",
     "BENCHMARK_MODEL",
     "IC_MIN_NAMES",
     "INFERENCE_MIN_N",
@@ -330,10 +331,17 @@ NO_HYPOTHESIS = ("excess_return", "greater", 0.0)
 """The quantity, direction and threshold of a run without a hypothesis [OURS: the excess return, as the
 deflated Sharpe ratio reads it]."""
 
+AH_PERSISTENT_RHO = 0.95
+"""The one-sided Amihud-Hurvich test discloses ``ah_one_sided_oversized_near_unit_root`` only when the score is
+this persistent or more (``rho_c``, the bias-corrected autoregression of the score; an unknown ``rho_c`` discloses)
+[OURS]: below it the test's size is near its level."""
+
 AH_ONE_SIDED_TEXT = (
-    "one-sided Amihud-Hurvich test: near a unit root its rate in the direction of the bias is above its level "
-    "(about 8 % of tested worlds at 5 % with 260 decisions, 6.4 % with 520, on Stambaugh's fixture rho 0.99, "
-    "innovation correlation -0.9), and about a quarter of such worlds give not enough data at 260"
+    f"one-sided Amihud-Hurvich test on a very persistent score (rho_c at or above {AH_PERSISTENT_RHO:g}): near a "
+    "unit root its rate in the direction of the bias is above its level (about 8 % of tested worlds at 5 % with "
+    "260 decisions, 6.4 % with 520, on Stambaugh's fixture rho 0.99, innovation correlation -0.9), and about a "
+    "quarter of such worlds give not enough data at 260; the decision also needs the time shift's null below the "
+    "level, and the two together reject about 5 % of such worlds at 260"
 )
 
 
@@ -1066,14 +1074,18 @@ def _ah_leg(sheet: StrategySheet, x: np.ndarray, y: np.ndarray, hole: str | None
     (``_one_entity_stretch``; ``hole`` its reason)."""
     quantity, direction, threshold = _hypothesis(sheet)
     disc = list(disclosures)
-    if direction != "two_sided":
-        disc.append(Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT))
+    oversized = Disclosure("ah_one_sided_oversized_near_unit_root", AH_ONE_SIDED_TEXT)
     se_method = sheet.evaluation.predictive_se
     extra: dict[str, Any] = {"se_method": se_method}
     if hole is not None:
+        if direction != "two_sided":  # no rho_c measured: disclosed
+            disc.append(oversized)
         return _inference(quantity, direction, threshold, math.nan, math.nan, None, y.size, "amihud_hurvich",
                           hole, extra, disc)  # fmt: skip
     ah = amihud_hurvich(y, x, se=se_method)
+    rho_c = float(ah.rho_c) if ah.rho_c is not None else math.nan
+    if direction != "two_sided" and not (math.isfinite(rho_c) and rho_c < AH_PERSISTENT_RHO):
+        disc.append(oversized)
     extra.update(rho_c=ah.rho_c, phi=ah.phi, beta_ols=ah.beta_ols, rho_hat=ah.rho_hat,
                  assumptions=list(ah.assumptions), ah_reason=ah.reason)  # fmt: skip
     reason = {"too_few_observations": "not_enough_data"}.get(ah.reason, ah.reason)
@@ -1120,7 +1132,7 @@ def registered_inference(
     - the one-entity ``signal_link``: ``amihud_hurvich(y, x, se=evaluation.predictive_se)`` with t on
       ``beta_c - threshold`` referred to N(0, 1) (``amihud_hurvich``); ``extra`` ``rho_c``, ``phi``,
       ``beta_ols``, ``rho_hat``, ``se_method``, ``assumptions``, ``ah_reason``. A one-sided test discloses
-      ``ah_one_sided_oversized_near_unit_root``.
+      ``ah_one_sided_oversized_near_unit_root`` when ``rho_c`` is at least ``AH_PERSISTENT_RHO`` (or unknown).
 
     Fewer than ``INFERENCE_MIN_N`` observations (pairs for Amihud-Hurvich) give ``not_enough_data``: the
     estimate is kept, ``se``, ``t`` and the p values are NaN."""

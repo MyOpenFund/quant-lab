@@ -627,8 +627,9 @@ def _backtest_run(args: argparse.Namespace) -> int:
         raise
     workers = default_workers() if args.workers is None else args.workers
     options = RunOptions(
-        out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger, workers=workers
-    )
+        out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger, workers=workers,
+        null_estimate=args.null_estimate,
+    )  # fmt: skip
     res = run_backtest(sheet, catalog, options=options)
     result = res.result
     check = check_journal(out)  # the files as written: result.json binds journal.jsonl
@@ -668,6 +669,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
             },
             "warnings": _codes(result.warnings),
             "disclosures": _codes(result.disclosures),
+            **({"null_estimate": res.evaluation.null_estimate} if args.null_estimate else {}),
         }
     )
     failed = []
@@ -958,6 +960,12 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help=f"processes for the null draws (default: min({DEFAULT_MAX_WORKERS}, the CPU count))",
+    )
+    sp.add_argument(
+        "--null-estimate",
+        action="store_true",
+        help="time one null draw and print the null legs' run-time estimate (a sheet without null draws; "
+        "never written to the result)",
     )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))

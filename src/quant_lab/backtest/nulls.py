@@ -92,6 +92,7 @@ __all__ = [
     "NULL_COMPARED_ON",
     "NULL_DRAW_SCHEMA",
     "NULL_LEVEL",
+    "NULL_PLAIN_TEXT",
     "NULL_REVISION",
     "NULL_START_METHOD",
     "NULL_STATISTIC",
@@ -115,7 +116,9 @@ __all__ = [
     "run_null",
     "shift_gap",
     "shift_offsets",
+    "shift_offsets_used",
     "shift_predictions",
+    "time_one_draw",
     "time_shift_plan",
 ]
 
@@ -170,6 +173,31 @@ the return of the period after it (from the fill after the decision to the next 
 window, fill lag included. Conservative: it removes offsets, never adds one."""
 
 NULL_KINDS = ("relabel", "time_shift", "random_text")
+
+NULL_PLAIN_TEXT = {
+    "relabel": (
+        "A random draw hands the run's scores to other names at random, the same reassignment at every decision, "
+        "then rebuilds the portfolio and books it again. The real result is compared with the draws on returns "
+        "before costs: a small p means few random reassignments did as well, so the result depends on which names "
+        "got which scores, not only on the scores' spread or on the market."
+    ),
+    "time_shift": (
+        "Each draw shifts the scores in time against the returns, by one offset, and books the shifted run. The "
+        "test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns "
+        "they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no "
+        "number of draws, which only switches it on. The real result is compared with the shifted ones on returns "
+        "before costs: a small p means few shifts did as well, so the timing of the scores matters, not only "
+        "their level."
+    ),
+    "random_text": (
+        "Each draw replaces the text the model reads by random words of the same length and vocabulary, then "
+        "scores, builds and books the run again. The real result is compared with the draws: a small p means "
+        "random text rarely did as well, so the result depends on what the text says, not on its volume or form."
+    ),
+}
+"""The plain words of each null, one text per kind (``NULL_KINDS``), with no jargon: what a draw is, what is
+compared and what a small p means. The single source reused by ``validate``'s ``nulls`` question, ``explain`` and
+the result's plain box beside the null p."""
 
 RELABEL_MAP = "first_return"
 """The relabelling map [OURS] (see the module docstring): ``first_return`` (a global permutation contracted to each
@@ -1436,6 +1464,7 @@ def _run_null(
     shared_cache=None,
     caller_status: bool = False,
     exposure_sd: float | None = None,
+    probe: bool = False,
 ) -> NullReport:
     """The ``kind`` null of ``real`` (a complete run of ``sheet`` on ``catalog``).
 
@@ -1676,6 +1705,8 @@ def _run_null(
 
     if math.isnan(observed) or (kind == "time_shift" and not keys):  # no compared t: no p
         return report("not_enough_data", [], 1)
+    if probe:  # time_one_draw: the first draw (or offset) alone, serial, nothing written
+        keys, total, checkpoint, out_dir, workers = keys[:1], 1, None, None, 1
     payload = _payload(sheet, catalog, real, quantity, bench, kind, shared_cache, text_spec)
     if out_dir is not None and checkpoint is None:
         checkpoint = Path(out_dir) / "nulls" / f"{kind}.jsonl"
@@ -1824,6 +1855,36 @@ run_null.__doc__ = (
     reports no draw and names none (``draws_detail`` empty, ``n_used`` 0): which identical draw a pool finishes
     first is chance, so the report does not depend on ``workers``."""
 )
+
+
+def time_one_draw(sheet: StrategySheet, catalog, real: BacktestResult, kind: str) -> float | NullReport:
+    """The seconds one draw of the ``kind`` null of ``real`` takes: draw 0 of the relabelling or the random text,
+    the first offset of the time shift, through the leg's own path (``run_null``'s checks, payload and draw), serial,
+    with no checkpoint and nothing written. A leg that would be refused, not run or short of data (no compared t,
+    too few independent shifts or offsets) returns its report instead, without timing; a random-text draw equal to
+    the real run returns the refused report. Wall-clock: never part of a result."""
+    draws = None if kind == "time_shift" else 1
+    with one_blas_thread():
+        rep = _run_null(sheet, catalog, real, kind=kind, draws=draws, probe=True)
+    if rep.status in ("refused", "not_run") or not rep.draws_detail:
+        return rep
+    return float(rep.draws_detail[0].seconds)
+
+
+def shift_offsets_used(sheet: StrategySheet, real: BacktestResult) -> int:
+    """The offsets the time shift of ``real`` would use (``run_null``'s enumeration over the scored span, at most
+    ``evaluation.nulls.time_shift.max_offsets``), 0 when it is short of data (fewer independent shifts or offsets
+    than ``min_independent``, or no scored decision)."""
+    span = _scored_span(real)
+    if span is None:
+        return 0
+    ts = sheet.evaluation.nulls.time_shift
+    t_d = span[1] - span[0] + 1
+    g = shift_gap(sheet, real).g_decisions
+    need = int(ts.min_independent)
+    if t_d // g < need or len(shift_offsets(g, t_d)) < need:
+        return 0
+    return len(shift_offsets(g, t_d, ts.max_offsets))
 
 
 class _SameAsReal(Exception):

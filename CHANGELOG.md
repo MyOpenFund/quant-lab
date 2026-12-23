@@ -354,6 +354,12 @@ written against the development tree:
   multiple of the declared costs and the net excess at 2x and 5x them, from the booked costs (no rerun), disclosed
   `costs_scaled_first_order`; a non-positive gross mean reads "the strategy loses before costs".
   `validate.COST_TIERS` holds the cost and borrow tiers a costs answer offers.
+- An opt-in run-time estimate of the null legs (`evaluate(null_estimate=True)`, `RunOptions.null_estimate`,
+  `backtest run --null-estimate`): one timed draw (`nulls.time_one_draw`) scaled to `validate.PROPOSED_NULL_DRAWS`
+  (200) or the time shift's offsets, held as `Evaluation.null_estimate` and printed, never written to a result.
+  `nulls.NULL_PLAIN_TEXT` holds the plain words of each null. Every minimum detectable effect gains `annualised`.
+  `ah_one_sided_oversized_near_unit_root` is now disclosed only for a score with `rho_c` at or above
+  `inference.AH_PERSISTENT_RHO` (0.95), and its text gives the joint size with the time shift.
 - The equal-weight baseline is held at the strategy's realised net exposure by default
   (`evaluation.equal_weight.exposure`: `realised_mean`, `declared` or a number), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and

@@ -671,7 +671,10 @@ what follows is how they read the run.
 shared_cache=None, lock_held=False)` (`shared_cache` a serial random-text test hook) builds the null distribution of the registered statistic (`quant_lab.backtest.nulls`). This version runs the
 relabelling null (`kind="relabel"`, `draws` draws, from the real run's cached predictions), the time shift
 (`kind="time_shift"`, every offset enumerated, `draws` left unset, from the cached predictions) and the random-text
-leg (`kind="random_text"`, predictions recomputed on random text).
+leg (`kind="random_text"`, predictions recomputed on random text). `nulls.NULL_PLAIN_TEXT` holds the plain words of
+each kind (what a draw is, what is compared, what a small p means; the time shift's says it enumerates every allowed
+offset, at most `max_offsets`, so `draws` only switches it on): the one text `validate`, `explain` and the result's
+plain box reuse.
 
 **The relabelling null** [OURS] tests the cross-sectional assignment of the scores: each date keeps its scores
 as a set, and a map drawn once per draw and applied afresh at each decision (stateless) reassigns them. Draw `b`
@@ -1160,6 +1163,19 @@ The order is fixed:
    The scaling is first order (the sizing does not follow the scaled costs) and borrow and financing, cash legs,
    are not scaled: disclosed `costs_scaled_first_order`.
 
+**The null run-time estimate** (opt-in: `evaluate(..., null_estimate=True)`, `RunOptions.null_estimate`, `backtest
+run --null-estimate`; off by default and in every fixture). For a sheet without `nulls.draws`,
+`evaluate.null_run_estimate` times one draw of the main null (`nulls.time_one_draw`: draw 0, or the first offset of
+the time shift, through the leg's own path, serial, nothing written) and, for a model that reads text, one
+random-text draw, and holds `Evaluation.null_estimate`: `kind`, `status` (`timed`, or the leg's `refused`, `not_run`
+or `not_enough_data` with its `reason`, and no seconds), `seconds_per_draw`, `draws` (`validate.PROPOSED_NULL_DRAWS`,
+200, or the offsets the time shift would use, `nulls.shift_offsets_used`), `workers` (the evaluation's, at most the
+draws) and `seconds = seconds_per_draw × draws / workers`; `random_text` the same for that leg (its draws
+`random_text_draws`, else 200) or `None`. A rerun-free leg (`signal_link`) times its cheap draw the same way. The
+estimate costs one draw, about one replay of the run (a random-text draw about a text run). It is wall-clock: it stays
+in memory and in the command line's summary, never in `Evaluation.to_dict()`, `result.json`, a golden or anything
+hashed.
+
 An evaluation that raises, during `run_backtest(out_dir=...)`, fails the run after the search ledger recorded
 it: the ledger holds a complete run (its completion entry and series, so later corrections count it) and the
 run directory holds a `failed` status and no result [OURS: the run was made and looked at; the ledger records
@@ -1171,7 +1187,9 @@ in the quantity's units beyond its threshold. A DSR-governed hypothesis has the 
 `SR₀ + (z_{0.95} + z_{0.80})·SE(SR₀)` (`stats.mde_sharpe`), converted to a mean by the series' standard deviation
 (`sharpe` holds the Sharpe). Each entry carries `value`, `units`, `level`, `power`, `se` (in the quantity's
 units; the Sharpe form has `se_sharpe`, the Sharpe's standard error at SR₀, instead), `nu`, `method` (`t` or
-`dsr`), `sided` and `reason` (why there is no value).
+`dsr`), `sided` and `reason` (why there is no value), and `annualised` (a return per session times 252,
+`annualised_units` "return a year"; the Sharpe form adds `sharpe_annualised`, the Sharpe times √252); a rank
+correlation or a slope is not a return: `annualised` is null with `annualised_reason` "not a return" [OURS].
 
 **Decision** (`decision`): `rule` ("corrected analytic p < 0.05 and null p < 0.05"), `correction`,
 `analytic_p_corrected`, `dsr`, `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
@@ -1559,7 +1577,7 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists degraded
   reasons exits `3` with `[degraded_data]` and `[bankrupt]` as `run` does: the run cannot answer, which is not a
   success; else `0`.
-- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N]` runs the sheet on the catalog it builds
+- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
   folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
@@ -1573,7 +1591,9 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
   (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
   records nothing and the result discloses `not_recorded` (`./off` names a folder called `off`); without it
-  the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--workers N` (at least 1, `[usage]`
+  the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--null-estimate` adds `null_estimate` to the
+  summary (the evaluation's run-time estimate of the null legs for a sheet without `nulls.draws`; never written
+  to the run directory). `--workers N` (at least 1, `[usage]`
   otherwise) is `RunOptions.workers`, the processes of the null draws; the command's default is
   `min(4, os.cpu_count())` (`cli.default_workers`), the library's stays 1. The draws do not depend on it.
   A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
@@ -1768,6 +1788,10 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | reference exposure | 0 for `excess_return`, 1 for `active_return`; none for `alpha` and `signal_link` | `evaluate.REFERENCE_EXPOSURE` | spec |
 | comparisons | cash, matched equal-weight, benchmark, alpha; against 0, uncorrected, the hypothesis' direction (`greater` for `two_sided` or none) | `evaluate.COMPARISONS` | spec; the direction rule [OURS] |
 | low beta | `|beta_dimson| < 0.2` discloses `benchmark_explains_little` | `evaluate.BENCHMARK_LOW_BETA` | [OURS] |
+| proposed null draws | 200, the confirmatory minimum | `validate.PROPOSED_NULL_DRAWS` | spec |
+| null run-time estimate | opt-in; one timed draw scaled to the proposed draws (or the time shift's offsets) over the workers; never in `result.json` | `evaluate(null_estimate=)`, `RunOptions.null_estimate`, `backtest run --null-estimate` | spec; opt-in [OURS] |
+| annualised minimum detectable effect | a return per session × 252, the Sharpe form × √252; none for a rank correlation or a slope | `evaluate._mde` | spec; none for non-returns [OURS] |
+| Amihud–Hurvich oversize disclosure | one-sided, `rho_c` at least 0.95 (or unknown) | `inference.AH_PERSISTENT_RHO` | [OURS] |
 | cost multiples | the net excess at 2x and 5x the declared costs, from the booked costs (first order: the sizing does not follow; borrow and financing not scaled) | `costs.COST_MULTIPLES` | spec |
 | break-even cost | `1e4 mean(g) / mean(v)` bp of the traded value; `mean(g) / mean(k)` of the declared costs; a non-positive gross mean reported as computed | `costs.cost_sensitivity` | spec |
 | cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless, warned) | `validate.COST_TIERS` | [OURS] |
