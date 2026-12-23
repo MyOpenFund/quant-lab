@@ -147,14 +147,15 @@ class IntervalRecord:
         self._names = names if names is not None else []
         self._ops: list[tuple] = []
         self._end: np.ndarray | None = None
-        self._expanded: tuple[dict, dict] | None = None
+        self._expanded: tuple[dict, dict, dict] | None = None
 
-    def _expand(self) -> tuple[dict, dict]:
+    def _expand(self) -> tuple[dict, dict, dict]:
         if self._expanded is not None:
             return self._expanded
         names = self._names
         positions: dict[str, dict] = {}
         growths: dict[str, list] = {}
+        levels: dict[str, list] = {}
 
         def touch(i: int, start: float) -> list:
             e = names[i]
@@ -187,6 +188,9 @@ class IntervalRecord:
                         steps.append(("t", x))
             elif kind == "touch":
                 touch(op[1], op[2])
+            elif kind == "L":  # a level change without a growth: after the entity's growths booked so far
+                e = names[op[1]]
+                levels.setdefault(e, []).append((len(growths.get(e, ())), op[2]))
             else:  # t, c, d: (kind, code, start, x)
                 _, i, start, x = op
                 steps = touch(i, start)
@@ -203,7 +207,7 @@ class IntervalRecord:
             pos["end"] = float(end[i]) if i is not None else 0.0
         # touched by a mark only, never held: the growths carry it
         positions = {e: p for e, p in positions.items() if p["steps"] or p["start"] != 0.0 or p["end"] != 0.0}
-        self._expanded = (positions, growths)
+        self._expanded = (positions, growths, levels)
         return self._expanded
 
     def snapshot(self) -> IntervalRecord:
@@ -231,6 +235,12 @@ class IntervalRecord:
     @property
     def growths(self) -> dict[str, list]:
         return self._expand()[1]
+
+    @property
+    def levels(self) -> dict[str, list]:
+        """Per entity, the level changes without a growth (corrections, rescales) as ``(n, ratio)``: ``n`` the
+        entity's growths booked in the interval before it."""
+        return self._expand()[2]
 
 
 class Ledger:
@@ -575,6 +585,7 @@ class Ledger:
             self._pnl(grown - d - dc, ev.session)
             self._pnl(grown * xr, rec[1])  # the exit return's share, at the delisting
             self._L[i] *= ev.ratio
+            self._op("L", i, ev.ratio)
             self._set_level(i, ev.session)
             self._correct_resume(
                 e, ev.session, ev.ratio
@@ -587,8 +598,9 @@ class Ledger:
         if d is None:  # no fill at the mark: the value held into it is the value
             new = start + float(self._into[i]) * (r - 1.0)
             d = dc = 0.0
-        self._V[i] = new
+        self._V[i] = start + (new - start)  # as the journal walks it, to the bit
         self._L[i] *= r
+        self._op("L", i, r)
         self._set_level(i, ev.session)
         self._into[i] = float(self._into[i]) * r
         self._op("c", i, start, new - start)
@@ -724,8 +736,9 @@ class Ledger:
         sel = later & ~np.isnan(va)
         va[sel] *= k
         new = start * k
-        self._V[i] = new
+        self._V[i] = start + (new - start)  # as the journal walks it, to the bit
         self._L[i] *= k
+        self._op("L", i, k)
         self._into[i] = float(self._into[i]) * k
         if new != start:
             self._op("c", i, start, new - start)
