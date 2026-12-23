@@ -858,19 +858,12 @@ def _backtest_journal_check(args: argparse.Namespace) -> int:
 
 
 def _backtest_report(args: argparse.Namespace) -> int:
-    from quant_lab.report.backtest import _write
+    from quant_lab.report.backtest import write_backtest_report_summary
 
     formats = ("md", "html") if args.format == "both" else (args.format,)
-    rd, paths, missing = _write(args.dir, args.out, formats)
-    _print_json(
-        {
-            "run_dir": rd.path.resolve().name,
-            "files": [p.name for p in paths],
-            "run_id": rd.result.get("run_id"),
-            "result_sha256": rd.result_sha256,
-            "missing": {k: scrub_paths(v) for k, v in missing.items()},
-        }
-    )
+    body = write_backtest_report_summary(args.dir, args.out, formats)
+    body["missing"] = {k: scrub_paths(v) for k, v in body["missing"].items()}
+    _print_json(body)
     return EXIT_OK
 
 

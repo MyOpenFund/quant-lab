@@ -70,7 +70,7 @@ which is what lets the random-text null rerun it on noise. `quant_lab.measures` 
 | Name | What it is |
 |---|---|
 | `write_report`, `render_report` | The academic report, a pure function of a result and an optional narrative; it opens with the plain-language box. |
-| `render_backtest_report`, `write_backtest_report`, `backtest_report_name` | The report of one completed backtest run directory (see [BACKTEST.md](BACKTEST.md#the-report)): `render_backtest_report(run_dir, fmt="md" \| "html") -> str`; `write_backtest_report(run_dir, out_dir=None, formats=("md", "html")) -> list[Path]`, each file written atomically under `backtest_report_name(run_id, fmt)`. It reads the run's files and adds no statistic. |
+| `render_backtest_report`, `write_backtest_report`, `write_backtest_report_summary`, `backtest_report_name` | The report of one completed backtest run directory (see [BACKTEST.md](BACKTEST.md#the-report)): `render_backtest_report(run_dir, fmt="md" \| "html") -> str`; `write_backtest_report(run_dir, out_dir=None, formats=("md", "html")) -> list[Path]`, each file written atomically under `backtest_report_name(run_id, fmt)`; `write_backtest_report_summary` (same arguments) returns what `backtest report` prints (`run_dir`, `files`, `run_id`, `result_sha256`, `missing`). It reads the run's files and adds no statistic. |
 | `lint_narrative` | Flags hand-typed numbers, placeholders outside the narrative grammar (`{{ dotted.path }}`, with an optional `num` or `pct` filter) or glued to digits, hiding places, and jargon in plain-language sections. |
 
 `quant_lab.report` also exports `lint_markdown` (a whole document, plain parts as plain sections),

@@ -508,7 +508,12 @@ def test_the_command_refuses_a_run_not_completed(costly, tmp_path, capsys):
 def test_the_report_names_are_public():
     import quant_lab.report as qr
 
-    for name in ("render_backtest_report", "write_backtest_report", "backtest_report_name"):
+    for name in (
+        "render_backtest_report",
+        "write_backtest_report",
+        "write_backtest_report_summary",
+        "backtest_report_name",
+    ):
         assert name in qr.__all__ and callable(getattr(qr, name))
 
 

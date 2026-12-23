@@ -1102,3 +1102,19 @@ def write_backtest_report(
     """Write the report of the run in ``run_dir`` in each of ``formats`` into ``out_dir`` (default: the run
     directory), each atomically, named by ``backtest_report_name``; returns the paths written."""
     return _write(run_dir, out_dir, formats)[1]
+
+
+def write_backtest_report_summary(
+    run_dir: str | Path, out_dir: str | Path | None = None, formats=FORMATS
+) -> dict[str, Any]:
+    """``write_backtest_report``, returning what ``backtest report`` prints: ``run_dir`` (the directory's name),
+    ``files`` (the names written), ``run_id``, ``result_sha256`` and ``missing`` (code → reason: what the run
+    directory could not fill)."""
+    rd, paths, missing = _write(run_dir, out_dir, formats)
+    return {
+        "run_dir": rd.path.resolve().name,
+        "files": [p.name for p in paths],
+        "run_id": _get(rd.result, "run_id"),
+        "result_sha256": rd.result_sha256,
+        "missing": dict(missing),
+    }
