@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -1075,3 +1076,55 @@ def test_a_listed_position_is_held_or_stepped(messy):
     assert "line 2: 'QQ' is listed but neither held nor stepped" in _detail(
         rehash(lines), "positions_recompute"
     )
+
+
+# --- re-priced fills and the journal of an older version -------------------------------------------------------
+
+JOURNAL_7BEB545 = Path(__file__).resolve().parents[1] / "fixtures" / "journal_7beb545" / "journal.jsonl"
+
+
+def test_7beb545_journal_reads_and_checks_without_the_repricing_leg():
+    """``fixtures/journal_7beb545`` (see its README): its lines carry no ``repricing`` leg and no ``repriced``
+    field, and still read, hash and check."""
+    lines = read_journal(JOURNAL_7BEB545)
+    assert lines and all("repricing" not in x.cash.legs and not x.repriced for x in lines)
+    assert all(line_hash(x) == x.hash for x in lines)
+    assert check_journal_lines(lines).ok
+
+
+def test_an_empty_repriced_field_is_not_written(messy, tmp_path):
+    write_journal(messy.journal, tmp_path / "j.jsonl")
+    raw = (tmp_path / "j.jsonl").read_text(encoding="utf-8").splitlines()
+    assert raw and all('"repriced"' not in x and '"repricing":0.0' in x for x in raw)
+
+
+def _badprint_lines(when="after_next_print"):
+    from backtest_world import badprint_world
+
+    return badprint_world(when).run().journal
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_a_repriced_journal_checks(when):
+    lines = _badprint_lines(when)
+    assert [len(x.repriced) for x in lines] == [1]
+    assert check_journal_lines(lines).ok
+    (r,) = lines[0].repriced
+    assert (r.entity, r.session) == ("A", date(2024, 1, 3))
+    assert lines[0].cash.legs["repricing"] == pytest.approx(-(r.d_value + r.d_cost), rel=1e-12)
+
+
+@pytest.mark.parametrize("field", ["d_value", "d_cost"])
+def test_a_tampered_repricing_record_is_caught(field):
+    lines = _copy(_badprint_lines())
+    i = next(k for k, x in enumerate(lines) if x.repriced)
+    setattr(lines[i].repriced[0], field, getattr(lines[i].repriced[0], field) + 1e-6)
+    c = check_journal_lines(rehash(lines))
+    assert not c.checks["cash_recomputes"].ok and f"line {i}" in c.checks["cash_recomputes"].detail
+
+
+def test_a_dropped_repricing_record_is_caught():
+    lines = _copy(_badprint_lines())
+    lines[0].repriced = []
+    c = check_journal_lines(rehash(lines))
+    assert not c.checks["cash_recomputes"].ok

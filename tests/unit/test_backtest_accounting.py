@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from quant_lab.backtest.accounting import CashTerms, Ledger
-from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, SegmentDelta
+from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, OlderCorrection, SegmentDelta
 from quant_lab.backtest.universe import DelistingPolicy
 from quant_lab.errors import QuantLabError
 
@@ -37,15 +37,88 @@ def test_new_mark_grows_value_and_level():
     led.check_identity()
 
 
-def test_correction_applies_to_value_held_into_the_mark_only():
+def test_correction_reprices_a_fill_at_the_mark_at_constant_units():
     led = ledger_with()
     led.apply(mark("A", S[0], S[1], 1.0))  # V_into(m) = 100
-    led.trade("A", 50.0, AT, S[1], None)  # buy 50 at m
+    led.trade("A", 50.0, AT, S[1], None)  # buy 50 units at m
+    cash, pnl = led.cash, led.attribution[S[1]]
     led.apply(MarkCorrection("A", AT, S[1], 1.02))
-    assert led.value("A") == pytest.approx(152.0)
+    assert led.value("A") == pytest.approx(153.0) and led.units("A") == pytest.approx(150.0)
+    assert led.cash - cash == pytest.approx(-1.0)  # the 50 bought cost 51 at the corrected price
+    assert led.attribution[S[1]] - pnl == pytest.approx(2.0)  # only the value held into the mark gains
     led.apply(mark("A", S[1], S[2], 1.1))
-    assert led.value("A") == pytest.approx(167.2) and led.counters["fills_on_corrected_prices"] == 1
+    assert led.value("A") == pytest.approx(168.3) and led.counters["fills_repriced"] == 1
+    rec = led.take_interval()
+    assert rec.cash_legs["repricing"] == pytest.approx(-1.0)
+    assert [(x.entity, x.session) for x in rec.repriced] == [("A", S[1])]
+    assert rec.repriced[0].d_value == pytest.approx(1.0) and rec.repriced[0].d_cost == 0.0
+    assert rec.positions["A"]["steps"][-2] == ("c", pytest.approx(3.0))  # the position's value change
     led.check_identity()
+
+
+def test_two_opposite_fills_on_one_session_reprice_cost_on_abs():
+    """+0.3 and -0.1 of value at one session, ratio 10, 10 bp: the value difference on the net, the cost
+    difference on the sum of the absolute values."""
+    led = Ledger(initial_equity=1.0)
+    led.apply(first("A"))
+    led.apply(mark("A", S[0], S[1], 1.0))
+    led.trade("A", 0.3, AT, S[1], 10.0)
+    led.trade("A", -0.1, AT, S[1], 10.0)
+    led.apply(MarkCorrection("A", AT, S[1], 10.0))
+    (x,) = led.take_interval().repriced
+    assert x.d_value == pytest.approx(0.2 * 9, rel=1e-12)
+    assert x.d_cost == pytest.approx(0.4 * 9 * 10 / 1e4, rel=1e-12)
+    assert x.d_traded == pytest.approx(0.4 * 9, rel=1e-12)
+    assert led.value("A") == pytest.approx(2.0, rel=1e-12)
+    led.check_identity()
+
+
+@pytest.mark.parametrize("fix", [1.1, 10.0, 0.5])
+def test_a_full_sale_at_the_corrected_mark_stays_closed(fix):
+    """7beb545 left a short (fix above 1) or a long (below 1) after the correction of a full sale's mark."""
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 1.2))
+    led.trade("A", -led.units("A"), AT, S[1], 10.0)
+    assert led.value("A") == 0.0
+    cash = led.cash
+    led.apply(MarkCorrection("A", AT, S[1], fix))
+    assert led.value("A") == 0.0
+    assert led.cash - cash == pytest.approx(120.0 * (fix - 1.0) * (1 - 10 / 1e4), rel=1e-12)
+    led.check_identity()
+
+
+def test_an_older_correction_reprices_the_fill_and_moves_the_held_value_back():
+    """A fill at S[1] (50 units bought next to 100 held), its print corrected by 2 after the mark moved to S[2]:
+    the value does not change (it telescoped at S[2]), cash pays for the fill, and the attribution of the value
+    held through S[1] moves from S[2] back to S[1]."""
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 0.5))  # the bad print: V_into(S[1]) = 50
+    led.trade("A", 50.0, AT, S[1], 10.0)  # 50 units at 0.5: tau = 25
+    led.apply(mark("A", S[1], S[2], 2.4))  # the true growth from S[0] is 1.2: V = 75 x 2.4 = 180
+    v, cash = led.value("A"), led.cash
+    att1, att2 = led.attribution[S[1]], led.attribution[S[2]]
+    led.apply(OlderCorrection("A", AT, S[1], 2.0, S[2]))
+    assert led.value("A") == v and led.level("A") == pytest.approx(1.2)
+    d, dc = 25.0, 25.0 * 10 / 1e4
+    assert led.cash - cash == pytest.approx(-(d + dc), rel=1e-12)
+    assert led.attribution[S[1]] - att1 == pytest.approx(50.0 - dc, rel=1e-12)  # x = V_into (ratio - 1)
+    assert led.attribution[S[2]] - att2 == pytest.approx(-50.0 - d, rel=1e-12)
+    assert led.counters["fills_repriced"] == 1
+    rec = led.take_interval()
+    assert rec.cash_legs["repricing"] == pytest.approx(-(d + dc), rel=1e-12)
+    assert led._level_at(0, S[1]) == pytest.approx(1.0) and led._v_after[
+        led._row_of[S[1]], 0
+    ] == pytest.approx(150.0)
+    led.check_identity()
+
+
+def test_an_older_correction_without_ratio_books_nothing():
+    led = ledger_with()
+    led.apply(mark("A", S[0], S[1], 0.5))
+    led.apply(mark("A", S[1], S[2], 2.4))
+    cash, att = led.cash, dict(led.attribution)
+    led.apply(OlderCorrection("A", AT, S[1], None, None))
+    assert led.cash == cash and dict(led.attribution) == att and not led.counters.get("fills_repriced")
 
 
 def test_segment_delta_credits_cash_on_its_session():

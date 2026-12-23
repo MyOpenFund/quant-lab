@@ -4,8 +4,18 @@ delisting, and two curves.
 Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) and units ``u = V / L``.
 
 - ``NewMark``: ``V <- V R``, ``L <- L R``.
-- ``MarkCorrection``: ``V += V_into(m) (ratio - 1)`` (only the value held into the mark: a fill at the mark
-  stands at its first price, counted as ``fills_on_corrected_prices``), ``L <- L ratio``.
+- ``MarkCorrection``: ``V <- V ratio``, ``L <- L ratio``. A fill at the mark is re-priced at constant units
+  (``fills_repriced``): with ``tau`` the signed value and ``|tau|`` the absolute values traded at the mark (two
+  fills of one session kept apart), ``c`` the class's cost, ``d = tau (ratio - 1)`` and ``dc = |tau| (|ratio| -
+  1) c / 1e4``, ``cash -= d + dc`` in the ``repricing`` leg; the P&L at the mark is ``V_into(m) (ratio - 1) -
+  dc``. The stored fill is scaled (``tau <- tau ratio``), so corrections compound.
+- ``OlderCorrection`` (a session ``s`` older than the mark, ``carried_to`` the end of the booked segment from
+  ``s``): the held-through value telescoped at ``carried_to``, so ``V`` and ``L`` do not change. A fill at ``s``
+  is re-priced as above, ``-d`` attributed to ``carried_to`` (the growth that carried the phantom gain), ``-dc``
+  to ``s``; ``x = V_into(s) (ratio - 1)`` moves in the attribution from ``carried_to`` to ``s`` (no cash); the
+  booked level and ``V_after`` at ``s`` are scaled by ``ratio``. Not re-priced: a return class (its corrections
+  are segment deltas: ``ratio`` is ``None``), a delisted holding (its exit value is scaled instead). Interest on
+  the cash difference is not back-accrued [OURS].
 - ``SegmentDelta`` (a late action or a late return): ``cash += V_after(a) delta L(c) / L(b)``, attributed to its
   session; ``c`` is the current mark while the position stayed open since ``b``, else the session it closed.
 - A trade of ``units`` at the fill session: ``tau = units L``; ``cash -= tau + |tau| cost_bp / 1e4``.
@@ -36,7 +46,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from functools import reduce
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import numpy as np
 
@@ -52,7 +62,7 @@ from quant_lab.backtest.instruments import (
 from quant_lab.errors import QuantLabError
 
 __all__ = ["CLOSE_DUST_REL", "IDENTITY_TOL", "CashTerms", "IntervalRecord", "Ledger", "PortfolioState",
-           "TradeBooking"]  # fmt: skip
+           "Repricing", "TradeBooking"]  # fmt: skip
 
 # |cash + sum V - P&L tally| <= IDENTITY_TOL max(1, |tally|, |cash| + sum |V|) [OURS: 1e-10 as the journal's
 # recompute; the gross book in the scale keeps it relative when a large long-short book's equity nears zero]
@@ -61,7 +71,18 @@ IDENTITY_TOL = 1e-10
 # a full close is about 1e-16 relative]
 CLOSE_DUST_REL = 1e-12
 
-LEGS = ("interest", "financing", "borrow", "costs", "segment_deltas", "delisting", "reversals")
+LEGS = ("interest", "financing", "borrow", "costs", "segment_deltas", "delisting", "reversals", "repricing")
+
+
+class Repricing(NamedTuple):
+    """A fill re-priced at a corrected print: the entity, the fill session, the extra cash its value cost
+    (``d_value``), the extra cost (``d_cost``) and the extra traded value (``d_traded``, ``sum |tau|`` scaled)."""
+
+    entity: str
+    session: date
+    d_value: float
+    d_cost: float
+    d_traded: float
 
 
 @dataclass(frozen=True)
@@ -103,6 +124,7 @@ class IntervalRecord:
         self.cash_legs: dict[str, float] = dict.fromkeys(LEGS, 0.0)
         self.trades: list = []  # the TradeRecords of the interval (filled by the engine)
         self.cancelled: list[tuple[str, str, datetime]] = []  # (entity, reason, at), filled by the engine
+        self.repriced: list[Repricing] = []  # the fills re-priced in the interval, in booking order
         self._names = names if names is not None else []
         self._ops: list[tuple] = []
         self._end: np.ndarray | None = None
@@ -173,6 +195,7 @@ class IntervalRecord:
         out.cash_legs = dict(self.cash_legs)
         out.trades = list(self.trades)
         out.cancelled = list(self.cancelled)
+        out.repriced = list(self.repriced)
         out._ops, out._end = self._ops, self._end
         return out
 
@@ -209,7 +232,8 @@ class Ledger:
         self._levels = np.full((64, 16), np.nan)  # true levels at booked sessions
         self._v_after = np.full((64, 16), np.nan)  # V_after(a) at segment starts where it was non-zero
         self._closes: dict[str, list[date]] = defaultdict(list)
-        self._trades_at: dict[str, set[date]] = defaultdict(set)
+        # per entity and fill session: (tau, sum |tau|, cost_bp), scaled by every correction of that print
+        self._fills: dict[str, dict[date, list[float]]] = defaultdict(dict)
         self._provisional: dict[str, tuple[float, float]] = {}
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
@@ -385,7 +409,9 @@ class Ledger:
             self._on_correction(ev)
         elif isinstance(ev, SegmentDelta):
             self._on_segment_delta(ev)
-        elif isinstance(ev, LatePrint | OlderCorrection):
+        elif isinstance(ev, OlderCorrection):
+            self._on_older_correction(ev)
+        elif isinstance(ev, LatePrint):
             pass  # counted by the tracker; nothing to book
         elif isinstance(ev, MarkBatch):
             self.apply_marks(ev)
@@ -493,15 +519,66 @@ class Ledger:
             self._L[i] *= ev.ratio
             self._set_level(i, ev.session)
             return
-        pnl = float(self._into[i]) * (ev.ratio - 1.0)
-        if ev.session in self._trades_at[e]:
-            self.counters["fills_on_corrected_prices"] += 1
-        self._V[i] += pnl
-        self._L[i] *= ev.ratio
+        r = ev.ratio
+        new = start * r
+        d, dc = self._reprice(e, ev.session, r)
+        if d is None:  # no fill at the mark: the value held into it is the value
+            new = start + float(self._into[i]) * (r - 1.0)
+            d = dc = 0.0
+        self._V[i] = new
+        self._L[i] *= r
         self._set_level(i, ev.session)
-        self._into[i] = float(self._into[i]) * ev.ratio
-        self._op("c", i, start, pnl)
-        self._pnl(pnl, ev.session)
+        self._into[i] = float(self._into[i]) * r
+        self._op("c", i, start, new - start)
+        self._pnl(new - start - d - dc, ev.session)
+
+    def _reprice(self, e: str, s: date, ratio: float) -> tuple[float | None, float]:
+        """Re-price the fills of ``e`` at ``s`` by ``ratio``: book ``cash -= d + dc`` in the ``repricing`` leg,
+        record it in the interval and scale the stored fill. ``(None, 0)`` without a fill there (no entry)."""
+        f = self._fills.get(e, {}).get(s)
+        if f is None:
+            return None, 0.0
+        tau, abs_tau, cost_bp = f
+        d = tau * (ratio - 1.0)
+        dt = abs_tau * (abs(ratio) - 1.0)
+        dc = dt * cost_bp / 1e4
+        f[0], f[1] = tau * ratio, abs_tau * abs(ratio)
+        self.cash -= d + dc
+        self._leg("repricing", -(d + dc))
+        self._interval.repriced.append(Repricing(e, s, d, dc, dt))
+        self.counters["fills_repriced"] += 1
+        return d, dc
+
+    def _on_older_correction(self, ev: OlderCorrection) -> None:
+        e, s, to, r = ev.entity, ev.session, ev.carried_to, ev.ratio
+        i = self._code.get(e)
+        row = self._row_of.get(s)
+        if r is None or to is None or i is None or row is None or r == 1.0:
+            return
+        va = float(self._v_after[row, i])
+        va = 0.0 if np.isnan(va) else va  # flat after s (or never held)
+        f = self._fills.get(e, {}).get(s)
+        held = va - (f[0] if f is not None else 0.0)  # V_into(s): the value after s less its fills
+        d, dc = self._reprice(e, s, r)
+        if d is not None:
+            self._tally -= d + dc
+            self.attribution[to] -= d
+            self.attribution[s] -= dc
+        x = held * (r - 1.0)
+        if x:
+            self.attribution[s] += x
+            self.attribution[to] -= x
+        self._levels[row, i] *= r
+        if va:
+            self._v_after[row, i] = va * r
+
+    def value_after(self, e: str, s: date) -> float:
+        """The booked value of ``e`` after its fills at ``s`` (``V_after(s)``), 0 where none is booked."""
+        i, row = self._code.get(e), self._row_of.get(s)
+        if i is None or row is None:
+            return 0.0
+        v = float(self._v_after[row, i])
+        return 0.0 if np.isnan(v) else v
 
     def _on_segment_delta(self, ev: SegmentDelta) -> None:
         e = ev.entity
@@ -552,7 +629,7 @@ class Ledger:
         self.cash -= tau + cost
         self._V[i] = before + tau
         after = float(self._V[i])
-        self._trades_at[e].add(session)
+        self._add_fill(e, session, tau, cost_bp or 0.0)
         if before != 0.0 and (after == 0.0 or (before > 0) != (after > 0)):
             self._closes[e].append(session)
         self._op("t", i, before, tau)
@@ -578,8 +655,15 @@ class Ledger:
         self.cash = reduce(operator.sub, (tau + cost).tolist(), self.cash)
         self._V[codes] = after
         closed = (before != 0.0) & ((after == 0.0) | ((before > 0) != (after > 0)))
-        for e, s, c in zip(entities, sessions, closed.tolist(), strict=True):
-            self._trades_at[e].add(s)
+        for e, s, c, x, bp in zip(
+            entities,
+            sessions,
+            closed.tolist(),
+            tau.tolist(),
+            np.asarray(cost_bp, dtype=float).tolist(),
+            strict=True,
+        ):
+            self._add_fill(e, s, x, bp)
             if c:
                 self._closes[e].append(s)
         self._interval._ops.append(("T", codes, before, tau))
@@ -591,6 +675,14 @@ class Ledger:
         for x, s in zip(neg, sessions, strict=True):
             att[s] += x
         return tau, cost
+
+    def _add_fill(self, e: str, s: date, tau: float, cost_bp: float) -> None:
+        f = self._fills[e].get(s)
+        if f is None:
+            self._fills[e][s] = [tau, abs(tau), cost_bp]
+        else:
+            f[0] += tau
+            f[1] += abs(tau)
 
     def accrue(self, session: date, at: datetime, days: int, rate: float | None) -> None:
         if days <= 0:

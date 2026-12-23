@@ -367,6 +367,13 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **Corrected fills re-priced.** A fill at a print corrected later (the same evening or after the next print) is
+  re-priced at constant units: cash pays the value and cost differences in a new `repricing` leg at the fill
+  session, the value held through a print corrected after the next one is attributed back to that session, and
+  the counter and disclosure `fills_repriced` replace the counter `fills_on_corrected_prices`. The journal lines
+  gain `repriced` (omitted when empty), read by the cash recompute, `nulls.gross_returns` and
+  `costs.session_cost_terms`; the check with data gains `repricing_rederived`. `OlderCorrection` gains `ratio` and
+  `carried_to`.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -409,6 +416,9 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
+  the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
+  check unchanged (the missing leg reads as 0).
 
 ## 0.1.0 (unreleased)
 

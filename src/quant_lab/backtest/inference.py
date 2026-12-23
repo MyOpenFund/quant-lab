@@ -8,8 +8,8 @@ at gross 1; no hypothesis and no look-ahead test. Period, sources, schedule, cas
 delisting policy are the sheet's own. The benchmark run's ``result_inputs["sheet"]`` is the sheet it ran.
 
 ``benchmark_run(sheet, catalog)`` runs it through the engine, so the benchmark is booked as the strategy is:
-first release (a late print or a correction is booked when it becomes known, never back-filled), the sheet's
-cash, the same fills. It refuses:
+first release (a late print is booked when it becomes known, never back-filled; a correction is attributed to the
+session it corrects, as the strategy's), the sheet's cash, the same fills. It refuses:
 
 - ``[benchmark_absent]``: no price row of the benchmark entity visible at ``period.as_of`` (or its class
   excludes it);

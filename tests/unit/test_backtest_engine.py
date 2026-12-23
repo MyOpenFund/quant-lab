@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import numpy as np
 import pytest
 
-from backtest_world import World, close_at
+from backtest_world import World, badprint_world, close_at
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.models import ModelInfo, Prediction, model
 from quant_lab.backtest.portfolio import Target
@@ -709,3 +709,87 @@ def test_never_priced_lists_the_first_names_only():
     msg = {x.code: x for x in res.disclosures}["never_priced"].message
     assert f"{len(ghosts)} name(s) never priced" in msg and ", ...)" in msg
     assert all(g in msg for g in ghosts[:NEVER_PRICED_SHOWN]) and ghosts[-1] not in msg
+
+
+# --- a fill re-priced when its print is corrected ------------------------------------------------------------
+
+
+def _repriced(res):
+    return [x for rec in res.intervals for x in rec.repriced]
+
+
+def _units_after(res, w, e="A"):
+    """The units held at the end: the last interval's value over the true synthetic level (1 at the first
+    mark, the true price ratio since: no actions)."""
+    end = res.intervals[-1].positions[e]["end"]
+    days = sorted(w.true)
+    return end / (w.true[days[-1]] / w.true[days[0]])
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_no_phantom_pnl_and_per_session_attribution(when):
+    """Half the equity bought at a print ten times too low: 7beb545 booked +45 % of equity when the correction
+    came after the next print (and left the fill at the bad price the same evening). Re-priced at constant
+    units, every session's attribution is the truth's."""
+    bad_w, truth_w = badprint_world(when), badprint_world(None)
+    bad, truth = bad_w.run(), truth_w.run()
+    np.testing.assert_allclose(bad.equity["attribution"], truth.equity["attribution"], rtol=1e-12)
+    np.testing.assert_allclose(bad.equity["attribution_return"], truth.equity["attribution_return"], rtol=1e-10,
+                               atol=1e-14)  # fmt: skip
+    np.testing.assert_allclose(bad.equity["booking"].iloc[-1], truth.equity["booking"].iloc[-1], rtol=1e-12)
+    assert bad.counters["fills_repriced"] == 1 and "fills_on_corrected_prices" not in bad.counters
+    assert "fills_repriced" in codes(bad.disclosures) and "fills_repriced" not in codes(truth.disclosures)
+    assert truth.counters.get("fills_repriced", 0) == 0
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_held_name_through_a_corrected_print(when):
+    """A name held into the bad session and not traded there: the attribution of the value held through it is
+    the truth's on every session (after the next print, the move goes back from the next session to the bad
+    one: no false minus and plus day)."""
+    kw = {"held_before": True, "trade": False}
+    bad, truth = badprint_world(when, **kw).run(), badprint_world(None, **kw).run()
+    np.testing.assert_allclose(bad.equity["attribution"], truth.equity["attribution"], rtol=1e-12)
+    np.testing.assert_allclose(bad.equity["attribution_return"], truth.equity["attribution_return"], rtol=1e-10,
+                               atol=1e-14)  # fmt: skip
+    assert bad.counters.get("fills_repriced", 0) == 0 and not _repriced(bad)
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_units_stay_the_ordered_units(when):
+    w = badprint_world(when)
+    r = w.run()
+    ordered = sum(t.units for rec in r.intervals for t in rec.trades)
+    assert _units_after(r, w) == pytest.approx(ordered, rel=1e-12)
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_cost_difference_is_in_repricing_at_the_fill_session(when):
+    bad, truth = badprint_world(when).run(), badprint_world(None).run()
+    leg = sum(rec.cash_legs["costs"] for rec in bad.intervals)
+    truth_leg = sum(rec.cash_legs["costs"] for rec in truth.intervals)
+    (rec,) = _repriced(bad)
+    assert rec.session == date(2024, 1, 3) and rec.entity == "A"
+    assert leg == pytest.approx(truth_leg / 10, rel=1e-12)
+    assert leg - rec.d_cost == pytest.approx(truth_leg, rel=1e-12)
+    rep = sum(r.cash_legs["repricing"] for r in bad.intervals)
+    assert rep == pytest.approx(-(rec.d_value + rec.d_cost), rel=1e-12)
+    assert rec.d_value == pytest.approx(9 * bad.intervals[0].trades[0].value, rel=1e-12)
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_two_corrections_compound(when):
+    bad = badprint_world(when, fixes=(2.0, 5.0)).run()
+    truth = badprint_world(None).run()
+    np.testing.assert_allclose(bad.equity["attribution"], truth.equity["attribution"], rtol=1e-12)
+    a, b = _repriced(bad)
+    tau = bad.intervals[0].trades[0].value
+    assert a.d_value == pytest.approx(tau, rel=1e-12) and b.d_value == pytest.approx(2 * tau * 4, rel=1e-12)
+    assert bad.counters["fills_repriced"] == 2
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_return_class_is_not_repriced(when):
+    r = badprint_world(when, kind="return").run()
+    assert r.counters.get("fills_repriced", 0) == 0 and not _repriced(r)
+    assert sum(rec.cash_legs["repricing"] for rec in r.intervals) == 0.0

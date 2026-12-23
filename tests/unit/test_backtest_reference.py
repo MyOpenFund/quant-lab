@@ -974,3 +974,40 @@ def test_a_root_instant_outside_the_run_is_a_bad_run_dir(rich, tmp_path, root):
     (run / "result.json").write_text(json.dumps(r))
     with pytest.raises(QuantLabError, match="bad_run_dir"):
         check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+
+
+# --- a re-priced fill, checked with the data -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fixes", [(10.0,), (2.0, 5.0)])
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_repricing_rederived_with_data(tmp_path, when, fixes):
+    from backtest_world import badprint_world
+
+    w = badprint_world(when, fixes=fixes)
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    res = run_sheet(path)
+    assert sum(len(x.repriced) for x in res.journal) == len(fixes)
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok and "repricing_rederived" in c.checks, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+@pytest.mark.parametrize("field", ["d_value", "d_cost"])
+def test_a_forged_repricing_is_caught_with_data(tmp_path, field):
+    """Both the record and the leg forged alike: the check without data passes, the re-derivation does not."""
+    from backtest_world import badprint_world
+
+    w = badprint_world("after_next_print")
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    res = run_sheet(path)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    x = lines[0]
+    setattr(x.repriced[0], field, getattr(x.repriced[0], field) + 1e-3)
+    legs = dict(x.cash.legs)
+    legs["repricing"] -= 1e-3
+    x.cash.legs = legs
+    x.cash.end -= 1e-3
+    x.equity_end -= 1e-3
+    c = check_journal(write_run_dir(tmp_path / "run", res, path, lines=rehash(lines)), sheet_path=path,
+                      with_data=True)  # fmt: skip
+    assert c.checks["cash_recomputes"].ok and not c.checks["repricing_rederived"].ok

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -421,4 +421,88 @@ def index_book_world(
         w.level("SPX", d, float(lv[i]))
     w.selection_per_session = selection_annual / 252
     w.market = m
+    return w
+
+
+class BadPrintWorld(World):
+    """``badprint_world``'s world: ``sheet_kw`` (the sheet's blocks), ``true`` (the true prices by session),
+    ``fill_session`` and ``bad_session``, ``run()`` (one run, not recorded in a ledger)."""
+
+    def __init__(self, entities, start, end, sheet_kw):
+        super().__init__(entities, start=start, end=end)
+        self.sheet_kw = sheet_kw
+        self.true: dict[date, float] = {}
+
+    def strategy_sheet(self, **over):
+        return self.sheet(**{**self.sheet_kw, **over})
+
+    def run(self, **options):
+        from quant_lab.backtest.engine import RunOptions, run_backtest
+
+        return run_backtest(
+            self.strategy_sheet(), self.catalog(), options=RunOptions(**{"ledger": False, **options})
+        )
+
+
+def badprint_world(
+    when: str | None,
+    *,
+    held_before: bool = False,
+    trade: bool = True,
+    fixes: tuple[float, ...] = (10.0,),
+    cost_bp: float = 10.0,
+    kind: str = "price",
+) -> BadPrintWorld:
+    """One name ``A`` on a +1 % a session path, bought at half the equity by one decision (Tuesday 2024-01-02, the
+    ``constant`` model, ``gross`` 0.5), filled at the Wednesday close; ``cost_bp`` on every trade. The print of the
+    bad session (the fill session with ``trade``, the next session with ``held_before`` and not ``trade``: a name
+    held into it, not traded there) is published at the true price divided by the product of ``fixes``, then
+    corrected by each factor of ``fixes`` in turn: ``when`` ``"same_evening"`` (an hour apart, after the close,
+    before the next print), ``"after_next_print"`` (after the next session's close), ``None`` (the true price
+    from the start: the oracle). ``kind="return"``: a return class, the bad session's return printed as
+    ``(1 + r) / prod(fixes) - 1`` and corrected the same way."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    days = cal.sessions_in_range(date(2023, 12, 1), date(2024, 1, 8))
+    start, end = date(2024, 1, 2), date(2024, 1, 8)
+    fill = date(2024, 1, 3)
+    bad = fill if trade or not held_before else date(2024, 1, 4)
+    cls = {"kind": kind, "source": "mkt", "currency": "USD", "cost_bp": cost_bp}
+    cls.update({"close": "close"} if kind == "price" else {"returns": "returns"})
+    w = BadPrintWorld(("A",), start, end, {
+        "kinds": {"stock": cls},
+        "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
+        "portfolio": {"score": {}, "long_only": True, "gross": 0.5},
+        "schedule": {"weekly": "tue"},
+        "evaluation": {"lookahead_check": "off"},
+    })  # fmt: skip
+    w.fill_session, w.bad_session = fill, bad
+    p = 100.0
+    for i, d in enumerate(days):
+        if i:
+            p *= 1.01
+        w.true[d] = p
+        k = close_at(d)
+        if kind == "return":
+            r = 0.01 if i else 0.0
+            if when is None or d != bad:
+                w.ret("A", d, r)
+                continue
+            g = (1.0 + r) / float(np.prod(fixes))
+            w.ret("A", d, g - 1.0)
+        else:
+            if when is None or d != bad:
+                w.price("A", d, p)
+                continue
+            g = p / float(np.prod(fixes))
+            w.price("A", d, g)
+        base = k if when == "same_evening" else close_at(cal.next_session(d))
+        for j, f in enumerate(fixes):
+            g *= f
+            at = base + timedelta(hours=1 + j)
+            if kind == "return":
+                w.ret("A", d, g - 1.0, known=at, observed=k)
+            else:
+                w.price("A", d, g, known=at, observed=k)
     return w

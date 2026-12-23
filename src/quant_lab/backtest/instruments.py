@@ -23,7 +23,9 @@ order. Each entity has a **mark**: the last session whose price is booked.
   scaled; index: ``level(s')/level(m)``; return: ``1 + r(s')``);
 - a new value for the mark's own session gives ``MarkCorrection(ratio = new/old)``;
 - a first print for an older session gives ``LatePrint`` (counted, never booked); a revision of an older
-  session gives ``OlderCorrection`` (counted, no entry: the next growth already uses the corrected chain);
+  session gives ``OlderCorrection`` (counted; the next growth already uses the corrected chain, so the ledger
+  only re-prices a fill at that session and moves the held value's attribution back to it, see
+  ``accounting``);
 - an action first known (or revised) after its ex-date was booked gives ``SegmentDelta`` on the booked
   segment holding it: ``R_new - R_booked`` recomputed now (causes ``late_action`` / ``action_revision``);
 - a return row for a session below the mark gives ``SegmentDelta`` with ``delta = r`` (``late_return``) or
@@ -112,9 +114,15 @@ class LatePrint:
 
 @dataclass(frozen=True)
 class OlderCorrection:
+    """A revision of a session older than the mark. ``ratio`` is ``new / old``; ``carried_to`` is the end of the
+    booked segment that starts at ``session`` (where the held-through value telescoped). Both are ``None`` when
+    nothing booked can be re-priced: a return class, or a session that never was a mark."""
+
     entity: str
     known_at: datetime
     session: date
+    ratio: float | None = None
+    carried_to: date | None = None
 
 
 DataEvent = FirstMark | NewMark | MarkCorrection | SegmentDelta | LatePrint | OlderCorrection
@@ -515,7 +523,8 @@ class MarkTracker:
             if old == v:
                 return []
             self.counts["older_corrections"] += 1
-            return [OlderCorrection(e, k, s)]
+            carried = next((seg[1] for seg in st.segments if seg[0] == s), None)
+            return [OlderCorrection(e, k, s, v / old if carried is not None else None, carried)]
         st.prices[s] = v
         m = st.mark
         g = self._growth(st, m, s)
