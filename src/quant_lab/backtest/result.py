@@ -34,11 +34,14 @@ and the plain box answers "indication, not a test". Fields:
 - ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
   when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
 - the evaluation blocks (``BacktestResult.evaluation``, ``evaluate.Evaluation``): ``hypothesis``, ``registered``,
-  ``risk``, ``search`` (counts, trials, correction, corrected p, DSR, ``first_entry_at``, ``ledger_check.ok``,
-  ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports without their timings), ``mde`` and
-  ``decision`` (the rule's components, ``verdict`` None); ``None`` blocks for a cut run (``evaluation_not_run``);
+  ``risk``, ``search`` (counts, trials, correction, the plain leg's corrected p, ``corrected_p_leg``, DSR,
+  ``first_entry_at``, ``ledger_check.ok``, ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports
+  without their timings), ``mde``, ``decision`` (the rule's components, ``analytic_leg``, ``verdict`` None),
+  ``exposure`` and ``net_leg`` (``Evaluation.exposure``, ``Evaluation.net_leg``); ``None`` blocks for a cut run
+  (``evaluation_not_run``);
 - ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
-  number a field of the result) and what the run does not show.
+  number a field of the result; the net leg's line when it judges the analytic leg) and what the run does not
+  show.
 """
 
 from __future__ import annotations
@@ -242,6 +245,8 @@ class StrategyResult(_M):
     mde: dict[str, dict[str, Any]]
     decision: dict[str, Any] | None
     plain: PlainBox
+    exposure: dict[str, Any] | None = None
+    net_leg: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -611,12 +616,15 @@ def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
     h = sheet.hypothesis
     out: dict[str, Any] = {"hypothesis": None if h is None else h.model_dump(mode="json")}
     if ev is None:
-        out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None)
+        out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None,
+                   exposure=None, net_leg=None)  # fmt: skip
         return out
+    nl = getattr(ev, "net_leg", None)
     out.update(
         registered=ev.registered.to_dict(), risk=ev.risk, search=ev.search.to_dict(),
         baselines=[b.to_dict() for b in ev.baselines], nulls=ev.nulls.to_dict(timings=False), mde=ev.mde,
-        decision=ev.decision,
+        decision=ev.decision, exposure=getattr(ev, "exposure", None) or None,
+        net_leg=None if nl is None else nl.to_dict(),
     )  # fmt: skip
     return out
 
@@ -650,7 +658,12 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) on {q} could not "
                     f"have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
-    if s.correction == "dsr":
+    nl = getattr(ev, "net_leg", None)
+    if nl is not None and nl.judged is not None:  # the analytic leg is the net leg: not the plain DSR or p
+        trials = "trial" if nl.n_trials == 1 else "trials"
+        first = (f"net leg vs {nl.against.replace('_', ' ')} at {_num(nl.exposure)}x: t {_num(nl.judged.t)}, "
+                 f"Sidak p {_num(nl.corrected_p)} over {nl.n_trials} {trials}")  # fmt: skip
+    elif s.correction == "dsr":
         first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
         first = f"Sidak-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"

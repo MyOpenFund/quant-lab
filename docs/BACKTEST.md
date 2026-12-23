@@ -25,7 +25,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `"16:00"`, `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) |
 
 `random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
 or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
@@ -1079,12 +1079,15 @@ The order is fixed:
    ledger).
 3. **Baselines**: those `evaluation.baselines` declares, in order, then the benchmark when the sheet names one.
    `equal_weight` is the sheet with the `constant` model of value sign(ν) and `{score: {}, long_only: ν > 0, gross:
-   |ν|, net: ν}`, ν the net exposure of `evaluation.equal_weight.exposure`: `realised_mean` (the default, the run's
+   |ν|, net: ν}`, ν the net exposure of `evaluation.equal_weight.exposure`: `target_mean` (the default [OURS]:
+   the run's mean target net exposure, `evaluate.target_exposure`: the targets' net weights, each weighted by the
+   sessions it is held, a decision without a target (holdings kept: too small a universe) carrying the previous
+   one, 0 before the first; a constant 2x book reads 2 exactly), `realised_mean` (the run's
    realised net exposure, measured by `evaluation.equal_weight.realised` over the live sessions (booking equity
    above 0) up to the bankruptcy session in either `on_bankrupt` mode: `equity_weighted` (the default [OURS]: the
    sum of net exposure over the sum of booking equity) or `mean_of_ratios` (the mean of the per-session ratios, the
    result's `metrics.net_exposure`; a session after the equity collapses can read 35 for a 2.4x book and pull the
-   mean to 2.9); clamped to ±`EW_EXPOSURE_MAX`, disclosed `exposure_clamped`), `declared` (the constructor's net: `portfolio.net`, else the gross for a rule without a
+   mean to 2.9)), both clamped to ±`EW_EXPOSURE_MAX` when used (disclosed `exposure_clamped`), `declared` (the constructor's net: `portfolio.net`, else the gross for a rule without a
    short leg, else 0) or a number within ±`EW_EXPOSURE_MAX` (10). A negative ν is a short-only equal-weight book.
    Below `evaluation.equal_weight.cash_below` (0.05 [OURS]: a dollar-neutral book realises a few percent of drift
    between decisions) in absolute value, the baseline is held at cash with no sheet built (`evaluate.cash_metrics`:
@@ -1093,12 +1096,15 @@ The order is fixed:
    books it). The threshold is a cliff: a ν just above `cash_below` builds a book, one just below holds cash.
    A built baseline is measured on the strategy's sessions (metrics and registered quantity cut at the strategy's
    bankruptcy session under `on_bankrupt: stop`); one that goes bankrupt itself says so in its `note` and
-   `bankrupt` (its date), disclosed `baseline_bankrupt`. At the realised ν it is ex-post exposure-matched, not an
-   investable benchmark (its `note` says so). `Evaluation.exposure` (`evaluate.exposure_of`) holds `realised`,
-   `realised_method`, `realised_raw` (before the clamp), `clamped`, `declared`, `sd_decision` (the standard
-   deviation of the targets' net weights, each weighted by the sessions it is held, a decision without a target
-   counting as 0, over the decisions before the bankruptcy close), `source` (`realised`, `declared` or `number`)
-   and `equal_weight` (the ν used); the baseline's `exposure` repeats ν;
+   `bankrupt` (its date), disclosed `baseline_bankrupt`. At the target mean or the realised ν it is ex-post
+   exposure-matched, not an investable benchmark (its `note` says so). `Evaluation.exposure`
+   (`evaluate.exposure_of`) holds `target_mean`, `realised` (a diagnostic beside it), `realised_method`,
+   `realised_raw`, `declared`, `sd_decision` (the standard deviation of the targets' net weights, holding-time
+   weighted as the mean, over the decisions before the bankruptcy close), `source` (`target_mean`, `realised`,
+   `declared` or `number`), `equal_weight` (the ν used), `unclamped` and `clamped`; the baseline's `exposure`
+   repeats ν. A gap above `evaluation.equal_weight.target_gap` (0.05 [OURS]) between the target mean and the
+   realised exposure is disclosed (`exposure_target_realised_gap`): orders left unfilled or decisions skipped make
+   the target mean overstate the exposure held;
    `encoder_free` replaces the model's `measure` and `measure_params`. Both keep the booking blocks, so they rerun
    through the real run's `PreparedRun` as internal runs, and the sheet's registered quantity is measured on them.
    `benchmark` is the benchmark run, measured by its own excess return (its alpha and active return on itself are
@@ -1122,21 +1128,30 @@ The order is fixed:
    (`REFERENCE_EXPOSURE`: 0 for `excess_return`, 1 for `active_return`) earns the market on that gap, so its plain
    analytic leg measures a beta. ν is the mean target net exposure (`evaluation.net_leg.match: target_mean`, the
    default [OURS]; `realised` reads `evaluation.equal_weight.realised` and leaves the market's drift between
-   decisions in the judged series), never `evaluation.equal_weight.exposure`: the display setting does not move the
-   test. Beyond the threshold the decision's analytic leg is the judged series ([INFERENCE.md](INFERENCE.md),
+   decisions in the judged series: not for timing books), never `evaluation.equal_weight.exposure`: the display
+   setting does not move the test (with both at their defaults the displayed baseline's run is the matched book,
+   reused). A book whose target exposure varies (a timing book) leaves (ν_s − ν̄)·m_s in the judged series, m the
+   market: the net leg then tests its timing. Beyond the threshold the decision's analytic leg is the judged series ([INFERENCE.md](INFERENCE.md),
    `judged_series`): against `equal_weight` (the default) the equal-weight book of the universe at ν, for the
    active return the benchmark scaled to ν, against `alpha` the registered alpha; `against: cash` keeps the plain
    leg, disclosed `net_leg_against_cash`, as does a matched book that would be held at cash
    (`net_leg_matched_at_cash`). The judged p is corrected by Šidák over the family's distinct variants
    (`search.trials.n`, `net_leg_sidak_full_n`): N_eff is measured on the raw series, which share the market. The
    decision then reads `analytic_leg: "net_leg"`, `correction: "sidak"` and `analytic_p_corrected` from the net
-   leg, and the registered quantity's minimum detectable effect is on the judged inference at the Šidák level
-   over those variants; `registered`, the search block and the ledger series are unchanged. A judged series with
+   leg, `dsr` null (the DSR is the plain leg's), and the registered quantity's minimum detectable effect is on the
+   judged inference at the Šidák level over those variants, a return per session over the matched book (none, with
+   reason `net_leg_identical_to_baseline`, for a book identical to it); `registered`, the search block (its
+   `corrected_p` is the plain leg's, `corrected_p_leg: "registered"`) and the ledger series are unchanged. A
+   reference (the matched book, the benchmark) that goes bankrupt, in either `on_bankrupt` mode, ends the judged
+   series strictly before its bankruptcy session; one that goes first degrades the decision
+   (`net_leg_reference_bankrupt` in `degraded_reasons`, not attainable). A judged series with
    too few observations is `too_few_observations`. The threshold is the required margin over the matched book.
    `net_leg_exposure_matched` names the exposure, the gap and the reference. Within the threshold (a
-   market-neutral book), `against: cash`, `judged` none, `analytic_leg: "registered"`; `alpha` and `signal_link`
-   are `not_applicable`. The matched book is one more internal run through the real run's `PreparedRun`, booked
-   whenever its exposure is at or above `cash_below` (the comparisons read it too).
+   market-neutral book), `against: cash` (`plain` for the active return), `judged` none, `analytic_leg:
+   "registered"`; `alpha` and `signal_link` are `not_applicable`. The matched book is an internal run through the
+   real run's `PreparedRun` (the displayed baseline's when held at the same exposure). The result carries the
+   `exposure` and `net_leg` blocks, and the plain box's confidence line reads "net leg vs <reference> at <ν>x: t
+   <t>, Sidak p <p> over <n> trials" when the net leg judges.
 6. **Comparisons side by side** (`evaluate.comparisons`, `Evaluation.comparisons`, in the order of
    `evaluate.COMPARISONS`): `cash` (the net excess return), `equal_weight` (the return over the net leg's matched
    equal-weight book at its exposure; the `cash` figures with a `note` when that book is held at cash),
@@ -1780,7 +1795,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics), revision 1 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
-| equal-weight exposure | `realised_mean`, `declared`, or a number within ±10 | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
+| equal-weight exposure | `target_mean` (default), `realised_mean`, `declared`, or a number within ±10; a target-realised gap above 0.05 disclosed (`evaluation.equal_weight.target_gap`) | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | equal-weight at cash | an absolute exposure below 0.05 | `evaluation.equal_weight.cash_below` | [OURS] |
 | net-leg correction | Šidák over the family's distinct variants (`trials.n`), not N_eff | `evaluate.net_leg` | the spec's correction rule |
 | net-leg exposure | the mean target net exposure (`target_mean`), or the realised one | `evaluation.net_leg.match` | [OURS] |
@@ -1798,6 +1813,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series without variance: t 0, p 1, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |
+| reference bankrupt in the net leg | the judged series ends strictly before the reference's bankruptcy session, in either mode; a reference bankrupt first degrades the decision (`net_leg_reference_bankrupt`) | `evaluate.judged_series`, `evaluate.REFERENCE_BANKRUPT_REASON` | [OURS] |
 | time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |
 | common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
@@ -1845,7 +1861,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | N_eff of exploratory quantities | one N_eff, from the trials of the stored (excess-return) series, for every quantity of a run without a hypothesis | `evaluate.evaluate` | [OURS] |
 | ledger check in the result | the run's prefix only: chain and the prefix's series files | `evaluate._prefix_check` | [OURS] |
 | equal-weight book | `constant` model of value sign(ν), `score` rule, long only for ν > 0, gross abs(ν), net ν (short only below 0); at cash below `cash_below`, no sheet built | `evaluate.baseline_sheet`, `evaluate.run_baseline`, `evaluate.cash_metrics` | the realised exposure from the spec; the short-only book and the cash book [OURS] |
-| realised net exposure | `equity_weighted`: the sum of net exposure over the sum of booking equity over the live sessions (booking above 0), cut at the bankruptcy session in either mode; `mean_of_ratios` kept; clamped to ±10 (`exposure_clamped`); with the declared net and the holding-time weighted sd of the targets' net weights (a decision without a target 0) | `evaluation.equal_weight.realised`, `evaluate.exposure_of`, `evaluate.declared_exposure` | spec (the realised exposure); the equity weighting, the clamp and the weighting of the sd [OURS] |
+| realised net exposure | `equity_weighted`: the sum of net exposure over the sum of booking equity over the live sessions (booking above 0), cut at the bankruptcy session in either mode; `mean_of_ratios` kept; a diagnostic beside the target mean (the baseline's exposure only under `realised_mean`, clamped to ±10 then, as the target mean is, `exposure_clamped`); with the declared net and the holding-time weighted sd of the targets' net weights (a decision without a target carries the previous one) | `evaluation.equal_weight.realised`, `evaluate.exposure_of`, `evaluate.declared_exposure` | spec (the realised exposure); the equity weighting, the clamp and the weighting of the sd [OURS] |
 | baselines on the strategy's sessions | a built or benchmark baseline is measured up to the strategy's bankruptcy session under `stop`; a baseline bankrupt itself is noted and disclosed (`baseline_bankrupt`) | `evaluate.run_baseline` | [OURS] |
 | required baselines | `validate` warns the baselines `evaluate.required_baselines` asks for (row above) and the sheet does not declare, the benchmark aside | `validate._required_baselines` | baselines from the spec; the rule [OURS] |
 | confirmatory null draws | at least 200, null and random-text draws | `study.validate.MIN_CONFIRMATORY_NULL_DRAWS` | phase 1 |

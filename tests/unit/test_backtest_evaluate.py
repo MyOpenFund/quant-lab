@@ -709,20 +709,46 @@ def _equity_weighted(eq) -> float:
     return float(eq["net_exposure"][live].sum() / eq["booking"][live].sum())
 
 
-def test_realised_exposure_drives_the_baseline(world, cat):
+def test_target_mean_drives_the_baseline(world, cat):  # the default: the mean target net exposure
     sh = _timing(world)
     real = run_backtest(sh, cat)
     e = evaluate(sh, cat, real)
     b = _baseline(e, "equal_weight")
     x = e.exposure
-    assert (x["declared"], x["source"], x["realised_method"], x["clamped"]) == (0.0, "realised", "equity_weighted",
-                                                                                False)  # fmt: skip
-    assert x["realised"] == pytest.approx(_equity_weighted(real.equity), rel=1e-12)
-    assert 0.2 < x["realised"] < 0.3  # long half the book when the momentum is positive, short half otherwise
-    assert b.exposure == x["realised"] == x["equal_weight"] and b.sheet_hash is not None
+    assert (x["declared"], x["source"], x["realised_method"], x["clamped"]) == (0.0, "target_mean",
+                                                                                "equity_weighted", False)  # fmt: skip
+    assert x["target_mean"] == pytest.approx(evaluate_mod.target_exposure(real), rel=1e-12)
+    assert x["realised"] == pytest.approx(_equity_weighted(real.equity), rel=1e-12)  # a diagnostic beside it
+    assert (
+        0.2 < x["target_mean"] < 0.3
+    )  # long half the book when the momentum is positive, short half otherwise
+    assert b.exposure == x["target_mean"] == x["equal_weight"] and b.sheet_hash is not None
     assert b.metrics["net_exposure"] == pytest.approx(b.exposure, rel=0.05)
     assert "ex-post exposure-matched, not an investable benchmark" in b.note
     assert e.to_dict()["exposure"] == json.loads(json.dumps(x))
+
+
+def test_realised_mean_is_kept_as_an_option(world, cat):
+    sh = _timing(world, ew={"exposure": "realised_mean"})
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    b = _baseline(e, "equal_weight")
+    assert e.exposure["source"] == "realised" and b.exposure == e.exposure["realised"]
+    assert "ex-post exposure-matched, not an investable benchmark" in b.note
+
+
+def test_a_target_realised_gap_is_disclosed(monkeypatch, world, cat):
+    """Unfilled orders or skipped decisions part the target mean from the realised exposure."""
+    sh = _timing(world)
+    real = run_backtest(sh, cat)
+    t = evaluate_mod.target_exposure(real)
+    monkeypatch.setattr(evaluate_mod, "_realised", lambda eq, method: t + 0.1)
+    d = {c.code: c for c in evaluate(sh, cat, real).disclosures}["exposure_target_realised_gap"]
+    assert f"{t:.4g}" in d.message and f"{t + 0.1:.4g}" in d.message
+    wide = _timing(world, ew={"target_gap": 0.5})
+    assert "exposure_target_realised_gap" not in {
+        c.code for c in evaluate(wide, cat, run_backtest(wide, cat)).disclosures
+    }
 
 
 def test_mean_of_ratios_is_kept_as_an_option(world, cat):
@@ -756,7 +782,7 @@ def test_an_equity_collapse_does_not_inflate_the_realised_exposure():
 
 
 def test_a_huge_realised_exposure_is_clamped_and_disclosed(monkeypatch, world, cat):
-    sh = _timing(world)
+    sh = _timing(world, ew={"exposure": "realised_mean"})
     real = run_backtest(sh, cat)
     monkeypatch.setattr(evaluate_mod, "_realised", lambda eq, method: 12.5)
     x = evaluate_mod.exposure_of(sh, real)
@@ -764,11 +790,15 @@ def test_a_huge_realised_exposure_is_clamped_and_disclosed(monkeypatch, world, c
     e = evaluate(sh, cat, real)
     d = {c.code: c for c in e.disclosures}["exposure_clamped"]
     assert "12.5" in d.message and "10" in d.message
+    target = _timing(world)  # the realised exposure is a diagnostic here: nothing used is clamped
+    assert "exposure_clamped" not in {
+        c.code for c in evaluate(target, cat, run_backtest(target, cat)).disclosures
+    }
 
 
 def test_sd_decision_is_holding_time_weighted():
     """Two decisions a week apart then one alone: the sd weighs each target's net weight by the sessions it is
-    held, and a decision without a target counts as 0."""
+    held, and a decision without a target (holdings kept) carries the previous target's net weight."""
     from types import SimpleNamespace
 
     sess = [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9, 10, 11, 12)]
@@ -777,9 +807,23 @@ def test_sd_decision_is_holding_time_weighted():
                  SimpleNamespace(index=2, session=sess[8])]  # fmt: skip
     targets = {0: SimpleNamespace(weights={"A": 1.0}), 2: SimpleNamespace(weights={"A": 0.5, "B": -0.5})}
     sd = evaluate_mod._sd_decision(eq, decisions, targets, 3)
-    x, w = np.array([1.0, 0.0, 0.0]), np.array([6, 2, 1])  # held 6, 2 and 1 sessions
+    x, w = np.array([1.0, 1.0, 0.0]), np.array([6, 2, 1])  # held 6, 2 and 1 sessions; the second carries 1
     m = float((w * x).sum() / w.sum())
     assert sd == pytest.approx(math.sqrt(float((w * (x - m) ** 2).sum() / w.sum())), rel=1e-12)
+
+
+def test_a_skipped_decision_carries_the_previous_target():
+    """A 1x book that skips one decision in five (too small a universe: holdings kept) reads a mean target of 1,
+    not 0.8; before the first target the exposure is 0."""
+    from types import SimpleNamespace
+
+    sess = [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9, 10, 11, 12, 15)]
+    eq = pd.DataFrame({"session": sess, "booking": 1.0, "net_exposure": 0.0})
+    decisions = [SimpleNamespace(index=k, session=sess[2 * k]) for k in range(5)]
+    targets = {k: SimpleNamespace(weights={"A": 1.0}) for k in (0, 1, 2, 4)}
+    assert evaluate_mod._target_moments(eq, decisions, targets, 5) == (1.0, 0.0)
+    late = {k: SimpleNamespace(weights={"A": 1.0}) for k in (2, 3, 4)}  # no target before decision 2
+    assert evaluate_mod._target_moments(eq, decisions, late, 5)[0] == pytest.approx(0.6)
 
 
 def test_declared_zero_is_cash_without_a_sheet(monkeypatch, world, cat):
@@ -921,7 +965,8 @@ def test_coverage_below_one_and_a_singleton_class():
     for i, d in enumerate(days):
         w.level("SPX", d, 100.0 * (1.0003**i))
     sh = _sheet(w, names + ("SPX",), portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
-                evaluation={"baselines": ["equal_weight"], "equal_weight": {"cash_below": 0.0}})  # fmt: skip
+                evaluation={"baselines": ["equal_weight"],
+                            "equal_weight": {"cash_below": 0.0, "exposure": "realised_mean"}})  # fmt: skip
     cat = w.catalog()
     real = run_backtest(sh, cat)
     e = evaluate(sh, cat, real)

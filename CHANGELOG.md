@@ -341,7 +341,8 @@ written against the development tree:
 - **The net leg of long-biased books**: beyond `evaluation.net_leg.exposure_threshold` from the reference
   exposure, the decision's analytic leg judges the book against the equal-weight book at its exposure (or the
   scaled benchmark, or the registered alpha), corrected by Šidák over the family's variants
-  (`decision.analytic_leg`, `Evaluation.net_leg`); a long-only or levered book's `decision.analytic_p_corrected`
+  (`decision.analytic_leg`, `Evaluation.net_leg`, the result's `net_leg` and `exposure` blocks; `decision.dsr`
+  null then; a reference bankrupt first degrades it, `net_leg_reference_bankrupt`); a long-only or levered book's `decision.analytic_p_corrected`
   and the registered quantity's minimum detectable effect change.
 - `Evaluation.comparisons` reports beat cash, beat the matched equal-weight book, beat the benchmark and the Dimson
   alpha side by side (`evaluate.COMPARISONS`, uncorrected, against 0); the net leg and the comparison share one
@@ -361,7 +362,8 @@ written against the development tree:
   `ah_one_sided_oversized_near_unit_root` is now disclosed only for a score with `rho_c` at or above
   `inference.AH_PERSISTENT_RHO` (0.95), and its text gives the joint size with the time shift.
 - The equal-weight baseline is held at the strategy's realised net exposure by default
-  (`evaluation.equal_weight.exposure`: `realised_mean`, `declared` or a number), short only below 0 and at cash
+  (`evaluation.equal_weight.exposure`: `target_mean` by default, `realised_mean`, `declared` or a number; a
+  target-realised gap disclosed, `target_gap`), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and
   `equal_weight_levered` is gone. `BaselineResult` gains `exposure` and `bankrupt`; `Evaluation` gains
   `exposure`. Baselines are measured up to the strategy's bankruptcy session under `stop`.

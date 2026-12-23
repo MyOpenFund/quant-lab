@@ -138,17 +138,28 @@ def _bankrupt_first_world():
     return w, days
 
 
-def test_baseline_bankrupt_first_is_disclosed():
-    w, _ = _bankrupt_first_world()
-    s = w.sheet(schedule={"daily": True})
+@pytest.mark.parametrize("mode", ["stop", "continue"])
+def test_a_bankrupt_matched_book_cuts_the_series_before_it_and_degrades(mode):
+    """The matched book at 3x goes bankrupt on session 20 while the strategy lives: the judged series stops the
+    session before (its last value is not the strategy minus a -100 % session), in either on_bankrupt mode, and the
+    decision cannot answer (net_leg_reference_bankrupt)."""
+    w, days = _bankrupt_first_world()
+    s = w.sheet(schedule={"daily": True}, evaluation={"on_bankrupt": mode})
     real = w.real(s)
     assert real.bankruptcy is None
     m = ev.equal_weight_run(s, w.catalog(), real, 3.0)
-    assert m.bankruptcy is not None
+    bs = m.bankruptcy.session
+    assert bs == days[20] and m.bankruptcy.mode == mode
     js = ev.judged_series(s, real, against="equal_weight", exposure=3.0, ew_matched=m, benchmark=None)
     d = {x.code: x for x in js.disclosures}["net_leg_baseline_bankrupt"]
-    assert m.bankruptcy.session.isoformat() in d.message and js.cut_at == m.bankruptcy.session
-    assert js.dates[-1] <= m.bankruptcy.session
+    assert bs.isoformat() in d.message and js.cut_at == bs and js.reference_bankrupt == bs
+    assert js.dates[-1] < bs and len(js.values) == 20  # sessions 0 to 19 and np.all(np.abs(js.values) < 0.01)
+    from quant_lab.backtest import evaluate
+
+    e = evaluate(s, w.catalog(), real)
+    assert e.net_leg.reference_bankrupt == bs.isoformat()
+    assert "net_leg_reference_bankrupt" in e.decision["degraded_reasons"] and not e.decision["attainable"]
+    assert "net_leg_reference_bankrupt" not in e.decision["not_enough_data"]
 
 
 def test_scaled_benchmark_values():
@@ -242,6 +253,7 @@ def test_sidak_uses_the_full_variant_count():
     assert nl.corrected_p == pytest.approx(1 - (1 - nl.judged.p_one_sided) ** 3, rel=1e-12)
     msg = {x.code: x for x in e.disclosures}["net_leg_sidak_full_n"].message
     assert "3 variants" in msg
+    assert e.search.trials.n_eff < nl.n_trials  # the raw series share the market: N_eff would correct less
 
 
 def test_market_neutral_stays_against_cash():
@@ -309,3 +321,94 @@ def test_too_few_judged_observations_degrade_the_decision():
     d = ev._decision(reg, "sidak", 0.001, None, ev.NullsBlock(None, None), net_leg=nl)
     assert "too_few_observations" in d["not_enough_data"] and d["analytic_leg"] == "net_leg"
     assert d["analytic_p_corrected"] is None and not d["attainable"]
+
+
+# --- what the result shows -----------------------------------------------------------------------------------
+
+
+def test_the_result_shows_the_net_leg_not_the_plain_dsr():
+    w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30)
+    s = w.sheet()
+    real = w.real(s)
+    e = real.evaluation
+    assert e.search.correction == "dsr" and e.net_leg.judged is not None
+    assert e.decision["dsr"] is None and e.decision["correction"] == "sidak"
+    assert e.search.to_dict()["corrected_p_leg"] == "registered"
+    r = real.result
+    assert r.net_leg["against"] == "equal_weight" and r.exposure["target_mean"] == 2.0
+    assert r.plain.confidence.startswith("net leg vs equal weight at 2x: t 0, Sidak p 1 over 1 trial")
+    assert "DSR" not in r.plain.confidence and "PSR" not in r.plain.confidence
+
+
+def test_the_mde_of_a_book_identical_to_its_matched_book_is_none():
+    e = index_book_world(gross=2.0, years=2, drift_annual=0.08, n_names=30).evaluate()
+    m = e.mde["excess_return"]
+    assert m["value"] is None and m["reason"] == "net_leg_identical_to_baseline"
+
+
+# --- adversarial books ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "seed", [0, 2, 3]
+)  # fixed seeds (the judged t is N(0, 1) across seeds: sd 0.88 over 30)
+def test_another_composition_at_2x_passes_on_beta_and_fails_the_net_leg(seed):
+    """15 of 30 names with their own noise and no edge, held at 2x: the plain leg passes on the market, the net
+    leg against the 30-name book at 2x finds no edge."""
+    e = index_book_world(gross=2.0, years=5, drift_annual=0.08, n_names=30, n_long=15, idio_annual=0.10,
+                         vol_annual=0.03, seed=seed).evaluate()  # fmt: skip
+    assert e.registered.p_one_sided < 0.01
+    assert e.net_leg.against == "equal_weight" and e.net_leg.corrected_p > 0.05
+
+
+def test_an_edge_smaller_than_its_costs_fails_the_net_leg():
+    """+1 %/y on the held names, which rotate every week (about the whole long leg traded each week at 4 bp: about
+    2 %/y of costs); the 30-name matched book barely trades."""
+    e = index_book_world(gross=1.0, years=5, drift_annual=0.08, selection_annual=0.01, cost_bp=4.0, n_names=30,
+                         n_long=15, rotate=True).evaluate()  # fmt: skip
+    nl = e.net_leg
+    assert nl.against == "equal_weight" and nl.judged.estimate < 0 and nl.corrected_p > 0.5
+
+
+@pytest.mark.parametrize("seed", [0, 2, 3])  # fixed seeds (the judged t across 30 seeds: sd 1.00, mean -0.12)
+def test_a_timing_book_without_edge_is_not_significant(seed):
+    """The book holds the market or cash by a coin flip: its target exposure varies, the matched book sits at the
+    mean, and the judged series is (nu_s - mean) times the market, about Cov(nu, m): no edge."""
+    w = index_book_world(gross=1.0, years=5, drift_annual=0.08, n_names=10, timing=True, seed=seed)
+    e = w.evaluate()
+    nl = e.net_leg
+    assert 0.3 < nl.exposure < 0.7 and nl.against == "equal_weight"
+    assert nl.corrected_p > 0.05 and abs(nl.judged.t) < 2.0
+
+
+def test_signal_link_has_no_net_leg():
+    e = index_book_world(gross=1.0, years=2, drift_annual=0.08, n_names=30).evaluate(
+        hypothesis={"quantity": "signal_link", "direction": "greater"})  # fmt: skip
+    assert e.net_leg.against == "not_applicable" and e.decision["analytic_leg"] == "registered"
+
+
+def test_realised_match_with_another_threshold():
+    w = index_book_world(gross=1.0, years=2, drift_annual=0.08, n_names=30)
+    nl = w.evaluate(evaluation={"net_leg": {"match": "realised", "exposure_threshold": 0.5}}).net_leg
+    assert (nl.match, nl.threshold, nl.against) == ("realised", 0.5, "equal_weight")
+    assert nl.exposure != 1.0 and abs(nl.exposure - 1.0) < 0.01
+
+
+def test_an_active_return_book_within_the_threshold_keeps_the_plain_leg():
+    hyp = {"quantity": "active_return", "direction": "greater", "benchmark": SPX}
+    nl = index_book_world(gross=1.1, years=2, drift_annual=0.08, n_names=30).evaluate(hypothesis=hyp).net_leg
+    assert nl.against == "plain" and nl.judged is None
+
+
+def test_the_displayed_baseline_run_is_reused_for_the_matched_book(monkeypatch):
+    w = index_book_world(gross=2.0, years=2, drift_annual=0.08, n_names=30)
+    calls = []
+    orig = ev.run_backtest
+    monkeypatch.setattr(ev, "run_backtest", lambda *a, **k: calls.append(1) or orig(*a, **k))
+    s = w.sheet(evaluation={"baselines": ["equal_weight"]})
+    real = w.real(s)
+    calls.clear()
+    from quant_lab.backtest import evaluate
+
+    e = evaluate(s, w.catalog(), real)
+    assert e.net_leg.judged is not None and len(calls) == 1  # one equal-weight run, for both

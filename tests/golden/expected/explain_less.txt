@@ -66,7 +66,7 @@ No reporting benchmark.
 No look-ahead test (lookahead_check off; 3 cuts (default) when on).
 On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there).
 No ruin flag (ruin_level 0 (default)).
-The equal-weight baseline (default) is held at the realised mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05.
+The equal-weight baseline (default) is held at the target mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05; a gap above 0.05 between the mean target and the realised net exposure is disclosed.
 A long-biased book's net leg (default) is judged against equal weight when its net exposure is more than 0.2 from the reference, the matched book held at the mean target net exposure.
 The search ledger's correlations (default) need 252 common sessions or 60 common decisions.
 Every run is exploratory until pre-registration exists: no yes or no.
