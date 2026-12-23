@@ -28,19 +28,19 @@ and are not re-derived.
 ``check_journal(run_dir, sheet_path=, data_dir=, with_data=)`` checks a run directory (``journal.jsonl`` and
 what ``result.json`` binds); with the data it rebuilds the sheet's catalog and re-derives the schedule, every
 growth, fill, stale cancellation and delisting through the independent reference path
-(``quant_lab.backtest.reference``), every re-priced fill (``repricing_rederived``: ``d_value = tau (v_new -
-v_prev) / v_fill``, ``tau`` the value the journal's trades booked at that session, ``v_fill`` their price,
-``v_prev`` the print the correction replaced, and ``d_cost`` from the trades' cost rate on ``sum |tau|``), and
-checks every decision's observation clocks.
+(``quant_lab.backtest.reference``), every re-priced fill both ways (``repricing_rederived``: each revision of a
+traded print has its record, ``d_value = tau (ratio - 1)`` with the reference's level ratio, and each record such
+a revision), and checks every decision's observation clocks.
 """
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1015,6 +1015,7 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
             resume = next(iter(ref.marks_in(e, at, root)), None)
             if ref.kind(e) != "return":  # a correction of the stale mark scales the exit
                 m = ref.mark_at(e, at)
+                ratios = {k: q for k, _, _, q in ref.corrections(e, m)}  # the level ratio of each revision
                 last = None
                 for k, val in ref.versions(e, m):
                     if k <= at:
@@ -1023,10 +1024,11 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     if resume is not None and k > resume.known_at:
                         break
                     if lo < k <= hi and last is not None and val != last:
-                        amount = v_exit * (val / last - 1.0) * (1.0 + xr)
+                        q = ratios.get(k, val / last)
+                        amount = v_exit * (q - 1.0) * (1.0 + xr)
                         exit_leg += amount
                         terms.append(amount)
-                        v_exit *= val / last
+                        v_exit *= q
                     last = val
                 provisional[e][0] = v_exit
             if resume is not None and lo < resume.known_at <= hi:
@@ -1051,48 +1053,70 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
 
 
 def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: _Fails) -> None:
-    """``repricing_rederived``: each re-priced fill of line ``i`` against the print versions known in its interval
-    ``(t_i, t_{i+1}]`` (in ``known_at`` order, the line's records of one fill in the same order): ``d_value = tau
-    (v_new - v_prev) / v_fill`` and ``d_cost = sum|tau| (|v_new| - |v_prev|) / |v_fill| x cost rate`` (the trades'
-    booked cost over ``sum |tau|``), within ``VALUE_TOL`` relative; a record without its trades or its version
-    fails. Only the records present are checked: a correction booked without one (a delisted holding) is not
-    flagged."""
-    fills: dict[tuple[str, date], list] = {}  # (entity, session) -> [tau, sum |tau|, cost, price]
+    """``repricing_rederived``, both ways. Every revision of a traded print known after its fill (the reference's
+    ``corrections``, in ``known_at`` order) must have its record in the line whose interval ``(t_i, t_{i+1}]`` holds
+    its ``known_at`` (the root after the last line), with ``d_value = tau (ratio - 1)`` and ``d_cost = sum|tau|
+    (ratio - 1) x cost rate``, ``tau`` and ``sum |tau|`` the journal's trades at that session scaled by the earlier
+    revisions, ``ratio`` the level ratio and the cost rate the trades' booked cost over ``sum |tau|``, within
+    ``VALUE_TOL x max(1, |tau| (ratio + 1))``; and every record must be such a revision. A record at the session
+    after a revised one in the same line (a dividend ex around the revised session corrects the next mark too) is
+    not re-derived."""
+    fills: dict[
+        tuple[str, date], list
+    ] = {}  # (entity, session) -> [tau, sum |tau|, cost, first fill instant]
     for x in lines:
         for t in x.trades:
-            f = fills.setdefault((t.entity, t.session), [0.0, 0.0, 0.0, t.price])
+            f = fills.setdefault((t.entity, t.session), [0.0, 0.0, 0.0, t.fill_at])
             f[0] += t.value
             f[1] += abs(t.value)
             f[2] += t.cost
+            f[3] = min(f[3], t.fill_at)
+    starts = [x.t_d for x in lines]
+    want: dict[int, dict[tuple[str, date], list]] = {}
+    for (e, s), (tau, abs_tau, cost, at) in sorted(fills.items()):
+        rate = cost / abs_tau if abs_tau else 0.0
+        for k, _, _, ratio in ref.corrections(e, s):
+            if k <= at or k > root:
+                continue
+            i = bisect.bisect_left(starts, k) - 1  # the line whose interval (t_i, t_{i+1}] holds k
+            if i < 0:
+                continue
+            want.setdefault(i, {}).setdefault((e, s), []).append(
+                (tau * (ratio - 1.0), abs_tau * (ratio - 1.0) * rate, max(1.0, abs(tau) * (ratio + 1.0)))
+            )
+            tau, abs_tau = tau * ratio, abs_tau * ratio
     for i, x in enumerate(lines):
-        if not x.repriced:
-            continue
-        lo = x.t_d
-        hi = lines[i + 1].t_d if i + 1 < len(lines) else root
-        seen: dict[tuple[str, date], int] = {}
+        expected = want.get(i, {})
+        got: dict[tuple[str, date], list] = {}
         for r in x.repriced:
-            key = (r.entity, r.session)
-            f = fills.get(key)
-            if f is None:
-                fails.add(i, f"{r.entity!r} is re-priced at {r.session} without a trade there")
+            got.setdefault((r.entity, r.session), []).append(r)
+        revised = {(e, s) for e, s in expected}
+        for key in sorted(set(got) | set(expected)):
+            e, s = key
+            have, exp = got.get(key, []), expected.get(key, [])
+            if not exp and _follows_a_revision(ref, e, s, revised):
                 continue
-            vs = ref.versions(r.entity, r.session)
-            # the corrections known in the interval, each with the version it replaced (a repeat books nothing)
-            pairs = [(vs[j - 1][1], vs[j][1]) for j in range(1, len(vs))
-                     if lo < vs[j][0] <= hi and vs[j][1] != vs[j - 1][1]]  # fmt: skip
-            n = seen.get(key, 0)
-            seen[key] = n + 1
-            if n >= len(pairs):
-                fails.add(i, f"{r.entity!r} is re-priced at {r.session}, the data has no correction of that print "
-                             "in the line's interval")  # fmt: skip
+            if key not in fills:
+                fails.add(i, f"{e!r} is re-priced at {s} without a trade there")
                 continue
-            v_prev, v_new = pairs[n]
-            tau, abs_tau, cost, v_fill = f
-            d = tau * (v_new - v_prev) / v_fill
-            dc = (abs_tau * (abs(v_new) - abs(v_prev)) / abs(v_fill)) * (cost / abs_tau if abs_tau else 0.0)
-            for what, got, want in (("d_value", r.d_value, d), ("d_cost", r.d_cost, dc)):
-                if not (math.isfinite(got) and abs(got - want) <= VALUE_TOL * abs(want)):
-                    fails.add(i, f"{r.entity!r} at {r.session}: {what} {got!r}, the data give {want!r}")
+            if len(have) < len(exp):
+                fails.add(
+                    i,
+                    f"{e!r} at {s}: {len(exp) - len(have)} revision(s) of a traded print with no re-pricing",
+                )
+            elif len(have) > len(exp):
+                fails.add(i, f"{e!r} is re-priced at {s}, the data has no revision of that print in the line's "
+                             "interval")  # fmt: skip
+            for r, (d, dc, scale) in zip(have, exp, strict=False):
+                for what, v, w in (("d_value", r.d_value, d), ("d_cost", r.d_cost, dc)):
+                    if not (math.isfinite(v) and abs(v - w) <= VALUE_TOL * scale):
+                        fails.add(i, f"{e!r} at {s}: {what} {v!r}, the data give {w!r}")
+
+
+def _follows_a_revision(ref, e: str, s: date, revised: set) -> bool:
+    """True when the mark before ``s`` is a session revised in the same line."""
+    before = [m.session for m in ref.marks_in(e, datetime.min.replace(tzinfo=UTC), ref.root) if m.session < s]
+    return bool(before) and (e, before[-1]) in revised
 
 
 def _first_close(closes: Sequence[datetime], cursor: datetime, until: datetime, *, inclusive: bool):

@@ -174,22 +174,29 @@ became known into data events (within one instant, actions first, then prices in
 - a first price is a `FirstMark` (the entity gets its code then); a price for a newer session is a `NewMark`
   with the total-return growth from the mark (price: raw close with splits and dividends of the segment;
   index: level ratio; return: `1 + r`);
-- a new value for the mark's own session is a `MarkCorrection` (`ratio = new / old`): the position is
-  revalued (`V <- V ratio`);
+- a new value for the mark's own session is a `MarkCorrection`: the position is revalued (`V <- V ratio`),
+  `ratio` the level's, `R_new / R_old` of the segment ending at the mark (the price ratio `new / old` unless a
+  dividend is ex in it: the dividend does not scale with the print);
 - a first print for an older session is a `LatePrint` (counted, books nothing) and a revision of an older
   session an `OlderCorrection` (counted; the next growth already used the corrected chain, so the value held
   through it telescoped: its move is attributed back to the corrected session, from the session that carried
   it, with no cash);
 - a fill at a corrected print is **re-priced at constant units**, whether the correction comes the same evening
   or after the next print: its units stay the ordered units, and cash pays the difference `d = tau (ratio - 1)`
-  plus the cost difference `dc = |tau| (|ratio| - 1) cost_bp / 1e4` (`tau` the signed value traded at that
+  plus the cost difference `dc = |tau| (ratio - 1) cost_bp / 1e4` (`tau` the signed value traded at that
   session, `|tau|` the sum of the trades' absolute values) in the `repricing` cash leg. The cost difference is
   P&L of the fill session; after the next print the value difference is P&L of the session that carried the
   phantom gain, which it cancels. Corrections compound; a full sale stays closed. Counted and disclosed as
-  `fills_repriced`. Not re-priced: a return class (a return correction is a late-entry delta on its segment,
-  and the synthetic level a fill uses is not a print) and a delisted holding (its exit value is scaled).
-  Interest on the cash difference is not back-accrued, and a correction of a segment holding a dividend is off
-  by a second-order term;
+  `fills_repriced`. A delisted holding's corrected stale mark scales its exit value (the change P&L of the
+  mark, its exit-return share P&L of the delisting session) and re-prices a fill there the same way. Not
+  re-priced: a return class (a return correction is a late-entry delta on its segment, and the synthetic level
+  a fill uses is not a print). Interest, financing and borrow on the cash difference between the fill and the
+  correction are not back-accrued, nor are the decisions in between resized (they saw the equity known then):
+  a re-pricing above 1 % of the equity (`accounting.REPRICING_LARGE_SHARE`) is disclosed `repricing_large`
+  (one session of a print ten times too high financed at 5.5 % is about 7 bp of equity). Through a dividend `D`
+  ex on the corrected session, a correction known once a print after the next one is booked leaves the level off by
+  `(1 + D / p_new) / (1 + D / p_old)` (first order in `D / p`; known before that later print, the next mark is
+  corrected too);
 - an action known (or revised) after its ex-date was booked, and a return row below the mark, are a
   `SegmentDelta`, booked to cash grown to the current mark (see [booking notes](#booking-notes)).
 
@@ -404,7 +411,7 @@ checks:
 | `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
 | `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it |
 | `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then, with no mark of the entity known between its last booked step and that close; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
-| `repricing_rederived` | each re-priced fill of a line matches a correction of its print known in the line's interval, in `known_at` order: `d_value = tau (v_new - v_prev) / v_fill` and `d_cost = sum |tau| (|v_new| - |v_prev|) / |v_fill|` times the trades' cost rate, within `1e-10` relative (`tau` the value the journal's trades booked at that session, `v_fill` their price, `v_prev` the print the correction replaced) |
+| `repricing_rederived` | both ways: every revision of a traded print known after its fill has its record in the line whose interval holds its `known_at`, and every record is such a revision, in `known_at` order: `d_value = tau (ratio - 1)` and `d_cost = sum |tau| (ratio - 1)` times the trades' cost rate, within `1e-10 * max(1, |tau| (ratio + 1))` (`tau` the value the journal's trades booked at that session scaled by the earlier revisions, `ratio` the reference's level ratio); a record at the mark right after a session revised in the same line (the dividend case) is not re-derived |
 | `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
 
 **The reference path** (`quant_lab.backtest.reference`) is a second, deliberately naive reading of the
@@ -1896,6 +1903,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | Amihud–Hurvich slope (one-entity `signal_link`) | t referred to N(0, 1); at least 20 pairs; ρ̂ᶜ outside (−1, 1) is "not enough data"; `se`: `ols` (default) or `ewc` | `stats.predictive.amihud_hurvich`, `AH_MIN_N` | AH 2004 eqs. (7), (10); the reference distribution, the minimum and ρ̂ᶜ ≤ −1 [OURS] |
 | check details shown | 5 failing lines, then a count | `journal.MAX_DETAILS` | [OURS] |
 | ledger identity | `|cash + sum V - tally| <= 1e-10 * max(1, |tally|, |cash| + sum |V|)` (the gross book, so a large long-short book near zero equity passes), at every close and decision | `accounting.IDENTITY_TOL` | [OURS] |
+| large re-pricing | a fill re-priced by more than 1 % of the equity then discloses `repricing_large` (decisions in between sized on the uncorrected equity, interest or financing on the phantom cash not undone) | `accounting.REPRICING_LARGE_SHARE` | [OURS] |
 | close through dust | a trade leaving `|V + tau| <= 1e-12 * max(|V|, |tau|)` closes the position exactly (scalar and batch paths) | `accounting.CLOSE_DUST_REL` | [OURS] |
 | rebalancing dust | orders below 1e-15 units are not placed | `engine.DUST_UNITS` | [OURS] |
 | max-weight cap noise | a name is over `max_weight` above `cap + 1e-15` | `portfolio.CAP_EPS` | [OURS] |

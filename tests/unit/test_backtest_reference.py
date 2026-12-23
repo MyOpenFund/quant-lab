@@ -1011,3 +1011,51 @@ def test_a_forged_repricing_is_caught_with_data(tmp_path, field):
     c = check_journal(write_run_dir(tmp_path / "run", res, path, lines=rehash(lines)), sheet_path=path,
                       with_data=True)  # fmt: skip
     assert c.checks["cash_recomputes"].ok and not c.checks["repricing_rederived"].ok
+
+
+def _bad_run(tmp_path, when="after_next_print", **kw):
+    from backtest_world import badprint_world
+
+    w = badprint_world(when, **kw)
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    return run_sheet(path), path
+
+
+def test_a_missing_repricing_is_caught_with_data(tmp_path):
+    """The record dropped, the leg zeroed and its amount put back into cash and equity (the +45 % of 7beb545):
+    the check without data passes, the re-derivation names the missing re-pricing."""
+    res, path = _bad_run(tmp_path)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    x = lines[0]
+    (r,) = x.repriced
+    paid = r.d_value + r.d_cost
+    x.repriced = []
+    legs = dict(x.cash.legs)
+    legs["repricing"] = 0.0
+    x.cash.legs = legs
+    x.cash.end += paid
+    x.equity_end += paid
+    c = check_journal(write_run_dir(tmp_path / "run", res, path, lines=rehash(lines)), sheet_path=path,
+                      with_data=True)  # fmt: skip
+    assert c.checks["cash_recomputes"].ok and not c.checks["repricing_rederived"].ok
+    assert "no re-pricing" in c.checks["repricing_rederived"].detail
+
+
+@pytest.mark.parametrize("fix", [1 + 1e-8, 1 + 1e-10, 1 + 1e-12])
+def test_a_tiny_correction_rederives(tmp_path, fix):
+    res, path = _bad_run(tmp_path, fixes=(fix,))
+    assert sum(len(x.repriced) for x in res.journal) == 1
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+@pytest.mark.parametrize("extra", [{"dividend": 0.02}, {"stop_after_bad": True, "known": None}])
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_a_repricing_with_a_dividend_or_a_delisting_rederives(tmp_path, when, extra):
+    if "known" in extra:  # corrected while delisted (stale at the close of January 8)
+        extra = {"stop_after_bad": True, "known": close_at(date(2024, 1, 9))}
+        when = "late"
+    res, path = _bad_run(tmp_path, when, **extra)
+    assert sum(len(x.repriced) for x in res.journal) == 1
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}

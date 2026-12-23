@@ -89,6 +89,8 @@ class _Entity:
     marks: list[_Mark] = field(default_factory=list)
     known: list[datetime] = field(default_factory=list)  # the marks' known_at, for bisect
     versions: dict[date, list[tuple[datetime, float]]] = field(default_factory=dict)  # price / level versions
+    # per session, each revision of a booked print: (known_at, old, new, level ratio)
+    corrections: dict[date, list[tuple[datetime, float, float, float]]] = field(default_factory=dict)
 
 
 class ReferencePath:
@@ -207,17 +209,23 @@ class ReferencePath:
         ex_dates: list[date] = []  # sorted ex-dates of every action known so far
         mark: date | None = None
         level = 1.0
+        booked: set[date] = set()  # the sessions booked as marks so far
         for k, _, d, role, v, o in ent.rows:
             if role in _ACTIONS:
                 if d not in actions["dividends"] and d not in actions["splits"]:
                     bisect.insort(ex_dates, d)
                 actions[role][d] = v
                 continue
+            old = values.get(d)
+            if ent.kind != "return" and old is not None and old != v and d in booked:
+                ent.corrections.setdefault(d, []).append((k, old, v, self._ratio(ent, d, old, v, values, actions,
+                                                                                 ex_dates)))  # fmt: skip
             values[d] = v
             if ent.kind != "return":
                 ent.versions.setdefault(d, []).append((k, v))
             if mark is None:
                 ent.marks.append(_Mark(d, k, o, None, v if ent.kind != "return" else 1.0))
+                booked.add(d)
                 mark = d
                 continue
             if d <= mark:
@@ -225,8 +233,25 @@ class ReferencePath:
             g = self._growth(ent, mark, d, values, actions, ex_dates)
             level *= g
             ent.marks.append(_Mark(d, k, o, g, v if ent.kind != "return" else level))
+            booked.add(d)
             mark = d
         ent.known = [m.known_at for m in ent.marks]
+
+    @classmethod
+    def _ratio(cls, ent: _Entity, d: date, old: float, new: float, values, actions, ex_dates) -> float:
+        """The level ratio of a revision of session ``d``'s print: the growth of the segment from the mark before
+        ``d`` to ``d`` with the new print over the one with the old (the price ratio at the first mark)."""
+        prev = [m.session for m in ent.marks if m.session < d]
+        if not prev:
+            return new / old
+        m = prev[-1]
+        was = dict(values)
+        was[d] = old
+        now = dict(values)
+        now[d] = new
+        r_old = cls._growth(ent, m, d, was, actions, ex_dates)
+        r_new = cls._growth(ent, m, d, now, actions, ex_dates)
+        return new / old if r_new / r_old == new / old else r_new / r_old
 
     @staticmethod
     def _growth(ent: _Entity, m: date, s: date, values, actions, ex_dates) -> float:
@@ -314,6 +339,17 @@ class ReferencePath:
         """The price or level versions of one session, in ``known_at`` order."""
         ent = self.entities.get(entity)
         return [] if ent is None else list(ent.versions.get(session, ()))
+
+    def corrections(self, entity: str, session: date) -> list[tuple[datetime, float, float, float]]:
+        """The revisions of a booked print of one session, in ``known_at`` order: ``(known_at, old, new, level
+        ratio)``, the ratio that of the growth of the segment ending at the session (the price ratio unless a
+        dividend is ex in it)."""
+        ent = self.entities.get(entity)
+        return [] if ent is None else list(ent.corrections.get(session, ()))
+
+    def corrected_sessions(self, entity: str) -> list[date]:
+        ent = self.entities.get(entity)
+        return [] if ent is None else sorted(ent.corrections)
 
     def kind(self, entity: str) -> str | None:
         ent = self.entities.get(entity)

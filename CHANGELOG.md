@@ -372,8 +372,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   session, the value held through a print corrected after the next one is attributed back to that session, and
   the counter and disclosure `fills_repriced` replace the counter `fills_on_corrected_prices`. The journal lines
   gain `repriced` (omitted when empty), read by the cash recompute, `nulls.gross_returns` and
-  `costs.session_cost_terms`; the check with data gains `repricing_rederived`. `OlderCorrection` gains `ratio` and
-  `carried_to`.
+  `costs.session_cost_terms`; the check with data gains `repricing_rederived` (both ways). `OlderCorrection` gains
+  `ratio` and `carried_to`; a correction's ratio is the level's (a dividend ex on the corrected session does not
+  scale). A delisted holding's fill at its corrected stale mark is re-priced too, and its exit-return change goes
+  to the delisting session. The registered statistic's booked returns place an older correction on its session.
+  `repricing_large` and `benchmark_fills_repriced` are disclosed.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

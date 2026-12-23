@@ -38,7 +38,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
+from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, get_executor
 from quant_lab.backtest.instruments import (
@@ -889,6 +889,11 @@ def _run(
         disc.append(Disclosure("fills_repriced", f"{counters['fills_repriced']} fill(s) re-priced at a corrected "
                                "print at constant units: the value and cost differences paid in cash (the "
                                "repricing leg) on the fill session", counters["fills_repriced"]))  # fmt: skip
+    if counters.get("repricing_large"):
+        disc.append(Disclosure("repricing_large", f"{counters['repricing_large']} re-pricing(s) above "
+                               f"{REPRICING_LARGE_SHARE:.0%} of the equity: the decisions between the fill and the "
+                               "correction sized on the uncorrected equity, and the interest or financing on the "
+                               "phantom cash is not undone", counters["repricing_large"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
     if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design

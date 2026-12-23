@@ -793,3 +793,103 @@ def test_return_class_is_not_repriced(when):
     r = badprint_world(when, kind="return").run()
     assert r.counters.get("fills_repriced", 0) == 0 and not _repriced(r)
     assert sum(rec.cash_legs["repricing"] for rec in r.intervals) == 0.0
+
+
+BOTH = ["same_evening", "after_next_print"]
+
+
+def _same_attribution(bad, truth):
+    np.testing.assert_allclose(bad.equity["attribution"], truth.equity["attribution"], rtol=1e-12)
+    np.testing.assert_allclose(bad.equity["attribution_return"], truth.equity["attribution_return"], rtol=1e-10,
+                               atol=1e-14)  # fmt: skip
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("when", BOTH)
+def test_a_dividend_ex_on_the_corrected_session(when, held):
+    """A 2 % dividend ex on the bad session: the correction moves the session's growth by ``R_new / R_old``, not
+    by the price ratio (7beb545 and the price ratio gave 1.1988 against 1.1140 for the held name)."""
+    kw = {"dividend": 0.02, "held_before": held, "trade": not held}
+    bad, truth = badprint_world(when, **kw).run(), badprint_world(None, **kw).run()
+    _same_attribution(bad, truth)
+    assert bad.counters.get("fills_repriced", 0) == (0 if held else 1)
+
+
+@pytest.mark.parametrize("resume", [None, date(2024, 1, 16)])
+def test_a_fill_at_the_last_print_of_a_delisted_name_is_repriced(resume):
+    """Bought at a print ten times too low, then no print: delisted at the close of January 8 at the uncorrected
+    exit value; the correction comes on January 9, while delisted (prices resume on January 16 or never). The
+    exit is scaled and the fill re-priced: every session's attribution is the truth's (7beb545: 1.3029 against
+    0.8480 for a print ten times too low)."""
+    kw = {"stop_after_bad": True, "resume_on": resume, "known": close_at(date(2024, 1, 9))}
+    bad, truth = badprint_world("late", **kw).run(), badprint_world(None, **kw).run()
+    assert bad.counters["delistings"] == truth.counters["delistings"] == 1
+    _same_attribution(bad, truth)
+    assert bad.counters["fills_repriced"] == 1
+    from quant_lab.backtest.nulls import gross_returns
+
+    np.testing.assert_allclose(gross_returns(bad), gross_returns(truth), rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("fixes", [(10.0,), (0.1,)])
+@pytest.mark.parametrize("when", BOTH)
+def test_a_cash_rate_and_a_print_too_high(when, fixes):
+    """With a cash rate (and a print ten times too high: negative cash, financed at the spread), the only gap to
+    the truth is the interest and financing on the phantom cash between the fill and the correction, which is not
+    back-accrued: none the same evening, one session's after the next print."""
+    bad, truth = badprint_world(when, rate=5.0, fixes=fixes).run(), badprint_world(None, rate=5.0).run()
+
+    def legs(r):
+        return sum(rec.cash_legs["interest"] + rec.cash_legs["financing"] for rec in r.intervals)
+
+    gap = bad.equity["attribution"].iloc[-1] - truth.equity["attribution"].iloc[-1]
+    assert gap == pytest.approx(legs(bad) - legs(truth), rel=1e-9, abs=1e-15)
+    if when == "same_evening":
+        assert gap == pytest.approx(0.0, abs=1e-15)
+    else:  # one day of 5 % (+ 50 bp on negative cash) on the phantom cash
+        assert 0.0 < abs(gap) < 1e-3  # 7 bp for the print ten times too high (financed at 5.5 %)
+    assert "repricing_large" in codes(bad.disclosures)
+
+
+def test_a_small_repricing_is_not_large():
+    bad = badprint_world("after_next_print", fixes=(1.001,)).run()
+    assert bad.counters["fills_repriced"] == 1 and "repricing_large" not in codes(bad.disclosures)
+
+
+def test_a_decision_between_the_fill_and_the_correction_sees_the_equity_known_then():
+    """Weekly decisions; the bad fill's print is corrected after the January 9 decision: that decision sizes on
+    the equity booked then (the phantom gain, point in time), and the run still checks its identity."""
+    w = badprint_world("late", known=close_at(date(2024, 1, 10)), schedule={"weekly": "tue"})
+    bad, truth = w.run(), badprint_world(None, schedule={"weekly": "tue"}).run()
+    t1 = bad.decision_lines[1]["t_d"]
+    at_t1 = [e for at, e in bad.booking_curve if at <= t1][-1]  # the last close booked before the decision
+    assert bad.decision_lines[1]["equity"] == pytest.approx(at_t1, rel=1e-12)
+    assert (
+        bad.decision_lines[1]["equity"] > truth.decision_lines[1]["equity"] * 1.3
+    )  # the phantom gain, known then
+    assert bad.counters["fills_repriced"] == 1
+
+
+def test_a_benchmark_repricing_reaches_the_strategy_result():
+    from quant_lab.backtest import benchmark_run
+
+    w = badprint_world("same_evening")
+    s = w.strategy_sheet(hypothesis={"quantity": "alpha", "benchmark": {"instrument": "stock", "entity": "A"},
+                                     "direction": "greater"})  # fmt: skip
+    b = benchmark_run(s, w.catalog())
+    assert "benchmark_fills_repriced" in codes(b.disclosures)
+    r = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+    assert "benchmark_fills_repriced" in codes(r.disclosures)
+
+
+@pytest.mark.parametrize("when", BOTH)
+def test_booked_and_next_period_returns_read_the_correction(when):
+    """The registered statistic's returns: 7beb545 gave [0.01, -0.899, 9.1, 0.01, ...] after the next print."""
+    from quant_lab.backtest.inference import booked_entity_returns, next_period_returns
+
+    for kw in ({}, {"held_before": True, "trade": False}, {"dividend": 0.02}):
+        bad, truth = badprint_world(when, **kw).run(), badprint_world(None, **kw).run()
+        np.testing.assert_allclose(booked_entity_returns(bad).to_numpy(), booked_entity_returns(truth).to_numpy(),
+                                   rtol=1e-12, atol=1e-14)  # fmt: skip
+        np.testing.assert_allclose(next_period_returns(bad).to_numpy(), next_period_returns(truth).to_numpy(),
+                                   rtol=1e-12, atol=1e-14)  # fmt: skip

@@ -21,11 +21,17 @@ order. Each entity has a **mark**: the last session whose price is booked.
   from the mark (price: ``(raw(s') F(m, s') + sum_x D_x F(m, x)) / raw(m)``, ``F`` the product of split factors
   with ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']``; ``pre_split`` dividends are not
   scaled; index: ``level(s')/level(m)``; return: ``1 + r(s')``);
-- a new value for the mark's own session gives ``MarkCorrection(ratio = new/old)``;
+- a new value for the mark's own session gives ``MarkCorrection`` whose ``ratio`` is that of the level:
+  ``R_new / R_old`` of the segment ending at the mark (the price ratio ``new/old`` unless a dividend is ex in
+  it);
 - a first print for an older session gives ``LatePrint`` (counted, never booked); a revision of an older
-  session gives ``OlderCorrection`` (counted; the next growth already uses the corrected chain, so the ledger
-  only re-prices a fill at that session and moves the held value's attribution back to it, see
-  ``accounting``);
+  session gives ``OlderCorrection`` with the same level ``ratio`` and ``carried_to`` (counted; the next growth
+  already used the corrected chain, so the ledger only re-prices a fill at that session and moves the held
+  value's attribution back to it, see ``accounting``). When a dividend is ex in the segments around the session,
+  the held value does not telescope: if the mark is still ``carried_to``, a ``MarkCorrection`` of it follows,
+  ``ratio x R_new / R_booked`` of the segment from the session; once a later print has been booked the level
+  stays off by that factor, ``(1 + D / p_new) / (1 + D / p_old)`` for a dividend ``D`` ex on the session [OURS:
+  a known residual, first order in ``D / p``];
 - an action first known (or revised) after its ex-date was booked gives ``SegmentDelta`` on the booked
   segment holding it: ``R_new - R_booked`` recomputed now (causes ``late_action`` / ``action_revision``);
 - a return row for a session below the mark gives ``SegmentDelta`` with ``delta = r`` (``late_return``) or
@@ -434,6 +440,23 @@ class MarkTracker:
                 div += amount * (factor(m, x) if basis == "post_split" else 1.0)
         return (st.prices[s] * factor(m, s) + div) / st.prices[m]
 
+    @staticmethod
+    def _dividend_in(st: _State, lo: date, hi: date) -> bool:
+        return any(lo < x <= hi for x in st.dividends)
+
+    def _level_ratio(self, st: _State, s: date, old: float, new: float) -> float:
+        """The ratio a correction of session ``s``'s print (``old`` to ``new``, ``st.prices[s]`` already ``new``)
+        applies to the level at ``s``: ``R_new / R_old`` of the booked segment ending at ``s``, which is the price
+        ratio unless a dividend is ex in that segment (then computed: the dividend does not scale with the
+        print); the price ratio at the first mark."""
+        m = next((seg[0] for seg in st.segments if seg[1] == s), None)
+        if m is None or not self._dividend_in(st, m, s):
+            return new / old
+        st.prices[s] = old
+        r_old = self._growth(st, m, s)
+        st.prices[s] = new
+        return self._growth(st, m, s) / r_old
+
     # --- reading ----------------------------------------------------------------------------------------
 
     def advance(self, view, after: datetime | None, until: date | None = None) -> list:
@@ -512,7 +535,7 @@ class MarkTracker:
                 return []
             st.mark_value = v
             self.counts["corrections_booked"] += 1
-            return [MarkCorrection(e, k, s, v / old)]
+            return [MarkCorrection(e, k, s, self._level_ratio(st, s, old, v))]
         if s < st.mark:
             seen = s in st.prices
             old = st.prices.get(s)
@@ -524,7 +547,21 @@ class MarkTracker:
                 return []
             self.counts["older_corrections"] += 1
             carried = next((seg[1] for seg in st.segments if seg[0] == s), None)
-            return [OlderCorrection(e, k, s, v / old if carried is not None else None, carried)]
+            if carried is None:
+                return [OlderCorrection(e, k, s, None, None)]
+            ratio = self._level_ratio(st, s, old, v)
+            out: list = [OlderCorrection(e, k, s, ratio, carried)]
+            m = next((seg[0] for seg in st.segments if seg[1] == s), s)
+            if st.mark == carried and self._dividend_in(st, m, carried):
+                # through a dividend the held value does not telescope: the level at the mark moves by
+                # ratio R_new / R_booked of the segment from s, a correction of the mark
+                st.prices[s] = old
+                booked = self._growth(st, s, carried)
+                st.prices[s] = v
+                k_to = ratio * self._growth(st, s, carried) / booked
+                if k_to != 1.0:
+                    out.append(MarkCorrection(e, k, carried, k_to))
+            return out
         st.prices[s] = v
         m = st.mark
         g = self._growth(st, m, s)

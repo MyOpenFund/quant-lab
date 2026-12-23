@@ -30,8 +30,8 @@ unavoidable stretch (to the first session an order of decision 0 can fill) are d
 
 ``statistic_series(sheet, real, *, benchmark)`` gives the series whose mean is the registered quantity (excess
 return, Dimson alpha residual, active return, per-decision rank IC, or on one entity the Amihud-Hurvich z
-series), read from ``booked_entity_returns`` and ``next_period_returns`` (the run's first-release booked
-growths) and, for the benchmark quantities, from the paired observations of ``_benchmark_pairs``.
+series), read from ``booked_entity_returns`` and ``next_period_returns`` (the run's booked growths: first release, a
+correction placed on the session it corrects) and, for the benchmark quantities, from the paired observations of ``_benchmark_pairs``.
 ``registered_inference`` gives its analytic leg and ``benchmark_risk`` the beta and correlation to the
 benchmark. See docs/INFERENCE.md (the registered statistic of a backtest) and docs/BACKTEST.md.
 """
@@ -55,6 +55,7 @@ from quant_lab.backtest.instruments import (
     MarkBatch,
     MarkCorrection,
     NewMark,
+    OlderCorrection,
     SegmentDelta,
 )
 from quant_lab.backtest.sheet import (
@@ -286,6 +287,14 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
             "wrong; complete its returns, or choose a price or index benchmark",
         )
     res.counters["benchmark_stale_sessions"] = n
+    if res.counters.get("fills_repriced"):  # reaches the strategy's result with the other benchmark_ codes
+        res.disclosures.append(
+            Disclosure(
+                "benchmark_fills_repriced",
+                f"{res.counters['fills_repriced']} benchmark fill(s) re-priced at a corrected print at constant units",
+                res.counters["fills_repriced"],
+            )
+        )
     if n:
         res.disclosures.append(
             Disclosure(
@@ -464,6 +473,15 @@ def _factor_rows(prepared: PreparedRun):
                 fac.append(it.ratio)
                 prev.append(_NO_PREV)
                 known.append(None)
+            elif t is OlderCorrection and it.ratio is not None:
+                # the move goes back to the corrected session, from the session that carried it (as the ledger)
+                for at, f in ((it.session, it.ratio), (it.carried_to, 1.0 / it.ratio)):
+                    ents.append(it.entity)
+                    place.append(at)
+                    eff.append(at)
+                    fac.append(f)
+                    prev.append(_NO_PREV)
+                    known.append(None)
             elif t is SegmentDelta:
                 deltas.append((len(fac), it))
                 ents.append(it.entity)
@@ -572,8 +590,9 @@ def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     placed on that session, minus 1. Growths are the run's first-release ones: ``NewMark`` and ``MarkBatch``
     growths on their session, mark corrections on the corrected mark's session, late actions and late returns
     (``SegmentDelta``) on their own session as the factor ``1 + delta / (L(b) / L(a))`` of their segment, as
-    the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) and a late
-    first print (``LatePrint``) are never booked, so never here. NaN where nothing is booked. An entity's
+    the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) is the factor
+    ``ratio`` on its session and ``1 / ratio`` on the session that carried it, as the attribution moves it; a late
+    first print (``LatePrint``) is never booked, so never here. NaN where nothing is booked. An entity's
     factors are booked whether or not the run held it; a delisting return is a position's exit, not a growth,
     and is not here (``next_period_returns`` applies it). The sessions are the run's own."""
     bk = _booked(real, _calendar(real, calendar))

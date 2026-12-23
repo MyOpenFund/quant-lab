@@ -347,3 +347,61 @@ def test_identity_scales_on_the_gross_book():
     led.cash += 1.0
     with pytest.raises(QuantLabError, match="ledger_identity"):
         led.check_identity()
+
+
+# --- re-pricing against a truth ledger ------------------------------------------------------------------------
+
+POL = DelistingPolicy(stale_sessions=2)
+
+
+def _pair(bad_growth, true_growth, *, sell=None):
+    """Two ledgers: ``A`` held at 100, a mark of S[1] with growth ``bad_growth`` (the truth ``true_growth``), 50
+    units bought there (or ``sell`` of the units sold); both then delisted at S[3] at that mark."""
+    out = []
+    for g in (bad_growth, true_growth):
+        led = ledger_with()
+        led.apply(mark("A", S[0], S[1], g))
+        led.trade("A", 50.0 if sell is None else -sell, AT, S[1], 10.0)
+        led.delist("A", AT, S[3], POL)
+        out.append(led)
+    return out
+
+
+@pytest.mark.parametrize("sell", [None, 30.0])
+def test_a_correction_of_a_delisted_holdings_fill_reprices_it(sell):
+    """A fill (a buy, or a partial sale) at the last print, then delisted at its stale mark, then the print
+    corrected while delisted: cash, the exit value and every session's attribution equal the truth's."""
+    bad, truth = _pair(0.1, 1.0, sell=sell)
+    bad.apply(MarkCorrection("A", AT, S[1], 10.0))
+    assert bad.counters["fills_repriced"] == 1
+    assert bad.cash == pytest.approx(truth.cash, rel=1e-12) and bad.exit_value("A") == pytest.approx(
+        truth.exit_value("A"), rel=1e-12
+    )
+    for s in S:
+        assert bad.attribution.get(s, 0.0) == pytest.approx(
+            truth.attribution.get(s, 0.0), rel=1e-12, abs=1e-12
+        ), s
+    for led in (bad, truth):  # prices resume: the reversal books the same
+        led.apply(mark("A", S[1], S[4], 1.05))
+        led.check_identity()
+    assert bad.cash == pytest.approx(truth.cash, rel=1e-12)
+    assert bad.attribution[S[4]] == pytest.approx(truth.attribution[S[4]], rel=1e-12)
+
+
+def test_a_position_sold_before_an_older_correction():
+    """Bought at a bad print at S[1], sold whole at S[2], the S[1] print corrected after: the position stays at 0
+    and cash and attribution are the truth's."""
+    leds = []
+    for g in (0.1, 1.0):
+        led = ledger_with()
+        led.apply(mark("A", S[0], S[1], g))
+        led.trade("A", 50.0, AT, S[1], 10.0)
+        led.apply(mark("A", S[1], S[2], 1.1 / g))
+        led.trade("A", -led.units("A"), AT, S[2], 10.0)
+        leds.append(led)
+    bad, truth = leds
+    bad.apply(OlderCorrection("A", AT, S[1], 10.0, S[2]))
+    assert bad.value("A") == 0.0 and bad.cash == pytest.approx(truth.cash, rel=1e-12)
+    for s in S[:3]:
+        assert bad.attribution[s] == pytest.approx(truth.attribution[s], rel=1e-12, abs=1e-12), s
+    bad.check_identity()

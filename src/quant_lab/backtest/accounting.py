@@ -6,16 +6,20 @@ Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) a
 - ``NewMark``: ``V <- V R``, ``L <- L R``.
 - ``MarkCorrection``: ``V <- V ratio``, ``L <- L ratio``. A fill at the mark is re-priced at constant units
   (``fills_repriced``): with ``tau`` the signed value and ``|tau|`` the absolute values traded at the mark (two
-  fills of one session kept apart), ``c`` the class's cost, ``d = tau (ratio - 1)`` and ``dc = |tau| (|ratio| -
+  fills of one session kept apart), ``c`` the class's cost, ``d = tau (ratio - 1)`` and ``dc = |tau| (ratio -
   1) c / 1e4``, ``cash -= d + dc`` in the ``repricing`` leg; the P&L at the mark is ``V_into(m) (ratio - 1) -
-  dc``. The stored fill is scaled (``tau <- tau ratio``), so corrections compound.
+  dc``. The stored fill is scaled (``tau <- tau ratio``), so corrections compound. ``ratio`` is the level's
+  (``R_new / R_old`` of the segment ending at the mark, see ``instruments``). A delisted holding's corrected
+  stale mark scales its exit value (``V_exit (ratio - 1)`` P&L of the mark, its exit return's share P&L of the
+  delisting session) and re-prices a fill there the same way. A re-pricing above ``REPRICING_LARGE_SHARE`` of
+  the equity is counted ``repricing_large``.
 - ``OlderCorrection`` (a session ``s`` older than the mark, ``carried_to`` the end of the booked segment from
   ``s``): the held-through value telescoped at ``carried_to``, so ``V`` and ``L`` do not change. A fill at ``s``
   is re-priced as above, ``-d`` attributed to ``carried_to`` (the growth that carried the phantom gain), ``-dc``
   to ``s``; ``x = V_into(s) (ratio - 1)`` moves in the attribution from ``carried_to`` to ``s`` (no cash); the
   booked level and ``V_after`` at ``s`` are scaled by ``ratio``. Not re-priced: a return class (its corrections
-  are segment deltas: ``ratio`` is ``None``), a delisted holding (its exit value is scaled instead). Interest on
-  the cash difference is not back-accrued [OURS].
+  are segment deltas: ``ratio`` is ``None``). Interest, financing and borrow on the cash difference between the
+  fill and the correction are not back-accrued [OURS].
 - ``SegmentDelta`` (a late action or a late return): ``cash += V_after(a) delta L(c) / L(b)``, attributed to its
   session; ``c`` is the current mark while the position stayed open since ``b``, else the session it closed.
 - A trade of ``units`` at the fill session: ``tau = units L``; ``cash -= tau + |tau| cost_bp / 1e4``.
@@ -61,7 +65,7 @@ from quant_lab.backtest.instruments import (
 )
 from quant_lab.errors import QuantLabError
 
-__all__ = ["CLOSE_DUST_REL", "IDENTITY_TOL", "CashTerms", "IntervalRecord", "Ledger", "PortfolioState",
+__all__ = ["CLOSE_DUST_REL", "IDENTITY_TOL", "REPRICING_LARGE_SHARE", "CashTerms", "IntervalRecord", "Ledger", "PortfolioState",
            "Repricing", "TradeBooking"]  # fmt: skip
 
 # |cash + sum V - P&L tally| <= IDENTITY_TOL max(1, |tally|, |cash| + sum |V|) [OURS: 1e-10 as the journal's
@@ -70,6 +74,10 @@ IDENTITY_TOL = 1e-10
 # a trade leaving |V + tau| <= CLOSE_DUST_REL max(|V|, |tau|) closes the position exactly [OURS: float dust of
 # a full close is about 1e-16 relative]
 CLOSE_DUST_REL = 1e-12
+# a fill re-priced by more than REPRICING_LARGE_SHARE of the equity then is counted ``repricing_large`` [OURS: 1 %:
+# the decisions in between sized on the uncorrected equity and the cash carried financing on the phantom cash,
+# neither undone]
+REPRICING_LARGE_SHARE = 0.01
 
 LEGS = ("interest", "financing", "borrow", "costs", "segment_deltas", "delisting", "reversals", "repricing")
 
@@ -235,6 +243,7 @@ class Ledger:
         # per entity and fill session: (tau, sum |tau|, cost_bp), scaled by every correction of that print
         self._fills: dict[str, dict[date, list[float]]] = defaultdict(dict)
         self._provisional: dict[str, tuple[float, float]] = {}
+        self._delisted_at: dict[str, date] = {}  # the session of each delisting's exit-return entry
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
         self.counters: dict[str, int] = defaultdict(int)
@@ -511,11 +520,17 @@ class Ledger:
         if e in self._provisional:  # the stale mark of a delisted holding is corrected: scale the exit
             self._op("touch", i, start)
             v_exit, xr = self._provisional[e]
-            amount = v_exit * (ev.ratio - 1.0) * (1.0 + xr)
+            grown = v_exit * (ev.ratio - 1.0)  # the exit value's change, P&L of the mark
+            amount = grown * (1.0 + xr)
             self._provisional[e] = (v_exit * ev.ratio, xr)
             self.cash += amount
             self._leg("delisting", amount)
-            self._pnl(amount, ev.session)
+            # a fill at the stale mark is re-priced as any (no phantom P&L): the exit scaling holds its value
+            d, dc = self._reprice(e, ev.session, ev.ratio)
+            if d is None:
+                d = dc = 0.0
+            self._pnl(grown - d - dc, ev.session)
+            self._pnl(grown * xr, self._delisted_at.get(e, ev.session))  # the exit return, at the delisting
             self._L[i] *= ev.ratio
             self._set_level(i, ev.session)
             return
@@ -540,9 +555,12 @@ class Ledger:
             return None, 0.0
         tau, abs_tau, cost_bp = f
         d = tau * (ratio - 1.0)
-        dt = abs_tau * (abs(ratio) - 1.0)
+        dt = abs_tau * (ratio - 1.0)  # a level ratio is positive
         dc = dt * cost_bp / 1e4
-        f[0], f[1] = tau * ratio, abs_tau * abs(ratio)
+        f[0], f[1] = tau * ratio, abs_tau * ratio
+        eq = abs(self.equity)
+        if abs(d + dc) > REPRICING_LARGE_SHARE * eq:
+            self.counters["repricing_large"] += 1
         self.cash -= d + dc
         self._leg("repricing", -(d + dc))
         self._interval.repriced.append(Repricing(e, s, d, dc, dt))
@@ -720,6 +738,7 @@ class Ledger:
         self._V[i] = 0.0
         self._into[i] = 0.0
         self._provisional[e] = (v, xr)
+        self._delisted_at[e] = session
         self._closes[e].append(self.mark(e))  # closed at its mark: the last session with a level
         self._op("d", i, v, v)
         self._leg("delisting", v * xr)

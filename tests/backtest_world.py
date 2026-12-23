@@ -452,37 +452,57 @@ def badprint_world(
     fixes: tuple[float, ...] = (10.0,),
     cost_bp: float = 10.0,
     kind: str = "price",
+    dividend: float = 0.0,
+    rate: float | None = None,
+    stop_after_bad: bool = False,
+    resume_on: date | None = None,
+    known: datetime | None = None,
+    schedule: dict | None = None,
 ) -> BadPrintWorld:
-    """One name ``A`` on a +1 % a session path, bought at half the equity by one decision (Tuesday 2024-01-02, the
-    ``constant`` model, ``gross`` 0.5), filled at the Wednesday close; ``cost_bp`` on every trade. The print of the
-    bad session (the fill session with ``trade``, the next session with ``held_before`` and not ``trade``: a name
-    held into it, not traded there) is published at the true price divided by the product of ``fixes``, then
-    corrected by each factor of ``fixes`` in turn: ``when`` ``"same_evening"`` (an hour apart, after the close,
-    before the next print), ``"after_next_print"`` (after the next session's close), ``None`` (the true price
-    from the start: the oracle). ``kind="return"``: a return class, the bad session's return printed as
-    ``(1 + r) / prod(fixes) - 1`` and corrected the same way."""
+    """One name ``A`` on a +1 % a session path over January 2024, bought at half the equity by one decision
+    (Tuesday 2024-01-02, monthly; ``schedule`` replaces it), the ``constant`` model at ``gross`` 0.5, filled at the
+    Wednesday close; ``cost_bp`` on every trade. The print of the bad session (the fill session with ``trade``, the
+    next session with ``held_before`` and not ``trade``: a name held into it, not traded there) is published at the
+    true price divided by the product of ``fixes``, then corrected by each factor of ``fixes`` in turn, an hour
+    apart from: the close (``when="same_evening"``), the next session's close (``"after_next_print"``) or
+    ``known``; ``when=None`` is the oracle (the true price from the start). ``kind="return"``: a return class, the
+    bad session's return printed as ``(1 + r) / prod(fixes) - 1`` and corrected the same way. ``dividend``: a
+    dividend of that share of the true price, ex on the bad session, known in December. ``rate``: a cash rate (%
+    a year). ``stop_after_bad``: no print after the bad session (``stale_sessions`` 2: delisted at the close of
+    January 8) until ``resume_on``."""
     from quant_lab.pit.calendar import TradingCalendar
 
     cal = TradingCalendar("XNYS")
-    days = cal.sessions_in_range(date(2023, 12, 1), date(2024, 1, 8))
-    start, end = date(2024, 1, 2), date(2024, 1, 8)
+    days = cal.sessions_in_range(date(2023, 12, 1), date(2024, 1, 31))
+    start, end = date(2024, 1, 2), date(2024, 1, 31)
     fill = date(2024, 1, 3)
     bad = fill if trade or not held_before else date(2024, 1, 4)
     cls = {"kind": kind, "source": "mkt", "currency": "USD", "cost_bp": cost_bp}
-    cls.update({"close": "close"} if kind == "price" else {"returns": "returns"})
-    w = BadPrintWorld(("A",), start, end, {
+    cls.update({"close": "close", "dividends": "dividends"} if kind == "price" else {"returns": "returns"})
+    kw = {
         "kinds": {"stock": cls},
         "signal": {"model": {"name": "constant", "version": "1", "params": {}}},
         "portfolio": {"score": {}, "long_only": True, "gross": 0.5},
-        "schedule": {"weekly": "tue"},
+        "schedule": schedule or {"monthly": "first"},
         "evaluation": {"lookahead_check": "off"},
-    })  # fmt: skip
+    }
+    if rate is not None:
+        kw["cash"] = {"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}}
+    if stop_after_bad:
+        kw["universe"] = {"static": {"entities": ["A"]}, "delisting": {"stale_sessions": 2}}
+    w = BadPrintWorld(("A",), start, end, kw)
     w.fill_session, w.bad_session = fill, bad
     p = 100.0
     for i, d in enumerate(days):
         if i:
             p *= 1.01
         w.true[d] = p
+        if rate is not None:
+            w.rate(d, rate)
+        if dividend and d == bad:
+            w.dividend("A", d, dividend * p, known=close_at(days[0]))
+        if stop_after_bad and d > bad and (resume_on is None or d < resume_on):
+            continue
         k = close_at(d)
         if kind == "return":
             r = 0.01 if i else 0.0
@@ -497,7 +517,10 @@ def badprint_world(
                 continue
             g = p / float(np.prod(fixes))
             w.price("A", d, g)
-        base = k if when == "same_evening" else close_at(cal.next_session(d))
+        if known is not None:
+            base = known
+        else:
+            base = k if when == "same_evening" else close_at(cal.next_session(d))
         for j, f in enumerate(fixes):
             g *= f
             at = base + timedelta(hours=1 + j)
