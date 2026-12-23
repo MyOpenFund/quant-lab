@@ -347,6 +347,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   stderr line per degraded reason (`[degraded_data]`, `[bankrupt]`, `[reference_bankrupt]`, `[exposure_clamped]`)
   and take `--degraded-ok` (exit 0, the lines as warnings); the run summary gains `search` (`ledger_variants`,
   `family`, `family_variants`, `n_eff`) and `costs.break_even_bp`. `docs/BACKTEST.md` gains "For MCP clients".
+- **Fewer silent runs.** `validate` refuses what the run refuses first (an unknown calendar, a decision after
+  `period.as_of`, an unknown executor, and with a catalog the input checks and the universe rule:
+  `validate.BUILD_PATHS`); a members universe naming entities without any price discloses `never_priced` (count,
+  share, names); `backtest status` reads a `running` status whose run lock nobody holds as `failed`,
+  "interrupted" (`jobs.observed_status`); a statistic series with a hole gives the reason `series_hole`, not
+  `zero_variance`. `docs/INFERENCE.md` states what the deflated Sharpe route assumes, with its measured rates.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
