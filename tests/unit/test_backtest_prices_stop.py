@@ -424,3 +424,12 @@ def test_the_sparse_advice_adds_the_publication_lag():
         run_quiet(w)
     n = int(re.search(r"stale_sessions to at least (\d+)", str(e.value)).group(1))
     assert run_quiet(w, stale_sessions=n, reuse_after_sessions=n + 2).counters.get("delistings", 0) == 0
+
+
+def test_validate_places_a_resumed_outage_at_stale_sessions():
+    """Names that printed again: the first fix is to raise stale_sessions, so validate points there."""
+    w = world_n(20, gap={f"E{i:02d}": (date(2024, 6, 3), 8) for i in range(20)})
+    v = validate_sheet(sheet(w).model_dump(mode="json", by_alias=True), catalog=w.catalog())
+    hit = [p for p in v.errors if p.code == "prices_stop"]
+    assert hit and hit[0].path == "universe.delisting.stale_sessions"
+    assert hit[0].fix.startswith("raise universe.delisting.stale_sessions to")

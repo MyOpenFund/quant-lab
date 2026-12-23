@@ -9,8 +9,8 @@ class QuantLabError(Exception):
         self.message = message
         super().__init__(f"[{code}] {message}")
 
-    def __reduce__(self):
-        return (type(self), (self.code, self.message))
+    def __reduce__(self):  # the attributes set after construction (``fix``) travel too
+        return (type(self), (self.code, self.message), self.__dict__ or None)
 
 
 class LookAheadError(QuantLabError):
@@ -23,7 +23,7 @@ class LookAheadError(QuantLabError):
         super().__init__(code, message)
 
     def __reduce__(self):
-        return (_lookahead_error, (type(self), self.message, self.code))
+        return (_lookahead_error, (type(self), self.message, self.code), self.__dict__ or None)
 
 
 def _lookahead_error(cls: type[LookAheadError], message: str, code: str) -> LookAheadError:

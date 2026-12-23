@@ -967,7 +967,7 @@ RUN_RESULT = "result.json"
 RUN_SHEET = "sheet.yaml"
 RUN_EQUITY = "equity.parquet"
 DATA_CHECKS = ("decisions_on_schedule", "growths_rederived", "fills_rederived", "delistings_rederived",
-               "repricing_rederived", "max_known_at_le_decision")  # fmt: skip
+               "repricing_rederived", "levels_rederived", "max_known_at_le_decision")  # fmt: skip
 
 
 class _RunFiles(BaseModel):
@@ -1147,6 +1147,7 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
     # entity -> [exit value, exit return, value held at the resume, exit mark, resume session, resume known_at]
     resumed: dict[str, list] = {}
     _repricing_checks(lines, ref, root, f["repricing_rederived"])
+    _levels_checks(lines, ref, root, f["levels_rederived"])
     t_of = {x.decision_id: x.t_d for x in lines}  # a cancelled or carried order's decision instant
     carry = sheet.execution.unfilled == "carry_closed"
     session_of = {d.at: d.session for d in decisions}  # a stale cancellation at a decision: its session
@@ -1349,6 +1350,44 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     i, f"source {src!r} read {t.isoformat()}, after the decision"
                 )
     return {n: f[n].item() for n in DATA_CHECKS}
+
+
+def _levels_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: _Fails) -> None:
+    """``levels_rederived``, both ways: each line's ``levels`` are the reference's revisions that move a level
+    (``ReferencePath.level_revisions``) known in its interval ``(t_i, t_{i+1}]``, in order, each at its factor
+    within ``VALUE_TOL`` and after the entity's growths booked before it (marks known strictly before it, or at
+    its instant)."""
+    starts = [x.t_d for x in lines]
+    ends = starts[1:] + [root]
+    names = sorted({e for x in lines for e in x.growths} | {e for x in lines for e in x.levels})
+    want: dict[int, dict[str, list]] = {}
+    for e in names:
+        for k, d, factor in ref.level_revisions(e):
+            if k > root:
+                continue
+            i = bisect.bisect_left(starts, k) - 1
+            if i < 0:
+                continue
+            lo = starts[i]
+            le = [m for m in ref.marks_in(e, lo, k) if m.growth is not None]
+            lt = [m for m in le if m.known_at < k]
+            want.setdefault(i, {}).setdefault(e, []).append((len(lt), len(le), factor, d))
+    for i, x in enumerate(lines):
+        exp = want.get(i, {})
+        for e in sorted(set(exp) | set(x.levels)):
+            have, ex = list(x.levels.get(e, ())), exp.get(e, [])
+            if len(have) > len(ex):
+                fails.add(i, f"{e!r} has {len(have) - len(ex)} level change(s) for which the data has no revision "
+                             f"in the line's interval (to {ends[i].isoformat()})")  # fmt: skip
+            elif len(have) < len(ex):
+                fails.add(
+                    i, f"{e!r}: {len(ex) - len(have)} revision(s) of a booked print with no level change"
+                )
+            for (n, r), (lo_n, hi_n, factor, d) in zip(have, ex, strict=False):
+                if not (lo_n <= n <= hi_n) or not _close(r, factor, abs(factor)):
+                    fails.add(
+                        i, f"{e!r}: level change ({n}, {r!r}), the revision of {d} gives ({lo_n}, {factor!r})"
+                    )
 
 
 def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: _Fails) -> None:

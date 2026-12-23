@@ -1495,3 +1495,21 @@ def test_input_refusals_carry_a_fix(code):
         w.price("B", date(2024, 12, 2), 100.0, known=close_at(date(2024, 2, 12)))
     (p,) = at(validate_sheet(world_sheet(w), catalog=w.catalog()).errors, code)
     assert p.fix
+
+
+@pytest.mark.parametrize("schedule", [{"daily": True}, {"weekly": "tue"}])
+def test_every_fix_of_fills_at_the_same_close_validates(schedule):
+    d = sheet_dict(
+        schedule={**schedule, "time": "10:00"}, execution={"availability": {"cutoff_local": "close"}}
+    )
+    (p,) = at(validate_sheet(d).warnings, "fills_at_the_same_close")
+    fixed = sheet_dict(schedule={"weekly": "tue", "time": "10:00"} if "daily" in schedule else {**schedule,
+                       "time": "10:00"}, execution={"availability": {"cutoff_local": "10:00"}})  # fmt: skip
+    assert '"10:00"' in p.fix and "orders_cannot_fill" not in codes(validate_sheet(fixed).errors)
+    if (
+        "daily" in schedule
+    ):  # the cutoff alone on a daily schedule is refused: the fix names deciding less often
+        assert "decide less often" in p.fix
+        alone = sheet_dict(schedule={**schedule, "time": "10:00"},
+                           execution={"availability": {"cutoff_local": "10:00"}})  # fmt: skip
+        assert "orders_cannot_fill" in codes(validate_sheet(alone).errors)

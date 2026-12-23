@@ -257,6 +257,7 @@ class ReferencePath:
                 # a print after the reuse bound: the id names a new instrument, its first mark (no growth)
                 level = 1.0
                 ent.marks.append(_Mark(d, k, o, None, v if ent.kind != "return" else 1.0))
+                booked.add(d)  # a revision of its print corrects it, as the ledger books one
                 mark = d
                 continue
             g = self._growth(ent, mark, d, values, actions, ex_dates)
@@ -399,6 +400,22 @@ class ReferencePath:
             return []
         out = [(c[0], d, *c[1:]) for d, cs in ent.corrections.items() for c in cs]
         return sorted(out, key=lambda c: (c[0], c[1]))
+
+    def level_revisions(self, entity: str) -> list[tuple[datetime, date, float]]:
+        """The revisions of the entity's booked prints that move its level, in ``known_at`` order: ``(known_at,
+        session, factor)``. A revision of the then current mark (no later mark known yet) moves it by its level
+        ratio; an older one only through a dividend booked in its growth, by its ``after`` ratio."""
+        ent = self.entities.get(entity)
+        if ent is None:
+            return []
+        known = {m.session: m.known_at for m in ent.marks}
+        out = []
+        for k, d, _, _, ratio, after, nxt in self.all_corrections(entity):
+            if nxt is None or known.get(nxt, k) > k:
+                out.append((k, d, ratio))
+            elif after != 1.0:
+                out.append((k, d, after))
+        return out
 
     def cost_bp(self, entity: str) -> float:
         """The trading cost of the entity's class in basis points of the traded value (0 when none)."""

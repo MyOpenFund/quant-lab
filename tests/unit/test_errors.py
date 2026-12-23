@@ -33,3 +33,19 @@ def test_lookahead_error_code_is_keyword_only():
         LookAheadError("m", "unserved_chunk")
     e = pickle.loads(pickle.dumps(LookAheadError("m", code="unserved_chunk")))
     assert type(e) is LookAheadError and e.code == "unserved_chunk" and str(e) == "[unserved_chunk] m"
+
+
+def test_an_error_keeps_its_fix_through_pickling():
+    import pickle
+
+    from quant_lab.errors import LookAheadError, QuantLabError
+
+    e = QuantLabError("prices_stop", "stopped")
+    e.fix = "raise universe.delisting.stale_sessions to 9"
+    back = pickle.loads(pickle.dumps(e))
+    assert (back.code, back.message, back.fix) == ("prices_stop", "stopped", e.fix)
+    la = LookAheadError("peek", code="unserved_chunk")
+    la.fix = "read less"
+    back = pickle.loads(pickle.dumps(la))
+    assert (back.code, back.message, back.fix) == ("unserved_chunk", "peek", "read less")
+    assert not hasattr(pickle.loads(pickle.dumps(QuantLabError("x", "y"))), "fix")

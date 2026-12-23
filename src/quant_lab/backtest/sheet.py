@@ -1411,10 +1411,18 @@ _CHANGED_SINCE_REVISION_1 = {("schedule", "time"): ("close", "16:00"),
 
 def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
     """The hash quant-lab wrote for this sheet before variant revision 2 (its params as written, without the
-    fields added since, ``time`` and ``cutoff_local`` at their former default "16:00"), or None when the sheet
-    uses a field of this version or a value that version did not have (``close``, a margin). A check of a run
+    fields added since, ``time`` and ``cutoff_local`` left out read at their former default "16:00"), or None
+    when the sheet writes a field of this version (even at its default) or a value that version did not have
+    (``close``). A check of a run
     directory written then recognises its sheet by it (``journal.check_journal``)."""
     d = _canonical(sheet, params=False)
+
+    def written(obj, path: tuple) -> bool:  # the field is in the sheet as written (not filled by its default)
+        for k in path[:-1]:
+            obj = getattr(obj, k, None)
+            if obj is None:
+                return False
+        return path[-1] in getattr(obj, "model_fields_set", set())
 
     def pop(path: tuple, default) -> bool:
         node = d
@@ -1430,12 +1438,13 @@ def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
         return True
 
     for path, default in _ADDED_SINCE_REVISION_1.items():
-        if not pop(path, default):
+        if written(sheet, path) or not pop(path, default):  # written at all: a field of this version
             return None
-    for cls in d.get("instruments", {}).values():
+    for name, cls in d.get("instruments", {}).items():
+        spec = sheet.instruments[name]
         for k, default in _CLASS_ADDED_SINCE_REVISION_1.items():
             if k in cls:
-                if cls[k] != default:
+                if cls[k] != default or k in spec.model_fields_set:
                     return None
                 del cls[k]
     for path, (now, then) in _CHANGED_SINCE_REVISION_1.items():
@@ -1443,7 +1452,9 @@ def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
         for k in path[:-1]:
             node = node[k]
         if node[path[-1]] == now:
-            node[path[-1]] = then
+            if written(sheet, path):  # ``close`` written: a value that version did not have
+                return None
+            node[path[-1]] = then  # left out: that version's default
     return _sha(d)
 
 

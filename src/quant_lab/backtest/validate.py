@@ -769,7 +769,8 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
     """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.input_problems``,
     the first refusal of each series; ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or
     ``universe``; then the run's pre-run data checks (``universe.pre_run_checks``): ``[sparse_prints]`` (at
-    ``universe.delisting.stale_sessions``) and ``[prices_stop]`` (at ``period.end``)."""
+    ``universe.delisting.stale_sessions``) and ``[prices_stop]`` (at ``period.end``; at
+    ``universe.delisting.stale_sessions`` when the names printed again and raising it is the first fix)."""
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.universe import UniverseRule
     from quant_lab.pit.view import PointInTimeView
@@ -791,8 +792,11 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
         if err.code == "sparse_prints":
             path = "universe.delisting.stale_sessions"
             fix = "raise stale_sessions to the longest print spacing and reuse_after_sessions at least 2 above it"
-        else:
-            path = "period.end"
+        else:  # names that printed again: the first fix is to raise stale_sessions
+            raise_first = (getattr(err, "fix", None) or "").startswith(
+                "raise universe.delisting.stale_sessions"
+            )
+            path = "universe.delisting.stale_sessions" if raise_first else "period.end"
             fix = "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"
         out.append(_p(path, err.code, err.message, getattr(err, "fix", None) or fix))
     return out
@@ -1056,8 +1060,14 @@ def _same_close_warnings(s: StrategySheet) -> list[SheetProblem]:
             "fills_at_the_same_close",
             f"decisions at {sc.time} local time fill at the same session's close ({close.strftime('%H:%M')}): "
             "cutoff_local is the close, so a price known before it trades that session",
-            f'set execution.availability.cutoff_local to "{sc.time}" to fill at the next session\'s close, or '
-            "keep it to trade the same day",
+            (
+                # every session decides: an earlier cutoff alone sends each order past the next decision
+                f"keep it to trade the same day, or decide less often (weekly or monthly) and set "
+                f'execution.availability.cutoff_local to "{sc.time}" to fill at the next session\'s close'
+                if sc.daily
+                else f'set execution.availability.cutoff_local to "{sc.time}" to fill at the next session\'s '
+                "close, or keep it to trade the same day"
+            ),
         )
     ]
 

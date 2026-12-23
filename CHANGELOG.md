@@ -491,6 +491,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   order's session had closed by the carrying decision and its fill was not known then; under `carry_closed` an
   `unfilled` cancellation's session had not closed; a netted cost is the net value at the class's `cost_bp`.
   `costs.session_cost_terms` counts a netted fill at its net value as traded.
+  The check with data re-derives the lines' `levels` from the revisions of booked prints both ways
+  (`levels_rederived`); the reference records a revision of a reused id's first print, as the ledger books one.
 - **A price file that stops, sparse prints.** When a share of at least the class's `prices_stop_share` (its own,
   `off` to disable it, else the universe's 0.9) of the names live at the start of a window of `stale_sessions + 1`
   closes goes stale in it (a staggered stop, renamed ids), the run is refused (`[prices_stop]`). The rule is replayed
