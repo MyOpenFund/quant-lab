@@ -249,7 +249,10 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
 - an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
   -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
-  equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings.
+  equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
+- a member with no price known yet at a decision is left out of its universe; the run discloses `never_priced`
+  with the member-decisions concerned, their share of all member-decisions and the names never priced over the
+  run (the first `engine.NEVER_PRICED_SHOWN`, sorted): a members table naming entities the price store lacks.
 
 A separate tally adds every P&L entry, and the ledger identity `cash + sum V = tally` is checked at every
 session close and every decision (`[ledger_identity]` is a ledger bug).
