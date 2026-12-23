@@ -207,14 +207,17 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   excess return, 1 for the active return) earns the market on that gap, and its plain t measures the gap's beta,
   not an edge. The judged series takes the gap out: against `equal_weight`, the strategy's attribution return
   minus that of the equal-weight book of the same universe held at ν (`evaluate.equal_weight_run`, the cash
-  return cancelling), on the sessions both hold, both cut at the earlier of their bankruptcy sessions (a matched
-  book or benchmark that goes bankrupt, in either mode, ends the series strictly before its bankruptcy session,
+  return cancelling), on the sessions both hold, the strategy's up to its own bankruptcy session (a matched
+  book or benchmark that goes bankrupt first or on that session, in either mode, ends the series strictly before
+  its bankruptcy session,
   disclosed `net_leg_baseline_bankrupt`, and degrades the decision when it goes first,
   `net_leg_reference_bankrupt`); for the active return, `r − c − ν (b − c)` on the
   benchmark pairs (`scaled_benchmark`); against `alpha`, the registered alpha inference itself (`dimson_ewc`). Its
   t is the EWC t of the mean on `values − threshold`: the threshold is the required margin over the matched book,
   a return per session. A series without variance (a book that is its own matched baseline: one name at a constant
-  2x) answers no edge, t 0 and p 1, disclosed `net_leg_identical_to_baseline` and not degraded [OURS]; fewer than 20
+  2x, or a rule that holds every name, which differs from the matched book by rounding; its sd at most
+  `NET_LEG_IDENTICAL_TOL`, 1e-9, times the strategy's returns') answers no edge, t 0 and p 1, no minimum
+  detectable effect, disclosed `net_leg_identical_to_baseline` and not degraded [OURS]; fewer than 20
   values is `not_enough_data`. The matched book is held at the strategy's mean target net exposure
   (`evaluate.target_exposure`: the targets' net weights, each weighted by the sessions it is held) [OURS]: the
   realised ratio of net exposure to equity drifts with the market between decisions (a 2x long book reads about

@@ -251,8 +251,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   trials and the minimum detectable effect, the time-shift null, the backtest decision rule and the calibration
   of the backtest legs. `docs/PUBLIC_API.md`: the search ledger's and the null checkpoints' files.
 - **Evaluation parameters and the variant hash.** The sheet's `evaluation` gains `on_bankrupt` (`stop`),
-  `ruin_level` (0, off), `equal_weight` (`exposure` `realised_mean`, `declared` or a number within
-  ±`EW_EXPOSURE_MAX`; `cash_below` 0.05), `net_leg` (`against` `equal_weight`, `alpha` with a benchmark, or
+  `ruin_level` (0, off), `equal_weight` (`exposure` `target_mean` by default, `realised_mean`, `declared` or a
+  number within ±`EW_EXPOSURE_MAX`; `cash_below` 0.05), `net_leg` (`against` `equal_weight`, `alpha` with a benchmark, or
   `cash`; `exposure_threshold` 0.2), `search` (`common_dates_session` 252, `common_dates_decision` 60) and
   `nulls.time_shift` (`min_independent` 20, `margin_sessions` 20, `max_offsets` 500), with their blocks
   `EqualWeightSpec`, `NetLegSpec`, `SearchSpec` and `TimeShiftSpec`. `variant_hash` (with
@@ -342,7 +342,10 @@ written against the development tree:
   exposure, the decision's analytic leg judges the book against the equal-weight book at its exposure (or the
   scaled benchmark, or the registered alpha), corrected by Šidák over the family's variants
   (`decision.analytic_leg`, `Evaluation.net_leg`, the result's `net_leg` and `exposure` blocks; `decision.dsr`
-  null then; a reference bankrupt first degrades it, `net_leg_reference_bankrupt`); a long-only or levered book's `decision.analytic_p_corrected`
+  null then; a reference bankrupt first degrades it, `net_leg_reference_bankrupt`, `[reference_bankrupt]` on the
+  command line; a matched book beyond ±10 cannot judge, `net_leg_exposure_clamped`, `[exposure_clamped]`); a benchmark bankrupt first or on the strategy's session now ends the plain legs' pairs strictly
+  before its session too; the cost multiples name their side (`direction` `greater`) and a non-positive gross
+  mean reads "does not beat cash before costs"; a long-only or levered book's `decision.analytic_p_corrected`
   and the registered quantity's minimum detectable effect change.
 - `Evaluation.comparisons` reports beat cash, beat the matched equal-weight book, beat the benchmark and the Dimson
   alpha side by side (`evaluate.COMPARISONS`, uncorrected, against 0); the net leg and the comparison share one
@@ -361,7 +364,7 @@ written against the development tree:
   `nulls.NULL_PLAIN_TEXT` holds the plain words of each null. Every minimum detectable effect gains `annualised`.
   `ah_one_sided_oversized_near_unit_root` is now disclosed only for a score with `rho_c` at or above
   `inference.AH_PERSISTENT_RHO` (0.95), and its text gives the joint size with the time shift.
-- The equal-weight baseline is held at the strategy's realised net exposure by default
+- The equal-weight baseline is held at the strategy's mean target net exposure by default
   (`evaluation.equal_weight.exposure`: `target_mean` by default, `realised_mean`, `declared` or a number; a
   target-realised gap disclosed, `target_gap`), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and
@@ -388,8 +391,7 @@ written against the development tree:
   `costs_text` and `null_text`, and its `confidence` names the net leg ("judged against an equal-weight book at
   <x>x exposure: t <t>, Šidák p <p> over <n> trials") and a bankruptcy ("bankrupt on <date>"); `mde_text` gives the
   annualised figure. `nulls.*.p` is the compared (gross) p under the same schema id; `compared_on` says so.
-- `backtest run` and `backtest dryrun` take `--degraded-ok` (exit 0, the degraded lines as warnings); a net leg whose
-  reference went bankrupt first prints `[reference_bankrupt]`. The run summary gains `search` (`ledger_variants`,
+- `backtest run` and `backtest dryrun` take `--degraded-ok` (exit 0, the degraded lines as warnings). The run summary gains `search` (`ledger_variants`,
   `family`, `family_variants`, `n_eff`) and `costs.break_even_bp`. A non-positive gross mean now reads "the
   strategy does not beat cash before costs".
 

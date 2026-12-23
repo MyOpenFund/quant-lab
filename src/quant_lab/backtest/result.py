@@ -664,20 +664,32 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
                       f"(N_eff {_num(s.n_eff)}{merged})")  # fmt: skip
     q = ev.registered.quantity
     m = ev.mde.get(q) or {}
+    nl = getattr(ev, "net_leg", None)
+    judged = nl is not None and nl.judged is not None
+    # under the net leg the effect is the margin over the matched reference, not the registered quantity itself
+    on = f"over the matched {nl.against.replace('_', '-')} book" if judged else f"on {q}"
+    if judged and nl.against == "alpha":
+        on = "on the alpha"
+    elif judged and nl.against == "scaled_benchmark":
+        on = "over the benchmark scaled to the book's exposure"
     if m.get("value") is None:
-        mde_text = f"no minimum detectable effect for {q}: {m.get('reason') or 'not available'}"
+        mde_text = f"no minimum detectable effect {on}: {m.get('reason') or 'not available'}"
     else:
         beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
         a = m.get("annualised")
         year = "" if a is None else f", about {_num(a)} {m.get('annualised_units') or 'a year'}"
-        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}{year}) on {q} could "
+        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}{year}) {on} could "
                     f"not have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
-    nl = getattr(ev, "net_leg", None)
     if nl is not None and nl.judged is not None:  # the analytic leg is the net leg: not the plain DSR or p
         trials = "trial" if nl.n_trials == 1 else "trials"
         first = (f"{_judged_against(nl, sheet)}: t {_num(nl.judged.t)}, Šidák p {_num(nl.corrected_p)} over "
                  f"{nl.n_trials} {trials}")  # fmt: skip
+    elif nl is not None and getattr(nl, "clamped", False):  # the net leg is the analytic leg and cannot judge
+        from quant_lab.backtest.sheet import EW_EXPOSURE_MAX
+
+        first = (f"the net leg cannot judge: the book's exposure {_num(nl.exposure_raw)}x is beyond "
+                 f"±{EW_EXPOSURE_MAX:g}")  # fmt: skip
     elif s.correction == "dsr":
         first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":

@@ -43,7 +43,9 @@ observed t is missing), ``zero_variance`` (a null whose observed t is missing be
 ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
 ``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
 ``degraded_reasons`` (the ``not_enough_data`` reasons, then ``bankrupt`` for a run whose attribution equity
-reached zero, in either ``on_bankrupt`` mode: not attainable), ``bankrupt`` (``{session, mode,
+reached zero, in either ``on_bankrupt`` mode, then ``net_leg_reference_bankrupt`` for a net leg whose reference
+went bankrupt first; ``attainable`` is false when it is not empty), ``analytic_leg`` (``net_leg`` when the net leg
+judges the analytic leg, with ``correction`` ``sidak`` and ``dsr`` None, else ``registered``), ``bankrupt`` (``{session, mode,
 raw_final_attribution}`` or ``None``), ``ruin`` (``{session, drawdown, level}`` or ``None``: a flag, no
 degradation), ``verdict`` (None) and ``reason``. ``Evaluation.degraded`` is true when ``degraded_reasons`` is not
 empty. See docs/BACKTEST.md (Evaluation).
@@ -433,9 +435,9 @@ def exposure_of(sheet: StrategySheet, real: BacktestResult) -> dict[str, Any]:
     eq, n = _exposure_cut(real)
     raw = _realised(eq, ew.realised)
     mean, sd = _target_moments(eq, real.decisions, real.targets, n)
-    target = 0.0 if mean is None else float(mean)
-    realised = 0.0 if raw is None else float(raw)
-    declared = declared_exposure(sheet)
+    target = 0.0 if mean is None else round(float(mean), EXPOSURE_DECIMALS)
+    realised = 0.0 if raw is None else round(float(raw), EXPOSURE_DECIMALS)
+    declared = round(declared_exposure(sheet), EXPOSURE_DECIMALS)
     if ew.exposure == "target_mean":
         source, free = "target_mean", target
     elif ew.exposure == "realised_mean":
@@ -619,7 +621,10 @@ class JudgedSeries:
     equal-weight book's, the cash return cancelling; ``scaled_benchmark``, the strategy's excess return minus
     ``exposure`` times the benchmark's), the sessions ``dates``, the ``values`` (a return per session), ``cut_at``
     (the earlier bankruptcy session of the two runs, ``None`` without one), the ``exposure`` the reference is held
-    at, and the ``disclosures`` (``net_leg_baseline_bankrupt``)."""
+    at, the ``disclosures`` (``net_leg_baseline_bankrupt``), ``reference_bankrupt`` (the reference's bankruptcy
+    session when the series stops before it) and ``strategy_sd`` (the standard deviation of the strategy's own
+    returns on the kept sessions: its attribution return against the equal-weight book, its excess return against
+    the scaled benchmark), the scale of ``NET_LEG_IDENTICAL_TOL``."""
 
     against: Literal["equal_weight", "scaled_benchmark"]
     dates: tuple[date, ...]
@@ -628,6 +633,23 @@ class JudgedSeries:
     exposure: float
     disclosures: tuple[Disclosure, ...] = ()
     reference_bankrupt: date | None = None
+    strategy_sd: float | None = None
+
+
+NET_LEG_IDENTICAL_TOL = 1e-9
+"""A judged series whose standard deviation is at most this times that of the strategy's own returns on the same
+sessions is the book's own matched reference [OURS]: a rule that holds every name differs from the matched book
+by rounding (about 1e-18 a session), which is no edge to test. Relative, as ``metrics.ZERO_SD_TOL`` is absolute."""
+
+EXPOSURE_DECIMALS = 12
+"""The decimals a net exposure is rounded to [OURS]: a mean of target weights at 1.1 reads 1.1000000000000003, and
+the matched book is the displayed baseline's run only when both exposures are equal."""
+
+
+def _sd(x: np.ndarray) -> float | None:
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    return float(np.std(x)) if x.size else None
 
 
 def _stop_session(res: BacktestResult) -> date | None:
@@ -688,7 +710,7 @@ def judged_series(
         ok = np.isfinite(v) & np.array(_keep(p.sessions, last, before), dtype=bool)
         disc = _reference_disclosure("benchmark", before)
         return JudgedSeries("scaled_benchmark", tuple(s for s, k in zip(p.sessions, ok, strict=True) if k), v[ok],
-                            before or last, x, disc, before)  # fmt: skip
+                            before or last, x, disc, before, _sd((p.y - p.y_cash)[ok]))  # fmt: skip
     if against != "equal_weight":
         raise QuantLabError("bad_option", f"no judged series against {against!r}")
     if ew_matched is None:
@@ -703,7 +725,7 @@ def judged_series(
     ok = np.isfinite(v)
     disc = _reference_disclosure("matched equal-weight book", before)
     return JudgedSeries("equal_weight", tuple(s for s, k in zip(common, ok, strict=True) if k), v[ok],
-                        before or last, x, disc, before)  # fmt: skip
+                        before or last, x, disc, before, _sd(a.loc[common].to_numpy(dtype=float)[ok]))  # fmt: skip
 
 
 def _reference_disclosure(what: str, before: date | None) -> tuple[Disclosure, ...]:
@@ -717,7 +739,9 @@ def _reference_disclosure(what: str, before: date | None) -> tuple[Disclosure, .
 def judged_inference(sheet: StrategySheet, js: JudgedSeries) -> RegisteredInference:
     """The analytic leg on a judged series: the EWC t of its mean (``ewc_mean``) on ``values - threshold`` in the
     hypothesis' direction, the threshold being the required margin over the reference (a return per session).
-    A series without variance (a book that is its own matched baseline) answers no edge: ``t = 0``, both p values
+    A series without variance (a book that is its own matched baseline: its standard deviation at most
+    ``NET_LEG_IDENTICAL_TOL`` times the strategy's returns', ``JudgedSeries.strategy_sd``, and its mean as small)
+    answers no edge: ``t = 0``, both p values
     1, no reason, disclosed ``net_leg_identical_to_baseline`` (not degraded); fewer than ``INFERENCE_MIN_N`` values
     give ``not_enough_data``. ``extra`` names ``against`` and ``exposure``."""
     h = sheet.hypothesis
@@ -733,7 +757,11 @@ def judged_inference(sheet: StrategySheet, js: JudgedSeries) -> RegisteredInfere
     if n < INFERENCE_MIN_N:
         return _inference(quantity, direction, threshold, estimate, math.nan, ewc_nu(n) if n else None, n,
                           "ewc_mean", "not_enough_data", extra, disc)  # fmt: skip
-    if float(np.ptp(v)) == 0.0:
+    scale = js.strategy_sd
+    tol = None if scale is None else NET_LEG_IDENTICAL_TOL * scale
+    if float(np.ptp(v)) == 0.0 or (
+        tol is not None and float(np.std(v)) <= tol and abs(float(v.mean())) <= tol
+    ):
         disc.append(Disclosure("net_leg_identical_to_baseline", "the judged series does not vary (the book is its "
                                "own matched reference): no edge over it, t 0 and p 1"))  # fmt: skip
         return RegisteredInference(quantity, direction, threshold, estimate, 0.0, 0.0, ewc_nu(n), 1.0, 1.0, n,
@@ -749,8 +777,11 @@ def judged_inference(sheet: StrategySheet, js: JudgedSeries) -> RegisteredInfere
 @dataclass(frozen=True)
 class NetLeg:
     """The net leg of the decision's analytic leg (see docs/BACKTEST.md, The net leg of long-biased books):
-    ``exposure`` the book's net exposure (``match``: ``target_mean`` or ``realised``), ``reference_exposure``
-    (``REFERENCE_EXPOSURE``; ``None`` for ``alpha`` and ``signal_link``), ``gap`` their difference, ``threshold``
+    ``exposure`` the exposure the matched reference is held at (the book's, ``match``: ``target_mean`` or
+    ``realised``; for the equal-weight book bounded by ``EW_EXPOSURE_MAX``), ``exposure_raw`` the book's own
+    (``clamped`` when they differ: the net leg cannot judge, ``net_leg_exposure_clamped``), ``reference_exposure``
+    (``REFERENCE_EXPOSURE``; ``None`` for ``alpha`` and ``signal_link``), ``gap`` the raw exposure's distance to it,
+    ``threshold``
     (``evaluation.net_leg.exposure_threshold``), ``against`` (``cash`` within the threshold or by the sheet,
     ``equal_weight``, ``scaled_benchmark``, ``alpha``, ``not_applicable``), ``judged`` (the judged inference, ``None``
     against cash), ``correction`` (``sidak`` with ``n_trials``, the family's variants, or ``none``) and
@@ -768,10 +799,13 @@ class NetLeg:
     match: str = "target_mean"
     disclosures: tuple[Disclosure, ...] = ()
     reference_bankrupt: str | None = None
+    exposure_raw: float | None = None
+    clamped: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe({
-            "exposure": self.exposure, "reference_exposure": self.reference_exposure, "gap": self.gap,
+            "exposure": self.exposure, "exposure_raw": self.exposure_raw, "clamped": self.clamped,
+            "reference_exposure": self.reference_exposure, "gap": self.gap,
             "threshold": self.threshold, "against": self.against, "match": self.match,
             "reference_bankrupt": self.reference_bankrupt,
             "judged": None if self.judged is None else self.judged.to_dict(), "correction": self.correction,
@@ -780,12 +814,23 @@ class NetLeg:
 
 
 def net_leg_exposure(sheet: StrategySheet, real: BacktestResult) -> float:
-    """The net exposure the net leg matches (``evaluation.net_leg.match``): the mean target net exposure
-    (``target_exposure``, 0 without a target) or the realised one (``exposure_of``)."""
+    """The net exposure the net leg's matched equal-weight book is held at (``evaluation.net_leg.match``): the mean
+    target net exposure (``target_exposure``, 0 without a target) or the realised one (``exposure_of``), rounded to
+    ``EXPOSURE_DECIMALS`` and bounded by ``EW_EXPOSURE_MAX`` in absolute value (beyond it the net leg cannot judge:
+    ``net_leg_exposure_clamped``). The scaled benchmark and the alpha build no book and read the raw exposure."""
+    raw = _net_leg_raw_exposure(sheet, real)
+    return max(-EW_EXPOSURE_MAX, min(EW_EXPOSURE_MAX, raw))
+
+
+def _net_leg_raw_exposure(sheet: StrategySheet, real: BacktestResult) -> float:
+    """``net_leg_exposure`` before the bound, rounded; 0 when not finite (or without a target or a live session)."""
     if sheet.evaluation.net_leg.match == "realised":
-        return float(exposure_of(sheet, real)["realised"])
-    t = target_exposure(real)
-    return 0.0 if t is None else float(t)
+        r = exposure_of(sheet, real)["realised_raw"]
+    else:
+        r = target_exposure(real)
+    if r is None or not math.isfinite(float(r)):
+        return 0.0
+    return round(float(r), EXPOSURE_DECIMALS)
 
 
 def _matched_at_cash(sheet: StrategySheet, nu: float) -> bool:
@@ -817,20 +862,24 @@ def net_leg(
     spec = sheet.evaluation.net_leg
     h = sheet.hypothesis
     n_trials = max(1, int(n_trials))
-    nu = net_leg_exposure(sheet, real)
+    nu = raw = _net_leg_raw_exposure(sheet, real)  # the matched equal-weight book alone is bounded (below)
     threshold = float(spec.exposure_threshold)
     ref = REFERENCE_EXPOSURE.get(h.quantity) if h is not None else None
     if ref is None:
-        return NetLeg(nu, None, None, threshold, "not_applicable", None, "none", n_trials, None, spec.match)
-    gap = nu - ref
+        return NetLeg(nu, None, None, threshold, "not_applicable", None, "none", n_trials, None, spec.match,
+                      exposure_raw=raw)  # fmt: skip
+    gap = raw - ref
     plain = "cash" if ref == 0.0 else "plain"  # the plain leg: the excess return over cash, the active return
     if abs(gap) <= threshold:
-        return NetLeg(nu, ref, gap, threshold, plain, None, "none", n_trials, None, spec.match)
-    what = f"the net exposure {nu:.4g} is {gap:+.4g} from the reference {ref:g} (beyond {threshold:g})"
+        return NetLeg(
+            nu, ref, gap, threshold, plain, None, "none", n_trials, None, spec.match, exposure_raw=raw
+        )
+    what = f"the net exposure {raw:.4g} is {gap:+.4g} from the reference {ref:g} (beyond {threshold:g})"
     if spec.against == "cash":
         disc = (Disclosure("net_leg_against_cash", f"{what}, and evaluation.net_leg.against is cash: the analytic "
                            "leg is the plain one, which measures the exposure's beta with any edge"),)  # fmt: skip
-        return NetLeg(nu, ref, gap, threshold, plain, None, "none", n_trials, None, spec.match, disc)
+        return NetLeg(nu, ref, gap, threshold, plain, None, "none", n_trials, None, spec.match, disc,
+                      exposure_raw=raw)  # fmt: skip
     js = None
     if spec.against == "alpha":
         against, judged = (
@@ -842,10 +891,20 @@ def net_leg(
         against, judged = "scaled_benchmark", judged_inference(sheet, js)
     else:
         below = float(sheet.evaluation.equal_weight.cash_below)
+        nu = max(-EW_EXPOSURE_MAX, min(EW_EXPOSURE_MAX, raw))
+        if (
+            nu != raw
+        ):  # a book at the bound would leave the rest of the exposure's market in the judged series
+            disc = (Disclosure(EXPOSURE_CLAMPED_REASON, f"{what}, beyond the matched book's bound +-{EW_EXPOSURE_MAX:g}: "
+                               f"held at {nu:g}x it would leave {raw - nu:+.4g}x of the market in the judged series, "
+                               "so the net leg cannot judge"),)  # fmt: skip
+            return NetLeg(nu, ref, gap, threshold, "equal_weight", None, "none", n_trials, None, spec.match, disc,
+                          exposure_raw=raw, clamped=True)  # fmt: skip
         if _matched_at_cash(sheet, nu):
             disc = (Disclosure("net_leg_matched_at_cash", f"{what}, but the matched book would be held at cash "
                                f"(below cash_below {below:g}): the analytic leg is the plain one"),)  # fmt: skip
-            return NetLeg(nu, ref, gap, threshold, "cash", None, "none", n_trials, None, spec.match, disc)
+            return NetLeg(nu, ref, gap, threshold, "cash", None, "none", n_trials, None, spec.match, disc,
+                          exposure_raw=raw)  # fmt: skip
         m = ew_matched if ew_matched is not None else equal_weight_run(sheet, catalog, real, nu)
         js = judged_series(sheet, real, against="equal_weight", exposure=nu, ew_matched=m)
         against, judged = "equal_weight", judged_inference(sheet, js)
@@ -864,7 +923,7 @@ def net_leg(
     # went first (a strategy bankrupt on that session or before is degraded by its own bankruptcy)
     broke = None if rb is None or (own is not None and own <= rb) else rb.isoformat()
     return NetLeg(nu, ref, gap, threshold, against, judged, "sidak", n_trials, corrected, spec.match,
-                  tuple(disc) + tuple(judged.disclosures), broke)  # fmt: skip
+                  tuple(disc) + tuple(judged.disclosures), broke, raw)  # fmt: skip
 
 
 def _try_registered(sheet, res, bench, until=None) -> tuple[RegisteredInference | None, str | None]:
@@ -957,6 +1016,7 @@ def comparisons(
     benchmark: BacktestResult | None,
     exposure: float,
     ew_matched: BacktestResult | None,
+    ew_reason: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """The ``COMPARISONS`` of ``real`` side by side, each against 0 in the hypothesis' direction (``greater``
     without one or for ``two_sided``), uncorrected: ``estimate``, ``t``, ``p_one_sided``, ``n``, ``method``,
@@ -965,21 +1025,40 @@ def comparisons(
     net leg's matched run: ``judged_series`` and ``judged_inference``), or, when that book is held at cash (below
     ``evaluation.equal_weight.cash_below``, ``ew_matched`` ``None``), the ``cash`` figures with a ``note``;
     ``benchmark`` the active return and ``alpha`` the Dimson alpha on ``benchmark`` (the sheet's benchmark run),
-    both ``reason: "no_benchmark"`` without one. A quantity that cannot be measured carries its reason."""
+    both ``reason: "no_benchmark"`` without one. A quantity that cannot be measured carries its reason;
+    ``ew_reason`` is why the equal-weight comparison has no figures (``net_leg_exposure_clamped``); a series cut
+    before its reference's bankruptcy carries ``net_leg_reference_bankrupt`` (the matched book, when it went before
+    the strategy) or ``benchmark_bankrupt`` (the benchmark and alpha comparisons) beside its figures."""
     direction = _comparison_direction(sheet)
     out: dict[str, dict[str, Any]] = {"cash": _compare(sheet, real, benchmark, "excess_return")}
-    if ew_matched is None or _matched_at_cash(sheet, exposure):
+    own = real.bankruptcy.session if real.bankruptcy is not None else None
+    if ew_reason is not None:
+        out["equal_weight"] = _comparison_entry(None, direction, reason=ew_reason, exposure=exposure,
+                                                note=f"no matched book at {exposure:.4g}x")  # fmt: skip
+    elif ew_matched is None or _matched_at_cash(sheet, exposure):
         below = float(sheet.evaluation.equal_weight.cash_below)
         out["equal_weight"] = {**out["cash"], "exposure": exposure,
                                "note": f"held at cash: net exposure {exposure:.4g} below cash_below {below:g}"}  # fmt: skip
     else:
         cs = _comparison_sheet(sheet, "excess_return")
         js = judged_series(cs, real, against="equal_weight", exposure=exposure, ew_matched=ew_matched)
-        out["equal_weight"] = _comparison_entry(judged_inference(cs, js), direction, exposure=exposure,
-                                                note=f"over the equal-weight book at {exposure:.4g}x")  # fmt: skip
+        note = f"over the equal-weight book at {exposure:.4g}x"
+        broke = None
+        rb = js.reference_bankrupt
+        if rb is not None:  # cut the session before the matched book's fall
+            note += f"; cut before the matched book's bankruptcy on {rb.isoformat()}"
+            if own is None or rb < own:  # the decision degrades for it (as in net_leg)
+                broke = REFERENCE_BANKRUPT_REASON
+        out["equal_weight"] = _comparison_entry(judged_inference(cs, js), direction, exposure=exposure, note=note,
+                                                reason=broke)  # fmt: skip
+    bb = getattr(benchmark, "bankruptcy", None)
+    bench_first = bb is not None and (own is None or bb.session < own)
     for k in ("benchmark", "alpha"):
         out[k] = (_compare(sheet, real, benchmark, _COMPARED[k]) if benchmark is not None
                   else _comparison_entry(None, direction, reason="no_benchmark"))  # fmt: skip
+        if bench_first and out[k]["reason"] is None:
+            out[k] = {**out[k], "reason": "benchmark_bankrupt",
+                      "note": f"cut before the benchmark's bankruptcy on {bb.session.isoformat()}"}  # fmt: skip
     return {k: out[k] for k in COMPARISONS}
 
 
@@ -1309,13 +1388,17 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
     for r in legs:
         reasons.extend(_leg_reasons(r, registered))
     judged = net_leg.judged if net_leg is not None else None
+    clamped = net_leg is not None and net_leg.clamped
+    if clamped:  # the net leg is the analytic leg and cannot judge: no corrected p
+        correction, corrected_p = "sidak", None
     if judged is not None:  # the analytic leg is the net leg: its series, Sidak with the family's variants
         if judged.reason == "not_enough_data" or judged.n < INFERENCE_MIN_N:
             reasons.append("too_few_observations")
         correction, corrected_p = "sidak", net_leg.corrected_p
     reasons = list(dict.fromkeys(reasons))
+    on_net = judged is not None or clamped
     analytic = _analytic_unavailable(judged if judged is not None else registered, correction, corrected_p,
-                                     None if judged is not None else dsr)  # fmt: skip
+                                     None if on_net else dsr)  # fmt: skip
     if analytic is not None:
         notes.append("analytic_leg_unavailable")
     ran = [r for r in legs if r.status != "not_run"]
@@ -1325,8 +1408,9 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
     broke = judged is not None and net_leg.reference_bankrupt is not None
     degraded = (
         reasons
-        + ([REFERENCE_BANKRUPT_REASON] if broke else [])
         + ([BANKRUPT_REASON] if bk is not None else [])
+        + ([REFERENCE_BANKRUPT_REASON] if broke else [])
+        + ([EXPOSURE_CLAMPED_REASON] if clamped else [])
     )
     attainable = (
         bool(ran) and all(r.status == "done" for r in ran) and not degraded and correction != "none"
@@ -1336,7 +1420,7 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
     # they have a t (``nulls.WORST_VALUE``) leans towards the strategy, and is valid only because of this
     return json_safe({
         "rule": DECISION_RULE, "correction": correction, "analytic_p_corrected": corrected_p,
-        "dsr": None if dsr is None or judged is not None else dsr.dsr, "null_p": null_p,
+        "dsr": None if dsr is None or on_net else dsr.dsr, "null_p": null_p,
         "null_legs": [{"kind": r.kind, "status": r.status, "p": r.p, "n_used": r.n_used} for r in legs],
         "attainable": attainable, "not_enough_data": reasons, "degraded_reasons": degraded,
         "bankrupt": None if bk is None else {"session": bk.session.isoformat(), "mode": bk.mode,
@@ -1344,9 +1428,14 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         "ruin": None if ruin is None else {"session": ruin.session.isoformat(), "drawdown": ruin.drawdown,
                                            "level": ruin.level},
         "disclosures": list(dict.fromkeys(notes)), "verdict": None, "reason": EXPLORATORY_REASON,
-        "analytic_leg": "net_leg" if judged is not None else "registered",
+        "analytic_leg": "net_leg" if on_net else "registered",
     })  # fmt: skip
 
+
+EXPOSURE_CLAMPED_REASON = "net_leg_exposure_clamped"
+"""The degraded reason of a net leg whose matched equal-weight book would be held beyond ``EW_EXPOSURE_MAX``: at
+the bound it would leave the rest of the book's exposure, a market beta, in the judged series, so the net leg
+cannot judge and the rule is not attainable [OURS]."""
 
 REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"
 """The degraded reason of a net leg whose reference (the matched book, the benchmark) went bankrupt first or on
@@ -1655,8 +1744,11 @@ def _evaluate(
     # one matched equal-weight book for the net leg and the comparison beside it (none when held at cash); the
     # displayed baseline's run is reused when it is held at the same exposure
     nu = net_leg_exposure(sheet, real)
+    clamped = nu != _net_leg_raw_exposure(
+        sheet, real
+    )  # no matched book beyond the bound: the net leg cannot judge
     matched = None
-    if not _matched_at_cash(sheet, nu):
+    if not clamped and not _matched_at_cash(sheet, nu):
         matched = runs.get(nu)
         if matched is None:
             matched = equal_weight_run(sheet, catalog, real, nu)
@@ -1666,7 +1758,8 @@ def _evaluate(
     estimate = None
     if null_estimate and ns.draws is None:
         estimate = null_run_estimate(sheet, catalog, real, workers=workers, registered=registered)
-    compared = comparisons(sheet, real, benchmark=bench, exposure=nu, ew_matched=matched)
+    compared = comparisons(sheet, real, benchmark=bench, exposure=nu, ew_matched=matched,
+                           ew_reason=EXPOSURE_CLAMPED_REASON if clamped else None)  # fmt: skip
     # 6. the cost sensitivity, from the booked costs
     costs = run_costs(sheet, real)
     if costs["net_at"] is not None:
@@ -1676,11 +1769,15 @@ def _evaluate(
     if nl.judged is not None and sheet.hypothesis is not None:
         m = _mde(nl.judged, np.zeros(0), "sidak", None, float(nl.n_trials))
         if any(d.code == "net_leg_identical_to_baseline" for d in nl.judged.disclosures):
+            none = "net_leg_identical_to_baseline"  # no edge to detect over itself
             m = {
                 **m,
                 "value": None,
-                "reason": "net_leg_identical_to_baseline",
-            }  # no edge to detect over itself
+                "reason": none,
+                "se": None,
+                "annualised": None,
+                "annualised_reason": none,
+            }
         mde[sheet.hypothesis.quantity] = m
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
     analytic = (_analytic_unavailable(nl.judged, "sidak", nl.corrected_p, None) if nl.judged is not None

@@ -204,8 +204,10 @@ Under `stop` every statistic stops at `b`: the registered series keeps the sessi
 the signal link, the decisions at or before `b`'s close), counted in `dropped["after_bankruptcy"]`; the metrics
 read the sessions up to and including `b`, and so do the result's inference and card split ([the
 result](#the-result-and-the-run-directory)); the search ledger stores the cut series; a null draw is cut at its
-own bankruptcy ([nulls](#nulls)). A benchmark that went bankrupt before the strategy cuts the paired series at
-its own session and is disclosed (`benchmark_bankrupt`, not a degraded reason). In both modes the decision lists
+own bankruptcy ([nulls](#nulls)). A benchmark that goes bankrupt first or on the strategy's session, in either
+mode, ends the paired series strictly before its bankruptcy session (its fall to zero would read as a +100 %
+active return), the same rule as the net leg's reference; one that went first is disclosed
+(`benchmark_bankrupt`, not a degraded reason of the plain leg). In both modes the decision lists
 `bankrupt` in `degraded_reasons` (never in `not_enough_data`), the rule is not attainable and the command line
 exits 3 with `[bankrupt]` ([evaluation](#evaluation)). A bankrupt run is never attainable: the null's worst value
 for draws bankrupt before they have a t leans towards the strategy, and is sound only because of this.
@@ -1243,7 +1245,8 @@ correlation or a slope is not a return: `annualised` is null with `annualised_re
 **Decision** (`decision`): `rule` ("corrected analytic p < 0.05 and null p < 0.05"), `correction`,
 `analytic_p_corrected`, `dsr`, `null_p` (`combined_null_p`: the larger p of the legs run), `null_legs` (kind,
 status, p, usable draws), `attainable`, `not_enough_data`, `degraded_reasons`, `bankrupt`, `ruin`,
-`disclosures`, `verdict: null` and `reason`
+`disclosures`, `analytic_leg` (`net_leg` when the net leg judges the analytic leg: `correction` `sidak`, `dsr` null,
+`analytic_p_corrected` the net leg's; else `registered`), `verdict: null` and `reason`
 ("exploratory: no confirmatory gate yet"). `not_enough_data` names `rho_c_ge_1` (the Amihud–Hurvich ρ̂ᶜ at or above 1),
 `independent_shifts_below_min` (the time shift's ⌊T_d/g⌋ or its offsets below its `min_independent`, carried in
 the leg's `details`), `finite_shifts_below_min` (enough offsets, fewer than `min_independent` with a finite t,
@@ -1261,8 +1264,13 @@ names why: the DSR's reason or the registered inference's), `no_hypothesis`; `ra
 `analytic_leg_unavailable`, `no_hypothesis` and `baseline_missing` also join the result's disclosures. The
 module's constants are reached with `importlib.import_module("quant_lab.backtest.evaluate")` (the package's
 `evaluate` is the function). `degraded_reasons` is the `not_enough_data` list followed by `bankrupt` when the
-run's attribution equity reached zero ([bankruptcy](#bankruptcy), in either `on_bankrupt` mode): a bankruptcy is
-its own reason, never a `not_enough_data` one, and the rule is not attainable. `bankrupt` is `{session, mode,
+run's attribution equity reached zero ([bankruptcy](#bankruptcy), in either `on_bankrupt` mode), then
+`net_leg_reference_bankrupt` when the net leg's reference went bankrupt first, then `net_leg_exposure_clamped`
+when the matched equal-weight book would sit beyond ±10 (the net leg cannot judge: `analytic_leg` `net_leg`, no
+corrected p): each is its own reason, never a `not_enough_data` one, and `attainable` is false when
+`degraded_reasons` is not empty. The command line prints `[degraded_data]` for the `not_enough_data` reasons,
+`[bankrupt]`, `[reference_bankrupt]` (the reference's date) and `[exposure_clamped]` (the book's exposure) on their
+own lines, in that order. `bankrupt` is `{session, mode,
 raw_final_attribution}` or `None`; `ruin` is `{session, drawdown, level}` or `None` (`evaluation.ruin_level`: a
 flag, not a degraded reason). `Evaluation.degraded` is true when `degraded_reasons` is not empty.
 
@@ -1343,7 +1351,8 @@ The plain box (`plain`): `question`, `answer`, `lookahead`, `n_variants` (the le
 "(the sheet id: no family declared)" when the family is the default, the identical series merged), `mde_text`
 (with its annualised figure), `confidence` (the leg that judged: the corrected analytic p or the net leg's
 "judged against an equal-weight book at <x>x exposure: t <t>, Šidák p <p> over <n> trials", or "judged against the
-benchmark scaled to <x>x exposure", or "judged by its alpha on <benchmark>"; the null p; "bankrupt on <date>"),
+benchmark scaled to <x>x exposure", or "judged by its alpha on <benchmark>"; "the net leg cannot judge: the book's
+exposure <x>x is beyond ±10" for a matched book beyond its bound; the null p; "bankrupt on <date>"),
 `costs_text` (`costs.costs_text`), `null_text` (the plain words of each null leg that ran, `nulls.NULL_PLAIN_TEXT`,
 its p and "compared on gross returns (before costs); net p <p>", and the threshold sentence when the threshold is
 not 0) and `what_it_does_not_show`.
@@ -1668,7 +1677,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   status (`journal.jsonl`, `result.json`, ...: a run directory, not a dry run's) is `[bad_out_dir]`, nothing
   removed. A `suspect` verdict exits `1` with `[dryrun_suspect]`
   (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists degraded
-  reasons exits `3` with `[degraded_data]`, `[reference_bankrupt]` and `[bankrupt]` as `run` does: the run cannot
+  reasons exits `3` with `[degraded_data]`, `[bankrupt]`, `[reference_bankrupt]` and `[exposure_clamped]` as `run`
+  does: the run cannot
   answer, which is not a success; `--degraded-ok` exits `0` there with the same lines as warnings; else `0`.
 - `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]
   [--degraded-ok]` runs the sheet on the catalog it builds
@@ -1726,9 +1736,10 @@ written journal that does not check (`[journal_check_failed]`); or a journal che
 see [the decision rule's components](#evaluation): too few observations, ρ̂ᶜ at or above 1, fewer than 20
 independent shifts or usable draws, and `bankrupt`), exploratory runs included. The run directory is written and
 the summary printed first, then `quant-lab: [degraded_data] the data cannot answer: [...]` goes to stderr for the
-data reasons, `quant-lab: [reference_bankrupt] the net leg's reference went bankrupt on <date> ...` for a net leg
-whose reference went bankrupt first (`net_leg_reference_bankrupt`), and `quant-lab: [bankrupt] the capital fell to
-zero on <date> ...` for a bankruptcy (each that applies). With `--degraded-ok` (`run` and `dryrun`) the code is `0`
+data reasons, `quant-lab: [bankrupt] the capital fell to zero on <date> ...` for a bankruptcy, `quant-lab:
+[reference_bankrupt] the matched reference went bankrupt on <date> ...` for a net leg whose reference went bankrupt
+first (`net_leg_reference_bankrupt`) and `quant-lab: [exposure_clamped] the exposure <x>x is beyond the matched
+book's bound ...` (`net_leg_exposure_clamped`), one line each that applies, in the order of `degraded_reasons`. With `--degraded-ok` (`run` and `dryrun`) the code is `0`
 and the same lines are printed as warnings (`quant-lab: warning [<code>] ...`): for a client that reads the reasons
 itself. A failed look-ahead test, journal check or suspect dry run still exits `1`.
 "The data cannot answer" is not a success: an exit `0` would let a client, or an LLM driving the command, read
@@ -1758,7 +1769,7 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
-`[reference_bankrupt]` or `[bankrupt]` on stderr). `--degraded-ok` on `run` and `dryrun` turns `3` into `0` and
+`[bankrupt]`, `[reference_bankrupt]` or `[exposure_clamped]` on stderr). `--degraded-ok` on `run` and `dryrun` turns `3` into `0` and
 prints the same lines as warnings; it never hides a `1`.
 
 ## Examples
@@ -1873,7 +1884,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | null draw bankrupt before a t | the worst value in the tested direction (`-inf` for `greater`, `+inf` for `less`, 0 for the two-sided abs t) on the compared and the net statistic when the p is computed, never dropped (the report's `draws_detail` keeps what was computed, NaN, with `bankrupt: no_t`, so a reader recomputing the p applies the same rule); counted with the cut draws in `null_draws_bankrupt`; under `on_bankrupt: continue` a draw without a t is dropped as before | `nulls.WORST_VALUE`, `nulls.null_score` | [OURS] |
 | statistics after a bankruptcy | under `on_bankrupt: stop`: session series up to the bankruptcy session, decision series the decisions at or before its close (`dropped["after_bankruptcy"]`); benchmark pairs cut at the earlier bankruptcy of the strategy and the benchmark; the time shift's scored span and the one-entity series likewise | `inference.bankruptcy_cut`, `inference.live_decisions`, `inference.statistic_series` | the specification; the pairs' earlier cut [OURS] |
 | metrics after a bankruptcy | sessions up to and including the bankruptcy session (the result's inference and card split too); turnover on the decisions strictly before its close and the cash legs on their intervals up to the one holding it; curve gaps and `equity_not_positive` on the attribution as booked | `inference.metrics_cut`, `BacktestResult.raw_attribution` | the specification; turnover, cash legs and gaps [OURS] |
-| benchmark bankrupt first | the pairs stop at the benchmark's bankruptcy session; disclosed `benchmark_bankrupt`, not a degraded reason | `inference.statistic_series` | [OURS] |
+| benchmark bankrupt first | the pairs end strictly before the benchmark's bankruptcy session, in either mode; disclosed `benchmark_bankrupt`, not a degraded reason | `inference._benchmark_pairs`, `inference.statistic_series` | [OURS] |
 | bankrupt degraded reason | `bankrupt`, after the `not_enough_data` reasons in `degraded_reasons`; not attainable; exit 3 with `[bankrupt]` | `evaluate.BANKRUPT_REASON`, `cli.BANKRUPT_CODE` | the specification |
 | net-bias disclosure | a relative gap above 1 % between the null's mean turnover and the real run's; `two_sided` sides by the null's mean net t; information on `p_net` only (the leg compares on gross) | `nulls.NET_TURNOVER_RTOL`, `nulls._net_disclosure` | [OURS] |
 | relabelling minimum | every decision with fewer than 2 scored names, or one entity, is `[null_identity]` | `nulls.RELABEL_MIN_SCORED` | [OURS] |
@@ -1915,13 +1926,15 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | null run-time estimate | opt-in; one timed draw scaled to the proposed draws (or the time shift's offsets) over the workers; never in `result.json` | `evaluate(null_estimate=)`, `RunOptions.null_estimate`, `backtest run --null-estimate` | spec; opt-in [OURS] |
 | annualised minimum detectable effect | a return per session × 252, the Sharpe form × √252; none for a rank correlation or a slope | `evaluate._mde` | spec; none for non-returns [OURS] |
 | Amihud–Hurvich oversize disclosure | one-sided, `rho_c` at least 0.95 (or unknown) | `inference.AH_PERSISTENT_RHO` | [OURS] |
-| cost multiples | the net excess at 2x and 5x the declared costs, from the booked costs (first order: the sizing does not follow; borrow and financing not scaled) | `costs.COST_MULTIPLES` | spec |
+| cost multiples | the net excess at 2x and 5x the declared costs, from the booked costs (first order: the sizing does not follow; borrow and financing not scaled); each tests beating cash (`direction` `greater`, whatever the hypothesis' direction), and a non-positive gross mean reads "does not beat cash before costs" | `costs.COST_MULTIPLES` | spec |
 | break-even cost | `1e4 mean(g) / mean(v)` bp of the traded value; `mean(g) / mean(k)` of the declared costs; a non-positive gross mean reported as computed | `costs.cost_sensitivity` | spec |
 | cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless, warned) | `validate.COST_TIERS` | [OURS] |
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
-| net leg identical to its baseline | a judged series without variance: t 0, p 1, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference` | [OURS] |
+| net leg identical to its baseline | a judged series whose sd is at most 1e-9 times the strategy's returns' (rounding: a rule holding every name): t 0, p 1, no MDE, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference`, `evaluate.NET_LEG_IDENTICAL_TOL` | [OURS] |
+| exposure rounding | net exposures rounded to 12 decimals, so a mean target of 1.1 matches a baseline declared at 1.1 | `evaluate.EXPOSURE_DECIMALS` | [OURS] |
+| net leg exposure bound | the matched equal-weight book is held within ±10; a book beyond it cannot be judged: decision degraded (`net_leg_exposure_clamped`, `[exposure_clamped]` on the command line, the equal-weight comparison's `reason`), `NetLeg.exposure` the bound and `exposure_raw` the book's; the scaled benchmark and the alpha build no book and read the raw exposure | `evaluate.net_leg_exposure`, `evaluate.EXPOSURE_CLAMPED_REASON`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |
-| reference bankrupt in the net leg | the judged series ends strictly before the reference's bankruptcy session, in either mode; a reference bankrupt first degrades the decision (`net_leg_reference_bankrupt`) | `evaluate.judged_series`, `evaluate.REFERENCE_BANKRUPT_REASON` | [OURS] |
+| reference bankrupt in the net leg | the judged series ends strictly before the reference's bankruptcy session, in either mode; a reference bankrupt first degrades the decision (`net_leg_reference_bankrupt`, `[reference_bankrupt]` on the command line) and the equal-weight comparison carries it as its `reason` | `evaluate.judged_series`, `evaluate.REFERENCE_BANKRUPT_REASON` | [OURS] |
 | time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |
 | common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |

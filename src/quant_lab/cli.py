@@ -8,9 +8,10 @@ below the floor at the declared effect, or too many skipped periods). A missing 
 is not degraded data (panel methods have none): the report lists it under limitations. ``backtest run``
 exits ``3`` too, after writing the run directory, when the run's decision lists degraded reasons
 (``degraded_reasons``: the ``not_enough_data`` reasons, ``[degraded_data]`` on stderr, then ``bankrupt``,
-``[bankrupt]``; a net leg whose reference went bankrupt first, ``[reference_bankrupt]``), and so does ``backtest
-dryrun`` (its real run's decision) when its verdict is ``clean``; ``--degraded-ok`` on either exits ``0`` and prints
-those lines as warnings. A ``suspect`` dry run exits ``1`` (``[dryrun_suspect]``) after writing ``dryrun.json``.
+``[bankrupt]``, then ``net_leg_reference_bankrupt``, ``[reference_bankrupt]``, then ``net_leg_exposure_clamped``,
+``[exposure_clamped]``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
+``--degraded-ok`` on either exits ``0`` and prints those lines as warnings. A ``suspect`` dry run exits ``1``
+(``[dryrun_suspect]``) after writing ``dryrun.json``.
 
 A study or pre-registration argument may be a file or a folder (its ``prereg.yaml`` when present, else
 its ``study.yaml``); a file is recognised by its ``schema``. Relative paths in the study's source configs
@@ -497,16 +498,18 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 # ``readable`` [OURS: a client gets one signal for a journal that does not check].
 UNREADABLE_CHECK = "readable"
 # A complete run whose decision lists degraded reasons (``degraded_reasons``: the ``not_enough_data`` reasons, then
-# ``bankrupt``; exploratory runs included) exits ``EXIT_DEGRADED`` after every file is written, with
-# ``quant-lab: [degraded_data] ...`` on stderr for the data reasons (phase 1's line) and ``quant-lab: [bankrupt] ...``
-# for a bankruptcy, ``quant-lab: [reference_bankrupt] ...`` for a net leg whose reference went bankrupt first:
-# "the run cannot answer" is not a success [OURS]. ``--degraded-ok`` exits ``EXIT_OK`` instead and prints the same
-# lines as warnings (``quant-lab: warning [<code>] ...``). An error exit (a failed look-ahead test or journal check,
-# a suspect dry run) takes precedence either way.
+# ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``; exploratory runs included)
+# exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that order: ``quant-lab:
+# [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``, ``[reference_bankrupt] ...``
+# and ``[exposure_clamped] ...``: "the run cannot answer" is not a success [OURS]. ``--degraded-ok`` exits
+# ``EXIT_OK`` instead and prints the same lines as warnings (``quant-lab: warning [<code>] ...``). An error exit (a
+# failed look-ahead test or journal check, a suspect dry run) takes precedence either way.
 DEGRADED_CODE = "degraded_data"
 BANKRUPT_CODE = "bankrupt"
+REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"  # evaluate.REFERENCE_BANKRUPT_REASON (a test checks)
 REFERENCE_BANKRUPT_CODE = "reference_bankrupt"
-REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"  # evaluate.REFERENCE_BANKRUPT_REASON
+EXPOSURE_CLAMPED_REASON = "net_leg_exposure_clamped"  # evaluate.EXPOSURE_CLAMPED_REASON (a test checks)
+EXPOSURE_CLAMPED_CODE = "exposure_clamped"
 
 
 def _degraded_reasons(decision: dict | None) -> list[str]:
@@ -520,29 +523,39 @@ def _degraded_reasons(decision: dict | None) -> list[str]:
 
 def _degraded_lines(decision: dict | None, where: str, net_leg: dict | None = None) -> list[tuple[str, str]]:
     """``(code, message)`` per degraded line of ``decision`` (``where`` names the result: "the result's
-    decision"): ``degraded_data`` for the data reasons, ``reference_bankrupt`` for a net leg whose reference went
-    bankrupt first (its date from ``net_leg``), ``bankrupt`` for a bankruptcy."""
+    decision"), in the order of ``degraded_reasons``: ``degraded_data`` for the data reasons, ``bankrupt``,
+    ``reference_bankrupt`` (a net leg whose matched reference went bankrupt first; its date from ``net_leg``, the
+    result's block) and ``exposure_clamped`` (a book beyond the matched book's bound; its raw exposure)."""
     reasons = _degraded_reasons(decision)
     out = []
-    data = [r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON)]
+    data = [
+        r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON)
+    ]
     if data:
         out.append((DEGRADED_CODE, f"the data cannot answer: {data} (see {where})"))
-    if REFERENCE_BANKRUPT_REASON in reasons:
-        on = (net_leg or {}).get("reference_bankrupt")
-        msg = f"the net leg's reference went bankrupt on {on}, not after the strategy: the net leg cannot answer"
-        out.append((REFERENCE_BANKRUPT_CODE, f"{msg} (see {where})"))
     if BANKRUPT_CODE in reasons:
         bk = (decision or {}).get("bankrupt") or {}
-        msg = f"the capital fell to zero on {bk.get('session')} (on_bankrupt {bk.get('mode')}): the run cannot answer"
+        msg = (f"the capital fell to zero on {bk.get('session')} (on_bankrupt {bk.get('mode')}): the run cannot "
+               "answer")  # fmt: skip
         out.append((BANKRUPT_CODE, f"{msg} (see {where})"))
+    nl = net_leg or {}
+    if REFERENCE_BANKRUPT_REASON in reasons:
+        on = nl.get("reference_bankrupt") or "an unknown session"
+        msg = f"the matched reference went bankrupt on {on}: the net leg cannot judge"
+        out.append((REFERENCE_BANKRUPT_CODE, f"{msg} (see {where})"))
+    if EXPOSURE_CLAMPED_REASON in reasons:
+        raw = nl.get("exposure_raw")
+        what = "an exposure" if raw is None else f"the exposure {raw:g}x"
+        msg = f"{what} is beyond the matched book's bound: the net leg cannot judge"
+        out.append((EXPOSURE_CLAMPED_CODE, f"{msg} (see {where})"))
     return out
 
 
 def _report_degraded(
-    decision: dict | None, where: str, *, degraded_ok: bool = False, net_leg: dict | None = None
+    decision: dict | None, where: str, net_leg: dict | None = None, *, degraded_ok: bool = False
 ) -> int:
-    """Print the degraded lines of ``decision`` and return ``EXIT_DEGRADED``, or ``EXIT_OK`` when it lists no
-    degraded reason; with ``degraded_ok`` the lines are warnings and the code ``EXIT_OK``."""
+    """Print the degraded lines of ``decision`` (``_degraded_lines``) and return ``EXIT_DEGRADED``, or ``EXIT_OK``
+    when it lists no degraded reason; with ``degraded_ok`` the lines are warnings and the code ``EXIT_OK``."""
     lines = _degraded_lines(decision, where, net_leg)
     for code, msg in lines:
         if degraded_ok:
@@ -711,8 +724,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
     if lookahead.status == "vacuous":
         _warn("lookahead_vacuous", lookahead.box_text())
         code = VACUOUS_LOOKAHEAD_EXIT
-    if _report_degraded(result.decision, "the result's decision", degraded_ok=args.degraded_ok,
-                        net_leg=result.net_leg) == EXIT_DEGRADED:  # fmt: skip
+    if _report_degraded(result.decision, "the result's decision", result.net_leg,
+                        degraded_ok=args.degraded_ok) == EXIT_DEGRADED:  # fmt: skip
         code = EXIT_DEGRADED
     return code
 
@@ -766,7 +779,7 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
     if d.verdict == "suspect":
         raise QuantLabError("dryrun_suspect", "the dry run is suspect: " + "; ".join(d.failing))
     return _report_degraded(
-        result.decision, "the run's decision", degraded_ok=args.degraded_ok, net_leg=result.net_leg
+        result.decision, "the run's decision", result.net_leg, degraded_ok=args.degraded_ok
     )
 
 

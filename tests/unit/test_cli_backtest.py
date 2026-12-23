@@ -1013,15 +1013,81 @@ def test_dryrun_degraded_ok(folder, tmp_path, small_dryrun):
     assert json.loads(stdout)["degraded_reasons"] == ["too_few_observations"]
 
 
-def test_reference_bankrupt_has_its_own_line(capsys):
-    from quant_lab.cli import _report_degraded
+def test_a_bankrupt_reference_has_its_own_line(capsys):
+    from quant_lab import cli
 
-    decision = {"degraded_reasons": ["net_leg_reference_bankrupt"], "not_enough_data": []}
-    code = _report_degraded(decision, "the result's decision", net_leg={"reference_bankrupt": "2024-03-01"})
+    d = {"degraded_reasons": ["net_leg_reference_bankrupt"], "not_enough_data": []}
+    code = cli._report_degraded(d, "the result's decision", {"reference_bankrupt": "2024-01-31"})
     err = capsys.readouterr().err
-    assert code == EXIT_DEGRADED
+    assert code == cli.EXIT_DEGRADED
     assert (
-        err.startswith("quant-lab: [reference_bankrupt] ")
-        and "2024-03-01" in err
-        and "[degraded_data]" not in err
+        "[reference_bankrupt] the matched reference went bankrupt on 2024-01-31: the net leg cannot judge"
+        in err
     )
+    assert "[degraded_data]" not in err
+
+
+def test_degraded_lines_follow_the_reasons_order(capsys):
+    import importlib
+
+    from quant_lab import cli
+
+    ev = importlib.import_module("quant_lab.backtest.evaluate")
+    assert cli.REFERENCE_BANKRUPT_REASON == ev.REFERENCE_BANKRUPT_REASON
+    assert cli.EXPOSURE_CLAMPED_REASON == ev.EXPOSURE_CLAMPED_REASON
+    d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
+                              "net_leg_exposure_clamped"],
+         "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
+    cli._report_degraded(
+        d, "the result's decision", {"reference_bankrupt": "2024-01-31", "exposure_raw": 12.0}
+    )
+    lines = capsys.readouterr().err.splitlines()
+    tags = [ln.split("]")[0].split("[")[-1] for ln in lines]
+    assert tags == ["degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped"]
+    assert "net_leg_reference_bankrupt" not in lines[0] and "net_leg_exposure_clamped" not in lines[0]
+    assert "12" in lines[3]
+
+
+def test_a_run_whose_matched_book_goes_bankrupt_exits_3(tmp_path):
+    """B rises a little, A is flat then falls 80 %: the 3x momentum book holds B only, the matched equal-weight
+    book at 3x holds 1.5x of A and goes bankrupt; the run exits 3 with its own line."""
+    from datetime import date
+
+    from backtest_world import CrashWorld
+    from quant_lab.pit.calendar import TradingCalendar
+
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 6, 28))
+    w = CrashWorld(days, signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 5, "skip": 0}}},
+                   portfolio={"top_k": {"k": 1}, "long_only": True, "gross": 3.0}, schedule={"daily": True},
+                   evaluation={"lookahead_check": "off"},
+                   hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
+    w.entities = ("A", "B")
+    pa = 100.0
+    for i, d in enumerate(days):
+        pa *= 0.2 if i == 60 else 1.0
+        w.price("A", d, pa)
+        w.price("B", d, 100.0 * 1.0005**i)
+    sheet = w.write(tmp_path / "w")
+    code, _, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    assert code == 3, stderr
+    assert "[reference_bankrupt] the matched reference went bankrupt on" in stderr
+
+
+def test_degraded_ok_turns_every_line_into_a_warning(capsys):
+    from quant_lab import cli
+
+    d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
+                              "net_leg_exposure_clamped"],
+         "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
+    code = cli._report_degraded(
+        d,
+        "the result's decision",
+        {"reference_bankrupt": "2024-01-31", "exposure_raw": 12.0},
+        degraded_ok=True,
+    )
+    lines = capsys.readouterr().err.splitlines()
+    assert code == cli.EXIT_OK
+    assert [ln.split("]")[0] for ln in lines] == [
+        f"quant-lab: warning [{c}"
+        for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped")
+    ]
