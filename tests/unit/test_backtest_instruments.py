@@ -488,3 +488,190 @@ def test_action_session_helper():
         MON, MON, MON, date(2024, 12, 26)]  # fmt: skip
     book = InstrumentBook.from_sheet(World(("A",)).sheet())
     assert book.action_session(SAT) == MON and book.action_session(MON) == MON
+
+
+# --- a dividend moved across a split, collisions on the latest values, the slack's residual ------------------
+
+THANKSGIVING = date(2024, 11, 28)
+
+
+def _cross_world(div_day: date, split_day: date, *, entity_split: str = "A") -> World:
+    """Closes 100 then 50 from the session after ``div_day``; a 1.00 dividend and a 2:1 split."""
+    w = World(("A", "B"))
+    s = CAL.next_session(div_day) if not CAL.is_session(div_day) else div_day
+    for d in CAL.sessions_in_range(s - timedelta(days=10), s + timedelta(days=10)):
+        w.price("A", d, 100.0 if d < s else 50.0)
+        w.price("B", d, 100.0)
+    w.dividend("A", div_day, 1.0, known=close_at(date(2024, 3, 1)))
+    return w.split(entity_split, split_day, 2.0, known=close_at(date(2024, 3, 1)))
+
+
+@pytest.mark.parametrize(("div_day", "split_day"), [(SAT, MON), (THANKSGIVING, date(2024, 11, 29)),
+                                                    (SAT, date(2024, 3, 17))])  # fmt: skip
+def test_a_dividend_moved_across_a_split_is_refused(div_day, split_day):
+    with pytest.raises(
+        QuantLabError, match=r"^\[dividend_crosses_split\].*post-split units.*correct the date"
+    ):
+        _check(_cross_world(div_day, split_day))
+
+
+def test_a_split_moved_before_a_dividend_is_booked_in_post_split_units():
+    ev = [e for e in events(_cross_world(MON, SAT)) if type(e).__name__ == "NewMark" and e.session == MON]
+    assert ev[0].growth == pytest.approx((50.0 * 2 + 1.0 * 2) / 100.0)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["same_day", "other_entity", "pre_split", "after_the_period", "neutral_split"],
+)
+def test_a_moved_dividend_and_a_split_that_do_not_cross_pass(case):
+    if case == "same_day":
+        _check(_cross_world(SAT, SAT))
+    elif case == "other_entity":
+        _check(_cross_world(SAT, MON, entity_split="B"))
+    elif case == "pre_split":
+        _check(_cross_world(SAT, MON), dividend_basis="pre_split")
+    elif case == "after_the_period":
+        w = _cross_world(SAT, MON)
+        w.end = date(2024, 3, 15)
+        _check(w)
+    else:
+        w = _cross_world(SAT, MON)
+        w.rows = [r for r in w.rows if r["series_id"] != "splits"]
+        _check(w.split("A", MON, 1.0))
+
+
+def test_collisions_read_the_latest_value_of_each_date():
+    w = World(("A",)).price("A", date(2024, 3, 15), 100).price("A", MON, 100)
+    w.dividend("A", SAT, 0.5, known=close_at(date(2024, 3, 1))).dividend("A", MON, 0.4)
+    with pytest.raises(QuantLabError, match=r"^\[action_session_collision\]"):
+        _check(w)
+    w.dividend("A", SAT, 0.0, known=close_at(date(2024, 3, 5)))  # the Saturday row withdrawn
+    _check(w)
+
+
+def test_a_neutral_split_never_collides():
+    w = (
+        World(("A",))
+        .price("A", date(2024, 3, 15), 100)
+        .price("A", MON, 50)
+        .split("A", SAT, 1.0)
+        .split("A", MON, 2.0)
+    )
+    _check(w)
+
+
+def test_a_collision_after_the_period_never_refuses():
+    w = World(("A",), end=date(2024, 12, 31)).price("A", date(2024, 3, 15), 100)
+    early = close_at(date(2024, 3, 1))
+    w.dividend("A", date(2025, 3, 15), 0.5, known=early).dividend("A", date(2025, 3, 17), 0.4, known=early)
+    _check(w)
+
+
+def test_the_collision_message_names_the_superseded_row_first():
+    w = World(("A",)).price("A", date(2024, 3, 15), 100).dividend("A", SAT, 0.5).dividend("A", MON, 0.4)
+    with pytest.raises(
+        QuantLabError, match=r"correct the date or remove the superseded row.*summed dividend"
+    ):
+        _check(w)
+
+
+def test_a_withdrawn_saturday_dividend_beside_a_monday_one_books_the_monday_one():
+    w = (
+        World(("A",))
+        .price("A", date(2024, 3, 15), 100)
+        .price("A", MON, 99.0)
+        .price("A", date(2024, 3, 19), 99.0)
+    )
+    w.dividend("A", SAT, 0.5, known=close_at(date(2024, 3, 1))).dividend(
+        "A", MON, 1.0, known=close_at(date(2024, 3, 1))
+    )
+    w.dividend("A", SAT, 0.0, known=close_at(date(2024, 3, 5)))
+    ev = [e for e in events(w) if type(e).__name__ == "NewMark" and e.session == MON]
+    assert ev[0].growth == pytest.approx(1.0)
+
+
+def test_an_action_outside_the_calendar_names_its_series_and_entity():
+    w = World(("A",)).price("A", date(2024, 3, 15), 100).dividend("A", date(1975, 1, 4), 0.5)
+    with pytest.raises(QuantLabError, match=r"^\[calendar_out_of_range\].*mkt:dividends.*A 1975-01-04"):
+        _check(w)
+
+
+def test_dated_after_known_allowed_on_a_class_that_says_so():
+    """A return fixed in advance (a bill bought at a declared rate) is dated weeks after it is known."""
+    k = {
+        "bill": {
+            "kind": "return",
+            "source": "mkt",
+            "currency": "USD",
+            "returns": "returns",
+            "dated_after_known": "allow",
+        }
+    }
+    w = (
+        World(("A",))
+        .ret("A", date(2024, 1, 2), 0.0)
+        .ret("A", date(2024, 1, 31), 0.004, known=close_at(date(2024, 1, 2)))
+    )
+    book = _check(w, kinds=k)
+    allowed = {d.code: d for d in book.disclosures}["dated_after_known_allowed"]
+    assert allowed.count == 1 and "mkt:returns" in allowed.message
+    k["bill"]["dated_after_known"] = "refuse"
+    with pytest.raises(
+        QuantLabError, match=r"^\[dated_after_known\].*session before valid_date.*dated_after_known: allow"
+    ):
+        _check(w, kinds=k)
+
+
+def test_dated_after_known_defaults_to_refuse_on_every_kind():
+    s = World(("A",)).sheet(kinds={
+        "p": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"},
+        "i": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
+        "r": {"kind": "return", "source": "mkt", "currency": "USD", "returns": "returns"}})  # fmt: skip
+    assert {c.dated_after_known for c in s.instruments.values()} == {"refuse"}
+
+
+def _book(calendar: str) -> InstrumentBook:
+    return InstrumentBook({"stock": World(("A",)).sheet(kinds=PRICE_ONLY).instruments["stock"]}, calendar)
+
+
+@pytest.mark.parametrize(
+    ("calendar", "known", "valid", "ok"),
+    [
+        # Monday 20:00 UTC is Tuesday 07:00 in Sydney: the local date (Tuesday) decides, so Wednesday passes
+        ("XASX", "mon", date(2024, 3, 6), True),
+        ("XASX", "mon", date(2024, 3, 7), False),
+        ("24/7", "mon", date(2024, 3, 5), True),  # Monday 20:00 UTC: Tuesday is the next session
+        ("24/7", "mon", date(2024, 3, 6), False),
+        ("24/7", "sat", date(2024, 3, 10), True),  # Saturday is a session on 24/7: Sunday passes
+        ("24/7", "sat", date(2024, 3, 11), False),
+    ],
+)
+def test_dated_after_known_on_other_calendars(calendar, known, valid, ok):
+    from datetime import UTC
+
+    k = datetime(2024, 3, 9, 12, 0, tzinfo=UTC) if known == "sat" else datetime(2024, 3, 4, 20, 0, tzinfo=UTC)
+    w = World(("A",)).price("A", valid, 100.0, known=k, observed=k)
+    book = _book(calendar)
+    view = PointInTimeView(w.catalog(), END)
+    if ok:
+        book.check_inputs(view)
+    else:
+        with pytest.raises(QuantLabError, match=r"^\[dated_after_known\]"):
+            book.check_inputs(view)
+
+
+def test_value_rows_known_before_their_close_are_counted():
+    """Within the one session of slack a close known before its session's close passes: it is disclosed."""
+    w = (
+        World(("A",))
+        .price("A", date(2024, 3, 4), 100)
+        .price("A", date(2024, 3, 5), 101, known=close_at(date(2024, 3, 4)) + timedelta(minutes=1))
+    )
+    w.price("A", date(2024, 3, 6), 102)  # known at its close: not counted
+    book = _check(w)
+    d = {x.code: x for x in book.disclosures}["value_rows_known_before_close"]
+    assert d.count == 1 and "mkt:close" in d.message
+    assert "value_rows_known_before_close" not in {
+        x.code for x in _check(World(("A",)).price("A", D[0], 100)).disclosures
+    }

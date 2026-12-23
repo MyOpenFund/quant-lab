@@ -187,7 +187,13 @@ class _ClassCommon(_Strict):
     )
     non_session_rows: Literal["refuse", "drop"] = Field(
         default="refuse",
-        description="A row on a day that is not a session of the calendar: refused, or dropped and disclosed.",
+        description="A close, level or return on a day that is not a session of the calendar: refused, or "
+        "dropped and disclosed (a dividend or split there moves to the next session in both modes).",
+    )
+    dated_after_known: Literal["refuse", "allow"] = Field(
+        default="refuse",
+        description="A close, level or return dated more than one session after the local date of its known_at: "
+        "refused, or allowed and disclosed for values fixed in advance (a bill bought at a declared rate).",
     )
 
 

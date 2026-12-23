@@ -774,3 +774,27 @@ def test_a_close_typed_ten_months_later_refuses_the_run():
     w.price("A", date(2024, 12, 2), 101.0, known=close_at(date(2024, 2, 12)))
     with pytest.raises(QuantLabError, match=r"^\[dated_after_known\].*A 2024-12-02"):
         run_backtest(constant_sheet(w), w.catalog())
+
+
+def _dividend_world(day: date) -> World:
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, 100.0 + i - (1.0 if d >= MON else 0.0))
+        w.price("B", d, 100.0)
+    return w.dividend("A", day, 1.0, known=close_at(DAYS[0]))
+
+
+def test_a_saturday_dividend_moves_to_monday_through_the_engine():
+    kinds = {
+        "stock": {
+            "kind": "price",
+            "source": "mkt",
+            "currency": "USD",
+            "close": "close",
+            "dividends": "dividends",
+        }
+    }
+    a = run_backtest(constant_sheet(_dividend_world(SAT), kinds=kinds), _dividend_world(SAT).catalog())
+    b = run_backtest(constant_sheet(_dividend_world(MON), kinds=kinds), _dividend_world(MON).catalog())
+    np.testing.assert_array_equal(a.equity["attribution"].to_numpy(), b.equity["attribution"].to_numpy())
+    assert {x.code: x.count for x in a.disclosures}["actions_moved_to_session"] == 1

@@ -961,3 +961,12 @@ def test_validate_reports_dated_after_known_and_action_collisions():
     v = validate_sheet(world_sheet(w, instruments=kinds), catalog=w.catalog())
     got = {(p.path, p.code) for p in v.errors}
     assert {("instruments", "dated_after_known"), ("instruments", "action_session_collision")} <= got
+
+
+def test_validate_refuses_a_dividend_moved_across_a_split():
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.dividend("A", date(2024, 3, 16), 1.0).split("A", date(2024, 3, 18), 2.0)
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "dividends": "dividends",
+                       "splits": "splits"}}  # fmt: skip
+    v = validate_sheet(world_sheet(w, instruments=kinds), catalog=w.catalog())
+    assert ("instruments", "dividend_crosses_split") in {(p.path, p.code) for p in v.errors}

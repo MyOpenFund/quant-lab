@@ -12,8 +12,8 @@ The rules, as the reference applies them:
 
 - **Rows.** For each instrument class, the rows of its series for the entities it admits, dated on or before
   the period's last session (later sessions never move a mark). A dividend or split dated on a day that is not
-  a session is read on the next session (its economic ex-date) before that cut; a close, level or return so
-  dated is dropped with ``non_session_rows: drop`` and refused (``[not_a_session]``) otherwise. A price or index series
+  a session keeps its date: the walk over ``(m, s]`` between two sessions sees it exactly as at the next
+  session (its economic ex-date). A close, level or return so dated is dropped with ``non_session_rows: drop`` and refused (``[not_a_session]``) otherwise. A price or index series
   in which one ``known_at`` rewrites at least ``rebase_min_sessions`` earlier sessions by one common factor
   (the median of the ratios, the rewrites within ``rebase_tolerance`` of it, the median itself off 1 by more
   than the tolerance) is refused (``[rebased_series]``).
@@ -157,11 +157,9 @@ class ReferencePath:
                                  observed, strict=True):  # fmt: skip
             if admitted is not None and e not in admitted:
                 continue
-            if role in _ACTIONS and not self._is_session(d):
-                d = self.calendar.next_session(d)
             if d > self.last_session:
                 continue
-            if not self._is_session(d):
+            if role not in _ACTIONS and not self._is_session(d):
                 if spec.non_session_rows == "drop":
                     continue
                 raise QuantLabError(

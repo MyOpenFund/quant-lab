@@ -17,7 +17,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | top level | `schema`, `id`, `label`, `question`, `family`, `seed` (0), `description` |
 | `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
-| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`) |
+| `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `dated_after_known` (`refuse`, or `allow` for values fixed in advance) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
 | `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`"16:00"` local) |
@@ -185,11 +185,17 @@ became known into data events (within one instant, actions first, then prices in
 Raw closes are never re-based: a series where one `known_at` rewrites at least `rebase_min_sessions` past
 sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known,
 closes, levels and returns dated more than one session after the local date of their `known_at`
-(`[dated_after_known]`), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed
+(`[dated_after_known]`; `dated_after_known: allow` on a class whose values are fixed in advance, such as a bill
+bought at a declared rate, allows and discloses them), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed
 with `non_session_rows: drop`) and impossible prices (`[bad_price]`). A dividend or split dated on a day that is
 not a session is moved to the next session, its economic ex-date, in both modes (`actions_moved_to_session`), by
 the tracker, the models' `MarketReader` and the reference path alike; two rows of one entity landing on one
-session are refused (`[action_session_collision]`, with the fix).
+session are refused (`[action_session_collision]`, with the fix), and so is a post-split dividend moved across a
+split of its entity (`[dividend_crosses_split]`: date it on the session in post-split units). These two checks read
+the latest value of each date, leave out neutral rows (a zero dividend, a split factor of 1) and rows taking
+effect after the period's end. **Residual:** the one session of slack lets a close known before its own session's
+close through (a Tuesday close stamped known Monday at 16:01 passes); a decision between the two instants could
+read it. The run counts such rows (`value_rows_known_before_close`, a disclosure, no refusal).
 
 The run keeps **two curves**. The **booking** curve is the equity as booked at each instant: a correction or a
 late entry moves it when it becomes known. The **attribution** curve adds every P&L entry to the session it
@@ -1856,7 +1862,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
 | rows not on a session | a close, level or return refused (`[not_a_session]`), or dropped and disclosed per class; a dividend or split moved to the next session (its economic ex-date) in both modes, disclosed `actions_moved_to_session`; two action rows of one entity and series landing on one session refused (`[action_session_collision]`: one row with the summed dividend or the product of the split factors) | `non_session_rows`, `instruments.action_sessions` | [OURS] |
-| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`; actions exempt | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1 | [OURS] |
+| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`, or allowed and disclosed (`dated_after_known_allowed`) per class; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1, `dated_after_known` (`refuse`) | [OURS] |
+| a dividend moved across a split | refused (`[dividend_crosses_split]`) when a post-split dividend on a non-session moves to a session with a split of its entity dated after it, up to that session; collisions and crossings read the latest non-neutral value of each date up to the period's end | `instruments.InstrumentBook.check_inputs` | [OURS] |
 | unfilled orders | cancelled and replaced at the next decision | `execution` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
