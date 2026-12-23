@@ -205,7 +205,9 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   not an edge. The judged series takes the gap out: against `equal_weight`, the strategy's attribution return
   minus that of the equal-weight book of the same universe held at ν (`evaluate.equal_weight_run`, the cash
   return cancelling), on the sessions both hold, both cut at the earlier of their bankruptcy sessions (a matched
-  book bankrupt first is disclosed, `net_leg_baseline_bankrupt`); for the active return, `r − c − ν (b − c)` on the
+  book or benchmark that goes bankrupt, in either mode, ends the series strictly before its bankruptcy session,
+  disclosed `net_leg_baseline_bankrupt`, and degrades the decision when it goes first,
+  `net_leg_reference_bankrupt`); for the active return, `r − c − ν (b − c)` on the
   benchmark pairs (`scaled_benchmark`); against `alpha`, the registered alpha inference itself (`dimson_ewc`). Its
   t is the EWC t of the mean on `values − threshold`: the threshold is the required margin over the matched book,
   a return per session. A series without variance (a book that is its own matched baseline: one name at a constant

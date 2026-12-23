@@ -716,6 +716,9 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         + ew("realised")
         + f", at cash below an absolute exposure of {fmt_number(ev.equal_weight.cash_below)}"
         + ew("cash_below")
+        + f"; a gap above {fmt_number(ev.equal_weight.target_gap)} between the mean target and the realised net "
+        "exposure is disclosed"
+        + ew("target_gap")
         + "."
     )  # fmt: skip
     nl_whole, nl = _block_default(d, ev, "net_leg")

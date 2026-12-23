@@ -401,8 +401,8 @@ def with_ew(exposure) -> dict:
 def test_new_evaluation_defaults():
     ev = parse_sheet(sheet_dict()).evaluation
     assert (ev.on_bankrupt, ev.ruin_level) == ("stop", 0.0)
-    assert ev.equal_weight.exposure == "realised_mean" and ev.equal_weight.cash_below == 0.05
-    assert ev.equal_weight.realised == "equity_weighted"
+    assert ev.equal_weight.exposure == "target_mean" and ev.equal_weight.cash_below == 0.05
+    assert (ev.equal_weight.realised, ev.equal_weight.target_gap) == ("equity_weighted", 0.05)
     assert (ev.net_leg.against, ev.net_leg.exposure_threshold) == ("equal_weight", 0.2)
     ts = ev.nulls.time_shift
     assert (ts.min_independent, ts.margin_sessions, ts.max_offsets) == (20, 20, 500)

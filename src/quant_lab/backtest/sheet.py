@@ -611,7 +611,7 @@ EW_EXPOSURE_MAX = 10.0
 """The largest absolute net exposure a sheet may give the equal-weight baseline: a sanity bound, not a model
 [OURS]."""
 
-_EW_WORDS = ("realised_mean", "declared")
+_EW_WORDS = ("target_mean", "realised_mean", "declared")
 
 
 def _ew_exposure(v: Any) -> Any:
@@ -645,11 +645,15 @@ def _ew_exposure(v: Any) -> Any:
 class EqualWeightSpec(_Strict):
     """The net exposure the equal-weight baseline is held at."""
 
-    exposure: Annotated[Literal["realised_mean", "declared"] | float, BeforeValidator(_ew_exposure)] = Field(
-        default="realised_mean",
-        description="realised_mean: the strategy's mean realised net exposure; declared: the portfolio's "
+    exposure: Annotated[
+        Literal["target_mean", "realised_mean", "declared"] | float, BeforeValidator(_ew_exposure)
+    ] = Field(
+        default="target_mean",
+        description="target_mean: the strategy's mean target net exposure (each target weighted by the sessions "
+        "it is held); realised_mean: its realised net exposure (evaluation.equal_weight.realised); declared: the "
+        "portfolio's "
         f"declared net; or a number within +-{EW_EXPOSURE_MAX:g}.",
-        examples=["realised_mean", 1.0],
+        examples=["target_mean", 1.0],
     )
     cash_below: Number = Field(
         default=0.05, ge=0.0, description="An absolute exposure below this holds the baseline at cash (no "
@@ -661,6 +665,10 @@ class EqualWeightSpec(_Strict):
         "of net exposure over the sum of booking equity) or mean_of_ratios (the mean of the per-session ratios, "
         "fragile when the equity collapses).",
     )
+    target_gap: Number = Field(
+        default=0.05, ge=0.0, description="A gap between the mean target and the realised net exposure above this "
+        "is disclosed (exposure_target_realised_gap): unfilled orders or skipped decisions.",
+    )  # fmt: skip
 
 
 class NetLegSpec(_Strict):
@@ -672,14 +680,15 @@ class NetLegSpec(_Strict):
         "benchmark regression's intercept (needs a benchmark); cash: the excess return alone.",
     )
     exposure_threshold: Number = Field(
-        default=0.2, ge=0.0, description="The net leg applies when the realised net exposure differs from the "
-        "registered quantity's reference exposure by more than this.",
+        default=0.2, ge=0.0, description="The net leg applies when the book's net exposure (the mean target net "
+        "exposure by default, net_leg.match) differs from the registered quantity's reference exposure by more "
+        "than this.",
     )  # fmt: skip
     match: Literal["target_mean", "realised"] = Field(
         default="target_mean",
         description="The net exposure the matched book is held at: target_mean (the targets' net weights, each "
         "weighted by the sessions it is held) or realised (evaluation.equal_weight.realised, which drifts with "
-        "the market between decisions and leaves a beta in the judged series).",
+        "the market between decisions and leaves a beta in the judged series; not for timing books).",
     )
 
 
@@ -913,7 +922,7 @@ _FIXES = {
     "greater_than": "use a larger value",
     "greater_than_equal": "use a larger value",
     "less_than": "use a smaller value",
-    "float_type": "use a number, e.g. 0.5 (for equal_weight.exposure, also realised_mean or declared)",
+    "float_type": "use a number, e.g. 0.5 (for equal_weight.exposure, also target_mean, realised_mean or declared)",
     "exposure_out_of_range": f"use a number within -{EW_EXPOSURE_MAX:g} and {EW_EXPOSURE_MAX:g}",
     "less_than_equal": "use a smaller value",
     "too_short": "add at least one item",
@@ -1266,6 +1275,7 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "evaluation.nulls.time_shift.max_offsets",
     "evaluation.baselines",
     "evaluation.equal_weight.exposure",
+    "evaluation.equal_weight.target_gap",
     "evaluation.lookahead_cuts",
     "evaluation.ruin_level",
     "evaluation.metrics",
@@ -1273,10 +1283,12 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
 """The fields that leave the variant hash (each with its subtree): the question's wording, the family (the counts
 are scoped by family when the ledger is read, so declaring the default family, or moving a sheet between
 families, is not another trial), and what changes a result's precision (draws, offsets, cuts) or what is shown
-beside it (baselines, the equal-weight baseline's exposure, the ruin flag, metrics), not the test, its
+beside it (baselines, the equal-weight baseline's exposure, the target-realised gap disclosure, the ruin flag,
+metrics), not the test, its
 correction or the degraded status. Every other field
 stays: ``hypothesis``, ``nulls.kind``, the benchmark, ``predictive_se``, ``on_bankrupt``, ``net_leg``,
-``search``, ``lookahead_check``, ``equal_weight.cash_below`` (the net leg's matched book can be cash) and the
+``search``, ``lookahead_check``, ``equal_weight.cash_below`` (the net leg's matched book can be cash),
+``equal_weight.realised`` (the realised exposure the net leg's ``match: realised`` reads) and the
 time shift's ``min_independent`` and ``margin_sessions`` included."""
 
 

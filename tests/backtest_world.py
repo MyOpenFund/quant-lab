@@ -304,13 +304,15 @@ def crash_universe_world(
 
 
 class IndexBookWorld(World):
-    """``index_book_world``'s world: ``names``, ``long`` (the names the strategy holds), ``sheet(**over)`` (its
-    blocks merged over the defaults, ``evaluation`` merged into the evaluation block), ``real(sheet)`` (the run,
-    its scores replayed: 1 on the long names, 0 elsewhere) and ``evaluate(**over)``."""
+    """``index_book_world``'s world: ``names``, ``long`` (the names the strategy holds), ``scores`` (per decision
+    index, when the held set changes: rotation or timing), ``sheet(**over)`` (its blocks merged over the
+    defaults, ``evaluation`` merged into the evaluation block), ``real(sheet)`` (the run, its scores replayed: 1
+    on the held names, 0 elsewhere) and ``evaluate(**over)``."""
 
     def __init__(self, names, long, start, end, gross, cost_bp):
         super().__init__(tuple(names), start=start, end=end)
         self.names, self.long, self.gross, self.cost_bp = list(names), set(long), float(gross), float(cost_bp)
+        self.scores: dict[int, dict[str, float]] = {}
 
     def sheet(self, *, hypothesis=None, evaluation=None, threshold=None, **over):
         hyp = dict(hypothesis or {"quantity": "excess_return", "direction": "greater"})
@@ -333,6 +335,11 @@ class IndexBookWorld(World):
         blocks.update(over)
         return super().sheet(**blocks)
 
+    def _scores(self, d: int, universe) -> dict[str, float]:
+        held = self.scores.get(d)
+        held = {e: 1.0 if e in self.long else 0.0 for e in universe} if held is None else held
+        return {e: float(held.get(e, 0.0)) for e in universe}
+
     def real(self, sheet=None, **options):
         from quant_lab.backtest.engine import RunOptions, run_backtest
         from quant_lab.backtest.models import Prediction
@@ -340,7 +347,7 @@ class IndexBookWorld(World):
         s = sheet if sheet is not None else self.sheet()
         cat = self.catalog()
         first = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False))
-        replay = {dl["decision"]: Prediction({e: 1.0 if e in self.long else 0.0 for e in dl["universe"]})
+        replay = {dl["decision"]: Prediction(self._scores(dl["decision"], dl["universe"]))
                   for dl in first.decision_lines}  # fmt: skip
         return run_backtest(s, cat, options=RunOptions(replay=replay, prepared=first.prepared,
                                                        **{"ledger": False, **options}))  # fmt: skip
@@ -362,11 +369,18 @@ def index_book_world(
     vol_annual: float = 0.05,
     idio_annual: float = 0.0,
     seed: int = 0,
+    n_long: int | None = None,
+    rotate: bool = False,
+    timing: bool = False,
 ) -> IndexBookWorld:
     """A one-factor market: every name earns the market return (``drift_annual``, ``vol_annual``) plus its own noise
-    (``idio_annual``); the first half of the names (all of them without a selection edge) are the strategy's long
-    book, held at ``gross`` (``{score: {}, long_only: true}``, weekly decisions), and earn ``selection_annual`` more
-    a year. An index ``SPX`` follows the market. Costs ``cost_bp`` a trade."""
+    (``idio_annual``). The strategy holds ``n_long`` names (default: every name without a selection edge, the first
+    half with one) at ``gross`` (``{score: {}, long_only: true}``, weekly decisions); the held names earn
+    ``selection_annual`` more a year while held. ``rotate``: a new random set of ``n_long`` names at every decision
+    (the edge follows it, so the book trades about its whole long leg each week); ``timing``: at each decision the
+    book holds its names or stays in cash, a coin flip independent of the returns. An index ``SPX`` follows the
+    market. Costs ``cost_bp`` a trade."""
+    from quant_lab.backtest.schedule import decision_schedule
     from quant_lab.pit.calendar import TradingCalendar
 
     cal = TradingCalendar("XNYS")
@@ -375,18 +389,36 @@ def index_book_world(
     hist = cal.sessions_in_range(date(2009, 12, 1), date(2009, 12, 31))
     days = hist + cal.sessions_in_range(start, end)
     names = [f"N{i:02d}" for i in range(n_names)]
-    long = names if selection_annual == 0.0 or n_names == 1 else names[: max(1, n_names // 2)]
-    w = IndexBookWorld(names + ["SPX"], long, start, end, gross, cost_bp)
+    if n_long is None:
+        n_long = n_names if selection_annual == 0.0 or n_names == 1 else max(1, n_names // 2)
+    w = IndexBookWorld(names + ["SPX"], names[:n_long], start, end, gross, cost_bp)
     w.names = names
     rng = np.random.default_rng([seed, 20261223])
     m = rng.normal(drift_annual / 252, vol_annual / np.sqrt(252), len(days))
     e = rng.normal(0.0, idio_annual / np.sqrt(252), (len(days), n_names))
-    sel = np.array([selection_annual / 252 if n in long and len(long) < n_names else 0.0 for n in names])
-    px = 100.0 * np.cumprod(1.0 + m[:, None] + e + sel[None, :], axis=0)
+    held = np.zeros((len(days), n_names), dtype=bool)  # the names held over each session's return
+    pos = {d: i for i, d in enumerate(days)}
+    sched = decision_schedule(w.sheet())
+    for k, dec in enumerate(sched):
+        if rotate:
+            pick = set(rng.choice(names, size=n_long, replace=False).tolist())
+        else:
+            pick = set(names[:n_long])
+        if timing and rng.random() < 0.5:
+            pick = set()
+        if rotate or timing:
+            w.scores[dec.index] = {n: 1.0 if n in pick else 0.0 for n in names}
+        lo = pos[dec.session] + 2  # filled at the next close: held over the returns after it
+        hi = pos[sched[k + 1].session] + 2 if k + 1 < len(sched) else len(days)
+        cols = [j for j, n in enumerate(names) if n in pick]
+        held[lo:hi, cols] = True
+    edge = selection_annual / 252 if n_long < n_names or rotate else 0.0
+    px = 100.0 * np.cumprod(1.0 + m[:, None] + e + edge * held, axis=0)
     lv = 100.0 * np.cumprod(1.0 + m)
     for i, d in enumerate(days):
         for j, n in enumerate(names):
             w.price(n, d, float(px[i, j]))
         w.level("SPX", d, float(lv[i]))
     w.selection_per_session = selection_annual / 252
+    w.market = m
     return w

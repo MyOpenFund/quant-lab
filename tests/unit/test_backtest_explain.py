@@ -35,13 +35,13 @@ from quant_lab.backtest.explain import BLOCKS, EXPLORATORY_SENTENCE, fmt_number
 # ruin_level, equal_weight, net_leg, search, nulls.time_shift: a defaulted field enters every sheet hash once). A
 # description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "d9a8b89a5c9e455e8208c7217ead38badab4bc81407da29d0df7c0259432d1c5",
-    "text": "241590b5dbe76c0e617ebaffada45603856c9416f0ebf998fe45265a149a733f",
-    "alpha": "b9ee9ab3ed250f984579c4b8030b9987d150581de9c853fd7f60e5060fa4cfea",
-    "less": "9654b75070aba3e7a11b941ddc5529df53b10bd88fe913ae3c444e67b3ddf4c7",
-    "one_entity": "58eba7bbe1dc211d4759b013af1a89ba51cc3c5777d06f25eabcf70a3cfd2906",
-    "active": "e8100950bb33d35776198c5552e30b36f234e2d22869fdd07b5de8866f8e8f02",
-    "no_hypothesis": "9bb20ef504a173e30bfdaacf29737347cde828c3e48d2a668a96910df497f513",
+    "price": "4d1091c636aed51b18e6774f925f39e09c99996e2258c5143bb9e69498180de3",
+    "text": "1853d91804416d050e8e7c621710c7389736c9b7b56519788af98d71b6663bee",
+    "alpha": "9ff8d37112008f77279b4c8e8475ffb0c7de981938a926970eeaf556cfb8cf91",
+    "less": "ae606d663869795a58ed7ec04982ff13ea22e07fb95d65d36de2191c57f469a3",
+    "one_entity": "6bfbc2642d8721c172ccf41e1a7efb96519ddb334cd4d208600f93fffe81e946",
+    "active": "086007e388a26e36c7f13a39919fa0ceca5be50c3fe9616180bda7400d163c25",
+    "no_hypothesis": "2ac6aa06bb5262ec96d721a730da508f42173eec1ba1d34c9feec6cd5669e330",
 }
 
 
