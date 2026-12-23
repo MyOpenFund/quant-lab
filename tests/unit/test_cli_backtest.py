@@ -993,9 +993,28 @@ def test_plain_box_costs_and_null_text(ran):
 
 def test_summary_prints_both_counts_and_the_break_even(ran):
     body = json.loads(ran[1])
-    assert set(body["search"]) == {"ledger_variants", "family", "family_variants", "n_eff"}
+    assert set(body["search"]) == {"recorded", "ledger_variants", "family", "family_variants", "n_eff"}
+    assert body["search"]["recorded"] is True
     assert body["search"]["family"] == "price-momentum" and body["search"]["family_variants"] >= 1
-    assert isinstance(body["costs"]["break_even_bp"], float)
+    assert isinstance(body["costs"]["break_even_bp"], float) and isinstance(
+        body["costs"]["loses_before_costs"], bool
+    )
+
+
+def test_summary_search_tells_the_whole_ledger_from_no_ledger():
+    from quant_lab.cli import _search_summary
+
+    assert _search_summary(None) == {"recorded": False, "ledger_variants": None, "family": None,
+                                     "family_variants": None, "n_eff": None}  # fmt: skip
+    whole = _search_summary({"counts": {"ledger_variants": 3, "family": None, "family_variants": 3},
+                             "trials": {"n_eff": 2.5}})  # fmt: skip
+    assert whole == {
+        "recorded": True,
+        "ledger_variants": 3,
+        "family": "*",
+        "family_variants": 3,
+        "n_eff": 2.5,
+    }
 
 
 def test_degraded_ok_exits_0_and_warns(tmp_path):
@@ -1008,7 +1027,9 @@ def test_degraded_ok_exits_0_and_warns(tmp_path):
     assert "quant-lab: warning [bankrupt] " in stderr and "quant-lab: [bankrupt]" not in stderr
     assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
     plain = json.loads((out / "result.json").read_text(encoding="utf-8"))["plain"]
-    assert "bankrupt on 2024-" in plain["confidence"] and plain["confidence"].endswith("; cannot answer: bankrupt")
+    assert "bankrupt on 2024-" in plain["confidence"] and plain["confidence"].endswith(
+        "; cannot answer: bankrupt"
+    )
 
 
 def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
@@ -1096,7 +1117,10 @@ def test_a_run_whose_matched_book_goes_bankrupt_exits_3(tmp_path):
     result = json.loads((tmp_path / "run" / "result.json").read_text(encoding="utf-8"))
     on = result["net_leg"]["reference_bankrupt"]
     assert f"; the reference went bankrupt on {on}: the net leg cannot judge" in result["plain"]["confidence"]
-    assert "cannot answer: " in result["plain"]["confidence"] and "net_leg_reference_bankrupt" in result["plain"]["confidence"]
+    assert (
+        "cannot answer: " in result["plain"]["confidence"]
+        and "net_leg_reference_bankrupt" in result["plain"]["confidence"]
+    )
 
 
 def test_degraded_ok_turns_every_line_into_a_warning(capsys):

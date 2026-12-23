@@ -93,7 +93,7 @@
             "instruments.stock.cost_bp": 0.0,
             "cash.short_borrow_bp": 0.0
           },
-          "consequence": "0 bp a trade and 0 bp a year to borrow: frictionless on purpose (warned): results stay gross of costs and the no_costs warning stays"
+          "consequence": "0 bp a trade and 0 bp a year to borrow: frictionless on purpose: results stay gross of costs and the no_costs warning stays; borrowing is free (not warned)"
         }
       ],
       "default": {
@@ -273,30 +273,6 @@
         "family": "momentum-test"
       },
       "default_consequence": "the family is the sheet id momentum-test: only the variants with this id count, the whole ledger's count is printed beside it (disclosed family_defaulted); a renamed id is a new family"
-    },
-    {
-      "id": "timing",
-      "field": "evaluation.nulls.kind",
-      "question": "With 3 names, which null should test the scores: their timing or their cross-section?",
-      "why": "With few names the relabelling has few reassignments and cannot test when the book is in the market; the time shift tests timing and selection together but needs a long history. auto takes the time shift below 10 names. A book whose realised net exposure varies is flagged after the run (timing_not_tested) when the relabelling runs.",
-      "options": [
-        {
-          "value": {
-            "evaluation.nulls.kind": "relabel"
-          },
-          "consequence": "the relabelling: tests only which of the 3 names get which scores, not when the book is in the market (timing_not_tested when its exposure varies)"
-        },
-        {
-          "value": {
-            "evaluation.nulls.kind": "auto"
-          },
-          "consequence": "auto: the time shift, which cannot run here (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 0.5 years)"
-        }
-      ],
-      "default": {
-        "evaluation.nulls.kind": "auto"
-      },
-      "default_consequence": "auto: the time shift, which cannot run here (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 0.5 years)"
     }
   ]
 }

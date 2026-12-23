@@ -1568,3 +1568,10 @@ def test_mde_annualised_on_the_t_form_and_not_for_a_rank_ic(world, cat):
     ic = _sheet(world, hypothesis={"quantity": "signal_link", "direction": "greater"})
     mi = evaluate(ic, cat, run_backtest(ic, cat)).mde["signal_link"]
     assert mi["annualised"] is None and mi["annualised_reason"] == "not a return"
+
+
+def test_a_missing_observed_t_from_a_series_hole_keeps_its_reason():
+    leg = _leg(status="not_enough_data", observed=math.nan, p=math.nan, n_used=0)
+    r = _inference(reason="series_hole", t=math.nan)
+    d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["series_hole"] and not d["attainable"]

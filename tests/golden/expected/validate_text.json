@@ -33,7 +33,7 @@
           "value": {
             "cash.short_borrow_bp": 0.0
           },
-          "consequence": "0 bp a year to borrow: frictionless on purpose (warned)"
+          "consequence": "0 bp a year to borrow: frictionless on purpose: borrowing is free (not warned)"
         }
       ],
       "default": {

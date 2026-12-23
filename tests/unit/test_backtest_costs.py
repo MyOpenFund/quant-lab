@@ -207,3 +207,17 @@ def test_costs_text_with_a_break_even_and_declared_costs():
     g = np.linspace(0.001, 0.002, 50)
     r = cost_sensitivity(g, np.full(50, 1e-4), np.full(50, 0.1), has_costs=True)
     assert costs_text(r).startswith("break-even cost ") and "at twice the declared costs" in costs_text(r)
+
+
+def test_the_plain_box_states_the_break_even_and_both_multiples():
+    w = index_book_world(
+        gross=1.0, years=2, drift_annual=0.10, n_names=4, cost_bp=10.0, rotate=True, n_long=2
+    )
+    r = w.real(w.sheet()).result
+    c = r.costs
+    assert c["loses_before_costs"] is False
+    two, five = c["net_at"]["2x"]["annual"], c["net_at"]["5x"]["annual"]
+    assert r.plain.costs_text == (
+        f"break-even cost {c['break_even_bp']:.3g} bp of the traded value; at twice the declared costs the mean "
+        f"excess is {two:.2%} a year, at five times {five:.2%}"
+    )

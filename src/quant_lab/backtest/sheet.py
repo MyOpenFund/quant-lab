@@ -1068,6 +1068,14 @@ def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
 
 def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
     out = _benchmark_checks(s) + _evaluation_checks(s)
+    if s.id == FAMILY_WHOLE_LEDGER:
+        out.append(
+            _problem(
+                "id", "reserved_id", f"{FAMILY_WHOLE_LEDGER!r} is reserved: as a family it names the whole ledger, "
+                "and an undeclared family is the sheet id",
+                "give the strategy another id",
+            )
+        )  # fmt: skip
     refs = [(f"instruments.{name}.source", c.source) for name, c in s.instruments.items()]
     if s.cash.rate is not None:
         refs.append(("cash.rate.source", s.cash.rate.source))

@@ -1334,7 +1334,9 @@ _NULL_P_FLOOR = "null_p_floor_above_level"
 def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
     if r.status == "not_enough_data":
         if math.isnan(r.observed):  # the run's own t is missing: the registered reason says why
-            return ["zero_variance" if registered.reason == "zero_variance" else "too_few_observations"]
+            if registered.reason in ("zero_variance", "series_hole"):
+                return [registered.reason]
+            return ["too_few_observations"]
         if r.kind == "time_shift":  # short of the leg's own min_independent (evaluation.nulls.time_shift)
             need = int(r.details.get("min_independent", NULL_DRAWS_MIN_P))
             if r.n_independent is None or r.n_independent < need or r.draws < need:

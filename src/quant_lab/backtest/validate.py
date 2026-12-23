@@ -87,7 +87,7 @@ COST_TIERS = (
     (5.0, 25.0, "liquid large caps"),
     (10.0, 50.0, "mid caps"),
     (25.0, 150.0, "small caps or names hard to borrow"),
-    (0.0, 0.0, "frictionless on purpose (warned)"),
+    (0.0, 0.0, "frictionless on purpose"),
 )
 """The cost tiers a ``costs`` answer offers [OURS]: ``(cost_bp, short_borrow_bp, what)``, the one-way trading cost
 in basis points of the traded value and the annual borrow fee of a short leg, each tier one patch of both."""
@@ -973,7 +973,9 @@ def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Que
     if not _declared(s.evaluation, "nulls", "draws"):
         out.append(_nulls_question(s, info, plan))
     if _few_names(s) and not _declared(s.evaluation, "nulls", "kind"):
-        out.append(_timing_question(s, plan))
+        timing = _timing_question(s, plan)
+        if timing is not None:
+            out.append(timing)
     return out
 
 
@@ -1010,9 +1012,12 @@ def _costs_question(s: StrategySheet) -> Question | None:
         if borrow_open:
             value["cash.short_borrow_bp"] = borrow
             said.append(f"{fmt_number(borrow)} bp a year to borrow")
-        tail = (
-            ": results stay gross of costs and the no_costs warning stays" if cost == 0 and cost_open else ""
-        )
+        tail = []
+        if cost == 0 and cost_open:
+            tail.append("results stay gross of costs and the no_costs warning stays")
+        if borrow == 0 and borrow_open:
+            tail.append("borrowing is free (not warned)")
+        tail = (": " + "; ".join(tail)) if tail else ""
         options.append(Option(value, f"{' and '.join(said)}: {what}{tail}"))
     default: dict[str, Any] = dict.fromkeys(cost_paths)
     said = ["no trading cost booked: returns gross of costs (disclosed no_costs)"] if cost_open else []
@@ -1133,7 +1138,9 @@ def _nulls_question(s: StrategySheet, info, plan) -> Question:
     return q
 
 
-def _timing_question(s: StrategySheet, plan) -> Question:
+def _timing_question(s: StrategySheet, plan) -> Question | None:
+    """The timing question, ``None`` when fewer than two real choices (time shift, relabelling) remain: ``auto``
+    then takes the only one, or none can run and ``time_shift_unreachable`` names the remedies."""
     n = len(s.universe.static.entities)
     options = []
     if plan is not None and plan.reachable:
@@ -1161,6 +1168,8 @@ def _timing_question(s: StrategySheet, plan) -> Question:
         auto = f"the time shift, which cannot run here (time_shift_unreachable: {_shift_reach(plan)})"
     else:
         auto = f"the time shift (below {RELABEL_MEDIAN_MIN} names)"
+    if len(options) < 2:
+        return None
     options.append(Option({"evaluation.nulls.kind": "auto"}, f"auto: {auto}"))
     return _question(
         "timing",

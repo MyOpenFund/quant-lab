@@ -69,6 +69,7 @@ import numpy as np
 import yaml
 
 from quant_lab.backtest import (
+    FAMILY_WHOLE_LEDGER,
     RUN_FILES,
     RunOptions,
     SheetError,
@@ -705,7 +706,10 @@ def _backtest_run(args: argparse.Namespace) -> int:
                 "prefix_hash": res.ledger["prefix_hash"],
             },
             "search": _search_summary(result.search),
-            "costs": {"break_even_bp": (result.costs or {}).get("break_even_bp")},
+            "costs": {
+                "break_even_bp": (result.costs or {}).get("break_even_bp"),
+                "loses_before_costs": (result.costs or {}).get("loses_before_costs"),
+            },
             "warnings": _codes(result.warnings),
             "disclosures": _codes(result.disclosures),
             **({"null_estimate": res.evaluation.null_estimate} if args.null_estimate else {}),
@@ -732,13 +736,24 @@ def _backtest_run(args: argparse.Namespace) -> int:
 
 
 def _search_summary(search: dict | None) -> dict:
-    """The run summary's search counts: the ledger's variants, the family and its variants, and N_eff (``None``
-    each when the run is not in a ledger)."""
-    counts = (search or {}).get("counts") or {}
+    """The run summary's search counts: ``recorded`` (whether the run is in a search ledger), the ledger's
+    variants, the family (``"*"`` when it is the whole ledger) and its variants, and N_eff (``None`` each when
+    the run is not in a ledger)."""
+    counts = (search or {}).get("counts")
     trials = (search or {}).get("trials") or {}
+    if not counts:
+        return {
+            "recorded": False,
+            "ledger_variants": None,
+            "family": None,
+            "family_variants": None,
+            "n_eff": None,
+        }
+    family = counts.get("family")
     return {
+        "recorded": True,
         "ledger_variants": counts.get("ledger_variants"),
-        "family": counts.get("family"),
+        "family": FAMILY_WHOLE_LEDGER if family is None else family,  # counted in the whole ledger
         "family_variants": counts.get("family_variants"),
         "n_eff": trials.get("n_eff"),
     }

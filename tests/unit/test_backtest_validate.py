@@ -331,8 +331,14 @@ def test_validate_warns_the_baselines_the_evaluation_requires(tmp_path, example,
 
 def test_questions_on_a_bare_sheet():
     assert ids(validate_sheet(BARE).questions) == [
-        "hypothesis", "costs", "cash", "selected_at", "fill_time", "family", "nulls", "timing",
-    ]  # fmt: skip
+        "hypothesis",
+        "costs",
+        "cash",
+        "selected_at",
+        "fill_time",
+        "family",
+        "nulls",
+    ]  # fmt: skip  (no timing: the time shift cannot run on a year, so relabel is the only choice)
 
 
 def test_members_universe_asks_for_the_delisting_return():
@@ -396,7 +402,7 @@ def test_model_without_card_asks(monkeypatch):
     monkeypatch.setattr(Momentum, "info", replace(Momentum.info, card=None))
     monkeypatch.setattr(Momentum, "__init__", lambda self, p: setattr(self, "params", p))
     q = question(validate_sheet(BARE), "model_card")
-    assert ids(validate_sheet(BARE).questions)[-4] == "model_card" and "'momentum'" in q.question
+    assert ids(validate_sheet(BARE).questions)[-3] == "model_card" and "'momentum'" in q.question
 
 
 def test_deterministic():
@@ -621,6 +627,9 @@ def static_raw(n: int, rule: str = "threshold", **over) -> dict:
         if rule == "threshold"
         else {"quantile": {"n": 5, "long": "top", "short": "bottom"}}
     )
+    # 10 years and a 60-session momentum: a time shift that can run
+    over.setdefault("period", {"start": "2010-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"})
+    over.setdefault("model_params", {"lookback": 60})
     return sheet_dict(universe={"static": {"entities": [f"E{i}" for i in range(n)]}}, portfolio=pf, **over)
 
 
@@ -710,14 +719,16 @@ def test_unreachable_time_shift_warned_and_not_offered():  # 12-1 momentum, one 
     w = warning(v, "time_shift_unreachable")
     assert w.path == "evaluation.nulls.time_shift"
     assert "23.3 years" in w.message and "20.0 years" in w.message
-    assert all(o.value.get("evaluation.nulls.kind") != "time_shift" for o in question(v, "timing").options)
+    assert "timing" not in qids(
+        v
+    )  # neither null can run here: nothing to choose, the warning names the remedies
     c = question(v, "nulls").options[0].consequence
     assert "time_shift_unreachable" in c and "min_independent" in c
 
 
 @pytest.mark.parametrize(
     "raw, asked",
-    [(static_raw(500, rule="quantile"), False), (static_raw(5), True), (one_entity_raw(), True),
+    [(static_raw(500, rule="quantile"), False), (static_raw(5), True), (one_entity_raw(), False),
      (static_raw(500, rule="threshold"), False), (members_sheet(), False)],
 )  # fmt: skip
 def test_timing_question_only_on_few_names(raw, asked):
@@ -728,11 +739,15 @@ def test_timing_question_options():
     q = question(validate_sheet(static_raw(5)), "timing")
     assert q.field == "evaluation.nulls.kind" and q.default == {"evaluation.nulls.kind": "auto"}
     assert {"evaluation.nulls.kind": "relabel"} in [o.value for o in q.options]
+    assert {"evaluation.nulls.kind": "time_shift"} in [o.value for o in q.options]
     reachable = one_entity_raw(model={"name": "momentum", "params": {"lookback": 60}}, years=10)
-    opts = [o.value for o in question(validate_sheet(reachable), "timing").options]
-    assert {"evaluation.nulls.kind": "time_shift"} in opts and {
-        "evaluation.nulls.kind": "relabel"
-    } not in opts
+    assert "timing" not in qids(validate_sheet(reachable))  # time_shift alone: auto takes it, nothing to ask
+    few = static_raw(
+        5,
+        period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+        model_params={"lookback": 252},
+    )  # unreachable: relabel alone
+    assert "timing" not in qids(validate_sheet(few))
     d = static_raw(5)
     d["evaluation"] = {"nulls": {"kind": "relabel"}}
     assert "timing" not in qids(validate_sheet(d))
@@ -774,7 +789,13 @@ def test_time_shift_warnings_only_when_it_is_the_main_null():
         model={"name": "momentum", "params": {"lookback": 252, "skip": 21}}, monthly=True, years=20
     )
     assert "time_shift_unreachable" not in wcodes(validate_sheet(static_raw(500, rule="quantile")))
-    forced = static_raw(500, rule="quantile", evaluation={"nulls": {"kind": "time_shift"}})
+    forced = static_raw(
+        500,
+        rule="quantile",
+        evaluation={"nulls": {"kind": "time_shift"}},
+        model_params={"lookback": 252},
+        period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+    )
     assert "time_shift_unreachable" in wcodes(validate_sheet(forced))
     raw["evaluation"] = {"nulls": {"kind": "relabel"}}
     assert "time_shift_unreachable" not in wcodes(validate_sheet(raw))
@@ -876,3 +897,32 @@ def test_a_short_only_book_is_read_at_the_net_the_constructor_builds():
     assert "declared net exposure -0.5" in warning(validate_sheet(d), "long_biased_net_leg").message
     assert effective_net(parse_sheet(BARE).portfolio) == 0.0
     assert effective_net(parse_sheet(long_only_raw(gross=2.0)).portfolio) == 2.0
+
+
+def test_the_zero_tier_says_what_is_warned():
+    q = question(validate_sheet(long_short_raw()), "costs")
+    zero = q.options[-1].consequence
+    assert "no_costs warning stays" in zero and "borrowing is free" in zero and "(warned)" not in zero
+    q = question(validate_sheet(long_short_raw(cost_bp=10)), "costs")
+    assert "borrowing is free" in q.options[-1].consequence and "no_costs" not in q.options[-1].consequence
+
+
+def test_star_is_refused_as_a_sheet_id():
+    v = validate_sheet(sheet_dict(id="*"))
+    assert ("id", "reserved_id") in {(p.path, p.code) for p in v.errors}
+
+
+def test_input_errors_land_at_universe_and_no_decisions_at_period(monkeypatch):
+    from quant_lab.backtest import universe
+    from quant_lab.errors import QuantLabError
+
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+
+    def refuse(*a, **k):
+        raise QuantLabError("bad_members", "the members table cannot be read")
+
+    monkeypatch.setattr(universe.UniverseRule, "from_sheet", staticmethod(refuse))
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert ("universe", "bad_members") in {(p.path, p.code) for p in v.errors}
+    d = sheet_dict(period={"start": "2020-01-04", "end": "2020-01-05", "as_of": "2021-01-31T00:00:00Z"})
+    assert ("period", "no_decisions") in {(p.path, p.code) for p in validate_sheet(d).errors}
