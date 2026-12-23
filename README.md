@@ -43,7 +43,7 @@ investment advice.
 
 ## Status
 
-Version `0.1.0`, phase 1 (the generic core), not yet on PyPI. What works today, tested on synthetic data
+Version `0.1.0`, the generic core, not yet on PyPI. What works today, tested on synthetic data
 with the network disabled (about 1,100 tests on Python `3.11` to `3.13`):
 
 - point-in-time data: documents and series with two clocks (when a value was released, when it was
@@ -57,8 +57,8 @@ with the network disabled (about 1,100 tests on Python `3.11` to `3.13`):
 
 Not yet there:
 
-- phase 2: backtests and strategy tools, pluggable models, and adapters to real data stores;
-- phase 3: hooks for agents that read text and act on it without seeing the future.
+- backtests and strategy tools (in progress, see below), pluggable models, and adapters to real data stores;
+- hooks for agents that read text and act on it without seeing the future.
 
 Strategies built with quant-lab, and anything that uses real data, live in a separate repository.
 
@@ -104,7 +104,7 @@ quant-lab report runs/confirmatory/result.json --narrative narrative.md
 monthly rank regressions). Exit codes: 0 ok, 1 error or refusal, 3 degraded data (see
 [docs/PUBLIC_API.md](docs/PUBLIC_API.md)).
 
-Backtests (phase 2, in progress) start from one strategy sheet. `examples/price_momentum` holds a weekly
+Backtests (in progress) start from one strategy sheet. `examples/price_momentum` holds a weekly
 momentum sheet on 30 synthetic stocks: `python generate.py`, then `quant-lab backtest run strategy.yaml`
 books prices through marks and corrections in one cash ledger, fills each decision at the next close,
 reruns it on data cut at sampled decisions (the look-ahead test) and writes `runs/backtest/price-momentum/`

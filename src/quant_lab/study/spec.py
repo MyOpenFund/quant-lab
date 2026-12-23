@@ -319,7 +319,7 @@ class TestSpec(_Strict):
             if self.nw_lags is not None:
                 raise ValueError(
                     f"test {self.id!r}: nw_lags applies only to lrv: nw_legacy; add `lrv: nw_legacy` to keep the "
-                    "phase 1 Newey-West method, or remove nw_lags (EWC chooses its cosine terms from the sample)"
+                    "legacy Newey-West method (fixed lags), or remove nw_lags (EWC chooses its cosine terms from the sample)"
                 )
             if self.p_dist is not None and self.method in LRV_METHODS_OF_TESTS:
                 raise ValueError(
