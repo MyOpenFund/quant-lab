@@ -1028,8 +1028,9 @@ def test_degraded_ok_exits_0_and_warns(tmp_path):
     assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
     plain = json.loads((out / "result.json").read_text(encoding="utf-8"))["plain"]
     assert "bankrupt on 2024-" in plain["confidence"] and plain["confidence"].endswith(
-        "; cannot answer: bankrupt"
+        "; the run cannot answer"
     )
+    assert plain["confidence"].count("bankrupt") == 1
 
 
 def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
@@ -1118,8 +1119,7 @@ def test_a_run_whose_matched_book_goes_bankrupt_exits_3(tmp_path):
     on = result["net_leg"]["reference_bankrupt"]
     assert f"; the reference went bankrupt on {on}: the net leg cannot judge" in result["plain"]["confidence"]
     assert (
-        "cannot answer: " in result["plain"]["confidence"]
-        and "net_leg_reference_bankrupt" in result["plain"]["confidence"]
+        "cannot answer" in result["plain"]["confidence"] and "net_leg_" not in result["plain"]["confidence"]
     )
 
 

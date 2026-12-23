@@ -518,3 +518,10 @@ def test_explain_promises_the_net_leg_not_the_dsr_to_a_long_biased_book():
     hyp = next(sec for sec in explain_sheet(parse_sheet(d)).sections if sec.block == "hypothesis").sentences
     assert "deflated Sharpe" in " ".join(hyp)
     assert "deflated Sharpe" in explain_sheet(example_sheet("price")).text  # market-neutral: the DSR route
+
+
+def test_explain_names_the_net_leg_fallbacks_once():
+    d = price_dict()
+    d["portfolio"] = {"quantile": {"n": 5, "long": "top", "short": "none"}, "gross": 2.0}
+    t = explain_sheet(parse_sheet(d)).text
+    assert t.count("beyond ±10 the net leg cannot judge") == 1 and "below cash_below 0.05" in t

@@ -31,7 +31,7 @@ from quant_lab.backtest.nulls import (
 )
 from quant_lab.backtest.portfolio import effective_net, has_short_leg
 from quant_lab.backtest.search import effective_family
-from quant_lab.backtest.sheet import STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
+from quant_lab.backtest.sheet import EW_EXPOSURE_MAX, STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
 
 __all__ = [
     "BLOCKS",
@@ -210,7 +210,8 @@ def declared_net(s: StrategySheet) -> float:
 def net_leg_judges(s: StrategySheet) -> bool:
     """Whether the net leg is expected to judge the book (on the declared net exposure): a quantity with a
     reference exposure, a gap beyond ``net_leg.exposure_threshold`` and ``against`` not ``cash``. The run measures
-    the gap on ``net_leg.match``'s exposure, which can differ."""
+    the gap on ``net_leg.match``'s exposure, which can differ, and falls back on the plain leg when the matched book
+    would sit below ``cash_below`` (or degrades beyond ``EW_EXPOSURE_MAX``): stated once, in the net-leg sentence."""
     from quant_lab.backtest.evaluate import REFERENCE_EXPOSURE
 
     h, nl = s.hypothesis, s.evaluation.net_leg
@@ -689,7 +690,10 @@ def _net_leg(s: StrategySheet) -> list[str]:
                 elif h.quantity == "active_return":
                     what = f"judged against the benchmark scaled to its {match} net exposure"
                 else:
-                    what = f"judged against an equal-weight book at its {match} net exposure"
+                    cash = fmt_number(float(s.evaluation.equal_weight.cash_below))
+                    what = (f"judged against an equal-weight book at its {match} net exposure (the plain leg when "
+                            f"that book would sit below cash_below {cash}; beyond ±{fmt_number(EW_EXPOSURE_MAX)} "
+                            "the net leg cannot judge)")  # fmt: skip
                 how = (
                     f"the analytic leg is {what}, Šidák-corrected over the family's variants; the threshold "
                     f"{fmt_number(h.threshold)} is then the required margin over that book, a return per session"

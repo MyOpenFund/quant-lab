@@ -640,7 +640,8 @@ def _num(x: float | None) -> str:
 
 def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
     """The plain box's evaluation sentences; every number is a field of the result (``search``, ``mde``,
-    ``decision``), written with 4 significant digits."""
+    ``decision``, ``net_leg``, ``costs``): a statistic with 4 significant digits (``_num``), an annual return as a
+    percentage with two decimals, a break-even cost with 3 significant digits (``costs.costs_text``)."""
     if ev is None:
         return {
             "n_variants": None,
@@ -706,16 +707,42 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
 
     bk = d.get("bankrupt")
     broke = "" if not bk else f"; bankrupt on {bk['session']}"
+    stated = {"bankrupt"} if bk else set()
     if nl is not None and getattr(nl, "reference_bankrupt", None):
         broke += f"; the reference went bankrupt on {nl.reference_bankrupt}: the net leg cannot judge"
-    reasons = d.get("degraded_reasons") or []
-    if reasons:
-        broke += f"; cannot answer: {', '.join(reasons)}"
+        stated.add("net_leg_reference_bankrupt")
+    if nl is not None and getattr(nl, "clamped", False):
+        stated.add("net_leg_exposure_clamped")  # said by the first clause
+    broke += _cannot_answer(d.get("degraded_reasons") or [], stated=stated)
     costs = getattr(ev, "costs", None) or {}
     return {
         "n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}{broke}",
         "costs_text": costs_text(costs) if costs else None, "null_text": _null_text(ev, sheet),
     }  # fmt: skip
+
+
+REASON_WORDS = {
+    "too_few_observations": "too few observations",
+    "rho_c_ge_1": "a score too persistent to correct (rho_c at or above 1)",
+    "zero_variance": "a series without variance",
+    "series_hole": "a hole in the statistic series",
+    "independent_shifts_below_min": "too few independent time shifts",
+    "finite_shifts_below_min": "too few time shifts with a t",
+    "null_draws_below_20": "fewer than 20 usable null draws",
+    "null_p_floor_above_level": "a null that cannot reach below 0.05",
+    "bankrupt": "a bankruptcy",
+    "net_leg_reference_bankrupt": "the net leg's reference went bankrupt first",
+    "net_leg_exposure_clamped": "an exposure beyond the matched book's bound",
+}
+"""The plain words of each degraded reason in the plain box (another reason reads with its underscores as spaces)."""
+
+
+def _cannot_answer(reasons, *, stated: set[str]) -> str:
+    """The plain box's tail for a degraded decision: the reasons not already stated, in words."""
+    if not reasons:
+        return ""
+    words = [REASON_WORDS.get(r, r.replace("_", " ")) for r in reasons if r not in stated]
+    return f"; cannot answer: {', '.join(words)}" if words else "; the run cannot answer"
 
 
 def _count(n: int, word: str) -> str:

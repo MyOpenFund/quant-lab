@@ -886,3 +886,13 @@ def test_run_lock_still_refuses_a_held_directory(tmp_path):
             pass
     finally:
         os.close(fd)
+
+
+def test_the_plain_box_names_data_reasons_in_words():
+    from quant_lab.backtest.result import _cannot_answer
+
+    assert _cannot_answer(["too_few_observations", "bankrupt"], stated={"bankrupt"}) == (
+        "; cannot answer: too few observations"
+    )
+    assert _cannot_answer(["bankrupt"], stated={"bankrupt"}) == "; the run cannot answer"
+    assert _cannot_answer([], stated=set()) == ""
