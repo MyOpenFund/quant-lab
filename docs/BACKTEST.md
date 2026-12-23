@@ -74,8 +74,9 @@ the output is deterministic.
   unknown calendar (`unknown_calendar` at `schedule.calendar`; the data checks and the questions are then
   skipped, `catalog_not_checked`), the decision schedule (`decision_after_as_of` at `period.as_of`,
   `no_decisions`), and the executor (`unknown_executor` at `execution.executor`). With a catalog whose declared
-  series all exist, the run's input checks (`InstrumentBook.check_inputs`: `not_a_session`, `bad_price`,
-  `observed_after_known`, ... at `instruments`) and its universe rule (`UniverseRule.from_sheet`, at `universe`)
+  series all exist, the run's input checks (`InstrumentBook.input_problems`, the first refusal of each series:
+  `not_a_session`, `bad_price`, `observed_after_known`, `dated_after_known`, `action_session_collision`, ... at
+  `instruments`) and its universe rule (`UniverseRule.from_sheet`, at `universe`)
   on the data known at `period.as_of`.
 - With a catalog (given, or built from the sources against `base_dir`, by default the sheet's folder): a
   source the catalog lacks (`unknown_source`), a class, rate or members series it lacks (`unknown_series`),
@@ -183,8 +184,12 @@ became known into data events (within one instant, actions first, then prices in
 
 Raw closes are never re-based: a series where one `known_at` rewrites at least `rebase_min_sessions` past
 sessions by a common factor is refused (`[rebased_series]`), and so are rows observed after they were known,
-rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed with `non_session_rows:
-drop`) and impossible prices (`[bad_price]`).
+closes, levels and returns dated more than one session after the local date of their `known_at`
+(`[dated_after_known]`), such rows on a day that is not a session (`[not_a_session]`, or dropped and disclosed
+with `non_session_rows: drop`) and impossible prices (`[bad_price]`). A dividend or split dated on a day that is
+not a session is moved to the next session, its economic ex-date, in both modes (`actions_moved_to_session`), by
+the tracker, the models' `MarketReader` and the reference path alike; two rows of one entity landing on one
+session are refused (`[action_session_collision]`, with the fix).
 
 The run keeps **two curves**. The **booking** curve is the equity as booked at each instant: a correction or a
 late entry moves it when it becomes known. The **attribution** curve adds every P&L entry to the session it
@@ -398,8 +403,9 @@ the backtest modules it imports only the decision schedule: none of the instrume
 engine modules (a test asserts it, relative imports included), nor the availability rule. It reads every row
 the root view can see through `PointInTimeView.series`:
 
-- rows of each class's series for the entities it admits, dated on or before the period's last session; a
-  non-session row is dropped (`non_session_rows: drop`) or refused (`[not_a_session]`); a re-based price or
+- rows of each class's series for the entities it admits, dated on or before the period's last session (a
+  dividend or split on a non-session is first moved to the next session); a non-session close, level or return
+  is dropped (`non_session_rows: drop`) or refused (`[not_a_session]`); a re-based price or
   level (one `known_at` rewriting at least `rebase_min_sessions` sessions by a common factor: the median
   ratio, within `rebase_tolerance`) is refused with `[rebased_series]` by its own detection;
 - per entity, rows in `known_at` order, actions before prices within an instant, prices in session order; the
@@ -1849,7 +1855,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
-| rows not on a session | refused (`[not_a_session]`), or dropped and disclosed per class | `non_session_rows` | [OURS] |
+| rows not on a session | a close, level or return refused (`[not_a_session]`), or dropped and disclosed per class; a dividend or split moved to the next session (its economic ex-date) in both modes, disclosed `actions_moved_to_session`; two action rows of one entity and series landing on one session refused (`[action_session_collision]`: one row with the summed dividend or the product of the split factors) | `non_session_rows`, `instruments.action_sessions` | [OURS] |
+| value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`; actions exempt | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1 | [OURS] |
 | unfilled orders | cancelled and replaced at the next decision | `execution` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |

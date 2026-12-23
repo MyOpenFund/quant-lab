@@ -195,3 +195,41 @@ def test_an_unassigned_name_takes_the_class_whose_series_it_has():
     tr = r.total_return(["A", "B", "Z"], 5)
     assert np.isfinite(tr[["A", "B"]].to_numpy()).all() and tr["Z"].isna().all()
     assert tr["B"].iloc[-1] == pytest.approx((50.0 + DAYS[29].day % 3) / (50.0 + DAYS[24].day % 3))
+
+
+SAT = date(2024, 3, 16)
+MON = date(2024, 3, 18)
+
+
+def _split_world(day: date, *, dividend: bool = False) -> World:
+    w = World(("A",))
+    for i, d in enumerate(TradingCalendar("XNYS").sessions_in_range(date(2024, 2, 1), date(2024, 3, 28))):
+        w.price("A", d, (100.0 + i) / (2.0 if d >= MON else 1.0))
+    w.split("A", day, 2.0, known=close_at(date(2024, 2, 1)))
+    if dividend:
+        w.dividend(
+            "A", date(2024, 3, 9), 1.5, known=close_at(date(2024, 2, 1))
+        )  # a Saturday, moves to 11 March
+    return w
+
+
+@pytest.mark.parametrize("dividend", [False, True])
+def test_models_see_the_moved_action_as_the_tracker_books_it(dividend):
+    """``MarketReader`` and the mark tracker move an action on a non-session to the same session."""
+    t = close_at(date(2024, 3, 28))
+    sat = _split_world(SAT, dividend=dividend)
+    tr = reader(sat, t, kinds={"stock": PRICE})[0].total_return(["A"], 20)["A"]
+    market = (tr / tr.shift(1)).dropna()
+    book = InstrumentBook.from_sheet(sat.sheet(kinds={"stock": PRICE}))
+    tracker = {e.session: e.growth for e in MarkTracker(book).advance(PointInTimeView(sat.catalog(), t), None)
+               if isinstance(e, NewMark)}  # fmt: skip
+    for s, g in market.items():
+        assert g == pytest.approx(tracker[s], rel=1e-12), s
+    i = TradingCalendar("XNYS").sessions_in_range(date(2024, 2, 1), MON).index(MON)
+    assert market[MON] == pytest.approx(tracker[MON]) and tracker[MON] == pytest.approx(
+        (100.0 + i) / (99.0 + i)
+    )
+    mon = reader(_split_world(MON, dividend=dividend), t, kinds={"stock": PRICE})[0].total_return(["A"], 20)[
+        "A"
+    ]
+    np.testing.assert_allclose(tr.to_numpy(), mon.to_numpy(), rtol=1e-14)

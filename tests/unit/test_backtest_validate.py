@@ -7,7 +7,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from backtest_world import World, sheet_dict
+from backtest_world import World, close_at, sheet_dict
 from examples_util import materialise
 from quant_lab.backtest import Validation, load_sheet, parse_sheet, required_baselines, validate_sheet
 from quant_lab.backtest.validate import MIN_CONFIRMATORY_NULL_DRAWS, QUESTIONS
@@ -942,3 +942,22 @@ def test_the_unreachable_time_shift_names_the_relabel_patch():
     assert "evaluation.nulls.kind: relabel" in question(v, "nulls").options[0].consequence
     one = one_entity_raw()  # one name: no relabel patch to name
     assert "evaluation.nulls.kind: relabel" not in warning(validate_sheet(one), "time_shift_unreachable").fix
+
+
+def test_validate_reports_dated_after_known_and_action_collisions():
+    """One refusal per series: a close dated after it was known, and two dividends landing on one session."""
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.price("A", date(2024, 12, 2), 100.0, known=close_at(date(2024, 2, 12)))
+    w.dividend("B", date(2024, 3, 16), 0.5).dividend("B", date(2024, 3, 18), 0.4)
+    kinds = {
+        "stock": {
+            "kind": "price",
+            "source": "mkt",
+            "currency": "USD",
+            "close": "close",
+            "dividends": "dividends",
+        }
+    }
+    v = validate_sheet(world_sheet(w, instruments=kinds), catalog=w.catalog())
+    got = {(p.path, p.code) for p in v.errors}
+    assert {("instruments", "dated_after_known"), ("instruments", "action_session_collision")} <= got

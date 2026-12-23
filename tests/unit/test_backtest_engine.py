@@ -742,3 +742,35 @@ def test_a_changed_disk_refuses_the_run(tmp_path):
                  "2024-04-01T20:00:00+00:00,published,test,100.0\n", encoding="utf-8")  # fmt: skip
     with pytest.raises(QuantLabError, match=r"^\[source_changed\].*series\.csv"):
         run_backtest(s, cat, options=RunOptions(lookahead=False))
+
+
+SAT = date(2024, 3, 16)
+MON = date(2024, 3, 18)
+
+
+def _split_world(day: date) -> World:
+    """A, priced every session, splits 2:1 with ex-date ``day`` (its close halves from Monday 18 March)."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, (100.0 + i) / (2.0 if d >= MON else 1.0))
+        w.price("B", d, 100.0)
+    return w.split("A", day, 2.0, known=close_at(DAYS[0]))
+
+
+@pytest.mark.parametrize("mode", ["refuse", "drop"])
+def test_a_saturday_split_moves_to_monday(mode):
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "splits": "splits",
+                       "non_session_rows": mode}}  # fmt: skip
+    a = run_backtest(constant_sheet(_split_world(SAT), kinds=kinds), _split_world(SAT).catalog())
+    b = run_backtest(constant_sheet(_split_world(MON), kinds=kinds), _split_world(MON).catalog())
+    np.testing.assert_array_equal(a.equity["attribution"].to_numpy(), b.equity["attribution"].to_numpy())
+    assert a.equity["attribution"].iloc[-1] > 0.99 * a.equity["attribution"].iloc[0]  # no -50 % on the split
+    moved = {x.code: x for x in a.disclosures}["actions_moved_to_session"]
+    assert moved.count == 1 and "actions_moved_to_session" not in codes(b.disclosures)
+
+
+def test_a_close_typed_ten_months_later_refuses_the_run():
+    w = flat_world()
+    w.price("A", date(2024, 12, 2), 101.0, known=close_at(date(2024, 2, 12)))
+    with pytest.raises(QuantLabError, match=r"^\[dated_after_known\].*A 2024-12-02"):
+        run_backtest(constant_sheet(w), w.catalog())
