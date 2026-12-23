@@ -29,7 +29,7 @@ from quant_lab.backtest.nulls import (
     TIME_SHIFT_EXTRA_PERIODS,
     time_shift_plan,
 )
-from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.portfolio import effective_net, has_short_leg
 from quant_lab.backtest.search import effective_family
 from quant_lab.backtest.sheet import STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
 
@@ -202,9 +202,23 @@ def _one_entity(s: StrategySheet) -> bool:
 
 
 def declared_net(s: StrategySheet) -> float:
-    """The declared net exposure: ``portfolio.net``, else the gross without a short leg, else 0."""
-    pf = s.portfolio
-    return pf.net if pf.net is not None else (0.0 if has_short_leg(pf) else pf.gross)
+    """The declared net exposure: the net the constructor builds with both legs filled
+    (``portfolio.effective_net``: ``portfolio.net``, else 0 with a short leg or the gross without; a leg the rule
+    cannot hold leaves its share in cash)."""
+    return effective_net(s.portfolio)
+
+
+def net_leg_judges(s: StrategySheet) -> bool:
+    """Whether the net leg is expected to judge the book (on the declared net exposure): a quantity with a
+    reference exposure, a gap beyond ``net_leg.exposure_threshold`` and ``against`` not ``cash``. The run measures
+    the gap on ``net_leg.match``'s exposure, which can differ."""
+    from quant_lab.backtest.evaluate import REFERENCE_EXPOSURE
+
+    h, nl = s.hypothesis, s.evaluation.net_leg
+    ref = None if h is None else REFERENCE_EXPOSURE.get(h.quantity)
+    return (
+        ref is not None and nl.against != "cash" and abs(declared_net(s) - ref) > float(nl.exposure_threshold)
+    )
 
 
 def main_null(s: StrategySheet) -> str:
@@ -616,11 +630,15 @@ def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
     else:
         analytic = "the EWC t of the mean"
     dsr = h.quantity in ("excess_return", "alpha") and h.direction == "greater" and h.threshold == 0.0
-    corrected = (
-        "a deflated Sharpe ratio above 0.95 over the variants tried"
-        if dsr
-        else "a p value below 0.05 after the Šidák correction for the variants tried"
-    )
+    if net_leg_judges(s):  # the analytic leg is the net leg: Šidák over the family's variants, never the DSR
+        analytic = "the EWC t of the book's margin over its matched reference (the net leg, below)"
+        corrected = (
+            "a p value below 0.05 after the Šidák correction over the family's variants, on the net leg"
+        )
+    elif dsr:
+        corrected = "a deflated Sharpe ratio above 0.95 over the variants tried"
+    else:
+        corrected = "a p value below 0.05 after the Šidák correction for the variants tried"
     null = (
         "a null p below 0.05 (the larger of the two when a random-text leg also runs)"
         if s.evaluation.nulls.draws is not None

@@ -62,7 +62,7 @@ Every performance metric is reported (default).
 No baseline declared.
 50 null draws.
 Null kind time_shift: the scores are shifted in time by every offset of at least the gap.
-Each draw shifts the scores in time against the returns, by one offset, and books the shifted run. The test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no number of draws, which only switches it on. The real result is compared with the shifted ones on returns before costs: a small p means few shifts did as well, so the timing of the scores matters, not only their level.
+Each draw shifts the scores in time against the returns, by one offset, and measures the shifted run. The test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no number of draws, which only switches it on. The real result is compared with the shifted ones: a small p means few shifts did as well, so the timing of the scores matters, not only their level.
 The null legs compare the HAR t on returns before costs (gross), with the net p beside it: a null's reassignments trade differently from the real run, so costs are judged by the analytic leg on net returns.
 Random text auto: if the model reads text, a random-text leg reruns it on random text, with 40 draws.
 The time shift (default) needs 20 independent shifts, keeps a margin of 20 sessions in its gap and enumerates at most 500 offsets.

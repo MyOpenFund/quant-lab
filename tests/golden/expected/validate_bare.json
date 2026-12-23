@@ -50,7 +50,7 @@
               "threshold": 0.0
             }
           },
-          "consequence": "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio (needs cash.rate)"
+          "consequence": "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
         },
         {
           "value": {
@@ -265,14 +265,14 @@
     {
       "id": "nulls",
       "field": "evaluation.nulls.draws",
-      "question": "Should the run test its result against a null (random draws), and with how many draws?",
-      "why": "Each draw shifts the scores in time against the returns, by one offset, and books the shifted run. The test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no number of draws, which only switches it on. The real result is compared with the shifted ones on returns before costs: a small p means few shifts did as well, so the timing of the scores matters, not only their level. Cost: about one replay of the run per draw (per offset for the time shift). A first run without draws, with --null-estimate, times one draw and reports the measured time.",
+      "question": "Should the run test its result against the time-shift null? Setting draws switches it on: it enumerates its offsets, whatever the number.",
+      "why": "Each draw shifts the scores in time against the returns, by one offset, and measures the shifted run. The test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no number of draws, which only switches it on. The real result is compared with the shifted ones: a small p means few shifts did as well, so the timing of the scores matters, not only their level. The comparison is on returns before costs (gross); the p on net returns is shown beside it. Cost: about one replay of the run per draw (per offset for the time shift). A first run without draws, with --null-estimate, times one draw and reports the measured time.",
       "options": [
         {
           "value": {
             "evaluation.nulls.draws": 200
           },
-          "consequence": "switch the nulls on: the time shift enumerates its allowed offsets, at most evaluation.nulls.time_shift.max_offsets, whatever the number; here the main null cannot run (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 1.0 years): use a longer period, a model with a shorter look-back, or a lower evaluation.nulls.time_shift.min_independent (disclosed time_shift_parameters_changed)"
+          "consequence": "switch the null on: the time shift enumerates its allowed offsets, at most evaluation.nulls.time_shift.max_offsets, whatever the number; here the main null cannot run (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 1.0 years): use a longer period, a model with a shorter look-back, or a lower evaluation.nulls.time_shift.min_independent (disclosed time_shift_parameters_changed)"
         },
         {
           "value": {

@@ -109,6 +109,7 @@ __all__ = [
     "combined_null_p",
     "gross_returns",
     "needs_random_text",
+    "null_compared_text",
     "null_p_floor",
     "random_text_inputs",
     "relabel_predictions",
@@ -177,27 +178,38 @@ NULL_KINDS = ("relabel", "time_shift", "random_text")
 NULL_PLAIN_TEXT = {
     "relabel": (
         "A random draw hands the run's scores to other names at random, the same reassignment at every decision, "
-        "then rebuilds the portfolio and books it again. The real result is compared with the draws on returns "
-        "before costs: a small p means few random reassignments did as well, so the result depends on which names "
-        "got which scores, not only on the scores' spread or on the market."
+        "and measures the result again. The real result is compared with the draws: a small p means few random "
+        "reassignments did as well, so the result depends on which names got which scores, not only on the "
+        "scores' spread or on the market."
     ),
     "time_shift": (
-        "Each draw shifts the scores in time against the returns, by one offset, and books the shifted run. The "
+        "Each draw shifts the scores in time against the returns, by one offset, and measures the shifted run. The "
         "test enumerates every allowed offset (far enough apart that the shifted scores cannot see the returns "
         "they are paired with, at most evaluation.nulls.time_shift.max_offsets, evenly spaced): it takes no "
-        "number of draws, which only switches it on. The real result is compared with the shifted ones on returns "
-        "before costs: a small p means few shifts did as well, so the timing of the scores matters, not only "
-        "their level."
+        "number of draws, which only switches it on. The real result is compared with the shifted ones: a small p "
+        "means few shifts did as well, so the timing of the scores matters, not only their level."
     ),
     "random_text": (
         "Each draw replaces the text the model reads by random words of the same length and vocabulary, then "
-        "scores, builds and books the run again. The real result is compared with the draws: a small p means "
+        "measures the run again. The real result is compared with the draws: a small p means "
         "random text rarely did as well, so the result depends on what the text says, not on its volume or form."
     ),
 }
-"""The plain words of each null, one text per kind (``NULL_KINDS``), with no jargon: what a draw is, what is
-compared and what a small p means. The single source reused by ``validate``'s ``nulls`` question, ``explain`` and
-the result's plain box beside the null p."""
+"""The plain words of each null, one text per kind (``NULL_KINDS``), with no jargon: what a draw is and what a small
+p means. The single source reused by ``validate``'s ``nulls`` question, ``explain`` and the result's plain box
+beside the null p; what is compared depends on the registered quantity (``null_compared_text``)."""
+
+
+def null_compared_text(quantity: str | None) -> str:
+    """What a null leg compares, in plain words, for the registered ``quantity`` (``None``: no hypothesis, the
+    excess return): the signal itself for ``signal_link``, else returns before costs with the net p beside
+    (``NULL_COMPARED_ON``)."""
+    if quantity == "signal_link":
+        return (
+            "The comparison is on the signal itself (the scores' link to the next returns), not on returns."
+        )
+    return "The comparison is on returns before costs (gross); the p on net returns is shown beside it."
+
 
 RELABEL_MAP = "first_return"
 """The relabelling map [OURS] (see the module docstring): ``first_return`` (a global permutation contracted to each

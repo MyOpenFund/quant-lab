@@ -835,3 +835,44 @@ def test_validate_runs_the_input_checks_on_the_catalog():
     w.price("B", date(2024, 3, 6), 0.0)  # a Wednesday, between the weekly prints
     v = validate_sheet(world_sheet(w), catalog=w.catalog())
     assert ("instruments", "bad_price") in {(p.path, p.code) for p in v.errors}
+
+
+# --- what a null compares, the net leg in the hypothesis, the timing and borrow answers --------------------
+
+
+def test_null_plain_texts_name_no_compared_object():
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    for text in NULL_PLAIN_TEXT.values():
+        assert "before costs" not in text and "gross" not in text and "books" not in text
+
+
+def test_nulls_question_says_what_is_compared_per_quantity():
+    sig = one_entity_raw(model={"name": "momentum", "params": {"lookback": 60}}, years=10,
+                         hypothesis={"quantity": "signal_link", "direction": "greater"})  # fmt: skip
+    q = question(validate_sheet(sig), "nulls")
+    assert "the signal itself" in q.why and "before costs" not in q.why
+    assert q.question.startswith("Should the run test its result against the time-shift null?")
+    q = question(validate_sheet(static_raw(500, rule="quantile")), "nulls")
+    assert "returns before costs (gross)" in q.why and "random draws" in q.question
+
+
+def test_hypothesis_option_names_the_net_leg():
+    q = question(validate_sheet(BARE), "hypothesis")
+    first = q.options[0].consequence
+    assert (
+        "deflated Sharpe ratio" in first
+        and "or, for a long-biased book, the net leg against its matched reference" in first
+    )
+
+
+def test_a_short_only_book_is_read_at_the_net_the_constructor_builds():
+    """long: none leaves the long half of the gross in cash: the book's net is -gross/2, not 0."""
+    from quant_lab.backtest.portfolio import effective_net
+
+    d = sheet_dict(portfolio={"quantile": {"n": 3, "long": "none", "short": "bottom"}},
+                   hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
+    assert effective_net(parse_sheet(d).portfolio) == -0.5
+    assert "declared net exposure -0.5" in warning(validate_sheet(d), "long_biased_net_leg").message
+    assert effective_net(parse_sheet(BARE).portfolio) == 0.0
+    assert effective_net(parse_sheet(long_only_raw(gross=2.0)).portfolio) == 2.0

@@ -65,7 +65,7 @@ Metrics listed: sharpe_naive, max_drawdown; the result reports every performance
 Baselines beside the strategy: equal weight (the same universe, equally weighted).
 199 null draws.
 Null kind relabel: the scores are reassigned across names at each decision.
-A random draw hands the run's scores to other names at random, the same reassignment at every decision, then rebuilds the portfolio and books it again. The real result is compared with the draws on returns before costs: a small p means few random reassignments did as well, so the result depends on which names got which scores, not only on the scores' spread or on the market.
+A random draw hands the run's scores to other names at random, the same reassignment at every decision, and measures the result again. The real result is compared with the draws: a small p means few random reassignments did as well, so the result depends on which names got which scores, not only on the scores' spread or on the market.
 The null legs compare the HAR t on returns before costs (gross), with the net p beside it: a null's reassignments trade differently from the real run, so costs are judged by the analytic leg on net returns.
 No random-text leg (random_text off).
 The time shift (default) needs 20 independent shifts, keeps a margin of 20 sessions in its gap and enumerates at most 500 offsets.

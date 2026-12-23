@@ -503,3 +503,18 @@ def test_explain_defers_a_plugin_models_time_shift_to_validate(monkeypatch):
     monkeypatch.setattr(base, "builtin_model_info", lambda *a, **k: None)
     t = explain_sheet(example_sheet("one_entity")).text
     assert "which its plugin declares: validate states the history it needs." in t
+
+
+def test_explain_promises_the_net_leg_not_the_dsr_to_a_long_biased_book():
+    d = price_dict()
+    d["portfolio"] = {"quantile": {"n": 5, "long": "top", "short": "none"}, "gross": 2.0}
+    hyp = next(sec for sec in explain_sheet(parse_sheet(d)).sections if sec.block == "hypothesis").sentences
+    text = " ".join(hyp)
+    assert (
+        "deflated Sharpe" not in text
+        and "Šidák correction over the family's variants, on the net leg" in text
+    )
+    d["evaluation"]["net_leg"] = {"against": "cash"}
+    hyp = next(sec for sec in explain_sheet(parse_sheet(d)).sections if sec.block == "hypothesis").sentences
+    assert "deflated Sharpe" in " ".join(hyp)
+    assert "deflated Sharpe" in explain_sheet(example_sheet("price")).text  # market-neutral: the DSR route

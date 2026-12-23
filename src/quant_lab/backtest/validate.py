@@ -29,6 +29,7 @@ Errors and warnings are sorted by (path, code, message); questions keep the orde
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -37,9 +38,15 @@ from typing import Any
 
 import pandas as pd
 
-from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN, fmt_number
+from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN, declared_net, fmt_number, main_null
 from quant_lab.backtest.models import build_model
-from quant_lab.backtest.nulls import NULL_PLAIN_TEXT, RANDOM_TEXT_INPUTS, RELABEL_MIN_SCORED, time_shift_plan
+from quant_lab.backtest.nulls import (
+    NULL_PLAIN_TEXT,
+    RANDOM_TEXT_INPUTS,
+    RELABEL_MIN_SCORED,
+    null_compared_text,
+    time_shift_plan,
+)
 from quant_lab.backtest.portfolio import has_short_leg
 from quant_lab.backtest.sheet import (
     FAMILY_WHOLE_LEDGER,
@@ -172,7 +179,7 @@ QUESTIONS: dict[str, dict[str, Any]] = {
                 {"hypothesis": {"quantity": "excess_return", "direction": "greater", "threshold": 0.0}},
                 (
                     "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio "
-                    "(needs cash.rate)"
+                    "or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
                 ),
             ),
             (
@@ -1053,15 +1060,6 @@ def _few_names(s: StrategySheet) -> bool:
     return s.universe.static is not None and len(s.universe.static.entities) < RELABEL_MEDIAN_MIN
 
 
-def _main_null(s: StrategySheet) -> str:
-    """The main null before a run: the declared kind, else ``auto``'s rule on a static universe's size; a members
-    universe, whose size is known only after the run, is taken as relabelled [OURS]."""
-    kind = s.evaluation.nulls.kind
-    if kind != "auto":
-        return kind
-    return "time_shift" if _few_names(s) else "relabel"
-
-
 def _shift_plan(s: StrategySheet, info):
     """The time shift's nominal plan (no calendar read), ``None`` when the model or the schedule cannot be read."""
     if info is None:
@@ -1089,12 +1087,19 @@ SHIFT_REMEDIES = (
 )
 
 
+NULLS_TIME_SHIFT_QUESTION = (
+    "Should the run test its result against the time-shift null? Setting draws switches it on: it enumerates its "
+    "offsets, whatever the number."
+)
+
+
 def _nulls_question(s: StrategySheet, info, plan) -> Question:
-    main = _main_null(s)
+    main = main_null(s)
     why = NULL_PLAIN_TEXT[main]
     reads_text = info is not None and any(i in RANDOM_TEXT_INPUTS for i in info.inputs)
     if reads_text and s.evaluation.nulls.random_text != "off":
         why += " " + NULL_PLAIN_TEXT["random_text"]
+    why += " " + null_compared_text(s.hypothesis.quantity if s.hypothesis is not None else None)
     why += (
         " Cost: about one replay of the run per draw (per offset for the time shift). A first run without draws, with --null-estimate, times one "
         "draw and reports the measured time."
@@ -1102,7 +1107,7 @@ def _nulls_question(s: StrategySheet, info, plan) -> Question:
     if main == "time_shift":
         used = f" ({plan.offsets_used} here)" if plan is not None and plan.reachable else ""
         on = (
-            f"switch the nulls on: the time shift enumerates its allowed offsets{used}, at most "
+            f"switch the null on: the time shift enumerates its allowed offsets{used}, at most "
             f"evaluation.nulls.time_shift.max_offsets, whatever the number"
         )
         if plan is not None and not plan.reachable:
@@ -1122,7 +1127,10 @@ def _nulls_question(s: StrategySheet, info, plan) -> Question:
             "confirmatory run",
         ),
     ]
-    return _question("nulls", {}, options=options, why=why)
+    q = _question("nulls", {}, options=options, why=why)
+    if main == "time_shift":  # no draws to choose: the number only switches the time shift on
+        q = dataclasses.replace(q, question=NULLS_TIME_SHIFT_QUESTION)
+    return q
 
 
 def _timing_question(s: StrategySheet, plan) -> Question:
@@ -1169,7 +1177,7 @@ def _null_warnings(s: StrategySheet, plan) -> list[SheetProblem]:
     """The time shift's reach when it is the main null (before a run, nominal sessions per decision) and the
     null and search parameters at a non-default value."""
     out = []
-    if plan is not None and _main_null(s) == "time_shift":
+    if plan is not None and main_null(s) == "time_shift":
         if not plan.reachable:
             out.append(
                 _p(
@@ -1217,8 +1225,8 @@ def _exposure_warnings(s: StrategySheet) -> list[SheetProblem]:
     h = s.hypothesis
     if h is None:
         return []
-    pf, nl = s.portfolio, s.evaluation.net_leg
-    net = pf.net if pf.net is not None else (0.0 if has_short_leg(pf) else pf.gross)
+    nl = s.evaluation.net_leg
+    net = declared_net(s)
     threshold = float(nl.exposure_threshold)
     out = []
     ref = REFERENCE_EXPOSURE.get(h.quantity)
