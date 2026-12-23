@@ -1531,8 +1531,11 @@ ledgers consistently. Both counts are printed, the family's and the whole ledger
 the default discloses `family_defaulted` ("the family is the sheet id <id>: the ledger holds <n> variants in
 all"). Two moves escape the family count, and `validate` cannot see either: renaming the sheet id for each
 variant, and a sheet that ran under family F and then drops the line (it is then counted alone, in its sheet
-id's family). Keep one `family` name across every variant of an idea; the whole ledger's count is printed
-beside the family's.
+id's family). A new `family` name, or another ledger (a `QUANT_LAB_LEDGER` that points elsewhere, which is
+not disclosed as `private_ledger` since it is the ledger the run resolves as shared), restarts the count at one
+trial: the corrected p and `attainable` use the family's count, and the whole ledger's count printed beside it
+corrects nothing. A run's counts are also frozen at its own completion: variants recorded after it do not correct
+it (rerun it to read the current count). Keep one `family` name across every variant of an idea, and one ledger.
 
 **Older ledgers.** A start entry written before entries carried a variant hash has none and keys by its sheet
 hash; `LedgerEntry.dump()` leaves an absent `variant_hash` or `inference_hash` out of the canonical JSON, so every older line

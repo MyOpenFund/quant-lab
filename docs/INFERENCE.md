@@ -446,6 +446,23 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   The paper's numerical example (pp. 9–10: N = 100, V = 1/2 annualised, T = 1,250, ŜR = 2.5 annualised,
   γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
   four digits.
+- **What the DSR route assumes, and its measured rates.** The PSR, and so the DSR, treats the returns as
+  serially independent (eq. (8)'s asymptotic variance has no autocorrelation term), and `1 − DSR` is read
+  against 0.05 like a p value although it is not one. Measured on simulated daily series with a zero mean
+  (thousands of draws each; the brackets are 95 % intervals):
+  - **one trial, serial correlation**: `1 − PSR < 0.05` in 6.7 % of series with first-order autocorrelation 0.1,
+    11.3 % [11.0, 11.6] with 0.3, and 23 % for a 5-session moving sum; the EWC t of the mean on the same series
+    rejects in 5.0–5.1 %. A book of thinly traded names or smoothed marks is in this case; the same sheet with a
+    threshold other than 0, or with `active_return`, takes the EWC route;
+  - **after a search**: the best of N independent null trials passes in 0.0–1.7 % of cases, not 5 %, and the
+    cost is power: one real strategy with an annual Sharpe of 1.0 over 5 years among 5 trials passes the DSR in
+    5.5 % [4.8, 6.2] of cases, against 45 % for Šidák at N = 5 (whose false-alarm rate measures 5.1 %); at
+    N = 20, 2.9 % against 29 %. The trial variance V also grows with a real effect, which raises the hurdle;
+  - **N_eff below 1.28**: SR₀ is clipped at 0, so five variants correlated at 0.95 (N_eff 1.2) pass in 8.0 %
+    [7.9, 8.1].
+
+  The paper is followed as written; whether these hypotheses should take the Šidák route on the EWC p, with the
+  DSR beside it, is an open question.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
   trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
   series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
