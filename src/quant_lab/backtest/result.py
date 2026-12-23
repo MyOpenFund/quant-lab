@@ -915,7 +915,7 @@ def _prefix_counts(entries, done: int, family: str | None) -> tuple[int, int, An
     from quant_lab.backtest.search import _start_family
 
     starts = [e for e in entries[: done + 1] if e.kind == "start"]
-    fam = sum(1 for e in starts if _start_family(e) == family)
+    fam = len(starts) if family is None else sum(1 for e in starts if _start_family(e) == family)  # "*": all
     return len(starts), fam, entries[0].at if entries else None
 
 

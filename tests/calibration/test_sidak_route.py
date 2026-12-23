@@ -9,6 +9,8 @@ Families:
   T 1250;
 - ``period``: one driftless series of 2,500 sessions cut into 8 windows of 750, each shifted by 250 (a period picked
   after the data); the windows correlate at 1 on their common dates, so N_eff rests on the overlap share;
+- ``staggered``: 10 models, each with a near-twin (its series plus noise of 5 % of its scale), on windows of 260
+  sessions staggered by 10: the twins correlate at about 1, the models share 250 dates, too few to measure;
 - ``drifted``: the equicorrelated families of N 5 with a drift on one series (t about 8): the route must reject;
 - ``skewed``: one monthly series of 60 values, left-skewed (a centred, negated gamma of shape 2) without drift: the
   EWC t's size on a short skewed sample, with the PSR's beside it (a measure, recorded; its bound only guards a
@@ -23,9 +25,9 @@ lower bound above ``SIZE_BOUND``), the route sits between Sidak over the full N 
 least once), and every drifted family is rejected. Every rate is a function of the seeds only.
 
 Measured (seed 20261223, full size, the route's false-alarm rate with its Wilson upper bound; uncorrected; Sidak over
-the full N): equicorrelated N 5, 6.1 % (7.2 %; 14.7 %; 4.3 %); N 20, 5.7 % (6.8 %; 33.3 %; 3.9 %); period, 4.05 %
-(5.0 %; 23.5 %; 3.4 %); skewed monthly (10,000 series), the route 6.7 % (7.2 %), the PSR 5.1 %. Reduced copy (300
-families): route hits 27, 15 and 6.
+the full N): equicorrelated N 5, 6.1 % (7.2 %; 14.7 %; 4.3 %); N 20, 5.7 % (6.8 %; 33.3 %; 3.9 %); period, 3.7 %
+(4.6 %; 23.5 %; 3.4 %); staggered near-twins, 2.4 % (3.2 %; 40.8 %; 2.1 %); skewed monthly (10,000 series), the
+route 6.7 % (7.2 %), the PSR 5.1 %. Reduced copy (300 families): route hits 27, 15, 6 and 9.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ N_GRID = (5, 20)
 FAMILIES = 2_000
 REDUCED_FAMILIES = 300
 PERIOD_LENGTH, PERIOD_WINDOW, PERIOD_SHIFT, PERIOD_N = 2_500, 750, 250, 8
+STAGGER_K, STAGGER_WINDOW, STAGGER_SHIFT, STAGGER_TWIN = 10, 260, 10, 0.05
 DRIFT = 0.003  # a return per session on one series of the drifted families: a t of about 8
 DRIFTED_FAMILIES = 50
 SKEW_T = 60
@@ -70,7 +73,12 @@ SIZE_BOUND = 0.08
 """The bound on the route's false-alarm rate at a nominal 5 % [OURS: measured]."""
 SKEW_BOUND = 0.15
 """The bound on the skewed monthly case [OURS: a regression guard on a measured oversize]."""
-REDUCED_HITS = {("equicorrelated", 5): 27, ("equicorrelated", 20): 15, ("period", PERIOD_N): 6}
+REDUCED_HITS = {
+    ("equicorrelated", 5): 27,
+    ("equicorrelated", 20): 15,
+    ("period", PERIOD_N): 6,
+    ("staggered", 2 * STAGGER_K): 9,
+}
 REDUCED_SLACK = 2
 
 SHEET = parse_sheet(sheet_dict(hypothesis={"quantity": "excess_return", "direction": "greater"}))
@@ -109,6 +117,16 @@ def period_windows(rng: np.random.Generator) -> list[tuple[tuple, np.ndarray]]:
     x = rng.normal(0.0, 0.01, PERIOD_LENGTH)
     return [(DATES[a : a + PERIOD_WINDOW], x[a : a + PERIOD_WINDOW])
             for a in range(0, PERIOD_SHIFT * PERIOD_N, PERIOD_SHIFT)]  # fmt: skip
+
+
+def staggered(rng: np.random.Generator) -> list[tuple[tuple, np.ndarray]]:
+    out = []
+    for i in range(STAGGER_K):
+        a = STAGGER_SHIFT * i
+        base = rng.normal(0.0, 0.01, STAGGER_WINDOW)
+        twin = base + STAGGER_TWIN * 0.01 * rng.standard_normal(STAGGER_WINDOW)
+        out += [(DATES[a : a + STAGGER_WINDOW], base), (DATES[a : a + STAGGER_WINDOW], twin)]
+    return out
 
 
 def _key(d) -> str:
@@ -159,9 +177,16 @@ def family_ps(series: list[tuple[tuple, np.ndarray]]) -> tuple[float, float, flo
 
 
 def _families(kind: str, n: int, count: int, drift: float = 0.0):
-    rng = np.random.default_rng([SEED, n, {"equicorrelated": 0, "period": 1, "drifted": 2}[kind]])
+    rng = np.random.default_rng(
+        [SEED, n, {"equicorrelated": 0, "period": 1, "drifted": 2, "staggered": 4}[kind]]
+    )
     for _ in range(count):
-        yield equicorrelated(n, rng, drift) if kind != "period" else period_windows(rng)
+        if kind == "period":
+            yield period_windows(rng)
+        elif kind == "staggered":
+            yield staggered(rng)
+        else:
+            yield equicorrelated(n, rng, drift)
 
 
 def hits(kind: str, n: int, count: int, drift: float = 0.0) -> dict[str, int]:
@@ -188,7 +213,7 @@ def skewed(count: int) -> tuple[int, int]:
     return route, psr
 
 
-CASES = [("equicorrelated", 5), ("equicorrelated", 20), ("period", PERIOD_N)]
+CASES = [("equicorrelated", 5), ("equicorrelated", 20), ("period", PERIOD_N), ("staggered", 2 * STAGGER_K)]
 
 
 @pytest.mark.calibration

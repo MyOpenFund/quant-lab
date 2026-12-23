@@ -1682,8 +1682,8 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
   correlation on their common dates times the overlap share n_common / √(n_i·n_j) [OURS: two windows of one
   series on shifted periods correlate at 1 on their common dates, but their means only at the share of dates they
   share; without it a period picked after the data counts as one trial], averaged over every pair of the trials in
-  at least one qualifying pair (a pair with too few common dates enters at its share alone, its correlation taken
-  at 1, and a pair without a common date at 0 [OURS]), of the comparable statistic series whose file checks
+  at least one qualifying pair (a pair with too few common dates, or none, enters at 0, as an unmeasured trial
+  counts as independent [OURS]), of the comparable statistic series whose file checks
   against its sha256 (else `series_missing` or `series_hash`), over pairs with at least the sheet's common-dates
   minimum for the run's frequency (`evaluation.search.common_dates_session`, 252 sessions;
   `common_dates_decision`, 60 decisions; `search.COMMON_DATES_MIN` holds the defaults, and a frequency with no
@@ -1698,11 +1698,15 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
   reading and checking the 5,000 series files included; keying a `signal_link` series adds about 0.5 ms each).
 - N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M) + `test_variants`, N the trials of the family and N_M (`n_measured`)
   those in at least one qualifying pair: a trial no pair measured counts as independent and does not inherit ρ̄.
-  `test_variants` counts the extra tests one measured series was put to (another `hypothesis.direction` or
-  `threshold` on an identical series): each is a trial that the series' correlation of 1 would hide [OURS: a
-  direction or threshold picked after the data is a search], disclosed `test_variants`. Variants storing an
-  identical series under the same test (another seed, an edit that changes nothing) stay one trial through the
-  correlation and are disclosed `seed_variants` (their count, `TrialSet.seed_variants`).
+  Identical series (`statistic_key`) are one column of ρ̄. `test_variants` counts the extra settings an identical
+  series was put to (any variant field but the seed, by the start entry's `seedless_hash`: a direction, a
+  threshold, an evaluation setting; entries written before it, by direction and threshold): each is a trial
+  [OURS: a setting picked after the data is a search], disclosed `test_variants`. Variants storing an identical
+  series with the same settings and another seed are no trial, disclosed `seed_variants`. N_eff never exceeds N.
+  The linear formula over-corrects clustered families: two clusters of 25 near-identical variants give ρ̄ 0.49 and
+  N_eff 26 where 2 trials are true, so the false-alarm rate falls to about 0.4 % (inherited from eq. (9)).
+  `family_small_ledger_large` reads every comparable series file of the ledger again (the family's are read for
+  the run's own count): its cost grows with the ledger, about 17 s for 5,000 variants (above).
   `n_eff_unreliable` when the comparable trials exceed the run's observation count.
 
 The correlation uses the statistic series, not the returns: two alpha variants that share a beta have

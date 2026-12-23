@@ -998,12 +998,13 @@ class TrialSet:
       (``evaluation.search``: ``common_dates_session``, ``common_dates_decision``; ``COMMON_DATES_MIN``)
       (0 without such a pair), clipped to [0, 1] (``rho_clipped``); ``min_common`` the minimum used;
       ``n_measured`` the trials in at least one such pair.
-    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured) + test_variants``: a trial no pair measured
-      counts as independent; ``test_variants`` counts the extra tests (``hypothesis.direction`` or ``threshold``)
-      one measured series was put to, each a trial its correlation of 1 would hide [OURS: a direction or a
-      threshold picked after seeing the data is a search]; ``seed_variants`` counts the variants storing a
-      measured series already stored under the same test (another seed, or an edit that changes nothing): they
-      stay one trial through the correlation, and the evaluation discloses them (``seed_variants``);
+    - ``n_eff = effective_n(rho_bar, n_measured) + (n - n_measured - test_variants - seed_variants) +
+      test_variants``: identical series (``statistic_key``, at least ``MERGE_MIN_DISTINCT`` distinct values) are
+      one column of the correlation measure; a trial no pair measured counts as independent; ``test_variants``
+      counts the extra settings an identical series was put to (any variant field but the seed: a direction, a
+      threshold, an evaluation setting; ``seedless_hash``), each a trial [OURS: a setting picked after seeing the
+      data is a search]; ``seed_variants`` counts the variants storing an identical series under the same settings
+      and another seed: no trial, disclosed (``seed_variants``). ``n_eff <= n``;
       ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
     - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
       (independent) and ``no_series`` (no completion: killed, failed or in flight); ``series_missing`` and
@@ -1045,8 +1046,8 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["sess
     of two sample means of serially uncorrelated series that share ``n_common`` dates [OURS: without it, windows of
     one series on shifted periods correlate at 1 and count as one trial]. The mean runs over every pair of the
     ``n_measured`` columns (those in a qualifying pair): a pair with fewer common values, or no variance on them,
-    enters at its share alone, its correlation taken at 1 (0 without a common date) [OURS: conservative for the
-    pair, and a period that shares no date with another is no longer left out of the mean]. ``n_measured`` counts the columns in at least one such pair.
+    enters at 0, as a trial no pair measures counts as independent [OURS: a period that shares too few dates with
+    another is no longer left out of the mean, where it raised ρ̄]. ``n_measured`` counts the columns in at least one such pair.
     Computed with masked matrix products: common counts ``M'M``, pairwise sums ``X'M``, sums of squares
     ``(X^2)'M`` and cross products ``X'X``."""
     x = frame.to_numpy(dtype=float)
@@ -1076,11 +1077,10 @@ def rho_bar_matrix(frame: pd.DataFrame, min_common: int = COMMON_DATES_MIN["sess
     cols = np.unique(np.concatenate([iu[0][sel], iu[1][sel]]))
     measured = int(cols.size)
     share = n / np.sqrt(np.outer(cnt, cnt))  # the overlap share of each pair
-    # every pair of measured trials: a qualifying pair its share times its correlation; a pair it cannot measure its
-    # share alone (the correlation at its largest, 1; 0 without a common date)
+    # every pair of measured trials: a qualifying pair its share times its correlation, a pair it cannot measure 0
+    # (as a trial no pair measures counts as independent)
     both = np.isin(iu[0], cols) & np.isin(iu[1], cols)
-    r_used = np.where(sel, np.clip(np.nan_to_num(r[iu]), -1.0, 1.0), 1.0)
-    raw = float((r_used * share[iu])[both].mean())
+    raw = float(np.where(sel, np.clip(np.nan_to_num(r[iu]), -1.0, 1.0) * share[iu], 0.0)[both].mean())
     clipped = raw < 0.0 or raw > 1.0
     return RhoBar(min(1.0, max(0.0, raw)), used, clipped, measured)
 
@@ -1130,10 +1130,13 @@ def _grid(cols: dict[str, tuple[np.ndarray, np.ndarray]]) -> pd.DataFrame:
     return pd.DataFrame(x, columns=list(cols))
 
 
-def _test_of(start: LedgerEntry) -> tuple:
-    """The test a start entry put its series to: ``(direction, threshold)`` (``None`` without a hypothesis)."""
+def _setting_of(start: LedgerEntry) -> tuple:
+    """What a start entry put its series to, seed aside: its ``seedless_hash`` (every variant field but the seed);
+    an entry written before it, its ``(direction, threshold)``."""
+    if start.seedless_hash is not None:
+        return ("seedless", start.seedless_hash)
     h = start.hypothesis
-    return (None, None) if h is None else (h.direction, float(h.threshold))
+    return ("test",) if h is None else ("test", h.direction, float(h.threshold))
 
 
 def _benchmark(start: LedgerEntry):
@@ -1258,25 +1261,29 @@ def _trial_set(
                 merged += 1
                 continue
             seen.add(sk)
-        if skey is not None and finite.size >= min_common:  # a series the correlation measure sees
-            tests = same_series.setdefault(skey, {})
-            tests[_test_of(s)] = tests.get(_test_of(s), 0) + 1
         comparable.append(c)
+        if skey is not None:  # one column per distinct series: an identical one is a test of it, or a seed
+            tests = same_series.setdefault(skey, {})
+            tests[_setting_of(s)] = tests.get(_setting_of(s), 0) + 1
+            if sum(tests.values()) > 1:
+                continue
         cols[c.run_id] = (dates, values)
     n, n_c = len(order) - merged, len(comparable)
     rb = rho_bar_matrix(_grid(cols), min_common) if len(cols) >= 2 else RhoBar(0.0, 0, False, 0)
     t_obs = int(cur_c.n)
+    # an identical series under other settings (a direction, a threshold, an evaluation setting): one trial each;
+    # under the same settings but another seed: no trial
+    test_variants = sum(len(t) - 1 for t in same_series.values())
+    seed_variants = sum(k - 1 for t in same_series.values() for k in t.values())
+    rest = (
+        n - rb.n_measured - test_variants - seed_variants
+    )  # the trials of their own column no pair measured
     if rb.n_measured >= 2:
         with warnings.catch_warnings():  # the flag carries the warning
             warnings.simplefilter("ignore")
-            n_eff = effective_n(rb.rho_bar, rb.n_measured, T=max(t_obs, 1)) + (n - rb.n_measured)
+            n_eff = effective_n(rb.rho_bar, rb.n_measured, T=max(t_obs, 1)) + rest + test_variants
     else:
-        n_eff = float(n)
-    # one series put to several directions or thresholds: each test is a trial the correlation (1) cannot see
-    test_variants = sum(len(t) - 1 for t in same_series.values())
-    seed_variants = sum(k - 1 for t in same_series.values() for k in t.values())  # same series, same test
-    if rb.n_measured >= 2:
-        n_eff += test_variants
+        n_eff = float(n - seed_variants)
     sharpes = [c.sharpe for c in comparable if c.sharpe is not None]
     var = float(np.var(sharpes, ddof=1)) if len(sharpes) >= 2 else None
     return TrialSet(

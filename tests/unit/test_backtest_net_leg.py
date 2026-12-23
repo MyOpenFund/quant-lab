@@ -639,6 +639,8 @@ def test_a_raised_threshold_keeps_the_full_n_correction_and_is_disclosed():
     assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, 3)
     c = {x.code: x for x in e.disclosures}
     assert "net_leg_sidak_full_n" in c and "1" in c["net_leg_threshold_raised"].message
+    full = c["net_leg_sidak_full_n"].message
+    assert "more than 0.2 from the reference" in full and "the sheet's threshold is 1" in full
 
 
 def test_the_threshold_is_capped():

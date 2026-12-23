@@ -378,9 +378,10 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`evaluate.NOT_RECORDED_REASON`) for a run recorded in no search ledger; the command line prints `[not_recorded]`
   and exits 3 (`--degraded-ok` for 0).
 - **Search guards.** ρ̄ is the correlation of the trials' sample means (each pair scaled by its overlap share), so
-  windows of one series on shifted periods no longer count as one trial; another direction or threshold on an
-  identical series is a trial of its own (`TrialSet.test_variants`, disclosed `test_variants`); variants storing an
-  identical series under the same test are disclosed `seed_variants`. A long-biased book's plain leg is corrected
+  windows of one series on shifted periods no longer count as one trial, and a pair too short to measure enters
+  at 0; identical series are one column; any other setting on an identical series (a direction, a threshold, an
+  evaluation field: the seedless hash) is a trial of its own (`TrialSet.test_variants`, disclosed
+  `test_variants`); a pure seed change is no trial, disclosed `seed_variants`. N_eff never exceeds N. A long-biased book's plain leg is corrected
   over the family's variants beyond the default gap 0.2 whatever its threshold (`evaluate.FULL_N_GAP`; a raised
   threshold is disclosed `net_leg_threshold_raised`; the field is capped at 1). `sidak_passes_dsr_does_not` flags
   a Šidák pass the DSR indication does not share. `mde_t` refuses an effect it did not solve.

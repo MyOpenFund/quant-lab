@@ -345,11 +345,11 @@ def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model 
     run_backtest(_sheet(world, seed=11), cat)
     sh = _sheet(world)
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    t = e.search.trials  # the same excess-return series: never merged, but rho_bar 1 gives N_eff 1
-    assert (t.n, t.merged_identical) == (2, 0) and t.rho_bar == pytest.approx(1.0)
+    t = e.search.trials  # the same excess-return series: never merged, one column of the correlation, N_eff 1
+    assert (t.n, t.merged_identical) == (2, 0) and t.n_eff == pytest.approx(1.0)
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
     d = {x.code: x for x in e.disclosures}["seed_variants"]
-    assert d.count == 1 and "same test" in d.message and t.seed_variants == 1
+    assert d.count == 1 and "same settings and another seed" in d.message and t.seed_variants == 1
 
 
 def test_a_direction_flip_on_one_series_is_disclosed_and_counted(world, cat):
@@ -1729,7 +1729,8 @@ def _ratio_game(tmp_path, ledger_variants: int, family_variants: int, *, renamed
         record_noise(book, game_sheet(w, 100 + k), noise(k))
     others = ledger_variants - family_variants - (renamed_seed is not None)
     for k in range(others):
-        record_noise(book, game_sheet(w, 300 + k, family=f"other{k % 3}"), noise(300 + k))
+        other = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 30 + k, "skip": 0}}}
+        record_noise(book, game_sheet(w, 0, family=f"other{k % 3}", signal=other), noise(300 + k))
     s = game_sheet(w, 0)
     return run_backtest(s, w.catalog(), options=RunOptions(ledger=led)).evaluation
 
@@ -1791,3 +1792,10 @@ def test_the_home_ledger_discloses_nothing(monkeypatch, tmp_path, s, cat):
     monkeypatch.setenv("HOME", str(tmp_path))
     e = run_backtest(s, cat).evaluation
     assert "ledger_not_default" not in _codes(e) and e.search.counts is not None
+
+
+def test_a_rename_alone_gives_the_whole_ledger_count(tmp_path):
+    e = _ratio_game(tmp_path, 2, 1, renamed_seed=0)  # 2 variants in all: below the ratio
+    c = _codes(e)
+    assert "variant_in_other_family" in c and "family_small_ledger_large" not in c
+    assert e.search.ledger_wide is not None and e.search.ledger_wide["n_eff"] >= e.search.n_eff

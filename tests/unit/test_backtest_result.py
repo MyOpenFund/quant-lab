@@ -1161,3 +1161,14 @@ def test_a_run_dir_whose_model_is_not_installed_is_not_called_a_mismatch(tmp_pat
     )
     with pytest.raises(QuantLabError, match=r"^\[model_not_installed\]"):
         check_journal(tmp_path / "a", sheet_path=tmp_path / "a" / "sheet.yaml", with_data=True)
+
+
+def test_an_old_whole_ledger_result_matches_its_run(tmp_path):
+    """A family "*" result without its ledger identity: its family runs are the ledger's runs."""
+    w = game_world()
+    led, out = tmp_path / "ledger", tmp_path / "r"
+    record_noise(SearchLedger(led), game_sheet(w, 5, family="other"), noise(5))
+    run_backtest(game_sheet(w, 0, family="*"), w.catalog(), options=RunOptions(ledger=led, out_dir=out))
+    _as_old(out)
+    r = read_result(out, ledger=led)
+    assert r.since.status == "current" and "run_matched_by_content" in {n.code for n in r.notices}

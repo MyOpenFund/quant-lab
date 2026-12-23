@@ -1315,11 +1315,12 @@ def _search(sheet: StrategySheet, real: BacktestResult) -> tuple[SearchCounts | 
 
 
 def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: SearchCounts,
-                        trials: TrialSet) -> tuple[list[Disclosure], TrialSet | None]:  # fmt: skip
+                        trials: TrialSet) -> tuple[list[Disclosure], TrialSet | None, bool]:  # fmt: skip
     """``ledger_not_default`` (a ledger other than ``~/.quant-lab/ledger/``: its route, first entry and size),
     ``variant_in_other_family`` and ``seed_twin_in_other_family`` (the run's variant, or another seed of its sheet,
     recorded in another family of its prefix) and, beyond ``evaluation.search.ledger_family_ratio``, the whole
-    ledger's trials (``family_small_ledger_large``). Disclosures only: nothing is blocked [OURS]."""
+    ledger's trials (``family_small_ledger_large``), which a rename or a seed twin also computes (returned beside
+    the disclosures, with whether the ratio fired). Disclosures only: nothing is blocked [OURS]."""
     from quant_lab.backtest.search import (
         is_home_ledger,
         seed_twin_in_other_family,
@@ -1357,11 +1358,12 @@ def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: Sear
                               f"({k} variant{'s' if k != 1 else ''}): a near-duplicate under another family name",
                               k))  # fmt: skip
     ratio = float(sheet.evaluation.search.ledger_family_ratio)
+    large = (counts.family is not None and counts.ledger_variants > counts.family_variants
+             and counts.ledger_variants >= ratio * counts.family_variants)  # fmt: skip
     wide = None
-    if counts.family is not None and counts.ledger_variants > counts.family_variants \
-            and counts.ledger_variants >= ratio * counts.family_variants:  # fmt: skip
+    if large or twin is not None or seed is not None:  # the whole ledger's count beside the family's
         wide = effective_trials(entries, sheet, current_run_id=run_id, path=path, family=None)
-    return out, wide
+    return out, wide, large
 
 
 def _search_changed(sheet: StrategySheet) -> str:
@@ -1783,20 +1785,20 @@ def _evaluate(
     if counts is not None and trials.seed_variants:
         k = trials.seed_variants
         disclosures.append(Disclosure("seed_variants", f"{k} variant{'s' if k > 1 else ''} stored a series another "
-                                      "variant stored under the same test (another seed, or an edit that changes "
-                                      "nothing): they count as one trial", k))  # fmt: skip
+                                      "variant stored with the same settings and another seed: they count as one "
+                                      "trial", k))  # fmt: skip
     if counts is not None and trials.test_variants:
         k = trials.test_variants
-        disclosures.append(Disclosure("test_variants", f"one series was put to {k} other direction"
-                                      f"{'s' if k > 1 else ''} or threshold{'s' if k > 1 else ''}: each test is "
-                                      f"a trial ({k} added to N_eff)", k))  # fmt: skip
+        disclosures.append(Disclosure("test_variants", f"an identical series was put to {k} other setting"
+                                      f"{'s' if k > 1 else ''} (a direction, a threshold or another sheet field "
+                                      f"than the seed): each is a trial ({k} added to N_eff)", k))  # fmt: skip
     if counts is not None and trials.n_eff_unreliable:
         disclosures.append(Disclosure("n_eff_unreliable", f"{trials.n_comparable} comparable trials for "
                                       f"{registered.n} observations: the effective number of trials is unreliable "
                                       "with more trials than observations"))  # fmt: skip
-    wide = None
+    wide, large = None, False
     if counts is not None:
-        found, wide = _ledger_disclosures(sheet, real, counts, trials)
+        found, wide, large = _ledger_disclosures(sheet, real, counts, trials)
         disclosures.extend(found)
     n_eff = float(trials.n_eff) if trials is not None else 1.0
     correction, corrected_p, dsr = _route(sheet, registered, values, trials)
@@ -1909,8 +1911,10 @@ def _evaluate(
                                           f"{nl.threshold:g} (the default {FULL_N_GAP:g}) keeps this book's net "
                                           f"exposure {nl.exposure_raw:.4g} on the plain leg: it measures the "
                                           "exposure's beta with any edge"))  # fmt: skip
+        raised = "" if nl.threshold == FULL_N_GAP else f"; the sheet's threshold is {nl.threshold:g}"
         disclosures.append(Disclosure("net_leg_sidak_full_n", f"the plain leg of a book whose net exposure "
-                                      f"{nl.exposure_raw:.4g} is beyond the net leg's threshold {nl.threshold:g} is "
+                                      f"{nl.exposure_raw:.4g} is more than {FULL_N_GAP:g} from the reference (the "
+                                      f"default net-leg threshold{raised}) is "
                                       f"corrected by Sidak over the family's {n_full} variant"
                                       f"{'s' if n_full != 1 else ''}, not N_eff (its variants share the market)",
                                       n_full))  # fmt: skip
@@ -1946,7 +1950,8 @@ def _evaluate(
                         "counts": "variants" if on_variants else "n_eff"})  # fmt: skip
         search = replace(search, ledger_wide=lw)
         c = search.counts
-        disclosures.append(Disclosure("family_small_ledger_large", f"the family {c.family!r} holds "
+        if large:
+            disclosures.append(Disclosure("family_small_ledger_large", f"the family {c.family!r} holds "
                                       f"{c.family_variants} of the ledger's {c.ledger_variants} variants (at least "
                                       f"{sheet.evaluation.search.ledger_family_ratio:g} times): over the whole "
                                       f"ledger the count is {n_w:.4g} and the corrected p {_num_text(lw['corrected_p'])}",

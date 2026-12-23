@@ -728,15 +728,14 @@ def test_counts_are_bound_to_the_run_prefix():
 
 def _pairwise_rho(cols: list[pd.Series], min_common: int = COMMON_DATES_MIN["session"]) -> float:
     """The oracle: over every pair of the trials in a qualifying pair, the share times the correlation of a
-    qualifying pair, the share alone otherwise."""
+    qualifying pair, 0 otherwise."""
     pairs, measured = {}, set()
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):
             both = pd.concat([cols[i], cols[j]], axis=1).dropna()
             share = len(both) / np.sqrt(cols[i].notna().sum() * cols[j].notna().sum())
             ok = len(both) >= min_common and both.iloc[:, 0].std() > 0 and both.iloc[:, 1].std() > 0
-            r = float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]) if ok else 1.0
-            pairs[(i, j)] = share * r
+            pairs[(i, j)] = share * float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]) if ok else 0.0
             if ok:
                 measured |= {i, j}
     rs = [v for (i, j), v in pairs.items() if i in measured and j in measured]
@@ -763,9 +762,9 @@ def test_period_picking_does_not_collapse_n_eff():
         a = 250 * k
         rid = record(led, sheet(seed=k), x[a : a + 750], dates=BIG_DATES[a : a + 750])
     t = effective_trials(led.entries(), sheet(seed=7), current_run_id=rid, path=led.path)
-    # 7 pairs share 500 of 750 dates (2/3), 6 share 250, too few to measure (their share, 1/3), 15 share none (0)
-    assert t.rho_bar == pytest.approx((7 * 2 / 3 + 6 / 3) / 28, abs=1e-9)
-    assert t.n_eff > 6.0
+    # 7 pairs share 500 of 750 dates (2/3); 6 share 250, too few to measure, and 15 share none: both enter at 0
+    assert t.rho_bar == pytest.approx(7 * (2 / 3) / 28, abs=1e-9)
+    assert t.n_eff == pytest.approx(1 / 6 + 5 / 6 * 8, abs=1e-9) and t.n_eff <= t.n
 
 
 def test_rho_matrix_equals_pairwise_oracle():
@@ -1798,8 +1797,8 @@ def test_a_direction_or_threshold_picked_after_the_data_is_another_trial():
         rid = record(led, sheet(hypothesis=h), v)
     last = sheet(hypothesis={"quantity": "excess_return", "direction": "greater", "threshold": 0.001})
     t = effective_trials(led.entries(), last, current_run_id=rid, path=led.path)
-    assert (t.n, t.test_variants, t.seed_variants) == (4, 3, 0) and t.rho_bar == pytest.approx(1.0)
-    assert t.n_eff == pytest.approx(4.0)
+    assert (t.n, t.test_variants, t.seed_variants) == (4, 3, 0)
+    assert t.n_eff == pytest.approx(4.0) and t.n_eff <= t.n  # one column for the series, three tests added
 
 
 def test_seeds_on_one_series_stay_one_trial_and_are_counted():
@@ -1854,3 +1853,60 @@ def test_ledger_route_and_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert ledger_route() == "home" and is_home_ledger() and not is_home_ledger(tmp_path / "x")
     assert is_home_ledger(tmp_path / ".quant-lab" / "ledger")
+
+
+def test_staggered_near_twins_count_their_models_not_their_windows():
+    """Ten models, each with a near-twin on its own window of 260 sessions, staggered by 10: the twins correlate at
+    about 1; models share 250 dates, too few to measure, and enter at 0: N_eff stays near the ten models, not
+    below."""
+    rng = np.random.default_rng(94)
+    led = SearchLedger()
+    rid = None
+    for i in range(10):
+        a, base = 10 * i, rng.normal(0.0, 0.01, 260)
+        for k, v in enumerate((base, base + 0.0005 * rng.normal(size=260))):
+            rid = record(led, sheet(seed=2 * i + k), v, dates=BIG_DATES[a : a + 260])
+    t = effective_trials(led.entries(), sheet(seed=19), current_run_id=rid, path=led.path)
+    assert t.n_measured == 20 and t.pairs_used == 10
+    assert 10.0 <= t.n_eff <= 20.0
+
+
+@pytest.mark.parametrize(
+    "evaluation",
+    [
+        {"predictive_se": "ewc"},
+        {"net_leg": {"against": "cash"}},
+        {"net_leg": {"exposure_threshold": 1.0}},
+        {"on_bankrupt": "continue"},
+    ],
+)
+def test_another_evaluation_setting_on_one_series_is_another_trial(evaluation):
+    v = np.random.default_rng(95).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    record(led, sheet(seed=1), v)
+    other = sheet(seed=1, evaluation={"lookahead_check": "off", **evaluation})
+    rid = record(led, other, v)
+    t = effective_trials(led.entries(), other, current_run_id=rid, path=led.path)
+    assert (t.n, t.test_variants, t.seed_variants) == (2, 1, 0) and t.n_eff == pytest.approx(2.0)
+
+
+def test_n_eff_never_exceeds_the_trials():
+    """Two directions on one series and two independent series: four trials, at most four."""
+    rng = np.random.default_rng(96)
+    v = rng.normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    record(led, sheet(seed=1), v)
+    record(led, sheet(seed=1, hypothesis={"quantity": "excess_return", "direction": "two_sided"}), v)
+    record(led, sheet(seed=2), rng.normal(0.0, 0.01, 600))
+    rid = record(led, sheet(seed=3), rng.normal(0.0, 0.01, 600))
+    t = effective_trials(led.entries(), sheet(seed=3), current_run_id=rid, path=led.path)
+    assert t.test_variants == 1 and 3.5 < t.n_eff <= t.n == 4
+
+
+def test_identical_short_series_of_two_seeds_are_one_trial():
+    v = np.random.default_rng(97).normal(0.0, 0.01, 200)  # shorter than the common-dates minimum
+    led = SearchLedger()
+    record(led, sheet(seed=1), v)
+    rid = record(led, sheet(seed=2), v)
+    t = effective_trials(led.entries(), sheet(seed=2), current_run_id=rid, path=led.path)
+    assert (t.seed_variants, t.n_eff) == (1, 1.0)
