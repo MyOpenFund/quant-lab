@@ -1269,7 +1269,8 @@ def test_xkrx_exam_day_is_disclosed_not_refused():
                        execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
     res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
     d = {x.code: x for x in res.disclosures}["orders_replaced_before_session"]
-    assert d.count == 1 and "1 of" in d.message and "schedule.time" in d.message
+    # both names' orders of the one replaced decision
+    assert d.count == 2 and "2 order(s) placed at 1 of" in d.message and "schedule.time" in d.message
     # the replaced order is cancelled unfilled at the next decision (2019-11-14), its session still open
     i = next(k for k, dl in enumerate(res.decision_lines) if dl["session"] == "2019-11-13")
     assert any(c[1] == "unfilled" for c in res.intervals[i].cancelled)

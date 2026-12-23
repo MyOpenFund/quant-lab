@@ -258,3 +258,16 @@ def test_a_cancel_mode_journal_has_no_carried_lines_and_hashes_without_them(tmp_
     raw = [json.loads(s) for s in (out / "journal.jsonl").read_text().splitlines()]
     assert all("carried" not in r for r in raw)
     assert check_journal(out).ok
+
+
+def test_a_carried_order_cancelled_stale_at_an_early_decision_checks_with_data(tmp_path):
+    w = delayed_world(minutes=1, names=("A", "B"), end=date(2024, 3, 28))
+    gap = set(CAL.sessions_in_range(date(2024, 2, 6), date(2024, 2, 12)))  # five sessions
+    w.rows = [r for r in w.rows if not (r["entity"] == "B" and r["valid_date"] in gap)]
+    res, out, path = run_dir(w, tmp_path, schedule={"daily": True, "time": "10:00"},
+                             execution={"availability": {"cutoff_local": "close"}})  # fmt: skip
+    t_ds = {x.t_d for x in res.journal}
+    assert any(c.reason == "stale" and c.at in t_ds for x in res.journal for c in x.cancelled)
+    assert check_journal(out).ok, failures(check_journal(out))
+    c = check_journal(out, sheet_path=path, with_data=True)
+    assert c.ok, failures(c)

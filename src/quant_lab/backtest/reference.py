@@ -350,6 +350,14 @@ class ReferencePath:
                 out.append(c)
         return out
 
+    def stale_at(self, entity: str, t: datetime, session: date) -> bool:
+        """Whether the entity is stale at a decision at ``t`` on ``session``: its mark at ``t`` is at least
+        ``stale_sessions`` sessions before ``session`` (a decision before the close sees no stale check yet)."""
+        m = self.mark_at(entity, t)
+        if m is None or m >= session or session not in self._index:
+            return False
+        return self._index[session] - self._index[m] - 1 >= self.stale_sessions
+
     def versions(self, entity: str, session: date) -> list[tuple[datetime, float]]:
         """The price or level versions of one session, in ``known_at`` order."""
         ent = self.entities.get(entity)

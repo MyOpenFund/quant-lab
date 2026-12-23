@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import math
 import os
 import threading
 from collections import Counter
@@ -42,7 +43,7 @@ import pandas as pd
 
 from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
-from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor
+from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor, replaced_decisions
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -536,7 +537,13 @@ def _run(
     on_start: Callable[[str, Any], None] | None = None,
 ) -> BacktestResult:
     decisions = decision_schedule(sheet)
-    replaced = check_orders_can_fill(sheet, decisions)  # reads no data: refused before the ledger records
+    # reads no data: refused before the ledger records; a prepared rerun (a null's replay) was checked by its run
+    replaced = (
+        set(replaced_decisions(sheet, decisions))
+        if opts.prepared is not None
+        else set(check_orders_can_fill(sheet, decisions))
+    )
+    replaced_orders = 0  # orders placed at those decisions and cancelled unfilled before their session
     if opts.stop_at is not None:
         stop_at = ensure_utc(opts.stop_at, "stop_at")
         if opts.stop_after is not None:
@@ -604,7 +611,6 @@ def _run(
     executor = get_executor(
         sheet.execution.executor, avail, book, calendar=cal, unfilled=sheet.execution.unfilled
     )
-    settle = getattr(executor, "settle", None)  # optional: an executor without it cancels at place
     policy = DelistingPolicy.from_sheet(sheet)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
@@ -635,13 +641,7 @@ def _run(
     on_marks = getattr(executor, "on_marks", None)  # an executor's batch path, if it has one
 
     def fill(ev: NewMark) -> None:
-        tr = executor.on_mark(
-            ev, ledger
-        )  # the fills of the mark (one TradeRecord or None: an older executor)
-        if isinstance(tr, list):
-            interval_trades.extend(tr)
-        elif tr is not None:
-            interval_trades.append(tr)
+        interval_trades.extend(executor.on_mark(ev, ledger))  # the fills of the mark
 
     last_val = np.zeros(0)  # by code: the last value recorded (0 before any record)
     last_day = np.zeros(0, dtype="datetime64[D]")  # by code: the session of that record
@@ -709,7 +709,7 @@ def _run(
                     pend = executor.pending()
                     for e in [e for e in names if e in pend] if pend else ():
                         if stale[ledger.code(e)]:  # every pending order of the entity, one line each
-                            queue = _as_list(pend[e])
+                            queue = pend[e]
                             if executor.cancel(e, "stale", it.at):
                                 interval_cancels.extend((e, "stale", it.at, o.decision) for o in queue)
                 ledger.check_identity()
@@ -787,18 +787,30 @@ def _run(
         ledger.check_identity()
         # settle before sizing: an order whose session has closed is carried (execution.unfilled), the others are
         # cancelled unfilled; the test reads the calendar and the orders only
-        if settle is not None:
-            gone, carried = settle(d.at)
-        else:  # an executor without settle cancels everything pending when it places
-            gone, carried = [o for v_ in executor.pending().values() for o in _as_list(v_)], []
+        gone, carried = executor.settle(d.at)
+        replaced_orders += sum(1 for o in gone if o.decision in replaced)
+        # tradable: a mark, not delisted, not stale at the decision session
+        ok = (~policy.stale_mask(cal, ledger.mark_days(), d.session) & ~ledger.delisted_mask()).tolist()
+        code = ledger.codes().get
+        # a carried order on a name stale at the decision (an early decision, before the close's stale check) is
+        # cancelled stale here: its price never came, and the name is out of the target
+        stale_now = sorted({o.entity for o in carried if not ok[code(o.entity)]})
+        for e in stale_now:
+            if executor.cancel(e, "stale", d.at) and d.index > 0:
+                res.intervals[-1].cancelled.extend(
+                    (e, "stale", d.at, o.decision) for o in carried if o.entity == e
+                )
+        if stale_now:
+            carried = [o for o in carried if o.entity not in stale_now]
         if d.index > 0:
             res.intervals[-1].cancelled.extend(
                 (o.entity, "unfilled", d.at, o.decision) for o in sorted(gone, key=lambda o: o.entity)
             )
         carried_at.append(list(carried))
-        carried_units: dict[str, float] = {}
-        for o in carried:  # oldest first, per entity
-            carried_units[o.entity] = carried_units.get(o.entity, 0.0) + o.units
+        carried_units: dict[str, float] = {  # one summation for pending units, as the executor's
+            e: math.fsum(o.units for o in carried if o.entity == e)
+            for e in dict.fromkeys(o.entity for o in carried)
+        }
         # each carried order's value at its entity's last level (counted as held at the decision)
         carried_values = [(o.entity, o.units * ledger.level(o.entity)) for o in carried]
         v = root.at(d.at, track=True)
@@ -808,9 +820,6 @@ def _run(
             members = booking_read(rule.members, root.at(d.at), d.session)
             universes.append(members)
 
-        # tradable: a mark, not delisted, not stale at the decision session
-        ok = (~policy.stale_mask(cal, ledger.mark_days(), d.session) & ~ledger.delisted_mask()).tolist()
-        code = ledger.codes().get
         member_codes = [code(e) for e in members]
         priced = [e for e, i in zip(members, member_codes, strict=True) if i is not None and ok[i]]
         counters["never_priced"] += member_codes.count(None)
@@ -915,7 +924,7 @@ def _run(
     rec.trades = list(interval_trades)
     pend = executor.pending()
     rec.cancelled = list(interval_cancels) + [
-        (e, "end_of_run", root_at, o.decision) for e in sorted(pend) for o in _as_list(pend[e])
+        (e, "end_of_run", root_at, o.decision) for e in sorted(pend) for o in pend[e]
     ]
     rec.carried = carried_at[-1] if carried_at else []
     res.intervals.append(rec)
@@ -931,20 +940,28 @@ def _run(
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     disc = list(book.disclosures) + list(rule_disclosures)
-    if replaced:
-        disc.append(Disclosure("orders_replaced_before_session", f"{replaced} of {len(decisions) - 1} order(s) "
-                               "were replaced before their session closed (schedule.time "
-                               f"{sheet.schedule.time}, cutoff_local {sheet.execution.availability.cutoff_local}): "
-                               "the next decision came first and cancelled them unfilled", replaced))  # fmt: skip
+    if replaced_orders:
+        disc.append(Disclosure("orders_replaced_before_session", f"{replaced_orders} order(s) placed at "
+                               f"{len(replaced)} of {len(decisions) - 1} decision(s) were cancelled unfilled before "
+                               f"their session closed (schedule.time {sheet.schedule.time}, cutoff_local "
+                               f"{sheet.execution.availability.cutoff_local}): the next decision came first",
+                               replaced_orders))  # fmt: skip
     if counters.get("orders_carried"):
         disc.append(Disclosure("orders_carried", f"{counters['orders_carried']} order(s) whose session had closed "
-                               "before the next decision, its price not known yet, were carried (kept pending; the "
-                               "next orders were sized net of them)", counters["orders_carried"]))  # fmt: skip
+                               "before the next decision without a fill (its price was not known yet, or the name "
+                               "did not trade) were carried: kept pending, the next orders sized net of them",
+                               counters["orders_carried"]))  # fmt: skip
+    if counters.get("filled_after_first_session"):
+        n_late = counters["filled_after_first_session"]
+        disc.append(Disclosure("filled_after_first_session", f"{n_late} order(s) filled at a session after their "
+                               "first tradable session (its print was published after a later one's, or never)",
+                               n_late))  # fmt: skip
     if counters.get("cancelled_after_session_closed"):
         n_closed = counters["cancelled_after_session_closed"]
         disc.append(Disclosure("cancelled_after_session_closed", f"{n_closed} order(s) were cancelled unfilled "
-                               "although their session had closed before the next decision, its price not known "
-                               "yet (execution.unfilled: cancel): in reality they executed", n_closed))  # fmt: skip
+                               "although their session had closed before the next decision (its price was not "
+                               "known yet, or the name did not trade; execution.unfilled: cancel)",
+                               n_closed))  # fmt: skip
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
@@ -1056,18 +1073,13 @@ def _run(
     return res
 
 
-def _as_list(pending) -> list:
-    """An executor's pending orders of one entity as a list (``DefaultExecutor`` keeps a list, an older one an
-    ``Order``)."""
-    return list(pending) if isinstance(pending, list | tuple) else [pending]
-
-
 def _held_with_carried(state, carried_values: list[tuple[str, float]]) -> dict[str, float]:
     """The weights held at a decision with the carried orders counted as held, each at its value at the entity's
     last level (``units L``, the journal's carried ``value``) over the equity: what turnover and exposure read, so
     the turnover equals the new orders' value. The model's ``ctx.state.weights`` stay the booked ones
-    (``ctx.state.pending`` holds the carried units)."""
-    if not carried_values:
+    (``ctx.state.pending`` holds the carried units). At an equity at or below zero nothing is added [OURS: a
+    weight over a non-positive equity has no meaning; the journal's recompute skips them alike]."""
+    if not carried_values or state.equity <= 0:
         return state.weights
     held = dict(state.weights)
     eq = state.equity

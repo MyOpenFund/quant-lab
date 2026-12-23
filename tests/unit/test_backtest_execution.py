@@ -294,9 +294,9 @@ def test_orders_cannot_fill_names_the_calendar_and_the_fixes():
     )
     assert "leave schedule.time and execution.availability.cutoff_local at close" in msg
     assert "decide less often" in msg
-    assert check_orders_can_fill(_daily_sheet("XLON", end=date(2015, 3, 31))) == 0
+    assert check_orders_can_fill(_daily_sheet("XLON", end=date(2015, 3, 31))) == ()
     s = _daily_sheet("XKRX", start=date(2019, 10, 1), time="16:00", availability={"cutoff_local": "16:00"})
-    assert check_orders_can_fill(s) == 1
+    assert len(check_orders_can_fill(s)) == 1
 
 
 def test_lag_refusal_names_lag_sessions():
@@ -409,7 +409,7 @@ def test_only_the_orders_the_rule_allows_fill():  # a print of WED fills the WED
     assert [o.decision for o in ex.pending()["A"]] == [1]
 
 
-def test_each_fill_pays_its_own_cost():
+def test_fills_on_one_mark_pay_the_cost_of_their_net():
     class Book:
         def cost_bp(self, e):
             return 10.0
@@ -420,7 +420,7 @@ def test_each_fill_pays_its_own_cost():
     led.apply(ev)
     trades = ex.on_mark(ev, led)
     level = led.level("A")
-    assert [t.cost for t in trades] == [abs(1.0 * level) * 10.0 / 1e4, abs(-0.5 * level) * 10.0 / 1e4]
+    assert sum(t.cost for t in trades) == pytest.approx(abs(0.5 * level) * 10.0 / 1e4, rel=1e-15)  # the net
 
 
 def test_batched_fills_equal_one_by_one_to_the_bit():
@@ -470,3 +470,116 @@ def test_stale_cancels_every_order_of_the_entity():
     assert ex.cancel("A", "stale", close_at(THU)) == 2
     assert ex.counters["cancelled_stale"] == 2 and ex.pending() == {}
     assert ex.cancel("A", "stale", close_at(THU)) == 0
+
+
+# ---------------------------------------------------------------- one booking per entity and mark
+
+
+class _Bp10:
+    def cost_bp(self, e):
+        return 10.0
+
+
+def test_orders_filling_on_one_mark_book_once_at_the_net_units():
+    """Two orders of A fill on one mark: one booking of the net units, its cost on the net value, split between
+    the two records in proportion to their units."""
+    ex = two_pending(executor(book=_Bp10()), units=(1.0, -0.5))
+    led = ledger_with("A")
+    ev = late_mark("A", THU, r=1.1)
+    led.apply(ev)
+    trades = ex.on_mark(ev, led)
+    level = led.level("A")
+    net_cost = abs(0.5 * level) * 10.0 / 1e4
+    assert sum(t.cost for t in trades) == pytest.approx(net_cost, rel=1e-15)
+    assert [t.cost for t in trades] == pytest.approx([net_cost * 1.0 / 1.5, net_cost * 0.5 / 1.5], rel=1e-15)
+    assert [t.value for t in trades] == pytest.approx([1.0 * level, -0.5 * level], rel=1e-15)
+    assert led.cash == 100.0 - 0.5 * level - net_cost and led.units("A") == pytest.approx(0.5, rel=1e-15)
+
+
+def test_a_buy_and_a_sell_netting_to_zero_cost_nothing():
+    ex = two_pending(executor(book=_Bp10()), units=(1.0, -1.0))
+    led = ledger_with("A")
+    ev = late_mark("A", THU)
+    led.apply(ev)
+    trades = ex.on_mark(ev, led)
+    assert [t.cost for t in trades] == [0.0, 0.0] and led.cash == 100.0 and led.value("A") == 0.0
+
+
+def test_a_fill_at_a_session_after_its_first_is_counted():
+    ex = executor()
+    place_at(ex, TUE, ("A", 1.0))  # first session WED; the THU print comes first
+    led = ledger_with("A")
+    ev = late_mark("A", THU)
+    led.apply(ev)
+    (t,) = ex.on_mark(ev, led)
+    assert t.session == THU and ex.counters["filled_after_first_session"] == 1
+
+
+@pytest.mark.parametrize("cal", ["24/7", "XSWX", "BVMF", "XLON", "XPAR"])
+def test_every_fix_the_refusal_names_clears_it(cal):
+    from quant_lab.backtest.execution import check_orders_can_fill
+
+    end = date(2015, 3, 31)
+    s = _daily_sheet(cal, end=end, time="16:00", availability={"cutoff_local": "16:00"})
+    with pytest.raises(QuantLabError, match=r"^\[orders_cannot_fill\]") as e:
+        check_orders_can_fill(s)
+    msg = str(e.value)
+    assert "set execution.availability.cutoff_local to close" in msg and "cutoff_local to 00:00" not in msg
+    assert (
+        "leave schedule.time and execution.availability.cutoff_local at close" in msg
+        and "decide less often" in msg
+    )
+    fixed = (
+        _daily_sheet(cal, end=end, time="16:00", availability={"cutoff_local": "close"}),
+        _daily_sheet(cal, end=end),
+        _daily_sheet(cal, end=end, time="16:00", availability={"cutoff_local": "16:00"}, weekly="tue"),
+    )
+    for f in fixed:
+        assert check_orders_can_fill(f) == ()
+
+
+def test_the_lag_fix_comes_first_and_clears_it():
+    from quant_lab.backtest.execution import check_orders_can_fill
+
+    s = _daily_sheet("XNYS", end=date(2015, 3, 31), availability={"lag_sessions": 1})
+    with pytest.raises(QuantLabError) as e:
+        check_orders_can_fill(s)
+    assert str(e.value).split("; ")[-1].startswith("set execution.availability.lag_sessions to 0")
+    assert check_orders_can_fill(_daily_sheet("XNYS", end=date(2015, 3, 31))) == ()
+
+
+def test_a_short_period_is_disclosed_not_refused():
+    from quant_lab.backtest.execution import ORDERS_REPLACED_REFUSE_MIN, check_orders_can_fill
+
+    assert ORDERS_REPLACED_REFUSE_MIN == 5
+    s = _daily_sheet("XLON", start=date(2015, 1, 5), end=date(2015, 1, 7), time="16:00",
+                     availability={"cutoff_local": "16:00"})  # fmt: skip
+    assert len(check_orders_can_fill(s)) == 2  # every one, but fewer than five
+    s = _daily_sheet("XLON", start=date(2015, 1, 5), end=date(2015, 1, 12), time="16:00",
+                     availability={"cutoff_local": "16:00"})  # fmt: skip
+    with pytest.raises(QuantLabError, match="orders_cannot_fill"):
+        check_orders_can_fill(s)
+
+
+def test_a_tie_between_closes_goes_to_the_earlier(monkeypatch):
+    from datetime import time
+
+    from quant_lab.backtest import schedule
+
+    days = [date(2024, 1, 2), date(2024, 1, 3)]
+    late = {days[0]: time(17, 30), days[1]: time(16, 30)}
+
+    class Cal:
+        tz = UTC
+
+        def __init__(self, name):
+            pass
+
+        def sessions_in_range(self, a, b):
+            return days
+
+        def close_utc(self, d):
+            return datetime.combine(d, late[d], UTC)
+
+    monkeypatch.setattr(schedule, "TradingCalendar", Cal)
+    assert schedule.regular_close("X", days[0], days[1]) == time(16, 30)

@@ -705,7 +705,13 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     if not check(lambda: TradingCalendar(s.schedule.calendar), "schedule.calendar"):
         return out  # the schedule and the executor need the calendar
     if check(lambda: decision_schedule(s), "schedule"):
-        check(lambda: check_orders_can_fill(s), "schedule.time")
+        try:
+            check_orders_can_fill(s)
+        except QuantLabError as e:  # a lagged schedule is fixed at its lag first
+            lagged = s.execution.availability.lag_sessions > 0
+            out.append(
+                _p("execution.availability.lag_sessions" if lagged else "schedule.time", e.code, e.message)
+            )
     check(
         lambda: get_executor(
             s.execution.executor,
@@ -1070,7 +1076,12 @@ def _fills_wait_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[s
             f"{len(delays)} of {total} closes the orders fill at ({len(delays) / total:.1%} of them) are first "
             f"known after the next decision (median {_delay_words(median)} after the close): those orders "
             "are carried to the next interval (execution.unfilled: carry_closed) or cancelled (cancel)",
-            "set schedule.close_margin to the usual publication delay, or check the source's known_at",
+            (
+                "set schedule.close_margin to the usual publication delay"
+                if s.schedule.time == "close"
+                else "set schedule.time to close and schedule.close_margin to the usual publication delay"
+            )
+            + f" (about {_delay_words(median)}), or check the source's known_at",
         )
     ]
 

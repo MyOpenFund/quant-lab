@@ -310,20 +310,28 @@ its units and its fill rule (`orders_carried`, each order counted once, and the 
 under `cancel` it is cancelled unfilled as before (`cancelled_after_session_closed`, disclosed). Any other
 unfilled order is cancelled and replaced (`unfilled_orders`). The test reads the calendar and the order, no price;
 sizing reads units. An entity can hold several pending orders (a delay longer than a decision gap): a mark fills
-every one the fill rule allows, oldest first, each its own trade and cost. A skipped decision keeps the carried
+every one the fill rule allows, oldest first, booked as one trade of their net units with one cost on the net
+value (each order keeps its record, its value `units L` and the cost split in proportion to `|units|`); an order
+filled at a session after its first tradable session (a print published after a later one's) is counted and
+disclosed (`filled_after_first_session`). A skipped decision keeps the carried
 orders; `equity_depleted` sizes its all-cash orders net of them. A carried order on a name that goes stale or is
-delisted is cancelled (`cancelled_stale`, one line per order: its price never came); every order still pending
+delisted is cancelled (`cancelled_stale`, one line per order: its price never came), at the close where it goes
+stale or, when the name is already stale at a decision taken before the close, at that decision; every order still pending
 when the run ends is cancelled `end_of_run`. Turnover and exposure at a decision count the carried units as held,
-valued at the entity's last level, so the turnover is the new orders' value over the equity. A model sees the
+valued at the entity's last level, so the turnover is the new orders' value over the equity (at an equity at or
+below zero they are not added). A model sees the
 carried units in `ctx.state.pending`; `ctx.state.weights` stay the booked ones. `cancel` books as `7beb545` did
 (`tests/fixtures/runs_7beb545`).
 
 **Orders replaced before their session.** A decision's order is *replaced before its session* when the close of
 its first tradable session comes strictly after the next decision's instant (`execution.replaced_before_session`,
 which reads the calendar only; a close at the next decision counts as closed). When that holds for at least
-`ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions but the last, the run is refused (`[orders_cannot_fill]`,
-before the search ledger's start entry; `validate` reports it at `schedule.time`); below, and above zero, the run
-discloses `orders_replaced_before_session` with the count. Daily, explicit `time: "16:00"` and
+`ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions but the last, and for at least `ORDERS_REPLACED_REFUSE_MIN`
+(5) of them, the run is refused (`[orders_cannot_fill]`,
+before the search ledger's start entry; `validate` reports it at `schedule.time`, at
+`execution.availability.lag_sessions` for a lagged schedule); below, the run discloses
+`orders_replaced_before_session` with the orders cancelled unfilled before their session. The refusal names its
+fixes: a lag of 0, `cutoff_local: close` to trade the same session, the defaults, deciding less often. Daily, explicit `time: "16:00"` and
 `cutoff_local: "16:00"`, 2015-2019:
 
 | Calendar | Replaced / decisions | Result |
@@ -495,7 +503,7 @@ checks:
 |---|---|
 | `decisions_on_schedule` | the lines are the sheet's schedule up to the run's root: as many lines as decisions at or before it, each with its decision's index and instant |
 | `growths_rederived` | every line's `growths` are, entity by entity and in order, the marks the reference path books in the line's interval (`(t_d, next t_d]`, the root after the last decision), each growth within `1e-10 * max(1, |R|)` of the reference; an entity the reference marks and the line omits fails too |
-| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it; under `carry_closed` an `unfilled` cancellation's session had not closed; a carried order's first session is the reference's first tradable session of its decision and had closed by the carrying decision |
+| `fills_rederived` | every trade's session, fill instant, `observed_at` and price equal the reference fill of its order, exactly, and its entity did not go stale between the decision and the fill; a `stale` cancellation is at a close where the entity is stale, or at a decision where it is stale already; an `unfilled` or `end_of_run` cancellation has no reference fill at or before it, and its entity did not go stale before it; under `carry_closed` an `unfilled` cancellation's session had not closed; a carried order's first session is the reference's first tradable session of its decision and had closed by the carrying decision |
 | `delistings_rederived` | a held entity is closed (a `d` step) at the first close where it is stale, and only then, with no mark of the entity known between its last booked step and that close; the `delisting` leg is the exit values times the sheet's exit return (long, short), plus a correction of a delisted entity's stale mark scaling its exit; the `reversals` leg is `V_exit R - V_exit (1 + exit return)` at the mark where prices resume, `R` the reference growth |
 | `repricing_rederived` | both ways: every revision of a traded print known after its fill has its record in the line whose interval holds its `known_at`, and every record is such a revision, in `known_at` order: `d_value = tau (ratio - 1)` and `d_cost = sum |tau| (ratio - 1)` times the trades' cost rate, within `1e-10 * max(|equity_at_decision|, |tau| (ratio + 1))` (`tau` the value the journal's trades booked at that session scaled by the earlier re-pricings, `ratio` the reference's level ratio); a revision through a booked dividend also re-prices the fills from the next mark on by its `after` ratio, re-derived the same way |
 | `max_known_at_le_decision` | every source a decision read is a source of the sheet, and its newest observation clock is at or before `t_d` (bookkeeping, not a look-ahead test) |
@@ -1961,6 +1969,10 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
 | orders replaced before their session | refused (`[orders_cannot_fill]`) from a share of 0.5 of the decisions but the last; disclosed below | `execution.ORDERS_REPLACED_REFUSE_SHARE` | [OURS] |
+| orders replaced before their session, minimum | refused only from 5 replaced decisions (with the share) | `execution.ORDERS_REPLACED_REFUSE_MIN` | [OURS] |
+| orders of one name filling on one mark | one trade of the net units, one cost on the net value, split over the records by `|units|` | `execution.DefaultExecutor` | [OURS]: their fills cancel out in the market |
+| carried value at a non-positive equity | not added to the held weights | `engine`, `journal` | [OURS] |
+| regular close, a tie | the earlier close | `schedule.regular_close` | [OURS] |
 | fills waiting for publication | warned from a share of 0.1 of the fill sessions' closes known after the next decision | `validate.FILLS_WAIT_WARN_SHARE` | [OURS]: one close in ten |
 | prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |

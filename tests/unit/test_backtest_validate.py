@@ -1117,3 +1117,18 @@ def test_fills_wait_counts_first_prints_not_corrections():
         w.price("A", d, 99.0, known=cal.close_utc(d) + timedelta(days=1), observed=cal.close_utc(d))
     v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
     assert "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_a_lagged_refusal_lands_on_lag_sessions():
+    d = sheet_dict(schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}})
+    (p,) = at(validate_sheet(d).errors, "orders_cannot_fill")
+    assert p.path == "execution.availability.lag_sessions"
+
+
+@pytest.mark.parametrize("time_, fix", [("16:00", "set schedule.time to close and schedule.close_margin"),
+                                        ("close", "set schedule.close_margin")])  # fmt: skip
+def test_fills_wait_names_a_fix_the_sheet_accepts(time_, fix):
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": time_}), catalog=w.catalog())
+    (p,) = at(v.warnings, "fills_wait_for_publication")
+    assert p.fix.startswith(fix) and "about 1 minute)" in p.fix

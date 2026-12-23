@@ -303,7 +303,10 @@ def test_cancel_mode_reproduces_7beb545(kind):
         "cancelled"
     ]
     assert {k: v for k, v in res.counters.items() if k in want["counters"]} == want["counters"]
-    assert set(res.counters) - set(want["counters"]) <= {"cancelled_after_session_closed"}
+    assert set(res.counters) - set(want["counters"]) <= {
+        "cancelled_after_session_closed",
+        "filled_after_first_session",
+    }
 
 
 def test_carry_fills_what_7beb545_cancelled_on_the_delayed_world():
@@ -338,3 +341,79 @@ def test_weekly_price_example_carries_nothing(tmp_path):
     res = run_backtest(sheet, build_sheet_catalog(sheet, folder),
                        options=RunOptions(ledger=False, lookahead=False, statistic=False))  # fmt: skip
     assert res.counters.get("orders_carried", 0) == 0 and len(trades(res)) > 100
+
+
+# --- names stale at an early decision; costs on the net; fills after their first session ------------------
+
+
+@pytest.mark.parametrize("missing", [5, 6])  # exactly stale_sessions, and one more
+def test_a_carried_order_on_a_name_stale_at_an_early_decision_is_cancelled(missing):
+    """B misses ``missing`` sessions; at 10:00 it is stale before the close's stale check: its carried orders
+    are cancelled stale at the decision, so nothing fills on top of a target without it."""
+    days = CAL.sessions_in_range(date(2024, 3, 1), date(2024, 4, 30))[:20]
+    w = World(("A", "B"), start=days[1], end=days[-1])
+    for i, d in enumerate(days):
+        w.price("A", d, 100.0)
+        if not (1 <= i <= missing):
+            w.price("B", d, 100.0)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, schedule={"daily": True, "time": "10:00"},
+                cash={"financing_spread_bp": 0.0}, evaluation={"lookahead_check": "off"})  # fmt: skip
+    res = run(s, w)
+    at_decision = {dl["t_d"] for dl in res.decision_lines}
+    stale = [c for rec in res.intervals for c in rec.cancelled if c[0] == "B" and c[1] == "stale"]
+    assert stale and any(c[2] in at_decision for c in stale)
+    assert max(res.equity["gross_exposure"]) <= 1.0 + 1e-9
+    for k, dl in enumerate(res.decision_lines):  # B's carried orders only while B is tradable
+        if "B" not in dl["universe"]:
+            assert not [c for c in dl["carried"] if c[0] == "B"], k
+
+
+def test_a_halt_books_its_pile_of_orders_at_the_net(spy):
+    """A prints nothing for three sessions (fewer than stale_sessions): its orders pile up, carried, and fill on
+    one mark: the costs are those of the net units, not of every order."""
+    w = delayed_world(minutes=1, names=("A", "B"), end=date(2024, 3, 28))
+    halt = {date(2024, 2, 6), date(2024, 2, 7), date(2024, 2, 8)}
+    w.rows = [r for r in w.rows if not (r["entity"] == "A" and r["valid_date"] in halt)]
+    s = delayed_sheet(w, kinds={"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close",
+                                          "cost_bp": 10.0}})  # fmt: skip
+    res = run(s, w)
+    fills = [t for t in trades(res) if t.entity == "A" and t.session == date(2024, 2, 9)]
+    assert len(fills) >= 3
+    net = sum(t.value for t in fills)
+    assert sum(t.cost for t in fills) == pytest.approx(abs(net) * 10.0 / 1e4, rel=1e-9)
+    legs = sum(rec.cash_legs["costs"] for rec in res.intervals)
+    assert -legs == pytest.approx(sum(t.cost for t in trades(res)), rel=1e-12)
+
+
+def test_a_fill_after_its_first_session_is_disclosed():
+    w = hand_world([100.0, 105.0, 110.0, 121.0])
+    late = next(r for r in w.rows if r["valid_date"] == w.days[2])
+    late["known_at"] = CAL.close_utc(w.days[3]) + timedelta(minutes=5)  # published after the next print
+    res = run(hand_sheet(w), w)
+    assert res.counters["filled_after_first_session"] >= 1
+    d = {x.code: x for x in res.disclosures}["filled_after_first_session"]
+    assert d.count == res.counters["filled_after_first_session"]
+
+
+def test_a_bankrupt_decision_counts_no_carried_value_as_held(spy):
+    w = hand_world([100.0, 100.0, 110.0, 30.0, 30.0, 30.0])
+    res = run(hand_sheet(w, portfolio={"score": {}, "long_only": True, "gross": 3.0}), w)
+    k = next(i for i, dl in enumerate(res.decision_lines) if dl["skipped"] == "equity_depleted")
+    dl, line = res.decision_lines[k], res.journal[k]
+    assert dl["carried"] and dl["equity"] <= 0  # equity at or below zero: the carried value is not added
+    assert dl["held"]["A"] * dl["equity"] == pytest.approx(line.positions["A"].start, rel=1e-12)
+    from quant_lab.backtest.journal import check_journal_lines
+
+    assert check_journal_lines(res.journal).ok
+
+
+def test_a_prepared_rerun_skips_the_refusal_check(monkeypatch):
+    from quant_lab.backtest import engine as engine_mod
+
+    w = hand_world([100.0, 105.0, 110.0, 121.0])
+    s = hand_sheet(w)
+    first = run(s, w)
+    monkeypatch.setattr(engine_mod, "check_orders_can_fill", lambda *a, **k: pytest.fail("checked again"))
+    again = run(s, w, prepared=first.prepared)
+    assert trades(again) == trades(first)

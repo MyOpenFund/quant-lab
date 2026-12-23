@@ -419,7 +419,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   order); `orders_carried` counts and discloses them. `cancel` cancels them as before
   (`cancelled_after_session_closed`) and reproduces the `7beb545` booking. Turnover and exposure at a decision count
   carried units as held at the last level; `PortfolioState.pending` shows them to a model. The executor protocol
-  gains an optional `settle(at) -> (cancelled, carried)`; `DefaultExecutor` and `get_executor` take the required
+  gains `settle(at) -> (cancelled, carried)`; `DefaultExecutor` and `get_executor` take the required
   keywords `calendar` and `unfilled`; `DefaultExecutor.pending()` returns a list of orders per entity (oldest first),
   `pending_units()` their sum, `on_mark` a list of trades (every pending order the rule allows, oldest first), and
   `cancel` the number of orders it cancelled.
@@ -431,6 +431,13 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   follows each carried order to its fill, the next carried line or its cancellation; with data, a carried
   order's session had closed by the carrying decision and, under `carry_closed`, an `unfilled` cancellation's
   had not.
+- **Carried orders, review fixes.** A carried order on a name stale at a decision taken before the close is
+  cancelled `stale` at the decision; several orders of one name filling on one mark book one trade of their net
+  units (one cost on the net value); `filled_after_first_session` counts and discloses a fill at a later session
+  than the order's first. `[orders_cannot_fill]` needs `ORDERS_REPLACED_REFUSE_MIN` (5) replaced decisions too,
+  names `cutoff_local: close` as the same-session fix (a lag of 0 first, at `execution.availability.lag_sessions`),
+  and `orders_replaced_before_session` counts the orders cancelled; `fills_wait_for_publication` names a fix an
+  explicit time accepts; the executor protocol requires `settle` and `on_mark` returns a list.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

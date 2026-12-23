@@ -719,8 +719,10 @@ def check_journal_lines(
                     weights.add(i, f"target weights outside the universe: {outside[:5]}")
         eq0 = x.equity_at_decision
         held = {e: (p.start / eq0 if eq0 else 0.0) for e, p in x.positions.items()}
-        for c in x.carried:  # a carried order counts as held, at its value at the decision
-            held[c.entity] = held.get(c.entity, 0.0) + (c.value / eq0 if eq0 else 0.0)
+        for c in (
+            x.carried if eq0 > 0 else ()
+        ):  # a carried order counts as held, at its value (equity above 0)
+            held[c.entity] = held.get(c.entity, 0.0) + c.value / eq0
         gross, net, turnover = _exposure_and_turnover(None if x.target is None else x.target.weights, held)
         if not (_close(gross, x.exposure.gross, gross) and _close(net, x.exposure.net, gross)):
             weights.add(i, f"exposure recomputes to gross {gross!r}, net {net!r}; the line says "
@@ -992,6 +994,7 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
     _repricing_checks(lines, ref, root, f["repricing_rederived"])
     t_of = {x.decision_id: x.t_d for x in lines}  # a cancelled or carried order's decision instant
     carry = sheet.execution.unfilled == "carry_closed"
+    session_of = {d.at: d.session for d in decisions}  # a stale cancellation at a decision: its session
     for i, x in enumerate(lines):
         lo = x.t_d
         hi = lines[i + 1].t_d if i + 1 < len(lines) else root
@@ -1027,7 +1030,8 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
             placed = t_of.get(c.decision, x.t_d) if c.decision is not None else x.t_d  # the order's decision
             stale = ref.stale_closes(c.entity, placed, c.at)
             if c.reason == "stale":
-                if c.at not in stale:
+                at_decision = c.at in session_of and ref.stale_at(c.entity, c.at, session_of[c.at])
+                if c.at not in stale and not at_decision:
                     fills.add(i, f"order on {c.entity!r} cancelled stale at {c.at.isoformat()}, the entity is not "
                                  "stale then")  # fmt: skip
                 continue
