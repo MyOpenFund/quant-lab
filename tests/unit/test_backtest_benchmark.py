@@ -157,8 +157,9 @@ def test_benchmark_return_class_closed_form():
 
 def test_benchmark_run_is_first_release_and_free():
     """A late print (known after the next session's print: never booked, the next growth spans it) and a
-    correction of an older session (counted, no entry): the benchmark books each session as first known, and the
-    class's 10 bp cost is not charged."""
+    correction of an older session (counted; its move attributed back to the session it corrects, from the next
+    one, as the strategy's): the benchmark books the late print's session as first known, and the class's 10 bp
+    cost is not charged."""
     w = world()
     late, corrected = date(2024, 2, 6), date(2024, 2, 13)  # Tuesdays, both after the first fill
     lv = {r["valid_date"]: r["value"] for r in w.rows if r["series_id"] == "level"}
@@ -177,8 +178,9 @@ def test_benchmark_run_is_first_release_and_free():
     nxt = CAL.next_session(late)
     assert ret_on(b, late) == 0.0  # first released after the next print: the session was booked flat
     assert ret_on(b, nxt) == pytest.approx(G * _growth(nxt) - 1.0, rel=1e-9)
-    assert ret_on(b, corrected) == pytest.approx(G - 1.0, rel=1e-9)  # the first print, not the correction
-    assert ret_on(b, CAL.next_session(corrected)) == pytest.approx(_growth(CAL.next_session(corrected)) - 1.0)
+    assert ret_on(b, corrected) == pytest.approx(G * 1.01 - 1.0, rel=1e-9)  # the correction, on its session
+    nxt = CAL.next_session(corrected)
+    assert ret_on(b, nxt) == pytest.approx(_growth(nxt) / 1.01 - 1.0, rel=1e-9)
     assert b.counters["benchmark_stale_sessions"] == 1  # the late print's session was never booked
 
 

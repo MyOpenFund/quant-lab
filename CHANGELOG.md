@@ -395,6 +395,19 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   takes `dated_after_known: allow` (values fixed in advance, disclosed `dated_after_known_allowed`); rows known
   before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
   each series (`InstrumentBook.input_problems`).
+- **Corrected fills re-priced.** A fill at a print corrected later (the same evening or after the next print) is
+  re-priced at constant units: cash pays the value and cost differences in a new `repricing` leg at the fill
+  session, the value held through a print corrected after the next one is attributed back to that session, and
+  the counter and disclosure `fills_repriced` replace the counter `fills_on_corrected_prices`. The journal lines
+  gain `repriced` (omitted when empty), read by the cash recompute, `nulls.gross_returns` and
+  `costs.session_cost_terms`; the check with data gains `repricing_rederived` (both ways). `OlderCorrection` gains
+  `ratio`, `carried_to` and `after`; a correction's ratio is the level's (a dividend booked in the corrected
+  session's growth does not scale), and through such a dividend the level from the next mark on is rescaled by
+  `after`. A corrected resume print moves its reversal. `late_dividend_through_bad_print` discloses a late
+  action's cash grown through a print corrected later (not redone); a rescale that leaves a flow unattributed is
+  `[ledger_rescale]`. A delisted holding's fill at its corrected stale mark is re-priced too, and its exit-return change goes
+  to the delisting session. The registered statistic's booked returns place an older correction on its session.
+  `repricing_large` and `benchmark_fills_repriced` are disclosed.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -470,6 +483,9 @@ written against the development tree:
   `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
   `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
   change of its own).
+- A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
+  the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
+  check unchanged (the missing leg reads as 0).
 
 ## 0.1.0 (unreleased)
 

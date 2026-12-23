@@ -38,7 +38,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from quant_lab.backtest.accounting import CashTerms, IntervalRecord, Ledger
+from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, get_executor
 from quant_lab.backtest.instruments import (
@@ -49,6 +49,7 @@ from quant_lab.backtest.instruments import (
     MarkCorrection,
     MarkTracker,
     NewMark,
+    OlderCorrection,
 )
 from quant_lab.backtest.journal import JournalLine, build_journal
 from quant_lab.backtest.models import (
@@ -711,6 +712,17 @@ def _run(
                     record(it.entity, it.session)
                 elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
                     record(it.entity, it.session, ledger.exit_value(it.entity))
+                elif kind is OlderCorrection and it.ratio is not None and ledger.code(it.entity) is not None:
+                    # the value after the corrected session's fills, scaled: kept apart from the carried value
+                    # ``keep`` tracks (the entity's mark is later)
+                    i = ledger.code(it.entity)
+                    mark_values.append((np.array([it.session], dtype="datetime64[D]"), np.array([i], dtype=np.intp),
+                                        np.array([ledger.value_after(it.entity, it.session)])))  # fmt: skip
+                    if it.after != 1.0:  # the level from carried_to on moved: every booked value since too
+                        days_, vals_ = ledger.values_since(it.entity, it.carried_to)
+                        if len(days_):
+                            mark_values.append((days_, np.full(len(days_), i, dtype=np.intp), vals_))
+                        record(it.entity, ledger.mark(it.entity))
 
     window_classes: list[tuple[tuple[str, str], ...]] = []
     window_counts: list[tuple[tuple[str, int], ...]] = []
@@ -878,6 +890,19 @@ def _run(
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
                                counters["delistings"]))  # fmt: skip
+    if counters.get("fills_repriced"):
+        disc.append(Disclosure("fills_repriced", f"{counters['fills_repriced']} fill(s) re-priced at a corrected "
+                               "print at constant units: the value and cost differences paid in cash (the "
+                               "repricing leg) on the fill session", counters["fills_repriced"]))  # fmt: skip
+    if counters.get("late_dividend_through_bad_print"):
+        disc.append(Disclosure("late_dividend_through_bad_print", f"{counters['late_dividend_through_bad_print']} "
+                               "late action(s) booked to cash grown through a print corrected later: that growth is "
+                               "not redone", counters["late_dividend_through_bad_print"]))  # fmt: skip
+    if counters.get("repricing_large"):
+        disc.append(Disclosure("repricing_large", f"{counters['repricing_large']} re-pricing(s) above "
+                               f"{REPRICING_LARGE_SHARE:.0%} of the equity: the decisions between the fill and the "
+                               "correction sized on the uncorrected equity, and the interest or financing on the "
+                               "phantom cash is not undone", counters["repricing_large"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
     if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design

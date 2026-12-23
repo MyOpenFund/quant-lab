@@ -163,7 +163,7 @@ def test_batched_marks_and_fills_equal_one_by_one_on_a_messy_world(monkeypatch):
         "late_actions",
         "older_corrections",
         "delistings",
-        "fills_on_corrected_prices",
+        "fills_repriced",
     ):
         assert seen[code] > 0, code
 

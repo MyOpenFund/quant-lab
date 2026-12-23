@@ -294,7 +294,7 @@ def test_load_refuses_another_file(tmp_path):
         load_strategy_result(tmp_path / "x.json")
 
 
-def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
+def test_first_release_gap_is_zero_on_first_releases_and_on_a_correction_but_shows_a_late_print():
     w = flat_world()
     clean = run_backtest(constant_sheet(w), w.catalog()).result.curves
     # only the financing spread on the float-small negative cash a fill at a later price leaves
@@ -303,8 +303,16 @@ def test_first_release_gap_is_zero_on_first_releases_and_shows_a_correction():
     old = next(r for r in w.rows if r["entity"] == "A" and r["valid_date"] == d)
     w.price("A", d, old["value"] * 1.05, known=close_at(d) + timedelta(days=2))  # corrected two days later
     fixed = run_backtest(constant_sheet(w), w.catalog()).result.curves
-    assert fixed.first_release_gap.max_abs > 1e-4
+    # the correction is attributed to the session it corrects, as the latest returns place it
+    assert fixed.first_release_gap.max_abs == pytest.approx(0.0, abs=1e-8)
     assert fixed.booking_final == pytest.approx(fixed.attribution_final)
+    w = flat_world()
+    w.rows = [r for r in w.rows if not (r["entity"] == "A" and r["valid_date"] == d)]
+    w.price("A", d, old["value"] * 1.05, known=close_at(d) + timedelta(days=2), observed=close_at(d))
+    late = run_backtest(constant_sheet(w), w.catalog()).result.curves
+    assert (
+        late.first_release_gap.max_abs > 1e-4
+    )  # a late first print is never booked: the next growth spans it
 
 
 @pytest.mark.parametrize("lag", [0, 1])

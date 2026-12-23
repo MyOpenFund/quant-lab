@@ -992,3 +992,182 @@ def test_a_moved_split_checks_with_data(tmp_path, mode):
     run = write_run_dir(tmp_path / "run", res, path)
     c = check_journal(run, sheet_path=path, with_data=True)
     assert c.ok, {k: v for k, v in c.checks.items() if not v.ok}
+
+
+# --- a re-priced fill, checked with the data -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fixes", [(10.0,), (2.0, 5.0)])
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_repricing_rederived_with_data(tmp_path, when, fixes):
+    from backtest_world import badprint_world
+
+    w = badprint_world(when, fixes=fixes)
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    res = run_sheet(path)
+    assert sum(len(x.repriced) for x in res.journal) == len(fixes)
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok and "repricing_rederived" in c.checks, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+@pytest.mark.parametrize("field", ["d_value", "d_cost"])
+def test_a_forged_repricing_is_caught_with_data(tmp_path, field):
+    """Both the record and the leg forged alike: the check without data passes, the re-derivation does not."""
+    from backtest_world import badprint_world
+
+    w = badprint_world("after_next_print")
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    res = run_sheet(path)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    x = lines[0]
+    setattr(x.repriced[0], field, getattr(x.repriced[0], field) + 1e-3)
+    legs = dict(x.cash.legs)
+    legs["repricing"] -= 1e-3
+    x.cash.legs = legs
+    x.cash.end -= 1e-3
+    x.equity_end -= 1e-3
+    c = check_journal(write_run_dir(tmp_path / "run", res, path, lines=rehash(lines)), sheet_path=path,
+                      with_data=True)  # fmt: skip
+    assert c.checks["cash_recomputes"].ok and not c.checks["repricing_rederived"].ok
+
+
+def _bad_run(tmp_path, when="after_next_print", **kw):
+    from backtest_world import badprint_world
+
+    w = badprint_world(when, **kw)
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    return run_sheet(path), path
+
+
+def test_a_missing_repricing_is_caught_with_data(tmp_path):
+    """The record dropped, the leg zeroed and its amount put back into cash and equity (the +45 % of 7beb545):
+    the check without data passes, the re-derivation names the missing re-pricing."""
+    res, path = _bad_run(tmp_path)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    x = lines[0]
+    (r,) = x.repriced
+    paid = r.d_value + r.d_cost
+    x.repriced = []
+    legs = dict(x.cash.legs)
+    legs["repricing"] = 0.0
+    x.cash.legs = legs
+    x.cash.end += paid
+    x.equity_end += paid
+    c = check_journal(write_run_dir(tmp_path / "run", res, path, lines=rehash(lines)), sheet_path=path,
+                      with_data=True)  # fmt: skip
+    assert c.checks["cash_recomputes"].ok and not c.checks["repricing_rederived"].ok
+    assert "no re-pricing" in c.checks["repricing_rederived"].detail
+
+
+@pytest.mark.parametrize("fix", [1 + 1e-8, 1 + 1e-10, 1 + 1e-12])
+def test_a_tiny_correction_rederives(tmp_path, fix):
+    res, path = _bad_run(tmp_path, fixes=(fix,))
+    assert sum(len(x.repriced) for x in res.journal) == 1
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+@pytest.mark.parametrize("extra", [{"dividend": 0.02}, {"stop_after_bad": True, "known": None}])
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_a_repricing_with_a_dividend_or_a_delisting_rederives(tmp_path, when, extra):
+    if "known" in extra:  # corrected while delisted (stale at the close of January 8)
+        extra = {"stop_after_bad": True, "known": close_at(date(2024, 1, 9))}
+        when = "late"
+    res, path = _bad_run(tmp_path, when, **extra)
+    assert sum(len(x.repriced) for x in res.journal) == 1
+    c = check_journal(write_run_dir(tmp_path / "run", res, path), sheet_path=path, with_data=True)
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+def _J(d):
+    return date(2024, 1, d)
+
+
+H1 = timedelta(hours=1)
+WEEKLY = {"weekly": "tue"}
+
+
+def _check_world(tmp_path, w, lines=None):
+    path = write_files_sheet(w, tmp_path / "data", **w.sheet_kw)
+    res = run_sheet(path)
+    run = write_run_dir(tmp_path / "run", res, path, lines=None if lines is None else lines(res.journal))
+    return res, check_journal(run, sheet_path=path, with_data=True)
+
+
+REVISED = {
+    "held, dividend on s, fill at the next mark": {"bad": {_J(9): [(0.9, None), (1.0, close_at(_J(10)) + H1)]},
+                                                      "div": {_J(9): 0.02}, "schedule": WEEKLY},
+    "dividend on the next mark": {"bad": {_J(9): [(0.7, None), (1.0, close_at(_J(10)) + H1)]},
+                                      "div": {_J(10): 0.013}, "schedule": WEEKLY},
+    "dividend on the next mark, no fill": {"bad": {_J(4): [(0.7, None), (1.0, close_at(_J(5)) + H1)]},
+                                               "div": {_J(5): 0.013}},
+    "after the period's end": {"bad": {_J(3): [(0.5, None), (1.0, close_at(date(2024, 2, 5)))]}},
+    "back to the first value later": {"bad": {_J(3): [(1.0, None), (0.5, close_at(_J(5)) + H1),
+                                                       (1.0, close_at(_J(8)) + 2 * H1)]}},
+    "many versions": {"bad": {_J(3): [(0.5, None), (0.6, close_at(_J(3)) + H1), (0.6, close_at(_J(3)) + 2 * H1),
+                                       (0.8, close_at(_J(4)) + H1), (1.0, close_at(_J(9)) + H1)]}},
+    "dividend on s, corrected after two prints": {"bad": {_J(3): [(0.1, None), (1.0, close_at(_J(8)) + H1)]},
+                                                      "div": {_J(3): 0.02}},
+    "dividend on s, weekly, fills after the next mark": {
+        "bad": {_J(3): [(0.5, None), (1.0, close_at(_J(17)) + H1)]}, "div": {_J(3): 0.02}, "schedule": WEEKLY},
+    "dividend on the stale mark, corrected while delisted": {
+        "bad": {_J(3): [(0.1, None), (1.0, close_at(_J(9)))]}, "div": {_J(3): 0.02}, "stop": (_J(4), None)},
+    "dividend on s, the next mark stale, corrected while delisted": {
+        "bad": {_J(3): [(0.1, None), (1.0, close_at(_J(10)))]}, "div": {_J(3): 0.02}, "stop": (_J(5), None)},
+    "resume print corrected the same evening": {"bad": {_J(16): [(0.5, None), (1.0, close_at(_J(16)) + H1)]},
+                                                    "stop": (_J(4), _J(16))},
+    "resume print corrected after the next print": {"bad": {_J(16): [(0.5, None), (1.0, close_at(_J(18)))]},
+                                                        "stop": (_J(4), _J(16))},
+    "stale mark corrected after the resume": {"bad": {_J(3): [(0.1, None), (1.0, close_at(_J(17)) + H1)]},
+                                                  "stop": (_J(4), _J(16))},
+    "dividend on the exit mark, corrected after the resume": {
+        "bad": {_J(3): [(0.1, None), (1.0, close_at(_J(17)) + H1)]}, "div": {_J(3): 0.02}, "stop": (_J(4), _J(16))},
+    "dividend on s, corrected after the resume": {"bad": {_J(3): [(0.1, None), (1.0, close_at(_J(18)))]},
+                                                      "div": {_J(3): 0.02}, "stop": (_J(5), _J(16))},
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("name", sorted(REVISED))
+def test_honest_revised_runs_check_with_data(tmp_path, name):
+    from backtest_world import revised_world
+
+    _, c = _check_world(tmp_path, revised_world(**REVISED[name]))
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}
+
+
+def test_a_forged_rescale_record_is_caught(tmp_path):
+    """The record of a fill after the next mark re-priced through a dividend, forged with its leg, cash and
+    equity: the re-derivation catches it (it was skipped)."""
+    from backtest_world import revised_world
+
+    w = revised_world(**REVISED["held, dividend on s, fill at the next mark"])
+
+    def forge(lines):
+        out = [x.model_copy(deep=True) for x in lines]
+        i = next(k for k, x in enumerate(out) if x.repriced)
+        x = out[i]
+        x.repriced[0].d_value += 1e-3
+        legs = dict(x.cash.legs)
+        legs["repricing"] -= 1e-3
+        x.cash.legs = legs
+        for y in out[i:]:
+            y.cash.end -= 1e-3
+            y.equity_end -= 1e-3
+            if y is not x:
+                y.cash.start -= 1e-3
+                y.equity_at_decision -= 1e-3
+        return rehash(out)
+
+    res, c = _check_world(tmp_path, w, forge)
+    assert res.journal[1].repriced and res.journal[1].repriced[0].session == _J(10)
+    assert c.checks["cash_recomputes"].ok and not c.checks["repricing_rederived"].ok
+
+
+@pytest.mark.parametrize("equity", [1e-6, 1e6])
+def test_the_repricing_tolerance_is_scale_free(tmp_path, equity):
+    from backtest_world import revised_world
+
+    w = revised_world({_J(3): [(1 / (1 + 1e-12), None), (1.0, close_at(_J(4)) + H1)]}, initial_equity=equity)
+    res, c = _check_world(tmp_path, w)
+    assert sum(len(x.repriced) for x in res.journal) == 1
+    assert c.ok, {k: v.detail for k, v in c.checks.items() if not v.ok}

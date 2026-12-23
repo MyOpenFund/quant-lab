@@ -4,8 +4,10 @@ One ``JournalLine`` per decision ``d`` records the decision (instant, view, read
 target) and what its interval booked, from ``t_d`` to the next decision (or to the root's instant after the
 last one): trades, cancelled orders, the cash legs, each touched position as ``{start, steps, end}`` and the
 growths of the marks. Steps are applied in order: ``["g", R]`` multiplies the value by the mark's growth,
-``["t", tau]`` adds a trade value, ``["c", x]`` adds a correction's P&L and ``["d", V]`` closes the position at
-a delisting (its value goes to cash).
+``["t", tau]`` adds a trade value, ``["c", x]`` adds a correction's change of the position's value and ``["d",
+V]`` closes the position at a delisting (its value goes to cash). ``repriced`` (omitted when empty) lists the
+fills re-priced at a corrected print, ``(entity, session, d_value, d_cost)``: the cash paid for the value and the
+cost differences, booked in the ``repricing`` leg (a journal without that leg reads it as 0).
 
 Each line carries ``prev_hash`` and ``hash``: ``hash`` is the sha256 of the line's canonical JSON without
 ``hash`` (sorted keys, no whitespace, UTF-8, an optional non-finite float written as null, datetimes as aware
@@ -17,7 +19,8 @@ strictly, on construction, on assignment and on read (no numeric strings, no flo
 ``check_journal_lines`` re-derives the bookkeeping from the lines alone: the chain, monotone decisions, reads
 before the decision, the universe and prediction summaries, fills after their decisions, weights that
 reconcile (with exposure and turnover), positions (tied to the line's growths and trades), cash and equity
-that recompute, and the last hash bound
+that recompute (the cash with ``d_value + d_cost`` of each re-priced fill, which the ``repricing`` leg must
+equal), and the last hash bound
 into the result. It reads no data, so it certifies bookkeeping, not the absence of look-ahead; the cash legs
 (interest, borrow, financing, late entries), a correction's P&L and a trade's ``units x price`` need the data
 and are not re-derived.
@@ -25,11 +28,14 @@ and are not re-derived.
 ``check_journal(run_dir, sheet_path=, data_dir=, with_data=)`` checks a run directory (``journal.jsonl`` and
 what ``result.json`` binds); with the data it rebuilds the sheet's catalog and re-derives the schedule, every
 growth, fill, stale cancellation and delisting through the independent reference path
-(``quant_lab.backtest.reference``), and checks every decision's observation clocks.
+(``quant_lab.backtest.reference``), every re-priced fill both ways (``repricing_rederived``: each revision of a
+traded print has its record, ``d_value = tau (ratio - 1)`` with the reference's level ratio, and each record such
+a revision), and checks every decision's observation clocks.
 """
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
@@ -72,6 +78,7 @@ TOP_N = 5  # the prediction's top and bottom names listed (the v1 field names to
 # on max(1, |V|), cash on max(1, |start|, sum |legs|, sum |cash moves|), equity on the gross book]
 VALUE_TOL = 1e-10
 MAX_DETAILS = 5  # failing lines named in a check's detail, then a count of the rest
+_OMITTED_WHEN_EMPTY = ("repriced",)  # optional line fields left out of the JSON (and the hash) when empty
 
 Step = tuple[Literal["g", "t", "c", "d"], FiniteFloat]
 
@@ -128,6 +135,13 @@ class CancelLine(_Rec):
     at: UTCDatetime
 
 
+class RepricedLine(_Rec):
+    entity: str
+    session: date
+    d_value: FiniteFloat
+    d_cost: FiniteFloat
+
+
 class CashRecord(_Rec):
     start: FiniteFloat
     legs: dict[str, FiniteFloat]
@@ -173,6 +187,7 @@ class JournalLine(_Rec):
     cash: CashRecord
     positions: dict[str, PositionRecord]
     growths: dict[str, list[tuple[date, FiniteFloat]]]
+    repriced: list[RepricedLine] = Field(default_factory=list)  # omitted from the JSON when empty
     equity_end: FiniteFloat
     # chain
     prev_hash: str
@@ -219,8 +234,11 @@ def _canonical(obj: Any) -> str:
 
 def _line_json(line: JournalLine, *, with_hash: bool) -> str:
     # pydantic writes the JSON (non-finite floats as null, datetimes as ISO); the json module sorts the keys
-    raw = line.model_dump_json(by_alias=True, exclude=None if with_hash else {"hash"})
-    return _dumps(json.loads(raw))
+    raw = json.loads(line.model_dump_json(by_alias=True, exclude=None if with_hash else {"hash"}))
+    for key in _OMITTED_WHEN_EMPTY:  # a journal without them hashes as it did before they existed
+        if not raw.get(key, True):
+            del raw[key]
+    return _dumps(raw)
 
 
 def journal_genesis(sheet_hash: str, data_fingerprint: str) -> str:
@@ -396,6 +414,10 @@ def build_journal(
                     for e, p in rec.positions.items()
                 },
                 growths=rec.growths,
+                repriced=[
+                    RepricedLine(entity=r.entity, session=r.session, d_value=r.d_value, d_cost=r.d_cost)
+                    for r in getattr(rec, "repriced", ())
+                ],
                 equity_end=rec.equity_end,
                 prev_hash=prev,
             )
@@ -682,11 +704,17 @@ def check_journal_lines(
                     moves.append(-v)
                 elif kind == "d":
                     moves.append(v)
-        legs = list(x.cash.legs.values())
+        for r in x.repriced:
+            moves.append(-(r.d_value + r.d_cost))
+        legs = [v for k, v in x.cash.legs.items() if k != "repricing"]
         c = x.cash.start + sum(legs) + sum(moves)
         scale = max(abs(x.cash.start), math.fsum(abs(v) for v in legs), math.fsum(abs(v) for v in moves))
         if not _close(c, x.cash.end, scale):
             cash.add(i, f"cash recomputes to {c!r}, the line says {x.cash.end!r}")
+        paid = -math.fsum(r.d_value + r.d_cost for r in x.repriced)
+        leg = x.cash.legs.get("repricing", 0.0)
+        if not _close(leg, paid, math.fsum(abs(r.d_value) + abs(r.d_cost) for r in x.repriced)):
+            cash.add(i, f"the repricing leg is {leg!r}, its re-priced fills paid {paid!r}")
         unknown = sorted(set(x.cash.legs) - set(LEGS))
         if unknown:
             cash.add(i, f"unknown cash legs {unknown}")
@@ -732,7 +760,7 @@ RUN_RESULT = "result.json"
 RUN_SHEET = "sheet.yaml"
 RUN_EQUITY = "equity.parquet"
 DATA_CHECKS = ("decisions_on_schedule", "growths_rederived", "fills_rederived", "delistings_rederived",
-               "max_known_at_le_decision")  # fmt: skip
+               "repricing_rederived", "max_known_at_le_decision")  # fmt: skip
 
 
 class _RunFiles(BaseModel):
@@ -896,6 +924,9 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
     long_r = sheet.universe.delisting.delisting_return.long
     short_r = sheet.universe.delisting.delisting_return.short
     provisional: dict[str, list] = {}  # entity -> [exit value, exit return, delisting close]
+    # entity -> [exit value, exit return, value held at the resume, exit mark, resume session, resume known_at]
+    resumed: dict[str, list] = {}
+    _repricing_checks(lines, ref, root, f["repricing_rederived"])
     for i, x in enumerate(lines):
         lo = x.t_d
         hi = lines[i + 1].t_d if i + 1 < len(lines) else root
@@ -987,27 +1018,50 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
         for e in sorted(provisional):
             v_exit, xr, at = provisional[e]
             resume = next(iter(ref.marks_in(e, at, root)), None)
-            if ref.kind(e) != "return":  # a correction of the stale mark scales the exit
-                m = ref.mark_at(e, at)
-                last = None
-                for k, val in ref.versions(e, m):
-                    if k <= at:
-                        last = val
-                        continue
-                    if resume is not None and k > resume.known_at:
-                        break
-                    if lo < k <= hi and last is not None and val != last:
-                        amount = v_exit * (val / last - 1.0) * (1.0 + xr)
-                        exit_leg += amount
-                        terms.append(amount)
-                        v_exit *= val / last
-                    last = val
-                provisional[e][0] = v_exit
+            m = ref.mark_at(e, at)
+            # a correction of the stale mark scales the exit by its ratio; one of an earlier print whose growth held
+            # a dividend scales the level from its next mark on, the exit with it
+            for k, d, _, _, q, after, nxt in ref.all_corrections(e):
+                if k <= at or (resume is not None and k > resume.known_at) or not lo < k <= hi:
+                    continue
+                fac = q if d == m else (after if d < m and nxt is not None and nxt <= m else 1.0)
+                if fac != 1.0:
+                    amount = v_exit * (fac - 1.0) * (1.0 + xr)
+                    exit_leg += amount
+                    terms.append(amount)
+                    v_exit *= fac
+            provisional[e][0] = v_exit
             if resume is not None and lo < resume.known_at <= hi:
                 amount = v_exit * resume.growth - v_exit * (1.0 + xr)
                 reversal_leg += amount
                 terms.append(amount)
                 del provisional[e]
+                resumed[e] = [v_exit, xr, v_exit * resume.growth, m, resume.session, resume.known_at]
+        for e in sorted(resumed):
+            v_exit, xr, h, m, back, known = resumed[e]
+            for k, d, _, _, q, after, nxt in ref.all_corrections(e):
+                if k <= known or not lo < k <= hi:
+                    continue
+                if d == back:  # the resume print corrected: the reversal held the exit value through it
+                    amount = h * (q - 1.0)
+                    reversal_leg += amount
+                    terms.append(amount)
+                    h *= q
+                elif d == m:  # the exit mark corrected after the resume: exit and reversal offset
+                    v_exit *= q
+                    if after != 1.0:  # through a booked dividend the resume's growth moves: the reversal too
+                        amount = h * (after - 1.0)
+                        reversal_leg += amount
+                        terms.append(amount)
+                        h *= after
+                elif d < m and after != 1.0 and nxt is not None and nxt <= m:
+                    a = v_exit * (after - 1.0) * (1.0 + xr)
+                    b = (after - 1.0) * (h - v_exit * (1.0 + xr))
+                    exit_leg += a
+                    reversal_leg += b
+                    terms.extend((a, b))
+                    v_exit, h = v_exit * after, h * after
+            resumed[e] = [v_exit, xr, h, m, back, known]
         scale = math.fsum(abs(t) for t in terms)
         for leg, want_leg in (("delisting", exit_leg), ("reversals", reversal_leg)):
             have = x.cash.legs.get(leg, 0.0)
@@ -1022,6 +1076,74 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     i, f"source {src!r} read {t.isoformat()}, after the decision"
                 )
     return {n: f[n].item() for n in DATA_CHECKS}
+
+
+def _repricing_checks(lines: Sequence[JournalLine], ref, root: datetime, fails: _Fails) -> None:
+    """``repricing_rederived``, both ways. The reference's revisions of each entity's booked prints, in
+    ``known_at`` order, re-price the journal's fills made before them: a revision of session ``s`` the fills at
+    ``s`` by its level ratio and, when the growth booked at ``s`` held a dividend, the fills from the next mark
+    on by its ``after`` ratio. Each such re-pricing must have its record in the line whose interval ``(t_i,
+    t_{i+1}]`` holds the revision's ``known_at`` (the root after the last line), with ``d_value = tau (f - 1)``
+    and ``d_cost = sum|tau| (f - 1) x cost rate`` (``tau`` and ``sum |tau|`` the trades' values at that session
+    scaled by the earlier re-pricings, the rate their booked cost over ``sum |tau|``), within ``VALUE_TOL x
+    max(|equity at the decision|, |tau| (f + 1))``; and every record must be such a re-pricing."""
+    fills: dict[tuple[str, date], list] = {}  # (entity, session) -> [tau, sum |tau|, cost rate, fill instant]
+    for x in lines:
+        for t in x.trades:
+            f = fills.setdefault((t.entity, t.session), [0.0, 0.0, 0.0, t.fill_at])
+            f[0] += t.value
+            f[1] += abs(t.value)
+            f[2] += t.cost
+            f[3] = min(f[3], t.fill_at)
+    for f in fills.values():
+        f[2] = f[2] / f[1] if f[1] else 0.0
+    starts = [x.t_d for x in lines]
+    want: dict[int, dict[tuple[str, date], list]] = {}
+    by_entity: dict[str, list[date]] = {}
+    for e, t in fills:
+        by_entity.setdefault(e, []).append(t)
+    for e in sorted(by_entity):
+        sessions = sorted(by_entity[e])
+        for k, d, _, _, q, after, nxt in ref.all_corrections(e):
+            if k > root:
+                continue
+            i = bisect.bisect_left(starts, k) - 1  # the line whose interval (t_i, t_{i+1}] holds k
+            targets = [(d, q)]
+            if after != 1.0 and nxt is not None:
+                targets += [(t, after) for t in sessions if t >= nxt]
+            for t, f_ in targets:
+                fl = fills.get((e, t))
+                if fl is None or fl[3] >= k or i < 0:
+                    continue
+                tau, abs_tau, rate, _ = fl
+                want.setdefault(i, {}).setdefault((e, t), []).append(
+                    (tau * (f_ - 1.0), abs_tau * (f_ - 1.0) * rate, abs(tau) * (f_ + 1.0))
+                )
+                fl[0], fl[1] = tau * f_, abs_tau * f_
+    for i, x in enumerate(lines):
+        expected = want.get(i, {})
+        got: dict[tuple[str, date], list] = {}
+        for r in x.repriced:
+            got.setdefault((r.entity, r.session), []).append(r)
+        for key in sorted(set(got) | set(expected)):
+            e, s = key
+            have, exp = got.get(key, []), expected.get(key, [])
+            if key not in fills:
+                fails.add(i, f"{e!r} is re-priced at {s} without a trade there")
+                continue
+            if len(have) < len(exp):
+                fails.add(
+                    i,
+                    f"{e!r} at {s}: {len(exp) - len(have)} revision(s) of a traded print with no re-pricing",
+                )
+            elif len(have) > len(exp):
+                fails.add(i, f"{e!r} is re-priced at {s}, the data has no revision that re-prices it in the "
+                             "line's interval")  # fmt: skip
+            floor = abs(x.equity_at_decision)
+            for r, (d, dc, scale) in zip(have, exp, strict=False):
+                for what, v, w in (("d_value", r.d_value, d), ("d_cost", r.d_cost, dc)):
+                    if not (math.isfinite(v) and abs(v - w) <= VALUE_TOL * max(floor, scale)):
+                        fails.add(i, f"{e!r} at {s}: {what} {v!r}, the data give {w!r}")
 
 
 def _first_close(closes: Sequence[datetime], cursor: datetime, until: datetime, *, inclusive: bool):
