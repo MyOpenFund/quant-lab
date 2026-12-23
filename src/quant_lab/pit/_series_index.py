@@ -145,3 +145,27 @@ class SeriesIndex:
             columns=pd.Index([str(x) for x in self.entities[emask]], name="entity"),
         )
         return out, top
+
+    def first_known(
+        self, as_of_ns: int, entities: list[str] | None, start: date | None, end: date | None
+    ) -> pd.DataFrame:
+        """The instant (ns) each (entity, valid_date) cell was first known, among rows known at ``as_of``: index
+        ``valid_date``, columns ``entity`` (the cells ``panel`` gives), ``np.iinfo("int64").max`` where a cell has
+        no row. Rows in arrival order replay how a reader that saw them one by one would have met them."""
+        lo = 0 if start is None else int(np.searchsorted(self.dates, start, side="left"))
+        hi = len(self.dates) if end is None else int(np.searchsorted(self.dates, end, side="right"))
+        ecodes = np.arange(len(self.entities)) if entities is None else np.flatnonzero(
+            np.isin(self.entities, np.asarray(list(entities), dtype=str)))  # fmt: skip
+        emap = np.full(len(self.entities), -1, dtype=np.int64)
+        emap[ecodes] = np.arange(len(ecodes))
+        rows = (self.known_src <= as_of_ns) & (self.date_code >= lo) & (self.date_code < hi)
+        rows &= emap[self.ent_code] >= 0
+        none = np.iinfo("int64").max
+        grid = np.full((hi - lo, len(ecodes)), none, dtype=np.int64)
+        np.minimum.at(grid, (self.date_code[rows] - lo, emap[self.ent_code[rows]]), self.known_src[rows])
+        keep_r, keep_c = (grid != none).any(axis=1), (grid != none).any(axis=0)
+        return pd.DataFrame(
+            grid[np.ix_(keep_r, keep_c)],
+            index=pd.Index(list(self.dates[lo:hi][keep_r]), dtype=object, name="valid_date"),
+            columns=pd.Index([str(x) for x in self.entities[ecodes][keep_c]], name="entity"),
+        )

@@ -401,7 +401,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
   without a price is a new instrument (tracker, `MarketReader`, ledger and reference alike; `prices_resumed_as_new`,
   `late_after_reuse`); shorter gaps book the reversal, now disclosed (`delisting_reversed`, `reversals`).
-  `MarkTracker(book, reuse_after_sessions=)`, `InstrumentBook(..., reuse_after_sessions=)`.
+  `MarkTracker(book, reuse_after_sessions=)`, `InstrumentBook(..., reuse_after_sessions=)`. A restart keeps the
+  actions dated after it; `MarketReader` decides restarts on prints in arrival order
+  (`PointInTimeView.panel_first_known`); a class sets `resume_beyond_bound: reverse` for permanent ids;
+  `FirstMark.across` carries the growth a restart did not book, disclosed as the amount not booked back;
+  `late_after_reuse` and `implausible_growth` (`engine.IMPLAUSIBLE_GROWTH`) are disclosed;
+  `next_period_returns` ends each earlier life in its exit (NaN up to the next first mark).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

@@ -211,7 +211,9 @@ class Ledger:
         self._closes: dict[str, list[date]] = defaultdict(list)
         self._trades_at: dict[str, set[date]] = defaultdict(set)
         self._provisional: dict[str, tuple[float, float]] = {}
-        self.resumed_as_new: list[str] = []  # names whose id came back as a new instrument, in booking order
+        # names whose id came back as a new instrument, in booking order: (entity, session, the reversal the gap's
+        # growth would have booked as a share of the equity then, or None when the name was not held)
+        self.resumed_as_new: list[tuple[str, date, float | None]] = []
         self.reversed_share = 0.0  # the reversals booked back, each as a share of the equity then
         self.booking_curve: list[tuple[datetime, float]] = []
         self.attribution: dict[date, float] = defaultdict(float)
@@ -381,8 +383,14 @@ class Ledger:
                         "reuse_while_held",
                         f"{ev.entity!r} restarts as a new instrument while it holds a value",
                     )
-                self._provisional.pop(ev.entity, None)
-                self.resumed_as_new.append(ev.entity)
+                exit_ = self._provisional.pop(ev.entity, None)
+                share = None
+                if exit_ is not None:
+                    v_exit, xr = exit_
+                    eq = self.equity
+                    r = ev.across if ev.across is not None else 1.0 + xr
+                    share = v_exit * (r - (1.0 + xr)) / eq if eq > 0 else 0.0
+                self.resumed_as_new.append((ev.entity, ev.session, share))
             self._L[i] = 1.0
             self._mark[i] = ev.session
             self._mark_day[i] = np.datetime64(ev.session, "D")

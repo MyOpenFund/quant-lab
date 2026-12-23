@@ -86,6 +86,7 @@ class FirstMark:
     session: date
     value: float
     observed_at: datetime
+    across: float | None = None  # a reused id's restart: the growth the gap would have carried (never booked)
 
 
 @dataclass(frozen=True)
@@ -729,18 +730,29 @@ class MarkTracker:
             )
         ]
 
-    def _restarts(self, st: _State, s: date) -> bool:
-        """A print ``s`` after at least ``reuse`` sessions without a price: the id names a new instrument. The
-        state restarts (no growth across the gap, the old life's rows forgotten); counted."""
+    def _restarts(self, st: _State, s: date, v: float) -> float | None:
+        """A print ``s`` after at least ``reuse`` sessions without a price, on a class whose
+        ``resume_beyond_bound`` is ``new_instrument``: the id names a new instrument. The state restarts (no
+        growth across the gap, the old life's prices forgotten; actions dated after ``s``, the new life's, kept);
+        counted. Returns the growth the gap would have carried (``FirstMark.across``), else None."""
         if self.reuse is None or st.mark is None or s <= st.mark:
-            return False
+            return None
+        if getattr(self.book.classes[st.cls], "resume_beyond_bound", "new_instrument") != "new_instrument":
+            return None
         if self.book.calendar.sessions_strictly_between(st.mark, s) < self.reuse:
-            return False
+            return None
+        if st.kind == "return":
+            across = 1.0 + v
+        else:
+            st.prices[s] = v
+            across = self._growth(st, st.mark, s)
         fresh = _State(st.cls, st.kind)
+        fresh.dividends = {x: a for x, a in st.dividends.items() if x > s}
+        fresh.splits = {x: a for x, a in st.splits.items() if x > s}
         st.__dict__.update(fresh.__dict__)
         st.life = s
         self.counts["prices_resumed_as_new"] += 1
-        return True
+        return across
 
     def _old_life(self, st: _State, s: date) -> bool:
         """A row of the life before a restart, known after it: counted, never booked."""
@@ -754,11 +766,11 @@ class MarkTracker:
             return self._on_return(st, e, s, v, k, o)
         if self._old_life(st, s):
             return []
-        self._restarts(st, s)
+        across = self._restarts(st, s, v)
         if st.mark is None:
             st.prices[s] = v
             st.mark, st.first, st.mark_value = s, s, v
-            return [FirstMark(e, k, s, v, o)]
+            return [FirstMark(e, k, s, v, o, across)]
         if s == st.mark:
             old = st.prices[s]
             st.prices[s] = v
@@ -788,11 +800,11 @@ class MarkTracker:
     def _on_return(self, st: _State, e: str, s: date, r: float, k: datetime, o: datetime) -> list:
         if self._old_life(st, s):
             return []
-        self._restarts(st, s)
+        across = self._restarts(st, s, r)
         if st.mark is None:
             st.returns[s] = r
             st.mark, st.first, st.level, st.mark_value = s, s, 1.0, 1.0
-            return [FirstMark(e, k, s, 1.0, o)]
+            return [FirstMark(e, k, s, 1.0, o, across)]
         if s > st.mark:
             st.returns[s] = r
             m = st.mark

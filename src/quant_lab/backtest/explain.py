@@ -337,6 +337,12 @@ def _class(name: str, c, d: _Defaults) -> list[str]:
         + d(c, "rebase_tolerance", f"{at}.rebase_tolerance")
         + ") is refused as re-based."
     )
+    if getattr(c, "resume_beyond_bound", "new_instrument") == "reverse":  # the default is stated with reuse
+        out.append(
+            f"A class {name} name that prints again after the reuse bound resumes its old life: the delisting"
+            + d(c, "resume_beyond_bound", f"{at}.resume_beyond_bound")
+            + " is reversed, as for a suspension."
+        )
     rows = "refused" if c.non_session_rows == "refuse" else "dropped and disclosed"
     out.append(
         f"A class {name} row on a day that is not a session is {rows}"

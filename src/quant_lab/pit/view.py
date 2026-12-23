@@ -455,6 +455,35 @@ class PointInTimeView:
         self._push(AccessRecord("panel", args, int(out.notna().to_numpy().sum()), top))
         return out
 
+    def panel_first_known(
+        self,
+        source: str,
+        series_id: str,
+        *,
+        entities: Sequence[str] | None = None,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        """The instant each cell of ``panel`` was first known (int64 ns since the epoch; ``np.iinfo("int64").max``
+        where a cell has no row), among the rows known at ``as_of`` (a system-knowledge table: every row). It is
+        metadata of the rows ``panel`` reads (the same table, window and clock), so it adds no access record of
+        its own: a reader calls it beside ``panel``."""
+        src = self._source(source, MarketSource, "panel")
+        ents = None if entities is None else _ids(entities, "entities")
+        try:
+            frame = src.series(series_id)
+        except QuantLabError as e:
+            if e.code != "unknown_series":
+                raise
+            return pd.DataFrame(index=pd.Index([], dtype=object, name="valid_date"),
+                                columns=pd.Index([], name="entity"))  # fmt: skip
+        index = self._index(source, series_id, frame)
+        if src.table_roles().get(series_id) == "system_knowledge":
+            limit = int(index.known_sorted[-1]) if len(index.known_sorted) else to_ns(self._as_of)
+        else:
+            limit = to_ns(self._as_of)
+        return index.first_known(limit, None if ents is None else list(ents), start, end)
+
     def events(self, source: str, event_type: str) -> list[Event]:
         """Events of one type with ``event_known_at(e) <= as_of``, in source order.
 

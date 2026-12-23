@@ -85,6 +85,10 @@ __all__ = ["DECISION_STREAM", "DRYRUN_STREAM", "DUST_UNITS", "INJECTION_STREAM",
 # dust of about 1e-17 units, which is no trade].
 DUST_UNITS = 1e-15
 NEVER_PRICED_SHOWN = 5
+# A single booked growth beyond this factor (up or down) with no split in its segment is disclosed
+# (implausible_growth) [OURS: a x5 move between two prints is rare for a listed share and typical of another
+# company's price under a reused id]
+IMPLAUSIBLE_GROWTH = 5.0
 """How many names the ``never_priced`` disclosure lists (the first, sorted)."""
 
 DECISION_STREAM = 0
@@ -333,6 +337,25 @@ def _table_sets(sheet, catalog) -> tuple[frozenset, frozenset]:
         sid = getattr(c, "close", None) or getattr(c, "level", None) or getattr(c, "returns", None)
         prices.add((c.source, sid))
     return frozenset(system), frozenset(prices)
+
+
+def _unexplained(flagged, book, catalog, root_at) -> list[tuple[str, date, date, float]]:
+    """The flagged growths with no split of their entity dated in their segment ``(prev, session]`` (rows known at
+    the run's root; a fresh view, so the run's access log is not touched)."""
+    if not flagged:
+        return []
+    view = PointInTimeView(catalog, root_at)
+    out = []
+    for e, prev, s, g in flagged:
+        spec = book.classes.get(book.class_of(e) or "")
+        sid = getattr(spec, "splits", None)
+        if sid:
+            df = view.series(spec.source, sid).df
+            df = df[(df["entity"] == e).to_numpy(dtype=bool)]
+            if any(prev < d <= s and v != 1.0 for d, v in zip(df["valid_date"], df["value"], strict=True)):
+                continue
+        out.append((e, prev, s, g))
+    return out
 
 
 def _rate_reader(sheet, root):
@@ -635,6 +658,7 @@ def _run(
     universes: list[tuple[str, ...]] = []
     newest_mark: list[datetime | None] = [None]  # the known_at of the newest mark booked
     live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
+    flagged: list[tuple[str, date, date, float]] = []  # growths beyond IMPLAUSIBLE_GROWTH, split or not
     stop_share = sheet.universe.delisting.prices_stop_share
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
@@ -675,6 +699,12 @@ def _run(
             kind = type(it)
             if kind is MarkBatch:  # book the instant's marks, then fill the pending orders on them in order
                 newest_mark[0] = it.known[-1]  # one instant per batch
+                far = np.flatnonzero(
+                    (it.growth > IMPLAUSIBLE_GROWTH) | (it.growth < 1.0 / IMPLAUSIBLE_GROWTH)
+                )
+                for j in far.tolist():
+                    ev_ = it.event(j)
+                    flagged.append((ev_.entity, ev_.prev_session, ev_.session, float(ev_.growth)))
                 ledger.apply_marks(it)
                 if on_marks is not None:
                     interval_trades.extend(on_marks(it, ledger))
@@ -734,6 +764,8 @@ def _run(
                 if kind is NewMark or kind is FirstMark:
                     newest_mark[0] = it.known_at
                 if kind is NewMark:
+                    if not 1.0 / IMPLAUSIBLE_GROWTH <= it.growth <= IMPLAUSIBLE_GROWTH:
+                        flagged.append((it.entity, it.prev_session, it.session, float(it.growth)))
                     fill(it)
                     record(it.entity, it.session)
                 elif kind is MarkCorrection:  # a delisted holding's corrected exit value stands at its mark
@@ -901,17 +933,35 @@ def _run(
     for src in (tracker_counts, ledger.counters, executor.counters):
         counters.update(src)
     disc = list(book.disclosures) + list(rule_disclosures)
+    implausible = _unexplained(flagged, book, catalog, root_at)
     if counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
                                counters["delistings"]))  # fmt: skip
     if ledger.resumed_as_new:
-        names = sorted(set(ledger.resumed_as_new))
+        held = [(e, d, x) for e, d, x in ledger.resumed_as_new if x is not None]
+        names = sorted({e for e, _, _ in ledger.resumed_as_new})
+        detail = "; ".join(
+            f"{e} {d} held, not booked back {x:+.2%} of equity" for e, d, x in held[:NEVER_PRICED_SHOWN]
+        )
         disc.append(Disclosure(
             "prices_resumed_as_new", f"{len(ledger.resumed_as_new)} name(s) printed again after at least "
             f"{sheet.universe.delisting.reuse_after_sessions} sessions without a price and were booked as new "
-            f"instruments (a reused id; ids must be permanent): {', '.join(names[:NEVER_PRICED_SHOWN])}",
+            f"instruments (a reused id; ids must be permanent, or set resume_beyond_bound: reverse on the class): "
+            f"{', '.join(names[:NEVER_PRICED_SHOWN])}; {len(held)} held when delisted"
+            + (f" ({detail})" if held else ""),
             len(ledger.resumed_as_new)))  # fmt: skip
+    if counters.get("late_after_reuse"):
+        disc.append(Disclosure(
+            "late_after_reuse", f"{counters['late_after_reuse']} row(s) of a name's life before it resumed as new "
+            "arrived after the resumption (a vendor repairing the hole?) and were not booked",
+            counters["late_after_reuse"]))  # fmt: skip
+    if implausible:
+        first = "; ".join(f"{e} {s_} x{g:.3g}" for e, _, s_, g in implausible[:NEVER_PRICED_SHOWN])
+        disc.append(Disclosure(
+            "implausible_growth", f"{len(implausible)} booked growth(s) beyond x{IMPLAUSIBLE_GROWTH:g} or "
+            f"/{IMPLAUSIBLE_GROWTH:g} with no split in their segment (a reused id, a missing split, a bad "
+            f"print?): {first}", len(implausible)))  # fmt: skip
     if counters.get("reversals"):
         disc.append(Disclosure(
             "delisting_reversed", f"{counters['reversals']} delisting(s) reversed: prices resumed within "

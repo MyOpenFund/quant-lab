@@ -43,16 +43,29 @@ CALENDAR_DAYS_PER_SESSION = 1.6
 CALENDAR_MARGIN_DAYS = 10
 
 
-def _restarts(has: np.ndarray, reuse: int | None) -> np.ndarray | None:
-    """The cells (sessions x names, consecutive sessions) whose print follows the previous one after at least
-    ``reuse`` sessions without a price: a reused id, a new instrument (the tracker's restart); None when none."""
+def _restarts(has: np.ndarray, reuse: int | None, first: np.ndarray | None = None) -> np.ndarray | None:
+    """The cells (sessions x names, consecutive sessions) whose print, when it arrived, followed the newest print
+    known before it after at least ``reuse`` sessions without a price: a reused id, a new instrument, as the
+    tracker decides it on arrival (``first``: each cell's first-known instant; without it, the visible order).
+    A print dated before the newest one known when it arrived (a late row) never restarts. None when none."""
     if reuse is None or not has.any():
         return None
-    rows = np.arange(has.shape[0])[:, None]
-    last = np.maximum.accumulate(np.where(has, rows, -1), axis=0)
-    prev = np.full_like(last, -1)
-    prev[1:] = last[:-1]
-    out = has & (prev >= 0) & (rows - prev - 1 >= reuse)
+    n_rows = has.shape[0]
+    if first is None:
+        first = np.where(has, np.arange(n_rows)[:, None], np.iinfo("int64").max).astype(np.int64)
+    r, c = np.nonzero(has)
+    f = first[r, c]
+    order = np.lexsort((r, f, c))  # by name, then arrival (first-known, then session, as the tracker sorts)
+    r, c = r[order], c[order]
+    key = r + c * (n_rows + 1)
+    run = np.maximum.accumulate(key)
+    prev = np.full(len(r), -1, dtype=np.int64)
+    same = np.zeros(len(r), dtype=bool)
+    same[1:] = c[1:] == c[:-1]
+    prev[1:] = np.where(same[1:], run[:-1] - c[1:] * (n_rows + 1), -1)
+    hit = (prev >= 0) & (r > prev) & (r - prev - 1 >= reuse)
+    out = np.zeros(has.shape, dtype=bool)
+    out[r[hit], c[hit]] = True
     return out if out.any() else None
 
 
@@ -177,8 +190,13 @@ class MarketReader:
                 by_class.setdefault(c, []).append(e)
         reuse = getattr(self.book, "reuse_after_sessions", None)
         for c, ents in by_class.items():
-            g, has = self._class_growth(self.book.classes[c], ents, idx)
-            fresh = _restarts(has, reuse)
+            spec = self.book.classes[c]
+            g, has = self._class_growth(spec, ents, idx)
+            new = (
+                reuse is not None
+                and getattr(spec, "resume_beyond_bound", "new_instrument") == "new_instrument"
+            )
+            fresh = _restarts(has, reuse, self._first_known(spec, ents, idx)) if new else None
             if fresh is not None:
                 g = np.where(fresh, 1.0, g)
             tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
@@ -195,6 +213,21 @@ class MarketReader:
             out = out / np.where(np.isfinite(base), base, 1.0)
         out = out[:, [pos[e] for e in entities]]
         return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
+
+    def _first_known(self, spec, ents: list[str], idx: pd.Index) -> np.ndarray | None:
+        """sessions x ents: the instant each value print was first known (int64 ns), as the tracker met them."""
+        get = getattr(self.view, "panel_first_known", None)
+        if get is None:
+            return None
+        sid = getattr(spec, {"price": "close", "index": "level", "return": "returns"}[spec.kind])
+        p = get(spec.source, sid, entities=ents, start=idx[0], end=idx[-1])
+        out = np.full((len(idx), len(ents)), np.iinfo("int64").max, dtype=np.int64)
+        if p.size:
+            ri = idx.get_indexer(p.index)
+            ci = pd.Index(ents).get_indexer(p.columns)
+            rk, ck = ri >= 0, ci >= 0
+            out[np.ix_(ri[rk], ci[ck])] = p.to_numpy(dtype=np.int64)[np.ix_(rk, ck)]
+        return out
 
     def _guess_class(self, e: str) -> str | None:
         """The class of an entity not assigned yet (no mark booked): the class that admits it; when several

@@ -206,6 +206,12 @@ class _ClassCommon(_Strict):
         gt=0.0,
         description="The relative tolerance of the common factor in the re-basing check.",
     )
+    resume_beyond_bound: Literal["new_instrument", "reverse"] = Field(
+        default="new_instrument",
+        description="A name that prints again after reuse_after_sessions without a price: a new instrument (a "
+        "reused id: the delisting exit stands), or the old one resumed (the reversal is booked, as for a "
+        "suspension; for sources whose ids are permanent).",
+    )
     non_session_rows: Literal["refuse", "drop"] = Field(
         default="refuse",
         description="A close, level or return on a day that is not a session of the calendar: refused, or "
@@ -323,7 +329,7 @@ class DelistingSpec(_Strict):
     )  # fmt: skip
     reuse_after_sessions: int = Field(
         default=60, ge=2, description="A name that prints again after at least this many sessions without a "
-        "price is a new instrument (its id was reused); above stale_sessions.",
+        "price is a new instrument (its id was reused); at least stale_sessions + 2.",
     )  # fmt: skip
 
 
@@ -1148,13 +1154,14 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
                 'set schedule.time to close, or remove close_margin',
             )
         )  # fmt: skip
-    if dl.reuse_after_sessions <= dl.stale_sessions:
+    if dl.reuse_after_sessions < dl.stale_sessions + 2:
         out.append(
             _problem(
                 "universe.delisting.reuse_after_sessions", "reuse_not_after_stale",
-                f"reuse_after_sessions ({dl.reuse_after_sessions}) must be above stale_sessions "
-                f"({dl.stale_sessions}): a name is closed as delisted before its id can be reused",
-                f"set reuse_after_sessions above {dl.stale_sessions}, or lower stale_sessions",
+                f"reuse_after_sessions ({dl.reuse_after_sessions}) must be at least stale_sessions + 2 "
+                f"({dl.stale_sessions + 2}): a name is closed as delisted, at a close of its own, before its id "
+                "can be reused",
+                f"set reuse_after_sessions to {dl.stale_sessions + 2} or more, or lower stale_sessions",
             )
         )  # fmt: skip
     from quant_lab.backtest.portfolio import has_short_leg
