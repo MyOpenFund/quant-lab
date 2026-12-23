@@ -130,9 +130,11 @@ def test_equal_weight_baseline_closed_form():
     ``c = 1.01 * 0.01 / 3``; flat B and C add nothing."""
     w = _ew_world()
     s = _sheet(w, ("A", "B", "C"), schedule={"daily": True}, signal=MOMENTUM,
-               portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}})  # fmt: skip
+               portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}},
+               evaluation={"equal_weight": {"exposure": 1.0}})  # fmt: skip
     real = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
     b = run_baseline(s, w.catalog(), real, "equal_weight")
+    assert b.exposure == 1.0
     eq = real.equity
     E = [1.0, 1.0]
     c = 1.01 * 0.01 / 3.0
@@ -146,11 +148,10 @@ def test_equal_weight_baseline_closed_form():
 
 
 def test_equal_weight_sheet_is_constant_score_long_only(s):
-    b = evaluate_mod.baseline_sheet(s, "equal_weight")
+    b = evaluate_mod.baseline_sheet(s, "equal_weight", 0.8)
     assert b.signal.model.name == "constant" and b.portfolio.rule == "score" and b.portfolio.long_only
-    assert (
-        b.portfolio.gross == s.portfolio.gross and b.universe == s.universe and b.instruments == s.instruments
-    )
+    assert (b.portfolio.gross, b.portfolio.net, b.signal.model.params["value"]) == (0.8, 0.8, 1.0)
+    assert b.universe == s.universe and b.instruments == s.instruments
     assert booking_hash(b) == booking_hash(s)
 
 
@@ -167,7 +168,7 @@ def test_baselines_reuse_the_prepared_run(monkeypatch, s, cat, real):
         return orig(*a, **k)
 
     monkeypatch.setattr(engine_mod, "_stream", spy)
-    b = run_baseline(s, cat, real, "equal_weight")
+    b = run_baseline(s, cat, real, "equal_weight", exposure=1.0)
     assert count == [] and b.reused_prepared
 
 
@@ -180,7 +181,7 @@ def test_baseline_runs_are_internal(monkeypatch, s, cat, real):
         return orig(sheet, catalog, options=options)
 
     monkeypatch.setattr(evaluate_mod, "run_backtest", spy)
-    run_baseline(s, cat, real, "equal_weight")
+    run_baseline(s, cat, real, "equal_weight", exposure=1.0)
     (o,) = seen
     assert (o.ledger, o.statistic, o.lookahead, o.out_dir, o.prepared) == (
         False,
@@ -681,17 +682,139 @@ def test_no_hypothesis_is_not_attainable(world, cat):
     assert "no_hypothesis" in {d.code for d in e.disclosures}
 
 
-def test_levered_equal_weight_is_disclosed(world, cat):
+def test_levered_disclosure_is_gone(world, cat):
     sh = _sheet(world, portfolio={"quantile": {"n": 3, "long": "top", "short": "bottom"}, "gross": 2.0},
                 evaluation={"baselines": ["equal_weight"]})  # fmt: skip
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    lev = [d for d in e.disclosures if d.code == "equal_weight_levered"]
-    assert lev and "2" in lev[0].message
-    assert evaluate_mod.baseline_sheet(sh, "equal_weight").portfolio.gross == 2.0
-    plain = _sheet(world, evaluation={"baselines": ["equal_weight"]})
-    assert "equal_weight_levered" not in {
-        d.code for d in evaluate(plain, cat, run_backtest(plain, cat)).disclosures
-    }
+    assert "equal_weight_levered" not in {d.code for d in e.disclosures}
+
+
+# --- the realised exposure and the matched equal-weight baseline -----------------------------------------------
+
+
+def _timing(w, *, long_only=False, ew=None, names=("E00",)):
+    """One asset timed by the sign of its momentum: long when it is positive, short (or cash, long only) when
+    negative. The rule declares no net exposure (0 with a short leg, the gross long only)."""
+    ev = {"baselines": ["equal_weight"], **({"equal_weight": ew} if ew is not None else {})}
+    return _sheet(w, names, portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}, "long_only": long_only},
+                  evaluation=ev)  # fmt: skip
+
+
+def _baseline(e, name):
+    return next(b for b in e.baselines if b.name == name)
+
+
+def test_realised_mean_drives_the_baseline(world, cat):
+    sh = _timing(world)
+    real = run_backtest(sh, cat)
+    e = evaluate(sh, cat, real)
+    b = _baseline(e, "equal_weight")
+    x = e.exposure
+    assert x["declared"] == 0.0 and x["source"] == "realised_mean"
+    assert x["realised_mean"] == pytest.approx(evaluate_mod._run_metrics(real)["net_exposure"], abs=1e-15)
+    assert abs(x["realised_mean"]) >= 0.05  # the world realises a net exposure above cash_below
+    assert b.exposure == x["realised_mean"] == x["equal_weight"] and b.sheet_hash is not None
+    assert b.metrics["net_exposure"] == pytest.approx(b.exposure, rel=0.05)
+    nets = [sum(real.targets[dl["decision"]].weights.values()) for dl in real.decision_lines
+            if dl["decision"] in real.targets]  # fmt: skip
+    assert (
+        x["sd_decision"] == pytest.approx(float(np.std(nets, ddof=1)), rel=1e-12) and x["sd_decision"] > 0.1
+    )
+    assert e.to_dict()["exposure"] == json.loads(json.dumps(x))
+
+
+def test_declared_zero_is_cash_without_a_sheet(monkeypatch, world, cat):
+    sh = _timing(world, ew={"exposure": "declared"})
+    real = run_backtest(sh, cat)
+    calls = []
+    orig = evaluate_mod.run_backtest
+    monkeypatch.setattr(evaluate_mod, "run_backtest", lambda *a, **k: calls.append(1) or orig(*a, **k))
+    b = _baseline(evaluate(sh, cat, real), "equal_weight")
+    assert calls == [] and b.sheet_hash is None and not b.reused_prepared and b.registered is None
+    assert b.exposure == 0.0 and b.note == "held at cash: net exposure 0 below cash_below 0.05"
+    eq, _ = evaluate_mod.metrics_cut(real)
+    assert b.metrics["net_exposure"] == 0.0 and b.metrics["sessions"] == len(eq)
+    assert b.metrics["sharpe_naive"] is None and b.metrics["turnover_per_decision"] == 0.0
+    c = np.asarray(eq["cash_return"], dtype=float)
+    assert b.metrics["cagr"] == pytest.approx(float(np.prod(1.0 + c)) ** (252 / len(c)) - 1.0, rel=1e-12)
+    assert b.to_dict()["sheet_hash"] is None and b.to_dict()["exposure"] == 0.0
+
+
+def test_cash_below_is_read(world, cat):
+    sh = _timing(world, ew={"exposure": 0.3, "cash_below": 0.5})
+    b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
+    assert b.sheet_hash is None and b.note == "held at cash: net exposure 0.3 below cash_below 0.5"
+
+
+def test_negative_exposure_is_short_only(s):  # a short-only equal-weight book at net -0.5
+    bs = evaluate_mod.baseline_sheet(s, "equal_weight", -0.5)
+    p = bs.portfolio
+    assert (p.rule, p.long_only, p.gross, p.net, bs.signal.model.params["value"]) == (
+        "score",
+        False,
+        0.5,
+        -0.5,
+        -1.0,
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):
+        evaluate_mod.baseline_sheet(s, "equal_weight", 0.0)  # no book at zero exposure: cash
+
+
+def test_negative_exposure_books_short(world, cat):
+    sh = _timing(world, names=NAMES[:4], ew={"exposure": -0.5})
+    b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
+    assert b.exposure == -0.5 and b.metrics["net_exposure"] == pytest.approx(-0.5, rel=0.05)
+    assert b.metrics["gross_exposure"] == pytest.approx(0.5, rel=0.05)
+
+
+def test_long_only_realises_its_drift(world, cat):  # long-only timing declares 1, realises the share of longs
+    sh = _timing(world, long_only=True)
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.exposure["declared"] == 1.0 and 0.05 < e.exposure["realised_mean"] < 0.9
+
+
+def test_number_exposure_is_used_as_given(world, cat):
+    sh = _timing(world, names=NAMES[:4], ew={"exposure": 1.5})
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert b.exposure == 1.5 == e.exposure["equal_weight"] and e.exposure["source"] == 1.5
+    assert b.metrics["net_exposure"] == pytest.approx(1.5, rel=0.05)
+
+
+def test_realised_exposure_stops_at_the_bankruptcy():
+    from backtest_world import levered_crash_world
+
+    w = levered_crash_world()
+    r = w.run()
+    x = evaluate_mod.exposure_of(r.result_inputs["sheet"], r)
+    eq, _ = evaluate_mod.metrics_cut(r)
+    live = eq["booking"] > 0
+    assert x["realised_mean"] == pytest.approx(float((eq["net_exposure"][live] / eq["booking"][live]).mean()))
+    assert len(eq) == 31
+
+
+def test_coverage_below_one_and_a_singleton_class():
+    """Adversarial: four of ten names have no price for the first 40 % of the year (unscored), and the universe
+    holds a one-name index class beside the stocks."""
+    names = tuple(f"E{i:02d}" for i in range(10))
+    rng = np.random.default_rng([3, 10])
+    w = World(names + ("SPX",), start=DAYS[0], end=DAYS[-1])
+    days = HIST + DAYS
+    late = days[int(0.4 * len(days))]
+    for j, e in enumerate(names):
+        p = 100.0 * np.cumprod(1.0 + rng.normal(0.0004, 0.012, len(days)))
+        for i, d in enumerate(days):
+            if j < 6 or d >= late:
+                w.price(e, d, float(p[i]))
+    for i, d in enumerate(days):
+        w.level("SPX", d, 100.0 * (1.0003**i))
+    sh = _sheet(w, names + ("SPX",), portfolio={"threshold": {"long_above": 0.0, "short_below": 0.0}},
+                evaluation={"baselines": ["equal_weight"], "equal_weight": {"cash_below": 0.0}})  # fmt: skip
+    cat = w.catalog()
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    b = _baseline(e, "equal_weight")
+    assert math.isfinite(e.exposure["realised_mean"]) and math.isfinite(e.exposure["sd_decision"])
+    assert b.exposure == e.exposure["realised_mean"] and b.metrics["sessions"] > 0
 
 
 def test_ledger_check_is_on_the_prefix(world, cat):
@@ -1080,3 +1203,9 @@ def test_time_shift_below_20_finite_offsets_is_the_p_floor():  # min_independent
                details={"min_independent": 10})  # fmt: skip
     d = evaluate_mod._decision(_inference(), "sidak", 0.001, None, evaluate_mod.NullsBlock(leg, None))
     assert d["not_enough_data"] == ["null_draws_below_20"]
+
+
+def test_zero_exposure_is_cash_even_with_cash_below_zero(world, cat):
+    sh = _timing(world, ew={"exposure": "declared", "cash_below": 0.0})
+    b = _baseline(evaluate(sh, cat, run_backtest(sh, cat)), "equal_weight")
+    assert b.sheet_hash is None and b.note == "held at cash: net exposure 0"

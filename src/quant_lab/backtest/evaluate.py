@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import pandas as pd
 
 from quant_lab.backtest.engine import BacktestResult, RunOptions, one_blas_thread, run_backtest
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN
@@ -85,6 +86,7 @@ from quant_lab.backtest.nulls import (
     needs_random_text,
     run_null,
 )
+from quant_lab.backtest.portfolio import has_short_leg
 from quant_lab.backtest.search import (
     LedgerCheck,
     SearchCounts,
@@ -172,19 +174,22 @@ _UNITS = {
 class BaselineResult:
     """A baseline run beside the strategy: its ``name`` (``BASELINES``), its ``metrics``
     (``performance_metrics``), the registered quantity measured on it (``None`` when it cannot be, ``note``
-    says why), its sheet hash and whether it was booked through the real run's ``PreparedRun``."""
+    says why), its sheet hash (``None`` for an equal-weight baseline held at cash: no sheet is built) and whether
+    it was booked through the real run's ``PreparedRun``; ``exposure`` the net exposure the equal-weight baseline
+    is held at (``None`` for the other baselines)."""
 
     name: str
     metrics: dict[str, float | None]
     registered: RegisteredInference | None
-    sheet_hash: str
+    sheet_hash: str | None
     reused_prepared: bool
     note: str | None = None
+    exposure: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe({
             "name": self.name, "metrics": dict(self.metrics), "sheet_hash": self.sheet_hash,
-            "reused_prepared": self.reused_prepared, "note": self.note,
+            "reused_prepared": self.reused_prepared, "note": self.note, "exposure": self.exposure,
             "registered": None if self.registered is None else self.registered.to_dict(),
         })  # fmt: skip
 
@@ -237,15 +242,23 @@ def _encoder_free(sheet: StrategySheet):
     )  # fmt: skip
 
 
-def baseline_sheet(sheet: StrategySheet, which: str) -> StrategySheet:
+def baseline_sheet(sheet: StrategySheet, which: str, exposure: float | None = None) -> StrategySheet:
     """The derived sheet of a baseline that reruns on the real booking: ``equal_weight`` replaces the signal
-    with the ``constant`` model and the portfolio with ``{score: {}, long_only: true, gross: <the sheet's
-    gross>}``; ``encoder_free`` replaces the model's ``measure`` and ``measure_params`` with the declared
-    ones. Universe, instruments, costs, cash, schedule and execution stay, so the booking hash does."""
+    with the ``constant`` model of value ``sign(exposure)`` and the portfolio with ``{score: {}, long_only:
+    exposure > 0, gross: |exposure|, net: exposure}`` (an equal-weight long book for a positive net exposure, a
+    short-only one for a negative); ``encoder_free`` replaces the model's ``measure`` and ``measure_params``
+    with the declared ones. Universe, instruments, costs, cash, schedule and execution stay, so the booking hash
+    does. Refused: ``[bad_option]`` (``equal_weight`` without a non-zero finite ``exposure``: at zero exposure the
+    baseline is cash, ``run_baseline``)."""
     if which == "equal_weight":
+        x = None if exposure is None else float(exposure)
+        if x is None or not math.isfinite(x) or x == 0.0:
+            raise QuantLabError("bad_option", f"the equal-weight sheet needs a non-zero net exposure, got "
+                                f"{exposure!r} (at zero the baseline is held at cash)")  # fmt: skip
+        model = ModelRef(name="constant", version="1", params={"value": 1.0 if x > 0 else -1.0})
         return sheet.model_copy(update={
-            "signal": sheet.signal.model_copy(update={"model": ModelRef(name="constant", version="1", params={})}),
-            "portfolio": PortfolioSpec(score=_Empty(), long_only=True, gross=sheet.portfolio.gross),
+            "signal": sheet.signal.model_copy(update={"model": model}),
+            "portfolio": PortfolioSpec(score=_Empty(), long_only=x > 0, gross=abs(x), net=x),
         })  # fmt: skip
     if which == "encoder_free":
         spec = _encoder_free(sheet)
@@ -275,6 +288,62 @@ def _run_metrics(res: BacktestResult) -> dict[str, float | None]:
         turnover=turnover,
         cash_legs=legs,
     )
+
+
+def declared_exposure(sheet: StrategySheet) -> float:
+    """The constructor's net exposure: ``portfolio.net``, else the gross for a rule without a short leg, else 0
+    (``portfolio.has_short_leg``)."""
+    p = sheet.portfolio
+    if p.net is not None:
+        return float(p.net)
+    return 0.0 if has_short_leg(p) else float(p.gross)
+
+
+def exposure_of(sheet: StrategySheet, real: BacktestResult) -> dict[str, Any]:
+    """The run's net exposure: ``realised_mean`` (the result's ``metrics.net_exposure``: the mean over sessions of
+    the net exposure over the booking equity, sessions at or below zero booking left out, up to the bankruptcy
+    session under ``on_bankrupt: stop``; ``None`` without a live session), ``declared`` (``declared_exposure``),
+    ``sd_decision`` (the standard deviation of the targets' net weights over the decisions with a target, the same
+    decisions; ``None`` below two), ``source`` (``evaluation.equal_weight.exposure``) and ``equal_weight`` (the net
+    exposure the equal-weight baseline is held at, ``equal_weight_exposure``)."""
+    realised = _run_metrics(real)["net_exposure"]
+    _, n = metrics_cut(real)
+    nets = [float(sum(t.weights.values())) for d in real.decisions[:n]
+            if (t := real.targets.get(d.index)) is not None]  # fmt: skip
+    sd = float(np.std(nets, ddof=1)) if len(nets) >= 2 else None
+    declared = declared_exposure(sheet)
+    source = sheet.evaluation.equal_weight.exposure
+    return json_safe({
+        "realised_mean": realised, "declared": declared, "sd_decision": sd, "source": source,
+        "equal_weight": _ew_exposure(source, realised, declared),
+    })  # fmt: skip
+
+
+def _ew_exposure(source, realised: float | None, declared: float) -> float:
+    if source == "realised_mean":
+        return 0.0 if realised is None else float(realised)  # no live session: the baseline is cash
+    if source == "declared":
+        return float(declared)
+    return float(source)
+
+
+def equal_weight_exposure(sheet: StrategySheet, real: BacktestResult) -> float:
+    """The net exposure the equal-weight baseline is held at, by ``evaluation.equal_weight.exposure``: the run's
+    ``realised_mean`` (0 without a live session), the ``declared`` one, or the number given."""
+    return float(exposure_of(sheet, real)["equal_weight"])
+
+
+def cash_metrics(real: BacktestResult) -> dict[str, float | None]:
+    """``performance_metrics`` of a book held at cash on the run's sessions (``metrics_cut``): each session earns
+    the run's cash return, no exposure, no trade, no cash leg."""
+    eq, n = metrics_cut(real)
+    c = np.asarray(eq["cash_return"], dtype=float)
+    initial = float(real.result_inputs["initial_equity"])
+    level = initial * np.cumprod(1.0 + c)
+    frame = pd.DataFrame({"session": list(eq["session"]), "booking": level, "attribution": level,
+                          "attribution_return": c, "cash_return": c, "gross_exposure": 0.0,
+                          "net_exposure": 0.0})  # fmt: skip
+    return performance_metrics(frame, initial_equity=initial, turnover=[0.0] * n, cash_legs={})
 
 
 def _names_benchmark(sheet: StrategySheet) -> bool:
@@ -314,13 +383,17 @@ def run_baseline(
     which: str,
     *,
     benchmark: BacktestResult | None = None,
+    exposure: float | None = None,
 ) -> BaselineResult:
     """The ``which`` baseline (``BASELINES``) of ``real``, a complete run of ``sheet``. ``equal_weight`` and
     ``encoder_free`` run ``baseline_sheet`` through ``real.prepared`` as internal runs (``ledger=False``,
     ``lookahead=False``, ``statistic=False``, nothing written), and measure the sheet's registered quantity on
     it (with the real run's benchmark run). ``benchmark`` is the benchmark run (``real.benchmark``, else
     ``inference.benchmark_run``), measured by its own excess return in the hypothesis' direction [OURS: the
-    benchmark's alpha and active return on itself are zero by construction]. Refused: ``[baseline_missing]``
+    benchmark's alpha and active return on itself are zero by construction]. The ``equal_weight`` baseline is
+    held at ``exposure`` (default ``equal_weight_exposure``); below ``evaluation.equal_weight.cash_below`` in
+    absolute value it is held at cash (``cash_metrics``, no sheet built, no registered quantity, ``note`` says
+    so). Refused: ``[baseline_missing]``
     (``encoder_free`` not declared, ``benchmark`` not named), ``[bad_option]``. ``benchmark`` passes the
     benchmark run already made (``evaluate`` makes it once); without it the run's own, else a new one."""
     _check_real(sheet, real)
@@ -339,7 +412,17 @@ def run_baseline(
         bsheet = bench.result_inputs["sheet"].model_copy(update={"hypothesis": own})
         reg, note = _try_registered(bsheet, bench, None)
         return BaselineResult("benchmark", _run_metrics(bench), reg, bench.sheet_hash, False, note)
-    bs = baseline_sheet(sheet, which)
+    x = None
+    if which == "equal_weight":
+        x = float(exposure) if exposure is not None else equal_weight_exposure(sheet, real)
+        below = float(sheet.evaluation.equal_weight.cash_below)
+        if (
+            not math.isfinite(x) or abs(x) < below or x == 0.0
+        ):  # no book at zero exposure, whatever cash_below
+            why = f" below cash_below {below:g}" if abs(x) < below else ""
+            return BaselineResult("equal_weight", cash_metrics(real), None, None, False,
+                                  f"held at cash: net exposure {x:.4g}{why}", x)  # fmt: skip
+    bs = baseline_sheet(sheet, which, x)
     res = run_backtest(
         bs,
         catalog,
@@ -347,7 +430,7 @@ def run_baseline(
     )
     bench = benchmark if benchmark is not None else _benchmark_of(sheet, catalog, real)
     reg, note = _try_registered(bs, res, bench)
-    return BaselineResult(which, _run_metrics(res), reg, sheet_hash(bs), True, note)
+    return BaselineResult(which, _run_metrics(res), reg, sheet_hash(bs), True, note, x)
 
 
 def _try_registered(sheet, res, bench) -> tuple[RegisteredInference | None, str | None]:
@@ -429,6 +512,7 @@ class Evaluation:
     decision: dict[str, Any]
     disclosures: list[Disclosure] = field(default_factory=list)
     warnings: list[Disclosure] = field(default_factory=list)
+    exposure: dict[str, Any] = field(default_factory=dict)
 
     @property
     def degraded(self) -> bool:
@@ -444,7 +528,7 @@ class Evaluation:
             "registered": self.registered.to_dict(), "risk": self.risk, "search": self.search.to_dict(),
             "baselines": [b.to_dict() for b in self.baselines], "nulls": self.nulls.to_dict(), "mde": self.mde,
             "decision": self.decision, "disclosures": notes(self.disclosures), "warnings": notes(self.warnings),
-            "degraded": self.degraded,
+            "degraded": self.degraded, "exposure": self.exposure,
         })  # fmt: skip
 
 
@@ -840,13 +924,12 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
                                  "evaluation.baselines")  # fmt: skip
             warnings.append(missing)
             disclosures.append(missing)
-    if "equal_weight" in names and sheet.portfolio.gross > 1.0:
-        disclosures.append(Disclosure("equal_weight_levered", f"the equal-weight baseline is held at the sheet's "
-                                      f"gross {sheet.portfolio.gross:g}, long only: levered above 1"))  # fmt: skip
+    exposure = exposure_of(sheet, real)
     baselines = []
     phase("baselines", 0, len(names))
     for i, name in enumerate(names):
-        baselines.append(run_baseline(sheet, catalog, real, name, benchmark=bench))
+        x = exposure["equal_weight"] if name == "equal_weight" else None
+        baselines.append(run_baseline(sheet, catalog, real, name, benchmark=bench, exposure=x))
         phase("baselines", i + 1, len(names))
     # 4. the main null, then the random text
     ns = sheet.evaluation.nulls
@@ -883,4 +966,6 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
     if analytic is not None:
         disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "
                                       "the rule is not attainable"))  # fmt: skip
-    return Evaluation(registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings)
+    return Evaluation(
+        registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings, exposure
+    )
