@@ -210,6 +210,8 @@ class PlainBox(_M):
     n_variants: str | None = None
     mde_text: str | None = None
     confidence: str | None = None
+    costs_text: str | None = None
+    null_text: str | None = None
     what_it_does_not_show: list[str]
 
 
@@ -247,6 +249,8 @@ class StrategyResult(_M):
     plain: PlainBox
     exposure: dict[str, Any] | None = None
     net_leg: dict[str, Any] | None = None
+    comparisons: dict[str, dict[str, Any]] | None = None
+    costs: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -617,7 +621,7 @@ def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
     out: dict[str, Any] = {"hypothesis": None if h is None else h.model_dump(mode="json")}
     if ev is None:
         out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None,
-                   exposure=None, net_leg=None)  # fmt: skip
+                   exposure=None, net_leg=None, comparisons=None, costs=None)  # fmt: skip
         return out
     nl = getattr(ev, "net_leg", None)
     out.update(
@@ -625,8 +629,9 @@ def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
         baselines=[b.to_dict() for b in ev.baselines], nulls=ev.nulls.to_dict(timings=False), mde=ev.mde,
         decision=ev.decision, exposure=getattr(ev, "exposure", None) or None,
         net_leg=None if nl is None else nl.to_dict(),
+        comparisons=getattr(ev, "comparisons", None) or None, costs=getattr(ev, "costs", None) or None,
     )  # fmt: skip
-    return out
+    return out  # never ``null_estimate``: a wall-clock figure, held in memory and printed only
 
 
 def _num(x: float | None) -> str:
@@ -637,7 +642,13 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
     """The plain box's evaluation sentences; every number is a field of the result (``search``, ``mde``,
     ``decision``), written with 4 significant digits."""
     if ev is None:
-        return {"n_variants": None, "mde_text": None, "confidence": None}
+        return {
+            "n_variants": None,
+            "mde_text": None,
+            "confidence": None,
+            "costs_text": None,
+            "null_text": None,
+        }
     s = ev.search
     if s.counts is None:
         n_variants = "variants tried: not counted (the run is not in a search ledger)"
@@ -645,6 +656,8 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         c = s.counts
         since = "" if c.first_entry_at is None else f" since {c.first_entry_at.date().isoformat()}"
         fam = "the whole ledger" if c.family is None else repr(c.family)
+        if c.family is not None and sheet.family is None:  # the family default (family_defaulted)
+            fam += " (the sheet id: no family declared)"
         k = s.trials.merged_identical if s.trials is not None else 0
         merged = f"; {k} identical series merged" if k else ""
         n_variants = (f"{c.ledger_variants} variants tried{since}; {c.family_variants} in family {fam} "
@@ -655,14 +668,16 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         mde_text = f"no minimum detectable effect for {q}: {m.get('reason') or 'not available'}"
     else:
         beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
-        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) on {q} could not "
-                    f"have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
+        a = m.get("annualised")
+        year = "" if a is None else f", about {_num(a)} {m.get('annualised_units') or 'a year'}"
+        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}{year}) on {q} could "
+                    f"not have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
     nl = getattr(ev, "net_leg", None)
     if nl is not None and nl.judged is not None:  # the analytic leg is the net leg: not the plain DSR or p
         trials = "trial" if nl.n_trials == 1 else "trials"
-        first = (f"net leg vs {nl.against.replace('_', ' ')} at {_num(nl.exposure)}x: t {_num(nl.judged.t)}, "
-                 f"Sidak p {_num(nl.corrected_p)} over {nl.n_trials} {trials}")  # fmt: skip
+        first = (f"{_judged_against(nl, sheet)}: t {_num(nl.judged.t)}, Šidák p {_num(nl.corrected_p)} over "
+                 f"{nl.n_trials} {trials}")  # fmt: skip
     elif s.correction == "dsr":
         first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
@@ -670,7 +685,54 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
     else:
         first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
     null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"
-    return {"n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}"}
+    from quant_lab.backtest.costs import costs_text
+
+    bk = d.get("bankrupt")
+    broke = "" if not bk else f"; bankrupt on {bk['session']}"
+    costs = getattr(ev, "costs", None) or {}
+    return {
+        "n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}{broke}",
+        "costs_text": costs_text(costs) if costs else None, "null_text": _null_text(ev, sheet),
+    }  # fmt: skip
+
+
+def _judged_against(nl, sheet) -> str:
+    """What the net leg judged the book against, in words."""
+    x = f"{_num(nl.exposure)}x"
+    if nl.against == "equal_weight":
+        return f"judged against an equal-weight book at {x} exposure"
+    if nl.against == "scaled_benchmark":
+        return f"judged against the benchmark scaled to {x} exposure"
+    if nl.against == "alpha":
+        b = sheet.hypothesis.benchmark if sheet.hypothesis is not None else None
+        return "judged by its alpha" + ("" if b is None else f" on {b.entity}")
+    return f"net leg vs {nl.against.replace('_', ' ')} at {x}"
+
+
+def _leg_text(r) -> str:
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    if r.status != "done":
+        return f"the {r.kind.replace('_', ' ')} null was {r.status.replace('_', ' ')}."
+    if r.compared_on == "gross":
+        on = f"compared on gross returns (before costs); net p {_num(r.p_net)}"
+    else:
+        on = f"compared on the {r.compared_on}"
+    return f"{NULL_PLAIN_TEXT[r.kind]} Null p {_num(r.p)}, {on}."
+
+
+def _null_text(ev, sheet) -> str | None:
+    """The plain words of each null leg that ran (``nulls.NULL_PLAIN_TEXT``) beside its p and what it compared,
+    and, for a threshold other than 0, what the null leg tests against what the analytic leg tests."""
+    legs = [r for r in (ev.nulls.main, ev.nulls.random_text) if r is not None and r.status != "not_run"]
+    if not legs:
+        return None
+    out = " ".join(_leg_text(r) for r in legs)
+    h = sheet.hypothesis
+    if h is not None and float(h.threshold) != 0.0:
+        out += (" The null leg tests that a signal exists (no effect at all under the null); the analytic leg tests "
+                f"the threshold {h.threshold:g}.")  # fmt: skip
+    return out
 
 
 def _evaluation_gaps(ev, sheet) -> list[str]:

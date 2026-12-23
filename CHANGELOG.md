@@ -353,7 +353,7 @@ written against the development tree:
   a direct `run_null` without `exposure_sd` keeps the rule-name trigger.
 - `Evaluation.costs` (`quant_lab.backtest.costs`): the break-even cost in bp of the traded value, the break-even
   multiple of the declared costs and the net excess at 2x and 5x them, from the booked costs (no rerun), disclosed
-  `costs_scaled_first_order`; a non-positive gross mean reads "the strategy loses before costs".
+  `costs_scaled_first_order`; a non-positive gross mean reads "the strategy does not beat cash before costs".
   `validate.COST_TIERS` holds the cost and borrow tiers a costs answer offers.
 - An opt-in run-time estimate of the null legs (`evaluate(null_estimate=True)`, `RunOptions.null_estimate`,
   `backtest run --null-estimate`): one timed draw (`nulls.time_one_draw`) scaled to `validate.PROPOSED_NULL_DRAWS`
@@ -377,6 +377,21 @@ written against the development tree:
   in `draws_detail`; the p scores it `nulls.WORST_VALUE[tail]`.
 - `jobs.PHASES` grows (`baselines`, `nulls`, `random_text`, `time_shift` between `lookahead` and `writing`): a
   client that polls `status.json` must accept the new phases.
+- `validate` asks `family`, `nulls` (the plain words of the main null, 200 draws proposed) and `timing` (a static
+  universe below 10 names) after `model_card`; the `costs` answer writes `validate.COST_TIERS` (cost and borrow),
+  and the question stays open for a book with a short leg until `cash.short_borrow_bp` is declared. New warnings:
+  `time_shift_unreachable`, `time_shift_tight`, `time_shift_parameters_changed`, `search_parameters_changed`,
+  `long_biased_net_leg`, `benchmark_explains_little`. `explain` states the bankruptcy policy, the net leg on the
+  declared exposure, the null's plain words and gross comparison, the time shift's reach with the sheet's numbers,
+  the threshold sentence, the comparisons and the cost sensitivity.
+- The result gains `comparisons` and `costs` (each `net_at` entry with its `direction`); the plain box gains
+  `costs_text` and `null_text`, and its `confidence` names the net leg ("judged against an equal-weight book at
+  <x>x exposure: t <t>, Šidák p <p> over <n> trials") and a bankruptcy ("bankrupt on <date>"); `mde_text` gives the
+  annualised figure. `nulls.*.p` is the compared (gross) p under the same schema id; `compared_on` says so.
+- `backtest run` and `backtest dryrun` take `--degraded-ok` (exit 0, the degraded lines as warnings); a net leg whose
+  reference went bankrupt first prints `[reference_bankrupt]`. The run summary gains `search` (`ledger_variants`,
+  `family`, `family_variants`, `n_eff`) and `costs.break_even_bp`. A non-positive gross mean now reads "the
+  strategy does not beat cash before costs".
 
 ## 0.1.0 (unreleased)
 

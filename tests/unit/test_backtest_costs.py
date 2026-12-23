@@ -48,7 +48,7 @@ def test_no_costs_declared():  # break-even from traded value, no multiple, no n
 def test_loses_before_costs():  # a negative gross mean: reported as computed, worded
     r = cost_sensitivity(np.full(100, -1e-4), np.full(100, 1e-5), np.full(100, 0.1), has_costs=True)
     assert r["break_even_bp"] == pytest.approx(-10.0) and r["loses_before_costs"] is True
-    assert costs_text(r) == "the strategy loses before costs: no cost level breaks even"
+    assert costs_text(r) == "the strategy does not beat cash before costs: no cost level breaks even"
 
 
 def test_no_trading():
@@ -163,3 +163,17 @@ def test_cost_tiers_are_one_patch_of_both():
     from quant_lab.backtest.validate import COST_TIERS
 
     assert [t[:2] for t in COST_TIERS] == [(5.0, 25.0), (10.0, 50.0), (25.0, 150.0), (0.0, 0.0)]
+
+
+def test_net_at_entries_name_their_direction():
+    from quant_lab.backtest.costs import cost_sensitivity
+
+    g = np.linspace(0.001, 0.002, 50)
+    r = cost_sensitivity(g, np.full(50, 1e-4), np.full(50, 0.1), has_costs=True)
+    assert {v["direction"] for v in r["net_at"].values()} == {"greater"}
+
+
+def test_costs_text_with_a_break_even_and_declared_costs():
+    g = np.linspace(0.001, 0.002, 50)
+    r = cost_sensitivity(g, np.full(50, 1e-4), np.full(50, 0.1), has_costs=True)
+    assert costs_text(r).startswith("break-even cost ") and "at twice the declared costs" in costs_text(r)

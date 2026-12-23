@@ -938,3 +938,90 @@ def test_backtest_run_null_estimate_is_opt_in_and_not_written(folder, tmp_path):
     assert "null_estimate" not in (tmp_path / "e" / "result.json").read_text(encoding="utf-8")
     code, stdout, _ = cli(["backtest", "run", sheet, "--out", tmp_path / "f", "--no-lookahead", "--json"])
     assert "null_estimate" not in json.loads(stdout)
+
+
+# --- the result's blocks, the plain box and --degraded-ok ---------------------------------------------------
+
+
+def test_result_json_carries_the_evaluation_blocks(ran):
+    result = json.loads((ran[3] / "result.json").read_text(encoding="utf-8"))
+    for key in ("comparisons", "costs", "exposure", "net_leg"):
+        assert key in result, key
+    assert "null_estimate" not in json.dumps(result)
+    assert set(result["comparisons"]) == {"cash", "equal_weight", "benchmark", "alpha"}
+    assert all(v["direction"] == "greater" for v in result["costs"]["net_at"].values())
+    assert {"target_mean", "realised"} <= set(result["exposure"])
+    assert result["nulls"]["main"]["compared_on"] == "gross" and "p_net" in result["nulls"]["main"]
+    assert result["search"]["corrected_p_leg"] == "registered"
+    assert {"merged_identical", "min_common"} <= set(result["search"]["trials"])
+    assert result["decision"]["analytic_leg"] == "registered" and result["decision"]["degraded_reasons"] == []
+
+
+def test_plain_box_costs_and_null_text(ran):
+    from quant_lab.backtest.costs import costs_text
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    result = json.loads((ran[3] / "result.json").read_text(encoding="utf-8"))
+    plain = result["plain"]
+    assert plain["costs_text"] == costs_text(result["costs"]) and "before costs" in plain["costs_text"]
+    assert NULL_PLAIN_TEXT["relabel"] in plain["null_text"]
+    assert "compared on gross returns (before costs); net p " in plain["null_text"]
+    assert "a year" in plain["mde_text"]
+
+
+def test_summary_prints_both_counts_and_the_break_even(ran):
+    body = json.loads(ran[1])
+    assert set(body["search"]) == {"ledger_variants", "family", "family_variants", "n_eff"}
+    assert body["search"]["family"] == "price-momentum" and body["search"]["family_variants"] >= 1
+    assert isinstance(body["costs"]["break_even_bp"], float)
+
+
+def test_degraded_ok_exits_0_and_warns(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world().write(tmp_path / "crash")
+    out = tmp_path / "run"
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off", "--degraded-ok"])
+    assert code == EXIT_OK, stderr
+    assert "quant-lab: warning [bankrupt] " in stderr and "quant-lab: [bankrupt]" not in stderr
+    assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
+    plain = json.loads((out / "result.json").read_text(encoding="utf-8"))["plain"]
+    assert "bankrupt on 2024-" in plain["confidence"]
+
+
+def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
+    peek = edit_sheet(
+        folder,
+        "peek_ok.yaml",
+        signal={"model": {"name": "cli_peek", "version": "1", "params": {}}},
+        hypothesis={"quantity": "signal_link", "direction": "greater"},
+    )
+    code, _, stderr = cli(
+        ["backtest", "run", peek, "--out", tmp_path / "p", "--ledger", "off", "--degraded-ok"]
+    )
+    assert code == EXIT_ERROR and "[lookahead_failed]" in stderr
+
+
+def test_dryrun_degraded_ok(folder, tmp_path, small_dryrun):
+    short = edit_sheet(
+        folder, "short_ok.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"}
+    )
+    code, stdout, stderr = cli(["backtest", "dryrun", short, "--out", tmp_path / "dry", "--workers", "1",
+                                "--degraded-ok"])  # fmt: skip
+    assert code == EXIT_OK, stderr
+    assert stderr.startswith("quant-lab: warning [degraded_data] ")
+    assert json.loads(stdout)["degraded_reasons"] == ["too_few_observations"]
+
+
+def test_reference_bankrupt_has_its_own_line(capsys):
+    from quant_lab.cli import _report_degraded
+
+    decision = {"degraded_reasons": ["net_leg_reference_bankrupt"], "not_enough_data": []}
+    code = _report_degraded(decision, "the result's decision", net_leg={"reference_bankrupt": "2024-03-01"})
+    err = capsys.readouterr().err
+    assert code == EXIT_DEGRADED
+    assert (
+        err.startswith("quant-lab: [reference_bankrupt] ")
+        and "2024-03-01" in err
+        and "[degraded_data]" not in err
+    )

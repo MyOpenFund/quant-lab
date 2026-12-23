@@ -1207,7 +1207,7 @@ The order is fixed:
    the series `g − m k` with its `mean`, `annual` (× 252), EWC `t` and one-sided `p_one_sided` (`greater`: does the
    book still beat cash), `None` when no class declares a non-zero `cost_bp` (`declared_bp` lists those that do). A
    non-positive gross mean sets `loses_before_costs` and the break-even is reported as computed (at or below 0);
-   `text` (`costs.costs_text`) says "the strategy loses before costs: no cost level breaks even", else "break-even
+   `text` (`costs.costs_text`) says "the strategy does not beat cash before costs: no cost level breaks even", else "break-even
    cost <x> bp of the traded value; at twice the declared costs the mean excess is <y> a year, at five times <z>".
    The scaling is first order (the sizing does not follow the scaled costs) and borrow and financing, cash legs,
    are not scaled: disclosed `costs_scaled_first_order`.
@@ -1328,6 +1328,25 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
   null-inputs leg's null) and one text run per random-text draw.
 
 ## The result and the run directory
+
+The evaluation blocks of `result.json` (absent, `None`, for a run cut before its evaluation): `hypothesis`,
+`registered`, `risk`, `search` (`counts`, `trials` with `merged_identical` and `min_common`, `correction`,
+`corrected_p`, `corrected_p_leg`, `dsr`, `ledger_check`, `by_quantity`), `baselines`, `nulls` (each leg:
+`kind`, `status`, `compared_on`, `observed`, `p` on the compared statistic, `observed_net`, `p_net`, ...), `mde`
+(with `annualised`), `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`, `ruin`, ...), `exposure`
+(`target_mean`, `realised`, ...), `net_leg`, `comparisons` (`cash`, `equal_weight`, `benchmark`, `alpha`) and
+`costs` (`break_even_bp`, `break_even_multiple`, `net_at` with each entry's `direction`, `loses_before_costs`,
+...). `nulls.*.p` is the p of the compared statistic (gross returns for a strategy-return quantity) under the
+same schema id: `compared_on` says which. The null run-time estimate is never written.
+
+The plain box (`plain`): `question`, `answer`, `lookahead`, `n_variants` (the ledger's and the family's counts,
+"(the sheet id: no family declared)" when the family is the default, the identical series merged), `mde_text`
+(with its annualised figure), `confidence` (the leg that judged: the corrected analytic p or the net leg's
+"judged against an equal-weight book at <x>x exposure: t <t>, Šidák p <p> over <n> trials", or "judged against the
+benchmark scaled to <x>x exposure", or "judged by its alpha on <benchmark>"; the null p; "bankrupt on <date>"),
+`costs_text` (`costs.costs_text`), `null_text` (the plain words of each null leg that ran, `nulls.NULL_PLAIN_TEXT`,
+its p and "compared on gross returns (before costs); net p <p>", and the threshold sentence when the threshold is
+not 0) and `what_it_does_not_show`.
 
 Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
 (`quant-lab/backtest-result/v1`) that reports each quantity with its inference and no verdict; its plain box
@@ -1639,7 +1658,7 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
   `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
   for approval before `run`.
-- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N] [--ledger PATH|off]` runs `dry_run_sheet` with the
+- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N] [--ledger PATH|off] [--degraded-ok]` runs `dry_run_sheet` with the
   default criteria into `DIR`, by default `runs/dryrun/<sheet id>/` next to the sheet ([OURS]), `--workers` as
   for `run` (`min(4, os.cpu_count())` by default), `--ledger` as for `run` (the real run's search ledger). It
   prints `dir`, `files`, `sheet` (`id`, `sheet_hash`), `data_fingerprint`, `verdict`, `failing`, `legs` (each
@@ -1649,9 +1668,10 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   status (`journal.jsonl`, `result.json`, ...: a run directory, not a dry run's) is `[bad_out_dir]`, nothing
   removed. A `suspect` verdict exits `1` with `[dryrun_suspect]`
   (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists degraded
-  reasons exits `3` with `[degraded_data]` and `[bankrupt]` as `run` does: the run cannot answer, which is not a
-  success; else `0`.
-- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]` runs the sheet on the catalog it builds
+  reasons exits `3` with `[degraded_data]`, `[reference_bankrupt]` and `[bankrupt]` as `run` does: the run cannot
+  answer, which is not a success; `--degraded-ok` exits `0` there with the same lines as warnings; else `0`.
+- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]
+  [--degraded-ok]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
   folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
@@ -1660,7 +1680,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
-  the hash of the run's completion entry), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
+  the hash of the run's completion entry), `search` (`ledger_variants`, `family`, `family_variants`, `n_eff`,
+  each `None` when the run is not in a ledger), `costs` (`break_even_bp`), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
   look-ahead test (the result discloses `lookahead_not_run`); without it the sheet's
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
   (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
@@ -1705,12 +1726,40 @@ written journal that does not check (`[journal_check_failed]`); or a journal che
 see [the decision rule's components](#evaluation): too few observations, ρ̂ᶜ at or above 1, fewer than 20
 independent shifts or usable draws, and `bankrupt`), exploratory runs included. The run directory is written and
 the summary printed first, then `quant-lab: [degraded_data] the data cannot answer: [...]` goes to stderr for the
-data reasons and `quant-lab: [bankrupt] the capital fell to zero on <date> ...` for a bankruptcy (both when both
-apply).
+data reasons, `quant-lab: [reference_bankrupt] the net leg's reference went bankrupt on <date> ...` for a net leg
+whose reference went bankrupt first (`net_leg_reference_bankrupt`), and `quant-lab: [bankrupt] the capital fell to
+zero on <date> ...` for a bankruptcy (each that applies). With `--degraded-ok` (`run` and `dryrun`) the code is `0`
+and the same lines are printed as warnings (`quant-lab: warning [<code>] ...`): for a client that reads the reasons
+itself. A failed look-ahead test, journal check or suspect dry run still exits `1`.
 "The data cannot answer" is not a success: an exit `0` would let a client, or an LLM driving the command, read
 a run that could never have shown the effect as one that looked and found an answer; the reasons are in the
 result's `decision` and the summary's `not_enough_data` [OURS]. A failed look-ahead test or journal check
 still exits `1`; with a vacuous look-ahead test as well, the code is `3` and both lines are printed.
+
+## For MCP clients
+
+A client that drives the commands for a user (a brainstorm, then a run) reads these.
+
+1. `backtest validate SHEET` and ask the open `questions`, in their order, each writing its `field` (an option's
+   `value` is a patch of dotted paths): `hypothesis` (`hypothesis`), `costs` (`instruments.<class>.cost_bp`, and
+   `cash.short_borrow_bp` for a book with a short leg), `cash` (`cash.rate`), `selected_at`
+   (`universe.static.selected_at`), `delisting_return` (`universe.delisting.delisting_return`), `benchmark`
+   (`<hypothesis or evaluation>.benchmark.entity`), `fill_time` (`schedule.time`,
+   `execution.availability.cutoff_local`), `model_card` (`signal.model`), `family` (`family`), `nulls`
+   (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`). Show the `warnings`, among them
+   `time_shift_unreachable`, `time_shift_tight`, `long_biased_net_leg`, `benchmark_explains_little`,
+   `no_costs` and `nulls_off`.
+2. `backtest explain SHEET --text` for the user's approval.
+3. A first exploratory run without null draws with `--null-estimate`: the summary's `null_estimate` gives the
+   seconds a null of 200 draws (or the time shift's offsets) would take with the workers.
+4. `backtest run SHEET`: show `plain.*`, `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`), `net_leg`,
+   `comparisons`, `costs`, `exposure`, `nulls.*.compared_on` and `p_net`, and the summary's `search`. A
+   `timing_not_tested` disclosure is the cue to ask the `timing` question after the run.
+
+Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
+an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
+`[reference_bankrupt]` or `[bankrupt]` on stderr). `--degraded-ok` on `run` and `dryrun` turns `3` into `0` and
+prints the same lines as warnings; it never hides a `1`.
 
 ## Examples
 

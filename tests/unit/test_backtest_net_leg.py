@@ -336,7 +336,11 @@ def test_the_result_shows_the_net_leg_not_the_plain_dsr():
     assert e.search.to_dict()["corrected_p_leg"] == "registered"
     r = real.result
     assert r.net_leg["against"] == "equal_weight" and r.exposure["target_mean"] == 2.0
-    assert r.plain.confidence.startswith("net leg vs equal weight at 2x: t 0, Sidak p 1 over 1 trial")
+    assert r.plain.confidence.startswith(
+        "judged against an equal-weight book at 2x exposure: t 0, Šidák p 1 over 1 trial"
+    )
+    assert r.comparisons["equal_weight"]["exposure"] == 2.0 and set(r.comparisons) >= {"cash", "equal_weight"}
+    assert r.costs is not None and "break_even_bp" in r.costs
     assert "DSR" not in r.plain.confidence and "PSR" not in r.plain.confidence
 
 
