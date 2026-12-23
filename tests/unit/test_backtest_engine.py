@@ -657,3 +657,55 @@ def test_ruin_flag_alone():
     assert r.ruin is not None and r.bankruptcy is None and r.ruin.row == 30 and r.ruin.level == 0.9
     assert r.ruin.drawdown < -0.9 and "ruin_level_reached" in codes(r.disclosures)
     assert levered_crash_world(gross=1.0, crash=-0.95).run().ruin is None  # off by default
+
+
+def test_members_never_priced_are_disclosed():
+    """C is a member at every decision and never prints: the run says so with its count and share."""
+    w = flat_world()
+    for e in ("A", "B", "C"):
+        w.member(e, date(2024, 1, 2), 1.0, known=close_at(date(2023, 12, 29)))
+    s = constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}})
+    res = run_backtest(s, w.catalog())
+    d = {x.code: x for x in res.disclosures}["never_priced"]
+    n = len(res.decision_lines)
+    assert d.count == n == res.counters["never_priced"]
+    assert "1 name(s)" in d.message and "33.3 %" in d.message and "C" in d.message
+
+
+def test_no_never_priced_disclosure_when_every_member_prints():
+    w = flat_world()
+    for e in ("A", "B"):
+        w.member(e, date(2024, 1, 2), 1.0, known=close_at(date(2023, 12, 29)))
+    res = run_backtest(
+        constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}}), w.catalog()
+    )
+    assert "never_priced" not in {x.code for x in res.disclosures}
+
+
+def test_never_priced_counts_a_late_print_but_does_not_name_it():
+    w = flat_world()
+    for d in DAYS[30:]:
+        w.price("C", d, 100.0)
+    for e in ("A", "B", "C"):
+        w.member(e, date(2024, 1, 2), 1.0, known=close_at(date(2023, 12, 29)))
+    res = run_backtest(
+        constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}}), w.catalog()
+    )
+    d = {x.code: x for x in res.disclosures}["never_priced"]
+    assert 0 < d.count < len(res.decision_lines) and "0 name(s) never priced over the run" in d.message
+    assert "(" not in d.message.split("over the run")[-1]
+
+
+def test_never_priced_lists_the_first_names_only():
+    from quant_lab.backtest.engine import NEVER_PRICED_SHOWN
+
+    w = flat_world()
+    ghosts = [f"Z{i}" for i in range(NEVER_PRICED_SHOWN + 2)]
+    for e in ("A", "B", *ghosts):
+        w.member(e, date(2024, 1, 2), 1.0, known=close_at(date(2023, 12, 29)))
+    res = run_backtest(
+        constant_sheet(w, universe={"members": {"source": "mkt", "series_id": "members"}}), w.catalog()
+    )
+    msg = {x.code: x for x in res.disclosures}["never_priced"].message
+    assert f"{len(ghosts)} name(s) never priced" in msg and ", ...)" in msg
+    assert all(g in msg for g in ghosts[:NEVER_PRICED_SHOWN]) and ghosts[-1] not in msg

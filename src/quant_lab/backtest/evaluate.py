@@ -96,7 +96,7 @@ from quant_lab.backtest.nulls import (
     needs_random_text,
     run_null,
 )
-from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.portfolio import effective_net
 from quant_lab.backtest.search import (
     LedgerCheck,
     SearchCounts,
@@ -343,12 +343,10 @@ def _run_metrics(res: BacktestResult, until=None) -> dict[str, float | None]:
 
 
 def declared_exposure(sheet: StrategySheet) -> float:
-    """The constructor's net exposure: ``portfolio.net``, else the gross for a rule without a short leg, else 0
-    (``portfolio.has_short_leg``)."""
-    p = sheet.portfolio
-    if p.net is not None:
-        return float(p.net)
-    return 0.0 if has_short_leg(p) else float(p.gross)
+    """The constructor's net exposure with both legs filled (``portfolio.effective_net``: ``portfolio.net``, else 0
+    with a short leg or the gross without; a leg the rule cannot hold leaves its share in cash, so a short-only book
+    declares ``-gross / 2`` by default). The one source ``validate`` and ``explain`` read too."""
+    return effective_net(sheet.portfolio)
 
 
 def _exposure_cut(real: BacktestResult) -> tuple[pd.DataFrame, int]:
@@ -1334,7 +1332,9 @@ _NULL_P_FLOOR = "null_p_floor_above_level"
 def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
     if r.status == "not_enough_data":
         if math.isnan(r.observed):  # the run's own t is missing: the registered reason says why
-            return ["zero_variance" if registered.reason == "zero_variance" else "too_few_observations"]
+            if registered.reason in ("zero_variance", "series_hole"):
+                return [registered.reason]
+            return ["too_few_observations"]
         if r.kind == "time_shift":  # short of the leg's own min_independent (evaluation.nulls.time_shift)
             need = int(r.details.get("min_independent", NULL_DRAWS_MIN_P))
             if r.n_independent is None or r.n_independent < need or r.draws < need:

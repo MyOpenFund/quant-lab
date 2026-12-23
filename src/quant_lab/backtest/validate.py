@@ -2,7 +2,9 @@
 
 - **Errors** are what stops a run: every sheet problem (later-version features, schema, cross checks) in one
   list, the signal model that cannot be built (``unknown_model``, ``model_version_mismatch``,
-  ``bad_model_params``), a text source the model names but the sheet does not declare, and, with a catalog,
+  ``bad_model_params``), a text source the model names but the sheet does not declare, what the run builds first
+  (the calendar, the decision schedule, the executor: ``BUILD_PATHS``), and, with a catalog, the run's input
+  checks, its universe rule and the
   series and entities the sheet names but the data lacks (``unknown_series``, ``unknown_entity``). With
   ``confirmatory`` it adds what a confirmatory run will require: a hypothesis, a cash rate for
   ``excess_return`` and ``alpha``, ``MIN_CONFIRMATORY_NULL_DRAWS`` null draws, the required baselines, the
@@ -10,8 +12,12 @@
   built or read are ``catalog_not_checked`` errors; without a catalog or a base directory it stays a warning).
 - **Warnings** are choices a run accepts and discloses: no costs, nulls off, a missing baseline, the
   look-ahead test off, a delisting return in the position's favour, random-text draws on a model that reads no
-  text (neither documents nor vectors, ``nulls.RANDOM_TEXT_INPUTS``), a universe where nobody leaves over more than ``UNIVERSE_TURNOVER_MIN_YEARS`` years, and a catalog that
-  was not checked.
+  text (neither documents nor vectors, ``nulls.RANDOM_TEXT_INPUTS``), a universe where nobody leaves over more than ``UNIVERSE_TURNOVER_MIN_YEARS`` years, a catalog that
+  was not checked, a time shift that is the main null and cannot run or runs only if the first decision is scored
+  (``time_shift_unreachable``, ``time_shift_tight``: ``nulls.time_shift_plan(nominal=True)``, no calendar read),
+  time-shift or search parameters changed from their defaults, a declared net exposure beyond the net leg's
+  threshold (``net_leg_will_judge``) and a market-neutral book tested against a benchmark
+  (``benchmark_explains_little``, the pre-run proxy of the measured low beta).
 - **Questions** are the decisions the sheet leaves to a default and that change the result. Each names its
   sheet ``field``, why it matters, its options and the default that applies. Every option's ``value`` and the
   ``default`` are patches: a mapping of dotted sheet paths to the value to write there (a string in angle
@@ -23,6 +29,7 @@ Errors and warnings are sorted by (path, code, message); questions keep the orde
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -31,12 +38,23 @@ from typing import Any
 
 import pandas as pd
 
+from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN, declared_net, fmt_number, main_null
 from quant_lab.backtest.models import build_model
-from quant_lab.backtest.nulls import RANDOM_TEXT_INPUTS
+from quant_lab.backtest.nulls import (
+    NULL_PLAIN_TEXT,
+    RANDOM_TEXT_INPUTS,
+    RELABEL_MIN_SCORED,
+    null_compared_text,
+    time_shift_plan,
+)
+from quant_lab.backtest.portfolio import has_short_leg
 from quant_lab.backtest.sheet import (
+    FAMILY_WHOLE_LEDGER,
+    SearchSpec,
     SheetError,
     SheetProblem,
     StrategySheet,
+    TimeShiftSpec,
     build_sheet_catalog,
     collect_sheet,
     load_sheet_raw,
@@ -69,7 +87,7 @@ COST_TIERS = (
     (5.0, 25.0, "liquid large caps"),
     (10.0, 50.0, "mid caps"),
     (25.0, 150.0, "small caps or names hard to borrow"),
-    (0.0, 0.0, "frictionless on purpose (warned)"),
+    (0.0, 0.0, "frictionless on purpose"),
 )
 """The cost tiers a ``costs`` answer offers [OURS]: ``(cost_bp, short_borrow_bp, what)``, the one-way trading cost
 in basis points of the traded value and the annual borrow fee of a short leg, each tier one patch of both."""
@@ -161,7 +179,7 @@ QUESTIONS: dict[str, dict[str, Any]] = {
                 {"hypothesis": {"quantity": "excess_return", "direction": "greater", "threshold": 0.0}},
                 (
                     "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio "
-                    "(needs cash.rate)"
+                    "or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
                 ),
             ),
             (
@@ -206,20 +224,12 @@ QUESTIONS: dict[str, dict[str, Any]] = {
         "default_consequence": "no hypothesis: an exploratory run with no registered test",
     },
     "costs": {
-        "field": "{first_cost}",
-        "question": "What does a trade cost, one way, in basis points of the traded value ({classes})?",
-        "why": (
-            "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is "
-            "free, which flatters a strategy that trades often."
-        ),
-        "options": [
-            ("5", "about the cost of liquid large-cap equities"),
-            ("10", "a mid-cap or a broader market"),
-            ("25", "small caps or less liquid names"),
-            ("0", "frictionless on purpose: results stay gross of costs and the no_costs warning stays"),
-        ],
-        "default": None,  # cost_bp null on every class
-        "default_consequence": "no cost booked: returns gross of costs (disclosed no_costs)",
+        "field": "{first_path}",
+        "question": "{costs_question}",
+        "why": "{costs_why}",
+        "options": [],  # one patch per COST_TIERS row, built when asked
+        "default": {},  # the undeclared fields at their defaults, built when asked
+        "default_consequence": "{costs_default}",
     },
     "cash": {
         "field": "cash.rate",
@@ -346,6 +356,53 @@ QUESTIONS: dict[str, dict[str, Any]] = {
         "default": {},
         "default_consequence": "no card: the training cutoff is unknown and the result has no card split",
     },
+    "family": {
+        "field": "family",
+        "question": "Which family of variants does this sheet belong to?",
+        "why": (
+            "The multiple-testing correction counts the variants tried in the sheet's family: every variant of "
+            "the idea must carry the same family, or the correction counts too few. The whole search ledger's "
+            "count is printed beside the family's either way."
+        ),
+        "options": [
+            (
+                {"family": "{id}"},
+                "count only the variants of this idea; keep this name across every variant of it",
+            ),
+            (
+                {"family": "<a project name>"},
+                "count the variants of a project: every sheet that declares the same name",
+            ),
+            (
+                {"family": "{whole_ledger}"},
+                "the whole ledger: every variant counts, unrelated ones included",
+            ),
+        ],
+        "default": {"family": "{default_family}"},
+        "default_consequence": "{default_family_consequence}",
+    },
+    "nulls": {
+        "field": "evaluation.nulls.draws",
+        "question": "Should the run test its result against a null (random draws), and with how many draws?",
+        "why": "",  # the plain words of the main null, filled when asked
+        "options": [],  # built from the main null when asked
+        "default": {"evaluation.nulls.draws": None},
+        "default_consequence": "no null runs: the null leg is not_run (disclosed nulls_off), and the decision "
+        "rule's null p stays missing",
+    },
+    "timing": {
+        "field": "evaluation.nulls.kind",
+        "question": "With {names}, which null should test the scores: their timing or their cross-section?",
+        "why": (
+            "With few names the relabelling has few reassignments and cannot test when the book is in the market; "
+            "the time shift tests timing and selection together but needs a long history. auto takes the time "
+            "shift below {relabel_min} names. A book whose realised net exposure varies is flagged after the run "
+            "(timing_not_tested) when the relabelling runs."
+        ),
+        "options": [],  # built from the sheet's reach when asked
+        "default": {"evaluation.nulls.kind": "auto"},
+        "default_consequence": "{auto_consequence}",
+    },
 }
 
 
@@ -359,17 +416,17 @@ def _fill(obj: Any, values: Mapping[str, str]) -> Any:
     return obj
 
 
-def _question(qid: str, values: Mapping[str, Any], options=None, default=None) -> Question:
+def _question(qid: str, values: Mapping[str, Any], options=None, default=None, why=None) -> Question:
     t = QUESTIONS[qid]
     opts = options if options is not None else [Option(_fill(v, values), c) for v, c in t["options"]]
     return Question(
         id=qid,
         field=_fill(t["field"], values),
         question=_fill(t["question"], values),
-        why=t["why"],
+        why=_fill(t["why"], values) if why is None else why,
         options=tuple(opts),
         default=_fill(t["default"], values) if default is None else default,
-        default_consequence=t["default_consequence"],
+        default_consequence=_fill(t["default_consequence"], values),
     )
 
 
@@ -580,6 +637,72 @@ def _confirmatory_errors(s: StrategySheet, reads_text: bool | None) -> list[Shee
             )
         )
     return out
+
+
+# --- what the run builds first --------------------------------------------------------------------------------
+
+BUILD_PATHS = {
+    "unknown_calendar": "schedule.calendar",
+    "decision_after_as_of": "period.as_of",
+    "no_decisions": "period",
+    "unknown_executor": "execution.executor",
+}
+"""Where a refusal of the run's first steps lands (``schedule``, else, for a refusal of the input checks or the
+universe rule on the catalog, ``instruments`` and ``universe``)."""
+
+
+def _build_errors(s: StrategySheet) -> list[SheetProblem]:
+    """What ``run_backtest`` builds before its first decision without data: the calendar, the decision schedule
+    and the executor; each refusal is an error at its sheet path (``BUILD_PATHS``)."""
+    from quant_lab.backtest.execution import get_executor
+    from quant_lab.backtest.instruments import InstrumentBook
+    from quant_lab.backtest.schedule import decision_schedule
+    from quant_lab.pit.availability import AvailabilityRule
+
+    out = []
+
+    def check(fn, default_path: str) -> bool:
+        try:
+            fn()
+        except QuantLabError as e:
+            out.append(_p(BUILD_PATHS.get(e.code, default_path), e.code, e.message))
+            return False
+        return True
+
+    if not check(lambda: TradingCalendar(s.schedule.calendar), "schedule.calendar"):
+        return out  # the schedule and the executor need the calendar
+    check(lambda: decision_schedule(s), "schedule")
+    av = s.execution.availability
+    hh, mm = (int(x) for x in av.cutoff_local.split(":"))
+    check(
+        lambda: get_executor(
+            s.execution.executor,
+            AvailabilityRule(s.schedule.calendar, time(hh, mm), av.lag_sessions),
+            InstrumentBook.from_sheet(s),
+        ),
+        "execution.executor",
+    )
+    return out
+
+
+def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
+    """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.check_inputs``,
+    ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or ``universe``."""
+    from quant_lab.backtest.instruments import InstrumentBook
+    from quant_lab.backtest.universe import UniverseRule
+    from quant_lab.pit.view import PointInTimeView
+
+    root = PointInTimeView(catalog, s.period.as_of)
+    book = InstrumentBook.from_sheet(s)
+    try:
+        book.check_inputs(root)
+    except QuantLabError as e:
+        return [_p("instruments", e.code, e.message)]
+    try:
+        UniverseRule.from_sheet(s, book, root)
+    except QuantLabError as e:
+        return [_p("universe", e.code, e.message)]
+    return []
 
 
 # --- catalog checks -----------------------------------------------------------------------------------------
@@ -826,17 +949,9 @@ def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Que
     first_class = next(iter(s.instruments))
     if not _declared(s, "hypothesis"):
         out.append(_question("hypothesis", {"instrument": first_class}))
-    if not any("cost_bp" in c.model_fields_set for c in s.instruments.values()):
-        paths = [f"instruments.{n}.cost_bp" for n in s.instruments]
-        t = QUESTIONS["costs"]
-        out.append(
-            _question(
-                "costs",
-                {"first_cost": paths[0], "classes": ", ".join(s.instruments)},
-                options=[Option(dict.fromkeys(paths, float(v)), c) for v, c in t["options"]],
-                default=dict.fromkeys(paths),
-            )
-        )
+    costs = _costs_question(s)
+    if costs is not None:
+        out.append(costs)
     if not _declared(s, "cash", "rate"):
         out.append(_question("cash", {"source": next(iter(s.sources))}))
     if s.universe.static is not None and not _declared(s.universe.static, "selected_at"):
@@ -852,6 +967,327 @@ def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Que
         out.append(_question("fill_time", {}))
     if info is not None and info.card is None:
         out.append(_question("model_card", {"model": s.signal.model.name}))
+    if not _declared(s, "family"):
+        out.append(_family_question(s))
+    plan = _shift_plan(s, info)
+    if not _declared(s.evaluation, "nulls", "draws"):
+        out.append(_nulls_question(s, info, plan))
+    if _few_names(s) and not _declared(s.evaluation, "nulls", "kind"):
+        timing = _timing_question(s, plan)
+        if timing is not None:
+            out.append(timing)
+    return out
+
+
+def _costs_question(s: StrategySheet) -> Question | None:
+    """Open while no class declares ``cost_bp``, or, for a book with a short leg, while ``cash.short_borrow_bp``
+    is undeclared; each option is one ``COST_TIERS`` row written to the undeclared fields only."""
+    cost_open = not any("cost_bp" in c.model_fields_set for c in s.instruments.values())
+    borrow_open = has_short_leg(s.portfolio) and not _declared(s, "cash", "short_borrow_bp")
+    if not (cost_open or borrow_open):
+        return None
+    cost_paths = [f"instruments.{n}.cost_bp" for n in s.instruments] if cost_open else []
+    asks = []
+    if cost_open:
+        asks.append(
+            f"what does a trade cost, one way, in basis points of the traded value ({', '.join(s.instruments)})"
+        )
+    if borrow_open:
+        asks.append("what does borrowing a short position cost, in basis points a year of its value")
+    why = []
+    if cost_open:
+        why.append(
+            "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is "
+            "free, which flatters a strategy that trades often."
+        )
+    if borrow_open:
+        why.append(
+            "The book holds a short leg and cash.short_borrow_bp is not declared: shorts pay the default "
+            f"{fmt_number(s.cash.short_borrow_bp)} bp a year, cheap for small or hard-to-borrow names."
+        )
+    options = []
+    for cost, borrow, what in COST_TIERS:
+        value: dict[str, Any] = dict.fromkeys(cost_paths, cost)
+        said = [f"{fmt_number(cost)} bp a trade"] if cost_open else []
+        if borrow_open:
+            value["cash.short_borrow_bp"] = borrow
+            said.append(f"{fmt_number(borrow)} bp a year to borrow")
+        tail = []
+        if cost == 0 and cost_open:
+            tail.append("results stay gross of costs and the no_costs warning stays")
+        if borrow == 0 and borrow_open:
+            tail.append("borrowing is free (not warned)")
+        tail = (": " + "; ".join(tail)) if tail else ""
+        options.append(Option(value, f"{' and '.join(said)}: {what}{tail}"))
+    default: dict[str, Any] = dict.fromkeys(cost_paths)
+    said = ["no trading cost booked: returns gross of costs (disclosed no_costs)"] if cost_open else []
+    if borrow_open:
+        default["cash.short_borrow_bp"] = s.cash.short_borrow_bp
+        said.append(f"shorts pay {fmt_number(s.cash.short_borrow_bp)} bp a year to borrow")
+    question = "; and ".join(asks)
+    return _question(
+        "costs",
+        {
+            "first_path": (cost_paths or ["cash.short_borrow_bp"])[0],
+            "costs_question": question[0].upper() + question[1:] + "?",
+            "costs_why": " ".join(why),
+            "costs_default": "; ".join(said),
+        },
+        options=options,
+        default=default,
+    )
+
+
+def _family_question(s: StrategySheet) -> Question:
+    from quant_lab.backtest.search import effective_family
+
+    whole = effective_family(s) is None
+    consequence = (
+        "the whole ledger: every variant counts, unrelated ones included (disclosed family_defaulted)"
+        if whole
+        else f"the family is the sheet id {s.id}: only the variants with this id count, the whole ledger's count "
+        "is printed beside it (disclosed family_defaulted); a renamed id is a new family"
+    )
+    return _question(
+        "family",
+        {
+            "id": s.id,
+            "whole_ledger": FAMILY_WHOLE_LEDGER,
+            "default_family": FAMILY_WHOLE_LEDGER if whole else s.id,
+            "default_family_consequence": consequence,
+        },
+    )
+
+
+def _few_names(s: StrategySheet) -> bool:
+    """One entity or a static universe below ``RELABEL_MEDIAN_MIN`` names: the pre-run case where the timing of
+    the scores can go untested (the rule name is not a condition)."""
+    return s.universe.static is not None and len(s.universe.static.entities) < RELABEL_MEDIAN_MIN
+
+
+def _shift_plan(s: StrategySheet, info):
+    """The time shift's nominal plan (no calendar read), ``None`` when the model or the schedule cannot be read."""
+    if info is None:
+        return None
+    try:
+        return time_shift_plan(s, nominal=True, info=info)
+    except QuantLabError:
+        return None
+
+
+def _years(x: float) -> str:
+    return f"{x:.1f} years"
+
+
+def _shift_reach(plan) -> str:
+    return (
+        f"the time shift needs {_years(plan.years_needed)} of decisions for {plan.min_independent} independent "
+        f"shifts (a gap of {plan.g_decisions} decisions); the period gives {_years(plan.years_available)}"
+    )
+
+
+SHIFT_REMEDIES = (
+    "a longer period, a model with a shorter look-back, or a lower evaluation.nulls.time_shift.min_independent "
+    "(disclosed time_shift_parameters_changed)"
+)
+
+
+NULLS_TIME_SHIFT_QUESTION = (
+    "Should the run test its result against the time-shift null? Setting draws switches it on: it enumerates its "
+    "offsets, whatever the number."
+)
+
+
+def _nulls_question(s: StrategySheet, info, plan) -> Question:
+    main = main_null(s)
+    why = NULL_PLAIN_TEXT[main]
+    reads_text = info is not None and any(i in RANDOM_TEXT_INPUTS for i in info.inputs)
+    if reads_text and s.evaluation.nulls.random_text != "off":
+        why += " " + NULL_PLAIN_TEXT["random_text"]
+    why += " " + null_compared_text(s.hypothesis.quantity if s.hypothesis is not None else None)
+    why += (
+        " Cost: about one replay of the run per draw (per offset for the time shift). A first run without draws, with --null-estimate, times one "
+        "draw and reports the measured time."
+    )
+    if main == "time_shift":
+        used = f" ({plan.offsets_used} here)" if plan is not None and plan.reachable else ""
+        on = (
+            f"switch the null on: the time shift enumerates its allowed offsets{used}, at most "
+            f"evaluation.nulls.time_shift.max_offsets, whatever the number"
+        )
+        if plan is not None and not plan.reachable:
+            on += (
+                f"; here the main null cannot run (time_shift_unreachable: {_shift_reach(plan)}): use "
+                f"{SHIFT_REMEDIES}, or {_relabel_patch(s)}"
+            )
+    else:
+        on = f"{PROPOSED_NULL_DRAWS} random draws, the confirmatory minimum"
+    if reads_text and s.evaluation.nulls.random_text != "off":
+        on += f"; the random-text leg draws {s.evaluation.nulls.random_text_draws or PROPOSED_NULL_DRAWS}"
+    options = [
+        Option({"evaluation.nulls.draws": PROPOSED_NULL_DRAWS}, on),
+        Option(
+            {"evaluation.nulls.draws": None},
+            "no null: the null leg is not_run and the decision rule's null p stays missing; refused by a "
+            "confirmatory run",
+        ),
+    ]
+    q = _question("nulls", {}, options=options, why=why)
+    if main == "time_shift":  # no draws to choose: the number only switches the time shift on
+        q = dataclasses.replace(q, question=NULLS_TIME_SHIFT_QUESTION)
+    return q
+
+
+def _timing_question(s: StrategySheet, plan) -> Question | None:
+    """The timing question, ``None`` when no real choice (time shift, relabelling) remains (``time_shift_unreachable``
+    names the remedies) or when the only one is a reachable time shift, which ``auto`` takes anyway. A lone
+    relabelling is asked: ``auto`` would take the unreachable time shift."""
+    n = len(s.universe.static.entities)
+    options = []
+    if plan is not None and plan.reachable:
+        tight = (
+            f"; tight: the data must hold {plan.lookback_sessions} sessions before the period start"
+            if plan.tight
+            else ""
+        )
+        options.append(
+            Option(
+                {"evaluation.nulls.kind": "time_shift"},
+                f"the time shift: tests the timing and the selection of the scores ({plan.n_independent} "
+                f"independent shifts, {plan.min_independent} needed{tight})",
+            )
+        )
+    if n >= RELABEL_MIN_SCORED:
+        options.append(
+            Option(
+                {"evaluation.nulls.kind": "relabel"},
+                f"the relabelling: tests only which of the {n} names get which scores, not when the book is in "
+                "the market (timing_not_tested when its exposure varies)",
+            )
+        )
+    if plan is not None and not plan.reachable:
+        auto = f"the time shift, which cannot run here (time_shift_unreachable: {_shift_reach(plan)})"
+    else:
+        auto = f"the time shift (below {RELABEL_MEDIAN_MIN} names)"
+    if not options or (len(options) == 1 and options[0].value["evaluation.nulls.kind"] == "time_shift"):
+        return None
+    options.append(Option({"evaluation.nulls.kind": "auto"}, f"auto: {auto}"))
+    return _question(
+        "timing",
+        {
+            "names": "one name" if n == 1 else f"{n} names",
+            "relabel_min": str(RELABEL_MEDIAN_MIN),
+            "auto_consequence": f"auto: {auto}",
+        },
+        options=options,
+    )
+
+
+RELABEL_PATCH = (
+    "set evaluation.nulls.kind: relabel (it runs from two names and tests which names get which scores, not their "
+    "timing)"
+)
+
+
+def _relabel_patch(s: StrategySheet) -> str:
+    """The relabelling remedy of an unreachable time shift: the patch when the universe can be relabelled (a
+    members universe, or a static one of at least ``RELABEL_MIN_SCORED`` names), else a universe of more names."""
+    st = s.universe.static
+    if st is None or len(st.entities) >= RELABEL_MIN_SCORED:
+        return RELABEL_PATCH
+    return f"relabel a universe of at least {RELABEL_MEDIAN_MIN} names"
+
+
+def _null_warnings(s: StrategySheet, plan) -> list[SheetProblem]:
+    """The time shift's reach when it is the main null (before a run, nominal sessions per decision) and the
+    null and search parameters at a non-default value."""
+    out = []
+    if plan is not None and main_null(s) == "time_shift":
+        if not plan.reachable:
+            out.append(
+                _p(
+                    "evaluation.nulls.time_shift",
+                    "time_shift_unreachable",
+                    f"{_shift_reach(plan)}: the main null cannot run (not_enough_data)",
+                    f"use {SHIFT_REMEDIES}, or {_relabel_patch(s)}",
+                )
+            )
+        elif plan.tight:
+            out.append(
+                _p(
+                    "evaluation.nulls.time_shift",
+                    "time_shift_tight",
+                    f"{_shift_reach(plan)}: reachable only if the first decision is scored, which needs "
+                    f"{plan.lookback_sessions} sessions of data before the period start",
+                    f"hold the look-back before period.start, or use {SHIFT_REMEDIES}",
+                )
+            )
+    for path, have, default, code in (
+        (
+            "evaluation.nulls.time_shift",
+            s.evaluation.nulls.time_shift,
+            TimeShiftSpec(),
+            "time_shift_parameters_changed",
+        ),
+        ("evaluation.search", s.evaluation.search, SearchSpec(), "search_parameters_changed"),
+    ):
+        changed = [
+            f"{k} {getattr(have, k)} (default {getattr(default, k)})"
+            for k in type(have).model_fields
+            if getattr(have, k) != getattr(default, k)
+        ]
+        if changed:
+            out.append(_p(path, code, "non-default parameters, disclosed by the run: " + ", ".join(changed)))
+    return out
+
+
+def _exposure_warnings(s: StrategySheet) -> list[SheetProblem]:
+    """The declared net exposure against the registered quantity's reference (the net leg's rule, before a run:
+    the run judges the mean target net exposure, which can differ) and the low-beta proxy of a market-neutral
+    book tested against a benchmark."""
+    from quant_lab.backtest.evaluate import REFERENCE_EXPOSURE
+
+    h = s.hypothesis
+    if h is None:
+        return []
+    nl = s.evaluation.net_leg
+    net = declared_net(s)
+    threshold = float(nl.exposure_threshold)
+    out = []
+    ref = REFERENCE_EXPOSURE.get(h.quantity)
+    if ref is not None and abs(net - ref) > threshold:
+        if nl.against == "cash":
+            what = (
+                "nothing else (against: cash): the plain leg then measures the exposure's beta with any edge"
+            )
+        elif nl.against == "alpha":
+            what = "the Dimson alpha on the benchmark"
+        elif h.quantity == "active_return":
+            what = "the benchmark scaled to the book's net exposure"
+        else:
+            what = "an equal-weight book of the universe held at the book's net exposure"
+        out.append(
+            _p(
+                "evaluation.net_leg",
+                "net_leg_will_judge",
+                f"the declared net exposure {fmt_number(net)} is {fmt_number(abs(net - ref))} from the reference "
+                f"exposure {fmt_number(ref)} of {h.quantity}, beyond evaluation.net_leg.exposure_threshold "
+                f"{fmt_number(threshold)}: the net leg will judge the book against {what} (the run measures the "
+                f"gap on the {'mean target' if nl.match == 'target_mean' else 'realised'} net exposure)",
+                "nothing to fix: the rule applies; set evaluation.net_leg.against to choose the reference",
+            )
+        )
+    if h.quantity in ("alpha", "active_return") and abs(net) <= threshold:
+        out.append(
+            _p(
+                "hypothesis.benchmark",
+                "benchmark_explains_little",
+                f"the declared net exposure {fmt_number(net)} is within {fmt_number(threshold)} of 0 (a "
+                f"market-neutral book): the benchmark likely explains little of its returns, so {h.quantity} "
+                "says little more than the excess return; the run discloses the measured beta",
+                "test excess_return instead, or keep the benchmark knowingly",
+            )
+        )
     return out
 
 
@@ -905,8 +1341,17 @@ def validate_sheet(
     reads_text = None if info is None else any(i in RANDOM_TEXT_INPUTS for i in info.inputs)
     errors += _text_source_checks(sheet)
     warnings += _sheet_warnings(sheet, reads_text, confirmatory)
+    warnings += _null_warnings(sheet, _shift_plan(sheet, info))
+    warnings += _exposure_warnings(sheet)
     if confirmatory:
         errors += _confirmatory_errors(sheet, reads_text)
+    built = _build_errors(sheet)
+    errors += built
+    if any(p.code == "unknown_calendar" for p in built):  # the data checks and questions read the calendar
+        warnings.append(
+            _p("sources", "catalog_not_checked", "the calendar is unknown: the data was not checked")
+        )
+        return _done(errors, warnings, [], False, confirmatory)
 
     checked = False
     benchmark_q = None
@@ -937,6 +1382,8 @@ def validate_sheet(
             data = _Data(catalog, sheet.period.as_of)
             found, printed = _series_problems(sheet, data)
             errors += found
+            if not found:  # the run's own checks, on data whose series exist
+                errors += _input_errors(sheet, catalog)
             absent = _benchmark_absent(sheet, printed)
             if absent is not None:
                 path, b, candidates = absent

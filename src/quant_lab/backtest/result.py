@@ -210,6 +210,8 @@ class PlainBox(_M):
     n_variants: str | None = None
     mde_text: str | None = None
     confidence: str | None = None
+    costs_text: str | None = None
+    null_text: str | None = None
     what_it_does_not_show: list[str]
 
 
@@ -247,6 +249,8 @@ class StrategyResult(_M):
     plain: PlainBox
     exposure: dict[str, Any] | None = None
     net_leg: dict[str, Any] | None = None
+    comparisons: dict[str, dict[str, Any]] | None = None
+    costs: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -617,7 +621,7 @@ def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
     out: dict[str, Any] = {"hypothesis": None if h is None else h.model_dump(mode="json")}
     if ev is None:
         out.update(registered=None, risk=None, search=None, baselines=[], nulls=None, mde={}, decision=None,
-                   exposure=None, net_leg=None)  # fmt: skip
+                   exposure=None, net_leg=None, comparisons=None, costs=None)  # fmt: skip
         return out
     nl = getattr(ev, "net_leg", None)
     out.update(
@@ -625,8 +629,9 @@ def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
         baselines=[b.to_dict() for b in ev.baselines], nulls=ev.nulls.to_dict(timings=False), mde=ev.mde,
         decision=ev.decision, exposure=getattr(ev, "exposure", None) or None,
         net_leg=None if nl is None else nl.to_dict(),
+        comparisons=getattr(ev, "comparisons", None) or None, costs=getattr(ev, "costs", None) or None,
     )  # fmt: skip
-    return out
+    return out  # never ``null_estimate``: a wall-clock figure, held in memory and printed only
 
 
 def _num(x: float | None) -> str:
@@ -635,9 +640,16 @@ def _num(x: float | None) -> str:
 
 def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
     """The plain box's evaluation sentences; every number is a field of the result (``search``, ``mde``,
-    ``decision``), written with 4 significant digits."""
+    ``decision``, ``net_leg``, ``costs``): a statistic with 4 significant digits (``_num``), an annual return as a
+    percentage with two decimals, a break-even cost with 3 significant digits (``costs.costs_text``)."""
     if ev is None:
-        return {"n_variants": None, "mde_text": None, "confidence": None}
+        return {
+            "n_variants": None,
+            "mde_text": None,
+            "confidence": None,
+            "costs_text": None,
+            "null_text": None,
+        }
     s = ev.search
     if s.counts is None:
         n_variants = "variants tried: not counted (the run is not in a search ledger)"
@@ -645,9 +657,11 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         c = s.counts
         since = "" if c.first_entry_at is None else f" since {c.first_entry_at.date().isoformat()}"
         fam = "the whole ledger" if c.family is None else repr(c.family)
+        if c.family is not None and sheet.family is None:  # the family default (family_defaulted)
+            fam += " (the sheet id: no family declared)"
         k = s.trials.merged_identical if s.trials is not None else 0
         merged = f"; {k} identical series merged" if k else ""
-        n_variants = (f"{c.ledger_variants} variants tried{since}; {c.family_variants} in family {fam} "
+        n_variants = (f"{_count(c.ledger_variants, 'variant')} tried{since}; {c.family_variants} in family {fam} "
                       f"(N_eff {_num(s.n_eff)}{merged})")  # fmt: skip
     q = ev.registered.quantity
     m = ev.mde.get(q) or {}
@@ -663,21 +677,115 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
         mde_text = f"no minimum detectable effect {on}: {m.get('reason') or 'not available'}"
     else:
         beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
-        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) {on} could not "
-                    f"have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
+        a = m.get("annualised")
+        if a is None:
+            year = ""
+        elif m.get("annualised_units") == "return a year" and math.isfinite(float(a)):
+            year = f", about {float(a):.2%} a year"
+        else:
+            year = f", about {_num(a)} {m.get('annualised_units') or 'a year'}"
+        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}{year}) {on} could "
+                    f"not have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
     if nl is not None and nl.judged is not None:  # the analytic leg is the net leg: not the plain DSR or p
         trials = "trial" if nl.n_trials == 1 else "trials"
-        first = (f"net leg vs {nl.against.replace('_', ' ')} at {_num(nl.exposure)}x: t {_num(nl.judged.t)}, "
-                 f"Sidak p {_num(nl.corrected_p)} over {nl.n_trials} {trials}")  # fmt: skip
+        first = (f"{_judged_against(nl, sheet)}: t {_num(nl.judged.t)}, Šidák p {_num(nl.corrected_p)} over "
+                 f"{nl.n_trials} {trials}")  # fmt: skip
+    elif nl is not None and getattr(nl, "clamped", False):  # the net leg is the analytic leg and cannot judge
+        from quant_lab.backtest.sheet import EW_EXPOSURE_MAX
+
+        first = (f"the net leg cannot judge: the book's exposure {_num(nl.exposure_raw)}x is beyond "
+                 f"±{EW_EXPOSURE_MAX:g}")  # fmt: skip
     elif s.correction == "dsr":
         first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
-        first = f"Sidak-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
+        first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
     else:
         first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
     null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"
-    return {"n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}"}
+    from quant_lab.backtest.costs import costs_text
+
+    bk = d.get("bankrupt")
+    broke = "" if not bk else f"; bankrupt on {bk['session']}"
+    stated = {"bankrupt"} if bk else set()
+    if nl is not None and getattr(nl, "reference_bankrupt", None):
+        broke += f"; the reference went bankrupt on {nl.reference_bankrupt}: the net leg cannot judge"
+        stated.add("net_leg_reference_bankrupt")
+    if nl is not None and getattr(nl, "clamped", False):
+        stated.add("net_leg_exposure_clamped")  # said by the first clause
+    broke += _cannot_answer(d.get("degraded_reasons") or [], stated=stated)
+    costs = getattr(ev, "costs", None) or {}
+    return {
+        "n_variants": n_variants, "mde_text": mde_text, "confidence": f"{first}; {null}{broke}",
+        "costs_text": costs_text(costs) if costs else None, "null_text": _null_text(ev, sheet),
+    }  # fmt: skip
+
+
+REASON_WORDS = {
+    "too_few_observations": "too few observations",
+    "rho_c_ge_1": "a score too persistent to correct (rho_c at or above 1)",
+    "zero_variance": "a series without variance",
+    "series_hole": "a hole in the statistic series",
+    "independent_shifts_below_min": "too few independent time shifts",
+    "finite_shifts_below_min": "too few time shifts with a t",
+    "null_draws_below_20": "fewer than 20 usable null draws",
+    "null_p_floor_above_level": "a null that cannot reach below 0.05",
+    "bankrupt": "a bankruptcy",
+    "net_leg_reference_bankrupt": "the net leg's reference went bankrupt first",
+    "net_leg_exposure_clamped": "an exposure beyond the matched book's bound",
+}
+"""The plain words of each degraded reason in the plain box (another reason reads with its underscores as spaces)."""
+
+
+def _cannot_answer(reasons, *, stated: set[str]) -> str:
+    """The plain box's tail for a degraded decision: the reasons not already stated, in words."""
+    if not reasons:
+        return ""
+    words = [REASON_WORDS.get(r, r.replace("_", " ")) for r in reasons if r not in stated]
+    return f"; cannot answer: {', '.join(words)}" if words else "; the run cannot answer"
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _judged_against(nl, sheet) -> str:
+    """What the net leg judged the book against, in words."""
+    x = f"{_num(nl.exposure)}x"
+    if nl.against == "equal_weight":
+        return f"judged against an equal-weight book at {x} exposure"
+    if nl.against == "scaled_benchmark":
+        return f"judged against the benchmark scaled to {x} exposure"
+    if nl.against == "alpha":
+        b = sheet.hypothesis.benchmark if sheet.hypothesis is not None else None
+        return "judged by its alpha" + ("" if b is None else f" on {b.entity}")
+    return f"net leg vs {nl.against.replace('_', ' ')} at {x}"
+
+
+def _leg_text(r) -> str:
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    if r.status != "done":
+        return f"the {r.kind.replace('_', ' ')} null was {r.status.replace('_', ' ')}."
+    if r.compared_on == "gross":
+        on = f"compared on gross returns (before costs); net p {_num(r.p_net)}"
+    else:
+        on = f"compared on the {r.compared_on}"
+    return f"{NULL_PLAIN_TEXT[r.kind]} Null p {_num(r.p)}, {on}."
+
+
+def _null_text(ev, sheet) -> str | None:
+    """The plain words of each null leg that ran (``nulls.NULL_PLAIN_TEXT``) beside its p and what it compared,
+    and, for a threshold other than 0, what the null leg tests against what the analytic leg tests."""
+    legs = [r for r in (ev.nulls.main, ev.nulls.random_text) if r is not None and r.status != "not_run"]
+    if not legs:
+        return None
+    out = " ".join(_leg_text(r) for r in legs)
+    h = sheet.hypothesis
+    if h is not None and float(h.threshold) != 0.0:
+        out += (" The null leg tests that a signal exists (no effect at all under the null); the analytic leg tests "
+                f"the threshold {h.threshold:g}.")  # fmt: skip
+    return out
 
 
 def _evaluation_gaps(ev, sheet) -> list[str]:

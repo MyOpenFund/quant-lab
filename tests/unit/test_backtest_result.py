@@ -718,3 +718,181 @@ def test_delistings_count_held_positions_only():
     w2.rows = [r for r in w2.rows if not (r["entity"] == "B" and r["valid_date"] > date(2024, 2, 1))]
     s = constant_sheet(w2, universe={"static": {"entities": ["A"]}})  # B priced, never held
     assert run_backtest(s, w2.catalog()).result.diagnostics.delistings == 0
+
+
+# --- observed_status and the run lock ------------------------------------------------------------------------
+
+
+def _running(tmp_path):
+    d = tmp_path / "run"
+    d.mkdir()
+    write_status(d, "running", "nulls", 7, 20)
+    return d
+
+
+def test_observed_status_without_a_lock_file_is_interrupted(tmp_path):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    body = jobs.observed_status(d)
+    assert body["state"] == "failed" and body["error"] == jobs.INTERRUPTED
+    assert not (d / jobs.LOCK_FILE).exists()  # the probe never creates the lock file
+
+
+def test_observed_status_keeps_a_left_lock_file(tmp_path):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    (d / jobs.LOCK_FILE).write_text("")
+    assert jobs.observed_status(d)["state"] == "failed"
+    assert (d / jobs.LOCK_FILE).exists()  # nor removes it
+
+
+def test_a_run_completing_during_the_probe_reads_completed(tmp_path, monkeypatch):
+    d = _running(tmp_path)
+
+    def completes_then_probes(directory):
+        write_status(d, "completed", "done", 20, 20)  # the run finished and released its lock in between
+        return False
+
+    monkeypatch.setattr(jobs, "_lock_held", completes_then_probes)
+    body = jobs.observed_status(d)
+    assert body["state"] == "completed" and "written_state" not in body
+
+
+def test_without_fcntl_the_status_is_as_written(tmp_path, monkeypatch):
+    d = _running(tmp_path)
+    monkeypatch.setattr(jobs, "fcntl", None)
+    assert jobs.observed_status(d)["state"] == "running"
+
+
+def test_an_unreadable_lock_file_leaves_the_status_as_written(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    (d / jobs.LOCK_FILE).write_text("")
+    real_open = os.open
+
+    def refuse(path, *a, **k):
+        if str(path).endswith(jobs.LOCK_FILE):
+            raise PermissionError("no")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(jobs.os, "open", refuse)
+    assert jobs._lock_held(d) is None and jobs.observed_status(d)["state"] == "running"
+
+
+def test_run_lock_waits_out_a_probe(tmp_path, monkeypatch):
+    """A probe's shared lock held when a run starts does not refuse it: the run retries, and the probe lets go
+    during the first pause (released there, deterministically, not by a timer)."""
+    fcntl = pytest.importorskip("fcntl")
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / jobs.LOCK_FILE).write_text("")
+    fd = os.open(d / jobs.LOCK_FILE, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    pauses = []
+
+    def pause(seconds):
+        if not pauses:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        pauses.append(seconds)
+
+    monkeypatch.setattr(jobs.time, "sleep", pause)
+    with jobs.run_lock(d):
+        assert len(pauses) == 1
+    os.close(fd)
+
+
+def test_run_lock_reopens_a_lock_file_unlinked_under_it(tmp_path, monkeypatch):
+    """A start colliding with a finishing run locks the inode the finisher unlinked: it opens the path again."""
+    pytest.importorskip("fcntl")
+    d = tmp_path / "run"
+    d.mkdir()
+    real_stat = jobs.os.stat
+    calls = []
+
+    def stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        if str(path).endswith(jobs.LOCK_FILE) and not calls:
+            calls.append(1)
+            return os.stat_result((st.st_mode, st.st_ino + 1, *tuple(st)[2:]))  # another inode: orphaned
+        return st
+
+    monkeypatch.setattr(jobs.os, "stat", stat)
+    monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
+    with jobs.run_lock(d):
+        assert calls == [1]
+    assert not jobs._HELD_LOCKS
+
+
+def test_run_lock_without_flock_support_is_a_coded_error(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    import errno
+    import types
+
+    def flock(fd, op):
+        raise OSError(errno.EINVAL, "no locks here")
+
+    stub = types.SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4, LOCK_SH=1, LOCK_UN=8)
+    monkeypatch.setattr(jobs, "fcntl", stub)
+    d = tmp_path / "run"
+    d.mkdir()
+    with pytest.raises(QuantLabError, match="lock_unsupported"), jobs.run_lock(d):
+        pass
+    assert not jobs._HELD_LOCKS
+
+
+def test_observed_status_probes_again_when_the_status_moved(tmp_path, monkeypatch):
+    """The re-read shows a newer running status: the run is alive and wrote since; the probe runs again."""
+    d = _running(tmp_path)
+    answers = iter([False, True])
+
+    def probe(directory):
+        held = next(answers)
+        if not held:
+            write_status(d, "running", "nulls", 8, 20)  # the live run moved on
+        return held
+
+    monkeypatch.setattr(jobs, "_lock_held", probe)
+    body = jobs.observed_status(d)
+    assert body["state"] == "running" and body["done"] == 8
+
+
+def test_the_probe_cannot_tell_on_an_orphaned_lock_file(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    (d / jobs.LOCK_FILE).write_text("")
+    real_stat = jobs.os.stat
+
+    def stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        return (
+            os.stat_result((st.st_mode, st.st_ino + 1, *tuple(st)[2:]))
+            if str(path).endswith(jobs.LOCK_FILE)
+            else st
+        )
+
+    monkeypatch.setattr(jobs.os, "stat", stat)
+    assert jobs._lock_held(d) is None and jobs.observed_status(d)["state"] == "running"
+
+
+def test_run_lock_still_refuses_a_held_directory(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / jobs.LOCK_FILE).write_text("")
+    fd = os.open(d / jobs.LOCK_FILE, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    try:
+        with pytest.raises(QuantLabError, match="run_in_progress"), jobs.run_lock(d):
+            pass
+    finally:
+        os.close(fd)
+
+
+def test_the_plain_box_names_data_reasons_in_words():
+    from quant_lab.backtest.result import _cannot_answer
+
+    assert _cannot_answer(["too_few_observations", "bankrupt"], stated={"bankrupt"}) == (
+        "; cannot answer: too few observations"
+    )
+    assert _cannot_answer(["bankrupt"], stated={"bankrupt"}) == "; the run cannot answer"
+    assert _cannot_answer([], stated=set()) == ""

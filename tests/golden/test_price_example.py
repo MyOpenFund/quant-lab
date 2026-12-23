@@ -3,8 +3,8 @@ drift with the look-ahead test passed, books the delisting, the late print and t
 journal that checks. The run follows the sheet's dry run in one search ledger: the dry run's real run and the
 run are the ledger's two runs of one variant, so the correction is the PSR; the relabelling null runs its 200
 draws, the minimum detectable effect is positive and the equal-weight baseline is reported, with no verdict
-(every run is exploratory). The null's rejection of the planted drift (p < 0.05) is an expected failure on
-seed 7 for now: the planted momentum is weak net of costs.
+(every run is exploratory). The null's rejection of the planted drift (its gross p < 0.05) is an expected failure
+on seed 7 for now: the planted momentum is weak.
 
 The CLI path (``backtest run`` / ``status`` / ``journal check``) on this example is in the CLI tests.
 """
@@ -107,8 +107,8 @@ def test_price_example_end_to_end_with_honesty(run):
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="planted momentum weak net of costs (seed 7: analytic p 0.168, relabelling null p 0.0896 under the "
-    "first-return map, 0.0796 under the earlier patched map); strengthening DRIFT is an open question",
+    reason="planted momentum weak (seed 7: the relabelling null p, on gross returns, 0.0746; on net returns 0.0896; "
+    "PSR 0.79); strengthening DRIFT is pending the owner's choice (grid recorded)",
 )
 def test_price_example_relabelling_null_rejects_the_planted_drift(run):
     assert run[0].result.nulls["main"]["p"] < 0.05

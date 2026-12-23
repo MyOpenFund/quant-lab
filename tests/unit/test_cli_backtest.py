@@ -13,6 +13,7 @@ import contextlib
 import csv
 import io
 import json
+import re
 import shutil
 from datetime import timedelta
 from pathlib import Path
@@ -397,6 +398,26 @@ def test_backtest_status(ran, folder):
     body = assert_clean_json(stdout, folder, out)
     assert body["state"] == "completed" and body["phase"] == "done"
     assert body["schema"] == "quant-lab/backtest-status/v1"
+
+
+def test_a_killed_run_reads_as_interrupted(tmp_path):
+    """A ``running`` status whose run lock nobody holds (the process was killed) reads as failed."""
+    pytest.importorskip("fcntl")
+    from quant_lab.backtest import write_status
+    from quant_lab.backtest.jobs import run_lock
+
+    d = tmp_path / "run"
+    d.mkdir()
+    write_status(d, "running", "nulls", 7, 20)
+    (d / ".run.lock").write_text("")  # left by the killed process, its flock gone with it
+    code, stdout, _ = cli(["backtest", "status", d])
+    body = json.loads(stdout)
+    assert code == EXIT_OK and body["state"] == "failed" and body["written_state"] == "running"
+    assert body["error"].startswith("interrupted") and body["phase"] == "nulls" and body["done"] == 7
+    with run_lock(d):  # a live run holds the lock: running stays running
+        write_status(d, "running", "nulls", 8, 20)
+        body = json.loads(cli(["backtest", "status", d])[1])
+    assert body["state"] == "running" and "written_state" not in body
 
 
 def test_backtest_status_missing_dir_is_a_coded_error(tmp_path):
@@ -940,6 +961,102 @@ def test_backtest_run_null_estimate_is_opt_in_and_not_written(folder, tmp_path):
     assert "null_estimate" not in json.loads(stdout)
 
 
+# --- the result's blocks, the plain box and --degraded-ok ---------------------------------------------------
+
+
+def test_result_json_carries_the_evaluation_blocks(ran):
+    result = json.loads((ran[3] / "result.json").read_text(encoding="utf-8"))
+    for key in ("comparisons", "costs", "exposure", "net_leg"):
+        assert key in result, key
+    assert "null_estimate" not in json.dumps(result)
+    assert set(result["comparisons"]) == {"cash", "equal_weight", "benchmark", "alpha"}
+    assert all(v["direction"] == "greater" for v in result["costs"]["net_at"].values())
+    assert {"target_mean", "realised"} <= set(result["exposure"])
+    assert result["nulls"]["main"]["compared_on"] == "gross" and "p_net" in result["nulls"]["main"]
+    assert result["search"]["corrected_p_leg"] == "registered"
+    assert {"merged_identical", "min_common"} <= set(result["search"]["trials"])
+    assert result["decision"]["analytic_leg"] == "registered" and result["decision"]["degraded_reasons"] == []
+
+
+def test_plain_box_costs_and_null_text(ran):
+    from quant_lab.backtest.costs import costs_text
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    result = json.loads((ran[3] / "result.json").read_text(encoding="utf-8"))
+    plain = result["plain"]
+    assert plain["costs_text"] == costs_text(result["costs"]) and "before costs" in plain["costs_text"]
+    assert NULL_PLAIN_TEXT["relabel"] in plain["null_text"]
+    assert "compared on gross returns (before costs); net p " in plain["null_text"]
+    assert re.search(r"about -?\d+\.\d\d% a year", plain["mde_text"]), plain["mde_text"]
+    assert "Sidak" not in plain["confidence"]
+
+
+def test_summary_prints_both_counts_and_the_break_even(ran):
+    body = json.loads(ran[1])
+    assert set(body["search"]) == {"recorded", "ledger_variants", "family", "family_variants", "n_eff"}
+    assert body["search"]["recorded"] is True
+    assert body["search"]["family"] == "price-momentum" and body["search"]["family_variants"] >= 1
+    assert isinstance(body["costs"]["break_even_bp"], float) and isinstance(
+        body["costs"]["loses_before_costs"], bool
+    )
+
+
+def test_summary_search_tells_the_whole_ledger_from_no_ledger():
+    from quant_lab.cli import _search_summary
+
+    assert _search_summary(None) == {"recorded": False, "ledger_variants": None, "family": None,
+                                     "family_variants": None, "n_eff": None}  # fmt: skip
+    whole = _search_summary({"counts": {"ledger_variants": 3, "family": None, "family_variants": 3},
+                             "trials": {"n_eff": 2.5}})  # fmt: skip
+    assert whole == {
+        "recorded": True,
+        "ledger_variants": 3,
+        "family": "*",
+        "family_variants": 3,
+        "n_eff": 2.5,
+    }
+
+
+def test_degraded_ok_exits_0_and_warns(tmp_path):
+    from backtest_world import levered_crash_world
+
+    sheet = levered_crash_world().write(tmp_path / "crash")
+    out = tmp_path / "run"
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off", "--degraded-ok"])
+    assert code == EXIT_OK, stderr
+    assert "quant-lab: warning [bankrupt] " in stderr and "quant-lab: [bankrupt]" not in stderr
+    assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
+    plain = json.loads((out / "result.json").read_text(encoding="utf-8"))["plain"]
+    assert "bankrupt on 2024-" in plain["confidence"] and plain["confidence"].endswith(
+        "; the run cannot answer"
+    )
+    assert plain["confidence"].count("bankrupt") == 1
+
+
+def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
+    peek = edit_sheet(
+        folder,
+        "peek_ok.yaml",
+        signal={"model": {"name": "cli_peek", "version": "1", "params": {}}},
+        hypothesis={"quantity": "signal_link", "direction": "greater"},
+    )
+    code, _, stderr = cli(
+        ["backtest", "run", peek, "--out", tmp_path / "p", "--ledger", "off", "--degraded-ok"]
+    )
+    assert code == EXIT_ERROR and "[lookahead_failed]" in stderr
+
+
+def test_dryrun_degraded_ok(folder, tmp_path, small_dryrun):
+    short = edit_sheet(
+        folder, "short_ok.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"}
+    )
+    code, stdout, stderr = cli(["backtest", "dryrun", short, "--out", tmp_path / "dry", "--workers", "1",
+                                "--degraded-ok"])  # fmt: skip
+    assert code == EXIT_OK, stderr
+    assert stderr.startswith("quant-lab: warning [degraded_data] ")
+    assert json.loads(stdout)["degraded_reasons"] == ["too_few_observations"]
+
+
 def test_a_bankrupt_reference_has_its_own_line(capsys):
     from quant_lab import cli
 
@@ -998,3 +1115,29 @@ def test_a_run_whose_matched_book_goes_bankrupt_exits_3(tmp_path):
     code, _, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
     assert code == 3, stderr
     assert "[reference_bankrupt] the matched reference went bankrupt on" in stderr
+    result = json.loads((tmp_path / "run" / "result.json").read_text(encoding="utf-8"))
+    on = result["net_leg"]["reference_bankrupt"]
+    assert f"; the reference went bankrupt on {on}: the net leg cannot judge" in result["plain"]["confidence"]
+    assert (
+        "cannot answer" in result["plain"]["confidence"] and "net_leg_" not in result["plain"]["confidence"]
+    )
+
+
+def test_degraded_ok_turns_every_line_into_a_warning(capsys):
+    from quant_lab import cli
+
+    d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
+                              "net_leg_exposure_clamped"],
+         "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
+    code = cli._report_degraded(
+        d,
+        "the result's decision",
+        {"reference_bankrupt": "2024-01-31", "exposure_raw": 12.0},
+        degraded_ok=True,
+    )
+    lines = capsys.readouterr().err.splitlines()
+    assert code == cli.EXIT_OK
+    assert [ln.split("]")[0] for ln in lines] == [
+        f"quant-lab: warning [{c}"
+        for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped")
+    ]

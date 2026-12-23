@@ -22,9 +22,16 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.costs import COST_MULTIPLES
+from quant_lab.backtest.nulls import (
+    NULL_PLAIN_TEXT,
+    RANDOM_TEXT_INPUTS,
+    TIME_SHIFT_EXTRA_PERIODS,
+    time_shift_plan,
+)
+from quant_lab.backtest.portfolio import effective_net, has_short_leg
 from quant_lab.backtest.search import effective_family
-from quant_lab.backtest.sheet import STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
+from quant_lab.backtest.sheet import EW_EXPOSURE_MAX, STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
 
 __all__ = [
     "BLOCKS",
@@ -194,6 +201,50 @@ def _one_entity(s: StrategySheet) -> bool:
     return s.universe.static is not None and len(s.universe.static.entities) == 1
 
 
+def declared_net(s: StrategySheet) -> float:
+    """The declared net exposure: ``evaluate.declared_exposure`` (``portfolio.effective_net``, the net the
+    constructor builds with both legs filled), the one source the run reads too."""
+    return effective_net(s.portfolio)
+
+
+def net_leg_judges(s: StrategySheet) -> bool:
+    """Whether the net leg is expected to judge the book (on the declared net exposure): a quantity with a
+    reference exposure, a gap beyond ``net_leg.exposure_threshold`` and ``against`` not ``cash``. The run measures
+    the gap on ``net_leg.match``'s exposure, which can differ, and falls back on the plain leg when the matched book
+    would sit below ``cash_below`` (or degrades beyond ``EW_EXPOSURE_MAX``): stated once, in the net-leg sentence."""
+    from quant_lab.backtest.evaluate import REFERENCE_EXPOSURE
+
+    h, nl = s.hypothesis, s.evaluation.net_leg
+    ref = None if h is None else REFERENCE_EXPOSURE.get(h.quantity)
+    return (
+        ref is not None and nl.against != "cash" and abs(declared_net(s) - ref) > float(nl.exposure_threshold)
+    )
+
+
+def main_null(s: StrategySheet) -> str:
+    """The main null before a run: the declared kind, else ``auto``'s rule on a static universe's size (the time
+    shift below ``RELABEL_MEDIAN_MIN`` names); a members universe, whose size is known only after the run, is taken
+    as relabelled [OURS]."""
+    kind = s.evaluation.nulls.kind
+    if kind != "auto":
+        return kind
+    st = s.universe.static
+    return "time_shift" if st is not None and len(st.entities) < RELABEL_MEDIAN_MIN else "relabel"
+
+
+def _model_info(s: StrategySheet):
+    """The sheet's model ``ModelInfo`` for a registered model, read from the registry alone (no installed
+    metadata, no plugin); ``None`` for a plugin model or bad params, whose time-shift numbers ``explain`` leaves to
+    ``validate``."""
+    from quant_lab.backtest.models.base import builtin_model_info
+
+    m = s.signal.model
+    return builtin_model_info(m.name, m.version, m.params)
+
+
+REFERENCE_WORDS = {0.0: "cash", 1.0: "the benchmark"}
+
+
 # --- blocks ------------------------------------------------------------------------------------------------
 
 
@@ -215,7 +266,8 @@ def _header(s: StrategySheet, d: _Defaults) -> list[str]:
         )
     elif effective_family(s) is None:
         out.append(
-            f"Family {s.family}: the multiple-testing correction counts every variant in the search ledger."
+            f"Family {s.family} (the whole ledger): the multiple-testing correction counts every variant in the "
+            "search ledger."
         )
     else:
         out.append(
@@ -530,6 +582,13 @@ def _cash(s: StrategySheet, d: _Defaults) -> list[str]:
         + d(cs, "short_borrow_bp", "cash.short_borrow_bp")
         + "."
     )
+    multiples = " and ".join(fmt_number(m) for m in COST_MULTIPLES)
+    out.append(
+        "The result reports the break-even cost (the one-way cost per traded value that takes the mean gross "
+        f"excess return to 0) and, with declared costs, the net excess return at {multiples} times the declared "
+        "trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not "
+        "scaled)."
+    )
     out.append(
         f"The run starts with equity {fmt_number(cs.initial_equity)}"
         + d(cs, "initial_equity", "cash.initial_equity")
@@ -571,11 +630,15 @@ def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
     else:
         analytic = "the EWC t of the mean"
     dsr = h.quantity in ("excess_return", "alpha") and h.direction == "greater" and h.threshold == 0.0
-    corrected = (
-        "a deflated Sharpe ratio above 0.95 over the variants tried"
-        if dsr
-        else "a p value below 0.05 after the Šidák correction for the variants tried"
-    )
+    if net_leg_judges(s):  # the analytic leg is the net leg: Šidák over the family's variants, never the DSR
+        analytic = "the EWC t of the book's margin over its matched reference (the net leg, below)"
+        corrected = (
+            "a p value below 0.05 after the Šidák correction over the family's variants, on the net leg"
+        )
+    elif dsr:
+        corrected = "a deflated Sharpe ratio above 0.95 over the variants tried"
+    else:
+        corrected = "a p value below 0.05 after the Šidák correction for the variants tried"
     null = (
         "a null p below 0.05 (the larger of the two when a random-text leg also runs)"
         if s.evaluation.nulls.draws is not None
@@ -585,6 +648,65 @@ def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
         f"The test uses {analytic}; the decision rule asks for {corrected}, and {null}. It is computed and "
         "shown, never turned into a verdict."
     )
+    if h.threshold != 0.0:
+        out.append(
+            "The null leg tests that a signal exists (no effect at all under the null); the analytic leg tests "
+            f"the threshold {fmt_number(h.threshold)}."
+        )
+    if h.quantity == "signal_link" and _one_entity(s):
+        out.append("Both legs are required: the Amihud-Hurvich slope and the time shift.")
+    out += _net_leg(s)
+    return out
+
+
+def _net_leg(s: StrategySheet) -> list[str]:
+    """The net leg's rule on the declared net exposure (the run measures the gap on ``net_leg.match``'s exposure,
+    which can differ) and the low-beta proxy of a market-neutral book tested against a benchmark."""
+    from quant_lab.backtest.evaluate import REFERENCE_EXPOSURE
+
+    h, nl = s.hypothesis, s.evaluation.net_leg
+    net, thr = declared_net(s), float(nl.exposure_threshold)
+    match = "mean target" if nl.match == "target_mean" else "realised"
+    out = []
+    ref = REFERENCE_EXPOSURE.get(h.quantity)
+    if ref is not None:
+        gap = abs(net - ref)
+        head = f"The declared net exposure {fmt_number(net)}"
+        if gap <= thr:
+            out.append(
+                f"{head} is within the threshold {fmt_number(thr)} of the reference exposure {fmt_number(ref)} of "
+                f"{h.quantity}: the plain leg (over {REFERENCE_WORDS[ref]}) judges it; the run checks the gap on "
+                f"the {match} net exposure."
+            )
+        else:
+            if nl.against == "cash":
+                how = (
+                    "the analytic leg stays the plain one (net_leg against cash), which measures the exposure's "
+                    "beta with any edge"
+                )
+            else:
+                if nl.against == "alpha":
+                    what = "judged on the Dimson alpha on the benchmark"
+                elif h.quantity == "active_return":
+                    what = f"judged against the benchmark scaled to its {match} net exposure"
+                else:
+                    cash = fmt_number(float(s.evaluation.equal_weight.cash_below))
+                    what = (f"judged against an equal-weight book at its {match} net exposure (the plain leg when "
+                            f"that book would sit below cash_below {cash}; beyond ±{fmt_number(EW_EXPOSURE_MAX)} "
+                            "the net leg cannot judge)")  # fmt: skip
+                how = (
+                    f"the analytic leg is {what}, Šidák-corrected over the family's variants; the threshold "
+                    f"{fmt_number(h.threshold)} is then the required margin over that book, a return per session"
+                )
+            out.append(
+                f"{head} is {fmt_number(gap)} from the reference exposure {fmt_number(ref)} of {h.quantity}, beyond "
+                f"the net leg's threshold {fmt_number(thr)}: {how}."
+            )
+    if h.quantity in ("alpha", "active_return") and abs(net) <= thr:
+        out.append(
+            f"The declared net exposure {fmt_number(net)} is within {fmt_number(thr)} of 0 (a market-neutral book): "
+            "the benchmark likely explains little of its returns; the run discloses the measured beta."
+        )
     return out
 
 
@@ -613,6 +735,17 @@ def _nulls(s: StrategySheet, d: _Defaults) -> list[str]:
             f"Null kind auto{kd}: the relabelling null when the median universe has at least "
             f"{RELABEL_MEDIAN_MIN} names, the time shift otherwise."
         )
+    main = main_null(s)
+    out.append(NULL_PLAIN_TEXT[main])
+    quantity = s.hypothesis.quantity if s.hypothesis is not None else "excess_return"
+    if quantity == "signal_link":
+        out.append("Each null leg compares the signal itself (the registered statistic of the scores).")
+    else:
+        out.append(
+            "The null legs compare the HAR t on returns before costs (gross), with the net p beside it: a null's "
+            "reassignments trade differently from the real run, so costs are judged by the analytic leg on net "
+            "returns."
+        )
     rd = nd or d(n, "random_text", "evaluation.nulls.random_text")
     if n.random_text == "off":
         out.append("No random-text leg (random_text off).")
@@ -625,6 +758,9 @@ def _nulls(s: StrategySheet, d: _Defaults) -> list[str]:
             ) + (nd or d(n, "random_text_draws", "evaluation.nulls.random_text_draws"))
         out.append(f"Random text auto{rd}: if the model reads text, a random-text leg reruns it on random text, "
                    f"with {draws}.")  # fmt: skip
+        info = _model_info(s)
+        if info is not None and any(i in RANDOM_TEXT_INPUTS for i in info.inputs):
+            out.append(NULL_PLAIN_TEXT["random_text"])
     ts = n.time_shift
     td = nd or (
         "" if "time_shift" in n.model_fields_set else d(n, "time_shift", "evaluation.nulls.time_shift")
@@ -638,7 +774,50 @@ def _nulls(s: StrategySheet, d: _Defaults) -> list[str]:
         + ("" if td else d(ts, "max_offsets", "evaluation.nulls.time_shift.max_offsets"))
         + "."
     )
+    if main == "time_shift":
+        out += _shift_plan(s)
     return out
+
+
+def _shift_plan(s: StrategySheet) -> list[str]:
+    """The time shift's formula with the sheet's numbers (``time_shift_plan(nominal=True)``: no calendar read)."""
+    from quant_lab.errors import QuantLabError
+
+    info = _model_info(s)
+    if info is None:
+        plugin = (
+            "The time shift's gap depends on the model's look-back and horizon, which its plugin declares: "
+            "validate states the history it needs."
+        )
+        return [plugin]
+    try:
+        p = time_shift_plan(s, nominal=True, info=info)
+    except QuantLabError:
+        return []
+    margin = s.evaluation.nulls.time_shift.margin_sessions
+    horizon = p.g_sessions - p.lookback_sessions - margin
+    periods = "period" if TIME_SHIFT_EXTRA_PERIODS == 1 else "periods"
+    text = (
+        f"With this sheet the time shift's gap is {p.g_decisions} decisions ({p.g_sessions} sessions: the model's "
+        f"look-back {p.lookback_sessions}, its horizon {horizon} and the margin {margin}, at about "
+        f"{fmt_number(p.sessions_per_decision)} session{'' if p.sessions_per_decision == 1 else 's'} a decision, plus {TIME_SHIFT_EXTRA_PERIODS} decision "
+        f"{periods}); {p.min_independent} independent shifts need about {p.years_needed:.1f} years of decisions, "
+        f"and the period gives about {p.years_available:.1f} years (nominal sessions per decision)"
+    )
+    if not p.reachable:
+        text += ": the time shift cannot run (not_enough_data)."
+    elif p.tight:
+        text += (
+            ": reachable only if the first decision is scored, which needs "
+            f"{p.lookback_sessions} sessions of data before the period start."
+        )
+    else:
+        text += f", {p.spare} independent shifts to spare."
+    if p.reachable and p.offsets > p.offsets_used:
+        text += f" It enumerates {p.offsets_used} of the {p.offsets} offsets, evenly spaced, both ends kept."
+    elif p.reachable:
+        text += f" It enumerates all {p.offsets} offsets."
+    return [text]
 
 
 def _block_default(d: _Defaults, ev: BaseModel, block: str):
@@ -699,9 +878,13 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         out.append(f"No look-ahead test (lookahead_check off; {ev.lookahead_cuts} cuts{cuts} when on).")
     out.append(
         f"On a bankruptcy: {ev.on_bankrupt}" + d(ev, "on_bankrupt", "evaluation.on_bankrupt")
-        + (" (the book is floored at zero from that session and every statistic is cut there)."
+        + (" (the book is floored at zero from that session and every statistic is cut there; a null draw "
+           "bankrupt before it has a t counts as the worst value in the tested direction)."
            if ev.on_bankrupt == "stop" else " (the booked path is kept as it is, flagged).")
     )  # fmt: skip
+    out.append(
+        "In both modes a bankruptcy is disclosed and degrades the decision (bankrupt): not attainable."
+    )
     if ev.ruin_level == 0.0:
         out.append("No ruin flag (ruin_level 0" + d(ev, "ruin_level", "evaluation.ruin_level") + ").")
     else:
@@ -730,13 +913,24 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         + f", the matched book held at the {'mean target' if ev.net_leg.match == 'target_mean' else 'realised'} net"
         " exposure" + nl("match") + "."
     )
+    bench = (s.hypothesis is not None and s.hypothesis.benchmark is not None) or ev.benchmark is not None
+    out.append(
+        "Beside the registered test, the result shows as uncorrected indications the excess return over cash "
+        "and over the matched equal-weight book"
+        + (", the active return and the alpha on the benchmark." if bench else
+           "; the active return and the alpha need a benchmark, which this sheet does not name.")
+    )  # fmt: skip
     se_whole, se = _block_default(d, ev, "search")
     out.append(
         f"The search ledger's correlations{se_whole} need {ev.search.common_dates_session} common sessions"
         + se("common_dates_session")
-        + f" or {ev.search.common_dates_decision} common decisions"
+        + f" for a pair of per-session series or {ev.search.common_dates_decision} common decisions"
         + se("common_dates_decision")
-        + "."
+        + " for a pair of per-decision series."
+    )
+    out.append(
+        "Two signal_link variants of the same test whose stored statistic series are identical (same dates, same "
+        "values, read and hash-checked) count as one trial."
     )
     out.append(EXPLORATORY_SENTENCE)
     return out

@@ -48,25 +48,32 @@ Cash and costs
 Trades in class stock cost 5 bp of the traded value.
 Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in percent, accrued actual/365 over calendar days at the rate known then.
 Negative cash pays that rate plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
+The result reports the break-even cost (the one-way cost per traded value that takes the mean gross excess return to 0) and, with declared costs, the net excess return at 2 and 5 times the declared trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not scaled).
 The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its return above cash is greater than 0 a session.
 The test uses the EWC t of the mean; the decision rule asks for a deflated Sharpe ratio above 0.95 over the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
+The declared net exposure 0 is within the threshold 0.2 of the reference exposure 0 of excess_return: the plain leg (over cash) judges it; the run checks the gap on the mean target net exposure.
 
 Evaluation
 Every performance metric is reported (default).
 Baselines beside the strategy: equal weight (the same universe, equally weighted).
 200 null draws.
 Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
+A random draw hands the run's scores to other names at random, the same reassignment at every decision, and measures the result again. The real result is compared with the draws: a small p means few random reassignments did as well, so the result depends on which names got which scores, not only on the scores' spread or on the market.
+The null legs compare the HAR t on returns before costs (gross), with the net p beside it: a null's reassignments trade differently from the real run, so costs are judged by the analytic leg on net returns.
 Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with as many draws as the null (default).
 The time shift (default) needs 20 independent shifts, keeps a margin of 20 sessions in its gap and enumerates at most 500 offsets.
 Standard error of a one-entity signal_link slope: ols (default) (the paper's OLS part).
 No reporting benchmark.
 After the run, the look-ahead test (default) reruns it at 3 cut decisions (default) on data truncated there and with future rows injected, and checks that nothing up to each cut changes.
-On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there).
+On a bankruptcy: stop (default) (the book is floored at zero from that session and every statistic is cut there; a null draw bankrupt before it has a t counts as the worst value in the tested direction).
+In both modes a bankruptcy is disclosed and degrades the decision (bankrupt): not attainable.
 No ruin flag (ruin_level 0 (default)).
 The equal-weight baseline (default) is held at the target mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05; a gap above 0.05 between the mean target and the realised net exposure is disclosed.
 A long-biased book's net leg (default) is judged against equal weight when its net exposure is more than 0.2 from the reference, the matched book held at the mean target net exposure.
-The search ledger's correlations (default) need 252 common sessions or 60 common decisions.
+Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book; the active return and the alpha need a benchmark, which this sheet does not name.
+The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series.
+Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
 Every run is exploratory until pre-registration exists: no yes or no.

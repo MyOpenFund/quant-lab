@@ -1193,6 +1193,9 @@ def registered_inference(
     if n < INFERENCE_MIN_N:
         return _inference(quantity, direction, threshold, estimate, math.nan, ewc_nu(n) if n else None, n,
                           "ewc_mean", "not_enough_data", {}, disc)  # fmt: skip
+    if np.isnan(v).any():  # a time series is never compacted: a hole leaves no t (not a zero variance)
+        return _inference(quantity, direction, threshold, math.nan, math.nan, None, n, "ewc_mean", "series_hole",
+                          {}, disc)  # fmt: skip
     m = hac_mean(v - threshold)
     if m.reason is not None:
         return _inference(quantity, direction, threshold, estimate, math.nan, m.nu, n, "ewc_mean", m.reason, {},

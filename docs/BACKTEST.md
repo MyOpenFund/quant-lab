@@ -70,6 +70,13 @@ the output is deterministic.
   parameters included), at `signal.model.name`, `.version` or `.params`.
 - A `text_source` or `measure_params.vector_source` the model reads but the sheet does not declare
   (`unknown_source`).
+- What the run builds before its first decision, refused as the run would refuse it (`validate.BUILD_PATHS`): an
+  unknown calendar (`unknown_calendar` at `schedule.calendar`; the data checks and the questions are then
+  skipped, `catalog_not_checked`), the decision schedule (`decision_after_as_of` at `period.as_of`,
+  `no_decisions`), and the executor (`unknown_executor` at `execution.executor`). With a catalog whose declared
+  series all exist, the run's input checks (`InstrumentBook.check_inputs`: `not_a_session`, `bad_price`,
+  `observed_after_known`, ... at `instruments`) and its universe rule (`UniverseRule.from_sheet`, at `universe`)
+  on the data known at `period.as_of`.
 - With a catalog (given, or built from the sources against `base_dir`, by default the sheet's folder): a
   source the catalog lacks (`unknown_source`), a class, rate or members series it lacks (`unknown_series`),
   and an entity of `instruments.<class>.entities`, `universe.static.entities` or `cash.rate.entity` with no row
@@ -96,16 +103,55 @@ code, never a path). With `confirmatory`, sources that cannot be built or read a
 error instead (a confirmatory run needs its data checked); without a catalog or a base directory it stays a
 warning (the caller chose a check of the sheet alone) [OURS].
 
+Before a run, `validate` also warns about what the run will disclose:
+- `time_shift_unreachable` and `time_shift_tight` (path `evaluation.nulls.time_shift`) when the time shift is the
+  main null (`nulls.kind: time_shift`, or `auto` on a static universe below `RELABEL_MEDIAN_MIN` names; a members
+  universe is taken as relabelled before a run [OURS]): from `nulls.time_shift_plan(sheet, nominal=True)`, which
+  reads no calendar. Unreachable: "the time shift needs <y> years of decisions for <n> independent shifts (a gap
+  of <g> decisions); the period gives <a> years", one decimal. Tight (reachable with spare shifts covering less
+  than the look-back): the same, then "reachable only if the first decision is scored, which needs <lookback>
+  sessions of data before the period start".
+- `time_shift_parameters_changed` and `search_parameters_changed` when `evaluation.nulls.time_shift` or
+  `evaluation.search` holds a non-default value (the run discloses them under the same codes).
+- `net_leg_will_judge` (path `evaluation.net_leg`; a long-biased or a short book) when the declared net exposure
+  (`evaluate.declared_exposure`, `portfolio.effective_net`: `portfolio.net`, else the gross without a short leg,
+  else 0, a leg the rule cannot hold leaving its share in cash, so a short-only book declares `-gross / 2`) is
+  more than `evaluation.net_leg.exposure_threshold` from the registered
+  quantity's reference exposure (`evaluate.REFERENCE_EXPOSURE`): the net leg will judge the book against the
+  matched reference (the run measures the gap on the exposure `net_leg.match` names, which can differ).
+- `benchmark_explains_little` (path `hypothesis.benchmark`) when an `alpha` or `active_return` hypothesis is
+  tested on a book whose declared net exposure is within the threshold of 0: the pre-run proxy; the measured
+  low beta is the evaluation's disclosure.
+
 **Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
-`hypothesis`, `costs` (no class declares `cost_bp`), `cash` (no `cash.rate`), `selected_at` (a static universe),
-`delisting_return` (a members universe), `benchmark` (the named benchmark absent from the catalog),
-`fill_time` (`schedule.time` or `execution.availability.cutoff_local` not declared) and `model_card` (a model
-whose `ModelInfo.card` is none). A question is open while its field is not declared in the sheet: writing any
-answer, the default or an explicit null included, closes it. Each `Question` has `id`, `field` (the sheet
-path), `question`, `why`, `options` (each an `Option(value, consequence)`), `default` and
-`default_consequence`. An option's `value` and the `default` are patches: a mapping of dotted sheet paths to
-the value to write (the `costs` answer writes every class); a string in angle brackets (`<rate series id>`)
-is a placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
+`hypothesis`, `costs` (no class declares `cost_bp`, or a book with a short leg leaves `cash.short_borrow_bp`
+undeclared), `cash` (no `cash.rate`), `selected_at` (a static universe), `delisting_return` (a members universe),
+`benchmark` (the named benchmark absent from the catalog), `fill_time` (`schedule.time` or
+`execution.availability.cutoff_local` not declared), `model_card` (a model whose `ModelInfo.card` is none),
+`family` (no `family`), `nulls` (no `evaluation.nulls.draws`) and `timing` (no `evaluation.nulls.kind` on a
+static universe below `RELABEL_MEDIAN_MIN` names, one entity included). A question is open while its field is
+not declared in the sheet: writing any answer, the default or an explicit null included, closes it. Each
+`Question` has `id`, `field` (the sheet path), `question`, `why`, `options` (each an `Option(value,
+consequence)`), `default` and `default_consequence`. An option's `value` and the `default` are patches: a
+mapping of dotted sheet paths to the value to write; a string in angle brackets (`<rate series id>`) is a
+placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
+
+- `costs`: one option per `COST_TIERS` row (`cost_bp`, `short_borrow_bp`, what), written to the undeclared fields
+  only: every class's `cost_bp` while none declares one, and `cash.short_borrow_bp` for a book with a short leg.
+- `family`: the sheet id first ("count only the variants of this idea; keep this name across every variant of
+  it"), a project name, and `"*"` (`sheet.FAMILY_WHOLE_LEDGER`, the whole ledger); the default is the sheet id
+  (`search.FAMILY_DEFAULT = "id"`; `"*"` under `"ledger"`), disclosed `family_defaulted` by the run.
+- `nulls`: its `why` is the plain words of the main null (`nulls.NULL_PLAIN_TEXT`, the random-text text too for
+  a model that reads text) and the cost rule, "about one replay of the run per draw (per offset for the time
+  shift)": a number comes only from a first run with `--null-estimate`. Options: `PROPOSED_NULL_DRAWS` (200)
+  draws, whose consequence says that the time shift enumerates its offsets and, when it is the main null and
+  unreachable, that it cannot run and how to reach it (among the remedies the `evaluation.nulls.kind: relabel`
+  patch, on a universe of at least two names; also in `time_shift_unreachable`'s fix); or none.
+- `timing`: `time_shift` only when the nominal plan is reachable, `relabel` only with at least
+  `nulls.RELABEL_MIN_SCORED` names, and `auto` (the default). It is not asked when neither can run (the warning
+  names the remedies) or when the only choice is a reachable time shift (what `auto` does anyway); a lone
+  `relabel` is asked, since `auto` would take the unreachable time shift. The rule name is not a condition; after
+  the run, `timing_not_tested` covers a larger book whose realised exposure varies.
 
 ## Clocks
 
@@ -208,7 +254,10 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
 - an entity whose prices stop for `stale_sessions` is closed at its mark times `1 + delisting_return` (long
   -30 %, short 0 %, disclosed `delisting_return_used`); prices that resume book the reversal;
 - at a decision whose booking equity is at or below zero the engine trades to all cash and journals `skipped:
-  equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings.
+  equity_depleted`; a universe below `min_size` skips the decision and keeps the holdings;
+- a universe name (members or static) with no price known yet at a decision is left out; the run discloses `never_priced`
+  with the member-decisions concerned, their share of all member-decisions and the names never priced over the
+  run (the first `engine.NEVER_PRICED_SHOWN`, sorted): a members table naming entities the price store lacks.
 
 A separate tally adds every P&L entry, and the ledger identity `cash + sum V = tally` is checked at every
 session close and every decision (`[ledger_identity]` is a ledger bug).
@@ -1089,8 +1138,9 @@ The order is fixed:
    above 0) up to the bankruptcy session in either `on_bankrupt` mode: `equity_weighted` (the default [OURS]: the
    sum of net exposure over the sum of booking equity) or `mean_of_ratios` (the mean of the per-session ratios, the
    result's `metrics.net_exposure`; a session after the equity collapses can read 35 for a 2.4x book and pull the
-   mean to 2.9)), both clamped to ±`EW_EXPOSURE_MAX` when used (disclosed `exposure_clamped`), `declared` (the constructor's net: `portfolio.net`, else the gross for a rule without a
-   short leg, else 0) or a number within ±`EW_EXPOSURE_MAX` (10). A negative ν is a short-only equal-weight book.
+   mean to 2.9)), both clamped to ±`EW_EXPOSURE_MAX` when used (disclosed `exposure_clamped`), `declared` (the constructor's net,
+   `declared_exposure`: `portfolio.net`, else the gross for a rule without a short leg, else 0; a leg the rule
+   cannot hold leaves its share in cash, so a short-only book declares `-gross / 2`) or a number within ±`EW_EXPOSURE_MAX` (10). A negative ν is a short-only equal-weight book.
    Below `evaluation.equal_weight.cash_below` (0.05 [OURS]: a dollar-neutral book realises a few percent of drift
    between decisions) in absolute value, the baseline is held at cash with no sheet built (`evaluate.cash_metrics`:
    the run's cash return on its sessions, no exposure, no trade; `sheet_hash` null, no registered quantity, `note`
@@ -1152,8 +1202,9 @@ The order is fixed:
    market-neutral book), `against: cash` (`plain` for the active return), `judged` none, `analytic_leg:
    "registered"`; `alpha` and `signal_link` are `not_applicable`. The matched book is an internal run through the
    real run's `PreparedRun` (the displayed baseline's when held at the same exposure). The result carries the
-   `exposure` and `net_leg` blocks, and the plain box's confidence line reads "net leg vs <reference> at <ν>x: t
-   <t>, Sidak p <p> over <n> trials" when the net leg judges.
+   `exposure` and `net_leg` blocks, and the plain box's confidence line reads "judged against an equal-weight book at
+   <ν>x exposure: t <t>, Šidák p <p> over <n> trials" (or the scaled benchmark, or the alpha) when the net leg
+   judges ([the result](#the-result-and-the-run-directory)).
 6. **Comparisons side by side** (`evaluate.comparisons`, `Evaluation.comparisons`, in the order of
    `evaluate.COMPARISONS`): `cash` (the net excess return), `equal_weight` (the return over the net leg's matched
    equal-weight book at its exposure; the `cash` figures with a `note` when that book is held at cash),
@@ -1175,7 +1226,7 @@ The order is fixed:
    the series `g − m k` with its `mean`, `annual` (× 252), EWC `t` and one-sided `p_one_sided` (`greater`: does the
    book still beat cash), `None` when no class declares a non-zero `cost_bp` (`declared_bp` lists those that do). A
    non-positive gross mean sets `loses_before_costs` and the break-even is reported as computed (at or below 0);
-   `text` (`costs.costs_text`) says "the strategy loses before costs: no cost level breaks even", else "break-even
+   `text` (`costs.costs_text`) says "the strategy does not beat cash before costs: no cost level breaks even", else "break-even
    cost <x> bp of the traded value; at twice the declared costs the mean excess is <y> a year, at five times <z>".
    The scaling is first order (the sizing does not follow the scaled costs) and borrow and financing, cash legs,
    are not scaled: disclosed `costs_scaled_first_order`.
@@ -1302,6 +1353,26 @@ step running), `dryrun_journal` and `done`; a dry run that raises writes `failed
   null-inputs leg's null) and one text run per random-text draw.
 
 ## The result and the run directory
+
+The evaluation blocks of `result.json` (absent, `None`, for a run cut before its evaluation): `hypothesis`,
+`registered`, `risk`, `search` (`counts`, `trials` with `merged_identical` and `min_common`, `correction`,
+`corrected_p`, `corrected_p_leg`, `dsr`, `ledger_check`, `by_quantity`), `baselines`, `nulls` (each leg:
+`kind`, `status`, `compared_on`, `observed`, `p` on the compared statistic, `observed_net`, `p_net`, ...), `mde`
+(with `annualised`), `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`, `ruin`, ...), `exposure`
+(`target_mean`, `realised`, ...), `net_leg`, `comparisons` (`cash`, `equal_weight`, `benchmark`, `alpha`) and
+`costs` (`break_even_bp`, `break_even_multiple`, `net_at` with each entry's `direction`, `loses_before_costs`,
+...). `nulls.*.p` is the p of the compared statistic (gross returns for a strategy-return quantity) under the
+same schema id: `compared_on` says which. The null run-time estimate is never written.
+
+The plain box (`plain`): `question`, `answer`, `lookahead`, `n_variants` (the ledger's and the family's counts,
+"(the sheet id: no family declared)" when the family is the default, the identical series merged), `mde_text`
+(with its annualised figure), `confidence` (the leg that judged: the corrected analytic p or the net leg's
+"judged against an equal-weight book at <x>x exposure: t <t>, Šidák p <p> over <n> trials", or "judged against the
+benchmark scaled to <x>x exposure", or "judged by its alpha on <benchmark>"; "the net leg cannot judge: the book's
+exposure <x>x is beyond ±10" for a matched book beyond its bound; the null p; "bankrupt on <date>"),
+`costs_text` (`costs.costs_text`), `null_text` (the plain words of each null leg that ran, `nulls.NULL_PLAIN_TEXT`,
+its p and "compared on gross returns (before costs); net p <p>", and the threshold sentence when the threshold is
+not 0) and `what_it_does_not_show`.
 
 Every run of this version is **exploratory**: `BacktestResult.result` is a `StrategyResult`
 (`quant-lab/backtest-result/v1`) that reports each quantity with its inference and no verdict; its plain box
@@ -1466,8 +1537,11 @@ ledgers consistently. Both counts are printed, the family's and the whole ledger
 the default discloses `family_defaulted` ("the family is the sheet id <id>: the ledger holds <n> variants in
 all"). Two moves escape the family count, and `validate` cannot see either: renaming the sheet id for each
 variant, and a sheet that ran under family F and then drops the line (it is then counted alone, in its sheet
-id's family). Keep one `family` name across every variant of an idea; the whole ledger's count is printed
-beside the family's.
+id's family). A new `family` name, or another ledger (a `QUANT_LAB_LEDGER` that points elsewhere, which is
+not disclosed as `private_ledger` since it is the ledger the run resolves as shared), restarts the count at one
+trial: the corrected p and `attainable` use the family's count, and the whole ledger's count printed beside it
+corrects nothing. A run's counts are also frozen at its own completion: variants recorded after it do not correct
+it (rerun it to read the current count). Keep one `family` name across every variant of an idea, and one ledger.
 
 **Older ledgers.** A start entry written before entries carried a variant hash has none and keys by its sheet
 hash; `LedgerEntry.dump()` leaves an absent `variant_hash` or `inference_hash` out of the canonical JSON, so every older line
@@ -1566,6 +1640,31 @@ what its parameters name, and the result reports every metric. Numbers are writt
 when `{:g}` would round; basis points as "5 bp"; dates and instants in ISO (UTC with `Z`); strings inside
 model parameters are quoted.
 
+Besides the fields, `explain` states the rules the evaluation applies to the sheet, before any run:
+- the family: the sheet id when none is declared (`search.FAMILY_DEFAULT`), `"*"` the whole ledger;
+- the bankruptcy policy (`on_bankrupt`, the worst value of a null draw bankrupt before it has a t, the
+  `bankrupt` degradation in both modes) and the ruin flag;
+- the null: the plain words of the main null (`nulls.NULL_PLAIN_TEXT`, chosen as `validate` does: the declared
+  kind, else the time shift on a static universe below `RELABEL_MEDIAN_MIN` names, else the relabelling), the
+  random-text words for a built-in model that reads text, and that the legs compare the HAR t on gross returns
+  with the net p beside it (`signal_link` compares the signal);
+- when the time shift is that main null, its formula with the sheet's numbers from
+  `nulls.time_shift_plan(sheet, nominal=True)` (no calendar read): the gap in decisions and sessions, the years
+  `min_independent` shifts need against the years the period gives, the reach (cannot run, tight, or the spare
+  shifts) and the offsets used when they are thinned. A plugin model's look-back is not read (its entry point
+  would touch installed metadata): the sentence then defers to `validate` [OURS]. Not stated under
+  `nulls.kind: relabel`;
+- the hypothesis' threshold, when not 0: "the null leg tests that a signal exists (no effect at all under the
+  null); the analytic leg tests the threshold <x>"; for a one-entity `signal_link`, "Both legs are required: the
+  Amihud-Hurvich slope and the time shift.";
+- the net leg on the declared net exposure (the run measures the gap on `net_leg.match`'s exposure): within the
+  threshold the plain leg; beyond it the matched reference, the threshold becoming the required margin over it;
+  and, for an `alpha` or `active_return` hypothesis on a book within the threshold of 0, that the benchmark likely
+  explains little;
+- the comparisons shown beside the registered test, the cost sensitivity (break-even cost, net excess at
+  `costs.COST_MULTIPLES` times the declared costs), the common dates per frequency and the identical-series merge
+  of `signal_link` variants.
+
 `strategy_schemas()` gives the JSON schemas of `quant-lab/strategy/v1` (every property with a description,
 many with examples, and the price example and a text sheet as top-level `examples`, both of which parse),
 `quant-lab/backtest-result/v1` and `quant-lab/journal/v1`, each with its name as `$id`. Descriptions and
@@ -1588,7 +1687,7 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   not parse) and prints `sheet` (`id`, `sheet_hash`) with `Explanation.to_dict()` (`text`, `sections`,
   `defaults_applied`, `hypothesis_sentence`); `--text` prints `text` alone, as golden-tested. A client shows it
   for approval before `run`.
-- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N] [--ledger PATH|off]` runs `dry_run_sheet` with the
+- `quant-lab backtest dryrun SHEET [--out DIR] [--workers N] [--ledger PATH|off] [--degraded-ok]` runs `dry_run_sheet` with the
   default criteria into `DIR`, by default `runs/dryrun/<sheet id>/` next to the sheet ([OURS]), `--workers` as
   for `run` (`min(4, os.cpu_count())` by default), `--ledger` as for `run` (the real run's search ledger). It
   prints `dir`, `files`, `sheet` (`id`, `sheet_hash`), `data_fingerprint`, `verdict`, `failing`, `legs` (each
@@ -1598,9 +1697,11 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   status (`journal.jsonl`, `result.json`, ...: a run directory, not a dry run's) is `[bad_out_dir]`, nothing
   removed. A `suspect` verdict exits `1` with `[dryrun_suspect]`
   (its failing lines) after `dryrun.json` is written; a clean dry run whose real run's decision lists degraded
-  reasons exits `3` with `[degraded_data]` and `[bankrupt]` as `run` does: the run cannot answer, which is not a
-  success; else `0`.
-- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]` runs the sheet on the catalog it builds
+  reasons exits `3` with `[degraded_data]`, `[bankrupt]`, `[reference_bankrupt]` and `[exposure_clamped]` as `run`
+  does: the run cannot
+  answer, which is not a success; `--degraded-ok` exits `0` there with the same lines as warnings; else `0`.
+- `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]
+  [--degraded-ok]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
   sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
   folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
@@ -1609,7 +1710,10 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `lookahead` (the status), `lookahead_box`, `journal`
   (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `default`, `off` or the given directory as `run_dir` is shown; `recorded`; `prefix_hash`,
-  the hash of the run's completion entry), `warnings` and `disclosures` (codes). `--no-lookahead` skips the
+  the hash of the run's completion entry), `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole
+  ledger), `family_variants`, `n_eff`; each `None` with `recorded: false`), `costs` (`break_even_bp`,
+  `loses_before_costs`), `warnings` and `disclosures` (codes). `degraded_reasons` lists the decision's reasons:
+  the `not_enough_data` ones, then `bankrupt`, `net_leg_reference_bankrupt` and `net_leg_exposure_clamped`. `--no-lookahead` skips the
   look-ahead test (the result discloses `lookahead_not_run`); without it the sheet's
   `evaluation.lookahead_check` decides. `--ledger PATH` records the run in that search ledger
   (`RunOptions.ledger`; a ledger other than the shared one is disclosed `private_ledger`), `--ledger off`
@@ -1629,9 +1733,13 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
   one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
   `[bad_out_dir]` before anything is written.
-- `quant-lab backtest status DIR` prints `status.json` as written (`state` `running`, `completed` or
-  `failed`; `phase`, `done`, `total`, `error`, `updated_at`). An MCP launches `run` in the background and
-  polls it.
+- `quant-lab backtest status DIR` prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
+  `done`, `total`, `error`, `updated_at`) through `jobs.observed_status`: a `running` status whose run lock no
+  live process holds (the run was killed) reads `state: failed`, `error` "interrupted: ..." and `written_state:
+  running` (with `fcntl`; elsewhere, or when the lock file cannot be read or locked, as written). The status is re-read
+  after the probe: one no longer `running` (the run just completed) is returned as it is, one that moved (a live
+  run wrote) is probed again, up to `jobs.OBSERVE_TRIES` times; a lock file unlinked under the probe (an orphaned
+  inode) reads as written. An MCP launches `run` in the background and polls it.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
   with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
@@ -1654,12 +1762,45 @@ written journal that does not check (`[journal_check_failed]`); or a journal che
 see [the decision rule's components](#evaluation): too few observations, ρ̂ᶜ at or above 1, fewer than 20
 independent shifts or usable draws, and `bankrupt`), exploratory runs included. The run directory is written and
 the summary printed first, then `quant-lab: [degraded_data] the data cannot answer: [...]` goes to stderr for the
-data reasons and `quant-lab: [bankrupt] the capital fell to zero on <date> ...` for a bankruptcy (both when both
-apply).
+data reasons, `quant-lab: [bankrupt] the capital fell to zero on <date> ...` for a bankruptcy, `quant-lab:
+[reference_bankrupt] the matched reference went bankrupt on <date> ...` for a net leg whose reference went bankrupt
+first (`net_leg_reference_bankrupt`) and `quant-lab: [exposure_clamped] the exposure <x>x is beyond the matched
+book's bound ...` (`net_leg_exposure_clamped`), one line each that applies, in the order of `degraded_reasons`. With `--degraded-ok` (`run` and `dryrun`) the code is `0`
+and the same lines are printed as warnings (`quant-lab: warning [<code>] ...`): for a client that reads the reasons
+itself. A failed look-ahead test, journal check or suspect dry run still exits `1`.
 "The data cannot answer" is not a success: an exit `0` would let a client, or an LLM driving the command, read
 a run that could never have shown the effect as one that looked and found an answer; the reasons are in the
 result's `decision` and the summary's `not_enough_data` [OURS]. A failed look-ahead test or journal check
 still exits `1`; with a vacuous look-ahead test as well, the code is `3` and both lines are printed.
+
+## For MCP clients
+
+A client that drives the commands for a user (a brainstorm, then a run) reads these.
+
+1. `backtest validate SHEET` and ask the open `questions`, in their order, each writing its `field` (an option's
+   `value` is a patch of dotted paths): `hypothesis` (`hypothesis`), `costs` (`instruments.<class>.cost_bp`, and
+   `cash.short_borrow_bp` for a book with a short leg), `cash` (`cash.rate`), `selected_at`
+   (`universe.static.selected_at`), `delisting_return` (`universe.delisting.delisting_return`), `benchmark`
+   (`<hypothesis or evaluation>.benchmark.entity`), `fill_time` (`schedule.time`,
+   `execution.availability.cutoff_local`), `model_card` (`signal.model`), `family` (`family`), `nulls`
+   (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`, asked when there is a choice that changes what runs).
+   Hold the user's `nulls` answer until step 3: the estimate needs a sheet without draws. Show the `warnings`,
+   among them `time_shift_unreachable`, `time_shift_tight`, `net_leg_will_judge`, `benchmark_explains_little`,
+   `no_costs` and `nulls_off`.
+2. `backtest explain SHEET --text` for the user's approval.
+3. A first exploratory run without null draws with `--null-estimate`: the summary's `null_estimate` gives the
+   seconds a null of 200 draws (or the time shift's offsets) would take with the workers. Then write the held
+   `nulls` answer (`evaluation.nulls.draws`).
+4. `backtest run SHEET`: show `plain.*`, `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`), `net_leg`,
+   `comparisons`, `costs`, `exposure`, `nulls.*.compared_on` and `p_net`, and the summary's `search`. A
+   `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
+   of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
+   validate again and read `time_shift_unreachable` before running it.
+
+Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
+an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,
+`[bankrupt]`, `[reference_bankrupt]` or `[exposure_clamped]` on stderr). `--degraded-ok` on `run` and `dryrun` turns `3` into `0` and
+prints the same lines as warnings; it never hides a `1`.
 
 ## Examples
 
@@ -1688,8 +1829,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
   0.080 and its random-text p 0.143 (indicative: measured before the relabelling's first-return map), and its
   dry run is clean. The price example registers `excess_return`,
   `greater`, with the `equal_weight` baseline and 200 relabelling draws; on seed 7 the planted momentum is
-  weak net of costs (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p is 0.0896 under the
-  first-return map.
+  weak (EWC t 0.97 over 1258 sessions, PSR 0.79) and its relabelling null p, compared on gross returns, is
+  0.0746 (0.0896 on net returns). Strengthening `DRIFT` is pending the owner's choice (a grid of six drifts is
+  recorded): the null's rejection stays an expected failure until then.
 
 ## Parameters register
 
@@ -1817,7 +1959,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | Amihud–Hurvich oversize disclosure | one-sided, `rho_c` at least 0.95 (or unknown) | `inference.AH_PERSISTENT_RHO` | [OURS] |
 | cost multiples | the net excess at 2x and 5x the declared costs, from the booked costs (first order: the sizing does not follow; borrow and financing not scaled); each tests beating cash (`direction` `greater`, whatever the hypothesis' direction), and a non-positive gross mean reads "does not beat cash before costs" | `costs.COST_MULTIPLES` | spec |
 | break-even cost | `1e4 mean(g) / mean(v)` bp of the traded value; `mean(g) / mean(k)` of the declared costs; a non-positive gross mean reported as computed | `costs.cost_sensitivity` | spec |
-| cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless, warned) | `validate.COST_TIERS` | [OURS] |
+| cost tiers of the costs answer | 5 + 25 bp borrow (liquid large caps), 10 + 50 (mid caps), 25 + 150 (small caps or hard to borrow), 0 + 0 (frictionless: `no_costs` warned for the trading cost; free borrowing is not warned) | `validate.COST_TIERS` | [OURS] |
 | varying exposure | the holding-time weighted sd of the targets' net weights above 0.1 discloses `timing_not_tested`; the rule name without it | `nulls.NET_EXPOSURE_VARIES_SD` | [OURS] |
 | net leg identical to its baseline | a judged series whose sd is at most 1e-9 times the strategy's returns' (rounding: a rule holding every name): t 0, p 1, no MDE, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference`, `evaluate.NET_LEG_IDENTICAL_TOL` | [OURS] |
 | exposure rounding | net exposures rounded to 12 decimals, so a mean target of 1.1 matches a baseline declared at 1.1 | `evaluate.EXPOSURE_DECIMALS` | [OURS] |
@@ -1850,7 +1992,10 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | look-ahead cold cache | the rerun's input services (or a factory's) with `cache=None`, so its engine makes a fresh `MeasureCache` | `lookahead._fresh_inputs` | cold cache from the spec; the route [OURS] |
 | `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
 | `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
-| validate questions | the eight questions, their wording, options and consequences; open while the field is not declared | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
+| validate questions | the eleven questions, their wording, options and consequences; open while the field is not declared (`timing` also needs a choice that changes what `auto` runs) | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
+| run lock retry | `run_lock` retries the exclusive lock for 0.05 s (every 0.005 s), opening the path afresh at each try, before `[run_in_progress]`, so a status probe's instant shared lock never refuses a starting run; a file system without `flock` is `[lock_unsupported]` | `jobs.LOCK_RETRY_SECONDS`, `jobs.LOCK_RETRY_STEP` | [OURS] |
+| status probe tries | a status that moves between the two reads around the probe is probed again, 3 times at most | `jobs.OBSERVE_TRIES` | [OURS] |
+| never-priced names shown | the first 5, sorted | `engine.NEVER_PRICED_SHOWN` | [OURS] |
 | validate answers | an option and the default are patches of dotted sheet paths; `<...>` strings are placeholders | `validate.Option`, `validate.Question` | [OURS] |
 | universe that never changes | warned over a period longer than 5 years; a static entity leaves when its last print is stale against the latest one (the sheet's `stale_sessions`), a members entity when a row is 0 or below | `validate.UNIVERSE_TURNOVER_MIN_YEARS` | 5 years from the spec; the leave rules [OURS] |
 | benchmark question options | the first 5 entities of the class with a price known at `period.as_of`, sorted | `validate.BENCHMARK_CANDIDATES_MAX` | [OURS] |

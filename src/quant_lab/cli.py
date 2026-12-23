@@ -10,7 +10,8 @@ exits ``3`` too, after writing the run directory, when the run's decision lists 
 (``degraded_reasons``: the ``not_enough_data`` reasons, ``[degraded_data]`` on stderr, then ``bankrupt``,
 ``[bankrupt]``, then ``net_leg_reference_bankrupt``, ``[reference_bankrupt]``, then ``net_leg_exposure_clamped``,
 ``[exposure_clamped]``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
-a ``suspect`` dry run exits ``1`` (``[dryrun_suspect]``) after writing ``dryrun.json``.
+``--degraded-ok`` on either exits ``0`` and prints those lines as warnings. A ``suspect`` dry run exits ``1``
+(``[dryrun_suspect]``) after writing ``dryrun.json``.
 
 A study or pre-registration argument may be a file or a folder (its ``prereg.yaml`` when present, else
 its ``study.yaml``); a file is recognised by its ``schema``. Relative paths in the study's source configs
@@ -68,6 +69,7 @@ import numpy as np
 import yaml
 
 from quant_lab.backtest import (
+    FAMILY_WHOLE_LEDGER,
     RUN_FILES,
     RunOptions,
     SheetError,
@@ -86,6 +88,7 @@ from quant_lab.backtest.jobs import (
     STATUS_FILE,
     check_clearable,
     clear_run_files,
+    observed_status,
     run_lock,
     scrub_paths,
     write_status,
@@ -500,8 +503,9 @@ UNREADABLE_CHECK = "readable"
 # ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``; exploratory runs included)
 # exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that order: ``quant-lab:
 # [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``, ``[reference_bankrupt] ...``
-# and ``[exposure_clamped] ...``: "the run cannot answer" is not a success [OURS]. An error exit (a failed
-# look-ahead test or journal check, a suspect dry run) takes precedence.
+# and ``[exposure_clamped] ...``: "the run cannot answer" is not a success [OURS]. ``--degraded-ok`` exits
+# ``EXIT_OK`` instead and prints the same lines as warnings (``quant-lab: warning [<code>] ...``). An error exit (a
+# failed look-ahead test or journal check, a suspect dry run) takes precedence either way.
 DEGRADED_CODE = "degraded_data"
 BANKRUPT_CODE = "bankrupt"
 REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"  # evaluate.REFERENCE_BANKRUPT_REASON (a test checks)
@@ -519,34 +523,48 @@ def _degraded_reasons(decision: dict | None) -> list[str]:
     return list(d.get("not_enough_data") or [])
 
 
-def _report_degraded(decision: dict | None, where: str, net_leg: dict | None = None) -> int:
-    """Print the degraded lines of ``decision`` (``where`` names the result: "the result's decision") and return
-    ``EXIT_DEGRADED``, or ``EXIT_OK`` when it lists no degraded reason. A net leg whose reference went bankrupt
-    first (``net_leg_reference_bankrupt``; ``net_leg`` the result's block, for its date) has its own line,
-    ``[reference_bankrupt]``."""
+def _degraded_lines(decision: dict | None, where: str, net_leg: dict | None = None) -> list[tuple[str, str]]:
+    """``(code, message)`` per degraded line of ``decision`` (``where`` names the result: "the result's
+    decision"), in the order of ``degraded_reasons``: ``degraded_data`` for the data reasons, ``bankrupt``,
+    ``reference_bankrupt`` (a net leg whose matched reference went bankrupt first; its date from ``net_leg``, the
+    result's block) and ``exposure_clamped`` (a book beyond the matched book's bound; its raw exposure)."""
     reasons = _degraded_reasons(decision)
+    out = []
     data = [
         r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON)
     ]
     if data:
-        msg = f"the data cannot answer: {data} (see {where})"
-        print(f"{PROG}: [{DEGRADED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+        out.append((DEGRADED_CODE, f"the data cannot answer: {data} (see {where})"))
     if BANKRUPT_CODE in reasons:
         bk = (decision or {}).get("bankrupt") or {}
         msg = (f"the capital fell to zero on {bk.get('session')} (on_bankrupt {bk.get('mode')}): the run cannot "
-               f"answer (see {where})")  # fmt: skip
-        print(f"{PROG}: [{BANKRUPT_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+               "answer")  # fmt: skip
+        out.append((BANKRUPT_CODE, f"{msg} (see {where})"))
     nl = net_leg or {}
     if REFERENCE_BANKRUPT_REASON in reasons:
         on = nl.get("reference_bankrupt") or "an unknown session"
-        msg = f"the matched reference went bankrupt on {on}: the net leg cannot judge (see {where})"
-        print(f"{PROG}: [{REFERENCE_BANKRUPT_CODE}] {scrub_paths(msg)}", file=sys.stderr)
+        msg = f"the matched reference went bankrupt on {on}: the net leg cannot judge"
+        out.append((REFERENCE_BANKRUPT_CODE, f"{msg} (see {where})"))
     if EXPOSURE_CLAMPED_REASON in reasons:
         raw = nl.get("exposure_raw")
         what = "an exposure" if raw is None else f"the exposure {raw:g}x"
-        msg = (f"{what} is beyond the matched book's bound: the net leg cannot judge (see {where})")  # fmt: skip
-        print(f"{PROG}: [{EXPOSURE_CLAMPED_CODE}] {scrub_paths(msg)}", file=sys.stderr)
-    return EXIT_DEGRADED if reasons else EXIT_OK
+        msg = f"{what} is beyond the matched book's bound: the net leg cannot judge"
+        out.append((EXPOSURE_CLAMPED_CODE, f"{msg} (see {where})"))
+    return out
+
+
+def _report_degraded(
+    decision: dict | None, where: str, net_leg: dict | None = None, *, degraded_ok: bool = False
+) -> int:
+    """Print the degraded lines of ``decision`` (``_degraded_lines``) and return ``EXIT_DEGRADED``, or ``EXIT_OK``
+    when it lists no degraded reason; with ``degraded_ok`` the lines are warnings and the code ``EXIT_OK``."""
+    lines = _degraded_lines(decision, where, net_leg)
+    for code, msg in lines:
+        if degraded_ok:
+            _warn(code, msg)
+        else:
+            print(f"{PROG}: [{code}] {scrub_paths(msg)}", file=sys.stderr)
+    return EXIT_DEGRADED if lines and not degraded_ok else EXIT_OK
 
 
 # ``--ledger off`` records nothing; any other value is the ledger directory (``./off`` names a folder "off").
@@ -687,6 +705,11 @@ def _backtest_run(args: argparse.Namespace) -> int:
                 "recorded": res.ledger["recorded"],
                 "prefix_hash": res.ledger["prefix_hash"],
             },
+            "search": _search_summary(result.search),
+            "costs": {
+                "break_even_bp": (result.costs or {}).get("break_even_bp"),
+                "loses_before_costs": (result.costs or {}).get("loses_before_costs"),
+            },
             "warnings": _codes(result.warnings),
             "disclosures": _codes(result.disclosures),
             **({"null_estimate": res.evaluation.null_estimate} if args.null_estimate else {}),
@@ -706,16 +729,42 @@ def _backtest_run(args: argparse.Namespace) -> int:
     if lookahead.status == "vacuous":
         _warn("lookahead_vacuous", lookahead.box_text())
         code = VACUOUS_LOOKAHEAD_EXIT
-    if _report_degraded(result.decision, "the result's decision", result.net_leg) == EXIT_DEGRADED:
+    if _report_degraded(result.decision, "the result's decision", result.net_leg,
+                        degraded_ok=args.degraded_ok) == EXIT_DEGRADED:  # fmt: skip
         code = EXIT_DEGRADED
     return code
+
+
+def _search_summary(search: dict | None) -> dict:
+    """The run summary's search counts: ``recorded`` (whether the run is in a search ledger), the ledger's
+    variants, the family (``"*"`` when it is the whole ledger) and its variants, and N_eff (``None`` each when
+    the run is not in a ledger)."""
+    counts = (search or {}).get("counts")
+    trials = (search or {}).get("trials") or {}
+    if not counts:
+        return {
+            "recorded": False,
+            "ledger_variants": None,
+            "family": None,
+            "family_variants": None,
+            "n_eff": None,
+        }
+    family = counts.get("family")
+    return {
+        "recorded": True,
+        "ledger_variants": counts.get("ledger_variants"),
+        "family": FAMILY_WHOLE_LEDGER if family is None else family,  # counted in the whole ledger
+        "family_variants": counts.get("family_variants"),
+        "n_eff": trials.get("n_eff"),
+    }
 
 
 def _backtest_dryrun(args: argparse.Namespace) -> int:
     """``dry_run_sheet`` into ``--out`` (default ``runs/dryrun/<sheet id>/`` next to the sheet) with the default
     criteria; a summary as JSON. Exit 1 (``[dryrun_suspect]``) on a suspect verdict, after ``dryrun.json`` is
     written; else 3 when the real run's decision lists degraded reasons (``[degraded_data]`` for the
-    ``not_enough_data`` reasons, ``[bankrupt]`` for a bankruptcy); else 0."""
+    ``not_enough_data`` reasons, ``[bankrupt]``, ``[reference_bankrupt]``, ``[exposure_clamped]``), 0 with
+    ``--degraded-ok``; else 0."""
     from quant_lab.backtest import load_strategy_result
 
     base = args.sheet.parent
@@ -746,7 +795,9 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
     )
     if d.verdict == "suspect":
         raise QuantLabError("dryrun_suspect", "the dry run is suspect: " + "; ".join(d.failing))
-    return _report_degraded(result.decision, "the run's decision", result.net_leg)
+    return _report_degraded(
+        result.decision, "the run's decision", result.net_leg, degraded_ok=args.degraded_ok
+    )
 
 
 def _backtest_validate(args: argparse.Namespace) -> int:
@@ -771,7 +822,7 @@ def _backtest_explain(args: argparse.Namespace) -> int:
 
 
 def _backtest_status(args: argparse.Namespace) -> int:
-    _print_json(read_status(args.dir))
+    _print_json(observed_status(args.dir))
     return EXIT_OK
 
 
@@ -960,6 +1011,14 @@ def _parser() -> argparse.ArgumentParser:
     def json_flag(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
 
+    def degraded_ok_flag(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--degraded-ok",
+            action="store_true",
+            help="exit 0 when the decision is degraded (not enough data, a bankruptcy), printing the reasons as "
+            "warnings; a failed look-ahead test, journal check or suspect dry run still exits 1",
+        )
+
     sp = bt.add_parser("run", help="run a strategy sheet into a run directory")
     sp.add_argument("sheet", type=Path)
     sp.add_argument(
@@ -987,6 +1046,7 @@ def _parser() -> argparse.ArgumentParser:
         help="time one null draw and print the null legs' run-time estimate (a sheet without null draws; "
         "never written to the result)",
     )
+    degraded_ok_flag(sp)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
     sp = bt.add_parser("status", help="the status file of a run directory")
@@ -1034,6 +1094,7 @@ def _parser() -> argparse.ArgumentParser:
         help="search ledger of the real run, or 'off' to record nothing (default: QUANT_LAB_LEDGER, else "
         "~/.quant-lab/ledger/)",
     )
+    degraded_ok_flag(sp)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_dryrun, unexpected="dryrun_failed"))
     return p

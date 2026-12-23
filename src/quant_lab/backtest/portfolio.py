@@ -61,6 +61,28 @@ class Constructor(Protocol):
     def construct(self, ctx, prediction) -> Target: ...
 
 
+def has_long_leg(spec) -> bool:
+    """Whether the rule can hold a long position (``rank`` and ``score`` can)."""
+    rule = spec.rule
+    if rule == "quantile":
+        return spec.quantile.long != "none"
+    if rule == "top_k":
+        return spec.top_k.k > 0
+    if rule == "threshold":
+        return spec.threshold.long_above is not None
+    return True
+
+
+def effective_net(spec) -> float:
+    """The net exposure the constructor builds when both legs fill: the long leg ``(gross + net) / 2`` and the short
+    leg ``(gross - net) / 2`` (``net`` defaulting to 0 with a short leg, else the gross), a leg the rule cannot hold
+    leaving its share in cash (a short-only book reads ``-gross / 2`` by default)."""
+    short = has_short_leg(spec)
+    net = spec.net if spec.net is not None else (0.0 if short else spec.gross)
+    long_ = (spec.gross + net) / 2.0 if has_long_leg(spec) else 0.0
+    return float(long_ - ((spec.gross - net) / 2.0 if short else 0.0))
+
+
 def has_short_leg(spec) -> bool:
     if spec.long_only:
         return False

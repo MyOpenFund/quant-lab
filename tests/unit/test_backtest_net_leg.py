@@ -336,7 +336,11 @@ def test_the_result_shows_the_net_leg_not_the_plain_dsr():
     assert e.search.to_dict()["corrected_p_leg"] == "registered"
     r = real.result
     assert r.net_leg["against"] == "equal_weight" and r.exposure["target_mean"] == 2.0
-    assert r.plain.confidence.startswith("net leg vs equal weight at 2x: t 0, Sidak p 1 over 1 trial")
+    assert r.plain.confidence.startswith(
+        "judged against an equal-weight book at 2x exposure: t 0, Šidák p 1 over 1 trial"
+    )
+    assert r.comparisons["equal_weight"]["exposure"] == 2.0 and set(r.comparisons) >= {"cash", "equal_weight"}
+    assert r.costs is not None and "break_even_bp" in r.costs
     assert "DSR" not in r.plain.confidence and "PSR" not in r.plain.confidence
 
 
@@ -570,3 +574,25 @@ def test_a_non_finite_exposure_is_not_clamped_to_the_bound(monkeypatch):
     w = index_book_world(gross=2.0, years=1, drift_annual=0.02, n_names=4)
     s = w.sheet()
     assert ev._net_leg_raw_exposure(s, w.real(s)) == 0.0
+
+
+def test_the_plain_box_says_a_clamped_net_leg_cannot_judge():
+    w = index_book_world(gross=12.0, years=1, drift_annual=0.02, n_names=4, vol_annual=0.001)
+    r = w.real(w.sheet()).result
+    assert r.plain.confidence.startswith("the net leg cannot judge: the book's exposure 12x is beyond ±10")
+
+
+def test_a_short_only_book_declares_the_net_it_builds():
+    """A threshold book with a short leg only: half the gross stays in cash, the declared net is -0.5, the
+    declared equal-weight baseline a -0.5x book, and explain expects the net leg to judge."""
+    from quant_lab.backtest.explain import net_leg_judges
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.08, n_names=4, n_long=2)
+    pf = {"threshold": {"short_below": 0.5}, "long_only": False}
+    assert ev.declared_exposure(w.sheet(portfolio=pf)) == -0.5
+    e = w.evaluate(
+        portfolio=pf, evaluation={"baselines": ["equal_weight"], "equal_weight": {"exposure": "declared"}}
+    )
+    assert e.exposure["declared"] == -0.5
+    assert next(b for b in e.baselines if b.name == "equal_weight").exposure == -0.5
+    assert net_leg_judges(w.sheet(portfolio=pf))

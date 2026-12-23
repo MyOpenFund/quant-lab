@@ -187,6 +187,19 @@ def list_models() -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in sorted(found.items())}
 
 
+def builtin_model_info(name: str, version: str, params: Mapping[str, Any] | None = None):
+    """The ``ModelInfo`` of a registered (built-in or ``@model``) model built from ``params``, reading no entry
+    point (no installed metadata, no plugin import); ``None`` for a model the registry lacks or bad params. For
+    ``explain``, which reads only the sheet."""
+    cls = _REGISTRY.get(name, {}).get(str(version))
+    if cls is None:
+        return None
+    try:
+        return cls(cls.info.params.model_validate(dict(params or {}))).info
+    except (ValidationError, QuantLabError):
+        return None
+
+
 def build_model(name: str, version: str, params: Mapping[str, Any] | None = None):
     """The registry first, then the ``quant_lab.models`` entry points named ``name``. Refused: an unknown
     name, a version that is not there, bad params, a broken plugin, or a plugin colliding with a registered

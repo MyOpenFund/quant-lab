@@ -518,7 +518,7 @@ def test_evaluation_to_dict_is_json(s, cat, real):
 
 def test_result_blocks_and_plain_box(s, cat, real):
     r = real.result
-    assert r.plain.answer == "indication, not a test" and "variants tried" in r.plain.n_variants
+    assert r.plain.answer == "indication, not a test" and " tried" in r.plain.n_variants
     assert r.decision["verdict"] is None and r.hypothesis == {"quantity": "excess_return", "direction": "greater",
                                                               "threshold": 0.0, "benchmark": None}  # fmt: skip
     assert r.registered["quantity"] == "excess_return" and r.search["correction"] == "dsr"
@@ -528,7 +528,7 @@ def test_result_blocks_and_plain_box(s, cat, real):
     x = r.mde["excess_return"]["value"]
     assert f"{x:.4g}" in r.plain.mde_text
     assert "PSR" in r.plain.confidence and f"{r.search['dsr']['dsr']:.4g}" in r.plain.confidence
-    assert "1 variants tried" in r.plain.n_variants or "1 variant tried" in r.plain.n_variants
+    assert "1 variant tried" in r.plain.n_variants and "1 variants" not in r.plain.n_variants
     assert not any("variants tried" in x for x in r.plain.what_it_does_not_show)
     assert any("null" in x for x in r.plain.what_it_does_not_show)
 
@@ -1568,3 +1568,10 @@ def test_mde_annualised_on_the_t_form_and_not_for_a_rank_ic(world, cat):
     ic = _sheet(world, hypothesis={"quantity": "signal_link", "direction": "greater"})
     mi = evaluate(ic, cat, run_backtest(ic, cat)).mde["signal_link"]
     assert mi["annualised"] is None and mi["annualised_reason"] == "not a return"
+
+
+def test_a_missing_observed_t_from_a_series_hole_keeps_its_reason():
+    leg = _leg(status="not_enough_data", observed=math.nan, p=math.nan, n_used=0)
+    r = _inference(reason="series_hole", t=math.nan)
+    d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
+    assert d["not_enough_data"] == ["series_hole"] and not d["attainable"]

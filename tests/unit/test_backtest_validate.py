@@ -80,12 +80,13 @@ def complete(**over) -> dict:
     """A sheet that answers every question and passes the confirmatory checks without a catalog."""
     d = sheet_dict(
         instruments={"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 5}},
-        cash={"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}},
+        cash={"rate": {"source": "mkt", "series_id": "rate", "entity": "cash"}, "short_borrow_bp": 25},
         universe={"static": {"entities": ["A", "B", "C"], "selected_at": "2020-01-01T00:00:00Z"}},
         schedule={"weekly": "tue", "time": "16:00"},
         execution={"availability": {"cutoff_local": "16:00"}},
         hypothesis={"quantity": "excess_return", "direction": "greater"},
-        evaluation={"baselines": ["equal_weight"], "nulls": {"draws": 200}},
+        evaluation={"baselines": ["equal_weight"], "nulls": {"draws": 200, "kind": "relabel"}},
+        family="momentum-test",
     )  # fmt: skip
     d.update(over)
     return d
@@ -249,7 +250,7 @@ def test_one_entity_needs_no_equal_weight_baseline():
 
 
 def test_explicit_zero_costs_closes_the_question_keeps_the_warning():
-    d = sheet_dict()
+    d = sheet_dict(cash={"short_borrow_bp": 0})
     d["instruments"]["stock"]["cost_bp"] = 0
     v = validate_sheet(d)
     assert "costs" not in ids(v.questions) and "no_costs" in codes(v.warnings)
@@ -259,7 +260,7 @@ def test_one_class_with_costs_closes_the_question_and_the_warning():
     d = sheet_dict(instruments={
         "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 5},
         "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
-    })  # fmt: skip
+    }, cash={"short_borrow_bp": 25})  # fmt: skip
     v = validate_sheet(d)
     assert "costs" not in ids(v.questions) and "no_costs" not in codes(v.warnings)
 
@@ -270,7 +271,11 @@ def test_costs_question_writes_every_class():
         "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level"},
     })  # fmt: skip
     q = next(q for q in validate_sheet(d).questions if q.id == "costs")
-    assert set(q.options[0].value) == {"instruments.stock.cost_bp", "instruments.idx.cost_bp"}
+    assert set(q.options[0].value) == {
+        "instruments.stock.cost_bp",
+        "instruments.idx.cost_bp",
+        "cash.short_borrow_bp",
+    }
     assert q.field == "instruments.stock.cost_bp" and "stock, idx" in q.question
 
 
@@ -325,7 +330,16 @@ def test_validate_warns_the_baselines_the_evaluation_requires(tmp_path, example,
 
 
 def test_questions_on_a_bare_sheet():
-    assert ids(validate_sheet(BARE).questions) == ["hypothesis", "costs", "cash", "selected_at", "fill_time"]
+    assert ids(validate_sheet(BARE).questions) == [
+        "hypothesis",
+        "costs",
+        "cash",
+        "selected_at",
+        "fill_time",
+        "family",
+        "nulls",
+        "timing",
+    ]  # fmt: skip  (the time shift cannot run on a year: relabel is the only patch that runs)
 
 
 def test_members_universe_asks_for_the_delisting_return():
@@ -388,8 +402,8 @@ def test_model_without_card_asks(monkeypatch):
 
     monkeypatch.setattr(Momentum, "info", replace(Momentum.info, card=None))
     monkeypatch.setattr(Momentum, "__init__", lambda self, p: setattr(self, "params", p))
-    q = validate_sheet(BARE).questions
-    assert ids(q)[-1] == "model_card" and "'momentum'" in q[-1].question
+    q = question(validate_sheet(BARE), "model_card")
+    assert ids(validate_sheet(BARE).questions)[-4] == "model_card" and "'momentum'" in q.question
 
 
 def test_deterministic():
@@ -576,3 +590,355 @@ def test_confirmatory_data_that_cannot_be_checked_is_an_error(tmp_path):
     assert not v.ok and "catalog_not_checked" in codes(v.errors)
     assert "catalog_not_checked" not in codes(v.warnings)
     assert "catalog_not_checked" in codes(validate_sheet(p).warnings) and validate_sheet(p).ok
+
+
+# --- family, null draws, timing, borrow and the pre-run reach of the nulls ----------------------------------
+
+
+def question(v: Validation, qid: str):
+    return next(q for q in v.questions if q.id == qid)
+
+
+def warning(v: Validation, code: str):
+    (w,) = at(v.warnings, code)
+    return w
+
+
+def one_entity_raw(model=None, monthly=False, years=1, **over) -> dict:
+    """One entity held long by its score, ``years`` calendar years from 2000-01-01."""
+    d = sheet_dict(
+        universe={"static": {"entities": ["A"]}},
+        portfolio={"score": {}, "long_only": True},
+        schedule={"monthly": "last"} if monthly else {"weekly": "tue"},
+        period={
+            "start": "2000-01-01",
+            "end": f"{1999 + years}-12-31",
+            "as_of": f"{2000 + years}-01-31T00:00:00Z",
+        },
+        **over,
+    )
+    if model is not None:
+        d["signal"] = {"model": {"version": "1", **model}}
+    return d
+
+
+def static_raw(n: int, rule: str = "threshold", **over) -> dict:
+    pf = (
+        {"threshold": {"long_above": 0.0}}
+        if rule == "threshold"
+        else {"quantile": {"n": 5, "long": "top", "short": "bottom"}}
+    )
+    # 10 years and a 60-session momentum: a time shift that can run
+    over.setdefault("period", {"start": "2010-01-01", "end": "2019-12-31", "as_of": "2020-01-31T00:00:00Z"})
+    over.setdefault("model_params", {"lookback": 60})
+    return sheet_dict(universe={"static": {"entities": [f"E{i}" for i in range(n)]}}, portfolio=pf, **over)
+
+
+def _costed(d: dict, cost_bp) -> dict:
+    if cost_bp is not None:
+        d["instruments"]["stock"]["cost_bp"] = cost_bp
+    return d
+
+
+def long_only_raw(gross: float = 1.0, cost_bp=None, hypothesis="excess_return") -> dict:
+    d = sheet_dict(
+        portfolio={"quantile": {"n": 3, "long": "top", "short": "none"}, "gross": gross},
+        hypothesis={"quantity": hypothesis, "direction": "greater"},
+    )
+    return _costed(d, cost_bp)
+
+
+BENCH = {"instrument": "stock", "entity": "SPX"}
+
+
+def long_short_raw(cost_bp=None, hypothesis="excess_return") -> dict:
+    h = {"quantity": hypothesis, "direction": "greater"}
+    if hypothesis in ("alpha", "active_return"):
+        h["benchmark"] = BENCH
+    return _costed(sheet_dict(hypothesis=h), cost_bp)
+
+
+def qids(v: Validation) -> list[str]:
+    return ids(v.questions)
+
+
+def wcodes(v: Validation) -> set[str]:
+    return codes(v.warnings)
+
+
+def test_family_question_proposes_the_id_and_offers_the_whole_ledger():
+    from quant_lab.backtest.sheet import FAMILY_WHOLE_LEDGER
+
+    q = question(validate_sheet(BARE), "family")
+    assert q.field == "family"
+    assert q.options[0].value == {"family": "momentum-test"} and q.default == {"family": "momentum-test"}
+    assert {"family": FAMILY_WHOLE_LEDGER} in [o.value for o in q.options]
+    assert {"family": None} not in [o.value for o in q.options]
+    assert "family" not in qids(validate_sheet(sheet_dict(family="mom")))
+
+
+def test_family_question_default_follows_the_family_default(monkeypatch):
+    from quant_lab.backtest import search
+
+    monkeypatch.setattr(search, "FAMILY_DEFAULT", "ledger")
+    assert question(validate_sheet(BARE), "family").default == {"family": "*"}
+
+
+def test_nulls_question_has_plain_words_and_200():
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+    from quant_lab.backtest.validate import PROPOSED_NULL_DRAWS
+
+    q = question(validate_sheet(static_raw(500, rule="quantile")), "nulls")
+    assert q.field == "evaluation.nulls.draws"
+    assert (
+        q.options[0].value
+        == {"evaluation.nulls.draws": PROPOSED_NULL_DRAWS}
+        == {"evaluation.nulls.draws": 200}
+    )
+    assert NULL_PLAIN_TEXT["relabel"] in q.why and "one replay of the run per draw" in q.why
+    assert "--null-estimate" in q.why
+    assert q.default == {"evaluation.nulls.draws": None}
+    assert "nulls" not in qids(validate_sheet(sheet_dict(evaluation={"nulls": {"draws": 50}})))
+
+
+def test_nulls_question_on_a_time_shift_says_it_enumerates():
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    q = question(
+        validate_sheet(one_entity_raw(model={"name": "momentum", "params": {"lookback": 60}}, years=10)),
+        "nulls",
+    )
+    assert NULL_PLAIN_TEXT["time_shift"] in q.why and "enumerates" in q.options[0].consequence
+
+
+def test_unreachable_time_shift_warned_and_not_offered():  # 12-1 momentum, one entity, monthly, 20 y
+    v = validate_sheet(
+        one_entity_raw(
+            model={"name": "momentum", "params": {"lookback": 252, "skip": 21}}, monthly=True, years=20
+        )
+    )
+    w = warning(v, "time_shift_unreachable")
+    assert w.path == "evaluation.nulls.time_shift"
+    assert "23.3 years" in w.message and "20.0 years" in w.message
+    assert "timing" not in qids(
+        v
+    )  # neither null can run here: nothing to choose, the warning names the remedies
+    c = question(v, "nulls").options[0].consequence
+    assert "time_shift_unreachable" in c and "min_independent" in c
+
+
+@pytest.mark.parametrize(
+    "raw, asked",
+    [(static_raw(500, rule="quantile"), False), (static_raw(5), True), (one_entity_raw(), False),
+     (static_raw(500, rule="threshold"), False), (members_sheet(), False)],
+)  # fmt: skip
+def test_timing_question_only_on_few_names(raw, asked):
+    assert ("timing" in qids(validate_sheet(raw))) is asked
+
+
+def test_timing_question_options():
+    q = question(validate_sheet(static_raw(5)), "timing")
+    assert q.field == "evaluation.nulls.kind" and q.default == {"evaluation.nulls.kind": "auto"}
+    assert {"evaluation.nulls.kind": "relabel"} in [o.value for o in q.options]
+    assert {"evaluation.nulls.kind": "time_shift"} in [o.value for o in q.options]
+    reachable = one_entity_raw(model={"name": "momentum", "params": {"lookback": 60}}, years=10)
+    assert "timing" not in qids(validate_sheet(reachable))  # time_shift alone: auto takes it, nothing to ask
+    few = static_raw(
+        5,
+        period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+        model_params={"lookback": 252},
+    )  # unreachable: relabel alone is the only patch that runs, so it is asked
+    q = question(validate_sheet(few), "timing")
+    assert [o.value for o in q.options] == [
+        {"evaluation.nulls.kind": "relabel"},
+        {"evaluation.nulls.kind": "auto"},
+    ]
+    assert "cannot run" in q.options[-1].consequence
+    d = static_raw(5)
+    d["evaluation"] = {"nulls": {"kind": "relabel"}}
+    assert "timing" not in qids(validate_sheet(d))
+
+
+def test_costs_question_asks_borrow_for_a_short_book():
+    q = question(validate_sheet(long_short_raw(cost_bp=10)), "costs")  # cost declared, borrow not
+    assert all(set(o.value) == {"cash.short_borrow_bp"} for o in q.options)
+    assert q.field == "cash.short_borrow_bp"
+    q = question(validate_sheet(long_short_raw()), "costs")
+    from quant_lab.backtest.validate import COST_TIERS
+
+    assert [o.value for o in q.options] == [
+        {"instruments.stock.cost_bp": c, "cash.short_borrow_bp": b} for c, b, _ in COST_TIERS
+    ]
+    assert "liquid large caps" in q.options[0].consequence
+
+
+def test_costs_question_closed_for_long_only_with_costs():
+    assert "costs" not in qids(validate_sheet(long_only_raw(cost_bp=10)))
+    q = question(validate_sheet(long_only_raw()), "costs")
+    assert all(set(o.value) == {"instruments.stock.cost_bp"} for o in q.options)
+    d = long_short_raw(cost_bp=10)
+    d["cash"] = {"short_borrow_bp": 40}
+    assert "costs" not in qids(validate_sheet(d))
+
+
+def test_tight_time_shift_warned():  # MA 20/200 monthly, 20 y, one entity: zero spare shifts
+    raw = one_entity_raw(
+        model={"name": "moving_average", "params": {"fast": 20, "slow": 200}}, monthly=True, years=20
+    )
+    w = warning(validate_sheet(raw), "time_shift_tight")
+    assert "200 sessions of data before the period start" in w.message and "20.0 years" in w.message
+    assert "time_shift_unreachable" not in wcodes(validate_sheet(raw))
+
+
+def test_time_shift_warnings_only_when_it_is_the_main_null():
+    raw = one_entity_raw(
+        model={"name": "momentum", "params": {"lookback": 252, "skip": 21}}, monthly=True, years=20
+    )
+    assert "time_shift_unreachable" not in wcodes(validate_sheet(static_raw(500, rule="quantile")))
+    forced = static_raw(
+        500,
+        rule="quantile",
+        evaluation={"nulls": {"kind": "time_shift"}},
+        model_params={"lookback": 252},
+        period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+    )
+    assert "time_shift_unreachable" in wcodes(validate_sheet(forced))
+    raw["evaluation"] = {"nulls": {"kind": "relabel"}}
+    assert "time_shift_unreachable" not in wcodes(validate_sheet(raw))
+
+
+def test_long_biased_and_low_beta_warnings():
+    w = warning(validate_sheet(long_only_raw(gross=2.0)), "net_leg_will_judge")
+    assert w.path == "evaluation.net_leg" and "equal-weight" in w.message
+    assert "net_leg_will_judge" not in wcodes(validate_sheet(long_short_raw()))
+    assert "net_leg_will_judge" not in wcodes(validate_sheet(long_only_raw(hypothesis="signal_link")))
+    w = warning(validate_sheet(long_short_raw(hypothesis="alpha")), "benchmark_explains_little")
+    assert w.path == "hypothesis.benchmark"
+    assert "benchmark_explains_little" not in wcodes(validate_sheet(long_short_raw()))
+    d = long_only_raw(hypothesis="alpha")
+    d["hypothesis"]["benchmark"] = BENCH
+    assert "benchmark_explains_little" not in wcodes(validate_sheet(d))
+
+
+def test_changed_null_and_search_parameters_warned():
+    d = sheet_dict(
+        evaluation={"nulls": {"time_shift": {"min_independent": 10}}, "search": {"common_dates_decision": 40}}
+    )
+    v = validate_sheet(d)
+    assert warning(v, "time_shift_parameters_changed").path == "evaluation.nulls.time_shift"
+    assert warning(v, "search_parameters_changed").path == "evaluation.search"
+    assert not {"time_shift_parameters_changed", "search_parameters_changed"} & wcodes(validate_sheet(BARE))
+
+
+def test_question_order_is_fixed():  # static 5 names, threshold rule, nothing declared
+    ids_ = qids(validate_sheet(static_raw(5)))
+    assert {"family", "nulls", "timing"} <= set(ids_) and ids_ == sorted(ids_, key=list(QUESTIONS).index)
+    assert list(QUESTIONS)[-3:] == ["family", "nulls", "timing"]
+
+
+# --- validate builds what the run builds first ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("over", "path", "code"),
+    [
+        ({"period": {"start": "2020-01-02", "end": "2020-12-31", "as_of": "2020-06-01T00:00:00Z"}},
+         "period.as_of", "decision_after_as_of"),
+        ({"schedule": {"weekly": "tue", "calendar": "XXXX"}}, "schedule.calendar", "unknown_calendar"),
+        ({"execution": {"executor": "foo"}}, "execution.executor", "unknown_executor"),
+    ],
+)  # fmt: skip
+def test_validate_reports_what_the_run_refuses_before_it_starts(over, path, code):
+    v = validate_sheet(sheet_dict(**over))
+    assert not v.ok and (path, code) in {(p.path, p.code) for p in v.errors}
+
+
+def test_validate_runs_the_input_checks_on_the_catalog():
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.price("A", date(2024, 3, 2), 100.0)  # a Saturday
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert ("instruments", "not_a_session") in {(p.path, p.code) for p in v.errors}
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.price("B", date(2024, 3, 6), 0.0)  # a Wednesday, between the weekly prints
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert ("instruments", "bad_price") in {(p.path, p.code) for p in v.errors}
+
+
+# --- what a null compares, the net leg in the hypothesis, the timing and borrow answers --------------------
+
+
+def test_null_plain_texts_name_no_compared_object():
+    from quant_lab.backtest.nulls import NULL_PLAIN_TEXT
+
+    for text in NULL_PLAIN_TEXT.values():
+        assert "before costs" not in text and "gross" not in text and "books" not in text
+
+
+def test_nulls_question_says_what_is_compared_per_quantity():
+    sig = one_entity_raw(model={"name": "momentum", "params": {"lookback": 60}}, years=10,
+                         hypothesis={"quantity": "signal_link", "direction": "greater"})  # fmt: skip
+    q = question(validate_sheet(sig), "nulls")
+    assert "the signal itself" in q.why and "before costs" not in q.why
+    assert q.question.startswith("Should the run test its result against the time-shift null?")
+    q = question(validate_sheet(static_raw(500, rule="quantile")), "nulls")
+    assert "returns before costs (gross)" in q.why and "random draws" in q.question
+
+
+def test_hypothesis_option_names_the_net_leg():
+    q = question(validate_sheet(BARE), "hypothesis")
+    first = q.options[0].consequence
+    assert (
+        "deflated Sharpe ratio" in first
+        and "or, for a long-biased book, the net leg against its matched reference" in first
+    )
+
+
+def test_a_short_only_book_is_read_at_the_net_the_constructor_builds():
+    """long: none leaves the long half of the gross in cash: the book's net is -gross/2, not 0."""
+    from quant_lab.backtest.portfolio import effective_net
+
+    d = sheet_dict(portfolio={"quantile": {"n": 3, "long": "none", "short": "bottom"}},
+                   hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
+    assert effective_net(parse_sheet(d).portfolio) == -0.5
+    assert "declared net exposure -0.5" in warning(validate_sheet(d), "net_leg_will_judge").message
+    assert effective_net(parse_sheet(BARE).portfolio) == 0.0
+    assert effective_net(parse_sheet(long_only_raw(gross=2.0)).portfolio) == 2.0
+
+
+def test_the_zero_tier_says_what_is_warned():
+    q = question(validate_sheet(long_short_raw()), "costs")
+    zero = q.options[-1].consequence
+    assert "no_costs warning stays" in zero and "borrowing is free" in zero and "(warned)" not in zero
+    q = question(validate_sheet(long_short_raw(cost_bp=10)), "costs")
+    assert "borrowing is free" in q.options[-1].consequence and "no_costs" not in q.options[-1].consequence
+
+
+def test_star_is_refused_as_a_sheet_id():
+    v = validate_sheet(sheet_dict(id="*"))
+    assert ("id", "reserved_id") in {(p.path, p.code) for p in v.errors}
+
+
+def test_input_errors_land_at_universe_and_no_decisions_at_period(monkeypatch):
+    from quant_lab.backtest import universe
+    from quant_lab.errors import QuantLabError
+
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+
+    def refuse(*a, **k):
+        raise QuantLabError("bad_members", "the members table cannot be read")
+
+    monkeypatch.setattr(universe.UniverseRule, "from_sheet", staticmethod(refuse))
+    v = validate_sheet(world_sheet(w), catalog=w.catalog())
+    assert ("universe", "bad_members") in {(p.path, p.code) for p in v.errors}
+    d = sheet_dict(period={"start": "2020-01-04", "end": "2020-01-05", "as_of": "2021-01-31T00:00:00Z"})
+    assert ("period", "no_decisions") in {(p.path, p.code) for p in validate_sheet(d).errors}
+
+
+def test_the_unreachable_time_shift_names_the_relabel_patch():
+    few = static_raw(5, period={"start": "2020-01-02", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"},
+                     model_params={"lookback": 252})  # fmt: skip
+    v = validate_sheet(few)
+    assert "evaluation.nulls.kind: relabel" in warning(v, "time_shift_unreachable").fix
+    assert "evaluation.nulls.kind: relabel" in question(v, "nulls").options[0].consequence
+    one = one_entity_raw()  # one name: no relabel patch to name
+    assert "evaluation.nulls.kind: relabel" not in warning(validate_sheet(one), "time_shift_unreachable").fix

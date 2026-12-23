@@ -78,6 +78,8 @@ __all__ = ["DECISION_STREAM", "DRYRUN_STREAM", "DUST_UNITS", "INJECTION_STREAM",
 # Orders below this many units are not placed [OURS: rebalancing a position already at its target leaves float
 # dust of about 1e-17 units, which is no trade].
 DUST_UNITS = 1e-15
+NEVER_PRICED_SHOWN = 5
+"""How many names the ``never_priced`` disclosure lists (the first, sorted)."""
 
 DECISION_STREAM = 0
 LOOKAHEAD_STREAM = 1
@@ -604,6 +606,8 @@ def _run(
     cache_start = cache.stats if cache is not None else None
     rate = _rate_reader(sheet, root)
     counters: Counter = Counter()
+    member_slots = 0  # member-decisions, the denominator of never_priced
+    unpriced: set[str] = set()  # members seen without any price known yet
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
     system_tables, price_tables = _table_sets(sheet, catalog)
     exposures: list[tuple[date, float, float]] = []
@@ -768,6 +772,8 @@ def _run(
         member_codes = [code(e) for e in members]
         priced = [e for e, i in zip(members, member_codes, strict=True) if i is not None and ok[i]]
         counters["never_priced"] += member_codes.count(None)
+        member_slots += len(members)
+        unpriced.update(e for e, i in zip(members, member_codes, strict=True) if i is None)
         universe = tuple(sorted(priced))
         equity = ledger.equity
         res.decision_equity[d.index] = equity
@@ -896,6 +902,14 @@ def _run(
                 else "fell below zero: it lost more than its running peak")  # fmt: skip
         disc.append(Disclosure("ruin_level_reached", f"the attribution equity {fall} on "
                                f"{res.ruin.session.isoformat()} (ruin_level {res.ruin.level:g}): a flag only"))  # fmt: skip
+    if counters.get("never_priced"):
+        n = counters["never_priced"]
+        never = sorted(e for e in unpriced if ledger.codes().get(e) is None)
+        shown = ", ".join(never[:NEVER_PRICED_SHOWN]) + (", ..." if len(never) > NEVER_PRICED_SHOWN else "")
+        disc.append(Disclosure("never_priced", f"{n} member-decision(s) ({100.0 * n / member_slots:.1f} % of "
+                               f"{member_slots}) had no price known yet and were left out of the universe; "
+                               f"{len(never)} name(s) never priced over the run" + (f" ({shown})" if never else ""),
+                               n))  # fmt: skip
     if counters.get("skipped_universe_too_small"):
         disc.append(Disclosure("universe_too_small", f"{counters['skipped_universe_too_small']} decision(s) skipped "
                                f"with fewer than {sheet.universe.min_size} tradable name(s): holdings kept",
