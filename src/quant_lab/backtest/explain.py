@@ -416,20 +416,38 @@ def _schedule(s: StrategySheet, d: _Defaults) -> list[str]:
         rolls = f"Roll {sc.roll}{roll} is read by weekly schedules only."
     return [
         f"Decisions {when}, on the {sc.calendar} calendar" + d(sc, "calendar", "schedule.calendar") +
-        _decision_time(sc, d) + ".",
+        _decision_time(s, d) + ".",
         rolls,
         "Each decision sees only what was known at its instant.",
     ]  # fmt: skip
 
 
-def _decision_time(sc, d: _Defaults) -> str:
+def _close_words(s: StrategySheet) -> str:
+    """`` (16:30 London on a regular day)``: the calendar's regular close over the period; empty for a calendar
+    that is not known."""
+    from quant_lab.backtest.schedule import calendar_place, regular_close
+    from quant_lab.errors import QuantLabError
+
+    try:
+        close = regular_close(s.schedule.calendar, s.period.start, s.period.end)
+        place = calendar_place(s.schedule.calendar)
+    except QuantLabError:
+        return ""
+    return f" ({close.strftime('%H:%M')} {place} on a regular day)"
+
+
+def _decision_time(s: StrategySheet, d: _Defaults) -> str:
+    sc = s.schedule
     if sc.time != "close":
         return f", at {sc.time} local time" + d(sc, "time", "schedule.time")
     if sc.close_margin:
         margin = f" plus {sc.close_margin} minutes" + d(sc, "close_margin", "schedule.close_margin")
     else:
         margin = d.note(sc, "close_margin", "schedule.close_margin")
-    return ", at each session's close" + margin + d(sc, "time", "schedule.time")
+    return (
+        ", at each session's close" + _close_words(s) + margin + d(sc, "time", "schedule.time")
+        + "; an early close decides at its own close"
+    )  # fmt: skip
 
 
 def _signal(s: StrategySheet, d: _Defaults) -> list[str]:
@@ -552,7 +570,7 @@ def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
     av = ex.availability
     da = "" if "availability" in ex.model_fields_set else d(ex, "availability", "execution.availability")
     cutoff = (
-        "at or after the session's close"
+        "at or after the session's close" + _close_words(s)
         if av.cutoff_local == "close"
         else f"at or after {av.cutoff_local} local time (or the session close when earlier)"
     )

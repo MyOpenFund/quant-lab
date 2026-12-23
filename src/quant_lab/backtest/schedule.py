@@ -8,14 +8,17 @@
   dropped and duplicates removed;
 - ``monthly: first | last``: the first or last session of each month (no roll).
 
-A decision's instant is ``schedule.time`` (local, default 16:00) on its session date in the calendar's time
-zone, DST included through zoneinfo; early-close days keep the same local time (the availability rule then
-moves trading to the next session). A schedule whose last instant is after ``period.as_of`` is refused
-(``[decision_after_as_of]``), and so is an empty one (``[no_decisions]``).
+A decision's instant is, for ``schedule.time: close`` (the default), the session's close (``close_utc``: an
+early-close day decides at its early close) plus ``schedule.close_margin`` minutes; for an ``HH:MM`` time,
+that local time on its session date in the calendar's time zone, DST included through zoneinfo (an
+early-close day keeps the same local time, and the availability rule then moves trading to the next
+session). A schedule whose last instant is after ``period.as_of`` is refused (``[decision_after_as_of]``),
+and so is an empty one (``[no_decisions]``).
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 
@@ -76,28 +79,47 @@ def _sessions(sheet) -> list[date]:
     return out
 
 
-def _local_time(value: str) -> time:
-    """A sheet's ``HH:MM``; ``close`` is read as 16:00 local time."""
+def regular_close(calendar: str, start: date, end: date) -> time:
+    """The local close of most sessions of ``calendar`` in ``[start, end]`` (early closes left aside; the
+    calendar's next sessions when the range holds none)."""
+    cal = TradingCalendar(calendar)
+    days = cal.sessions_in_range(start, end) or [cal.next_session(start)]
+    closes = Counter(cal.close_utc(d).astimezone(cal.tz).time() for d in days)
+    return max(closes.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def calendar_place(calendar: str) -> str:
+    """The calendar's time zone as a place: ``London`` for Europe/London, ``UTC`` for UTC."""
+    return str(TradingCalendar(calendar).tz).split("/")[-1].replace("_", " ")
+
+
+def _local_time(value: str) -> time | str:
+    """A sheet's ``HH:MM`` as a local time; ``close`` stays ``close``."""
     if value == "close":
-        return time(16, 0)
+        return value
     hh, mm = (int(x) for x in value.split(":"))
     return time(hh, mm)
 
 
 def availability_rule(sheet) -> AvailabilityRule:
-    """The sheet's ``AvailabilityRule``: its calendar, ``execution.availability.cutoff_local`` and
-    ``lag_sessions``."""
+    """The sheet's ``AvailabilityRule``: its calendar, ``execution.availability.cutoff_local`` (``close`` or a
+    local time) and ``lag_sessions``."""
     av = sheet.execution.availability
     return AvailabilityRule(sheet.schedule.calendar, _local_time(av.cutoff_local), av.lag_sessions)
 
 
 def decision_schedule(sheet) -> tuple[Decision, ...]:
-    cal = TradingCalendar(sheet.schedule.calendar)
-    local = _local_time(sheet.schedule.time)
-    out = tuple(
-        Decision(i, s, datetime.combine(s, local, cal.tz).astimezone(UTC))
-        for i, s in enumerate(_sessions(sheet))
-    )
+    sch = sheet.schedule
+    cal = TradingCalendar(sch.calendar)
+    local = _local_time(sch.time)
+    if local == "close":
+        margin = timedelta(minutes=sch.close_margin)
+        out = tuple(Decision(i, s, cal.close_utc(s) + margin) for i, s in enumerate(_sessions(sheet)))
+    else:
+        out = tuple(
+            Decision(i, s, datetime.combine(s, local, cal.tz).astimezone(UTC))
+            for i, s in enumerate(_sessions(sheet))
+        )
     if not out:
         raise QuantLabError(
             "no_decisions", f"no decision date between {sheet.period.start} and {sheet.period.end}"

@@ -22,7 +22,7 @@ A name whose prices stop for 5 sessions (default) is closed at its last price wi
 A close where a share of at least 0.9 of a class's live names goes stale refuses the run as a price file that stops (default); a name that prints again after 60 sessions without a price (default) is a new instrument (its id was reused).
 
 Schedule
-Decisions every Tuesday, on the XNYS calendar (default), at each session's close (default).
+Decisions every Tuesday, on the XNYS calendar (default), at each session's close (16:00 New York on a regular day) (default); an early close decides at its own close.
 A Tuesday that is not a session rolls to the next session (default).
 Each decision sees only what was known at its instant.
 
@@ -40,7 +40,7 @@ Gross exposure 1 (default) and net 0 (none declared: 0 with a short leg): the lo
 No cap per name.
 
 Execution
-A price known at or after the session's close (default) is usable from the next session, plus 0 sessions (default).
+A price known at or after the session's close (16:00 New York on a regular day) (default) is usable from the next session, plus 0 sessions (default).
 Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision whose session has closed is kept pending (its price is not known yet); any other unfilled order is cancelled and replaced (default).
 
 Cash and costs

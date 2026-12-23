@@ -101,3 +101,44 @@ def test_utc_near_local_midnight():
     assert AvailabilityRule("XNYS").first_tradable_session(datetime(2024, 5, 2, 3, 0, tzinfo=UTC)) == date(
         2024, 5, 2
     )
+
+
+def london(y, mo, d, h=0, mi=0):
+    return datetime(y, mo, d, h, mi, tzinfo=ZoneInfo("Europe/London"))
+
+
+def test_24_7_trades_the_same_day():  # its close is 00:00 of the next day: a time of day never compared
+    r = AvailabilityRule("24/7", time(16, 0))
+    assert r.first_tradable_session(datetime(2024, 3, 5, 15, 0, tzinfo=UTC)) == date(2024, 3, 5)
+    assert r.first_tradable_session(datetime(2024, 3, 5, 16, 0, tzinfo=UTC)) == date(2024, 3, 6)
+    c = AvailabilityRule("24/7", "close")
+    assert c.first_tradable_session(datetime(2024, 3, 5, 23, 59, tzinfo=UTC)) == date(2024, 3, 5)
+    assert c.first_tradable_session(datetime(2024, 3, 6, 0, 0, tzinfo=UTC)) == date(2024, 3, 6)
+
+
+def test_close_cutoff_on_xlon():
+    r = AvailabilityRule("XLON", "close")
+    assert r.first_tradable_session(london(2024, 3, 5, 16, 29)) == date(2024, 3, 5)
+    assert r.first_tradable_session(london(2024, 3, 5, 16, 30)) == date(2024, 3, 6)
+    # 24 December closes 12:30 in London; 25 and 26 are holidays
+    assert r.first_tradable_session(london(2019, 12, 24, 12, 29)) == date(2019, 12, 24)
+    assert r.first_tradable_session(london(2019, 12, 24, 12, 30)) == date(2019, 12, 27)
+
+
+def test_default_cutoff_is_the_close():
+    r = AvailabilityRule()
+    assert (r.calendar, r.cutoff_local) == ("XNYS", "close")
+    assert r.first_tradable_session(ny(2019, 12, 31, 15, 59)) == date(2019, 12, 31)
+    assert r.first_tradable_session(ny(2019, 12, 31, 16, 0)) == date(2020, 1, 2)
+
+
+def test_cutoff_instant():
+    c = TradingCalendar("XLON")
+    assert AvailabilityRule("XLON", "close").cutoff_instant(date(2024, 3, 5)) == c.close_utc(date(2024, 3, 5))
+    assert AvailabilityRule("XLON", time(16)).cutoff_instant(date(2024, 3, 5)) == london(2024, 3, 5, 16)
+
+
+def test_bad_cutoff_refused():
+    for bad in ("16:00", "open", time(16, tzinfo=UTC)):
+        with pytest.raises(QuantLabError, match=r"\[bad_availability_rule\]"):
+            AvailabilityRule("XNYS", bad)

@@ -32,7 +32,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -312,28 +312,39 @@ QUESTIONS: dict[str, dict[str, Any]] = {
     },
     "fill_time": {
         "field": "schedule.time",
-        "question": "At what local time is each decision taken, and until when can its orders reach the market?",
+        "question": "When is each decision taken, and until when can its orders reach the market?",
         "why": (
             "schedule.time is the decision instant (the model sees what is known then); an order fills at "
             "the close of the first session whose close and execution.availability.cutoff_local are after "
-            "it. The defaults (16:00 both) decide on the day's close and fill at the next close."
+            "it. The defaults (close both) decide at each session's close ({close} {city} on a regular day, "
+            "an early close on its own day) on that close, and fill at the next session's close."
         ),
         "options": [
             (
-                {"schedule.time": "16:00", "execution.availability.cutoff_local": "16:00"},
-                "decide on the day's close, fill at the next session's close",
+                {"schedule.time": "close", "execution.availability.cutoff_local": "close"},
+                "decide at the close ({close} {city}) on the day's close, fill at the next session's close",
             ),
             (
-                {"schedule.time": "15:30", "execution.availability.cutoff_local": "16:00"},
-                "decide before the close without that day's close, fill at that day's close",
+                {
+                    "schedule.time": "close",
+                    "execution.availability.cutoff_local": "close",
+                    "schedule.close_margin": 15,
+                },
+                (
+                    "decide 15 minutes after the close ({margin_close} {city}), so a close published within the "
+                    "quarter hour is seen; fill at the next session's close"
+                ),
             ),
             (
-                {"schedule.time": "09:00", "execution.availability.cutoff_local": "16:00"},
-                "decide before the open on the previous close, fill at that day's close",
+                {"schedule.time": "{before}", "execution.availability.cutoff_local": "close"},
+                (
+                    "decide at {before} {city}, before the close, without that day's close; fill at that "
+                    "day's close"
+                ),
             ),
         ],
-        "default": {"schedule.time": "16:00", "execution.availability.cutoff_local": "16:00"},
-        "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close",
+        "default": {"schedule.time": "close", "execution.availability.cutoff_local": "close"},
+        "default_consequence": "decide at the close ({close} {city}), fill at the next session's close",
     },
     "model_card": {
         "field": "signal.model",
@@ -418,7 +429,11 @@ def _fill(obj: Any, values: Mapping[str, str]) -> Any:
 
 def _question(qid: str, values: Mapping[str, Any], options=None, default=None, why=None) -> Question:
     t = QUESTIONS[qid]
-    opts = options if options is not None else [Option(_fill(v, values), c) for v, c in t["options"]]
+    opts = (
+        options
+        if options is not None
+        else [Option(_fill(v, values), _fill(c, values)) for v, c in t["options"]]
+    )
     return Question(
         id=qid,
         field=_fill(t["field"], values),
@@ -937,6 +952,21 @@ def _turnover_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str
 # --- questions ----------------------------------------------------------------------------------------------
 
 
+def _fill_time_values(s: StrategySheet) -> dict[str, str]:
+    """The ``fill_time`` question's words on the sheet's calendar: its regular close, the close plus 15 minutes,
+    an hour before the close."""
+    from quant_lab.backtest.schedule import calendar_place, regular_close
+
+    close = regular_close(s.schedule.calendar, s.period.start, s.period.end)
+    at = datetime.combine(s.period.start, close)
+    return {
+        "close": close.strftime("%H:%M"),
+        "city": calendar_place(s.schedule.calendar),
+        "margin_close": (at + timedelta(minutes=15)).strftime("%H:%M"),
+        "before": (at - timedelta(hours=1)).strftime("%H:%M"),
+    }
+
+
 def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Question]:
     out = []
     first_class = next(iter(s.instruments))
@@ -957,7 +987,7 @@ def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Que
     if benchmark_q is not None:
         out.append(benchmark_q)
     if not (_declared(s.schedule, "time") and _declared(s.execution, "availability", "cutoff_local")):
-        out.append(_question("fill_time", {}))
+        out.append(_question("fill_time", _fill_time_values(s)))
     if info is not None and info.card is None:
         out.append(_question("model_card", {"model": s.signal.model.name}))
     if not _declared(s, "family"):

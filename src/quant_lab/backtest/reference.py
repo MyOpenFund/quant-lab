@@ -27,7 +27,8 @@ The rules, as the reference applies them:
   known close after ``m`` would itself have become the mark, so the cash is always held to ``s``. ``index``:
   ``level(s) / level(m)``. ``return``: ``1 + r(s)``.
 - **First tradable session** of an instant ``t``: the first session whose close is after ``t`` and whose
-  cutoff (``execution.availability.cutoff_local`` on that day, local time) is after ``t``, then
+  cutoff (``execution.availability.cutoff_local`` on that day, local time; the close for ``close``) is after
+  ``t``, then
   ``lag_sessions`` sessions later.
 - **Fill.** An order of decision ``t_d`` fills at the first price that becomes known after ``t_d`` for a session
   newer than the entity's mark, on or after the first tradable session of ``t_d``, and observed after ``t_d``;
@@ -102,8 +103,12 @@ class ReferencePath:
         period = sheet.period
         self.last_session = self.calendar.sessions_in_range(period.start, period.end)[-1]
         av = sheet.execution.availability
-        hh, mm = (int(x) for x in ("16:00" if av.cutoff_local == "close" else av.cutoff_local).split(":"))
-        self.cutoff, self.lag = time(hh, mm), av.lag_sessions
+        if av.cutoff_local == "close":
+            self.cutoff = None  # the session's close
+        else:
+            hh, mm = (int(x) for x in av.cutoff_local.split(":"))
+            self.cutoff = time(hh, mm)
+        self.lag = av.lag_sessions
         self.stale_sessions = sheet.universe.delisting.stale_sessions
         self.entities: dict[str, _Entity] = {}
         self._session_ok: dict[date, bool] = {}
@@ -268,7 +273,9 @@ class ReferencePath:
         i = bisect.bisect_left(self.sessions, t.astimezone(tz).date())
         while i < len(self.sessions):
             s = self.sessions[i]
-            cutoff = datetime.combine(s, self.cutoff, tz).astimezone(UTC)
+            cutoff = (
+                self.close(s) if self.cutoff is None else datetime.combine(s, self.cutoff, tz).astimezone(UTC)
+            )
             if t < self.close(s) and t < cutoff:
                 break
             i += 1

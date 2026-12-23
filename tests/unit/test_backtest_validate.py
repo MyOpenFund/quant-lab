@@ -942,3 +942,22 @@ def test_the_unreachable_time_shift_names_the_relabel_patch():
     assert "evaluation.nulls.kind: relabel" in question(v, "nulls").options[0].consequence
     one = one_entity_raw()  # one name: no relabel patch to name
     assert "evaluation.nulls.kind: relabel" not in warning(validate_sheet(one), "time_shift_unreachable").fix
+
+
+def _fill_time(d: dict):
+    return next(q for q in validate_sheet(d).questions if q.id == "fill_time")
+
+
+def test_fill_time_default_follows_the_calendars_close():
+    q = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XLON"}))
+    assert q.default == {"schedule.time": "close", "execution.availability.cutoff_local": "close"}
+    assert "16:30 London" in q.default_consequence and "next session's close" in q.default_consequence
+    values = [o.value for o in q.options]
+    assert values[0] == q.default
+    assert values[1] == {**q.default, "schedule.close_margin": 15} and "16:45" in q.options[1].consequence
+    assert values[2] == {"schedule.time": "15:30", "execution.availability.cutoff_local": "close"}
+    assert "that day's close" in q.options[2].consequence
+    ny = _fill_time(sheet_dict(schedule={"weekly": "tue"}))
+    assert "16:00 New York" in ny.default_consequence and ny.options[2].value["schedule.time"] == "15:00"
+    tokyo = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XTKS"}))
+    assert "15:00 Tokyo" in tokyo.default_consequence  # early closes on 24 or 31 December never set the close

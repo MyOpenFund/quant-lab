@@ -675,9 +675,8 @@ def test_reference_catches_a_same_session_fill_from_a_broken_availability_rule(m
 
     def cutoff_gt(self, known_at):
         cal = TradingCalendar(self.calendar)
-        local = known_at.astimezone(cal.tz)
-        day = local.date()
-        if not cal.is_session(day) or local.time() > self.cutoff_local:
+        day = known_at.astimezone(cal.tz).date()
+        if not cal.is_session(day) or known_at > self.cutoff_instant(day):
             day = cal.next_session(day)
         for _ in range(self.lag_sessions):
             day = cal.next_session(day)

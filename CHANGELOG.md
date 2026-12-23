@@ -372,6 +372,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `execution.unfilled` (`carry_closed`, or `cancel`); `universe.delisting.prices_stop_share` (0.9, none: off) and
   `reuse_after_sessions` (60, above `stale_sessions`); `evaluation.search.ledger_family_ratio` (5, out of the
   variant hash). Model params are hashed as the model validates them (`models.base.params_dump`).
+- **Decisions and the price cutoff at each calendar's close.** At the defaults a decision is taken at its
+  session's close (`close_utc`, early closes included, plus `close_margin`) and a price known before the
+  session's close trades at it; `AvailabilityRule` compares instants (its `cutoff_local` accepts `close`, its
+  default; `cutoff_instant(day)`), which fixes `24/7`, where every decision went to the next session. Daily
+  sheets off XNYS at the defaults now fill (at 16:00 their orders were replaced before their session).
+  `validate`'s `fill_time` question is worded from the calendar's close.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -419,6 +425,11 @@ written against the development tree:
   before hashing), and `VARIANT_REVISION` is 2, so every variant hash changes: a family that spans the change
   counts its old and new entries as different variants (start a new ledger, or accept the larger N). A sheet that
   wrote `time: "16:00"` or `cutoff_local: "16:00"` is now a non-default leaf, another variant than the default.
+- **Decision instants move**: an XNYS sheet at the defaults keeps its decisions except on early-close days
+  (16:00 becomes 13:00 local); a sheet off XNYS at the defaults decides at its exchange's close, so a weekly or
+  monthly sheet on XLON sees the decision day's close (it saw the previous one). Write `time: "16:00"` and
+  `cutoff_local: "16:00"` to keep the earlier instants. `AvailabilityRule()` defaults to `cutoff_local="close"`
+  (the same answers on XNYS); `PanelDesign`'s default rule keeps a 16:00 cutoff.
 
 ## 0.1.0 (unreleased)
 

@@ -709,3 +709,55 @@ def test_never_priced_lists_the_first_names_only():
     msg = {x.code: x for x in res.disclosures}["never_priced"].message
     assert f"{len(ghosts)} name(s) never priced" in msg and ", ...)" in msg
     assert all(g in msg for g in ghosts[:NEVER_PRICED_SHOWN]) and ghosts[-1] not in msg
+
+
+# --- decisions at each calendar's close -------------------------------------------------------------------
+
+
+def world_on(cal: str, start=date(2019, 1, 2), end=date(2019, 12, 31)) -> World:
+    """Two names priced on every session of ``cal``, each close known and observed at that session's close,
+    drifting apart so that every decision rebalances."""
+    c = TradingCalendar(cal)
+    days = c.sessions_in_range(start, end)
+    w = World(("A", "B"), start=days[0], end=days[-1])
+    for e, g in (("A", 1.002), ("B", 0.999)):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= g if i else 1.0
+            k = c.close_utc(d)
+            w.price(e, d, p, known=k, observed=k)
+    return w
+
+
+def calendar_sheet(w: World, cal: str, **schedule):
+    return constant_sheet(w, schedule={"calendar": cal, **schedule})
+
+
+@pytest.mark.parametrize("cal", ["XNYS", "XLON", "XPAR", "XETR", "XAMS", "XSWX", "BVMF", "XTKS", "24/7"])
+def test_defaults_fill_daily_on_every_calendar(
+    cal,
+):  # at 16:00 the orders off XNYS never reached their session
+    w = world_on(cal)
+    res = run_backtest(calendar_sheet(w, cal, daily=True), w.catalog(), options=RunOptions(ledger=False))
+    placed = sum(dl["orders"] for dl in res.decision_lines)
+    trades = sum(len(i.trades) for i in res.intervals)
+    unfilled = sum(1 for i in res.intervals for c in i.cancelled if c[1] == "unfilled")
+    assert len(res.decision_lines) > 240 and placed > 240
+    assert unfilled == 0 and trades == placed - sum(
+        1 for c in res.intervals[-1].cancelled if c[1] == "end_of_run"
+    )
+
+
+def test_weekly_xlon_now_sees_the_decision_days_close():
+    w = world_on("XLON", end=date(2019, 3, 29))
+    res = run_backtest(calendar_sheet(w, "XLON", weekly="tue"), w.catalog(), options=RunOptions(ledger=False))
+    lines = res.decision_lines
+    assert len(lines) >= 12
+    assert all(dl["mark_known_at"].date() == date.fromisoformat(dl["session"]) for dl in lines)
+    old = run_backtest(
+        calendar_sheet(w, "XLON", weekly="tue", time="16:00"), w.catalog(), options=RunOptions(ledger=False)
+    )
+    assert old.decision_lines[0]["mark_known_at"] is None  # 16:00 is before the first close (16:30)
+    assert all(
+        dl["mark_known_at"].date() < date.fromisoformat(dl["session"]) for dl in old.decision_lines[1:]
+    )

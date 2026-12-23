@@ -71,10 +71,16 @@ catalog, starts with an empty index.
 ## Availability
 
 `AvailabilityRule` maps a `known_at` instant to the first trading session whose close may use it. The
-local time is taken in the calendar's own time zone (daylight-saving changes come from the calendar);
-on a session day the cutoff is the earlier of 16:00 local and that day's close (early closes included);
-at or after it, or on a non-session day, the next session is used; `lag_sessions` adds more. So a text
-known at 16:00:01 New York on a Friday is first tradable on Monday, one known at 15:59 the same Friday.
+local date is taken in the calendar's own time zone (daylight-saving changes come from the calendar); on a
+session day the cutoff instant is the earlier of `cutoff_local` on that day and that day's close (early
+closes included); `cutoff_local` is `close` (the rule's default: the close itself) or a naive local time.
+At or after the cutoff instant, or on a non-session day, the next session is used; `lag_sessions` adds
+more. Instants are compared, not times of day, which gives the same answers wherever a close falls on its
+session's local date and lets a `24/7` calendar (its close at 00:00 of the next day) trade a row known
+before its close the same session. So on XNYS a text known at 16:00:01 New York on a Friday is first
+tradable on Monday, one known at 15:59 the same Friday. Studies keep the 16:00 cutoff they declare
+(`availability.cutoff_local`, default "16:00"), and `PanelDesign` defaults to a 16:00 cutoff, the same
+answers as the close on XNYS.
 
 Designs use it as follows:
 

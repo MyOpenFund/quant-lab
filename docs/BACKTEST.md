@@ -132,7 +132,8 @@ Before a run, `validate` also warns about what the run will disclose:
 `hypothesis`, `costs` (no class declares `cost_bp`, or a book with a short leg leaves `cash.short_borrow_bp`
 undeclared), `cash` (no `cash.rate`), `selected_at` (a static universe), `delisting_return` (a members universe),
 `benchmark` (the named benchmark absent from the catalog), `fill_time` (`schedule.time` or
-`execution.availability.cutoff_local` not declared), `model_card` (a model whose `ModelInfo.card` is none),
+`execution.availability.cutoff_local` not declared; worded from the calendar's regular close, with the options
+`close`, `close` plus a 15-minute margin and an hour before the close), `model_card` (a model whose `ModelInfo.card` is none),
 `family` (no `family`), `nulls` (no `evaluation.nulls.draws`) and `timing` (no `evaluation.nulls.kind` on a
 static universe below `RELABEL_MEDIAN_MIN` names, one entity included). A question is open while its field is
 not declared in the sheet: writing any answer, the default or an explicit null included, closes it. Each
@@ -160,12 +161,19 @@ placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
 
 ## Clocks
 
-- **Decisions.** Each decision is a session of the schedule; its instant `t_d` is `schedule.time` (16:00 local
-  by default) on that date in the calendar's time zone. A weekly day that is not a session rolls to the next
-  session (`roll: next`). A schedule whose last instant is after `period.as_of` is refused.
+- **Decisions.** Each decision is a session of the schedule; its instant `t_d` is, by default
+  (`schedule.time: close`), that session's close on its calendar (`close_utc`: 16:00 New York, 16:30 London,
+  17:30 Paris; an early close decides at its early close) plus `schedule.close_margin` minutes (0); with an
+  `HH:MM` time, that local time on the session date in the calendar's time zone. A weekly day that is not a
+  session rolls to the next session (`roll: next`). A schedule whose last instant is after `period.as_of` is
+  refused.
 - **Prices.** A price row is known at its session close (`known_at`; 13:00 local on early-close days) and
-  observed then (`observed_at`). The lag lives in `AvailabilityRule`: a row known at or after the cutoff
-  (`cutoff_local`, or the close when earlier) is usable from the next session, plus `lag_sessions`.
+  observed then (`observed_at`). The lag lives in `AvailabilityRule`: on a session day, a row known at or
+  after the cutoff instant (`cutoff_local`: the session's close by default, or a local time, the close when
+  earlier) is usable from the next session, plus `lag_sessions`. Instants are compared, not times of day, so a
+  `24/7` calendar (its close at 00:00 of the next day) trades a row known before its close the same session.
+  At the defaults a decision sees its own session's close and its orders fill at the next session's close,
+  which is known at or before the next decision on every calendar.
 - **Views.** The model sees `view.at(t_d)`: every row with `known_at <= t_d`. The root view is at
   `period.as_of`, and every per-run structure (entity codes, classes, refusals) is built from what it can see.
 - **Booking.** Between two decisions the engine books, in instant order, every session close and every row
@@ -416,7 +424,7 @@ the root view can see through `PointInTimeView.series`:
   never applies, since a close known after `m` would itself be the mark; `index` `level(s)/level(m)`;
   `return` `1 + r(s)`;
 - the first tradable session of `t_d`: the first session whose close and whose cutoff (`cutoff_local` that
-  day) are after `t_d`, then `lag_sessions` sessions later;
+  day; the close for `close`) are after `t_d`, then `lag_sessions` sessions later;
 - a fill is the first mark known after `t_d`, on or after that session, observed after `t_d`, at its
   `known_at`; its price is the raw close, the level or the synthetic level of a `return` instrument (1 at the
   first mark, times every growth since);
@@ -1842,7 +1850,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 
 | Parameter | Value | Where | Source |
 |---|---|---|---|
-| price `known_at` | the session close; the lag lives in `AvailabilityRule` (`cutoff_local` 16:00, `lag_sessions` 0): a close is usable from the next session | `AvailabilityBlock` | spec |
+| price `known_at` | the session close; the lag lives in `AvailabilityRule` (`cutoff_local` `close`, `lag_sessions` 0): a close is usable from the next session | `AvailabilityBlock` | spec |
 | fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
 | holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
 | costs | none by default, disclosed `no_costs`; `cost_bp` of the traded value per class | `PriceClass.cost_bp` (every class) | [OURS] |
