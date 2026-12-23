@@ -1448,3 +1448,50 @@ def test_fills_wait_names_a_fix_the_sheet_accepts(time_, fix):
     v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": time_}), catalog=w.catalog())
     (p,) = at(v.warnings, "fills_wait_for_publication")
     assert p.fix.startswith(fix) and "about 1 minute)" in p.fix
+
+
+def test_a_delay_beyond_the_margin_cap_is_not_offered_as_a_margin():
+    w = delayed_validation_world(0.5, minutes=1500)  # a day late
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    (p,) = at(v.warnings, "fills_wait_for_publication")
+    assert "cannot cover" in p.fix and "carry_closed" in p.fix and "close_margin to" not in p.fix
+
+
+def test_the_fills_wait_warning_is_dropped_beside_orders_cannot_fill():
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}}),
+                       catalog=w.catalog())  # fmt: skip
+    assert "orders_cannot_fill" in codes(v.errors) and "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_an_own_close_delay_beyond_the_cap_says_the_margin_cannot_cover_it():
+    from datetime import timedelta as td
+
+    cal = TradingCalendar("XNYS")
+    w = _stamped(lambda d: cal.close_utc(d) + td(hours=14))
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    (p,) = at(v.warnings, "decisions_without_own_close")
+    assert "cannot cover" in p.fix
+
+
+@pytest.mark.parametrize(
+    ("over", "code"),
+    [({"execution": {"availability": {"lag_sessions": 1}}}, "orders_cannot_fill"),
+     ({"period": {"start": "2020-01-02", "end": "2020-12-31", "as_of": "2020-06-01T00:00:00Z"}},
+      "decision_after_as_of")],
+)  # fmt: skip
+def test_refusals_of_the_run_s_steps_carry_a_fix(over, code):
+    d = sheet_dict(schedule={"daily": True}, **over)
+    (p,) = at(validate_sheet(d).errors, code)
+    assert p.fix
+
+
+@pytest.mark.parametrize("code", ["not_a_session", "dated_after_known"])
+def test_input_refusals_carry_a_fix(code):
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    if code == "not_a_session":
+        w.price("A", date(2024, 3, 2), 100.0)  # a Saturday
+    else:
+        w.price("B", date(2024, 12, 2), 100.0, known=close_at(date(2024, 2, 12)))
+    (p,) = at(validate_sheet(world_sheet(w), catalog=w.catalog()).errors, code)
+    assert p.fix

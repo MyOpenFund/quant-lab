@@ -118,6 +118,13 @@ keeps it before costs and loses it after them.
 `examples/text_novelty` holds a weekly text sheet on the panel example's filings (`strategy.yaml`, scored
 by term novelty, and `strategy_embedding.yaml`, its twin on a synthetic encoder whose training cutoff falls
 inside the period), with late and amended filings and a cash rate.
+By default a decision is taken at each exchange's own close. An order whose session has closed before the
+next decision, its price not yet published, is carried and filled when the price arrives; a fill at a print
+corrected later is re-priced at the corrected price. Before a run, the data is fingerprinted (a file changed
+on disk is refused) and checked: prices that stop for a whole class, prints too sparse for the delisting rule,
+rows dated after they were known and actions on days without a session are refused or moved with a stated
+fix, and a ticker that reappears after a long gap is booked as a new company
+([docs/BACKTEST.md](docs/BACKTEST.md#the-ledger)).
 Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs/BACKTEST.md)).
 
 A backtest is easy to flatter after the fact, so each sheet registers one quantity (excess return, alpha, active

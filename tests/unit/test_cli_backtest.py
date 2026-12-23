@@ -1262,3 +1262,12 @@ def test_explain_json_with_a_model_not_installed_or_refused_params(tmp_path, mod
     assert code == EXIT_OK
     assert (body["sheet"]["sheet_hash"] is None) == hash_null
     assert body["sheet"]["sheet_hash_note"].startswith(note)
+
+
+def test_validate_with_errors_lists_them_in_the_stderr_object(price_example):
+    bad = edit_sheet(
+        price_example, "bad_model2.yaml", signal={"model": {"name": "no_such_model", "version": "1"}}
+    )
+    _, _, stderr = cli(["backtest", "validate", bad])
+    body = assert_clean_json(stderr.split("\n", 1)[1], price_example)
+    assert body["problems"] and "unknown_model" in {p["code"] for p in body["problems"]}

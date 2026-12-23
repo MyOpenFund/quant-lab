@@ -80,6 +80,9 @@ __all__ = [
 # a close published in the evening, or on a weekend, describes the next session at the latest [OURS: one
 # session of slack, so a print known before its session's UTC date passes and a date typed months ahead does not]
 DATED_AFTER_KNOWN_SLACK_SESSIONS = 1
+# From this share of a series' rows known before their session's close on the sheet's calendar, the class is read
+# as closing earlier (another market), and value_rows_known_before_close says so in a plain line [OURS]
+EARLY_CLASS_SHARE = 0.9
 
 
 # --- events -------------------------------------------------------------------------------------------------
@@ -477,15 +480,18 @@ class InstrumentBook:
         )
         early = int((known_utc < uniq_close[inv]).sum())
         if early:
-            self.disclosures.append(
-                Disclosure(
-                    "value_rows_known_before_close",
-                    f"{s.source}:{s.series_id}: {early} row(s) known before their session's {self.calendar.name} "
-                    "close (allowed within the one session of slack; a model reading them at an earlier decision "
-                    "may see a value its session had not yet closed on)",
-                    early,
-                )
+            cal = self.calendar.name
+            message = (
+                # nearly every row: the class's market closes before the sheet's calendar (or publishes at a fixed
+                # earlier time), which is how it should read, not a residual of the slack
+                f"class {s.cls} ({s.source}:{s.series_id}) closes before {cal}: its rows are known before {cal}'s "
+                f"close ({early} of {len(df)} rows), so a decision at that close sees the session's prints"
+                if early >= EARLY_CLASS_SHARE * len(df)
+                else f"{s.source}:{s.series_id}: {early} row(s) known before their session's {cal} close (allowed "
+                "within the one session of slack; a model reading them at an earlier decision may see a value its "
+                "session had not yet closed on)"
             )
+            self.disclosures.append(Disclosure("value_rows_known_before_close", message, early))
 
     def _latest_actions(self, s: _Series, df: pd.DataFrame) -> pd.DataFrame:
         """The latest value of each (entity, date) of an action series, neutral rows (a zero dividend, a split
@@ -771,8 +777,10 @@ class MarkTracker:
         ``resume_beyond_bound`` is ``new_instrument``: the id names a new instrument. The state restarts (no
         growth across the gap, the old life's prices forgotten; actions dated after ``s``, the new life's, kept);
         counted. Returns the growth the gap would have carried (``FirstMark.across``), else None."""
-        if self.reuse is None or st.mark is None or s <= st.mark:
-            return None
+        if self.reuse is None or st.mark is None or s <= st.mark or (s - st.mark).days - 1 < self.reuse:
+            return (
+                None  # fewer calendar days than the bound between them: fewer sessions too (the common case)
+            )
         if getattr(self.book.classes[st.cls], "resume_beyond_bound", "new_instrument") != "new_instrument":
             return None
         if self.book.calendar.sessions_strictly_between(st.mark, s) < self.reuse:

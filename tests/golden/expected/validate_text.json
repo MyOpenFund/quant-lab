@@ -11,7 +11,7 @@
       "path": "schedule.close_margin",
       "code": "decisions_without_own_close",
       "message": "105 of 105 decisions do not see their own session's close (known a median of 60 minutes later): they decide on the previous close",
-      "fix": "set schedule.close_margin to about 60 minutes (at most 720) to see it, or leave it if deciding on the previous close is intended"
+      "fix": "set schedule.close_margin to about 60 minutes to see it, or leave it if deciding on the previous close is intended"
     }
   ],
   "questions": [

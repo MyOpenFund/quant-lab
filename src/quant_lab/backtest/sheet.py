@@ -113,6 +113,14 @@ def _bool_to_on_off(v: Any) -> Any:
     return ("on" if v else "off") if isinstance(v, bool) else v  # YAML reads a bare on / off as a bool
 
 
+MARGIN_MAX_MINUTES = 720
+"""[OURS] The largest ``schedule.close_margin``: half a day, so a decision stays on its session's evening."""
+
+
+def _false_to_off(v: Any) -> Any:
+    return "off" if v is False else v  # YAML reads a bare off as false; a bare on (true) stays refused
+
+
 Version = Annotated[str, BeforeValidator(_number_to_str), Field(min_length=1)]
 OnOff = Annotated[Literal["on", "off"], BeforeValidator(_bool_to_on_off)]
 
@@ -206,7 +214,9 @@ class _ClassCommon(_Strict):
         gt=0.0,
         description="The relative tolerance of the common factor in the re-basing check.",
     )
-    prices_stop_share: Annotated[float, Field(gt=0.0, le=1.0)] | Literal["off"] | None = Field(
+    prices_stop_share: Annotated[
+        Annotated[float, Field(gt=0.0, le=1.0)] | Literal["off"] | None, BeforeValidator(_false_to_off)
+    ] = Field(
         default=None,
         description="This class's price-stop share (see universe.delisting.prices_stop_share): none uses the "
         "universe's, off disables the refusal for the class.",
@@ -329,8 +339,8 @@ class DelistingSpec(_Strict):
     )
     prices_stop_share: float | None = Field(
         default=0.9, gt=0.0, le=1.0, description="When at least this share of a class's live names goes stale "
-        "on one close, the run is refused as a price file that stops (prices_stop); none books them as "
-        "delistings.",
+        "within a window of stale_sessions + 1 closes, the run is refused as a price file that stops (prices_stop); "
+        "none books them as delistings.",
     )  # fmt: skip
     reuse_after_sessions: int = Field(
         default=60, ge=2, description="A name that prints again after at least this many sessions without a "
@@ -392,7 +402,7 @@ class ScheduleSpec(_Strict):
         examples=["close", "16:00"],
     )  # fmt: skip
     close_margin: Count = Field(
-        default=0, ge=0, le=720, description="Minutes after the close a time: close decision is taken (a close "
+        default=0, ge=0, le=MARGIN_MAX_MINUTES, description="Minutes after the close a time: close decision is taken (a close "
         "published within the margin is seen); with time: close only.",
     )  # fmt: skip
 
@@ -1380,6 +1390,61 @@ def _sha(obj: Any) -> str:
 
 def sheet_hash(sheet: StrategySheet) -> str:
     return _sha(canonical_sheet(sheet))
+
+
+# The fields this version added to the hashed sheet, at their defaults, and the defaults it changed: a sheet that
+# leaves every one at its default is a sheet the earlier version (variant revision 1) hashed without them.
+_ADDED_SINCE_REVISION_1 = {
+    ("schedule", "close_margin"): 0,
+    ("execution", "unfilled"): "carry_closed",
+    ("universe", "delisting", "prices_stop_share"): 0.9,
+    ("universe", "delisting", "reuse_after_sessions"): 60,
+    ("universe", "delisting", "implausible_growth"): 5.0,
+    ("universe", "delisting", "names_stopped_together"): 3,
+    ("universe", "delisting", "sparse_share"): 0.9,
+    ("evaluation", "search", "ledger_family_ratio"): 5.0,
+}
+_CLASS_ADDED_SINCE_REVISION_1 = {"resume_beyond_bound": "new_instrument", "prices_stop_share": None}
+_CHANGED_SINCE_REVISION_1 = {("schedule", "time"): ("close", "16:00"),
+                             ("execution", "availability", "cutoff_local"): ("close", "16:00")}  # fmt: skip
+
+
+def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
+    """The hash quant-lab wrote for this sheet before variant revision 2 (its params as written, without the
+    fields added since, ``time`` and ``cutoff_local`` at their former default "16:00"), or None when the sheet
+    uses a field of this version or a value that version did not have (``close``, a margin). A check of a run
+    directory written then recognises its sheet by it (``journal.check_journal``)."""
+    d = _canonical(sheet, params=False)
+
+    def pop(path: tuple, default) -> bool:
+        node = d
+        for k in path[:-1]:
+            node = node.get(k) if isinstance(node, dict) else None
+            if node is None:
+                return True
+        if not isinstance(node, dict) or path[-1] not in node:
+            return True
+        if node[path[-1]] != default:
+            return False
+        del node[path[-1]]
+        return True
+
+    for path, default in _ADDED_SINCE_REVISION_1.items():
+        if not pop(path, default):
+            return None
+    for cls in d.get("instruments", {}).values():
+        for k, default in _CLASS_ADDED_SINCE_REVISION_1.items():
+            if k in cls:
+                if cls[k] != default:
+                    return None
+                del cls[k]
+    for path, (now, then) in _CHANGED_SINCE_REVISION_1.items():
+        node = d
+        for k in path[:-1]:
+            node = node[k]
+        if node[path[-1]] == now:
+            node[path[-1]] = then
+    return _sha(d)
 
 
 def _not_installed(sheet: StrategySheet) -> str | None:

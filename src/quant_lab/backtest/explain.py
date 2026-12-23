@@ -356,9 +356,9 @@ def _class(name: str, c, d: _Defaults) -> list[str]:
         )
     rows = "refused" if c.non_session_rows == "refuse" else "dropped and disclosed"
     out.append(
-        f"A class {name} row on a day that is not a session is {rows}"
+        f"A class {name} close, level or return on a day that is not a session is {rows}"
         + d(c, "non_session_rows", f"{at}.non_session_rows")
-        + "."
+        + "; a dividend or split on such a day takes effect at the next session."
     )
     return out
 
@@ -399,18 +399,20 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
         + f" is closed at its last price with a return of {fmt_number(r.long)} on a long position and "
         f"{fmt_number(r.short)} on a short one"
         + (dd or d(dl, "delisting_return", "universe.delisting.delisting_return"))
-        + "; prices that resume book the reversal."
+        + f"; prices that resume within {dl.reuse_after_sessions} sessions book the reversal."
     )
     if dl.prices_stop_share is None:
         stop = "prices that stop on one close for many names of a class are booked as delistings"
     else:
         stop = (
-            f"a close where a share of at least {fmt_number(dl.prices_stop_share)} of a class's live names goes "
-            "stale refuses the run as a price file that stops"
+            f"a window of {dl.stale_sessions + 1} closes in which a share of at least "
+            f"{fmt_number(dl.prices_stop_share)} of a class's live names goes stale refuses the run as a price "
+            "file that stops"
         )
     out.append(
         stop[0].upper() + stop[1:]
         + (dd or d(dl, "prices_stop_share", "universe.delisting.prices_stop_share"))
+        + ", and so do names printing too sparsely for the stale rule (sparse prints)"
         + f"; a name that prints again after {dl.reuse_after_sessions} sessions without a price"
         + (dd or d(dl, "reuse_after_sessions", "universe.delisting.reuse_after_sessions"))
         + " is a new instrument (its id was reused)."
@@ -474,16 +476,33 @@ def _close_words(s: StrategySheet) -> str:
     return f" ({close.strftime('%H:%M')} {place} on a regular day)"
 
 
+def _before_close(s: StrategySheet) -> bool:
+    """Whether the explicit decision time is before the calendar's regular close (on a regular day)."""
+    from quant_lab.backtest.schedule import regular_close
+
+    try:
+        close = regular_close(s.schedule.calendar, s.period.start, s.period.end)
+    except Exception:  # noqa: BLE001 - an unknown calendar is refused elsewhere; no clause then
+        return False
+    hh, mm = (int(x) for x in s.schedule.time.split(":"))
+    return (hh, mm) < (close.hour, close.minute)
+
+
 def _decision_time(s: StrategySheet, d: _Defaults) -> str:
     sc = s.schedule
     if sc.time != "close":
-        return f", at {sc.time} local time" + d(sc, "time", "schedule.time")
+        same = (
+            "; its orders fill at the same session's close (prices are usable up to the close)"
+            if s.execution.availability.cutoff_local == "close" and _before_close(s)
+            else ""
+        )
+        return f", at {sc.time} local time" + d(sc, "time", "schedule.time") + same
     if sc.close_margin:
         margin = f" plus {sc.close_margin} minutes" + d(sc, "close_margin", "schedule.close_margin")
     else:
         margin = d.note(sc, "close_margin", "schedule.close_margin")
     return (
-        ", at each session's close" + _close_words(s) + margin + d(sc, "time", "schedule.time")
+        ", at each session's close" + d(sc, "time", "schedule.time") + _close_words(s) + margin
         + "; an early close decides at its own close"
     )  # fmt: skip
 
@@ -618,6 +637,10 @@ def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
         if ex.unfilled == "carry_closed"
         else "an order still unfilled at the next decision is cancelled and replaced"
     )
+    corrected = (
+        "A fill at a print corrected later is re-priced at the corrected print, at constant units (the "
+        "difference paid in cash)."
+    )
     return [
         f"A price known {cutoff}"
         + (da or d(av, "cutoff_local", "execution.availability.cutoff_local"))
@@ -630,6 +653,7 @@ def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
         + f"; {carry}"
         + d(ex, "unfilled", "execution.unfilled")
         + ".",
+        corrected,
     ]
 
 

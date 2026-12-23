@@ -512,3 +512,40 @@ def test_a_late_dividend_through_a_bad_print_keeps_its_cash():
     bad, truth = _play(steps, False), _play(steps, True)
     assert bad.value("A") == pytest.approx(truth.value("A"), rel=1e-12)
     assert bad.cash != pytest.approx(truth.cash, rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    "v0, g1, u, fix, g2",
+    [
+        (0.971, 1.163, 0.188, 2.618, 0.962),
+        (0.505, 0.994, 0.078, 2.766, 1.094),
+        (0.85, 1.045, 0.26, 0.423, 1.002),
+    ],
+)  # cases where start * fix differs from start + (start * fix - start) in the last bit
+def test_a_corrected_value_replays_to_the_bit_and_a_full_close_stays_closed(v0, g1, u, fix, g2):
+    """The journal walks ``start + (new - start)``: the ledger's value is that sum, so a later full close
+    leaves exactly 0 in the walk too."""
+    from quant_lab.backtest.journal import _walk
+
+    led = ledger_with(value=v0)
+    led.apply(mark("A", S[0], S[1], g1))
+    led.trade("A", u, AT, S[1], None)  # a fill at the mark: re-priced, new = start * fix
+    led.apply(MarkCorrection("A", AT, S[1], fix))
+    led.apply(mark("A", S[1], S[2], g2))
+    led.trade("A", -led.units("A"), AT, S[2], None)
+    assert led.value("A") == 0.0
+    rec = led.take_interval()
+    p = rec.positions["A"]
+    assert _walk(p["start"], p["steps"])[0] == 0.0
+
+
+def test_level_changes_are_recorded_with_their_place_among_the_growths():
+    """A correction changes the level without a growth: the interval records it after the growths booked before
+    it, held or flat."""
+    led = ledger_with(value=0.0, cash=1.0)
+    led.apply(mark("A", S[0], S[1], 1.1))
+    led.apply(MarkCorrection("A", AT, S[1], 2.0))  # flat: no step, the level moves
+    led.apply(mark("A", S[1], S[2], 1.05))
+    rec = led.take_interval()
+    assert rec.levels == {"A": [(1, 2.0)]}
+    assert led.level("A") == pytest.approx(1.1 * 2.0 * 1.05, rel=1e-15)

@@ -519,3 +519,46 @@ def test_orders_carried_counts_no_order_cancelled_stale_at_its_carrying_decision
                         execution={"availability": {"cutoff_local": "close"}})  # fmt: skip
     distinct = {(c.entity, c.decision) for x in res.journal for c in x.carried}
     assert res.counters["orders_carried"] == len(distinct)
+
+
+def test_a_carried_fill_after_a_corrected_level_checks(tmp_path):
+    """Every close known 25 hours late (orders carried), one print ten times too low corrected an hour later:
+    the carried trades after the correction are their carried value grown through the corrected level."""
+    from quant_lab.backtest.journal import _data_checks, journal_genesis
+
+    days = CAL.sessions_in_range(date(2023, 12, 1), date(2024, 2, 29))
+    w = World(("A", "B"), start=date(2024, 1, 2), end=date(2024, 2, 29))
+    for k, e in enumerate(w.entities):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= 1.001 + 0.002 * ((i + k) % 3)  # the names take turns: the book trades every day
+            c = CAL.close_utc(d)
+            known = c + timedelta(hours=25) if d >= w.start else c
+            if e == "A" and d == date(2024, 1, 18):
+                w.price(e, d, p / 10, known=known, observed=c)
+                w.price(e, d, p, known=known + timedelta(hours=1), observed=c)
+            else:
+                w.price(e, d, p, known=known, observed=c)
+    s = w.sheet(signal={"model": {"name": "constant", "version": "1", "params": {}}},
+                portfolio={"score": {}, "long_only": True}, schedule={"daily": True},
+                evaluation={"lookahead_check": "off"},
+                kinds={"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close"}})  # fmt: skip
+    res = run_backtest(s, w.catalog(), options=RunOptions(ledger=False, statistic=False))
+    assert res.counters["orders_carried"] > 0 and res.counters["fills_repriced"] > 0
+    assert any(x.levels for x in res.journal)
+    g = journal_genesis(res.sheet_hash, res.data_fingerprint)
+    c = check_journal_lines(res.journal, last_hash=res.journal[-1].hash, genesis=g)
+    assert c.ok, failures(c)
+    bad = {
+        k: v.detail for k, v in _data_checks(res.journal, w.catalog(), s, res.root_as_of).items() if not v.ok
+    }
+    assert not bad, bad
+
+
+def test_a_forged_level_change_is_caught(tmp_path):
+    res, _, _ = run_dir(short_world(1), tmp_path)
+    lines = [x.model_copy(deep=True) for x in res.journal]
+    i = next(k for k, x in enumerate(lines) if any(t.decision < x.decision_id for t in x.trades))
+    t = next(t for t in lines[i].trades if t.decision < lines[i].decision_id)
+    lines[i].levels = {t.entity: [(0, 1.5)]}
+    assert "carried value grown" in check_journal_lines(rehash(lines)).checks["fills_after_decisions"].detail

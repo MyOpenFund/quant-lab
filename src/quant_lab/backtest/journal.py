@@ -7,7 +7,10 @@ growths of the marks. Steps are applied in order: ``["g", R]`` multiplies the va
 ``["t", tau]`` adds a trade value, ``["c", x]`` adds a correction's change of the position's value and ``["d",
 V]`` closes the position at a delisting (its value goes to cash). ``repriced`` (omitted when empty) lists the
 fills re-priced at a corrected print, ``(entity, session, d_value, d_cost)``: the cash paid for the value and the
-cost differences, booked in the ``repricing`` leg (a journal without that leg reads it as 0).
+cost differences, booked in the ``repricing`` leg (a journal without that leg reads it as 0). ``carried`` (omitted
+when empty) lists the orders of earlier decisions carried at the decision, and ``levels`` (omitted when empty)
+the level changes without a growth booked in the interval (a correction, a rescale), per entity ``(n, ratio)``
+with ``n`` the entity's growths booked before it.
 
 Each line carries ``prev_hash`` and ``hash``: ``hash`` is the sha256 of the line's canonical JSON without
 ``hash`` (sorted keys, no whitespace, UTF-8, an optional non-finite float written as null, datetimes as aware
@@ -50,7 +53,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 from quant_lab.backtest.accounting import LEGS
 from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
-from quant_lab.backtest.sheet import UTCDatetime, load_sheet, verified_sheet_hash
+from quant_lab.backtest.sheet import UTCDatetime, earlier_sheet_hash, load_sheet, verified_sheet_hash
 from quant_lab.backtest.universe import members_hash
 from quant_lab.errors import QuantLabError
 
@@ -85,6 +88,7 @@ MAX_DETAILS = 5  # failing lines named in a check's detail, then a count of the 
 _OMITTED_WHEN_EMPTY = (
     "repriced",
     "carried",
+    "levels",
 )  # optional line fields left out of the JSON (and the hash) when empty
 
 Step = tuple[Literal["g", "t", "c", "d"], FiniteFloat]
@@ -208,6 +212,9 @@ class JournalLine(_Rec):
     growths: dict[str, list[tuple[date, FiniteFloat]]]
     repriced: list[RepricedLine] = Field(default_factory=list)  # omitted from the JSON when empty
     carried: list[CarriedLine] = Field(default_factory=list)  # omitted from the JSON when empty
+    # per entity, the level changes without a growth (a correction, a rescale) as (growths booked before, ratio);
+    # omitted from the JSON when empty
+    levels: dict[str, list[tuple[int, FiniteFloat]]] = Field(default_factory=dict)
     equity_end: FiniteFloat
     # chain
     prev_hash: str
@@ -446,6 +453,7 @@ def build_journal(
                     for e, p in rec.positions.items()
                 },
                 growths=rec.growths,
+                levels=getattr(rec, "levels", {}),
                 repriced=[
                     RepricedLine(entity=r.entity, session=r.session, d_value=r.d_value, d_cost=r.d_cost)
                     for r in getattr(rec, "repriced", ())
@@ -644,8 +652,11 @@ def _order_life(i: int, x: JournalLine, life: dict, fills: _Fails) -> None:
         if t.session < via.first_session:
             fills.add(i, f"trade on {t.entity!r} of decision {t.decision} at {t.session}, before its first session "
                          f"{via.first_session}")  # fmt: skip
-        grown = via.value
-        for s, r in x.growths.get(t.entity, ()):
+        grown = via.value  # through the growths and the level changes booked before the fill, in order
+        changes = list(x.levels.get(t.entity, ()))
+        for n, (s, r) in enumerate(x.growths.get(t.entity, ())):
+            while changes and changes[0][0] <= n:
+                grown *= changes.pop(0)[1]
             grown *= r
             if s == t.session:
                 break
@@ -1011,7 +1022,8 @@ def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
         out["sheet_bound"] = CheckItem(ok=False, detail=f"no {RUN_SHEET} beside the journal")
     else:
         try:
-            got = verified_sheet_hash(load_sheet(sheet))
+            loaded = load_sheet(sheet)
+            got = verified_sheet_hash(loaded)
         except QuantLabError as e:
             detail = (
                 e.message if e.code == "model_not_installed" else f"{RUN_SHEET} does not load: [{e.code}]"
@@ -1019,8 +1031,12 @@ def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
             out["sheet_bound"] = CheckItem(ok=False, detail=detail)
         else:
             ok = got == run.sheet_hash
-            out["sheet_bound"] = CheckItem(ok=ok, detail="" if ok else f"{RUN_SHEET} hashes to {got[:12]}, "
-                                           f"{RUN_RESULT} binds {run.sheet_hash[:12]}")  # fmt: skip
+            earlier = (
+                not ok and earlier_sheet_hash(loaded) == run.sheet_hash
+            )  # a run of revision 1: its own sheet
+            out["sheet_bound"] = CheckItem(ok=ok or earlier, detail="" if ok else (
+                f"{RUN_SHEET} hashes to {run.sheet_hash[:12]} as written by an earlier version (variant revision 1)"
+                if earlier else f"{RUN_SHEET} hashes to {got[:12]}, {RUN_RESULT} binds {run.sheet_hash[:12]}"))  # fmt: skip
     if run.equity_sha256 is not None:
         eq = d / RUN_EQUITY
         got = hashlib.sha256(eq.read_bytes()).hexdigest() if eq.is_file() else None
@@ -1068,6 +1084,14 @@ def check_journal(
 
         sheet = load_sheet(sheet_path)
         got = verified_sheet_hash(sheet)
+        if got != run.sheet_hash and earlier_sheet_hash(sheet) == run.sheet_hash:
+            raise QuantLabError(
+                "earlier_version",
+                "this run was written by an earlier version of quant-lab (variant revision 1: decisions at 16:00, "
+                "unfilled orders cancelled, no price-stop or reuse rule): its sheet is recognised and the check "
+                "without data holds, but the re-derivation with data follows this version's rules; check it with "
+                "that version",
+            )
         if got != run.sheet_hash:
             raise QuantLabError(
                 "sheet_mismatch",
