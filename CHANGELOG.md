@@ -376,7 +376,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 - **Sheet fields for closes, carried orders, stopped prices and reused ids.** `schedule.time` and
   `execution.availability.cutoff_local` default to `close`, with `schedule.close_margin` (0 minutes);
   `execution.unfilled` (`carry_closed`, or `cancel`); `universe.delisting.prices_stop_share` (0.9, none: off) and
-  `reuse_after_sessions` (60, above `stale_sessions`); `evaluation.search.ledger_family_ratio` (5, out of the
+  `reuse_after_sessions` (60, at least `stale_sessions + 2`); `evaluation.search.ledger_family_ratio` (5, out of the
   variant hash). Model params are hashed as the model validates them (`models.base.params_dump`).
 - **Decisions and the price cutoff at each calendar's close.** At the defaults a decision is taken at its
   session's close (`close_utc`, early closes included, plus `close_margin`) and a price known before the
@@ -444,26 +444,23 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   order's session had closed by the carrying decision and its fill was not known then; under `carry_closed` an
   `unfilled` cancellation's session had not closed; a netted cost is the net value at the class's `cost_bp`.
   `costs.session_cost_terms` counts a netted fill at its net value as traded.
-- **A price file that stops, sparse prints.** A share of at least `prices_stop_share` of a class's live names going
-  stale on one close refuses the run (`[prices_stop]`); data that ends before `period.end` is refused before the
-  ledger's start entry, and so are prints spaced at or above `stale_sessions` (`[sparse_prints]`); `validate`
-  reports both. The stop is measured over a window of `stale_sessions + 1` closes (staggered stops, renamed ids) and
-  replayed before the run close by close on the prints known then (publication lags); a class whose prices all
-  stop before the period is refused; sparse prints are measured per name; `names_stopped_together`,
-  `sparse_names` and `constant_prints_at_end` are disclosed; a class may set its own `prices_stop_share` (`off`
-  to disable it) (`universe.pre_run_checks`, `StopWindow`, `prices_stop_check`, `class_share`). The window spans
-  `stale_sessions + 1` closes; `universe.delisting.names_stopped_together` (3) and `sparse_share` (0.9) are sheet
-  fields. `PointInTimeView.panel_first_known` is a logged read.
+- **A price file that stops, sparse prints.** When a share of at least the class's `prices_stop_share` (its own,
+  `off` to disable it, else the universe's 0.9) of the names live at the start of a window of `stale_sessions + 1`
+  closes goes stale in it (a staggered stop, renamed ids), the run is refused (`[prices_stop]`). The rule is replayed
+  before the run close by close on the prints known then (publication lags), so a refused run records no ledger
+  entry; a class whose prices all stop before the period is refused too, and so are names printing sparsely, each
+  name's spacing at or above `stale_sessions` (`[sparse_prints]`); `validate` reports both. `names_stopped_together`
+  (3), `sparse_names` and `constant_prints_at_end` are disclosed (`universe.pre_run_checks`, `StopWindow`,
+  `prices_stop_check`, `class_share`; `universe.delisting.names_stopped_together` and `sparse_share` are sheet
+  fields). `PointInTimeView.panel_first_known` is a logged read.
 - **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
-  without a price is a new instrument (tracker, `MarketReader`, ledger and reference alike; `prices_resumed_as_new`,
-  `late_after_reuse`); shorter gaps book the reversal, now disclosed (`delisting_reversed`, `reversals`).
-  `MarkTracker(book, reuse_after_sessions=)`, `InstrumentBook(..., reuse_after_sessions=)`. A restart keeps the
-  actions dated after it; `MarketReader` decides restarts on prints in arrival order
-  (`PointInTimeView.panel_first_known`); a class sets `resume_beyond_bound: reverse` for permanent ids;
-  `FirstMark.across` carries the growth a restart did not book, disclosed as the amount not booked back;
-  `late_after_reuse` and `implausible_growth` (`universe.delisting.implausible_growth`, 5) are disclosed;
-  `next_period_returns` ends each earlier life in its exit (NaN up to the next first mark).
-
+  without a price is a new instrument (tracker, `MarketReader`, ledger, reference, journal check and
+  `next_period_returns` alike): the restart keeps the actions dated after it, `MarketReader` decides it on the
+  prints in arrival order, and a class sets `resume_beyond_bound: reverse` for permanent ids. Shorter gaps book the
+  reversal. Disclosed: `delisting_reversed` (and the counter `reversals`), `prices_resumed_as_new` (the amount not
+  booked back for a held name, from `FirstMark.across`), `late_after_reuse` and `implausible_growth`
+  (`universe.delisting.implausible_growth`, 5). `MarkTracker(book, reuse_after_sessions=)`,
+  `InstrumentBook(..., reuse_after_sessions=)`.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -564,6 +561,12 @@ written against the development tree:
   revision 1 by the hash its sheet had then (`sheet.earlier_sheet_hash`): the check without data holds; the check
   with data is refused `[earlier_version]` (its re-derivation follows this version's rules): check such a run
   with the version that wrote it.
+- **Renamed and changed for clients**: the counter `fills_on_corrected_prices` is now `fills_repriced` (a re-priced
+  fill, disclosed with the same name); the `fill_time` question's options are now `close` for both
+  fields (the default), the same with `schedule.close_margin: 15`, and an explicit time an hour before the
+  calendar's close with the cutoff at the close; they were `16:00`/`16:00`, `15:30`/`16:00` and `09:00`/`16:00`: a
+  client that stored an option's patch reads it again from `validate`. `validate` adds the warning `fills_at_the_same_close` (an explicit
+  time before the close with the cutoff at the close fills that same session).
 - **Refusal codes added** (each message names its fix; see "For MCP clients" in `docs/BACKTEST.md`):
   `[orders_cannot_fill]`, `[margin_without_close]`, `[prices_stop]`, `[sparse_prints]`, `[dated_after_known]`,
   `[action_session_collision]`, `[dividend_crosses_split]`, `[source_changed]`, `[reuse_not_after_stale]`,

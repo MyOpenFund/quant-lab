@@ -1011,6 +1011,34 @@ def _turnover_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str
     ]
 
 
+def _same_close_warnings(s: StrategySheet) -> list[SheetProblem]:
+    """``fills_at_the_same_close``: an explicit decision time before the calendar's regular close with the cutoff at
+    the close: the orders fill at that same session's close, a few hours after the decision (before, they filled
+    at the next session's)."""
+    from quant_lab.backtest.schedule import regular_close
+
+    sc, av = s.schedule, s.execution.availability
+    if sc.time == "close" or av.cutoff_local != "close":
+        return []
+    try:
+        close = regular_close(sc.calendar, s.period.start, s.period.end)
+    except QuantLabError:
+        return []
+    hh, mm = (int(x) for x in sc.time.split(":"))
+    if (hh, mm) >= (close.hour, close.minute):
+        return []
+    return [
+        _p(
+            "execution.availability.cutoff_local",
+            "fills_at_the_same_close",
+            f"decisions at {sc.time} local time fill at the same session's close ({close.strftime('%H:%M')}): "
+            "cutoff_local is the close, so a price known before it trades that session",
+            f'set execution.availability.cutoff_local to "{sc.time}" to fill at the next session\'s close, or '
+            "keep it to trade the same day",
+        )
+    ]
+
+
 def _own_close_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str]]) -> list[SheetProblem]:
     """``decisions_without_own_close``: a decision at the close whose session's prices (the median ``known_at``
     over the sheet's classes) are known after it, as on an early close with prices stamped at a fixed time."""
@@ -1576,6 +1604,7 @@ def validate_sheet(
     warnings += _sheet_warnings(sheet, reads_text, confirmatory)
     warnings += _null_warnings(sheet, _shift_plan(sheet, info))
     warnings += _exposure_warnings(sheet)
+    warnings += _same_close_warnings(sheet)
     if confirmatory:
         errors += _confirmatory_errors(sheet, reads_text)
     built = _build_errors(sheet)

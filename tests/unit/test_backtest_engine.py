@@ -1164,7 +1164,7 @@ def test_a_late_dividend_does_not_enter_the_correction_ratio():
 def test_a_corrected_resume_print_corrects_the_reversal(when):
     """Prices stop after the fill (delisted) and resume on January 16 at half the true price, corrected the same
     evening or after the next print: the reversal held the exit value through the resume print, so it moves too
-    (7beb545 and 2d134d2: 0.768 against 1.041)."""
+    (7beb545 and an earlier booking: 0.768 against 1.041)."""
     w = revised_world({_J(16): [(0.5, None), (1.0, when)]}, stop=(_J(4), _J(16)))
     bad, truth = w.run(), truth_of(w).run()
     _same_attribution(bad, truth)
@@ -1194,7 +1194,7 @@ def test_a_delisting_after_a_corrected_print_through_a_dividend(on):
 )
 def test_an_exit_mark_with_a_booked_dividend_corrected_after_the_resume(case):
     """The exit mark holds a 2 % dividend; prices resume; the exit mark's print is corrected after the resume:
-    the reversal held the exit value through the resume's growth, which moves by ``after`` (0ad13e8: 1.1406
+    the reversal held the exit value through the resume's growth, which moves by ``after`` (an earlier booking: 1.1406
     against 1.0422 for a fill at a print ten times too low). A print too high leaves only the financing spread on
     the phantom cash between the fill and the correction."""
     kind, share = case
@@ -1218,7 +1218,7 @@ def test_an_exit_mark_with_a_booked_dividend_corrected_after_the_resume(case):
 
 def test_the_first_release_curve_follows_a_rescale():
     """After a rescale every booked value from the next mark on is recorded again: the first-release curve keeps
-    following the attribution (0ad13e8 drifted by 1.8e-3)."""
+    following the attribution (an earlier booking drifted by 1.8e-3)."""
     from quant_lab.backtest.result import first_release_curve
 
     w = revised_world({_J(3): [(0.1, None), (1.0, close_at(_J(8)) + H1)]}, div={_J(3): 0.02}, cost_bp=0.0)

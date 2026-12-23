@@ -13,19 +13,19 @@ Source mkt: connector series.
 Class idx: index levels from series level in USD, from source mkt; a growth is the ratio of two levels.
 Class idx admits every entity of its series (default).
 A class idx series where one update rewrites at least 20 past sessions (default) by a common factor (within 1e-06 (default)) is refused as re-based.
-A class idx row on a day that is not a session is refused (default).
+A class idx close, level or return on a day that is not a session is refused (default); a dividend or split on such a day takes effect at the next session.
 Class stock: raw closes from series close in USD, from source mkt; a growth is the total return over the segment.
 Class stock counts the dividends of series dividends.
 Class stock applies the splits of series splits.
 Class stock dividend basis pre_split: a dividend is taken as written, never scaled by splits.
 Class stock admits only A, B, C.
 A class stock series where one update rewrites at least 30 past sessions by a common factor (within 1e-05) is refused as re-based.
-A class stock row on a day that is not a session is dropped and disclosed.
+A class stock close, level or return on a day that is not a session is dropped and disclosed; a dividend or split on such a day takes effect at the next session.
 Universe: the fixed list A, B, C, selected at 2019-12-31T00:00:00Z.
 A decision holds only names with a price known by then.
 A decision with fewer than 2 names is skipped and the holdings are kept.
-A name whose prices stop for 4 sessions is closed at its last price with a return of -0.5 on a long position and 0.1 on a short one; prices that resume book the reversal.
-A close where a share of at least 0.8 of a class's live names goes stale refuses the run as a price file that stops; a name that prints again after 40 sessions without a price is a new instrument (its id was reused).
+A name whose prices stop for 4 sessions is closed at its last price with a return of -0.5 on a long position and 0.1 on a short one; prices that resume within 40 sessions book the reversal.
+A window of 5 closes in which a share of at least 0.8 of a class's live names goes stale refuses the run as a price file that stops, and so do names printing too sparsely for the stale rule (sparse prints); a name that prints again after 40 sessions without a price is a new instrument (its id was reused).
 
 Schedule
 Decisions on the last session of each month, on the XNYS calendar, at 15:30 local time.
@@ -48,6 +48,7 @@ No name above 0.4 of equity: the excess goes to the other names, then to cash.
 Execution
 A price known at or after 15:00 local time (or the session close when earlier) is usable from the next session, plus 1 sessions.
 Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default; an order still unfilled at the next decision is cancelled and replaced.
+A fill at a print corrected later is re-priced at the corrected print, at constant units (the difference paid in cash).
 
 Cash and costs
 Trades in class idx cost 1.5 bp of the traded value.

@@ -386,7 +386,7 @@ One cash ledger holds every position as a value `V`, a synthetic level `L` (1.0 
   calendar days (actual/365): positive cash earns the rate known then, negative cash pays the rate plus
   `financing_spread_bp`, shorts pay `short_borrow_bp` on `|V|`;
 - an entity whose prices stop (at least `stale_sessions` sessions without a price strictly between its mark and
-  a close) is closed at its mark times `1 + delisting_return` (long -30 %, short 0 %, disclosed
+  a close; one `universe.delisting.stale_sessions` for every class of the sheet) is closed at its mark times `1 + delisting_return` (long -30 %, short 0 %, disclosed
   `delisting_return_used`); prices that resume within `reuse_after_sessions` (60) sessions book the reversal
   (`delisting_reversed`: the count and the amount booked back as a share of equity);
 - **reused ids.** Prices that resume after at least `reuse_after_sessions` sessions without a price are a **new
@@ -2123,7 +2123,6 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
 | close margin bound | at most 720 minutes (half a day: a decision stays on its session's evening); a longer delay is left to carried orders, and `validate` says a margin cannot cover it | `sheet.MARGIN_MAX_MINUTES` | [OURS] |
 | decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
-| unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
 | orders replaced before their session | refused (`[orders_cannot_fill]`) from a share of 0.5 of the decisions but the last; disclosed below | `execution.ORDERS_REPLACED_REFUSE_SHARE` | [OURS] |
 | orders replaced before their session, minimum | refused only from 5 replaced decisions (with the share) | `execution.ORDERS_REPLACED_REFUSE_MIN` | [OURS] |
 | orders of one name filling on one mark | one trade of the net units, one cost on the net value, split over the records by `|units|` | `execution.DefaultExecutor` | [OURS]: their fills cancel out in the market |
@@ -2144,7 +2143,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | rows not on a session | a close, level or return refused (`[not_a_session]`), or dropped and disclosed per class; a dividend or split moved to the next session (its economic ex-date) in both modes, disclosed `actions_moved_to_session`; two action rows of one entity and series landing on one session refused (`[action_session_collision]`: one row with the summed dividend or the product of the split factors) | `non_session_rows`, `instruments.action_sessions` | [OURS] |
 | value row dated after it was known | refused (`[dated_after_known]`) when dated after the first session following the local date (calendar time zone) of its `known_at`; actions exempt; rows known before their session's close are counted (`value_rows_known_before_close`) | `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS` = 1 | [OURS] |
 | a dividend moved across a split | refused (`[dividend_crosses_split]`) when a post-split dividend on a non-session moves to a session with a split of its entity dated after it, up to that session; collisions and crossings read the latest non-neutral value of each date up to the period's end | `instruments.InstrumentBook.check_inputs` | [OURS] |
-| unfilled orders | carried when their session closed before the next decision (`unfilled: carry_closed`), else cancelled and replaced at the next decision | `execution` | [OURS] |
+| unfilled orders | carried when their session closed before the next decision (`unfilled: carry_closed`, the default; `cancel` cancels them as unfilled), else cancelled and replaced at the next decision | `ExecutionSpec.unfilled`, `execution` | [OURS] |
+| a class closing earlier | from 0.9 of a series' rows known before their session's close on the sheet's calendar, `value_rows_known_before_close` reads as a class closing earlier (one plain line) | `instruments.EARLY_CLASS_SHARE` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |

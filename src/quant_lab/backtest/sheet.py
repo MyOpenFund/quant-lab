@@ -339,8 +339,8 @@ class DelistingSpec(_Strict):
     )
     prices_stop_share: float | None = Field(
         default=0.9, gt=0.0, le=1.0, description="When at least this share of a class's live names goes stale "
-        "on one close, the run is refused as a price file that stops (prices_stop); none books them as "
-        "delistings.",
+        "within a window of stale_sessions + 1 closes, the run is refused as a price file that stops (prices_stop); "
+        "none books them as delistings.",
     )  # fmt: skip
     reuse_after_sessions: int = Field(
         default=60, ge=2, description="A name that prints again after at least this many sessions without a "

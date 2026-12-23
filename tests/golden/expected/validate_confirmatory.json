@@ -36,8 +36,8 @@
     {
       "path": "universe.delisting.stale_sessions",
       "code": "sparse_prints",
-      "message": "class 'stock': 4 of 4 names print sparsely, every 62 sessions (each name's median spacing leaves at least stale_sessions 5 sessions without a price between prints: A, B, C, SPX): every such name would go stale between prints; set universe.delisting.stale_sessions to at least 82 (the longest spacing; a publication lag adds to it) and reuse_after_sessions at least 2 above it",
-      "fix": "raise stale_sessions to the longest print spacing and reuse_after_sessions at least 2 above it"
+      "message": "class 'stock': 4 of 4 names print sparsely, every 62 sessions (each name's median spacing leaves at least stale_sessions 5 sessions without a price between prints: A, B, C, SPX): every such name would go stale between prints; set universe.delisting.stale_sessions to at least 82 (the longest spacing 82 plus the publication lag 0) and reuse_after_sessions at least 2 above it",
+      "fix": "raise universe.delisting.stale_sessions to 82 and reuse_after_sessions to 84 or more"
     }
   ],
   "warnings": [

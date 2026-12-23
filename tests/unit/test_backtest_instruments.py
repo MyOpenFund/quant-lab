@@ -676,3 +676,12 @@ def test_actions_moved_counts_only_the_rows_booked():
     w.dividend("A", date(2025, 3, 15), 0.5, known=early)  # after the period
     moved = {d.code: d.count for d in _check(w).disclosures}
     assert moved["actions_moved_to_session"] == 1
+
+
+def test_a_class_closing_before_the_sheet_calendar_is_said_plainly():
+    """Every close of a Tokyo-like class known at 06:00 UTC, before the XNYS close: one plain line."""
+    w = World(("A",))
+    for d in CAL.sessions_in_range(date(2024, 3, 1), date(2024, 3, 28)):
+        w.price("A", d, 100.0 + d.day, known=close_at(d) - timedelta(hours=9))
+    d = {x.code: x for x in _check(w).disclosures}["value_rows_known_before_close"]
+    assert d.message.startswith("class stock (mkt:close) closes before XNYS") and d.count == 20
