@@ -779,28 +779,99 @@ def test_an_unreadable_lock_file_leaves_the_status_as_written(tmp_path, monkeypa
     assert jobs._lock_held(d) is None and jobs.observed_status(d)["state"] == "running"
 
 
-def test_run_lock_waits_out_a_probe(tmp_path):
-    """A probe's shared lock held for a moment does not refuse a starting run."""
+def test_run_lock_waits_out_a_probe(tmp_path, monkeypatch):
+    """A probe's shared lock held when a run starts does not refuse it: the run retries, and the probe lets go
+    during the first pause (released there, deterministically, not by a timer)."""
     fcntl = pytest.importorskip("fcntl")
-    import threading
-    import time
-
     d = tmp_path / "run"
     d.mkdir()
     (d / jobs.LOCK_FILE).write_text("")
     fd = os.open(d / jobs.LOCK_FILE, os.O_RDONLY)
     fcntl.flock(fd, fcntl.LOCK_SH)
+    pauses = []
 
-    def release():
-        time.sleep(jobs.LOCK_RETRY_SECONDS / 5)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    def pause(seconds):
+        if not pauses:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        pauses.append(seconds)
 
-    t = threading.Thread(target=release)
-    t.start()
+    monkeypatch.setattr(jobs.time, "sleep", pause)
     with jobs.run_lock(d):
+        assert len(pauses) == 1
+    os.close(fd)
+
+
+def test_run_lock_reopens_a_lock_file_unlinked_under_it(tmp_path, monkeypatch):
+    """A start colliding with a finishing run locks the inode the finisher unlinked: it opens the path again."""
+    pytest.importorskip("fcntl")
+    d = tmp_path / "run"
+    d.mkdir()
+    real_stat = jobs.os.stat
+    calls = []
+
+    def stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        if str(path).endswith(jobs.LOCK_FILE) and not calls:
+            calls.append(1)
+            return os.stat_result((st.st_mode, st.st_ino + 1, *tuple(st)[2:]))  # another inode: orphaned
+        return st
+
+    monkeypatch.setattr(jobs.os, "stat", stat)
+    monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
+    with jobs.run_lock(d):
+        assert calls == [1]
+    assert not jobs._HELD_LOCKS
+
+
+def test_run_lock_without_flock_support_is_a_coded_error(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    import errno
+    import types
+
+    def flock(fd, op):
+        raise OSError(errno.EINVAL, "no locks here")
+
+    stub = types.SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4, LOCK_SH=1, LOCK_UN=8)
+    monkeypatch.setattr(jobs, "fcntl", stub)
+    d = tmp_path / "run"
+    d.mkdir()
+    with pytest.raises(QuantLabError, match="lock_unsupported"), jobs.run_lock(d):
         pass
-    t.join()
+    assert not jobs._HELD_LOCKS
+
+
+def test_observed_status_probes_again_when_the_status_moved(tmp_path, monkeypatch):
+    """The re-read shows a newer running status: the run is alive and wrote since; the probe runs again."""
+    d = _running(tmp_path)
+    answers = iter([False, True])
+
+    def probe(directory):
+        held = next(answers)
+        if not held:
+            write_status(d, "running", "nulls", 8, 20)  # the live run moved on
+        return held
+
+    monkeypatch.setattr(jobs, "_lock_held", probe)
+    body = jobs.observed_status(d)
+    assert body["state"] == "running" and body["done"] == 8
+
+
+def test_the_probe_cannot_tell_on_an_orphaned_lock_file(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    d = _running(tmp_path)
+    (d / jobs.LOCK_FILE).write_text("")
+    real_stat = jobs.os.stat
+
+    def stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        return (
+            os.stat_result((st.st_mode, st.st_ino + 1, *tuple(st)[2:]))
+            if str(path).endswith(jobs.LOCK_FILE)
+            else st
+        )
+
+    monkeypatch.setattr(jobs.os, "stat", stat)
+    assert jobs._lock_held(d) is None and jobs.observed_status(d)["state"] == "running"
 
 
 def test_run_lock_still_refuses_a_held_directory(tmp_path):

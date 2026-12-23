@@ -1736,8 +1736,10 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
 - `quant-lab backtest status DIR` prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
   `done`, `total`, `error`, `updated_at`) through `jobs.observed_status`: a `running` status whose run lock no
   live process holds (the run was killed) reads `state: failed`, `error` "interrupted: ..." and `written_state:
-  running` (with `fcntl`; elsewhere, or when the lock file cannot be read or locked, as written). A status that is
-  no longer `running` when re-read after the probe (the run just completed) is returned as it is. An MCP launches `run` in the background and polls it.
+  running` (with `fcntl`; elsewhere, or when the lock file cannot be read or locked, as written). The status is re-read
+  after the probe: one no longer `running` (the run just completed) is returned as it is, one that moved (a live
+  run wrote) is probed again, up to `jobs.OBSERVE_TRIES` times; a lock file unlinked under the probe (an orphaned
+  inode) reads as written. An MCP launches `run` in the background and polls it.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
   with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still
@@ -1991,7 +1993,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | `measure_score` max age | 400 days, inclusive (`known_at >= t_d - max_age_days`) | `models.builtin.MEASURE_SCORE_MAX_AGE_DAYS` | 400 from the spec; inclusive [OURS] |
 | `measure_score` day bound | `max_age_days` and `window_days` at most 36,500 | `models.builtin.MEASURE_SCORE_MAX_DAYS` | [OURS] |
 | validate questions | the eleven questions, their wording, options and consequences; open while the field is not declared (`timing` also needs a choice that changes what `auto` runs) | `validate.QUESTIONS` | the list from the spec; wording, options and the open rule [OURS] |
-| run lock retry | `run_lock` retries the exclusive lock for 0.05 s (every 0.005 s) before `[run_in_progress]`, so a status probe's instant shared lock never refuses a starting run | `jobs.LOCK_RETRY_SECONDS`, `jobs.LOCK_RETRY_STEP` | [OURS] |
+| run lock retry | `run_lock` retries the exclusive lock for 0.05 s (every 0.005 s), opening the path afresh at each try, before `[run_in_progress]`, so a status probe's instant shared lock never refuses a starting run; a file system without `flock` is `[lock_unsupported]` | `jobs.LOCK_RETRY_SECONDS`, `jobs.LOCK_RETRY_STEP` | [OURS] |
+| status probe tries | a status that moves between the two reads around the probe is probed again, 3 times at most | `jobs.OBSERVE_TRIES` | [OURS] |
 | never-priced names shown | the first 5, sorted | `engine.NEVER_PRICED_SHOWN` | [OURS] |
 | validate answers | an option and the default are patches of dotted sheet paths; `<...>` strings are placeholders | `validate.Option`, `validate.Question` | [OURS] |
 | universe that never changes | warned over a period longer than 5 years; a static entity leaves when its last print is stale against the latest one (the sheet's `stale_sessions`), a members entity when a row is 0 or below | `validate.UNIVERSE_TURNOVER_MIN_YEARS` | 5 years from the spec; the leave rules [OURS] |

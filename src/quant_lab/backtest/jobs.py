@@ -157,6 +157,10 @@ LOCK_RETRY_SECONDS = 0.05
 LOCK_RETRY_STEP = 0.005
 """The pause between two tries of ``run_lock`` [OURS]."""
 
+OBSERVE_TRIES = 3
+"""How many times ``observed_status`` probes a status that keeps moving between its reads [OURS]; after the last
+it returns the status as written."""
+
 INTERRUPTED = (
     "interrupted: the run's process ended without writing its status (killed, or the machine stopped)"
 )
@@ -182,9 +186,20 @@ def _lock_held(d: Path) -> bool | None:
         return None  # no flock on this file system: cannot tell
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
+        if not _same_file(fd, d / LOCK_FILE):
+            return None  # the file probed was unlinked under the probe (a run ended, another may start)
         return False
     finally:
         os.close(fd)
+
+
+def _same_file(fd: int, path: Path) -> bool:
+    """Whether ``fd`` is still the file named ``path`` (not an inode a release unlinked)."""
+    try:
+        st, now = os.fstat(fd), os.stat(path)
+    except FileNotFoundError:
+        return False
+    return (st.st_dev, st.st_ino) == (now.st_dev, now.st_ino)
 
 
 def observed_status(directory: str | Path) -> dict[str, Any]:
@@ -192,13 +207,13 @@ def observed_status(directory: str | Path) -> dict[str, Any]:
     (``error`` ``INTERRUPTED``, ``written_state`` ``running``): a killed run. Without ``fcntl`` the status is as
     written. For a client polling a run (``backtest status``); the run's own code reads ``read_status``."""
     body = read_status(directory)
-    if body["state"] == "running" and _lock_held(Path(directory)) is False:
-        again = read_status(
-            directory
-        )  # the run may have completed and released its lock since the first read
-        if again["state"] != "running":
-            return again
-        body = {**again, "state": "failed", "error": INTERRUPTED, "written_state": "running"}
+    for _ in range(OBSERVE_TRIES):
+        if body["state"] != "running" or _lock_held(Path(directory)) is not False:
+            return body
+        again = read_status(directory)  # the run may have written, completed or released its lock since
+        if again == body:
+            return {**body, "state": "failed", "error": INTERRUPTED, "written_state": "running"}
+        body = again  # it moved: probe again
     return body
 
 
@@ -220,17 +235,33 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_inherited_locks)
 
 
-def _flock_retrying(fd: int) -> None:
-    """The exclusive lock on ``fd``, tried for ``LOCK_RETRY_SECONDS``; ``BlockingIOError`` after."""
+def _lock_retrying(path: Path, busy: QuantLabError) -> int:
+    """The exclusive lock on ``path``, opened afresh at each try for ``LOCK_RETRY_SECONDS`` (a try that locks an
+    inode a finishing run unlinked opens the path again); ``busy`` after. The descriptor is tracked in
+    ``_HELD_LOCKS`` from its open, so a fork during the retry never inherits an untracked copy. Another
+    ``OSError`` of ``flock`` (a file system without locks) is ``[lock_unsupported]``."""
     deadline = time.monotonic() + LOCK_RETRY_SECONDS
     while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, STATUS_MODE)
+        _HELD_LOCKS.add(fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
+            if _same_file(fd, path):
+                return fd
         except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(LOCK_RETRY_STEP)
+            pass
+        except OSError as e:
+            _HELD_LOCKS.discard(fd)
+            os.close(fd)
+            raise QuantLabError(
+                "lock_unsupported", f"the run lock {LOCK_FILE} cannot be taken here ({type(e).__name__}: "
+                f"{e.strerror or e}): use a local file system for the run directory",
+            ) from None  # fmt: skip
+        _HELD_LOCKS.discard(fd)
+        os.close(fd)
+        if time.monotonic() >= deadline:
+            raise busy
+        time.sleep(LOCK_RETRY_STEP)
 
 
 @contextlib.contextmanager
@@ -252,16 +283,7 @@ def run_lock(directory: str | Path) -> Iterator[None]:
         except FileExistsError:
             raise busy from None
     else:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, STATUS_MODE)
-        try:
-            _flock_retrying(fd)
-            st = os.fstat(fd)
-            now = os.stat(path)  # the file locked must still be the one named (a release may have removed it)
-            if (st.st_dev, st.st_ino) != (now.st_dev, now.st_ino):
-                raise BlockingIOError
-        except (BlockingIOError, FileNotFoundError):
-            os.close(fd)
-            raise busy from None
+        fd = _lock_retrying(path, busy)
     _HELD_LOCKS.add(fd)
     owner = os.getpid()
     try:
