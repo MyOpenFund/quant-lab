@@ -1420,7 +1420,7 @@ The order is fixed:
    (`net_leg_matched_at_cash`). The judged p is corrected by Šidák over the family's distinct variants
    (`search.trials.n`, `net_leg_sidak_full_n`): N_eff is measured on the raw series, which share the market. The
    decision then reads `analytic_leg: "net_leg"`, `correction: "sidak"` and `analytic_p_corrected` from the net
-   leg, `dsr` null (the DSR is the plain leg's), and the registered quantity's minimum detectable effect is on the
+   leg, `dsr` null (the DSR indication is the plain leg's), and the registered quantity's minimum detectable effect is on the
    judged inference at the Šidák level over those variants, a return per session over the matched book (none, with
    reason `net_leg_identical_to_baseline`, for a book identical to it); `registered`, the search block (its
    `corrected_p` is the plain leg's, `corrected_p_leg: "registered"`) and the ledger series are unchanged. A
@@ -1618,7 +1618,8 @@ run's fields and the positions booked at each close, and it builds the journal w
   `E_attr(s - 1)` is exactly zero [OURS: the division is undefined; a return off a negative equity keeps the
   formula, an open question]. The excess
   return is the attribution return minus the cash return; without a cash rate it is the raw return, and the
-  result discloses `excess_is_raw`. CAGR `(E_T/E_0)^(P/T) - 1` with `P` = 252; volatility `sd sqrt(P)`; Sharpe
+  result discloses `excess_is_raw`. CAGR `(E_T/E_0)^(P/T) - 1` with `P` = 252 (`metrics.PERIODS_PER_YEAR`, on every calendar: a `24/7`
+  calendar has 365 sessions a year, so its annual figures read 252 of them as a year); volatility `sd sqrt(P)`; Sharpe
   naive `mean(x)/sd(x) sqrt(P)` and Lo `mean(x)/sqrt(ewc_lrv(x - mean, ewc_nu(T))) sqrt(P)`; Sortino against 0;
   max drawdown from a running peak that starts at `E_0`; Calmar; hit rate; one-way turnover per decision and
   annualised (half the journal's `sum |target - held|`); mean gross and net exposure over the booking equity;
@@ -2185,6 +2186,11 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    (on the count then 0.053; recorded 0.053 by Šidák)"), `since` gives the runs and new
    variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
    `variant_in_other_family` (show both to the user). See [Reading a result later](#reading-a-result-later).
+   Show the search disclosures of a run too: `ledger_not_default` (another ledger than the home one, with its age
+   and size), `family_small_ledger_large` (with `search.ledger_wide`), `variant_in_other_family`,
+   `seed_twin_in_other_family`, `test_variants`, `seed_variants`, `net_leg_sidak_full_n`,
+   `net_leg_threshold_raised` and `sidak_passes_dsr_does_not`; and `traded_without_cost`, `decimal_rate_above_one`
+   and `cash_rate_high`. A `--ledger off` run exits 3 (`[not_recorded]`): recorded runs are the ones to show.
 8. `backtest report RUN_DIR` for a page to show or hand over: the same fields in plain words, with the gross, net
    and cash curves; its `missing` names what the directory could not fill.
 
@@ -2390,7 +2396,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | equal-weight at cash | an absolute exposure below 0.05 | `evaluation.equal_weight.cash_below` | [OURS] |
 | net-leg correction | Šidák over the family's distinct variants (`trials.n`), not N_eff | `evaluate.net_leg` | the spec's correction rule |
 | plain leg of a long-biased book | Šidák over the family's variants whenever the gap to the reference exceeds 0.2, whatever `evaluation.net_leg.exposure_threshold` (at most 1; a raised one is disclosed `net_leg_threshold_raised`) | `evaluate.FULL_N_GAP`, `evaluate.plain_leg_full_n` | [OURS] |
-| route disagreement | `sidak_passes_dsr_does_not` when the Šidák p is below 0.05 and 1 − DSR is not | `evaluate._route_disagreement`, `evaluate.DECISION_LEVEL` | [OURS] |
+| route disagreement | `sidak_passes_dsr_does_not` when the Šidák p is below 0.05 and the DSR indication's 1 − DSR is not | `evaluate._route_disagreement`, `evaluate.DECISION_LEVEL` | [OURS] |
 | correlation of two trials | the pairwise correlation times the overlap share n_common / √(n_i·n_j); extra directions or thresholds on one series added to N_eff (`test_variants`) | `search.rho_bar_matrix`, `search._trial_set` | [OURS] |
 | net-leg exposure | the mean target net exposure (`target_mean`), or the realised one | `evaluation.net_leg.match` | [OURS] |
 | net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | [OURS] |
@@ -2476,7 +2482,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | substituted inputs | need a variant other than `"real"` when a cache is used | `engine._run_inputs`, `MeasureScore` | the spec's key by draw; the refusal [OURS] |
 | measure cache lifetime | a fresh cache per run, on by default; a given cache must carry the run's fingerprint | `engine._run_inputs`, `RunOptions.measure_cache` | per run from the spec |
 | text-path benchmark bound | 120 s for 100 entities, monthly documents over 10 years, weekly decisions, `novelty.terms` | `tests/perf/test_text_speed.py` `BOUND_S` | [OURS] |
-| periods per year | 252 | `metrics.PERIODS_PER_YEAR` | [OURS] |
+| periods per year | 252, on every calendar: a `24/7` calendar's annualised figures (CAGR, volatility, Sharpe, annual MDE and costs) are therefore off by a factor tied to 365/252 | `metrics.PERIODS_PER_YEAR` | [OURS] |
 | flat-curve threshold | a standard deviation (or the square root of the EWC long-run variance) at or below 1e-12 gives no ratio | `metrics.ZERO_SD_TOL` | [OURS] |
 | volatility and Sharpe dispersion | `ddof=1`; Sortino's downside deviation `sqrt(mean(min(x, 0)^2))` against 0 | `metrics.performance_metrics` | [OURS] |
 | turnover | one-way: half the journal's `sum |target - held|`, mean per decision and total per year of sessions | `metrics.performance_metrics` | [OURS] |

@@ -215,9 +215,9 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
 - **Evaluation and the result blocks** (`evaluate`, `Evaluation`, `run_baseline`, `BaselineResult`,
   `required_baselines`; `BacktestResult.evaluation`, `RunOptions.workers`): every complete run is evaluated in a
-  fixed order: the registered inference, the search on the run's own ledger prefix (the deflated Sharpe ratio for
-  `excess_return` and `alpha` with `greater` against 0, Sidak with the effective number of trials otherwise; a run
-  without a hypothesis reports each quantity it can compute with its own Sidak p), the declared baselines
+  fixed order: the registered inference, the search on the run's own ledger prefix (Sidak with the effective number of trials, the
+  deflated Sharpe ratio beside it for `excess_return` and `alpha` with `greater` against 0, see "The Šidák route"
+  below; a run without a hypothesis reports each quantity it can compute with its own Sidak p), the declared baselines
   (`equal_weight` and `encoder_free` rerun through the real run's `PreparedRun`, then the benchmark), the main
   null (relabelling or time shift) and the random-text leg, the minimum detectable effect at the corrected level
   with 80 % power, and the decision rule's components with `verdict: null` (`degraded` when the data cannot
@@ -235,8 +235,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`quant-lab/backtest-dryrun/v1`, no path). The look-ahead cuts run in the null runner's process pool and the
   report does not depend on the worker count. Status phases `dryrun_run`, `dryrun_lookahead`, `dryrun_nulls`,
   `dryrun_journal`.
-- **Evaluation and dry run, tightened.** The rule is attainable only with a finite corrected analytic p (and a
-  finite DSR on the DSR route; else `analytic_leg_unavailable`, with its reason) and a null whose p floor is
+- **Evaluation and dry run, tightened.** The rule is attainable only with a finite corrected analytic p (else
+  `analytic_leg_unavailable`, with its reason) and a null whose p floor is
   below the level (`null_p_floor_above_level` in `not_enough_data`); a null without an observed t because the
   series does not vary is `zero_variance`. A run directory's null checkpoint the leg refuses
   (`[bad_checkpoint]`, e.g. a head that differs only in the observed value) is moved aside and the leg rerun.
@@ -559,6 +559,8 @@ written against the development tree:
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
 - `--ledger off` runs (and `RunOptions(ledger=False)` evaluations) are degraded (`not_recorded`) and exit 3.
+- Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar
+  they are not a calendar year's.
 - `private_ledger` is now `ledger_not_default`, and it fires for a `QUANT_LAB_LEDGER` ledger too (every test run
   under the per-test ledger carries it). Start entries gain `seedless_hash` (left out of the dump when absent, so
   older entries keep their hashes; earlier code refuses a ledger holding new entries).

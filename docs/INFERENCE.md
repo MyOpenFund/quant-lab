@@ -408,8 +408,9 @@ the exposure-matched reference (the equal-weight book at its exposure, the scale
 alpha), corrected by Šidák with the family's full variant count n, not N_eff (`net_leg_sidak_full_n` [OURS]: ρ̄ is
 measured on the raw registered series, which share the market beta, so N_eff would undercount the selection edges'
 independence the other way). A long-biased book whose plain leg stands (`evaluation.net_leg.against: cash`, or a
-matched book held at cash) is corrected the same way: the Šidák p of the registered p over the family's full
-variant count, disclosed `net_leg_sidak_full_n` [OURS]. A bankruptcy, a reference bankrupt first or a matched book beyond its bound degrades
+matched book held at cash, or a sheet whose `exposure_threshold`, at most 1, is raised above the default 0.2) is
+corrected the same way whenever its gap exceeds 0.2: the Šidák p of the registered p over the family's full
+variant count, disclosed `net_leg_sidak_full_n` (and `net_leg_threshold_raised`) [OURS]. A bankruptcy, a reference bankrupt first or a matched book beyond its bound degrades
 the decision (`degraded_reasons`). Every run of this version is exploratory: the result's
 `decision` block carries each component with `verdict: null` ("exploratory: no confirmatory gate yet"); no yes or no.
 
@@ -450,14 +451,13 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   The paper's numerical example (pp. 9–10: N = 100, V = 1/2 annualised, T = 1,250, ŜR = 2.5 annualised,
   γ₃ = −3, γ₄ = 10, 250 periods a year) gives SR₀ = 0.1132 and DSR = 0.9004; a unit test replicates it to
   four digits.
-- **What the DSR route assumes, and its measured rates.** The PSR, and so the DSR, treats the returns as
+- **What the deflated Sharpe ratio assumes, and its measured rates.** The PSR, and so the DSR, treats the returns as
   serially independent (eq. (8)'s asymptotic variance has no autocorrelation term), and `1 − DSR` is read
   against 0.05 like a p value although it is not one. Measured on simulated daily series with a zero mean
   (thousands of draws each; the brackets are 95 % intervals):
   - **one trial, serial correlation**: `1 − PSR < 0.05` in 6.7 % of series with first-order autocorrelation 0.1,
     11.3 % [11.0, 11.6] with 0.3, and 23 % for a 5-session moving sum; the EWC t of the mean on the same series
-    rejects in 5.0–5.1 %. A book of thinly traded names or smoothed marks is in this case; the same sheet with a
-    threshold other than 0, or with `active_return`, takes the EWC route;
+    rejects in 5.0–5.1 %. A book of thinly traded names or smoothed marks is in this case: the decision uses the EWC t;
   - **after a search**: the best of N independent null trials passes in 0.0–1.7 % of cases, not 5 %, and the
     cost is power: one real strategy with an annual Sharpe of 1.0 over 5 years among 5 trials passes the DSR in
     5.5 % [4.8, 6.2] of cases, against 45 % for Šidák at N = 5 (whose false-alarm rate measures 5.1 %); at
@@ -468,34 +468,36 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   The paper's formula is computed as written, but these rates are why the backtest corrects the EWC p by Šidák
   for every hypothesis and shows the DSR beside it as an indication only (it assumes independent returns and is
   conservative after a search).
-- **The Šidák route on autocorrelated families, measured** (`tests/calibration/test_sidak_route.py`, seed
-  20261223): the best of N series without drift, each AR(1) 0.3 with innovations correlated at 0.5 across the
-  family, T = 1,250, its registered one-sided p (`registered_inference`, the EWC t) corrected by `sidak(p, N_eff)`
-  with N_eff measured as the ledger does (ρ̄ of the series, eq. (9)). Over 2,000 families the corrected p falls
-  below 0.05 in **6.1 %** at N = 5 (95 % Wilson interval upper bound 7.2 %) and **5.7 %** at N = 20 (6.8 %);
-  the test's bound is 8 %. Without the correction the best series passes in 18 % (N = 5) and 35 % (N = 20) of
-  300 families. The same test measures two more families through the ledger's own trial set (`_trial_set`) and the
-  route (`evaluate._route`), 2,000 each: **a period picked after the data** (8 windows of 750 sessions of one
-  driftless series, each shifted by 250) passes in **3.7 %** (Wilson upper bound 4.6 %; 23.5 % uncorrected), now
-  that a pair's correlation is that of the two sample means (below); **staggered near-twins** (10 models, each
-  with a near-twin, on 260-session windows staggered by 10, so models share too few dates to be measured) pass in
-  **2.4 %** (upper bound 3.2 %; 40.8 % uncorrected); and **a short skewed series** (60 monthly
-  values, left-skewed, one trial) passes the EWC t in **6.7 %** (upper bound 7.2 %) where the PSR passes in 5.1 %:
-  the t is oversized on short skewed samples, so a Šidák pass the DSR does not share is disclosed
-  (`sidak_passes_dsr_does_not`).
+- **The Šidák route, measured** (`tests/calibration/test_sidak_route.py`, seed 20261223, 2,000 families per row;
+  the skewed row 10,000 series). Each series' registered one-sided p (`registered_inference`, the EWC t) and the
+  family's trials as the ledger builds them (`search._trial_set`) go through the route (`evaluate._route`): the
+  best series' Šidák p over N_eff. A family is a false alarm when that p is below 0.05; the test's bound on the
+  rate's 95 % Wilson upper bound is 8 %.
+
+  | Family | Route | Wilson upper | Uncorrected | Šidák over the full N |
+  |---|---|---|---|---|
+  | 5 series, AR(1) 0.3, innovations correlated at 0.5, T 1,250 | 6.1 % | 7.2 % | 14.7 % | 4.3 % |
+  | 20 such series | 5.7 % | 6.8 % | 33.3 % | 3.9 % |
+  | a period picked after the data: 8 windows of 750 sessions of one driftless series, shifted by 250 | 3.7 % | 4.6 % | 23.5 % | 3.4 % |
+  | staggered near-twins: 10 models, each with a near-twin, on 260-session windows staggered by 10 | 2.4 % | 3.2 % | 40.8 % | 2.1 % |
+  | one short skewed series: 60 monthly values, left-skewed (the PSR: 5.1 %) | 6.7 % | 7.2 % | — | — |
+
+  The t is oversized on short skewed samples, so a Šidák pass the DSR does not share is disclosed
+  (`sidak_passes_dsr_does_not`). The linear N_eff over-corrects clustered families: two clusters of 25
+  near-identical variants give ρ̄ 0.49 and N_eff 26 where 2 trials are true, a false-alarm rate near 0.4 %.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
   trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
   series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
   statistic series over pairs with at least 252 common sessions or 60 common decisions (the sheet's
-  `evaluation.search`, at least 30). A trial that no qualifying pair measures counts as independent and does not
+  `evaluation.search`, at least 30), averaged over every pair of the trials in a qualifying pair (a pair with too few
+  common dates enters at 0). A trial that no qualifying pair measures counts as independent and does not
   inherit ρ̄: N_eff = ρ̄ + (1 − ρ̄)·N_M + (N − N_M), N_M the trials in at least one pair [OURS; equal to eq. (9)
-  when every trial is measured], plus one trial per extra direction or threshold an identical series was put to
-  (`test_variants` [OURS]), identical series one column. A pair's correlation is that of the two sample means: the
-  correlation on the common dates times the overlap share n_common / √(n_i·n_j) [OURS: windows of one series on
-  shifted periods correlate at 1 on their common dates; without it eight 750-session windows shifted by 250 count
-  as one trial]; a pair of measured trials with too few common dates enters ρ̄ at 0. The linear formula
-  over-corrects clustered families: two clusters of 25 near-identical variants give ρ̄ 0.49 and N_eff 26 where 2
-  trials are true (a false-alarm rate near 0.4 %). `n_eff_unreliable` compares the comparable trials with the run's observation
+  when every trial is measured]. Identical series are one column of ρ̄; each other setting an identical series was
+  put to (a direction, a threshold, an evaluation field: any variant field but the seed) adds one trial
+  (`test_variants` [OURS]), and another seed alone adds none (disclosed `seed_variants`), so N_eff never exceeds
+  N. A pair's correlation is that of the two sample means: the correlation on the common dates times the overlap
+  share n_common / √(n_i·n_j) [OURS: windows of one series on shifted periods correlate at 1 on their common
+  dates; without it eight 750-session windows shifted by 250 count as one trial]. `n_eff_unreliable` compares the comparable trials with the run's observation
   count. V is the ddof = 1 variance of the comparable trials' non-annualised statistic Sharpes, one per trial (a
   duplicate would shrink V and lower the hurdle). The corrected p is the Šidák p of the one-sided p (the
   two-sided p for `two_sided`); the DSR, when indicated, uses the same N_eff and V. Per-decision series (an IC per weekly or monthly
