@@ -172,8 +172,9 @@ def test_relabel_power_at_high_coverage():
 def test_relabel_size_on_excess_return():
     """400 factor worlds, 10 bp costs, quantile 5 long-short: the acceptance on the compared p (gross returns,
     ``nulls.NULL_COMPARED_ON``) in the recentred band. The other tails, the two-sided rate and the net rates are
-    recorded beside it. Measured before the legs compared on gross: gross 3.5 % ``greater``, 6.0 % ``less``; net
-    9.50 % ``greater`` (the null's reassignments add turnover: null 0.552 against real 0.408 one-way per decision).
+    recorded beside it. Measured on the gross comparison (all 400 worlds tested, 199 draws): gross 3.50 %
+    ``greater``, 6.00 % ``less``, 4.75 % two-sided; net 9.50 % ``greater``, 2.25 % ``less`` (the null's reassignments
+    add turnover: null 0.552 against real 0.408 one-way per decision).
     The ``less`` tail on gross sits near the band top: a rate above it fails the run (a stop, never a widening)."""
     out = _pool_map(_excess_world, [(SEED0 + 5000 + i, 30, 5) for i in range(400)])
     tested = [x for x in out if x is not None]

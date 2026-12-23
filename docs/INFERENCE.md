@@ -243,8 +243,9 @@ its net t: on net returns it is anti-conservative for `greater` (9.50 %
 at a nominal 5 % on the calibration worlds) and conservative for `less` (2.25 %); two-sided follows the
 null's centre (2.25 % on the zero-drift worlds, anti-conservative when the extra costs pull the null toward 0); the report
 discloses the side that applies to the net p (`null_net_anticonservative` or `null_net_conservative`), as
-information beside the compared gross p. On gross returns the relabelling's size is 3.50 % (`greater`) and 6.00 %
-(`less`) on the same worlds.
+information beside the compared gross p. On gross returns the relabelling's size is 3.50 % (`greater`, the
+compared p, inside the band [2.43 %, 6.57 %]), 6.00 % (`less`) and 4.75 % two-sided on the same 400 worlds, measured
+with the gross comparison, the bankruptcy cut and the worst-value rule in place (`NULL_REVISION` 2).
 
 A per-date shuffle (an independent permutation of the scores at every date) is not this null: it breaks the
 persistence of the scores, so on worlds where a name's score has a permanent component and its mean return
@@ -296,8 +297,8 @@ test alone rejects 6.0 / 8.1 % (`greater`, U / C) at T = 260 and 5.9 / 6.5 % at 
 in the bias direction as much as the analytic test, and their conjunction brings the rate under 5 % over all
 worlds. Power (AR(0.9) score, corr −0.9, β = 2.8·√((1 − ρ²)/T)): the conjunction rejects 85.1 % at T = 260 and
 88.9 % at 520 (bound > 50 %). The five-name cost-bearing world (threshold rule, 10 bp, excess return, every
-offset rerun; bound: net size U ≤ 8 %), 200 worlds, all tested: net 5.0 %, gross 6.0 %, `less` tail 5.5 %. Those
-worlds were run with g = 4, before the extra decision period (now g = 5), and have not been rerun.
+offset rerun; bound: size U ≤ 8 % on the compared gross p), 200 worlds, all tested, rerun with g = 5 and the gross
+comparison: gross 6.0 %, `less` tail 6.0 %, net 5.5 %.
 
 **Random text** (`tests/calibration/test_random_text_size.py`, opt-in, no reduced copy since a draw is a full
 text run): 150 uninformative text worlds (10 names, monthly documents from one Zipf vocabulary with a permanent

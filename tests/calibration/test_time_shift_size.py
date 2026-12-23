@@ -200,8 +200,8 @@ def _five_world(i: int) -> tuple[float, float, float]:
 def test_small_universe_cost_bearing_size():
     """200 worlds: 5 names, factor world, threshold rule, 10 bp costs, excess return, weekly over 5 years, every
     offset rerun. The acceptance is on the compared p (gross returns, ``nulls.NULL_COMPARED_ON``); the net rate is
-    recorded beside it. Measured before the legs compared on gross: net 5.0 %, gross 6.0 % (bound 8 %): the move to
-    gross is one rule across the legs, not a calibration gain."""
+    recorded beside it. Measured on the gross comparison (g = 5, all 200 worlds tested): gross 6.0 %, ``less`` tail
+    6.0 %, net 5.5 % (bound 8 %): the move to gross is one rule across the legs, not a calibration gain."""
     p, pg, pl = (np.asarray(v, dtype=float) for v in zip(*_pool_map(_five_world, range(200)), strict=True))
     ok = np.isfinite(pg)  # tested: the compared p exists
 
