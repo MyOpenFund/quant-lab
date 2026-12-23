@@ -58,6 +58,7 @@ __all__ = [
     "STATUS_SCHEMA",
     "check_clearable",
     "clear_run_files",
+    "observed_status",
     "read_status",
     "require_completed",
     "run_lock",
@@ -146,6 +147,42 @@ def read_status(directory: str | Path) -> dict[str, Any]:
         raise QuantLabError("bad_status", f"{STATUS_FILE} is not a {STATUS_SCHEMA} status")
     if body.get("state") not in STATES or body.get("phase") not in PHASES:
         raise QuantLabError("bad_status", f"{STATUS_FILE} has no known state ({STATES}) and phase ({PHASES})")
+    return body
+
+
+INTERRUPTED = (
+    "interrupted: the run's process ended without writing its status (killed, or the machine stopped)"
+)
+"""The ``error`` of ``observed_status`` for a ``running`` status whose run lock nobody holds."""
+
+
+def _lock_held(d: Path) -> bool | None:
+    """Whether a live process holds the run lock of ``d`` (``None`` without ``fcntl``: cannot tell). The probe
+    takes a shared lock for an instant and never creates or removes the lock file."""
+    if fcntl is None:
+        return None
+    try:
+        fd = os.open(d / LOCK_FILE, os.O_RDONLY)
+    except FileNotFoundError:
+        return False  # a run removes its lock file when it ends; a killed one leaves it, unlocked
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def observed_status(directory: str | Path) -> dict[str, Any]:
+    """``read_status``, with a ``running`` status whose run lock no live process holds read as ``failed``
+    (``error`` ``INTERRUPTED``, ``written_state`` ``running``): a killed run. Without ``fcntl`` the status is as
+    written. For a client polling a run (``backtest status``); the run's own code reads ``read_status``."""
+    body = read_status(directory)
+    if body["state"] == "running" and _lock_held(Path(directory)) is False:
+        body = {**body, "state": "failed", "error": INTERRUPTED, "written_state": "running"}
     return body
 
 

@@ -399,6 +399,26 @@ def test_backtest_status(ran, folder):
     assert body["schema"] == "quant-lab/backtest-status/v1"
 
 
+def test_a_killed_run_reads_as_interrupted(tmp_path):
+    """A ``running`` status whose run lock nobody holds (the process was killed) reads as failed."""
+    pytest.importorskip("fcntl")
+    from quant_lab.backtest import write_status
+    from quant_lab.backtest.jobs import run_lock
+
+    d = tmp_path / "run"
+    d.mkdir()
+    write_status(d, "running", "nulls", 7, 20)
+    (d / ".run.lock").write_text("")  # left by the killed process, its flock gone with it
+    code, stdout, _ = cli(["backtest", "status", d])
+    body = json.loads(stdout)
+    assert code == EXIT_OK and body["state"] == "failed" and body["written_state"] == "running"
+    assert body["error"].startswith("interrupted") and body["phase"] == "nulls" and body["done"] == 7
+    with run_lock(d):  # a live run holds the lock: running stays running
+        write_status(d, "running", "nulls", 8, 20)
+        body = json.loads(cli(["backtest", "status", d])[1])
+    assert body["state"] == "running" and "written_state" not in body
+
+
 def test_backtest_status_missing_dir_is_a_coded_error(tmp_path):
     code, stdout, stderr = cli(["backtest", "status", tmp_path / "nowhere"])
     assert code == EXIT_ERROR and stdout == ""

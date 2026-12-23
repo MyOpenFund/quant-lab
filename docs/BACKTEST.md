@@ -1722,9 +1722,10 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
   one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
   `[bad_out_dir]` before anything is written.
-- `quant-lab backtest status DIR` prints `status.json` as written (`state` `running`, `completed` or
-  `failed`; `phase`, `done`, `total`, `error`, `updated_at`). An MCP launches `run` in the background and
-  polls it.
+- `quant-lab backtest status DIR` prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
+  `done`, `total`, `error`, `updated_at`) through `jobs.observed_status`: a `running` status whose run lock no
+  live process holds (the run was killed) reads `state: failed`, `error` "interrupted: ..." and `written_state:
+  running` (with `fcntl`; elsewhere as written). An MCP launches `run` in the background and polls it.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
   with `--with-data` (`[usage]` otherwise). A directory whose `status.json` is not `completed` (a run still

@@ -87,6 +87,7 @@ from quant_lab.backtest.jobs import (
     STATUS_FILE,
     check_clearable,
     clear_run_files,
+    observed_status,
     run_lock,
     scrub_paths,
     write_status,
@@ -805,7 +806,7 @@ def _backtest_explain(args: argparse.Namespace) -> int:
 
 
 def _backtest_status(args: argparse.Namespace) -> int:
-    _print_json(read_status(args.dir))
+    _print_json(observed_status(args.dir))
     return EXIT_OK
 
 
