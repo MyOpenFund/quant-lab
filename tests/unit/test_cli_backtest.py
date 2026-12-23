@@ -938,3 +938,17 @@ def test_backtest_run_null_estimate_is_opt_in_and_not_written(folder, tmp_path):
     assert "null_estimate" not in (tmp_path / "e" / "result.json").read_text(encoding="utf-8")
     code, stdout, _ = cli(["backtest", "run", sheet, "--out", tmp_path / "f", "--no-lookahead", "--json"])
     assert "null_estimate" not in json.loads(stdout)
+
+
+def test_a_bankrupt_reference_has_its_own_line(capsys):
+    from quant_lab import cli
+
+    d = {"degraded_reasons": ["net_leg_reference_bankrupt"], "not_enough_data": []}
+    code = cli._report_degraded(d, "the result's decision", {"reference_bankrupt": "2024-01-31"})
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_DEGRADED
+    assert (
+        "[reference_bankrupt] the matched reference went bankrupt on 2024-01-31: the net leg cannot judge"
+        in err
+    )
+    assert "[degraded_data]" not in err

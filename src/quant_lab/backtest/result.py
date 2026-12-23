@@ -651,14 +651,21 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
                       f"(N_eff {_num(s.n_eff)}{merged})")  # fmt: skip
     q = ev.registered.quantity
     m = ev.mde.get(q) or {}
+    nl = getattr(ev, "net_leg", None)
+    judged = nl is not None and nl.judged is not None
+    # under the net leg the effect is the margin over the matched reference, not the registered quantity itself
+    on = f"over the matched {nl.against.replace('_', '-')} book" if judged else f"on {q}"
+    if judged and nl.against == "alpha":
+        on = "on the alpha"
+    elif judged and nl.against == "scaled_benchmark":
+        on = "over the benchmark scaled to the book's exposure"
     if m.get("value") is None:
-        mde_text = f"no minimum detectable effect for {q}: {m.get('reason') or 'not available'}"
+        mde_text = f"no minimum detectable effect {on}: {m.get('reason') or 'not available'}"
     else:
         beyond = "" if float(ev.registered.threshold) == 0.0 else " beyond the threshold"
-        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) on {q} could not "
+        mde_text = (f"with this data an effect below {_num(m['value'])} ({m['units']}{beyond}) {on} could not "
                     f"have been detected (power {_num(m['power'])}, level {_num(m['level'])})")  # fmt: skip
     d = ev.decision
-    nl = getattr(ev, "net_leg", None)
     if nl is not None and nl.judged is not None:  # the analytic leg is the net leg: not the plain DSR or p
         trials = "trial" if nl.n_trials == 1 else "trials"
         first = (f"net leg vs {nl.against.replace('_', ' ')} at {_num(nl.exposure)}x: t {_num(nl.judged.t)}, "

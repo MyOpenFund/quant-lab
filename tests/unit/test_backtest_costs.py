@@ -48,7 +48,7 @@ def test_no_costs_declared():  # break-even from traded value, no multiple, no n
 def test_loses_before_costs():  # a negative gross mean: reported as computed, worded
     r = cost_sensitivity(np.full(100, -1e-4), np.full(100, 1e-5), np.full(100, 0.1), has_costs=True)
     assert r["break_even_bp"] == pytest.approx(-10.0) and r["loses_before_costs"] is True
-    assert costs_text(r) == "the strategy loses before costs: no cost level breaks even"
+    assert costs_text(r) == "the strategy does not beat cash before costs: no cost level breaks even"
 
 
 def test_no_trading():
@@ -163,3 +163,41 @@ def test_cost_tiers_are_one_patch_of_both():
     from quant_lab.backtest.validate import COST_TIERS
 
     assert [t[:2] for t in COST_TIERS] == [(5.0, 25.0), (10.0, 50.0), (25.0, 150.0), (0.0, 0.0)]
+
+
+def test_net_at_names_its_side():  # the cost multiples test beating cash, whatever the hypothesis' direction
+    r = cost_sensitivity(
+        np.full(100, 4e-4) + _noise(100), np.full(100, 1e-4), np.full(100, 0.1), has_costs=True
+    )
+    assert all(x["direction"] == "greater" for x in r["net_at"].values())
+
+
+def test_run_costs_on_a_bankrupt_run():
+    w = levered_crash_world(gross=3.0, crash=-0.40, crash_row=30)
+    real = w.run()
+    c = ev.run_costs(real.result_inputs["sheet"], real)
+    assert real.bankruptcy is not None and 0 < c["n"] <= real.bankruptcy.row + 1
+    assert c["mean_gross"] is not None and math.isfinite(c["mean_gross"])
+
+
+def test_costs_with_two_classes_at_different_rates():
+    """Stocks at 10 bp and the index at 30 bp, both traded: the drag is each trade's own cost."""
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.08, n_names=4, idio_annual=0.2, cost_bp=10.0)
+    kinds = {
+        "stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "cost_bp": 10.0},
+        "idx": {"kind": "index", "source": "mkt", "currency": "USD", "level": "level", "cost_bp": 30.0},
+    }
+    s = w.sheet(kinds=kinds, universe={"static": {"entities": [*w.names, "SPX"]}},
+                portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}},
+                signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 20, "skip": 0}}})  # fmt: skip
+    real = run_backtest(s, w.catalog(), options=RunOptions(ledger=False))
+    trades = [t for i in real.intervals for t in i.trades]
+    rates = {round(t.cost / abs(t.value) * 1e4, 6) for t in trades if t.value}
+    assert rates == {10.0, 30.0}
+    c = ev.run_costs(s, real)
+    assert c["declared_bp"] == {"stock": 10.0, "idx": 30.0}
+    k, _ = session_cost_terms(real)
+    prev = np.concatenate(
+        [[float(real.result_inputs["initial_equity"])], real.equity["attribution"].to_numpy()[:-1]]
+    )
+    assert (k * prev).sum() == pytest.approx(sum(t.cost for t in trades), rel=1e-12)

@@ -1037,7 +1037,7 @@ def test_benchmark_bankrupt_first_is_disclosed():
     s10 = r.benchmark.equity["session"].iloc[10]
     bench = replace(r.benchmark, bankruptcy=Bankruptcy(10, s10, "stop", -0.1, -0.1))
     s = statistic_series(r.result_inputs["sheet"], r, benchmark=bench)
-    assert max(s.dates) <= close_at(s10) and s.dropped["after_bankruptcy"] > 0
+    assert max(s.dates) < close_at(s10) and s.dropped["after_bankruptcy"] > 0  # strictly before its fall
     d = {x.code: x for x in series_disclosures(s)}["benchmark_bankrupt"]
     assert s10.isoformat() in d.message
     assert "benchmark_bankrupt" not in {x.code for x in series_disclosures(r.statistic)}
@@ -1050,3 +1050,25 @@ def test_strategy_bankrupt_first_is_not_a_benchmark_disclosure():
     alpha = {"quantity": "alpha", "direction": "greater", "benchmark": {"instrument": "stock", "entity": "A"}}
     r = levered_crash_world().run(hypothesis=alpha)
     assert "benchmark_bankrupt" not in {x.code for x in series_disclosures(r.statistic)}
+
+
+@pytest.mark.parametrize("mode", ["stop", "continue"])
+def test_a_bankrupt_benchmark_ends_the_pairs_the_session_before(mode):
+    """One rule with the net leg: the benchmark's bankruptcy session is not an observation (its -100 % would read as
+    a +100 % active return), in either mode."""
+    from dataclasses import replace
+
+    from backtest_world import levered_crash_world
+    from quant_lab.backtest.inference import _benchmark_pairs
+    from quant_lab.backtest.ruin import Bankruptcy
+
+    active = {
+        "quantity": "active_return",
+        "direction": "greater",
+        "benchmark": {"instrument": "stock", "entity": "A"},
+    }
+    r = levered_crash_world(crash_row=None).run(hypothesis=active)
+    s10 = r.benchmark.equity["session"].iloc[10]
+    bench = replace(r.benchmark, bankruptcy=Bankruptcy(10, s10, mode, -0.1, -0.1))
+    p = _benchmark_pairs(r, bench)
+    assert max(p.sessions) < s10 and p.benchmark_bankrupt == s10

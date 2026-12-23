@@ -692,7 +692,10 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     move, with the strategy's return compounded over the same sessions [OURS], so both sides of an observation
     cover the same stretch (``benchmark_missing`` counts the sessions without an observation of their own;
     stale sessions at the end, with no catch-up, are dropped). Sessions of one run missing in the other are
-    dropped (``benchmark_session_absent``)."""
+    dropped (``benchmark_session_absent``). The strategy keeps its sessions up to its own bankruptcy session under
+    ``on_bankrupt: stop``; a benchmark bankrupt first or on that session, in either mode, ends the pairs strictly
+    before its bankruptcy session (``after_bankruptcy`` counts what leaves; ``benchmark_bankrupt`` when it went
+    first)."""
     flags = benchmark_session_flags(benchmark)
     a = real.equity.set_index("session")
     b = benchmark.equity.set_index("session")
@@ -701,15 +704,21 @@ def _benchmark_pairs(real: BacktestResult, benchmark: BacktestResult) -> _Pairs:
     absent = len(a) + len(b) - 2 * len(common)
     if absent:
         dropped["benchmark_session_absent"] = absent
-    ends = [x.bankruptcy.session for x in (real, benchmark) if bankruptcy_cut(x) is not None]
+    rs = real.bankruptcy.session if bankruptcy_cut(real) is not None else None
+    bk = getattr(benchmark, "bankruptcy", None)
+    bs = None if bk is None else bk.session
     bench_first = None
-    if ends:  # cut at the earlier bankruptcy session of the two (each floored there)
-        keep = [s for s in common if s <= min(ends)]
+    if rs is not None or bs is not None:
+        # the strategy keeps its own bankruptcy session (floored there, under stop); a benchmark that goes bankrupt
+        # first or on that session, in either mode, ends the pairs strictly before it: its fall to zero is not an
+        # observation of the strategy against it (one rule with the net leg's reference)
+        if bs is not None and (rs is None or bs <= rs):
+            keep = [s for s in common if s < bs]
+        else:
+            keep = [s for s in common if s <= rs]
         if len(keep) < len(common):
             dropped["after_bankruptcy"] = len(common) - len(keep)
         common = keep
-        bs = benchmark.bankruptcy.session if bankruptcy_cut(benchmark) is not None else None
-        rs = real.bankruptcy.session if bankruptcy_cut(real) is not None else None
         if bs is not None and (rs is None or bs < rs):
             bench_first = bs
     uninvested = set(flags.uninvested)

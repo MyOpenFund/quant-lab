@@ -214,7 +214,9 @@ window, the benchmark pairing) is in [BACKTEST.md](BACKTEST.md#the-registered-st
   benchmark pairs (`scaled_benchmark`); against `alpha`, the registered alpha inference itself (`dimson_ewc`). Its
   t is the EWC t of the mean on `values − threshold`: the threshold is the required margin over the matched book,
   a return per session. A series without variance (a book that is its own matched baseline: one name at a constant
-  2x) answers no edge, t 0 and p 1, disclosed `net_leg_identical_to_baseline` and not degraded [OURS]; fewer than 20
+  2x, or a rule that holds every name, which differs from the matched book by rounding; its sd at most
+  `NET_LEG_IDENTICAL_TOL`, 1e-9, times the strategy's returns') answers no edge, t 0 and p 1, no minimum
+  detectable effect, disclosed `net_leg_identical_to_baseline` and not degraded [OURS]; fewer than 20
   values is `not_enough_data`. The matched book is held at the strategy's mean target net exposure
   (`evaluate.target_exposure`: the targets' net weights, each weighted by the sessions it is held) [OURS]: the
   realised ratio of net exposure to equity drifts with the market between decisions (a 2x long book reads about

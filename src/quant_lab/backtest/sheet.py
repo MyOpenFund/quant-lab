@@ -676,7 +676,7 @@ class NetLegSpec(_Strict):
 
     against: Literal["equal_weight", "alpha", "cash"] = Field(
         default="equal_weight",
-        description="equal_weight: the equal-weight book at the strategy's realised exposure; alpha: the "
+        description="equal_weight: the equal-weight book at the strategy's mean target exposure (net_leg.match); alpha: the "
         "benchmark regression's intercept (needs a benchmark); cash: the excess return alone.",
     )
     exposure_threshold: Number = Field(

@@ -6,11 +6,13 @@ back; with ``g_s`` the gross excess return (the gross return minus the cash retu
 
 - ``break_even_bp = 1e4 mean(g) / mean(v)``: the flat one-way cost, in basis points of the traded value, that takes
   the mean gross excess to 0 (``None`` without trading). A non-positive gross mean is reported as computed: the
-  strategy loses before costs (``loses_before_costs``) and no cost level breaks even;
+  strategy does not beat cash before costs (``loses_before_costs``, read against cash whatever the hypothesis'
+  direction) and no cost level breaks even;
 - ``break_even_multiple = mean(g) / mean(k)``: the multiple of the declared costs that does it (``None`` without
   declared or booked costs);
 - ``net_at``: for each multiple ``m`` of ``COST_MULTIPLES``, the series ``g - m k`` with its mean, its annualised
-  mean, its EWC t and one-sided p (``greater``: does the book still beat cash), ``None`` without declared costs.
+  mean, its EWC t and one-sided p, with ``direction`` ``greater`` (the side tested: does the book still beat cash,
+  whatever the hypothesis' direction), ``None`` without declared costs.
 
 Scaling is first order: the sizing of the run does not follow the scaled costs (``costs_scaled_first_order``).
 Borrow and financing are cash legs, not trading costs: they stay in ``g`` and are not scaled.
@@ -74,6 +76,7 @@ def _net(x: np.ndarray, m: float, periods_per_year: int) -> dict[str, Any]:
     t = float(mt[1])
     return json_safe({
         "multiple": m, "mean": float(x.mean()), "annual": float(x.mean()) * periods_per_year, "t": t,
+        "direction": "greater",
         "p_one_sided": _p_values(t, mt.nu, "greater")[0] if math.isfinite(t) else math.nan,
         "reason": mt.reason,
     })  # fmt: skip
@@ -113,11 +116,12 @@ def cost_sensitivity(
 
 
 def costs_text(costs: dict[str, Any]) -> str | None:
-    """The plain words of a cost sensitivity: "the strategy loses before costs: no cost level breaks even" for a
+    """The plain words of a cost sensitivity: "the strategy does not beat cash before costs: no cost level breaks
+    even" for a
     non-positive gross mean, else the break-even cost and, with declared costs, the annual mean excess at twice and
     five times them; ``None`` without a row or without trading."""
     if costs.get("loses_before_costs"):
-        return "the strategy loses before costs: no cost level breaks even"
+        return "the strategy does not beat cash before costs: no cost level breaks even"
     bp = costs.get("break_even_bp")
     if bp is None:
         return None
