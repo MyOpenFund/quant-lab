@@ -289,3 +289,27 @@ def test_model_helpers_are_public():
 
     for name in ("LabelSet", "make_context", "validate_prediction", "MarketReader"):
         assert name in bt.__all__ and hasattr(bt, name)
+
+
+def test_params_dump_registry_plugins_and_unknowns(tmp_path, monkeypatch):
+    from quant_lab.backtest.models.base import params_dump
+
+    assert params_dump("momentum", "1", {}) == {"lookback": 252, "skip": 21}
+    assert params_dump("momentum", "1", {"lookback": 126.0}) == {"lookback": 126, "skip": 21}
+    assert params_dump("nope", "1", {"x": 1}) is None and params_dump("momentum", "9", {}) is None
+    with pytest.raises(QuantLabError, match=r"^\[bad_model_params\]"):
+        params_dump("momentum", "1", {"skip": 300})
+    (tmp_path / "tq_model.py").write_text(
+        "from pydantic import BaseModel\n"
+        "from quant_lab.backtest.models import ModelInfo, Prediction\n"
+        "class P(BaseModel):\n    k: int = 3\n"
+        "class TQ:\n"
+        "    info = ModelInfo(name='tq', version='0.1', params=P, lookback=0, horizon=0, inputs=('prices',))\n"
+        "    def __init__(self, params):\n        self.params = params\n"
+    )
+    dist = tmp_path / "tq_model-0.1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: tq-model\nVersion: 0.1\n")
+    (dist / "entry_points.txt").write_text("[quant_lab.models]\ntq = tq_model:TQ\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert params_dump("tq", "0.1", {}) == {"k": 3} and params_dump("tq", "0.2", {}) is None

@@ -3,7 +3,14 @@
   "confirmatory": false,
   "checked_catalog": true,
   "errors": [],
-  "warnings": [],
+  "warnings": [
+    {
+      "path": "schedule.close_margin",
+      "code": "decisions_without_own_close",
+      "message": "105 of 105 decisions do not see their own session's close (known a median of 60 minutes later): they decide on the previous close",
+      "fix": "set schedule.close_margin to about 60 minutes (at most 720) to see it, or leave it if deciding on the previous close is intended"
+    }
+  ],
   "questions": [
     {
       "id": "costs",
@@ -86,36 +93,37 @@
     {
       "id": "fill_time",
       "field": "schedule.time",
-      "question": "At what local time is each decision taken, and until when can its orders reach the market?",
-      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (16:00 both) decide on the day's close and fill at the next close.",
+      "question": "When is each decision taken, and until when can its orders reach the market?",
+      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (close both) decide at each session's close (16:00 New York on a regular day, an early close on its own day) on that close, and fill at the next session's close.",
       "options": [
         {
           "value": {
-            "schedule.time": "16:00",
-            "execution.availability.cutoff_local": "16:00"
+            "schedule.time": "close",
+            "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide on the day's close, fill at the next session's close"
+          "consequence": "decide at the close (16:00 New York) on the day's close, fill at the next session's close"
         },
         {
           "value": {
-            "schedule.time": "15:30",
-            "execution.availability.cutoff_local": "16:00"
+            "schedule.time": "close",
+            "execution.availability.cutoff_local": "close",
+            "schedule.close_margin": 15
           },
-          "consequence": "decide before the close without that day's close, fill at that day's close"
+          "consequence": "decide 15 minutes after the close (16:15 New York), so a close published within the quarter hour is seen; fill at the next session's close"
         },
         {
           "value": {
-            "schedule.time": "09:00",
-            "execution.availability.cutoff_local": "16:00"
+            "schedule.time": "15:00",
+            "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide before the open on the previous close, fill at that day's close"
+          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close, except on the 5 sessions of the period that close at or before then (the first 2023-07-03), which fill at the next session's close"
         }
       ],
       "default": {
-        "schedule.time": "16:00",
-        "execution.availability.cutoff_local": "16:00"
+        "schedule.time": "close",
+        "execution.availability.cutoff_local": "close"
       },
-      "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close"
+      "default_consequence": "decide at the close (16:00 New York), fill at the next session's close"
     },
     {
       "id": "family",

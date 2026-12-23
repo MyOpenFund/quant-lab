@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 from quant_lab.backtest.accounting import LEGS
 from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
-from quant_lab.backtest.sheet import UTCDatetime, load_sheet, sheet_hash
+from quant_lab.backtest.sheet import UTCDatetime, load_sheet, verified_sheet_hash
 from quant_lab.backtest.universe import members_hash
 from quant_lab.errors import QuantLabError
 
@@ -787,9 +787,12 @@ def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
         out["sheet_bound"] = CheckItem(ok=False, detail=f"no {RUN_SHEET} beside the journal")
     else:
         try:
-            got = sheet_hash(load_sheet(sheet))
+            got = verified_sheet_hash(load_sheet(sheet))
         except QuantLabError as e:
-            out["sheet_bound"] = CheckItem(ok=False, detail=f"{RUN_SHEET} does not load: [{e.code}]")
+            detail = (
+                e.message if e.code == "model_not_installed" else f"{RUN_SHEET} does not load: [{e.code}]"
+            )
+            out["sheet_bound"] = CheckItem(ok=False, detail=detail)
         else:
             ok = got == run.sheet_hash
             out["sheet_bound"] = CheckItem(ok=ok, detail="" if ok else f"{RUN_SHEET} hashes to {got[:12]}, "
@@ -836,11 +839,11 @@ def check_journal(
             raise QuantLabError(
                 "sheet_required", "the check with data needs the run's sheet: give sheet_path"
             )
-        from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet, sheet_hash
+        from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet, verified_sheet_hash
         from quant_lab.data.snapshot import catalog_fingerprint
 
         sheet = load_sheet(sheet_path)
-        got = sheet_hash(sheet)
+        got = verified_sheet_hash(sheet)
         if got != run.sheet_hash:
             raise QuantLabError(
                 "sheet_mismatch",

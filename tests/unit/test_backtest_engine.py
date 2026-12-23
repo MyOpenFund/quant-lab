@@ -709,3 +709,205 @@ def test_never_priced_lists_the_first_names_only():
     msg = {x.code: x for x in res.disclosures}["never_priced"].message
     assert f"{len(ghosts)} name(s) never priced" in msg and ", ...)" in msg
     assert all(g in msg for g in ghosts[:NEVER_PRICED_SHOWN]) and ghosts[-1] not in msg
+
+
+# --- decisions at each calendar's close -------------------------------------------------------------------
+
+
+def world_on(cal: str, start=date(2019, 1, 2), end=date(2019, 12, 31)) -> World:
+    """Two names priced on every session of ``cal``, each close known and observed at that session's close,
+    drifting apart so that every decision rebalances."""
+    c = TradingCalendar(cal)
+    days = c.sessions_in_range(start, end)
+    w = World(("A", "B"), start=days[0], end=days[-1])
+    for e, g in (("A", 1.002), ("B", 0.999)):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= g if i else 1.0
+            k = c.close_utc(d)
+            w.price(e, d, p, known=k, observed=k)
+    return w
+
+
+def calendar_sheet(w: World, cal: str, **schedule):
+    return constant_sheet(w, schedule={"calendar": cal, **schedule})
+
+
+CALENDARS = ["XNYS", "XLON", "XPAR", "XETR", "XAMS", "XSWX", "BVMF", "XTKS", "XHKG", "XASX", "XSHG", "XKRX",
+             "XNZE", "24/7"]  # fmt: skip
+
+
+@pytest.mark.parametrize("cal", CALENDARS)
+def test_defaults_fill_daily_on_every_calendar(
+    cal,
+):  # at 16:00 the orders off XNYS never reached their session
+    w = world_on(cal)
+    res = run_backtest(calendar_sheet(w, cal, daily=True), w.catalog(), options=RunOptions(ledger=False))
+    sessions = TradingCalendar(cal).sessions_in_range(date(2019, 1, 2), date(2019, 12, 31))
+    assert list(res.equity["session"]) == sessions  # one equity row per session, half-days included
+    placed = sum(dl["orders"] for dl in res.decision_lines)
+    trades = sum(len(i.trades) for i in res.intervals)
+    unfilled = sum(1 for i in res.intervals for c in i.cancelled if c[1] == "unfilled")
+    assert len(res.decision_lines) > 240 and placed > 240
+    assert unfilled == 0 and trades == placed - sum(
+        1 for c in res.intervals[-1].cancelled if c[1] == "end_of_run"
+    )
+
+
+def test_weekly_xlon_now_sees_the_decision_days_close():
+    w = world_on("XLON", end=date(2019, 3, 29))
+    res = run_backtest(calendar_sheet(w, "XLON", weekly="tue"), w.catalog(), options=RunOptions(ledger=False))
+    lines = res.decision_lines
+    assert len(lines) >= 12
+    assert all(dl["mark_known_at"].date() == date.fromisoformat(dl["session"]) for dl in lines)
+    old = run_backtest(
+        calendar_sheet(w, "XLON", weekly="tue", time="16:00"), w.catalog(), options=RunOptions(ledger=False)
+    )
+    assert old.decision_lines[0]["mark_known_at"] is None  # 16:00 is before the first close (16:30)
+    assert all(
+        dl["mark_known_at"].date() < date.fromisoformat(dl["session"]) for dl in old.decision_lines[1:]
+    )
+
+
+def test_xnze_half_days_close_the_previous_utc_day():  # 12:45 NZDT on 24 and 31 December is 23:45 UTC the day before
+    cal = TradingCalendar("XNZE")
+    for d in (date(2019, 12, 24), date(2019, 12, 31)):
+        assert cal.close_utc(d).date() == d - timedelta(days=1)
+    w = world_on("XNZE", start=date(2019, 12, 2), end=date(2019, 12, 31))
+    res = run_backtest(calendar_sheet(w, "XNZE", daily=True), w.catalog(), options=RunOptions(ledger=False))
+    assert list(res.equity["session"]) == cal.sessions_in_range(date(2019, 12, 2), date(2019, 12, 31))
+
+
+def _stamped_world(stamp, start=date(2019, 1, 2), end=date(2019, 12, 31)) -> World:
+    """``world_on("XNYS")`` with each close known at ``stamp(session)`` instead of the close."""
+    days = CAL.sessions_in_range(start, end)
+    w = World(("A", "B"), start=days[0], end=days[-1])
+    for e, g in (("A", 1.002), ("B", 0.999)):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= g if i else 1.0
+            k = stamp(d)
+            w.price(e, d, p, known=k, observed=min(k, CAL.close_utc(d)))
+    return w
+
+
+def _unfilled_decisions(res) -> list[date]:
+    """The sessions of the decisions that cancelled an order unfilled (one per decision, whatever the names)."""
+    session = {dl["t_d"]: date.fromisoformat(dl["session"]) for dl in res.decision_lines}
+    return sorted({session[c[2]] for i in res.intervals for c in i.cancelled if c[1] == "unfilled"})
+
+
+# Closes published after the decision instant: until orders whose session closed are carried, every such order is
+# cancelled unfilled at the next decision. The carried-order change turns these counts to 0 (and the fills up).
+def test_closes_known_a_minute_late_leave_daily_orders_unfilled():
+    w = _stamped_world(lambda d: CAL.close_utc(d) + timedelta(minutes=1))
+    res = run_backtest(
+        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+    )
+    n = len(res.decision_lines)
+    # the first decision sees no price yet (no order); every later order is replaced unfilled at the next decision
+    assert n == 252 and len(_unfilled_decisions(res)) == n - 2
+    assert sum(len(i.trades) for i in res.intervals) == 0
+
+
+def test_closes_stamped_21_utc_go_unfilled_in_summer_time_and_on_early_closes():
+    from datetime import UTC, datetime, time
+
+    w = _stamped_world(lambda d: datetime.combine(d, time(21, 0), UTC))
+    res = run_backtest(
+        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+    )
+    sessions = [date.fromisoformat(dl["session"]) for dl in res.decision_lines]
+    late = [s for s in sessions[1:] if datetime.combine(s, time(21, 0), UTC) > CAL.close_utc(s)]
+    assert date(2019, 3, 11) in late and date(2019, 11, 1) in late and date(2019, 11, 4) not in late
+    assert date(2019, 12, 24) in late and date(2019, 12, 31) not in late  # early close 13:00 New York
+    assert _unfilled_decisions(res) == late and len(late) == 168
+
+
+def _members_world() -> World:
+    w = flat_world(growth={"A": 1.002, "B": 0.999})
+    for e in ("A", "B"):
+        w.member(e, DAYS[0])
+    return w
+
+
+def test_prepared_of_an_ex_post_run_is_refused_for_the_honest_catalog():
+    """The roles of the tables enter the data fingerprint: a run prepared on a catalog that reads ``members`` as
+    system knowledge is not the honest catalog's run."""
+    w = _members_world()
+    s = constant_sheet(w)
+    ex = run_backtest(
+        s, w.catalog(system_knowledge={"members": "ex post"}), options=RunOptions(lookahead=False)
+    )
+    honest = run_backtest(s, w.catalog(), options=RunOptions(lookahead=False))
+    assert ex.data_fingerprint != honest.data_fingerprint
+    with pytest.raises(QuantLabError, match=r"^\[prepared_mismatch\]"):
+        run_backtest(s, w.catalog(), options=RunOptions(lookahead=False, prepared=ex.prepared))
+
+
+def test_a_changed_disk_refuses_the_run(tmp_path):
+    w = flat_world()
+    cat = w.file_catalog(tmp_path)
+    s = constant_sheet(w)
+    assert run_backtest(s, cat, options=RunOptions(lookahead=False)).data_fingerprint
+    p = tmp_path / "series.csv"
+    p.write_text(p.read_text(encoding="utf-8") + "close,A,2024-04-01,2024-04-01T20:00:00+00:00,"
+                 "2024-04-01T20:00:00+00:00,published,test,100.0\n", encoding="utf-8")  # fmt: skip
+    with pytest.raises(QuantLabError, match=r"^\[source_changed\].*series\.csv"):
+        run_backtest(s, cat, options=RunOptions(lookahead=False))
+
+
+SAT = date(2024, 3, 16)
+MON = date(2024, 3, 18)
+
+
+def _split_world(day: date) -> World:
+    """A, priced every session, splits 2:1 with ex-date ``day`` (its close halves from Monday 18 March)."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, (100.0 + i) / (2.0 if d >= MON else 1.0))
+        w.price("B", d, 100.0)
+    return w.split("A", day, 2.0, known=close_at(DAYS[0]))
+
+
+@pytest.mark.parametrize("mode", ["refuse", "drop"])
+def test_a_saturday_split_moves_to_monday(mode):
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "splits": "splits",
+                       "non_session_rows": mode}}  # fmt: skip
+    a = run_backtest(constant_sheet(_split_world(SAT), kinds=kinds), _split_world(SAT).catalog())
+    b = run_backtest(constant_sheet(_split_world(MON), kinds=kinds), _split_world(MON).catalog())
+    np.testing.assert_array_equal(a.equity["attribution"].to_numpy(), b.equity["attribution"].to_numpy())
+    assert a.equity["attribution"].iloc[-1] > 0.99 * a.equity["attribution"].iloc[0]  # no -50 % on the split
+    moved = {x.code: x for x in a.disclosures}["actions_moved_to_session"]
+    assert moved.count == 1 and "actions_moved_to_session" not in codes(b.disclosures)
+
+
+def test_a_close_typed_ten_months_later_refuses_the_run():
+    w = flat_world()
+    w.price("A", date(2024, 12, 2), 101.0, known=close_at(date(2024, 2, 12)))
+    with pytest.raises(QuantLabError, match=r"^\[dated_after_known\].*A 2024-12-02"):
+        run_backtest(constant_sheet(w), w.catalog())
+
+
+def _dividend_world(day: date) -> World:
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    for i, d in enumerate(DAYS):
+        w.price("A", d, 100.0 + i - (1.0 if d >= MON else 0.0))
+        w.price("B", d, 100.0)
+    return w.dividend("A", day, 1.0, known=close_at(DAYS[0]))
+
+
+def test_a_saturday_dividend_moves_to_monday_through_the_engine():
+    kinds = {
+        "stock": {
+            "kind": "price",
+            "source": "mkt",
+            "currency": "USD",
+            "close": "close",
+            "dividends": "dividends",
+        }
+    }
+    a = run_backtest(constant_sheet(_dividend_world(SAT), kinds=kinds), _dividend_world(SAT).catalog())
+    b = run_backtest(constant_sheet(_dividend_world(MON), kinds=kinds), _dividend_world(MON).catalog())
+    np.testing.assert_array_equal(a.equity["attribution"].to_numpy(), b.equity["attribution"].to_numpy())
+    assert {x.code: x.count for x in a.disclosures}["actions_moved_to_session"] == 1

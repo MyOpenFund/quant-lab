@@ -21,7 +21,6 @@ from quant_lab.backtest import (
     EXPLAIN_SILENT,
     HYPOTHESIS_TEMPLATES,
     Explanation,
-    SheetError,
     canonical_sheet,
     explain_sheet,
     load_sheet,
@@ -30,18 +29,20 @@ from quant_lab.backtest import (
     strategy_schemas,
 )
 from quant_lab.backtest.explain import BLOCKS, EXPLORATORY_SENTENCE, fmt_number
+from quant_lab.errors import QuantLabError
 
-# The sheet hashes of the fixtures, recomputed when the evaluation block gained its defaulted fields (on_bankrupt,
-# ruin_level, equal_weight, net_leg, search, nulls.time_shift: a defaulted field enters every sheet hash once). A
-# description or an example never enters ``model_dump``, so it never changes a hash.
+# The sheet hashes of the fixtures, recomputed when the schedule, execution, delisting, search and instrument
+# blocks gained their defaulted fields (close, close_margin, unfilled, prices_stop_share, reuse_after_sessions,
+# ledger_family_ratio, dated_after_known) and model params became hashed as the model validates them (a defaulted
+# field enters every sheet hash once). A description or an example never enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
-    "price": "4d1091c636aed51b18e6774f925f39e09c99996e2258c5143bb9e69498180de3",
-    "text": "1853d91804416d050e8e7c621710c7389736c9b7b56519788af98d71b6663bee",
-    "alpha": "9ff8d37112008f77279b4c8e8475ffb0c7de981938a926970eeaf556cfb8cf91",
-    "less": "ae606d663869795a58ed7ec04982ff13ea22e07fb95d65d36de2191c57f469a3",
-    "one_entity": "6bfbc2642d8721c172ccf41e1a7efb96519ddb334cd4d208600f93fffe81e946",
-    "active": "086007e388a26e36c7f13a39919fa0ceca5be50c3fe9616180bda7400d163c25",
-    "no_hypothesis": "2ac6aa06bb5262ec96d721a730da508f42173eec1ba1d34c9feec6cd5669e330",
+    "price": "5f8a28b6825f6551ec844169b526197086aed0bb49eabd8c4346ff6da0125082",
+    "text": "ec6d1a53d8eae5f2891778b3bbaca0a19ea9b5cbf5af26c7bb855f454d8cb0d0",
+    "alpha": "02668a77532b657fa9fa20a862c9d0ca313b8482514f4555d41f8d9f943110ef",
+    "less": "f6b0c9753ebcbb2ff418c65ccca59414f7a4c08cfb877bbbdab2989e3c4e846a",
+    "one_entity": "a14e833d00a760fe19bc9b6807f3328ad085ea4c34766e9ca05e001d69319b3d",
+    "active": "79b3b5eb74851974d581358f220dcf903823327b385a54f55bb048a66615a67c",
+    "no_hypothesis": "4328fe80708dcaf990fae6eb3a66bd91b254ee4783849108bd74dcca11ea244f",
 }
 
 
@@ -155,9 +156,10 @@ def field_mutations(name: str):
             try:
                 _set(d, path, copy.deepcopy(cand))
                 after = parse_sheet(d)
-            except (SheetError, KeyError, IndexError, TypeError):
+                changed = canonical_sheet(after) != base  # refused model params raise here
+            except (QuantLabError, KeyError, IndexError, TypeError):
                 continue
-            if canonical_sheet(after) != base:
+            if changed:
                 out.append((_dotted(path), before, after))
     return out
 

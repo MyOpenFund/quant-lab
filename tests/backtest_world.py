@@ -146,10 +146,26 @@ class World:
     def rate(self, d, pct, known=None):
         return self._add("rate", "cash", d, pct, known)
 
-    def catalog(self):
+    def catalog(self, system_knowledge: dict[str, str] | None = None):
         from quant_lab.sources.registry import Catalog
 
-        return Catalog({"mkt": MemSeries(self.rows, name="mkt")})
+        return Catalog({"mkt": MemSeries(self.rows, name="mkt", system_knowledge=system_knowledge)})
+
+    def write_csv(self, path):
+        """The world's rows as a ``FileSeries`` CSV at ``path`` (times in UTC ISO 8601)."""
+        df = pd.DataFrame(self.rows, columns=list(REQUIRED))
+        for c in ("observed_at", "known_at"):
+            df[c] = [t.astimezone(UTC).isoformat() for t in df[c]]
+        df["valid_date"] = [d.isoformat() for d in df["valid_date"]]
+        df.to_csv(path, index=False, lineterminator="\n")
+        return path
+
+    def file_catalog(self, directory):
+        """The world as a catalog over a CSV file ``directory/series.csv`` (source ``mkt``)."""
+        from quant_lab.sources.files import FileSeries
+        from quant_lab.sources.registry import Catalog
+
+        return Catalog({"mkt": FileSeries(self.write_csv(directory / "series.csv"), name="mkt")})
 
     def sheet(self, **over):
         from quant_lab.backtest import parse_sheet

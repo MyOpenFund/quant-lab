@@ -84,7 +84,7 @@ from quant_lab.backtest import (
     read_result,
     read_status,
     run_backtest,
-    sheet_hash,
+    sheet_hash_status,
     strategy_schemas,
     validate_sheet,
 )
@@ -828,7 +828,9 @@ def _backtest_explain(args: argparse.Namespace) -> int:
     if args.text:
         sys.stdout.write(ex.text)
     else:
-        _print_json({"sheet": {"id": sheet.id, "sheet_hash": sheet_hash(sheet)}, **ex.to_dict()})
+        h, note = sheet_hash_status(sheet)
+        head = {"id": sheet.id, "sheet_hash": h} | ({} if note is None else {"sheet_hash_note": note})
+        _print_json({"sheet": head, **ex.to_dict()})
     return EXIT_OK
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date
@@ -38,6 +39,7 @@ from pydantic import (
     StringConstraints,
     Tag,
     ValidationError,
+    WithJsonSchema,
     model_validator,
 )
 from pydantic_core import PydanticCustomError
@@ -70,8 +72,10 @@ __all__ = [
     "load_sheet_raw",
     "parse_sheet",
     "sheet_hash",
+    "sheet_hash_status",
     "variant_fields",
     "variant_hash",
+    "verified_sheet_hash",
 ]
 
 STRATEGY_SCHEMA = "quant-lab/strategy/v1"
@@ -79,7 +83,24 @@ STRATEGY_SCHEMA = "quant-lab/strategy/v1"
 FAMILY_WHOLE_LEDGER = "*"
 """The ``family`` value that counts the whole search ledger (``family: null`` follows the family default)."""
 Name = Annotated[str, Field(min_length=1)]
-HHMM = Annotated[str, Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
+HHMM_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+HHMM = Annotated[str, Field(pattern=HHMM_PATTERN)]
+
+
+def _time_or_close(v: Any) -> Any:
+    if v == "close" or (isinstance(v, str) and re.fullmatch(HHMM_PATTERN, v)):
+        return v
+    raise PydanticCustomError(
+        "time_or_close", "use close or a quoted HH:MM (00:00 to 23:59), got {value!r}", {"value": v}
+    )
+
+
+TimeOrClose = Annotated[
+    str,
+    BeforeValidator(_time_or_close),
+    WithJsonSchema({"anyOf": [{"const": "close"}, {"type": "string", "pattern": HHMM_PATTERN}]}),
+]
+"""``close`` or a local ``HH:MM``: one problem for a mistyped value, whichever form was meant."""
 UTCDatetime = Annotated[AwareDatetime, AfterValidator(lambda d: d.astimezone(UTC))]
 """Aware datetimes are normalised to UTC, so the hash does not depend on the offset written."""
 
@@ -187,7 +208,13 @@ class _ClassCommon(_Strict):
     )
     non_session_rows: Literal["refuse", "drop"] = Field(
         default="refuse",
-        description="A row on a day that is not a session of the calendar: refused, or dropped and disclosed.",
+        description="A close, level or return on a day that is not a session of the calendar: refused, or "
+        "dropped and disclosed (a dividend or split there moves to the next session in both modes).",
+    )
+    dated_after_known: Literal["refuse", "allow"] = Field(
+        default="refuse",
+        description="A close, level or return dated more than one session after the local date of its known_at: "
+        "refused, or allowed and disclosed for values fixed in advance (a bill bought at a declared rate).",
     )
 
 
@@ -294,6 +321,15 @@ class DelistingSpec(_Strict):
     delisting_return: DelistingReturn = Field(
         default_factory=DelistingReturn, description="The return booked at the delisting close."
     )
+    prices_stop_share: float | None = Field(
+        default=0.9, gt=0.0, le=1.0, description="When at least this share of a class's live names goes stale "
+        "on one close, the run is refused as a price file that stops (prices_stop); none books them as "
+        "delistings.",
+    )  # fmt: skip
+    reuse_after_sessions: int = Field(
+        default=60, ge=2, description="A name that prints again after at least this many sessions without a "
+        "price is a new instrument (its id was reused); above stale_sessions.",
+    )  # fmt: skip
 
 
 class UniverseSpec(_Strict):
@@ -332,8 +368,15 @@ class ScheduleSpec(_Strict):
         default="next", description="Weekly only: a weekday that is not a session rolls to the next or the "
         "previous session.",
     )  # fmt: skip
-    time: HHMM = Field(default="16:00", description="The decision time, local to the calendar (HH:MM, quoted).",
-                       examples=["16:00"])  # fmt: skip
+    time: TimeOrClose = Field(
+        default="close", description="The decision time: close (each session's close, early closes included, "
+        "plus close_margin) or a local time of the calendar (HH:MM, quoted).",
+        examples=["close", "16:00"],
+    )  # fmt: skip
+    close_margin: Count = Field(
+        default=0, ge=0, le=720, description="Minutes after the close a time: close decision is taken (a close "
+        "published within the margin is seen); with time: close only.",
+    )  # fmt: skip
 
     @model_validator(mode="after")
     def _one(self) -> ScheduleSpec:
@@ -450,9 +493,9 @@ class PortfolioSpec(_Strict):
 class AvailabilityBlock(_Strict):
     """When a known row becomes tradable."""
 
-    cutoff_local: HHMM = Field(
-        default="16:00", description="A row known at or after this local time (or the close when earlier) is "
-        "usable from the next session.",
+    cutoff_local: TimeOrClose = Field(
+        default="close", description="A row known at or after this instant on a session day is usable from the "
+        "next session: close (the session's close) or a local time (HH:MM, quoted; the close when earlier).",
     )  # fmt: skip
     lag_sessions: int = Field(default=0, ge=0, description="Extra sessions before a row is tradable.")
 
@@ -466,6 +509,10 @@ class ExecutionSpec(_Strict):
         default="next_close", description="Orders fill at the first close known after the decision."
     )
     executor: Name = Field(default="default", description="The registered executor.")
+    unfilled: Literal["carry_closed", "cancel"] = Field(
+        default="carry_closed", description="An order still unfilled at the next decision whose session has "
+        "closed (its price not yet known): carry_closed keeps it pending; cancel cancels it as unfilled.",
+    )  # fmt: skip
 
 
 class BenchmarkRef(_Strict):
@@ -708,6 +755,10 @@ class SearchSpec(_Strict):
     common_dates_decision: Count = Field(
         default=60, ge=COMMON_DATES_FLOOR, description="Common dates for a pair of per-decision series."
     )
+    ledger_family_ratio: Number = Field(
+        default=5.0, ge=1.0, description="A ledger with at least this many times the family's variants (and more "
+        "than the family) is disclosed with its whole-ledger correction beside the family's.",
+    )  # fmt: skip
 
 
 class EvaluationSpec(_Strict):
@@ -931,6 +982,8 @@ _FIXES = {
     "int_from_float": "use a whole number",
     "int_type": "use a whole number",
     "string_too_short": "use a non-empty name",
+    "time_or_close": 'write close, or a time quoted as a string, e.g. "16:00" (YAML reads 16:00 unquoted as a '
+    "number)",
     "null_draws_too_few": f"use at least {NULL_DRAWS_MIN} draws (200 for a confirmatory run), or remove the key",
 }
 
@@ -1092,6 +1145,24 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
                     f"declare it under sources or use one of {sorted(s.sources)}",
                 )
             )
+    sc, dl = s.schedule, s.universe.delisting
+    if sc.close_margin and sc.time != "close":
+        out.append(
+            _problem(
+                "schedule.close_margin", "margin_without_close", f"close_margin ({sc.close_margin} minutes) "
+                f"moves a decision taken at the close; schedule.time is {sc.time!r}",
+                'set schedule.time to close, or remove close_margin',
+            )
+        )  # fmt: skip
+    if dl.reuse_after_sessions <= dl.stale_sessions:
+        out.append(
+            _problem(
+                "universe.delisting.reuse_after_sessions", "reuse_not_after_stale",
+                f"reuse_after_sessions ({dl.reuse_after_sessions}) must be above stale_sessions "
+                f"({dl.stale_sessions}): a name is closed as delisted before its id can be reused",
+                f"set reuse_after_sessions above {dl.stale_sessions}, or lower stale_sessions",
+            )
+        )  # fmt: skip
     from quant_lab.backtest.portfolio import has_short_leg
 
     pf = s.portfolio
@@ -1244,13 +1315,42 @@ def load_sheet(path: str | Path) -> StrategySheet:
 # --- hashes and catalog -------------------------------------------------------------------------------------
 
 
-def canonical_sheet(sheet: StrategySheet) -> dict:
-    """The hashed content: defaults filled, without label, description and source configs."""
+def _params_dump(name: str, version: str, params: Mapping[str, Any]) -> dict | None:
+    from quant_lab.backtest.models.base import params_dump
+
+    return params_dump(name, version, params)
+
+
+def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
     d = sheet.model_dump(mode="json", by_alias=True)
     d.pop("label", None)
     d.pop("description", None)
     d["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "config"} for k, v in d["sources"].items()}
+    if params:
+        m = sheet.signal.model
+        dumped = _params_dump(m.name, m.version, m.params)
+        if dumped is not None:
+            d["signal"]["model"]["params"] = dumped
     return d
+
+
+def canonical_sheet(sheet: StrategySheet) -> dict:
+    """The hashed content: defaults filled, without label, description and source configs; the model's params
+    as the model validates them (``models.base.params_dump``: defaults filled, values coerced; a plugin is read
+    only for a model and version the registry lacks; an unknown model or version keeps its params as written,
+    and the hash is provisional (``sheet_hash_status``); refused params raise ``[bad_model_params]``)."""
+    return _canonical(sheet)
+
+
+def _default_params(sheet: StrategySheet) -> dict:
+    """The model's params at their defaults (``{}`` when the model has required params or is unknown): the
+    reference ``signal.model.params`` is compared with in the variant hash."""
+    m = sheet.signal.model
+    try:
+        dumped = _params_dump(m.name, m.version, {})
+    except QuantLabError:
+        return {}
+    return {} if dumped is None else dumped
 
 
 def _sha(obj: Any) -> str:
@@ -1262,19 +1362,52 @@ def sheet_hash(sheet: StrategySheet) -> str:
     return _sha(canonical_sheet(sheet))
 
 
+def _not_installed(sheet: StrategySheet) -> str | None:
+    """The reason the sheet's model params cannot be validated here (the model and version are not installed),
+    else None; refused params raise."""
+    m = sheet.signal.model
+    if _params_dump(m.name, m.version, m.params) is None:
+        return f"model {m.name!r} version {m.version!r} not installed"
+    return None
+
+
+def sheet_hash_status(sheet: StrategySheet) -> tuple[str | None, str | None]:
+    """``(sheet_hash, None)``; ``(sheet_hash, "hash provisional: model ... not installed")`` when the model is not
+    installed here (its params are hashed as written, so the hash may differ where it is installed); ``(None,
+    "[bad_model_params] ...")`` (or another model error) when the params or the plugin are refused."""
+    try:
+        missing = _not_installed(sheet)
+        h = sheet_hash(sheet)
+    except QuantLabError as e:
+        return None, str(e)
+    return h, None if missing is None else f"hash provisional: {missing}"
+
+
+def verified_sheet_hash(sheet: StrategySheet) -> str:
+    """``sheet_hash`` for a comparison with a recorded hash: refused (``[model_not_installed]``) when the model is
+    not installed here, since its params would be hashed as written and a match could not be told from a
+    mismatch."""
+    missing = _not_installed(sheet)
+    if missing is not None:
+        raise QuantLabError("model_not_installed", f"{missing}: cannot verify the sheet hash")
+    return sheet_hash(sheet)
+
+
 BOOKING_BLOCKS = ("period", "sources", "instruments", "cash", "universe", "schedule", "execution")
 
 
 def booking_hash(sheet: StrategySheet) -> str:
     """The hash of the blocks that decide the booked event stream (a prepared run is reusable across
     variants that share it)."""
-    c = canonical_sheet(sheet)
+    c = _canonical(sheet, params=False)  # the booking blocks hold no model
     return _sha({k: c[k] for k in BOOKING_BLOCKS})
 
 
-VARIANT_REVISION = 1
+VARIANT_REVISION = 2
 """Bound into every variant hash; bumped only when a default's meaning changes (a sheet that leaves the field
-at its default would otherwise keep its variant hash for a different test)."""
+at its default would otherwise keep its variant hash for a different test). 2: orders whose session closed
+before the next decision are carried (``execution.unfilled: carry_closed``), decisions follow each calendar's
+close, and model params are hashed as the model validates them."""
 
 VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "question",
@@ -1288,12 +1421,13 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "evaluation.lookahead_cuts",
     "evaluation.ruin_level",
     "evaluation.metrics",
+    "evaluation.search.ledger_family_ratio",
 )
 """The fields that leave the variant hash (each with its subtree): the question's wording, the family (the counts
 are scoped by family when the ledger is read, so declaring the default family, or moving a sheet between
 families, is not another trial), and what changes a result's precision (draws, offsets, cuts) or what is shown
 beside it (baselines, the equal-weight baseline's exposure, the target-realised gap disclosure, the ruin flag,
-metrics), not the test, its
+metrics, the ledger ratio of the whole-ledger disclosure), not the test, its
 correction or the degraded status. Every other field
 stays: ``hypothesis``, ``nulls.kind``, the benchmark, ``predictive_se``, ``on_bankrupt``, ``net_leg``,
 ``search``, ``lookahead_check``, ``equal_weight.cash_below`` (the net leg's matched book can be cash),
@@ -1354,6 +1488,8 @@ def variant_fields(sheet: StrategySheet) -> dict[str, Any]:
     """What ``variant_hash`` hashes: the canonical sheet's non-default leaves, dotted path to value, without
     ``VARIANT_HASH_EXCLUDED`` (a declared block without a leaf of its own maps to ``{}``)."""
     leaves = _variant_leaves(sheet, canonical_sheet(sheet))
+    if leaves.get("signal.model.params", None) == _default_params(sheet):
+        del leaves["signal.model.params"]  # one leaf, compared with the model's own defaults
     return {k: v for k, v in leaves.items() if not _excluded(k)}
 
 

@@ -57,6 +57,7 @@ from quant_lab.backtest.instruments import (
     NewMark,
     SegmentDelta,
 )
+from quant_lab.backtest.schedule import availability_rule
 from quant_lab.backtest.sheet import (
     BenchmarkRef,
     EvaluationSpec,
@@ -67,11 +68,10 @@ from quant_lab.backtest.sheet import (
     StrategySheet,
     UniverseSpec,
     _Empty,
-    sheet_hash,
+    verified_sheet_hash,
 )
 from quant_lab.data.snapshot import catalog_fingerprint
 from quant_lab.errors import QuantLabError
-from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean, ols_hac
@@ -250,7 +250,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
     serves: a run of another sheet, or a partial run, is ``[bad_option]``; on other data ``[data_mismatch]``."""
     b = _benchmark_ref(sheet)
     if real is not None:
-        if real.sheet_hash != sheet_hash(sheet):
+        if real.sheet_hash != verified_sheet_hash(sheet):
             raise QuantLabError("bad_option", "the real run given is a run of another sheet")
         if real.prepared is None or not real.prepared.complete or real.root_as_of != sheet.period.as_of:
             raise QuantLabError(
@@ -296,8 +296,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
         )
     u = len(flags.uninvested)
     res.counters["benchmark_uninvested_sessions"] = u
-    hh, mm = (int(x) for x in bs.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(bs.schedule.calendar, time(hh, mm), bs.execution.availability.lag_sessions)
+    avail = availability_rule(bs)
     earliest = avail.first_tradable_session(res.decisions[0].at)
     unavoidable = sum(1 for s in flags.uninvested if s <= earliest)
     if u > unavoidable:
@@ -583,8 +582,7 @@ def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
 
 def _fill_sessions(real: BacktestResult, calendar: TradingCalendar) -> list[date]:
     sheet = _run_sheet(real)
-    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(calendar.name, time(hh, mm), sheet.execution.availability.lag_sessions)
+    avail = availability_rule(sheet)
     return [avail.first_tradable_session(d.at) for d in real.decisions]
 
 

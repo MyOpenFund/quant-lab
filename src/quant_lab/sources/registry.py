@@ -36,6 +36,7 @@ from quant_lab.sources.base import (
     TextSource,
     VectorSource,
     event_known_at,
+    source_inputs,
 )
 from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, FileVectors, chunk_document
 
@@ -92,10 +93,25 @@ def _view_input(
 
 
 class _View:
+    """A wrapper over a source: its inputs are the inner source's, then its own (``_own_inputs``), on each basis
+    (``fingerprint``, ``disk_fingerprint``, ``read_fingerprint``: see ``sources.base.source_inputs``)."""
+
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.name = inner.name
         self.licence = inner.licence
+
+    def _own_inputs(self) -> list[SnapshotInput]:
+        return []
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        return [*self._inner.fingerprint(), *self._own_inputs()]
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        return [*source_inputs(self._inner, "disk"), *self._own_inputs()]
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        return [*source_inputs(self._inner, "read"), *self._own_inputs()]
 
 
 def _unique_documents(src: TextSource, name: str) -> list[Document]:
@@ -130,11 +146,11 @@ class _TruncatedText(_View):
         allowed = set(wanted)
         return [c for c in self._inner.chunks(wanted) if c.doc_id in allowed]
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own_inputs(self) -> list[SnapshotInput]:
         docs = self.documents()
         times = [d.known_at.at for d in docs]
         view = _view_input("truncated", self._t, len(docs), max(times) if times else None)
-        return [*self._inner.fingerprint(), view]
+        return [view]
 
 
 class _TruncatedMarket(_View):
@@ -166,7 +182,7 @@ class _TruncatedMarket(_View):
         memo[series_id] = (frame, out)
         return out
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own_inputs(self) -> list[SnapshotInput]:
         rows, times = 0, []
         for sid in self.series_ids():
             f = self.series(sid)
@@ -174,7 +190,6 @@ class _TruncatedMarket(_View):
             if (m := f.max_known_at()) is not None:
                 times.append(m)
         return [
-            *self._inner.fingerprint(),
             _view_input("truncated", self._t, rows, max(times) if times else None),
         ]
 
@@ -206,11 +221,11 @@ class _TruncatedEvents(_View):
             )
         return kept[event_type]
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own_inputs(self) -> list[SnapshotInput]:
         evs = [e for v in self._kept().values() for e in v]
         times = [event_known_at(e) for e in evs]
         view = _view_input("truncated", self._t, len(evs), max(times) if times else None)
-        return [*self._inner.fingerprint(), view]
+        return [view]
 
 
 def _future_times(
@@ -267,7 +282,7 @@ class _FutureText(_View):
         wanted = set(doc_ids)
         return [*out, *(c for d in self._future if d.doc_id in wanted for c in chunk_document(d))]
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own_inputs(self) -> list[SnapshotInput]:
         view = _view_input(
             "future_rows",
             self._t,
@@ -275,7 +290,7 @@ class _FutureText(_View):
             self._future[-1].known_at.at if self._future else None,
             _future_digest(self._future),
         )
-        return [*self._inner.fingerprint(), view]
+        return [view]
 
 
 def _future_keys(
@@ -386,7 +401,7 @@ class _FutureMarket(_View):
             return self._frames[series_id]
         return self._inner.series(series_id)
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own_inputs(self) -> list[SnapshotInput]:
         # the inner fingerprint identifies the base rows: the digest covers the injected ones
         digest = _future_digest([(sid, r.to_csv(index=False)) for sid, r in sorted(self._rows.items())])
         times = [m for f in self._frames.values() if (m := f.max_known_at()) is not None]
@@ -397,7 +412,7 @@ class _FutureMarket(_View):
             max(times) if times else None,
             digest,
         )
-        return [*self._inner.fingerprint(), view]
+        return [view]
 
 
 class _FutureEvents(_View):
@@ -439,13 +454,13 @@ class _FutureEvents(_View):
             key=lambda e: (e.event_time, e.event_id),
         )
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _own_inputs(self) -> list[SnapshotInput]:
         evs = [e for et in sorted(self._future) for e in self._future[et]]
         times = [event_known_at(e) for e in evs]
         view = _view_input(
             "future_rows", self._t, len(evs), max(times) if times else None, _future_digest(evs)
         )
-        return [*self._inner.fingerprint(), view]
+        return [view]
 
 
 def _wrap(name: str, src: Any, text: Callable, market: Callable, events: Callable) -> Any:

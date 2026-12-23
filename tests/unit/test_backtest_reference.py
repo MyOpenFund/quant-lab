@@ -675,9 +675,8 @@ def test_reference_catches_a_same_session_fill_from_a_broken_availability_rule(m
 
     def cutoff_gt(self, known_at):
         cal = TradingCalendar(self.calendar)
-        local = known_at.astimezone(cal.tz)
-        day = local.date()
-        if not cal.is_session(day) or local.time() > self.cutoff_local:
+        day = known_at.astimezone(cal.tz).date()
+        if not cal.is_session(day) or known_at > self.cutoff_instant(day):
             day = cal.next_session(day)
         for _ in range(self.lag_sessions):
             day = cal.next_session(day)
@@ -974,3 +973,22 @@ def test_a_root_instant_outside_the_run_is_a_bad_run_dir(rich, tmp_path, root):
     (run / "result.json").write_text(json.dumps(r))
     with pytest.raises(QuantLabError, match="bad_run_dir"):
         check_journal(run, sheet_path=rich["sheet_path"], with_data=True)
+
+
+@pytest.mark.parametrize("mode", ["refuse", "drop"])
+def test_a_moved_split_checks_with_data(tmp_path, mode):
+    """A Saturday split moves to Monday in the run and in the reference alike."""
+    w = World(("A", "B"), start=DAYS[0], end=DAYS[-1])
+    mon = date(2024, 3, 18)
+    for e in ("A", "B"):
+        for i, d in enumerate(HIST):
+            w.price(e, d, (100.0 + i) / (2.0 if e == "A" and d >= mon else 1.0))
+    w.split("A", date(2024, 3, 16), 2.0, known=close_at(DAYS[0]))
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "splits": "splits",
+                       "non_session_rows": mode}}  # fmt: skip
+    path = constant(w, tmp_path / "data", kinds=kinds)
+    res = run_sheet(path)
+    assert "actions_moved_to_session" in {d.code for d in res.disclosures}
+    run = write_run_dir(tmp_path / "run", res, path)
+    c = check_journal(run, sheet_path=path, with_data=True)
+    assert c.ok, {k: v for k, v in c.checks.items() if not v.ok}

@@ -1202,3 +1202,25 @@ def test_cli_show_a_7beb545_run_directory(tmp_path):
     out = assert_clean_json(stdout, tmp_path)
     assert out["since"]["status"] == "current" and out["decision"]["correction"] == "dsr"
     assert "run_matched_by_content" in {n["code"] for n in out["notices"]}
+
+
+@pytest.mark.parametrize(
+    ("model", "params", "hash_null", "note"),
+    [
+        ("nope", {"x": 1}, False, "hash provisional: model 'nope' version '1' not installed"),
+        ("momentum", {"lookback": 0}, True, "[bad_model_params]"),
+    ],
+)
+def test_explain_json_with_a_model_not_installed_or_refused_params(tmp_path, model, params, hash_null, note):
+    import json as _json
+
+    from backtest_world import sheet_dict
+
+    d = sheet_dict(signal={"model": {"name": model, "version": "1", "params": params}})
+    path = tmp_path / "strategy.yaml"
+    path.write_text(_json.dumps(d), encoding="utf-8")
+    code, stdout, _ = cli(["backtest", "explain", path, "--json"])
+    body = _json.loads(stdout)
+    assert code == EXIT_OK
+    assert (body["sheet"]["sheet_hash"] is None) == hash_null
+    assert body["sheet"]["sheet_hash_note"].startswith(note)

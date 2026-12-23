@@ -9,7 +9,9 @@ print to print, the growth the mark tracker books (``instruments.MarkTracker``):
   ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']`` (``pre_split`` dividends unscaled);
 - index: ``level(s') / level(m)``; return: ``1 + r(s')``.
 
-Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
+An action dated on a day that is not a session is read on the next session, as the tracker books it
+(``InstrumentBook.action_dates``; two rows landing on one session add up, dividends, or multiply, splits: the run
+refuses that case before any model reads it). Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
 return [OURS]), so a split or a dividend on a session with no print, or known before a close that is known
 late, never shows as a jump. Cells before an entity's first print are NaN. The values are 1.0 at the session
 before the window (the base) for an entity priced by then, else 1.0 at its first print in the window.
@@ -63,14 +65,23 @@ class MarketReader:
             sessions.pop()
         return sessions[-k:]
 
-    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float) -> np.ndarray:
-        """sessions x ents values of one series (``fill`` where a cell has no visible row)."""
+    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float,
+              action: str | None = None) -> np.ndarray:  # fmt: skip
+        """sessions x ents values of one series (``fill`` where a cell has no visible row). An ``action`` series
+        (``"sum"`` for dividends, ``"prod"`` for splits) has its rows on their ``action_session``."""
         out = np.full((len(idx), len(ents)), fill)
         if sid is None:
             return out
         p = self.view.panel(source, sid, entities=ents, start=idx[0], end=idx[-1])
         if p.size == 0:
             return out
+        if action is not None:
+            sessions = self.book.action_dates(p.index)
+            if sessions != list(p.index):
+                p.index = pd.Index(sessions, dtype=object, name=p.index.name)
+                if p.index.has_duplicates:
+                    g = p.groupby(level=0, sort=True)
+                    p = g.sum(min_count=1) if action == "sum" else g.prod(min_count=1)
         v = p.to_numpy(dtype=float)
         ri = idx.get_indexer(p.index)
         ci = np.arange(len(ents)) if list(p.columns) == ents else pd.Index(ents).get_indexer(p.columns)
@@ -107,8 +118,8 @@ class MarketReader:
         if spec.kind == "index":
             g = p / pm
         else:
-            k = self._grid(spec.source, spec.splits, ents, idx, 1.0)
-            d = self._grid(spec.source, spec.dividends, ents, idx, 0.0)
+            k = self._grid(spec.source, spec.splits, ents, idx, 1.0, "prod")
+            d = self._grid(spec.source, spec.dividends, ents, idx, 0.0, "sum")
             splits = bool((k != 1.0).any())
             c = np.cumprod(k, axis=0) if splits else None  # F(m, x) = c[x] / c[m]
             cm = at_m(c) if splits else None

@@ -389,6 +389,34 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain
   line starts "Šidák p on today's count X (on the count then Y; recorded Z by <route>)". `effective_trials(..., through="ledger")`. A recorded run's result
   gains `ledger` (`{run_id, prefix_hash}`).
+- **Sheet fields for closes, carried orders, stopped prices and reused ids.** `schedule.time` and
+  `execution.availability.cutoff_local` default to `close`, with `schedule.close_margin` (0 minutes);
+  `execution.unfilled` (`carry_closed`, or `cancel`); `universe.delisting.prices_stop_share` (0.9, none: off) and
+  `reuse_after_sessions` (60, above `stale_sessions`); `evaluation.search.ledger_family_ratio` (5, out of the
+  variant hash). Model params are hashed as the model validates them (`models.base.params_dump`).
+- **Decisions and the price cutoff at each calendar's close.** At the defaults a decision is taken at its
+  session's close (`close_utc`, early closes included, plus `close_margin`) and a price known before the
+  session's close trades at it; `AvailabilityRule` compares instants (its `cutoff_local` accepts `close`, its
+  default; `cutoff_instant(day)`), which fixes `24/7`, where every decision went to the next session. Daily
+  sheets off XNYS at the defaults now fill (at 16:00 their orders were replaced before their session).
+  `validate`'s `fill_time` question is worded from the calendar's close.
+- **The data fingerprint identifies the data.** Snapshot inputs carry their source's table roles other than
+  `observations` (`SnapshotInput.roles`), so reading a table as system knowledge changes the fingerprint (a prepared
+  run of the other reading is `[prepared_mismatch]`). File sources hash the bytes they parse; a file changed on disk
+  after it was read refuses the run (`[source_changed]`); `collect_inputs(basis="disk")` and the sources'
+  `disk_fingerprint()` hash the disk as it stands, `read_fingerprint()` and `basis="read"` the bytes read
+  (`sources.base.source_inputs`; every catalog view forwards both); `verify_snapshot` refuses a changed disk and a
+  catalog that read other bytes than the disk holds. `load_embedding_set` takes `files=` (bytes
+  already read).
+- **Dates of input rows.** A close, level or return dated more than one session after the local date of its
+  `known_at` is refused (`[dated_after_known]`, `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS`). A dividend or split
+  dated on a day that is not a session moves to the next session in both `non_session_rows` modes
+  (`actions_moved_to_session`), in the tracker, `MarketReader` and the reference path; two landing on one session
+  are refused (`[action_session_collision]`), and so is a post-split dividend moved across a split
+  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. A class
+  takes `dated_after_known: allow` (values fixed in advance, disclosed `dated_after_known_allowed`); rows known
+  before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
+  each series (`InstrumentBook.input_problems`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -445,6 +473,39 @@ written against the development tree:
   trials), and a series put to another direction or threshold adds a trial (`test_variants`); a ledger re-read
   gives a larger N_eff for such families. `evaluation.net_leg.exposure_threshold` is at most 1: a stored sheet
   above it is refused.
+- **Sheet and variant hashes change once more**: the new defaulted fields enter every sheet hash, model params
+  are hashed as validated (a default written or left out is one sheet; refused params raise `[bad_model_params]`
+  before hashing), and `VARIANT_REVISION` is 2, so every variant hash changes: a family that spans the change
+  counts its old and new entries as different variants (start a new ledger, or accept the larger N). A sheet that
+  wrote `time: "16:00"` or `cutoff_local: "16:00"` is now a non-default leaf, another variant than the default.
+- **Decision instants move**: an XNYS sheet at the defaults keeps its decisions except on early-close days
+  (16:00 becomes 13:00 local); a sheet off XNYS at the defaults decides at its exchange's close, so a weekly or
+  monthly sheet on XLON sees the decision day's close when that close is known at the close (plus the margin);
+  it saw the previous one. Write `time: "16:00"` and `cutoff_local: "16:00"` to keep the earlier instants.
+  `AvailabilityRule()` defaults to `cutoff_local="close"` (the same answers on XNYS); `PanelDesign`'s default
+  rule keeps a 16:00 cutoff.
+- **Now `[decision_after_as_of]`**: a `24/7` sheet whose `as_of` is 23:59:59 of `period.end` (its last decision
+  is at 00:00 the next day), and an XNYS sheet whose `as_of` is the last close plus a margin shorter than
+  `close_margin`. Move `as_of` later.
+- **Explicit earlier times off XNYS**: a sheet off XNYS that wrote only an earlier `time` (say 16:00 on XLON)
+  and left `cutoff_local` at its default now fills at the same session's close (the cutoff is the close, not
+  16:00); before it filled at the next session's.
+- **Studies keep 16:00**: a study's `availability.cutoff_local` still defaults to "16:00", so off XNYS a
+  study's effect can include the move from a session to the next one, which a default backtest (deciding at the
+  close) does not earn; `schedule.time: "16:00"` and `cutoff_local: "16:00"` restore the alignment.
+- **Model authors**: sheet hashes read the params as the model validates them, so adding a defaulted parameter
+  to a model without a version bump moves the sheet hash of every sheet naming that model and version; bump
+  the version. A sheet whose model is not installed hashes its params as written (`sheet_hash_status` says
+  the hash is provisional); a check against a recorded hash refuses it (`[model_not_installed]`).
+- **Data fingerprints change only for a catalog with a `system_knowledge` table** (its roles enter the fingerprint);
+  a manifest without `roles` reads and keeps its id. A file source edited after it was built is `[source_changed]`
+  (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
+- `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
+  dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (or set
+  `dated_after_known: allow` on a class whose values are fixed in advance). The defaulted class field
+  `dated_after_known` is one more of the fields that change every sheet hash (a default leaf: no variant hash
+  change of its own).
 
 ## 0.1.0 (unreleased)
 

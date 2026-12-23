@@ -30,7 +30,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time
+from datetime import date, datetime, timedelta
 from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, Literal
@@ -62,12 +62,11 @@ from quant_lab.backtest.models import (
 )
 from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
-from quant_lab.backtest.schedule import decision_schedule
+from quant_lab.backtest.schedule import availability_rule, decision_schedule
 from quant_lab.backtest.sheet import booking_hash, sheet_hash
 from quant_lab.backtest.universe import DelistingPolicy, UniverseRule, members_hash
 from quant_lab.data.snapshot import collect_inputs, inputs_snapshot_id
 from quant_lab.errors import QuantLabError
-from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.knownat import ensure_utc
 from quant_lab.pit.view import PointInTimeView
@@ -360,8 +359,10 @@ def _stream(
     """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order.
     Consecutive marks known at one instant form a ``MarkBatch`` (a new batch starts when an entity repeats)."""
     events = tracker.advance(root.at(hi), lo, until=end)
-    begin = max(lo.date(), start) if lo is not None else start
-    stop = min(hi.date(), end)  # closes only inside the period (and the calendar)
+    # session dates one day either side of the UTC dates: a close can fall on the previous UTC date (XNZE half
+    # days at 12:45 NZDT) or the next (24/7 at 00:00); the instant filter below picks the closes in (lo, hi]
+    begin = max(lo.date() - timedelta(days=1), start) if lo is not None else start
+    stop = min(hi.date() + timedelta(days=1), end)  # closes only inside the period (and the calendar)
     first = cal.sessions_in_range(begin, stop) if begin <= stop else []
     closes = []
     for s in first:
@@ -593,8 +594,7 @@ def _run(
         rule = booking_read(UniverseRule.from_sheet, sheet, book, root)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
-    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(sheet.schedule.calendar, time(hh, mm), sheet.execution.availability.lag_sessions)
+    avail = availability_rule(sheet)
     tracker = MarkTracker(book)
     ledger = Ledger(sheet.cash.initial_equity, CashTerms.from_sheet(sheet))
     executor = get_executor(sheet.execution.executor, avail, book)

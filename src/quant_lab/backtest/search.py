@@ -1089,7 +1089,7 @@ def effective_trials(
     series files are read, hash-checked and identical (``statistic_key``), put to the same test
     (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the
     ledger holding the series files."""
-    from quant_lab.backtest.sheet import sheet_hash
+    from quant_lab.backtest.sheet import verified_sheet_hash
 
     if through not in ("prefix", "ledger"):
         raise QuantLabError("bad_option", f"through must be 'prefix' or 'ledger', got {through!r}")
@@ -1104,7 +1104,7 @@ def effective_trials(
     cur_start = next((e for e in prefix if e.kind == "start" and e.run_id == current_run_id), None)
     if cur_start is None:
         raise QuantLabError("ledger_unknown_run", f"no start entry for run {current_run_id!r} in the ledger")
-    if cur_start.sheet_hash != sheet_hash(sheet):
+    if cur_start.sheet_hash != verified_sheet_hash(sheet):
         raise QuantLabError(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )

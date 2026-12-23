@@ -1143,3 +1143,21 @@ def test_correlated_variants_correct_over_n_eff_below_n(tmp_path):
     s = read_result(g.dirs[0], ledger=g.ledger).since
     assert s.counts == "n_eff" and 1.0 < s.n_eff_now < 6.0  # six variants, correlated
     assert s.corrected_p_now == sidak(g.first.evaluation.registered.p_one_sided, s.n_eff_now)
+
+
+def test_a_run_dir_whose_model_is_not_installed_is_not_called_a_mismatch(tmp_path, monkeypatch):
+    from quant_lab.backtest.models import base
+
+    w = flat_world()
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=tmp_path / "a"))
+    monkeypatch.setattr(
+        base, "params_dump", lambda name, version, params: None
+    )  # the model not installed here
+    c = check_journal(tmp_path / "a")
+    assert not c.checks["sheet_bound"].ok
+    assert (
+        c.checks["sheet_bound"].detail
+        == "model 'constant' version '1' not installed: cannot verify the sheet hash"
+    )
+    with pytest.raises(QuantLabError, match=r"^\[model_not_installed\]"):
+        check_journal(tmp_path / "a", sheet_path=tmp_path / "a" / "sheet.yaml", with_data=True)

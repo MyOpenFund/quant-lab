@@ -30,9 +30,11 @@ Errors and warnings are sorted by (path, code, message); questions keep the orde
 from __future__ import annotations
 
 import dataclasses
+import math
+import statistics
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +68,7 @@ from quant_lab.study.validate import MIN_CONFIRMATORY_NULL_DRAWS
 
 __all__ = [
     "COST_TIERS",
+    "OWN_CLOSE_UNSEEN_MIN",
     "PROPOSED_NULL_DRAWS",
     "QUESTIONS",
     "UNIVERSE_TURNOVER_MIN_YEARS",
@@ -74,6 +77,11 @@ __all__ = [
     "Validation",
     "validate_sheet",
 ]
+
+OWN_CLOSE_UNSEEN_MIN = 1
+"""A ``schedule.time: close`` sheet is warned (``decisions_without_own_close``) when at least this many decisions
+cannot see their own session's close (the median ``known_at`` of that session's prices is after the decision)
+[OURS]: one decision is enough to tell, and the margin that fixes it is the user's choice."""
 
 UNIVERSE_TURNOVER_MIN_YEARS = 5
 """Over a period longer than this many years, a universe where no entity ever leaves is warned about
@@ -314,28 +322,36 @@ QUESTIONS: dict[str, dict[str, Any]] = {
     },
     "fill_time": {
         "field": "schedule.time",
-        "question": "At what local time is each decision taken, and until when can its orders reach the market?",
+        "question": "When is each decision taken, and until when can its orders reach the market?",
         "why": (
             "schedule.time is the decision instant (the model sees what is known then); an order fills at "
             "the close of the first session whose close and execution.availability.cutoff_local are after "
-            "it. The defaults (16:00 both) decide on the day's close and fill at the next close."
+            "it. The defaults (close both) decide at each session's close ({close_at} on a regular day, an "
+            "early close on its own day) on that close, and fill at the next session's close."
         ),
         "options": [
             (
-                {"schedule.time": "16:00", "execution.availability.cutoff_local": "16:00"},
-                "decide on the day's close, fill at the next session's close",
+                {"schedule.time": "close", "execution.availability.cutoff_local": "close"},
+                "decide at the close ({close_at}) on the day's close, fill at the next session's close",
             ),
             (
-                {"schedule.time": "15:30", "execution.availability.cutoff_local": "16:00"},
-                "decide before the close without that day's close, fill at that day's close",
+                {
+                    "schedule.time": "close",
+                    "execution.availability.cutoff_local": "close",
+                    "schedule.close_margin": 15,
+                },
+                (
+                    "decide 15 minutes after the close ({margin_at}), so a close published within the quarter "
+                    "hour is seen; fill at the next session's close"
+                ),
             ),
             (
-                {"schedule.time": "09:00", "execution.availability.cutoff_local": "16:00"},
-                "decide before the open on the previous close, fill at that day's close",
+                {"schedule.time": "{before}", "execution.availability.cutoff_local": "close"},
+                ("decide at {before_at}, before the close, without that day's close; {before_fill}"),
             ),
         ],
-        "default": {"schedule.time": "16:00", "execution.availability.cutoff_local": "16:00"},
-        "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close",
+        "default": {"schedule.time": "close", "execution.availability.cutoff_local": "close"},
+        "default_consequence": "decide at the close ({close_at}), fill at the next session's close",
     },
     "model_card": {
         "field": "signal.model",
@@ -420,7 +436,11 @@ def _fill(obj: Any, values: Mapping[str, str]) -> Any:
 
 def _question(qid: str, values: Mapping[str, Any], options=None, default=None, why=None) -> Question:
     t = QUESTIONS[qid]
-    opts = options if options is not None else [Option(_fill(v, values), c) for v, c in t["options"]]
+    opts = (
+        options
+        if options is not None
+        else [Option(_fill(v, values), _fill(c, values)) for v, c in t["options"]]
+    )
     return Question(
         id=qid,
         field=_fill(t["field"], values),
@@ -460,7 +480,10 @@ def _model_info(s: StrategySheet, errors: list[SheetProblem]):
             "model_version_mismatch": "pin one of the versions the message lists",
             "bad_model_params": "fix the parameter the message names (unknown parameters are refused)",
         }
-        errors.append(_p(where.get(e.code, "signal.model.name"), e.code, e.message, fixes.get(e.code)))
+        msg = e.message
+        if e.code in ("unknown_model", "model_version_mismatch"):
+            msg += f"; hash provisional: model {m.name!r} version {m.version!r} not installed"
+        errors.append(_p(where.get(e.code, "signal.model.name"), e.code, msg, fixes.get(e.code)))
         return None
 
 
@@ -658,8 +681,7 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     and the executor; each refusal is an error at its sheet path (``BUILD_PATHS``)."""
     from quant_lab.backtest.execution import get_executor
     from quant_lab.backtest.instruments import InstrumentBook
-    from quant_lab.backtest.schedule import decision_schedule
-    from quant_lab.pit.availability import AvailabilityRule
+    from quant_lab.backtest.schedule import availability_rule, decision_schedule
 
     out = []
 
@@ -674,32 +696,26 @@ def _build_errors(s: StrategySheet) -> list[SheetProblem]:
     if not check(lambda: TradingCalendar(s.schedule.calendar), "schedule.calendar"):
         return out  # the schedule and the executor need the calendar
     check(lambda: decision_schedule(s), "schedule")
-    av = s.execution.availability
-    hh, mm = (int(x) for x in av.cutoff_local.split(":"))
     check(
-        lambda: get_executor(
-            s.execution.executor,
-            AvailabilityRule(s.schedule.calendar, time(hh, mm), av.lag_sessions),
-            InstrumentBook.from_sheet(s),
-        ),
+        lambda: get_executor(s.execution.executor, availability_rule(s), InstrumentBook.from_sheet(s)),
         "execution.executor",
     )
     return out
 
 
 def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
-    """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.check_inputs``,
-    ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or ``universe``."""
+    """The run's input checks and universe rule on the catalog at ``period.as_of`` (``InstrumentBook.input_problems``,
+    the first refusal of each series; ``UniverseRule.from_sheet``): a refusal is an error at ``instruments`` or
+    ``universe``."""
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.backtest.universe import UniverseRule
     from quant_lab.pit.view import PointInTimeView
 
     root = PointInTimeView(catalog, s.period.as_of)
     book = InstrumentBook.from_sheet(s)
-    try:
-        book.check_inputs(root)
-    except QuantLabError as e:
-        return [_p("instruments", e.code, e.message)]
+    refused = [_p("instruments", e.code, e.message) for e in book.input_problems(root)]
+    if refused:
+        return refused
     try:
         UniverseRule.from_sheet(s, book, root)
     except QuantLabError as e:
@@ -943,7 +959,88 @@ def _turnover_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str
     ]
 
 
+def _own_close_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[str]]) -> list[SheetProblem]:
+    """``decisions_without_own_close``: a decision at the close whose session's prices (the median ``known_at``
+    over the sheet's classes) are known after it, as on an early close with prices stamped at a fixed time."""
+    from quant_lab.backtest.schedule import decision_schedule
+
+    if s.schedule.time != "close":
+        return []  # an explicit time decides before the close on purpose
+    try:
+        decisions = decision_schedule(s)
+    except QuantLabError:
+        return []
+    frames = [
+        data.frame(c.source, getattr(c, MAIN_SERIES[c.kind]))[["valid_date", "known_at"]]
+        for name, c in s.instruments.items()
+        if name in printed
+    ]
+    if not frames:
+        return []
+    known = pd.concat(frames).groupby("valid_date")["known_at"].median()
+    late = []
+    seen = 0
+    for d in decisions:
+        k = known.get(d.session)
+        if k is None or pd.isna(k):
+            continue
+        seen += 1
+        if k > pd.Timestamp(d.at):
+            late.append((k - pd.Timestamp(d.at)).total_seconds() / 60.0)
+    if len(late) < OWN_CLOSE_UNSEEN_MIN:
+        return []
+    minutes = statistics.median(late)
+    return [
+        _p(
+            "schedule.close_margin",
+            "decisions_without_own_close",
+            f"{len(late)} of {seen} decisions do not see their own session's close (known a median of "
+            f"{minutes:.0f} minutes later): they decide on the previous close",
+            f"set schedule.close_margin to about {math.ceil(minutes)} minutes (at most 720) to see it, or leave "
+            "it if deciding on the previous close is intended",
+        )
+    ]
+
+
 # --- questions ----------------------------------------------------------------------------------------------
+
+
+def _fill_time_values(s: StrategySheet) -> dict[str, str]:
+    """The ``fill_time`` question's words on the sheet's calendar: its regular close, the close plus 15 minutes,
+    an hour before the close, and whether that earlier time fills the same day on every session of the period
+    (a session that closes at or before it, an early close or a shorter season, fills at the next one)."""
+    from quant_lab.backtest.schedule import calendar_place, regular_close
+
+    name = s.schedule.calendar
+    cal = TradingCalendar(name)
+    close = regular_close(name, s.period.start, s.period.end)
+    place = calendar_place(name)
+    at = datetime.combine(s.period.start, close)
+    before = (at - timedelta(hours=1)).time()
+    after_before = [
+        d for d in cal.sessions_in_range(s.period.start, s.period.end)
+        if cal.close_utc(d) <= datetime.combine(d, before, cal.tz)
+    ]  # fmt: skip
+    fill = "fill at that day's close"
+    if after_before:
+        fill += (
+            f", except on the {len(after_before)} sessions of the period that close at or before then (the "
+            f"first {after_before[0].isoformat()}), which fill at the next session's close"
+        )
+    hhmm = before.strftime("%H:%M")
+    if close == time(0, 0) and all(
+        cal.close_utc(d).date() > d for d in cal.sessions_in_range(s.period.start, s.period.end)
+    ):
+        close_at = f"the end of the session day (00:00 {place})"
+    else:
+        close_at = f"{close.strftime('%H:%M')} {place}"
+    return {
+        "close_at": close_at,
+        "margin_at": f"{(at + timedelta(minutes=15)).strftime('%H:%M')} {place}",
+        "before": hhmm,
+        "before_at": f"{hhmm} {place}",
+        "before_fill": fill,
+    }
 
 
 def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Question]:
@@ -966,7 +1063,7 @@ def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Que
     if benchmark_q is not None:
         out.append(benchmark_q)
     if not (_declared(s.schedule, "time") and _declared(s.execution, "availability", "cutoff_local")):
-        out.append(_question("fill_time", {}))
+        out.append(_question("fill_time", _fill_time_values(s)))
     if info is not None and info.card is None:
         out.append(_question("model_card", {"model": s.signal.model.name}))
     if not _declared(s, "family"):
@@ -1400,6 +1497,7 @@ def validate_sheet(
                         )
                     )
             warnings += _turnover_warnings(sheet, data, printed)
+            warnings += _own_close_warnings(sheet, data, printed)
             checked = True
         except Exception as e:  # noqa: BLE001 - a source that fails on read is a warning, never a crash
             unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))

@@ -91,7 +91,14 @@ from quant_lab.backtest.nulls import (
     shift_offsets,
     shift_predictions,
 )
-from quant_lab.backtest.sheet import NULL_DRAWS_MIN, StrategySheet, load_sheet, parse_sheet, sheet_hash
+from quant_lab.backtest.sheet import (
+    NULL_DRAWS_MIN,
+    StrategySheet,
+    load_sheet,
+    parse_sheet,
+    sheet_hash,
+    verified_sheet_hash,
+)
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
 
@@ -466,7 +473,7 @@ def _random_text_leg(
         hypothesis = {"quantity": "signal_link", "direction": "greater"}
     derived = _derived(sheet, hypothesis=hypothesis)
     dreal = real
-    if sheet_hash(derived) != real.sheet_hash:
+    if verified_sheet_hash(derived) != real.sheet_hash:
         over = {"sheet_hash": sheet_hash(derived)}
         if hypothesis is not None:
             over |= {"statistic": None, "benchmark": None}  # another quantity: its series is recomputed
@@ -623,7 +630,7 @@ def _dry_run_sheet(sheet, catalog, out_dir, *, sheet_path, workers, lookahead_cu
         raise QuantLabError("bad_option", f"z_location must be a finite number above 0, got {z_location!r}")
     criteria["z_location"] = float(z_location)
     criteria["lookahead_cuts"] = max(criteria["lookahead_cuts"], int(sheet.evaluation.lookahead_cuts))
-    if sheet_hash(load_sheet(sheet_path)) != sheet_hash(sheet):
+    if verified_sheet_hash(load_sheet(sheet_path)) != verified_sheet_hash(sheet):
         raise QuantLabError("bad_option", "sheet_path holds another sheet than the one given: the journal check "
                             "with data reads it, so pass the file the sheet was loaded from")  # fmt: skip
     out = Path(out_dir)
