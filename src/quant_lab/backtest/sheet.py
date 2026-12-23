@@ -675,6 +675,12 @@ class NetLegSpec(_Strict):
         default=0.2, ge=0.0, description="The net leg applies when the realised net exposure differs from the "
         "registered quantity's reference exposure by more than this.",
     )  # fmt: skip
+    match: Literal["target_mean", "realised"] = Field(
+        default="target_mean",
+        description="The net exposure the matched book is held at: target_mean (the targets' net weights, each "
+        "weighted by the sessions it is held) or realised (evaluation.equal_weight.realised, which drifts with "
+        "the market between decisions and leaves a beta in the judged series).",
+    )
 
 
 COMMON_DATES_FLOOR = 30

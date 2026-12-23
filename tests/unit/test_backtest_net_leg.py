@@ -197,3 +197,115 @@ def test_equal_weight_needs_the_matched_run():
     with pytest.raises(QuantLabError, match="bad_option"):
         ev.judged_series(s, w.real(s), against="equal_weight", exposure=2.0, ew_matched=None, benchmark=None)
 
+
+# --- the net leg in the decision -----------------------------------------------------------------------------
+
+
+def test_a_2x_index_book_is_judged_against_its_matched_book():
+    """30 names on one factor held at 2x: the plain leg sees the market; the net leg judges the book
+    against the equal-weight book at its own 2x, which is the same book: no edge, corrected p 1, not degraded."""
+    e = index_book_world(gross=2.0, years=5, drift_annual=0.08, n_names=30, vol_annual=0.04).evaluate()
+    nl = e.net_leg
+    assert e.registered.p_one_sided < 0.01  # the plain leg passes on the market alone
+    assert (nl.against, nl.exposure, nl.reference_exposure, nl.gap) == ("equal_weight", 2.0, 0.0, 2.0)
+    assert nl.judged.t == 0.0 and nl.corrected_p == 1.0 and nl.match == "target_mean"
+    d = e.decision
+    assert d["analytic_leg"] == "net_leg" and d["analytic_p_corrected"] == 1.0 and d["correction"] == "sidak"
+    assert d["degraded_reasons"] == []
+    c = {x.code for x in e.disclosures}
+    assert {"net_leg_exposure_matched", "net_leg_sidak_full_n", "net_leg_identical_to_baseline"} <= c
+    assert e.to_dict()["net_leg"]["against"] == "equal_weight"
+
+
+def test_a_selection_edge_passes_the_net_leg():
+    e = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.2, n_names=30,
+                         idio_annual=0.05).evaluate()  # fmt: skip
+    nl = e.net_leg
+    assert nl.against == "equal_weight" and nl.judged.estimate > 0 and nl.corrected_p < 0.01
+    assert e.decision["analytic_p_corrected"] == nl.corrected_p
+    assert e.mde["excess_return"]["level"] == pytest.approx(1 - 0.95 ** (1 / nl.n_trials))
+
+
+def test_sidak_uses_the_full_variant_count():
+    """Three recorded variants of a 2x book (three seeds): the net leg's Sidak uses the family's three variants,
+    not N_eff."""
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    from quant_lab.backtest import evaluate
+
+    for seed in (1, 2):
+        w.real(w.sheet(seed=seed), ledger=None)
+    s = w.sheet(seed=3)
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    nl = e.net_leg
+    assert nl.n_trials == 3 == e.search.trials.n
+    assert nl.corrected_p == pytest.approx(1 - (1 - nl.judged.p_one_sided) ** 3, rel=1e-12)
+    msg = {x.code: x for x in e.disclosures}["net_leg_sidak_full_n"].message
+    assert "3 variants" in msg
+
+
+def test_market_neutral_stays_against_cash():
+    w = index_book_world(gross=1.0, years=2, drift_annual=0.08, selection_annual=0.05, n_names=30)
+    e = w.evaluate(portfolio={"threshold": {"long_above": 0.5, "short_below": 0.5}})
+    nl = e.net_leg
+    assert nl.against == "cash" and nl.judged is None and abs(nl.gap) <= 0.2
+    assert e.decision["analytic_leg"] == "registered"
+
+
+def test_active_return_on_a_2x_book_uses_the_scaled_benchmark():
+    hyp = {"quantity": "active_return", "direction": "greater", "benchmark": SPX}
+    e = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30).evaluate(hypothesis=hyp)
+    nl = e.net_leg
+    assert nl.against == "scaled_benchmark" and nl.reference_exposure == 1.0 and nl.gap == pytest.approx(1.0)
+    assert nl.judged.extra["against"] == "scaled_benchmark"
+
+
+def test_alpha_against_is_the_registered_alpha():
+    e = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30).evaluate(
+        hypothesis={**EXCESS, "benchmark": SPX}, evaluation={"net_leg": {"against": "alpha"}})  # fmt: skip
+    assert e.net_leg.against == "alpha" and e.net_leg.judged.method == "dimson_ewc"
+
+
+def test_against_cash_is_disclosed_above_the_threshold():
+    e = index_book_world(gross=2.0, years=2, drift_annual=0.08, n_names=30).evaluate(
+        evaluation={"net_leg": {"against": "cash"}})  # fmt: skip
+    assert e.net_leg.against == "cash" and e.net_leg.judged is None
+    assert (
+        "net_leg_against_cash" in {x.code for x in e.disclosures}
+        and e.decision["analytic_leg"] == "registered"
+    )
+
+
+def test_alpha_and_signal_link_have_no_net_leg():
+    w = index_book_world(gross=2.0, years=2, drift_annual=0.08, n_names=30)
+    e = w.evaluate(hypothesis={"quantity": "alpha", "direction": "greater", "benchmark": SPX})
+    assert e.net_leg.against == "not_applicable" and e.net_leg.reference_exposure is None
+
+
+def test_the_display_setting_never_moves_the_test():
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    a = w.evaluate().net_leg
+    b = w.evaluate(evaluation={"equal_weight": {"exposure": "declared"}}).net_leg
+    c = w.evaluate(evaluation={"equal_weight": {"exposure": 0.3}}).net_leg
+    assert a.judged.t == b.judged.t == c.judged.t and a.exposure == b.exposure == c.exposure
+
+
+def test_the_realised_match_is_kept_as_an_option():
+    w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30)
+    nl = w.evaluate(evaluation={"net_leg": {"match": "realised"}}).net_leg
+    assert nl.match == "realised" and nl.exposure != 2.0 and abs(nl.exposure - 2.0) < 0.01
+
+
+def test_too_few_judged_observations_degrade_the_decision():
+    """The judged series, not the registered one, is short: the decision names it."""
+    from quant_lab.backtest.inference import RegisteredInference
+
+    reg = RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, 5.0, 100, 1e-6, 2e-6, 500,
+                              "ewc_mean", None)  # fmt: skip
+    short = RegisteredInference("excess_return", "greater", 0.0, 0.001, float("nan"), float("nan"), 9,
+                                float("nan"), float("nan"), 10, "ewc_mean", "not_enough_data")  # fmt: skip
+    nl = ev.NetLeg(2.0, 0.0, 2.0, 0.0, "equal_weight", short, "sidak", 1, None, "target_mean")
+    d = ev._decision(reg, "sidak", 0.001, None, ev.NullsBlock(None, None), net_leg=nl)
+    assert "too_few_observations" in d["not_enough_data"] and d["analytic_leg"] == "net_leg"
+    assert d["analytic_p_corrected"] is None and not d["attainable"]

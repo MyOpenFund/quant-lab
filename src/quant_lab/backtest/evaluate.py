@@ -136,6 +136,7 @@ __all__ = [
     "BaselineResult",
     "Evaluation",
     "JudgedSeries",
+    "NetLeg",
     "NullsBlock",
     "SearchBlock",
     "baseline_sheet",
@@ -147,6 +148,7 @@ __all__ = [
     "exposure_of",
     "judged_inference",
     "judged_series",
+    "net_leg",
     "required_baselines",
     "run_baseline",
     "target_exposure",
@@ -691,6 +693,105 @@ def judged_inference(sheet: StrategySheet, js: JudgedSeries) -> RegisteredInfere
     return _inference(quantity, direction, threshold, estimate, se, m.nu, n, "ewc_mean", None, extra, disc)
 
 
+@dataclass(frozen=True)
+class NetLeg:
+    """The net leg of the decision's analytic leg (see docs/BACKTEST.md, The net leg of long-biased books):
+    ``exposure`` the book's net exposure (``match``: ``target_mean`` or ``realised``), ``reference_exposure``
+    (``REFERENCE_EXPOSURE``; ``None`` for ``alpha`` and ``signal_link``), ``gap`` their difference, ``threshold``
+    (``evaluation.net_leg.exposure_threshold``), ``against`` (``cash`` within the threshold or by the sheet,
+    ``equal_weight``, ``scaled_benchmark``, ``alpha``, ``not_applicable``), ``judged`` (the judged inference, ``None``
+    against cash), ``correction`` (``sidak`` with ``n_trials``, the family's variants, or ``none``) and
+    ``corrected_p``."""
+
+    exposure: float
+    reference_exposure: float | None
+    gap: float | None
+    threshold: float
+    against: Literal["cash", "equal_weight", "alpha", "scaled_benchmark", "not_applicable"]
+    judged: RegisteredInference | None
+    correction: Literal["sidak", "none"]
+    n_trials: int
+    corrected_p: float | None
+    match: str = "target_mean"
+    disclosures: tuple[Disclosure, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe({
+            "exposure": self.exposure, "reference_exposure": self.reference_exposure, "gap": self.gap,
+            "threshold": self.threshold, "against": self.against, "match": self.match,
+            "judged": None if self.judged is None else self.judged.to_dict(), "correction": self.correction,
+            "n_trials": self.n_trials, "corrected_p": self.corrected_p,
+        })  # fmt: skip
+
+
+def net_leg(
+    sheet: StrategySheet,
+    catalog,
+    real: BacktestResult,
+    *,
+    benchmark: BacktestResult | None,
+    n_trials: int,
+    ew_matched: BacktestResult | None = None,
+) -> NetLeg:
+    """The net leg of ``real``: the book's net exposure (``evaluation.net_leg.match``: ``target_mean``,
+    ``target_exposure``, or ``realised``, ``exposure_of``; never ``evaluation.equal_weight.exposure``, a display
+    setting), its gap to the quantity's reference exposure (``REFERENCE_EXPOSURE``) and, beyond
+    ``evaluation.net_leg.exposure_threshold``, the judged inference against ``evaluation.net_leg.against``
+    (``equal_weight``: the matched book, ``ew_matched`` or a new ``equal_weight_run``; for the active return the
+    scaled benchmark; ``alpha``: the registered alpha; ``cash``: none, disclosed ``net_leg_against_cash``), corrected
+    by Sidak with ``n_trials`` (the family's distinct variants: ``net_leg_sidak_full_n``). A matched book that would
+    be held at cash (below ``evaluation.equal_weight.cash_below``) judges against cash, disclosed
+    ``net_leg_matched_at_cash``."""
+    spec = sheet.evaluation.net_leg
+    h = sheet.hypothesis
+    n_trials = max(1, int(n_trials))
+    if spec.match == "realised":
+        nu = float(exposure_of(sheet, real)["realised"])
+    else:
+        t = target_exposure(real)
+        nu = 0.0 if t is None else float(t)
+    threshold = float(spec.exposure_threshold)
+    ref = REFERENCE_EXPOSURE.get(h.quantity) if h is not None else None
+    if ref is None:
+        return NetLeg(nu, None, None, threshold, "not_applicable", None, "none", n_trials, None, spec.match)
+    gap = nu - ref
+    if abs(gap) <= threshold:
+        return NetLeg(nu, ref, gap, threshold, "cash", None, "none", n_trials, None, spec.match)
+    what = f"the net exposure {nu:.4g} is {gap:+.4g} from the reference {ref:g} (beyond {threshold:g})"
+    if spec.against == "cash":
+        disc = (Disclosure("net_leg_against_cash", f"{what}, and evaluation.net_leg.against is cash: the analytic "
+                           "leg is the plain one, which measures the exposure's beta with any edge"),)  # fmt: skip
+        return NetLeg(nu, ref, gap, threshold, "cash", None, "none", n_trials, None, spec.match, disc)
+    if spec.against == "alpha":
+        against, judged = (
+            "alpha",
+            judged_series(sheet, real, against="alpha", exposure=nu, benchmark=benchmark),
+        )
+    elif h.quantity == "active_return":
+        js = judged_series(sheet, real, against="scaled_benchmark", exposure=nu, benchmark=benchmark)
+        against, judged = "scaled_benchmark", judged_inference(sheet, js)
+    else:
+        below = float(sheet.evaluation.equal_weight.cash_below)
+        if abs(nu) < below or nu == 0.0:
+            disc = (Disclosure("net_leg_matched_at_cash", f"{what}, but the matched book would be held at cash "
+                               f"(below cash_below {below:g}): the analytic leg is the plain one"),)  # fmt: skip
+            return NetLeg(nu, ref, gap, threshold, "cash", None, "none", n_trials, None, spec.match, disc)
+        m = ew_matched if ew_matched is not None else equal_weight_run(sheet, catalog, real, nu)
+        js = judged_series(sheet, real, against="equal_weight", exposure=nu, ew_matched=m)
+        against, judged = "equal_weight", judged_inference(sheet, js)
+    p = judged.p_one_sided
+    corrected = _f(sidak(p, n_trials)) if p is not None and math.isfinite(p) else None
+    disc = [
+        Disclosure("net_leg_exposure_matched", f"{what}: the analytic leg is judged against {against.replace('_', ' ')}"
+                   f" at {nu:.4g}x"),
+        Disclosure("net_leg_sidak_full_n", f"the net leg is corrected by Sidak over the family's {n_trials} "
+                   f"variant{'s' if n_trials != 1 else ''}, not N_eff (measured on the raw series, which share the "
+                   "market)", n_trials),
+    ]  # fmt: skip
+    return NetLeg(nu, ref, gap, threshold, against, judged, "sidak", n_trials, corrected, spec.match,
+                  tuple(disc) + tuple(judged.disclosures))  # fmt: skip
+
+
 def _try_registered(sheet, res, bench, until=None) -> tuple[RegisteredInference | None, str | None]:
     """The registered quantity of ``sheet`` on ``res`` (a baseline's run), its series cut at the session
     ``until`` when given (the strategy's bankruptcy session: observations dated after its close leave,
@@ -784,6 +885,7 @@ class Evaluation:
     disclosures: list[Disclosure] = field(default_factory=list)
     warnings: list[Disclosure] = field(default_factory=list)
     exposure: dict[str, Any] = field(default_factory=dict)
+    net_leg: NetLeg | None = None
 
     @property
     def degraded(self) -> bool:
@@ -800,6 +902,7 @@ class Evaluation:
             "baselines": [b.to_dict() for b in self.baselines], "nulls": self.nulls.to_dict(), "mde": self.mde,
             "decision": self.decision, "disclosures": notes(self.disclosures), "warnings": notes(self.warnings),
             "degraded": self.degraded, "exposure": self.exposure,
+            "net_leg": None if self.net_leg is None else self.net_leg.to_dict(),
         })  # fmt: skip
 
 
@@ -962,7 +1065,8 @@ def _analytic_unavailable(registered: RegisteredInference, correction: str, corr
 
 
 def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr: DSRResult | None,
-              nulls: NullsBlock, real: BacktestResult | None = None) -> dict[str, Any]:  # fmt: skip
+              nulls: NullsBlock, real: BacktestResult | None = None,
+              net_leg: NetLeg | None = None) -> dict[str, Any]:  # fmt: skip
     legs = [r for r in (nulls.main, nulls.random_text) if r is not None]
     notes: list[str] = []
     if nulls.main is None:
@@ -984,8 +1088,14 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         reasons.append("too_few_observations")
     for r in legs:
         reasons.extend(_leg_reasons(r, registered))
+    judged = net_leg.judged if net_leg is not None else None
+    if judged is not None:  # the analytic leg is the net leg: its series, Sidak with the family's variants
+        if judged.reason == "not_enough_data" or judged.n < INFERENCE_MIN_N:
+            reasons.append("too_few_observations")
+        correction, corrected_p = "sidak", net_leg.corrected_p
     reasons = list(dict.fromkeys(reasons))
-    analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
+    analytic = _analytic_unavailable(judged if judged is not None else registered, correction, corrected_p,
+                                     None if judged is not None else dsr)  # fmt: skip
     if analytic is not None:
         notes.append("analytic_leg_unavailable")
     ran = [r for r in legs if r.status != "not_run"]
@@ -1009,6 +1119,7 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         "ruin": None if ruin is None else {"session": ruin.session.isoformat(), "drawdown": ruin.drawdown,
                                            "level": ruin.level},
         "disclosures": list(dict.fromkeys(notes)), "verdict": None, "reason": EXPLORATORY_REASON,
+        "analytic_leg": "net_leg" if judged is not None else "registered",
     })  # fmt: skip
 
 
@@ -1240,11 +1351,17 @@ def _evaluate(sheet, catalog, real, *, workers, out_dir, progress, lock_held) ->
         disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
     nulls = NullsBlock(main, text)
-    decision = _decision(registered, correction, corrected_p, dsr, nulls, real)
-    analytic = _analytic_unavailable(registered, correction, corrected_p, dsr)
+    # 5. the net leg of a long-biased book (the matched reference instead of the plain one)
+    nl = net_leg(sheet, catalog, real, benchmark=bench, n_trials=trials.n if trials is not None else 1)
+    disclosures.extend(nl.disclosures)
+    if nl.judged is not None and sheet.hypothesis is not None:
+        mde[sheet.hypothesis.quantity] = _mde(nl.judged, np.zeros(0), "sidak", None, float(nl.n_trials))
+    decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
+    analytic = (_analytic_unavailable(nl.judged, "sidak", nl.corrected_p, None) if nl.judged is not None
+                else _analytic_unavailable(registered, correction, corrected_p, dsr))  # fmt: skip
     if analytic is not None:
         disclosures.append(Disclosure("analytic_leg_unavailable", f"the corrected analytic leg is missing ({analytic}): "
                                       "the rule is not attainable"))  # fmt: skip
     return Evaluation(
-        registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings, exposure
+        registered, risk, search, baselines, nulls, mde, decision, disclosures, warnings, exposure, nl
     )

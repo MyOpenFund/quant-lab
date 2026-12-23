@@ -1111,6 +1111,25 @@ The order is fixed:
    only once the leg starts), or a file the leg refuses otherwise (`[bad_checkpoint]`: unreadable, a malformed
    line), is moved aside the same way and the leg reruns once [OURS: a reused run directory must not fail the
    run]. `run_null(checkpoint=...)` given a file keeps the hard `[bad_checkpoint]`.
+5. **The net leg of long-biased books** (`evaluate.net_leg`, `Evaluation.net_leg`, a `NetLeg`). A book whose net
+   exposure ν sits more than `evaluation.net_leg.exposure_threshold` (0.2) from its quantity's reference exposure
+   (`REFERENCE_EXPOSURE`: 0 for `excess_return`, 1 for `active_return`) earns the market on that gap, so its plain
+   analytic leg measures a beta. ν is the mean target net exposure (`evaluation.net_leg.match: target_mean`, the
+   default [OURS]; `realised` reads `evaluation.equal_weight.realised` and leaves the market's drift between
+   decisions in the judged series), never `evaluation.equal_weight.exposure`: the display setting does not move the
+   test. Beyond the threshold the decision's analytic leg is the judged series ([INFERENCE.md](INFERENCE.md),
+   `judged_series`): against `equal_weight` (the default) the equal-weight book of the universe at ν, for the
+   active return the benchmark scaled to ν, against `alpha` the registered alpha; `against: cash` keeps the plain
+   leg, disclosed `net_leg_against_cash`, as does a matched book that would be held at cash
+   (`net_leg_matched_at_cash`). The judged p is corrected by Šidák over the family's distinct variants
+   (`search.trials.n`, `net_leg_sidak_full_n`): N_eff is measured on the raw series, which share the market. The
+   decision then reads `analytic_leg: "net_leg"`, `correction: "sidak"` and `analytic_p_corrected` from the net
+   leg, and the registered quantity's minimum detectable effect is on the judged inference at the Šidák level
+   over those variants; `registered`, the search block and the ledger series are unchanged. A judged series with
+   too few observations is `too_few_observations`. The threshold is the required margin over the matched book.
+   `net_leg_exposure_matched` names the exposure, the gap and the reference. Within the threshold (a
+   market-neutral book), `against: cash`, `judged` none, `analytic_leg: "registered"`; `alpha` and `signal_link`
+   are `not_applicable`. The matched book is one more internal run through the real run's `PreparedRun`.
 
 An evaluation that raises, during `run_backtest(out_dir=...)`, fails the run after the search ledger recorded
 it: the ledger holds a complete run (its completion entry and series, so later corrections count it) and the
@@ -1714,6 +1733,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
 | equal-weight exposure | `realised_mean`, `declared`, or a number within ±10 | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | equal-weight at cash | an absolute exposure below 0.05 | `evaluation.equal_weight.cash_below` | [OURS] |
+| net-leg correction | Šidák over the family's distinct variants (`trials.n`), not N_eff | `evaluate.net_leg` | the spec's correction rule |
+| net-leg exposure | the mean target net exposure (`target_mean`), or the realised one | `evaluation.net_leg.match` | [OURS] |
 | net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | [OURS] |
 | reference exposure | 0 for `excess_return`, 1 for `active_return`; none for `alpha` and `signal_link` | `evaluate.REFERENCE_EXPOSURE` | spec |
 | net leg identical to its baseline | a judged series without variance: t 0, p 1, disclosed `net_leg_identical_to_baseline`, not degraded | `evaluate.judged_inference` | [OURS] |

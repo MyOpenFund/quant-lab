@@ -788,9 +788,10 @@ def test_declared_zero_is_cash_without_a_sheet(monkeypatch, world, cat):
     calls = []
     orig = evaluate_mod.run_backtest
     monkeypatch.setattr(evaluate_mod, "run_backtest", lambda *a, **k: calls.append(1) or orig(*a, **k))
-    e = evaluate(sh, cat, real)
-    b = _baseline(e, "equal_weight")
-    assert e.exposure["source"] == "declared"
+    b = run_baseline(
+        sh, cat, real, "equal_weight"
+    )  # the baseline alone: the net leg books its own matched book
+    assert evaluate_mod.exposure_of(sh, real)["source"] == "declared"
     assert calls == [] and b.sheet_hash is None and not b.reused_prepared and b.registered is None
     assert b.exposure == 0.0 and b.note == "held at cash: net exposure 0 below cash_below 0.05"
     eq, _ = evaluate_mod.metrics_cut(real)

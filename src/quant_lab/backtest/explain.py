@@ -724,7 +724,8 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         + nl("against")
         + f" when its net exposure is more than {fmt_number(ev.net_leg.exposure_threshold)} from the reference"
         + nl("exposure_threshold")
-        + "."
+        + f", the matched book held at the {'mean target' if ev.net_leg.match == 'target_mean' else 'realised'} net"
+        " exposure" + nl("match") + "."
     )
     se_whole, se = _block_default(d, ev, "search")
     out.append(

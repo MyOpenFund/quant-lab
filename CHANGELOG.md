@@ -335,8 +335,14 @@ written against the development tree:
   offsets than `max_offsets` are thinned evenly, both ends kept (`time_shift_offsets_thinned`), so a long daily run's
   p has another denominator; a parameter off its default is disclosed (`time_shift_parameters_changed`).
   `time_shift_plan(sheet)` gives the reach before a run (`ShiftPlan`). `shift_offsets` returns a list.
-- `evaluation.equal_weight.realised` (`equity_weighted` by default, `mean_of_ratios`) changes every sheet hash once
-  more (a defaulted field); it enters the variant hash (it moves the net leg's matched book).
+- `evaluation.equal_weight.realised` (`equity_weighted` by default, `mean_of_ratios`) and
+  `evaluation.net_leg.match` (`target_mean` by default, `realised`) change every sheet hash once more (defaulted
+  fields); both enter the variant hash.
+- **The net leg of long-biased books**: beyond `evaluation.net_leg.exposure_threshold` from the reference
+  exposure, the decision's analytic leg judges the book against the equal-weight book at its exposure (or the
+  scaled benchmark, or the registered alpha), corrected by Šidák over the family's variants
+  (`decision.analytic_leg`, `Evaluation.net_leg`); a long-only or levered book's `decision.analytic_p_corrected`
+  and the registered quantity's minimum detectable effect change.
 - The equal-weight baseline is held at the strategy's realised net exposure by default
   (`evaluation.equal_weight.exposure`: `realised_mean`, `declared` or a number), short only below 0 and at cash
   below `cash_below` (no sheet built, `sheet_hash` null); it was long only at the sheet's gross, and
