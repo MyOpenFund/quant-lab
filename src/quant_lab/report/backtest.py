@@ -438,13 +438,13 @@ class _Sections:
             ("confidence", "confidence"),
             ("null_text", "null test"),
             ("mde_text", "smallest detectable effect"),
-            ("n_variants", "variants tried"),
+            ("n_variants", None),
             ("costs_text", "costs"),
-            ("lookahead", "look-ahead"),
+            ("lookahead", None),
         ):
             v = p.get(key)
             if isinstance(v, str):
-                items.append(f"{label}: {v}")
+                items.append(v if label is None else f"{label}: {v}")
         if items:
             self.add(Bullets(items))
         dont = [x for x in _list(p.get("what_it_does_not_show")) if isinstance(x, str)]
@@ -850,7 +850,7 @@ def html_escape(x: str) -> str:
 def svg_chart(c: _Curves, width: int = 720, height: int = 320) -> str:
     """One inline SVG: the net, gross and cash curves on one linear axis, a direct label at each line's end, the
     yearly ticks and, when the run went bankrupt, a dashed rule at that session. No script, no external asset."""
-    left, right, top, bottom = 56, 70, 12, 28
+    left, right, top, bottom = 56, 120, 12, 28
     w, h = width - left - right, height - top - bottom
     series = [(k, label, getattr(c, k)) for k, label, _, _ in SERIES if getattr(c, k) is not None]
     finite = np.concatenate([v[np.isfinite(v)] for _, _, v in series]) if series else np.zeros(1)
