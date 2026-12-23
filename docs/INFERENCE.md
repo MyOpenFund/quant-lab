@@ -398,7 +398,15 @@ below 0.05. The corrected leg is 1 − DSR for `excess_return` and `alpha` with 
 above 0.95), and the Šidák p with N_eff otherwise (below). The null leg is the main null's p (relabelling or
 time shift); a model that reads text adds the random-text leg, and the rule takes the larger of the two p values,
 so both must pass (`combined_null_p` [OURS]: the specification names one null p). A leg with fewer than 20
-usable draws cannot give p < 0.05 (1/(1 + 19) = 0.05). Every run of this version is exploratory: the result's
+usable draws cannot give p < 0.05 (1/(1 + 19) = 0.05). Every null leg compares the HAR t on gross returns for a
+strategy-return quantity, the net p beside it (costs are the analytic leg's, on net returns). For a long-biased
+book (its net exposure more than `evaluation.net_leg.exposure_threshold` from the quantity's reference: 0 for the
+excess return, 1 for the active return) the analytic leg is the **net leg**: the EWC t of the book's return over
+the exposure-matched reference (the equal-weight book at its exposure, the scaled benchmark, or the registered
+alpha), corrected by Šidák with the family's full variant count n, not N_eff (`net_leg_sidak_full_n` [OURS]: ρ̄ is
+measured on the raw registered series, which share the market beta, so N_eff would undercount the selection edges'
+independence the other way). A bankruptcy, a reference bankrupt first or a matched book beyond its bound degrades
+the decision (`degraded_reasons`). Every run of this version is exploratory: the result's
 `decision` block carries each component with `verdict: null` ("exploratory: no confirmatory gate yet"); no yes or no.
 
 ## Search and multiplicity

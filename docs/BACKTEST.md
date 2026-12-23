@@ -1186,8 +1186,9 @@ The order is fixed:
    market-neutral book), `against: cash` (`plain` for the active return), `judged` none, `analytic_leg:
    "registered"`; `alpha` and `signal_link` are `not_applicable`. The matched book is an internal run through the
    real run's `PreparedRun` (the displayed baseline's when held at the same exposure). The result carries the
-   `exposure` and `net_leg` blocks, and the plain box's confidence line reads "net leg vs <reference> at <ν>x: t
-   <t>, Sidak p <p> over <n> trials" when the net leg judges.
+   `exposure` and `net_leg` blocks, and the plain box's confidence line reads "judged against an equal-weight book at
+   <ν>x exposure: t <t>, Šidák p <p> over <n> trials" (or the scaled benchmark, or the alpha) when the net leg
+   judges ([the result](#the-result-and-the-run-directory)).
 6. **Comparisons side by side** (`evaluate.comparisons`, `Evaluation.comparisons`, in the order of
    `evaluate.COMPARISONS`): `cash` (the net excess return), `equal_weight` (the return over the net leg's matched
    equal-weight book at its exposure; the `cash` figures with a `note` when that book is held at cash),
