@@ -427,9 +427,23 @@ written against the development tree:
   wrote `time: "16:00"` or `cutoff_local: "16:00"` is now a non-default leaf, another variant than the default.
 - **Decision instants move**: an XNYS sheet at the defaults keeps its decisions except on early-close days
   (16:00 becomes 13:00 local); a sheet off XNYS at the defaults decides at its exchange's close, so a weekly or
-  monthly sheet on XLON sees the decision day's close (it saw the previous one). Write `time: "16:00"` and
-  `cutoff_local: "16:00"` to keep the earlier instants. `AvailabilityRule()` defaults to `cutoff_local="close"`
-  (the same answers on XNYS); `PanelDesign`'s default rule keeps a 16:00 cutoff.
+  monthly sheet on XLON sees the decision day's close when that close is known at the close (plus the margin);
+  it saw the previous one. Write `time: "16:00"` and `cutoff_local: "16:00"` to keep the earlier instants.
+  `AvailabilityRule()` defaults to `cutoff_local="close"` (the same answers on XNYS); `PanelDesign`'s default
+  rule keeps a 16:00 cutoff.
+- **Now `[decision_after_as_of]`**: a `24/7` sheet whose `as_of` is 23:59:59 of `period.end` (its last decision
+  is at 00:00 the next day), and an XNYS sheet whose `as_of` is the last close plus a margin shorter than
+  `close_margin`. Move `as_of` later.
+- **Explicit earlier times off XNYS**: a sheet off XNYS that wrote only an earlier `time` (say 16:00 on XLON)
+  and left `cutoff_local` at its default now fills at the same session's close (the cutoff is the close, not
+  16:00); before it filled at the next session's.
+- **Studies keep 16:00**: a study's `availability.cutoff_local` still defaults to "16:00", so off XNYS a
+  study's effect can include the move from a session to the next one, which a default backtest (deciding at the
+  close) does not earn; `schedule.time: "16:00"` and `cutoff_local: "16:00"` restore the alignment.
+- **Model authors**: sheet hashes read the params as the model validates them, so adding a defaulted parameter
+  to a model without a version bump moves the sheet hash of every sheet naming that model and version; bump
+  the version. A sheet whose model is not installed hashes its params as written (`sheet_hash_status` says
+  the hash is provisional); a check against a recorded hash refuses it (`[model_not_installed]`).
 
 ## 0.1.0 (unreleased)
 

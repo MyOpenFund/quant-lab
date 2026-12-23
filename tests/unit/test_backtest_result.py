@@ -896,3 +896,21 @@ def test_the_plain_box_names_data_reasons_in_words():
     )
     assert _cannot_answer(["bankrupt"], stated={"bankrupt"}) == "; the run cannot answer"
     assert _cannot_answer([], stated=set()) == ""
+
+
+def test_a_run_dir_whose_model_is_not_installed_is_not_called_a_mismatch(tmp_path, monkeypatch):
+    from quant_lab.backtest.models import base
+
+    w = flat_world()
+    run_backtest(constant_sheet(w), w.catalog(), options=RunOptions(out_dir=tmp_path / "a"))
+    monkeypatch.setattr(
+        base, "params_dump", lambda name, version, params: None
+    )  # the model not installed here
+    c = check_journal(tmp_path / "a")
+    assert not c.checks["sheet_bound"].ok
+    assert (
+        c.checks["sheet_bound"].detail
+        == "model 'constant' version '1' not installed: cannot verify the sheet hash"
+    )
+    with pytest.raises(QuantLabError, match=r"^\[model_not_installed\]"):
+        check_journal(tmp_path / "a", sheet_path=tmp_path / "a" / "sheet.yaml", with_data=True)

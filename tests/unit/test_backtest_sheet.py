@@ -915,9 +915,10 @@ def test_required_param_model():  # measure_score has required params: its defau
 def test_bad_params_refused_before_hashing():
     for params in ({"lookback": 0}, {"lookback": 5, "skip": 5}, {"nope": 1}):
         s = parse_sheet(with_model("momentum", params))
-        for f in (sheet_hash, variant_hash, booking_hash):
+        for f in (sheet_hash, variant_hash):
             with pytest.raises(QuantLabError, match=r"^\[bad_model_params\]"):
                 f(s)
+        assert booking_hash(s) == booking_hash(parse_sheet(sheet_dict()))  # the booking blocks hold no model
 
 
 def test_unknown_model_or_version_hashes_params_as_written():
@@ -938,3 +939,64 @@ def test_variant_revision_two():
     from quant_lab.backtest.sheet import VARIANT_REVISION
 
     assert VARIANT_REVISION == 2
+
+
+def _plugin(tmp_path, monkeypatch, name: str, version: str, default: int = 3):
+    mod = f"pl_{name}_{version.replace('.', '_')}"
+    (tmp_path / f"{mod}.py").write_text(
+        "from pydantic import BaseModel\n"
+        "from quant_lab.backtest.models import ModelInfo\n"
+        f"class P(BaseModel):\n    k: int = {default}\n"
+        "class M:\n"
+        f"    info = ModelInfo(name={name!r}, version={version!r}, params=P, lookback=0, horizon=0,"
+        " inputs=('prices',))\n"
+        "    def __init__(self, params):\n        self.params = params\n"
+    )
+    dist = tmp_path / f"{mod}-{version}.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {mod}\nVersion: {version}\n")
+    (dist / "entry_points.txt").write_text(f"[quant_lab.models]\n{name} = {mod}:M\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+
+def test_a_plugin_version_of_a_registered_name_is_dumped(tmp_path, monkeypatch):
+    from quant_lab.backtest.models.base import params_dump
+
+    _plugin(tmp_path, monkeypatch, "momentum", "7")
+    assert params_dump("momentum", "7", {}) == {"k": 3}
+    assert params_dump("momentum", "1", {}) == {"lookback": 252, "skip": 21}
+
+
+def test_hash_status_names_a_model_not_installed_and_refused_params():
+    from quant_lab.backtest.sheet import sheet_hash_status
+
+    h, note = sheet_hash_status(parse_sheet(with_model("momentum", {})))
+    assert h == sheet_hash(parse_sheet(with_model("momentum", {}))) and note is None
+    h, note = sheet_hash_status(parse_sheet(with_model("nope", {"x": 1})))
+    assert h is not None and note == "hash provisional: model 'nope' version '1' not installed"
+    h, note = sheet_hash_status(parse_sheet(with_model("momentum", {"lookback": 0})))
+    assert h is None and note.startswith("[bad_model_params]")
+
+
+def test_verified_sheet_hash_refuses_a_model_not_installed():
+    from quant_lab.backtest.sheet import verified_sheet_hash
+
+    s = parse_sheet(with_model("momentum", {}))
+    assert verified_sheet_hash(s) == sheet_hash(s)
+    with pytest.raises(
+        QuantLabError,
+        match=r"^\[model_not_installed\] model 'nope' version '1' not installed: "
+        "cannot verify the sheet hash",
+    ):
+        verified_sheet_hash(parse_sheet(with_model("nope", {})))
+
+
+@pytest.mark.parametrize("bad", ["99:99", "16h00", 960, "Close", "4pm"])
+@pytest.mark.parametrize("where", ["schedule", "availability"])
+def test_a_mistyped_time_is_one_problem(bad, where):
+    d = (with_schedule(time=bad) if where == "schedule"
+         else sheet_dict(execution={"availability": {"cutoff_local": bad}}))  # fmt: skip
+    e = raises_sheet(d)
+    path = "schedule.time" if where == "schedule" else "execution.availability.cutoff_local"
+    assert [(p.path, p.code) for p in e.problems] == [(path, "time_or_close")]
+    assert "use close or a quoted HH:MM" in e.problems[0].message and "quote" in e.problems[0].fix

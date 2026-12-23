@@ -224,7 +224,7 @@
             "schedule.time": "15:00",
             "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close"
+          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close, except on the 2 sessions of the period that close at or before then (the first 2020-11-27), which fill at the next session's close"
         }
       ],
       "default": {

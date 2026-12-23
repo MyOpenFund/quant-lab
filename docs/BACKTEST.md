@@ -36,8 +36,12 @@ or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in 
 `description` and the sources' `config` (a host path never identifies a sheet; the data fingerprint
 identifies the data); `signal.model.params` enters as the model validates them (`models.base.params_dump`:
 defaults filled, values coerced, so `{}`, `{lookback: 252, skip: 21}` and `{lookback: 252.0}` are one sheet;
-a plugin is imported only for a model the registry lacks; an unknown model or version keeps its params as
-written; refused params raise `[bad_model_params]` before any hash). It covers `hypothesis` and `evaluation`, and binds the run directory, the journal, the
+a plugin is imported only for a model and version the registry lacks; an unknown model or version keeps its
+params as written and the hash is provisional (`sheet_hash_status`, `backtest explain`'s `sheet_hash_note`);
+refused params raise `[bad_model_params]` before the sheet and variant hashes; `booking_hash` holds no model).
+A check against a recorded hash (`check_journal`, the ledger, the dry run, the null and evaluation entry points)
+uses `verified_sheet_hash`, refused `[model_not_installed]` where the model is not installed rather than a
+false mismatch. It covers `hypothesis` and `evaluation`, and binds the run directory, the journal, the
 null checkpoints and the result; a new defaulted field changes every sheet hash once. `variant_hash` is what
 makes the search ledger count another trial: the sha256 of `{"revision": VARIANT_REVISION, "fields": ...}`
 over the canonical sheet's leaves that differ from their own field's default, at every depth (inside a
@@ -52,6 +56,8 @@ beside it, not the test: 20 and then 200 null draws of one sheet are one variant
 stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
 `lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
 `min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path).
+Equivalent cutoffs are not normalised: on XNYS `close`, `"16:00"`, `"17:00"` and `"23:59"` give the same
+fills but are four sheet and variant hashes (conservative: the written choice is the identity).
 `signal.model.params` is one leaf, compared with the model's own default dump (`{}` for a model with required
 params or an unknown one). Hashing only non-default leaves keeps a variant hash when a later version adds a
 defaulted field anywhere in the sheet; `VARIANT_REVISION` (2) is bumped only when a default's meaning changes
@@ -102,7 +108,9 @@ baseline is never declared (the evaluation adds it).
 model that reads no text: neither documents nor vectors, `nulls.RANDOM_TEXT_INPUTS`, as the evaluation decides), `delisting_return_favourable` (a long return above 0 or a short return below 0),
 `static_never_leaves` and `members_never_leave` (with the catalog, over a period longer than
 `UNIVERSE_TURNOVER_MIN_YEARS` years: no static entity's last print is stale against the latest one, by the
-sheet's stale rule, or no members row is 0 or below), and `catalog_not_checked` (the sheet has errors, no
+sheet's stale rule, or no members row is 0 or below), `decisions_without_own_close` (with the catalog, at
+`time: close`: at least `OWN_CLOSE_UNSEEN_MIN` decisions whose session's prices are known after them, with the
+count and the median delay; set `close_margin`), and `catalog_not_checked` (the sheet has errors, no
 catalog or base directory was given, or the sources cannot be built or read; the message names the error
 code, never a path). With `confirmatory`, sources that cannot be built or read are a `catalog_not_checked`
 error instead (a confirmatory run needs its data checked); without a catalog or a base directory it stays a
@@ -1860,6 +1868,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |
 | decision time and price cutoff | `close`: each session's close (early closes included); a local `HH:MM` when written | `ScheduleSpec.time`, `AvailabilityBlock.cutoff_local` | [OURS]: a decision sees its own session's close on every calendar |
 | close margin | 0 minutes after the close (at most 720) | `ScheduleSpec.close_margin` | [OURS]: a close published late is carried, not waited for |
+| decisions without their own close | warned (`decisions_without_own_close`, at `schedule.close_margin`) when at least 1 decision at the close has its session's prices known after it (median `known_at` over the sheet's classes) | `validate.OWN_CLOSE_UNSEEN_MIN` | [OURS] |
 | unfilled order whose session closed | `carry_closed` (kept pending); `cancel` cancels it as unfilled | `ExecutionSpec.unfilled` | [OURS] |
 | prices stop | a share of at least 0.9 of a class's live names stale on one close refuses the run; none: off | `DelistingSpec.prices_stop_share` | [OURS] |
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (above `stale_sessions`) | `DelistingSpec.reuse_after_sessions` | [OURS]: about 12 weeks on a weekday calendar |

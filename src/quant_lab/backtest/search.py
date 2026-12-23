@@ -1051,7 +1051,7 @@ def effective_trials(
     run only when it has no uncut one); a variant without a completion counts as independent. Comparable
     ``signal_link`` variants whose series files are read, hash-checked and identical (``statistic_key``), put to
     the same test (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the ledger holding the series files."""
-    from quant_lab.backtest.sheet import sheet_hash
+    from quant_lab.backtest.sheet import verified_sheet_hash
 
     root = resolve_ledger(path)
     prefix = ledger_prefix(entries, current_run_id)
@@ -1064,7 +1064,7 @@ def effective_trials(
     cur_start = starts.get(current_run_id)
     if cur_start is None:
         raise QuantLabError("ledger_unknown_run", f"no start entry for run {current_run_id!r} in the ledger")
-    if cur_start.sheet_hash != sheet_hash(sheet):
+    if cur_start.sheet_hash != verified_sheet_hash(sheet):
         raise QuantLabError(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )

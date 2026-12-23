@@ -30,7 +30,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, Literal
@@ -359,8 +359,10 @@ def _stream(
     """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order.
     Consecutive marks known at one instant form a ``MarkBatch`` (a new batch starts when an entity repeats)."""
     events = tracker.advance(root.at(hi), lo, until=end)
-    begin = max(lo.date(), start) if lo is not None else start
-    stop = min(hi.date(), end)  # closes only inside the period (and the calendar)
+    # session dates one day either side of the UTC dates: a close can fall on the previous UTC date (XNZE half
+    # days at 12:45 NZDT) or the next (24/7 at 00:00); the instant filter below picks the closes in (lo, hi]
+    begin = max(lo.date() - timedelta(days=1), start) if lo is not None else start
+    stop = min(hi.date() + timedelta(days=1), end)  # closes only inside the period (and the calendar)
     first = cal.sessions_in_range(begin, stop) if begin <= stop else []
     closes = []
     for s in first:

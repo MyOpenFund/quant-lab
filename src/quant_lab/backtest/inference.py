@@ -68,7 +68,7 @@ from quant_lab.backtest.sheet import (
     StrategySheet,
     UniverseSpec,
     _Empty,
-    sheet_hash,
+    verified_sheet_hash,
 )
 from quant_lab.data.snapshot import catalog_fingerprint
 from quant_lab.errors import QuantLabError
@@ -250,7 +250,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
     serves: a run of another sheet, or a partial run, is ``[bad_option]``; on other data ``[data_mismatch]``."""
     b = _benchmark_ref(sheet)
     if real is not None:
-        if real.sheet_hash != sheet_hash(sheet):
+        if real.sheet_hash != verified_sheet_hash(sheet):
             raise QuantLabError("bad_option", "the real run given is a run of another sheet")
         if real.prepared is None or not real.prepared.complete or real.root_as_of != sheet.period.as_of:
             raise QuantLabError(

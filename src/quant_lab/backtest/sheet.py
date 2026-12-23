@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date
@@ -38,6 +39,7 @@ from pydantic import (
     StringConstraints,
     Tag,
     ValidationError,
+    WithJsonSchema,
     model_validator,
 )
 from pydantic_core import PydanticCustomError
@@ -70,8 +72,10 @@ __all__ = [
     "load_sheet_raw",
     "parse_sheet",
     "sheet_hash",
+    "sheet_hash_status",
     "variant_fields",
     "variant_hash",
+    "verified_sheet_hash",
 ]
 
 STRATEGY_SCHEMA = "quant-lab/strategy/v1"
@@ -79,7 +83,24 @@ STRATEGY_SCHEMA = "quant-lab/strategy/v1"
 FAMILY_WHOLE_LEDGER = "*"
 """The ``family`` value that counts the whole search ledger (``family: null`` follows the family default)."""
 Name = Annotated[str, Field(min_length=1)]
-HHMM = Annotated[str, Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
+HHMM_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+HHMM = Annotated[str, Field(pattern=HHMM_PATTERN)]
+
+
+def _time_or_close(v: Any) -> Any:
+    if v == "close" or (isinstance(v, str) and re.fullmatch(HHMM_PATTERN, v)):
+        return v
+    raise PydanticCustomError(
+        "time_or_close", "use close or a quoted HH:MM (00:00 to 23:59), got {value!r}", {"value": v}
+    )
+
+
+TimeOrClose = Annotated[
+    str,
+    BeforeValidator(_time_or_close),
+    WithJsonSchema({"anyOf": [{"const": "close"}, {"type": "string", "pattern": HHMM_PATTERN}]}),
+]
+"""``close`` or a local ``HH:MM``: one problem for a mistyped value, whichever form was meant."""
 UTCDatetime = Annotated[AwareDatetime, AfterValidator(lambda d: d.astimezone(UTC))]
 """Aware datetimes are normalised to UTC, so the hash does not depend on the offset written."""
 
@@ -341,7 +362,7 @@ class ScheduleSpec(_Strict):
         default="next", description="Weekly only: a weekday that is not a session rolls to the next or the "
         "previous session.",
     )  # fmt: skip
-    time: HHMM | Literal["close"] = Field(
+    time: TimeOrClose = Field(
         default="close", description="The decision time: close (each session's close, early closes included, "
         "plus close_margin) or a local time of the calendar (HH:MM, quoted).",
         examples=["close", "16:00"],
@@ -466,7 +487,7 @@ class PortfolioSpec(_Strict):
 class AvailabilityBlock(_Strict):
     """When a known row becomes tradable."""
 
-    cutoff_local: HHMM | Literal["close"] = Field(
+    cutoff_local: TimeOrClose = Field(
         default="close", description="A row known at or after this instant on a session day is usable from the "
         "next session: close (the session's close) or a local time (HH:MM, quoted; the close when earlier).",
     )  # fmt: skip
@@ -954,6 +975,8 @@ _FIXES = {
     "int_from_float": "use a whole number",
     "int_type": "use a whole number",
     "string_too_short": "use a non-empty name",
+    "time_or_close": 'write close, or a time quoted as a string, e.g. "16:00" (YAML reads 16:00 unquoted as a '
+    "number)",
     "null_draws_too_few": f"use at least {NULL_DRAWS_MIN} draws (200 for a confirmatory run), or remove the key",
 }
 
@@ -1291,20 +1314,25 @@ def _params_dump(name: str, version: str, params: Mapping[str, Any]) -> dict | N
     return params_dump(name, version, params)
 
 
-def canonical_sheet(sheet: StrategySheet) -> dict:
-    """The hashed content: defaults filled, without label, description and source configs; the model's params
-    as the model validates them (``models.base.params_dump``: defaults filled, values coerced; a plugin is read
-    only for a model the registry lacks; an unknown model or version keeps its params as written; refused
-    params raise ``[bad_model_params]``)."""
+def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
     d = sheet.model_dump(mode="json", by_alias=True)
     d.pop("label", None)
     d.pop("description", None)
     d["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "config"} for k, v in d["sources"].items()}
-    m = sheet.signal.model
-    dumped = _params_dump(m.name, m.version, m.params)
-    if dumped is not None:
-        d["signal"]["model"]["params"] = dumped
+    if params:
+        m = sheet.signal.model
+        dumped = _params_dump(m.name, m.version, m.params)
+        if dumped is not None:
+            d["signal"]["model"]["params"] = dumped
     return d
+
+
+def canonical_sheet(sheet: StrategySheet) -> dict:
+    """The hashed content: defaults filled, without label, description and source configs; the model's params
+    as the model validates them (``models.base.params_dump``: defaults filled, values coerced; a plugin is read
+    only for a model and version the registry lacks; an unknown model or version keeps its params as written,
+    and the hash is provisional (``sheet_hash_status``); refused params raise ``[bad_model_params]``)."""
+    return _canonical(sheet)
 
 
 def _default_params(sheet: StrategySheet) -> dict:
@@ -1327,13 +1355,44 @@ def sheet_hash(sheet: StrategySheet) -> str:
     return _sha(canonical_sheet(sheet))
 
 
+def _not_installed(sheet: StrategySheet) -> str | None:
+    """The reason the sheet's model params cannot be validated here (the model and version are not installed),
+    else None; refused params raise."""
+    m = sheet.signal.model
+    if _params_dump(m.name, m.version, m.params) is None:
+        return f"model {m.name!r} version {m.version!r} not installed"
+    return None
+
+
+def sheet_hash_status(sheet: StrategySheet) -> tuple[str | None, str | None]:
+    """``(sheet_hash, None)``; ``(sheet_hash, "hash provisional: model ... not installed")`` when the model is not
+    installed here (its params are hashed as written, so the hash may differ where it is installed); ``(None,
+    "[bad_model_params] ...")`` (or another model error) when the params or the plugin are refused."""
+    try:
+        missing = _not_installed(sheet)
+        h = sheet_hash(sheet)
+    except QuantLabError as e:
+        return None, str(e)
+    return h, None if missing is None else f"hash provisional: {missing}"
+
+
+def verified_sheet_hash(sheet: StrategySheet) -> str:
+    """``sheet_hash`` for a comparison with a recorded hash: refused (``[model_not_installed]``) when the model is
+    not installed here, since its params would be hashed as written and a match could not be told from a
+    mismatch."""
+    missing = _not_installed(sheet)
+    if missing is not None:
+        raise QuantLabError("model_not_installed", f"{missing}: cannot verify the sheet hash")
+    return sheet_hash(sheet)
+
+
 BOOKING_BLOCKS = ("period", "sources", "instruments", "cash", "universe", "schedule", "execution")
 
 
 def booking_hash(sheet: StrategySheet) -> str:
     """The hash of the blocks that decide the booked event stream (a prepared run is reusable across
     variants that share it)."""
-    c = canonical_sheet(sheet)
+    c = _canonical(sheet, params=False)  # the booking blocks hold no model
     return _sha({k: c[k] for k in BOOKING_BLOCKS})
 
 

@@ -733,12 +733,18 @@ def calendar_sheet(w: World, cal: str, **schedule):
     return constant_sheet(w, schedule={"calendar": cal, **schedule})
 
 
-@pytest.mark.parametrize("cal", ["XNYS", "XLON", "XPAR", "XETR", "XAMS", "XSWX", "BVMF", "XTKS", "24/7"])
+CALENDARS = ["XNYS", "XLON", "XPAR", "XETR", "XAMS", "XSWX", "BVMF", "XTKS", "XHKG", "XASX", "XSHG", "XKRX",
+             "XNZE", "24/7"]  # fmt: skip
+
+
+@pytest.mark.parametrize("cal", CALENDARS)
 def test_defaults_fill_daily_on_every_calendar(
     cal,
 ):  # at 16:00 the orders off XNYS never reached their session
     w = world_on(cal)
     res = run_backtest(calendar_sheet(w, cal, daily=True), w.catalog(), options=RunOptions(ledger=False))
+    sessions = TradingCalendar(cal).sessions_in_range(date(2019, 1, 2), date(2019, 12, 31))
+    assert list(res.equity["session"]) == sessions  # one equity row per session, half-days included
     placed = sum(dl["orders"] for dl in res.decision_lines)
     trades = sum(len(i.trades) for i in res.intervals)
     unfilled = sum(1 for i in res.intervals for c in i.cancelled if c[1] == "unfilled")
@@ -761,3 +767,58 @@ def test_weekly_xlon_now_sees_the_decision_days_close():
     assert all(
         dl["mark_known_at"].date() < date.fromisoformat(dl["session"]) for dl in old.decision_lines[1:]
     )
+
+
+def test_xnze_half_days_close_the_previous_utc_day():  # 12:45 NZDT on 24 and 31 December is 23:45 UTC the day before
+    cal = TradingCalendar("XNZE")
+    for d in (date(2019, 12, 24), date(2019, 12, 31)):
+        assert cal.close_utc(d).date() == d - timedelta(days=1)
+    w = world_on("XNZE", start=date(2019, 12, 2), end=date(2019, 12, 31))
+    res = run_backtest(calendar_sheet(w, "XNZE", daily=True), w.catalog(), options=RunOptions(ledger=False))
+    assert list(res.equity["session"]) == cal.sessions_in_range(date(2019, 12, 2), date(2019, 12, 31))
+
+
+def _stamped_world(stamp, start=date(2019, 1, 2), end=date(2019, 12, 31)) -> World:
+    """``world_on("XNYS")`` with each close known at ``stamp(session)`` instead of the close."""
+    days = CAL.sessions_in_range(start, end)
+    w = World(("A", "B"), start=days[0], end=days[-1])
+    for e, g in (("A", 1.002), ("B", 0.999)):
+        p = 100.0
+        for i, d in enumerate(days):
+            p *= g if i else 1.0
+            k = stamp(d)
+            w.price(e, d, p, known=k, observed=min(k, CAL.close_utc(d)))
+    return w
+
+
+def _unfilled_decisions(res) -> list[date]:
+    """The sessions of the decisions that cancelled an order unfilled (one per decision, whatever the names)."""
+    session = {dl["t_d"]: date.fromisoformat(dl["session"]) for dl in res.decision_lines}
+    return sorted({session[c[2]] for i in res.intervals for c in i.cancelled if c[1] == "unfilled"})
+
+
+# Closes published after the decision instant: until orders whose session closed are carried, every such order is
+# cancelled unfilled at the next decision. The carried-order change turns these counts to 0 (and the fills up).
+def test_closes_known_a_minute_late_leave_daily_orders_unfilled():
+    w = _stamped_world(lambda d: CAL.close_utc(d) + timedelta(minutes=1))
+    res = run_backtest(
+        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+    )
+    n = len(res.decision_lines)
+    # the first decision sees no price yet (no order); every later order is replaced unfilled at the next decision
+    assert n == 252 and len(_unfilled_decisions(res)) == n - 2
+    assert sum(len(i.trades) for i in res.intervals) == 0
+
+
+def test_closes_stamped_21_utc_go_unfilled_in_summer_time_and_on_early_closes():
+    from datetime import UTC, datetime, time
+
+    w = _stamped_world(lambda d: datetime.combine(d, time(21, 0), UTC))
+    res = run_backtest(
+        constant_sheet(w, schedule={"daily": True}), w.catalog(), options=RunOptions(ledger=False)
+    )
+    sessions = [date.fromisoformat(dl["session"]) for dl in res.decision_lines]
+    late = [s for s in sessions[1:] if datetime.combine(s, time(21, 0), UTC) > CAL.close_utc(s)]
+    assert date(2019, 3, 11) in late and date(2019, 11, 1) in late and date(2019, 11, 4) not in late
+    assert date(2019, 12, 24) in late and date(2019, 12, 31) not in late  # early close 13:00 New York
+    assert _unfilled_decisions(res) == late and len(late) == 168

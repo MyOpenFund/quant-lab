@@ -118,6 +118,7 @@ from quant_lab.backtest.sheet import (
     StrategySheet,
     _Empty,
     sheet_hash,
+    verified_sheet_hash,
 )
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
@@ -492,7 +493,7 @@ def _registered(sheet: StrategySheet, res: BacktestResult, bench) -> RegisteredI
 
 
 def _check_real(sheet: StrategySheet, real: BacktestResult) -> None:
-    if real.sheet_hash != sheet_hash(sheet):
+    if real.sheet_hash != verified_sheet_hash(sheet):
         raise QuantLabError("bad_option", "the real run is of another sheet: pass the sheet it ran")
     if (
         real.result_inputs.get("cut")

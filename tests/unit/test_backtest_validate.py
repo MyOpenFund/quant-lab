@@ -11,6 +11,7 @@ from backtest_world import World, sheet_dict
 from examples_util import materialise
 from quant_lab.backtest import Validation, load_sheet, parse_sheet, required_baselines, validate_sheet
 from quant_lab.backtest.validate import MIN_CONFIRMATORY_NULL_DRAWS, QUESTIONS
+from quant_lab.pit.calendar import TradingCalendar
 from text_world import TERMS
 
 
@@ -961,3 +962,68 @@ def test_fill_time_default_follows_the_calendars_close():
     assert "16:00 New York" in ny.default_consequence and ny.options[2].value["schedule.time"] == "15:00"
     tokyo = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XTKS"}))
     assert "15:00 Tokyo" in tokyo.default_consequence  # early closes on 24 or 31 December never set the close
+
+
+@pytest.mark.parametrize(
+    "model", [{"name": "no_such_model", "version": "1"}, {"name": "momentum", "version": "9"}]
+)
+def test_model_not_installed_says_the_hash_is_provisional(model):
+    v = validate_sheet(sheet_dict(signal={"model": {**model, "params": {}}}))
+    assert "hash provisional: model" in v.errors[0].message and "not installed" in v.errors[0].message
+
+
+def _stamped(stamp, start=date(2019, 11, 25), end=date(2019, 12, 31)) -> World:
+    cal = TradingCalendar("XNYS")
+    w = World(("A", "B"), start, end)
+    for d in cal.sessions_in_range(start, end):
+        for e in w.entities:
+            k = stamp(d)
+            w.price(e, d, 100.0, known=k, observed=min(k, cal.close_utc(d)))
+    return w
+
+
+def test_decisions_that_do_not_see_their_own_close_warn():
+    from datetime import UTC, datetime, time
+
+    from quant_lab.backtest.validate import OWN_CLOSE_UNSEEN_MIN
+
+    # fixed 21:00 UTC stamps: on time at the 16:00 EST close, 8 hours late on the 13:00 early closes
+    w = _stamped(lambda d: datetime.combine(d, time(21, 0), UTC))
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    p = at(v.warnings, "decisions_without_own_close")[0]
+    assert OWN_CLOSE_UNSEEN_MIN == 1 and p.path == "schedule.close_margin"
+    assert p.message.startswith("2 of 25 decisions do not see their own session's close (known a median of 180 "
+                                "minutes later)") and "close_margin" in p.fix  # fmt: skip
+    on_time = _stamped(lambda d: TradingCalendar("XNYS").close_utc(d))
+    v = validate_sheet(world_sheet(on_time, schedule={"daily": True}), catalog=on_time.catalog())
+    assert "decisions_without_own_close" not in codes(v.warnings)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": "16:00"}), catalog=w.catalog())
+    assert "decisions_without_own_close" not in codes(v.warnings)  # an explicit time decides before the close
+
+
+def test_fill_time_on_24_7_is_the_end_of_the_session_day():
+    q = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "24/7"}))
+    assert "the end of the session day (00:00 UTC)" in q.default_consequence
+
+
+def test_fill_time_earlier_option_says_when_it_misses_the_close():
+    # XNYS 2020 has two 13:00 early closes (27 November, 24 December): 15:00 is after them
+    q = _fill_time(sheet_dict(schedule={"weekly": "tue"}))
+    c = q.options[2].consequence
+    assert "fill at that day's close" in c and "2 sessions" in c and "next session's close" in c
+    tokyo = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XTKS"}))
+    assert "next session" not in tokyo.options[2].consequence  # no early close in 2020 before 14:00
+    # BVMF closes at 17:00 or 18:00 across the year: an hour before its regular close is not always before
+    period = {"start": "2019-10-01", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"}
+    bvmf = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "BVMF"}, period=period))
+    assert bvmf.options[2].value["schedule.time"] == "17:00"  # 286 closes at 18:00, 24 at 17:00
+    assert (
+        "24 sessions" in bvmf.options[2].consequence and "next session's close" in bvmf.options[2].consequence
+    )
+
+
+def test_calendar_places():
+    from quant_lab.backtest.schedule import calendar_place
+
+    assert [calendar_place(c) for c in ("XETR", "XNYS", "XLON", "XNZE", "24/7")] == [
+        "Frankfurt", "New York", "London", "Wellington", "UTC"]  # fmt: skip

@@ -88,8 +88,15 @@ def regular_close(calendar: str, start: date, end: date) -> time:
     return max(closes.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
 
+CALENDAR_PLACES = {"XETR": "Frankfurt", "XNZE": "Wellington", "XBOM": "Mumbai", "XNSE": "Mumbai"}
+"""Exchanges whose city is not their time zone's name."""
+
+
 def calendar_place(calendar: str) -> str:
-    """The calendar's time zone as a place: ``London`` for Europe/London, ``UTC`` for UTC."""
+    """The exchange's city for its clock: ``London`` for XLON (Europe/London), ``Frankfurt`` for XETR
+    (Europe/Berlin), ``UTC`` for ``24/7``."""
+    if calendar in CALENDAR_PLACES:
+        return CALENDAR_PLACES[calendar]
     return str(TradingCalendar(calendar).tz).split("/")[-1].replace("_", " ")
 
 

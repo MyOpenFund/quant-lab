@@ -3,7 +3,14 @@
   "confirmatory": false,
   "checked_catalog": true,
   "errors": [],
-  "warnings": [],
+  "warnings": [
+    {
+      "path": "schedule.close_margin",
+      "code": "decisions_without_own_close",
+      "message": "105 of 105 decisions do not see their own session's close (known a median of 60 minutes later): they decide on the previous close",
+      "fix": "set schedule.close_margin to about 60 minutes (at most 720) to see it, or leave it if deciding on the previous close is intended"
+    }
+  ],
   "questions": [
     {
       "id": "costs",
@@ -109,7 +116,7 @@
             "schedule.time": "15:00",
             "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close"
+          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close, except on the 5 sessions of the period that close at or before then (the first 2023-07-03), which fill at the next session's close"
         }
       ],
       "default": {

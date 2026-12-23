@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 
 from pydantic import BaseModel
@@ -433,6 +433,8 @@ def _close_words(s: StrategySheet) -> str:
         place = calendar_place(s.schedule.calendar)
     except QuantLabError:
         return ""
+    if close == time(0, 0):  # a close at midnight ends the session day (24/7)
+        return f" (the end of the session day, 00:00 {place})"
     return f" ({close.strftime('%H:%M')} {place} on a regular day)"
 
 

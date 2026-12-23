@@ -212,13 +212,12 @@ def _validated_params(name: str, cls: type, params: Mapping[str, Any] | None) ->
 def params_dump(name: str, version: str, params: Mapping[str, Any] | None) -> dict | None:
     """``params`` as the model validates them (defaults filled, values coerced), as JSON: what the sheet hash
     reads, so a default written or left out, or ``252.0`` for ``252``, is one sheet. The registry first; the
-    ``quant_lab.models`` entry points only when the registry has no model ``name`` (so a sheet naming a
-    registered model never imports a plugin). ``None`` for an unknown name or version (the params are then
+    ``quant_lab.models`` entry points only when the registry has no model ``name`` at ``version`` (so a sheet
+    naming a registered model and version never imports a plugin). ``None`` for an unknown name or version (the params are then
     hashed as written); refused params raise ``[bad_model_params]``."""
-    versions = _REGISTRY.get(name)
-    if not versions:
-        versions = _plugins(name).get(name, {})
-    cls = versions.get(str(version))
+    cls = _REGISTRY.get(name, {}).get(str(version))
+    if cls is None:
+        cls = _plugins(name).get(name, {}).get(str(version))
     if cls is None:
         return None
     return _validated_params(name, cls, params).model_dump(mode="json")
