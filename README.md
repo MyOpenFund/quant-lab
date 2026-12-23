@@ -112,9 +112,9 @@ reruns it on data cut at sampled decisions (the look-ahead test) and writes `run
 runs/backtest/price-momentum --with-data --sheet strategy.yaml` re-derives every growth and fill from the data.
 `quant-lab backtest show runs/backtest/price-momentum` reads the result later, with the corrected p on the
 variants recorded since, and `quant-lab backtest report runs/backtest/price-momentum` writes a readable report
-(Markdown and HTML). On its planted drift the example finds the effect: net Sharpe about 1.0, a break-even cost
-of about 42 bp a trade, null p and corrected p below 0.01; `strategy_costly.yaml`, the same sheet at 55 bp,
-keeps it before costs and loses it after them.
+(Markdown and HTML). On its planted drift the example finds the effect before and after costs (the figures
+are in [docs/BACKTEST.md](docs/BACKTEST.md#examples)); `strategy_costly.yaml`, the same sheet at a cost above
+its break-even, keeps it before costs and loses it after them.
 `examples/text_novelty` holds a weekly text sheet on the panel example's filings (`strategy.yaml`, scored
 by term novelty, and `strategy_embedding.yaml`, its twin on a synthetic encoder whose training cutoff falls
 inside the period), with late and amended filings and a cash rate.
