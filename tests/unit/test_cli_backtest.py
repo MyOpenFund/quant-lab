@@ -1302,3 +1302,16 @@ def test_validate_with_errors_lists_them_in_the_stderr_object(price_example):
     _, _, stderr = cli(["backtest", "validate", bad])
     body = assert_clean_json(stderr.split("\n", 1)[1], price_example)
     assert body["problems"] and "unknown_model" in {p["code"] for p in body["problems"]}
+
+
+def test_cli_run_summary_conclusion(ran):
+    from quant_lab.backtest import CONCLUSION_STATUSES
+
+    _code, stdout, _stderr, out = ran
+    body = json.loads(stdout)
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    c = body["conclusion"]
+    assert set(c) == {"label", "status", "gain", "text"}
+    assert c["status"] in CONCLUSION_STATUSES and c["label"] == "exploratory"
+    assert c["gain"] == result["plain"]["gain_text"] and c["text"] == result["plain"]["conclusion_text"]
+    assert c["status"] == result["conclusion"]["status"]
