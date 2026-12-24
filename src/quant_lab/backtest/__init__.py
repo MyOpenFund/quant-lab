@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
-from quant_lab.backtest.conclusion import CONCLUSION_STATUSES, YEARS_NEEDED_CAP, conclude
+from quant_lab.backtest.conclusion import CONCLUSION_STATUSES, YEARS_NEEDED_CAP, conclude, conclusion_of
 from quant_lab.backtest.dryrun import (
     DEFAULT_CRITERIA,
     DRYRUN_SCHEMA,
@@ -273,6 +273,7 @@ __all__ = [
     "check_model",
     "combined_null_p",
     "conclude",
+    "conclusion_of",
     "dry_run_sheet",
     "dry_run_verdict",
     "effective_family",

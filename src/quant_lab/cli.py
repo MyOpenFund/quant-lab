@@ -47,8 +47,9 @@ Subcommands (``quant-lab <command> --help`` for the options):
   ``schema`` prints every one;
 - ``backtest run|status|show|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy
   backtests" in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
-  later (``read_result``: the plain line prefixed "Šidák p on today's count X (on the count then Y; at the run: recorded
-  Z by <route>)", the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+  later (``read_result``: the plain line prefixed with the conclusion at the run and today, then "Šidák p on today's
+  count X (on the count then Y; at the run: recorded Z by <route>)", the conclusion at the run and on today's count,
+  the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)

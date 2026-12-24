@@ -930,6 +930,11 @@ def ledger_game(tmp_path):
     return LedgerGame(tmp_path)
 
 
+def _sidak(r) -> str:
+    """The plain line after its conclusion sentence: the Šidák p on today's count and the run's confidence line."""
+    return r.plain.split(". ", 1)[1]
+
+
 def test_new_results_carry_their_ledger_run(ledger_game):
     r = ledger_game.first
     assert r.result.ledger == {"run_id": r.ledger["run_id"], "prefix_hash": r.ledger["prefix_hash"]}
@@ -946,7 +951,7 @@ def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants record
     assert s.corrected_p_now == sidak(first.registered.p_one_sided, s.n_eff_now)
     assert s.corrected_p_now > s.corrected_p_then
     assert "runs_recorded_after" in {n.code for n in r.notices}
-    assert r.plain.startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
+    assert _sidak(r).startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
                               f"{s.corrected_p_then:.4g}; at the run: recorded {s.corrected_p_then:.4g} by Šidák); "
                               "at the run: ")  # fmt: skip
     assert s.corrected_p_recorded == s.corrected_p_then and s.correction_recorded == "sidak"
@@ -1024,7 +1029,9 @@ def test_truncated_ledger_is_ledger_changed(ledger_game):
     lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
     f.write_text("".join(lines[:-3]), encoding="utf-8")
     r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
-    assert r.since.status == "ledger_changed" and r.plain.startswith("Šidák p not available (ledger changed)")
+    assert r.since.status == "ledger_changed" and _sidak(r).startswith(
+        "Šidák p not available (ledger changed)"
+    )
 
 
 def test_ledger_off_is_not_checked(ledger_game):
@@ -1080,7 +1087,7 @@ def test_7beb545_run_directory(tmp_path):
     assert (
         s.corrected_p_recorded == r.result.decision["analytic_p_corrected"] and s.correction_recorded == "dsr"
     )
-    assert r.plain.startswith(f"Šidák p {s.corrected_p_now:.4g}, unchanged since the run (at the run: recorded "
+    assert _sidak(r).startswith(f"Šidák p {s.corrected_p_now:.4g}, unchanged since the run (at the run: recorded "
                               f"{s.corrected_p_recorded:.4g} by the deflated Sharpe ratio")  # fmt: skip
     assert json.loads(json.dumps(r.to_dict()))["since"]["status"] == "current"
 
@@ -1159,7 +1166,7 @@ def test_a_renamed_variant_headlines_the_whole_ledger(ledger_game):
     record_noise(book, game_sheet(ledger_game.w, 0, family="renamed"), noise(0))  # the first variant, renamed
     r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
     assert r.since.renamed == {"family": "renamed", "variants": 1, "by": "variant"}
-    assert r.plain.startswith(f"Šidák p on the whole ledger's count {r.since.ledger_wide_corrected_p_now:.4g} "
+    assert _sidak(r).startswith(f"Šidák p on the whole ledger's count {r.since.ledger_wide_corrected_p_now:.4g} "
                               "(the variant is also in family 'renamed'")  # fmt: skip
 
 
@@ -1186,9 +1193,9 @@ def test_a_result_without_hypothesis_names_the_registered_quantity(tmp_path):
     led = tmp_path / "ledger"
     run_backtest(game_sheet(w, 0, hypothesis=None), w.catalog(), options=RunOptions(ledger=led, out_dir=out))
     r = read_result(out, ledger=led)
-    assert r.plain.startswith("Šidák p of the registered quantity ")
+    assert _sidak(r).startswith("Šidák p of the registered quantity ")
     assert (
-        "no corrected p recorded (no hypothesis)" in r.plain and "corrected p " not in r.plain.split("(")[0]
+        "no corrected p recorded (no hypothesis)" in r.plain and "corrected p " not in _sidak(r).split("(")[0]
     )
 
 
@@ -1262,3 +1269,143 @@ def test_useful_gain_changed_is_a_search_notice():
     from quant_lab.backtest.result import SEARCH_NOTICE_CODES
 
     assert "useful_gain_changed" in SEARCH_NOTICE_CODES
+
+
+# --- reading a result later: the conclusion at the run and on today's count -------------------------------------
+
+
+def _rundir(name: str, dst: Path) -> Path:
+    shutil.copytree(FIXTURES / name, dst / name, ignore=shutil.ignore_patterns("README"))
+    return dst / name
+
+
+def test_show_computes_block_for_8063f1a(tmp_path):
+    """A result written before results concluded: the block is built from its stored fields, its sheet's useful
+    gain, and no volatility, mean or reference return (not stored then)."""
+    d = _rundir("rundir_8063f1a", tmp_path)
+    r = read_result(d / "run", ledger=d / "ledger")
+    assert r.result.conclusion is None  # the result as written
+    c, n = r.conclusion, r.conclusion["numbers"]
+    assert c["computed_later"] is True and c["label"] == "exploratory"
+    assert (n["useful_gain"], n["useful_gain_source"]) == (0.01, "sheet")  # its sheet.yaml, at the default
+    assert n["volatility_annual"] is None and n["volatility_needed"] is None
+    g = c["gain"]
+    assert (
+        g["net_annual"] is None and g["reference_compounded"] is None and g["vs_reference_compounded"] is None
+    )
+    assert g["text"].startswith("No: ") and "below cash" in g["text"]
+    d0 = r.result.decision
+    assert n["corrected_p"] == d0["analytic_p_corrected"]
+    assert n["detectable_annual"] == pytest.approx(r.result.mde["excess_return"]["annualised"], rel=1e-12)
+    assert n["tries"] == r.result.search["counts"]["family_variants"] == 4
+    assert c["status"] == "cannot_conclude"
+    now = r.conclusion_now
+    assert r.since.status == "current" and now["status"] == c["status"] and now["numbers"]["tries"] == 4
+    assert r.plain.startswith("Cannot conclude after 4 tries, at the run and today. Šidák p ")
+
+
+def test_show_without_the_runs_sheet_uses_the_default_useful_gain(tmp_path):
+    d = _rundir("rundir_8063f1a", tmp_path)
+    (d / "run" / "sheet.yaml").unlink()
+    n = read_result(d / "run", ledger=d / "ledger").conclusion["numbers"]
+    assert (n["useful_gain"], n["useful_gain_source"]) == (0.01, "default")
+
+
+def test_show_ignores_a_sheet_that_is_not_the_runs(tmp_path):
+    """A sheet.yaml edited after the run is not the run's sheet: its useful gain is not read."""
+    d = _rundir("rundir_8063f1a", tmp_path)
+    f = d / "run" / "sheet.yaml"
+    f.write_text(f.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")  # same sheet: still read
+    assert read_result(d / "run", ledger="off").conclusion["numbers"]["useful_gain_source"] == "sheet"
+    text = f.read_text(encoding="utf-8")
+    import yaml
+
+    body = yaml.safe_load(text)
+    body.setdefault("evaluation", {})["useful_gain"] = 0.05
+    f.write_text(yaml.safe_dump(body), encoding="utf-8")
+    n = read_result(d / "run", ledger="off").conclusion["numbers"]
+    assert (n["useful_gain"], n["useful_gain_source"]) == (0.01, "default")
+
+
+def test_show_7beb545(tmp_path):
+    """A run of 7beb545 without a hypothesis, recorded in no ledger: cannot answer, and nothing to restate today."""
+    d = _rundir("rundir_7beb545", tmp_path)
+    r = read_result(d / "run", ledger=tmp_path / "ledger")
+    c = r.conclusion
+    assert c["status"] == "cannot_answer" and c["computed_later"] is True
+    assert [x["code"] for x in c["reasons"]] == ["no_hypothesis"]
+    assert r.conclusion_now is None
+    assert r.plain.startswith("At the run: cannot answer; today: not known (")
+
+
+@pytest.fixture(scope="module")
+def flipped(tmp_path_factory):
+    """Sharpe 1.5 over 3 years, the shuffle test at 20 draws: seed 4 is significant on its own (net leg p 0.0087,
+    shuffle p 1/21); 30 noise variants of its family are recorded after it."""
+    from conclusion_world import edge_world
+    from conclusion_world import run as world_run
+
+    root = tmp_path_factory.mktemp("flip")
+    w, s = edge_world(1.5, 3, vol_annual=0.05, seed=4, draws=20, family="flip")
+    res = world_run(w, s, ledger=root / "ledger", out_dir=root / "run").result
+    book = SearchLedger(root / "ledger")
+    for k in range(1, 31):
+        record_noise(book, s.model_copy(update={"seed": 100 + k}), noise(k))
+    return res, root
+
+
+def test_show_today_flips_status(flipped):
+    res, root = flipped
+    assert res.conclusion["status"] == "significant"
+    r = read_result(root / "run", ledger=root / "ledger")
+    assert r.conclusion == res.conclusion  # the stored block, unchanged
+    now, s = r.conclusion_now, r.since
+    assert s.counts == "variants" and s.n_eff_now == 31.0
+    assert now["status"] == "cannot_conclude" and now["computed_later"] is True
+    assert (now["numbers"]["count"], now["numbers"]["tries"]) == (31.0, 31)
+    assert now["numbers"]["corrected_p"] == s.corrected_p_now
+    assert now["numbers"]["useful_gain"] == res.conclusion["numbers"]["useful_gain"]
+    assert now["numbers"]["volatility_annual"] == res.conclusion["numbers"]["volatility_annual"]
+    assert r.plain.startswith("At the run: significant after 1 try; today: cannot conclude after 31 tries. ")
+    off = read_result(root / "run", ledger="off")
+    assert off.conclusion_now is None and off.conclusion == res.conclusion
+    assert off.plain.startswith("At the run: significant after 1 try; today: not known (no ledger read). ")
+
+
+def test_show_new_result_returns_stored_block(ledger_game):
+    from quant_lab.backtest import conclusion_of
+
+    r = ledger_game.first.result
+    assert r.conclusion is not None and conclusion_of(r) is r.conclusion
+    body = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger).to_dict()
+    assert body["conclusion"] == r.conclusion and body["conclusion_now"]["computed_later"] is True
+
+
+def test_show_restates_on_the_whole_ledger_for_a_renamed_variant(ledger_game):
+    record_noise(SearchLedger(ledger_game.ledger), game_sheet(ledger_game.w, 0, family="renamed"), noise(0))
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    n, s = r.conclusion_now["numbers"], r.since
+    assert n["count"] == s.ledger_wide_n_eff_now and n["corrected_p"] == s.ledger_wide_corrected_p_now
+    counts = r.result.search["counts"]
+    assert n["tries"] == counts["ledger_variants"] + s.ledger_variants_after
+
+
+@pytest.mark.parametrize(
+    "over", [{"n_eff_now": float("nan")}, {"corrected_p_now": float("inf")}, {"n_eff_now": None}]
+)
+def test_no_conclusion_today_on_a_count_that_is_not_a_number(ledger_game, over):
+    """``conclude`` reads a non-finite count as missing (the run's own): today's block is then not built."""
+    from quant_lab.backtest.result import _conclusion_now
+
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert _conclusion_now(r.result, r.conclusion, dataclasses.replace(r.since, **over)) is None
+
+
+def test_useful_gain_changed_notice(ledger_game):
+    out = ledger_game.root / "moved"
+    s = game_sheet(ledger_game.w, 0, evaluation={"lookahead_check": "off", "useful_gain": 0.005})
+    run_backtest(s, ledger_game.cat, options=RunOptions(ledger=ledger_game.ledger, out_dir=out))
+    note = {n.code: n for n in read_result(out, ledger=ledger_game.ledger).notices}["useful_gain_changed"]
+    assert note.message.startswith(
+        "at the run: earlier runs of the family set evaluation.useful_gain to 0.01"
+    )

@@ -1874,10 +1874,11 @@ keeps full precision.
 
 A result's evaluation stays frozen on its ledger prefix. `read_result(run_dir, *, ledger=None)` (`quant-lab
 backtest show`) reads it against the ledger as it stands (`ReadResult`): `result`, `since`
-(`search.since_run`, `SinceRun`), `notices` and `plain`. It reads `status.json` and `result.json` only (a
-directory not `completed` is `[run_not_completed]`): the run's ledger run id and prefix hash (`result.ledger`), its
-registered p, the net leg's p and the leg that judged from the result; its sheet hash, variant hash and family from
-its start entry in the ledger. `sheet.yaml` is never read or hashed. `since`:
+(`search.since_run`, `SinceRun`), `notices`, `conclusion`, `conclusion_now` and `plain`. It reads `status.json` and
+`result.json` (a directory not `completed` is `[run_not_completed]`): the run's ledger run id and prefix hash
+(`result.ledger`), its registered p, the net leg's p and the leg that judged from the result; its sheet hash,
+variant hash and family from its start entry in the ledger. `sheet.yaml` is read only for the useful gain of a
+result written before results concluded (below), never for the counts. `since`:
 
 - `status`: `current` (the run's completion is the ledger's last entry), `runs_after` (entries recorded after it:
   runs started since, `ledger_runs_after`, or runs started before it and completed since, `completed_after`),
@@ -1897,7 +1898,24 @@ its start entry in the ledger. `sheet.yaml` is never read or hashed. `since`:
   for a `family: "*"` run, read "the whole ledger"); `unhashed_starts` the start entries without a variant hash,
   which the check cannot see.
 
-`plain` starts "Šidák p on today's count X (on the count then Y; at the run: recorded Z by <route>)" ("Šidák p of the registered
+**The conclusion at the run and today.** `conclusion` is the result's block (`conclusion.conclusion_of`): the
+stored one, or, for a result written before it, the block computed from its stored fields (`computed_later: true`)
+with the useful gain of its own `sheet.yaml` (`sheet.effective_useful_gain`, `useful_gain_source: sheet`) when that
+file loads and hashes to the result's sheet hash (today's or an earlier revision's), else the default 0.01 raised to
+the stored threshold a year (`useful_gain_source: default`); the judged series' volatility, the arithmetic mean net
+return and the reference's compounded return were not stored then and stay `None` (no volatility needed, the gain
+line without the comparison with the reference's compounded return). `conclusion_now` restates that block on
+today's count (`computed_later: true`): `conclude` with the count now (`since.n_eff_now`, the whole ledger's when
+the variant is also in another family) and its Šidák p, and the tries now (the count itself on a variants leg, else
+the tries at the run plus the new variants since); its useful gain, volatility and returns are the block's. It is
+`None` when no ledger gives a count now (`--ledger off`, a run recorded in no ledger, a changed ledger) or the count
+or p now is not a finite number. Today's count can move the status ("cannot conclude" after 31 tries where 1 try was
+significant), never the stored block.
+
+`plain` starts with the conclusion at the run and today, in words: "At the run: significant after 1 try; today:
+cannot conclude after 31 tries.", "Cannot conclude after 4 tries, at the run and today." when neither the status nor
+the tries moved, "At the run: cannot answer; today: not known (no ledger read)." without a count now. Then "Šidák p
+on today's count X (on the count then Y; at the run: recorded Z by <route>)" ("Šidák p of the registered
 quantity ... (at the run: no corrected p recorded (no hypothesis))" without a hypothesis; "Šidák p X, unchanged
 since the run (...)" when nothing moved; "Šidák p on the whole ledger's count ..." when the variant is also in
 another family; "Šidák p not available (<status>)" without one), then "at the run:" and the result's confidence
@@ -1908,7 +1926,8 @@ before results carried `ledger` is matched to the earliest completed run whose s
 and data fingerprint, whose completion records its registered estimate and count, and whose prefix reproduces the
 counts the result records (ledger runs, family runs, first entry) [OURS]; without a match it reads
 `ledger_changed` when a start of that sheet and data is there or the ledger's first entry is the result's, else
-`run_not_in_ledger`. `backtest show` prints `run_id`, `sheet`, `plain`, `decision`, `since` and `notices` as JSON;
+`run_not_in_ledger`. `backtest show` prints `run_id`, `sheet`, `plain`, `conclusion`, `conclusion_now`,
+`decision`, `since` and `notices` as JSON;
 exit 0, 1 on an error, a missing directory or result (named), or a directory not `completed`. Its `notices` also
 carry the run's own search disclosures, prefixed "at the run:" (`ledger_not_default`, `family_small_ledger_large`,
 `variant_in_other_family`, `seed_twin_in_other_family`, `test_variants`, `seed_variants`, `useful_gain_changed`;
@@ -2238,7 +2257,8 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   run wrote) is probed again, up to `jobs.OBSERVE_TRIES` times; a lock file unlinked under the probe (an orphaned
   inode) reads as written. An MCP launches `run` in the background and polls it.
 - `quant-lab backtest show DIR [--ledger PATH|off]` prints a completed run's result read later
-  ([Reading a result later](#reading-a-result-later)): `run_id`, `sheet`, `plain`, `decision`, `since` and `notices`;
+  ([Reading a result later](#reading-a-result-later)): `run_id`, `sheet`, `plain`, `conclusion`, `conclusion_now`,
+  `decision`, `since` and `notices`;
   exit 1 on an error or a directory not `completed`.
 - `quant-lab backtest journal check DIR [--with-data --sheet SHEET]` prints `ok`, `with_data`, `n_lines`,
   `last_hash`, `checks` (each `{ok, detail}`) and `failed` (the names of the failed checks). `--sheet` goes
@@ -2325,7 +2345,8 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `late_after_reuse`, `implausible_growth`. `validate` also warns `fills_wait_for_publication` and
    `decisions_without_own_close` (closes known after the decision taken at them).
 7. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
-   starts with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
+   starts with the conclusion at the run and on today's count (`conclusion`, `conclusion_now`), then the Šidák p
+   on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
    (on the count then 0.053; at the run: recorded 0.053 by Šidák)"), `since` gives the runs and new
    variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
    `variant_in_other_family` (show both to the user). See [Reading a result later](#reading-a-result-later).

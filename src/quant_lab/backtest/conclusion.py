@@ -54,6 +54,7 @@ __all__ = [
     "Figures",
     "Leg",
     "conclude",
+    "conclusion_of",
     "figures",
     "fill",
     "leg_kind",
@@ -778,6 +779,29 @@ def conclude(
     block["why"] = fill(WHY[_why_key(leg, status, case)], block)
     block["next"] = _next(status, case, reasons)
     return json_safe(block)
+
+
+def conclusion_of(result: Any, *, useful_gain: float | None = None) -> dict[str, Any]:
+    """The ``conclusion`` block of a ``StrategyResult``: the stored one (the same object), else, for a result written
+    before results concluded, ``conclude`` on its body with ``computed_later`` true. Its useful gain is
+    ``useful_gain`` when given (``useful_gain_source`` ``sheet``: the run's own sheet, ``sheet.effective_useful_gain``),
+    else ``sheet.USEFUL_GAIN_DEFAULT`` raised to the stored hypothesis threshold a year for a return quantity, as
+    ``effective_useful_gain`` raises it (``default``); the volatility, the arithmetic mean net return and the
+    reference's compounded return were not stored then, so are None."""
+    if result.conclusion is not None:
+        return result.conclusion
+    from quant_lab.backtest.sheet import USEFUL_GAIN_DEFAULT
+
+    body = result.model_dump(mode="json", by_alias=True)
+    body.pop("conclusion", None)
+    source: Literal["sheet", "default"] = "sheet"
+    if useful_gain is None or not _finite(useful_gain):
+        source, useful_gain = "default", USEFUL_GAIN_DEFAULT
+        h = body.get("hypothesis") or {}
+        if h and h.get("quantity") != "signal_link":
+            useful_gain = max(useful_gain, abs(_num(h.get("threshold")) or 0.0) * PERIODS_PER_YEAR)
+    return conclude(body, useful_gain=float(useful_gain), useful_gain_source=source, volatility_annual=None,
+                    net_mean_annual=None, reference_compounded=None, computed_later=True)  # fmt: skip
 
 
 def _why_key(leg: Leg | None, status: str, case: str) -> str:

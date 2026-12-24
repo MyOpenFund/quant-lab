@@ -1234,7 +1234,10 @@ def test_cli_show(tmp_path):
     assert code == EXIT_OK, stderr
     out = assert_clean_json(stdout, tmp_path)
     assert out["since"]["runs_after"] == 19 and out["since"]["status"] == "runs_after"
-    assert out["plain"].startswith("Šidák p on today's count") and out["decision"]["correction"] == "sidak"
+    assert (
+        out["plain"].split(". ", 1)[1].startswith("Šidák p on today's count")
+        and out["decision"]["correction"] == "sidak"
+    )
     assert (
         "runs_recorded_after" in {n["code"] for n in out["notices"]}
         and out["run_id"] == g.first.result.run_id
@@ -1302,3 +1305,16 @@ def test_validate_with_errors_lists_them_in_the_stderr_object(price_example):
     _, _, stderr = cli(["backtest", "validate", bad])
     body = assert_clean_json(stderr.split("\n", 1)[1], price_example)
     assert body["problems"] and "unknown_model" in {p["code"] for p in body["problems"]}
+
+
+def test_cli_show_json(tmp_path):
+    from ledger_game import LedgerGame
+
+    g = LedgerGame(tmp_path, between=1)
+    code, stdout, stderr = cli(["backtest", "show", g.dirs[0], "--ledger", g.ledger, "--json"])
+    assert code == EXIT_OK, stderr
+    out = assert_clean_json(stdout, tmp_path)
+    assert out["conclusion"]["status"] == g.first.result.conclusion["status"]
+    assert out["conclusion_now"]["numbers"]["tries"] == 3  # the run, the noise variant and the last run
+    code, stdout, _ = cli(["backtest", "show", g.dirs[0], "--ledger", "off", "--json"])
+    assert code == EXIT_OK and json.loads(stdout)["conclusion_now"] is None
