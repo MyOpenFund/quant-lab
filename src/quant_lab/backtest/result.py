@@ -646,6 +646,7 @@ def build_strategy_result(res) -> StrategyResult:
     inputs = ev.gain_inputs if ev is not None else {}
     block = conclude(
         written, useful_gain=effective_useful_gain(sheet),
+        useful_gain_source="sheet" if effective_useful_gain(sheet) == float(sheet.evaluation.useful_gain) else "threshold",
         volatility_annual=inputs.get("volatility_annual"), net_mean_annual=inputs.get("net_mean_annual"),
         reference_compounded=inputs.get("reference_compounded"),
     )  # fmt: skip

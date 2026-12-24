@@ -797,15 +797,18 @@ never refused for a threshold above it (``[useful_gain_below_threshold]`` reads 
 
 def effective_useful_gain(sheet: StrategySheet) -> float:
     """The useful gain a conclusion uses: ``evaluation.useful_gain``, raised to the hypothesis threshold a year
-    (``abs(threshold) x PERIODS_PER_YEAR``) for a return quantity, so no useful gain is never claimed inside the
-    threshold [OURS]; the sheet's value for ``signal_link`` and without a hypothesis."""
+    when the threshold lies on the hypothesis' side of zero (``greater`` above it, ``less`` below it, either for
+    ``two_sided``), so no useful gain is never claimed inside the threshold [OURS]; the sheet's value for
+    ``signal_link``, without a hypothesis, and for a threshold on the other side (a non-inferiority margin)."""
     from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 
     ug = float(sheet.evaluation.useful_gain)
     h = sheet.hypothesis
     if h is None or h.quantity == "signal_link":
         return ug
-    return max(ug, abs(float(h.threshold)) * PERIODS_PER_YEAR)
+    t = float(h.threshold)
+    side = abs(t) if h.direction == "two_sided" else t if h.direction == "greater" else -t
+    return max(ug, side * PERIODS_PER_YEAR) if side > 0.0 else ug
 
 
 class EvaluationSpec(_Strict):

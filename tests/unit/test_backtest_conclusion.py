@@ -677,3 +677,30 @@ def test_costs_sentence_only_when_the_costs_turn_it():
     assert "Before costs it gains" in concl(b, reference_compounded=0.0)["gain"]["text"]
     b["costs"]["mean_cost"] = 0.005 / DAY  # gross minus costs still positive: the costs did not turn it
     assert "Before costs" not in concl(b, reference_compounded=0.0)["gain"]["text"]
+
+
+def test_costs_sentence_is_against_the_reference():
+    b = body(cagr=-0.01, estimate=-0.01 / DAY, corrected_p=0.9, mean_gross=0.10 / DAY)
+    b["costs"]["mean_cost"] = (
+        0.005 / DAY
+    )  # gross over cash +10 %, but against the reference -1 % + 0.5 % costs
+    assert "Before costs" not in concl(b, reference_compounded=0.0)["gain"]["text"]
+    b["costs"]["mean_cost"] = 0.03 / DAY  # -1 % after 3 % of costs: +2 % before them
+    assert "Before costs it gains" in concl(b, reference_compounded=0.0)["gain"]["text"]
+
+
+def test_a_cut_run_with_a_hypothesis_is_not_a_missing_hypothesis():
+    b = dict(body(), decision=None, registered=None)
+    c = concl(b)
+    assert "no hypothesis" not in c["gain"]["text"] and "cut short" in c["gain"]["text"]
+
+
+def test_a_tie_is_neither_yes_nor_no():
+    c = concl(body(estimate=0.0, se=0.0, corrected_p=1.0, cagr=None))
+    assert c["gain"]["gains"] == "even" and c["gain"]["text"].startswith("Even:")
+
+
+def test_one_year_reads_singular():
+    c = concl(body(corrected_p=0.3, n=252))
+    assert "over 1 year " in c["text"] or "over 1 year," in c["text"] and "1 years" not in c["text"]
+    assert "1 years" not in c["why"]

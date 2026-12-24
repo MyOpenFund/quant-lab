@@ -1855,15 +1855,19 @@ the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in a
 `conclusion.computed_later` marks a block built for a result that had none.
 
 **What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`
-raised to `abs(hypothesis.threshold)` × 252 for a return quantity (`sheet.effective_useful_gain` [OURS]), so no
+raised to the hypothesis threshold × 252 when it lies on the hypothesis' side of zero (`greater` above, `less`
+below, either for `two_sided`; not for a non-inferiority margin on the other side) (`sheet.effective_useful_gain`
+[OURS]; `numbers.useful_gain_source` reads `threshold` then), so no
 useful gain is never claimed inside the threshold; `explain` states the same value and says when the threshold
 raised it. `numbers.volatility_annual` is the standard deviation (ddof 1) of the judged series a session × √252: the
 registered series (the Dimson residuals for `alpha`), or the net leg's judged series when it judged (none for
 `signal_link`); `gain.net_annual` the arithmetic mean of the attribution return over the sessions the metrics read,
 × 252; `gain.reference_compounded` the reference's compounded return a year over the same sessions, compounded as
-`metrics.cagr` is: the cash return for the excess return, the benchmark run for `alpha` and the active return, and
-when the net leg judged the matched book, the benchmark held at the net leg's exposure over cash, or the benchmark
-for its alpha (`Evaluation.gain_inputs`, held beside the evaluation, not in its `to_dict()`). A run whose family's earlier
+`metrics.cagr` is: the cash return for the excess return, the benchmark run for the active return, and when the net
+leg judged the matched book or the benchmark held at the net leg's exposure over cash; none for `alpha` (registered
+or the net leg's: its reference is the benchmark at the book's own beta, which does not compound as a run, so the
+gain line says "above" or "below" and `gains` follows the tested alpha), and none when the reference misses a
+session the strategy has; a tie at the precision shown reads `gains: even` (`Evaluation.gain_inputs`, held beside the evaluation, not in its `to_dict()`). A run whose family's earlier
 start entries recorded another useful gain discloses `useful_gain_changed` (the earlier values; its count, how
 many), also among `read_result`'s notices. Sentences round to
 `SENTENCE_PCT_DECIMALS` (1) for a return a year and `SENTENCE_SHARPE_DECIMALS` (2) for a Sharpe ratio; `numbers`
@@ -2424,7 +2428,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | implausible growth | a single booked growth beyond x5 or /5 with no split in its segment is disclosed (`implausible_growth`) | `DelistingSpec.implausible_growth` (5) | [OURS] |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
 | useful gain | 0.01, a return a year above the reference; out of the variant hash, in the sheet hash | `EvaluationSpec.useful_gain`, `sheet.USEFUL_GAIN_DEFAULT` | [OURS] |
-| effective useful gain | `max(evaluation.useful_gain, abs(hypothesis.threshold) × 252)` for a return quantity, in the conclusion and `explain` | `sheet.effective_useful_gain` | [OURS] |
+| effective useful gain | `max(evaluation.useful_gain, threshold × 252)` when the threshold lies on the hypothesis' side of zero, for a return quantity, in the conclusion and `explain` | `sheet.effective_useful_gain` | [OURS] |
 | useful gain below the threshold | refused only when moved from its default (a sheet at 0.01 loads whatever its threshold, as a run directory's `sheet.yaml`, which writes every default, must) | `sheet._evaluation_checks` | [OURS] |
 | earlier sheet hashes | revision 1 (7beb545) and revision 2 (8063f1a, before `useful_gain`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |

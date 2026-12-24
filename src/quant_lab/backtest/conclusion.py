@@ -370,6 +370,8 @@ TEMPLATES: dict[str, str] = {
     "gain.unmeasured.net": "Not measured: the gain against {{ gain.reference_words }} could not be measured; "
                            "{{ gain.compounded | pct }} a year compounded after costs.",
     "gain.unmeasured.ic": "Not measured: the link with the next returns could not be computed.",
+    "gain.cut": "Not measured: the run was cut short before the gain could be measured.",
+    "gain.even": "Even: it matches {{ gain.reference_words }} after costs.",
     "gain.none": "No answer: the run has no hypothesis to measure a gain on.",
     "status.significant": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} "
                           "is unlikely to be luck (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the "
@@ -388,17 +390,17 @@ TEMPLATES: dict[str, str] = {
                                     "passed the shuffle test). To confirm on a period kept aside.",
     "status.cannot_conclude.noise": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is "
                                     "{{ numbers.observed_sharpe | num }}; to be told apart from luck it had to exceed "
-                                    "{{ numbers.bar_sharpe | num }} here, over {{ numbers.years | num }} years with "
+                                    "{{ numbers.bar_sharpe | num }} here, over {{ numbers.years_text }} with "
                                     "{{ numbers.tries_text }} counted.",
     "status.cannot_conclude.noise.less": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is "
                                          "{{ numbers.observed_sharpe | num }}; to be told apart from luck it had to "
                                          "fall below {{ numbers.bar_sharpe | num }} here, over "
-                                         "{{ numbers.years | num }} years with {{ numbers.tries_text }} counted.",
+                                         "{{ numbers.years_text }} with {{ numbers.tries_text }} counted.",
     "status.cannot_conclude.noise.two_sided": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe "
                                               "ratio is {{ numbers.observed_sharpe | num }}; to be told apart from "
                                               "luck it had to be further than {{ numbers.bar_distance_sharpe | num }} "
                                               "from {{ numbers.threshold_words }} here, over "
-                                              "{{ numbers.years | num }} years with {{ numbers.tries_text }} counted.",
+                                              "{{ numbers.years_text }} with {{ numbers.tries_text }} counted.",
     "status.cannot_conclude.noise.ic": "Cannot conclude: this link could be luck; the data are too noisy, with "
                                        "{{ numbers.tries_text }} counted.",
     "status.cannot_conclude.shuffle": "Cannot conclude: the {{ gain.thing }} clears the noise bar, but books that keep "
@@ -440,20 +442,20 @@ WHY: dict[str, str] = {
     "significant": "With {{ numbers.tries_text }} counted the bar rises, so a lucky variant rarely clears it. An "
                    "exploration still needs one period it has never seen to be confirmed.",
     "cannot_conclude.noise": "A Sharpe ratio (the gain a year divided by how much the returns move in a year) is "
-                             "measured with noise: over {{ numbers.years | num }} years it is known to about "
+                             "measured with noise: over {{ numbers.years_text }} it is known to about "
                              "{{ numbers.noise_sharpe | num }} either way. To be caught most of the time, a true "
                              "Sharpe ratio must stand clear of that noise by about "
                              "{{ numbers.detectable_over_noise | num }} times it: "
                              "{{ numbers.detectable_sharpe | num }} here. A smaller true effect may exist; these data "
                              "cannot show it.",
     "cannot_conclude.noise.threshold": "A Sharpe ratio (the gain a year divided by how much the returns move in a "
-                                       "year) is measured with noise: over {{ numbers.years | num }} years it is "
+                                       "year) is measured with noise: over {{ numbers.years_text }} it is "
                                        "known to about {{ numbers.noise_sharpe | num }} either way. To be caught "
                                        "most of the time, a true effect must stand clear of the threshold by about "
                                        "{{ numbers.detectable_over_noise | num }} times that noise: a Sharpe ratio "
                                        "of {{ numbers.detectable_sharpe | num }} beyond the threshold here. A smaller "
                                        "true effect may exist; these data cannot show it.",
-    "cannot_conclude.noise.ic": "A link is measured with noise. Over {{ numbers.years | num }} years, with "
+    "cannot_conclude.noise.ic": "A link is measured with noise. Over {{ numbers.years_text }}, with "
                                 "{{ numbers.tries_text }} counted, this one cannot be told apart from luck. A weaker "
                                 "true link may exist; these data cannot show it.",
     "cannot_conclude.shuffle": "The shuffle test builds books that keep the exposure but lose the signal's "
@@ -652,7 +654,7 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
         "thing": "gain" if leg is None else _thing(leg), "text": "",
     }  # fmt: skip
     if leg is None:
-        out["text"] = TEMPLATES["gain.none"]
+        out["text"] = TEMPLATES["gain.cut" if body.get("hypothesis") is not None else "gain.none"]
         return out
     if leg.estimate is None:
         key = "gain.unmeasured.net" if out["compounded"] is not None else "gain.unmeasured"
@@ -674,6 +676,10 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
     side = vs_comp if vs_comp is not None else vs
     gains = side < 0.0 if leg.direction == "less" else side > 0.0
     out["gains"] = "yes" if gains else "no"
+    if round(side * 100.0, SENTENCE_PCT_DECIMALS) == 0.0:  # a tie at the precision shown: neither yes nor no
+        out["gains"] = "even"
+        out["text"] = fill(TEMPLATES["gain.even"], {"gain": out})
+        return out
     key = f"gain.{out['gains']}"
     if leg.direction == "less":
         key += ".less" + ("" if vs_comp is not None else ".short")
@@ -682,7 +688,8 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
     out["text"] = fill(TEMPLATES[key], {"gain": out})
     gross = out["gross_annual"]
     cost = _num(costs.get("mean_cost"))
-    eaten = gross is not None and cost is not None and gross > 0.0 >= gross - cost * PERIODS_PER_YEAR
+    # against the reference: after costs it loses, and the costs are more than the loss
+    eaten = cost is not None and vs + cost * PERIODS_PER_YEAR > 0.0 >= vs
     if out["gains"] == "no" and leg.direction != "less" and eaten:  # the costs, not the market, turned it
         out["text"] += TEMPLATES["gain.costs"]
     if vs_comp is not None and (vs_comp > 0.0) != (vs > 0.0) and vs != 0.0:
@@ -699,7 +706,7 @@ def _tries_text(tries: Any) -> str | None:
 
 def conclude(
     body: Mapping[str, Any], *, useful_gain: float, volatility_annual: float | None, net_mean_annual: float | None,
-    useful_gain_source: Literal["sheet", "default"] = "sheet", count: float | None = None, tries: int | None = None,
+    useful_gain_source: Literal["sheet", "default", "threshold"] = "sheet", count: float | None = None, tries: int | None = None,
     corrected_p: float | None = None, computed_later: bool = False, reference_compounded: float | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The ``conclusion`` block of a result body (see docs/BACKTEST.md, The conclusion). ``count``, ``tries`` and
@@ -740,6 +747,8 @@ def conclude(
                  "volatility_needed"):  # fmt: skip
         numbers[name] = None if fig is None else getattr(fig, name)
     numbers["years_needed_over_cap"] = bool(numbers["years_needed_over_cap"])
+    shown = None if numbers["years"] is None else _fmt_num("numbers.years", float(numbers["years"]))
+    numbers["years_text"] = None if shown is None else ("1 year" if shown == "1" else f"{shown} years")
     numbers["gain_to_settle_annual"] = None if fig is None else fig.target_annual
     numbers["bar_distance_annual"] = (
         None if fig is None or fig.noise_annual is None else fig.crit * fig.noise_annual
