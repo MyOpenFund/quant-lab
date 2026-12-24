@@ -575,7 +575,9 @@ written against the development tree:
   refused. A result written before still loads (`correction: dsr` stays valid).
 - **`evaluation.useful_gain` moves every sheet hash once** (sheet-hash revision 3; variant, inference, rename and
   seedless hashes do not move). A run directory written before it still checks, with and without data:
-  `earlier_sheet_hash(sheet, revision=2)` recognises its sheet (`earlier_sheet_hash` takes `revision`, default 1).
+  `earlier_sheet_hash(sheet, revision=2)` recognises its sheet (`earlier_sheet_hash` takes `revision`, default 1),
+  and so does `effective_trials` for a ledger start written then. A start written before it ran at the default
+  useful gain (0.01): `useful_gain_changed` counts it as such.
   A null checkpoint written before it is bound to the old sheet hash and is discarded on resume. Older code refuses
   a sheet that writes `useful_gain` and a ledger whose start entries record it (entries forbid unknown fields): do
   not share a ledger between versions.

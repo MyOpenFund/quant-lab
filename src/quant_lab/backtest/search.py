@@ -1010,15 +1010,22 @@ def search_counts(entries: Sequence[LedgerEntry], sheet) -> SearchCounts:
 
 def useful_gain_changed(prefix: Sequence[LedgerEntry], start: LedgerEntry) -> tuple[float, ...]:
     """The useful gains the family's earlier starts in ``prefix`` recorded that differ from ``start``'s, distinct
-    and in increasing order (a start without the field, written before it, is ignored); empty when ``start``
-    records none. A useful gain moved within a family is disclosed: it moves what counts as no useful gain."""
-    if start.useful_gain is None:
-        return ()
+    and in increasing order. A start without the field (written before it) ran at the default
+    ``sheet.USEFUL_GAIN_DEFAULT``, and counts as such on either side, so lowering the useful gain after older runs
+    is disclosed. A useful gain moved within a family is disclosed: it moves what counts as no useful gain."""
+    own = _recorded_useful_gain(start)
     family = _entry_family(start)
-    seen = {e.useful_gain for e in prefix
-            if e.kind == "start" and e.run_id != start.run_id and e.useful_gain is not None
-            and _entry_family(e) == family}  # fmt: skip
-    return tuple(sorted(v for v in seen if v != start.useful_gain))
+    seen = {_recorded_useful_gain(e) for e in prefix
+            if e.kind == "start" and e.run_id != start.run_id and _entry_family(e) == family}  # fmt: skip
+    return tuple(sorted(v for v in seen if v != own))
+
+
+def _recorded_useful_gain(start: LedgerEntry) -> float:
+    """The useful gain a start entry ran at: its ``useful_gain``, or the default ``sheet.USEFUL_GAIN_DEFAULT`` for an
+    entry written before the field."""
+    from quant_lab.backtest.sheet import USEFUL_GAIN_DEFAULT
+
+    return USEFUL_GAIN_DEFAULT if start.useful_gain is None else float(start.useful_gain)
 
 
 def ledger_prefix(entries: Sequence[LedgerEntry], run_id: str) -> list[LedgerEntry]:
@@ -1211,12 +1218,13 @@ def effective_trials(
     or on every entry now (``"ledger"``: the run read later, its own variant represented by its own completion),
     within the sheet's family (``effective_family``; ``family=None`` the whole ledger, another string that family).
     The hash chain read is verified first
-    (``[ledger_chain_broken]``). Each variant is its latest completed uncut run (its latest cut run only when it has
+    (``[ledger_chain_broken]``); the run's start entry must record the sheet's hash, or the hash quant-lab 8063f1a
+    wrote for it (``sheet.earlier_sheet_hash(sheet, revision=2)``), else ``[ledger_sheet_mismatch]``. Each variant is its latest completed uncut run (its latest cut run only when it has
     no uncut one); a variant without a completion counts as independent. Comparable ``signal_link`` variants whose
     series files are read, hash-checked and identical (``statistic_key``), put to the same test
     (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the
     ledger holding the series files."""
-    from quant_lab.backtest.sheet import verified_sheet_hash
+    from quant_lab.backtest.sheet import earlier_sheet_hash, verified_sheet_hash
 
     if through not in ("prefix", "ledger"):
         raise QuantLabError("bad_option", f"through must be 'prefix' or 'ledger', got {through!r}")
@@ -1231,7 +1239,9 @@ def effective_trials(
     cur_start = next((e for e in prefix if e.kind == "start" and e.run_id == current_run_id), None)
     if cur_start is None:
         raise QuantLabError("ledger_unknown_run", f"no start entry for run {current_run_id!r} in the ledger")
-    if cur_start.sheet_hash != verified_sheet_hash(sheet):
+    if cur_start.sheet_hash != verified_sheet_hash(sheet) and cur_start.sheet_hash != earlier_sheet_hash(
+        sheet, revision=2
+    ):  # a run recorded before evaluation.useful_gain entered the sheet hash is still its sheet's
         raise QuantLabError(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )

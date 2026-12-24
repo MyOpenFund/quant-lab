@@ -1865,7 +1865,8 @@ registered series (the Dimson residuals for `alpha`), or the net leg's judged se
 when the net leg judged the matched book, the benchmark held at the net leg's exposure over cash, or the benchmark
 for its alpha (`Evaluation.gain_inputs`, held beside the evaluation, not in its `to_dict()`). A run whose family's earlier
 start entries recorded another useful gain discloses `useful_gain_changed` (the earlier values; its count, how
-many), also among `read_result`'s notices. Sentences round to
+many; a start written before the field ran at the default 0.01 and counts as such), also among `read_result`'s
+notices. Sentences round to
 `SENTENCE_PCT_DECIMALS` (1) for a return a year and `SENTENCE_SHARPE_DECIMALS` (2) for a Sharpe ratio; `numbers`
 keeps full precision.
 
@@ -1938,7 +1939,8 @@ test writes to the home directory and no test's runs change another's counts.
   version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
   `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
   `stop_at` (a cut run), `prepared` and the sheet's `useful_gain` (absent from entries written before it;
-  `search.useful_gain_changed(prefix, start)` lists the other values the family's earlier starts recorded).
+  `search.useful_gain_changed(prefix, start)` lists the other values the family's earlier starts recorded, a start
+  without the field counting as the default 0.01).
 - At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
   statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
   (`estimate`). The series file holds `date`, `attribution_return` (at the session closes, as session statistics are dated) and `statistic`, NaN where the

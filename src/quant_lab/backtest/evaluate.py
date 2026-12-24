@@ -1354,10 +1354,12 @@ def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: Sear
     """``ledger_not_default`` (a ledger other than ``~/.quant-lab/ledger/``: its route, first entry and size),
     ``variant_in_other_family`` and ``seed_twin_in_other_family`` (the run's variant, or another seed of its sheet,
     recorded in another family of its prefix), ``useful_gain_changed`` (earlier starts of the family recorded
-    another ``evaluation.useful_gain``: the message lists them, the count is how many) and, beyond ``evaluation.search.ledger_family_ratio``, the whole
+    another ``evaluation.useful_gain``, a start written before the field reading as the default: the message lists
+    them, the count is how many) and, beyond ``evaluation.search.ledger_family_ratio``, the whole
     ledger's trials (``family_small_ledger_large``), which a rename or a seed twin also computes (returned beside
     the disclosures, with whether the ratio fired). Disclosures only: nothing is blocked [OURS]."""
     from quant_lab.backtest.search import (
+        _recorded_useful_gain,
         is_home_ledger,
         seed_twin_in_other_family,
         useful_gain_changed,
@@ -1399,7 +1401,7 @@ def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: Sear
         k = len(moved)
         earlier = ", ".join(f"{v:g}" for v in moved)
         out.append(Disclosure("useful_gain_changed", f"earlier runs of the family set evaluation.useful_gain to "
-                              f"{earlier}; this run sets {start.useful_gain:g}: the useful gain moves what counts "
+                              f"{earlier}; this run sets {_recorded_useful_gain(start):g}: the useful gain moves what counts "
                               "as no useful gain", k))  # fmt: skip
     ratio = float(sheet.evaluation.search.ledger_family_ratio)
     large = (counts.family is not None and counts.ledger_variants > counts.family_variants

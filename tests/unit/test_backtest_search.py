@@ -2008,5 +2008,35 @@ def test_useful_gain_changed():
     assert useful_gain_changed(prefix, run) == (0.01, 0.02)
     same = _start("r9", "f", 0.01)
     assert useful_gain_changed([_start("r1", "f", 0.01), _start("o1", "other", 0.5), same], same) == ()
-    assert useful_gain_changed([_start("n1", "f", None), run], run) == ()
-    assert useful_gain_changed(prefix, _start("r9", "f", None)) == ()
+    # a start without the field (written before it) ran at the default 0.01
+    assert useful_gain_changed([_start("n1", "f", None), run], run) == (0.01,)
+    assert (
+        useful_gain_changed([_start("n1", "f", None), _start("r9", "f", 0.01)], _start("r9", "f", 0.01)) == ()
+    )
+    assert useful_gain_changed(prefix, _start("r9", "f", None)) == (0.02,)
+
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+def _rundir_8063f1a(tmp_path):
+    from quant_lab.backtest.sheet import load_sheet
+
+    d = tmp_path / "old"
+    shutil.copytree(FIXTURES / "rundir_8063f1a", d, ignore=shutil.ignore_patterns("README"))
+    rid = json.loads((d / "run" / "result.json").read_text(encoding="utf-8"))["ledger"]["run_id"]
+    return SearchLedger(d / "ledger"), load_sheet(d / "run" / "sheet.yaml"), rid
+
+
+def test_effective_trials_reads_a_run_written_by_8063f1a(tmp_path):
+    """Its start entry records the sheet hash of revision 2 (before evaluation.useful_gain): still its sheet."""
+    led, s, rid = _rundir_8063f1a(tmp_path)
+    t = effective_trials(led.entries(), s, current_run_id=rid, path=led.path)
+    assert t.n == 4
+
+
+def test_effective_trials_refuses_another_sheet_than_an_8063f1a_run(tmp_path):
+    led, s, rid = _rundir_8063f1a(tmp_path)
+    with pytest.raises(QuantLabError, match="ledger_sheet_mismatch"):
+        effective_trials(led.entries(), s.model_copy(update={"seed": s.seed + 1}), current_run_id=rid,
+                         path=led.path)  # fmt: skip
