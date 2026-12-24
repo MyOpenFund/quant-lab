@@ -523,8 +523,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   numbers, why, next actions) and `plain.gain_text`, `plain.conclusion_text`; the conclusion's useful gain is
   `evaluation.useful_gain` raised to the hypothesis threshold a year (`sheet.effective_useful_gain`), which `explain`
   now states (shortfall and either-way wordings for `less` and `two_sided`). A run whose family recorded another
-  useful gain discloses `useful_gain_changed`. `Evaluation.gain_inputs` holds the judged series' volatility and the
-  arithmetic mean net return.
+  useful gain discloses `useful_gain_changed`. `Evaluation.gain_inputs` holds the judged series' volatility, the
+  arithmetic mean net return and the reference's compounded return.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:

@@ -1822,7 +1822,15 @@ def test_gain_inputs_on_the_registered_leg(s, cat, real):
     eq, _ = metrics_cut(real)
     r = eq["attribution_return"].to_numpy(dtype=float)
     assert e.gain_inputs["net_mean_annual"] == pytest.approx(np.mean(r[np.isfinite(r)]) * 252, rel=1e-12)
+    c = eq["cash_return"].to_numpy(dtype=float)
+    assert e.gain_inputs["reference_compounded"] == pytest.approx(_compounded(c), abs=1e-15)  # cash
     assert "gain_inputs" not in e.to_dict()
+
+
+def _compounded(r) -> float:
+    r = np.asarray(r, dtype=float)
+    r = r[np.isfinite(r)]
+    return float(np.prod(1.0 + r) ** (252 / r.size) - 1.0)
 
 
 def test_gain_inputs_on_the_net_leg():
@@ -1839,6 +1847,15 @@ def test_gain_inputs_on_the_net_leg():
     js = evaluate_mod.judged_series(s, real, against="equal_weight", exposure=nl.exposure, ew_matched=ew)
     assert nl.judged_sd == pytest.approx(np.std(js.values, ddof=1), rel=1e-12)
     assert e.gain_inputs["volatility_annual"] == pytest.approx(nl.judged_sd * math.sqrt(252), rel=1e-12)
+    from quant_lab.backtest.inference import metrics_cut
+
+    eq, _ = metrics_cut(real)
+    b = ew.equity.set_index("session")["attribution_return"]
+    ref = b.reindex(list(eq["session"])).to_numpy(dtype=float)
+    assert e.gain_inputs["reference_compounded"] == pytest.approx(
+        _compounded(ref), rel=1e-12
+    )  # the matched book
+    assert e.gain_inputs["reference_compounded"] != 0.0
     assert "judged_sd" not in nl.to_dict()
 
 

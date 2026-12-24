@@ -154,8 +154,9 @@ def test_small_gain_short_data(small_gain):
 
 def test_gain_eaten_by_costs(eaten_by_costs):
     g = eaten_by_costs.conclusion["gain"]
-    assert g["gains"] == "no" and g["vs_reference_annual"] < 0.0 and g["net_annual"] < 0.0
-    assert g["gross_annual"] > 0.0
+    assert g["gains"] == "no" and g["vs_reference_compounded"] < 0.0 and g["vs_reference_annual"] < 0.0
+    assert g["compounded"] < 0.0 < g["gross_annual"]
+    assert f"{g['vs_reference_compounded'] * 100:+.1f} % a year against" in g["text"]
 
 
 @pytest.mark.xfail(strict=True, reason="the gain sentence does not print the gross return beside the net one")
@@ -275,7 +276,8 @@ def test_block_recomputes_from_stored_body(name, request):
     stored = body.pop("conclusion")
     n = stored["numbers"]
     again = conclude(body, useful_gain=n["useful_gain"], volatility_annual=n["volatility_annual"],
-                     net_mean_annual=stored["gain"]["net_annual"])  # fmt: skip
+                     net_mean_annual=stored["gain"]["net_annual"],
+                     reference_compounded=stored["gain"]["reference_compounded"])  # fmt: skip
     assert again == stored
 
 

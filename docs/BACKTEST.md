@@ -1860,7 +1860,10 @@ useful gain is never claimed inside the threshold; `explain` states the same val
 raised it. `numbers.volatility_annual` is the standard deviation (ddof 1) of the judged series a session × √252: the
 registered series (the Dimson residuals for `alpha`), or the net leg's judged series when it judged (none for
 `signal_link`); `gain.net_annual` the arithmetic mean of the attribution return over the sessions the metrics read,
-× 252 (`Evaluation.gain_inputs`, held beside the evaluation, not in its `to_dict()`). A run whose family's earlier
+× 252; `gain.reference_compounded` the reference's compounded return a year over the same sessions, compounded as
+`metrics.cagr` is: the cash return for the excess return, the benchmark run for `alpha` and the active return, and
+when the net leg judged the matched book, the benchmark held at the net leg's exposure over cash, or the benchmark
+for its alpha (`Evaluation.gain_inputs`, held beside the evaluation, not in its `to_dict()`). A run whose family's earlier
 start entries recorded another useful gain discloses `useful_gain_changed` (the earlier values; its count, how
 many), also among `read_result`'s notices. Sentences round to
 `SENTENCE_PCT_DECIMALS` (1) for a return a year and `SENTENCE_SHARPE_DECIMALS` (2) for a Sharpe ratio; `numbers`
