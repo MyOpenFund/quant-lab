@@ -1810,8 +1810,9 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
    much);
 6. a decision the evaluation found not attainable: `cannot_answer` (`not_attainable`); else `significant`.
 
-A sentence calls the result a gain, a loss, or a shortfall for a `less` hypothesis (`gain.thing`), never a loss a
-gain. With a non-zero threshold, the detectable gain and the gain to settle are distances beyond it.
+A sentence calls the result a gain, a loss, a shortfall for a `less` hypothesis, or a result when it rounds to zero
+(`gain.thing`), never a loss a gain; bars, bounds and thresholds are printed with their sign, in the frame of the gain
+line (against the reference); `less` and `two_sided` hypotheses state the plausible range, not a mirrored best case. With a non-zero threshold, the detectable gain and the gain to settle are distances beyond it.
 
 **Two thresholds, two names.** After a run, a sentence compares the observed gain with the **bar it had to clear**
 (`numbers.bar_annual`: the critical value at the corrected level times the standard error of the mean, beyond the
@@ -2565,7 +2566,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
-| years needed | `years × (detectable / max(observed, useful gain))²`, proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |
+| years needed | `years × (detectable / gain beyond the threshold)²` with the gain `max(observed, useful gain)` (two-sided: the larger of the distance from the threshold and the useful gain beyond it), proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
 | null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
 | shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
