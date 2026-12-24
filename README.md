@@ -127,6 +127,21 @@ fix, and a ticker that reappears after a long gap is booked as a new company
 ([docs/BACKTEST.md](docs/BACKTEST.md#the-ledger)).
 Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs/BACKTEST.md)).
 
+Every backtest result answers two questions, in two sentences the engine writes into the result
+(`plain.gain_text` and `plain.conclusion_text`), which `quant-lab backtest run` prints in its summary and
+`quant-lab backtest show` and the report put first. **Does it gain?** is a fact about the past: the compounded return a year after costs,
+and against what the strategy is compared with (cash, the benchmark or a matched book). **Can we conclude?** says
+whether that gain can be told apart from luck once every variant tried is counted, in one of four answers:
+*significant* (still to confirm on a period kept aside), *cannot conclude* (the data are too short or too noisy
+for a gain of this size; the sentence says how many years would settle it), *no useful gain* (even the best
+plausible case stays below the gain set as worth having, one percent a year by default, `evaluation.useful_gain`)
+or *cannot answer* (a part of the test could not run; each reason comes with its fix). "Cannot conclude" is an
+answer, not a failure. Tested figures are given as an annual Sharpe ratio: the gain a year divided by how much
+the returns move in a year. Before a run, `quant-lab backtest validate strategy.yaml` says what the data can
+conclude on (`can_conclude`: the Sharpe ratio these years and this many tries can tell apart from luck). A
+language model that drives the commands for someone reads `quant-lab guide` first
+([docs/BACKTEST.md](docs/BACKTEST.md#the-conclusion)).
+
 A backtest is easy to flatter after the fact, so each sheet registers one quantity (excess return, alpha, active
 return, or the link between the score and the next returns) with its direction, and every run reports the
 checks with it. Every run is counted in a search ledger, so the result is corrected for the number of variants

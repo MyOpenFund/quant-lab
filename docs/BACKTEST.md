@@ -1769,7 +1769,12 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
   (`INITIAL_EQUITY_SOURCES` [OURS]); a non-finite return carries a curve flat (`CARRY_NONFINITE` [OURS], counted).
   The benchmark and the matched equal-weight book have no curve in the run directory: they appear in the side by
   side tables only.
-- **Sections**, in order: the header (sheet, run id, the `result.json` sha256, period); the run's own plain box;
+- **Sections**, in order: the header (sheet, run id, the `result.json` sha256, period); **the answer** (the
+  conclusion's gain line and conclusion sentence, then `why` and the `next` actions; for a result written before
+  results carried a `conclusion`, the block computed from the stored fields as `backtest show` computes it, with
+  the default useful gain and `computed_later`, and said so; a `conclusion` stored but not a block, or a result
+  the conclusion cannot read, joins `missing` as `conclusion`); the run's own plain box (`gain_text` and
+  `conclusion_text` first);
   the decision in plain words (the rule verbatim; the corrected analytic p with its route: Šidák over N_eff (1 for a
   run in no ledger), over the family's variants for the net leg or a long-biased book's plain leg, with the whole
   ledger's count when the result has `search.ledger_wide`, the DSR beside it as an indication; 1 − DSR or PSR for
@@ -2163,7 +2168,9 @@ examples never enter `model_dump`, so they change no sheet hash.
 ## Command line
 
 The backtest commands print JSON on stdout (`--json` is accepted and changes nothing; `explain --text` prints
-the plain text instead) and name no absolute path. `quant-lab schema strategy` prints `strategy_schemas()`
+the plain text instead) and name no absolute path. `quant-lab guide` prints the
+[guide for language-model clients](../src/quant_lab/guides/for_llm_clients.md) (package data) and exits `0`.
+`quant-lab schema strategy` prints `strategy_schemas()`
 (the bare `quant-lab schema` prints these with the study, pre-registration and result schemas).
 
 - `quant-lab backtest validate SHEET [--confirmatory] [--ledger PATH|off]` prints `validate_sheet(SHEET)` (the
@@ -2201,7 +2208,9 @@ the plain text instead) and name no absolute path. `quant-lab schema strategy` p
   `sheet_hash`), `data_fingerprint`, `decisions`, `workers`, `not_enough_data` (the decision's list, empty
   when the data can answer), `degraded_reasons` (the decision's list: `not_enough_data`, then `bankrupt`),
   `lookahead` (the status), `lookahead_box`, `journal`
-  (`ok`, `lines`, `last_hash`, `failed`), `answer`, `curves` (`booking_final`, `attribution_final`),
+  (`ok`, `lines`, `last_hash`, `failed`), `answer`, `conclusion` (`label`, `status`, `gain`: the gain line,
+  `text`: the conclusion sentence, the same as `plain.gain_text` and `plain.conclusion_text`), `curves`
+  (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `environment` (`QUANT_LAB_LEDGER`), `home` (`~/.quant-lab/ledger/`), `off` or the given
   directory as `run_dir` is shown; `recorded`; `run_id`, the run's id in the ledger, and `route` (`option`,
   `environment`, `home`); `prefix_hash`, the hash of the run's completion entry). A run has two ids: `run_id`, the
@@ -2283,6 +2292,11 @@ still exits `1`; with a vacuous look-ahead test as well, the code is `3` and bot
 
 ## For MCP clients
 
+Start with the one-page [guide for language-model clients](../src/quant_lab/guides/for_llm_clients.md)
+(`quant-lab guide` prints it; it ships in the package): what to ask before a run, what to show after it (the two
+sentences first), what to offer (`conclusion.next` only), and three rules with their reason. What follows is the
+field reference behind it.
+
 A client that drives the commands for a user (a brainstorm, then a run) reads these.
 
 1. `backtest validate SHEET` and ask the open `questions`, in their order, each writing its `field` (an option's
@@ -2292,14 +2306,17 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    (`<hypothesis or evaluation>.benchmark.entity`), `fill_time` (`schedule.time`,
    `execution.availability.cutoff_local`), `model_card` (`signal.model`), `family` (`family`), `nulls`
    (`evaluation.nulls.draws`) and `timing` (`evaluation.nulls.kind`, asked when there is a choice that changes what runs).
-   Hold the user's `nulls` answer until step 3: the estimate needs a sheet without draws. Show the `warnings`,
+   Hold the user's `nulls` answer until step 3: the estimate needs a sheet without draws. Read `can_conclude.text`
+   to the user before the run (and ask about a longer period on `hard_to_conclude`). Show the `warnings`,
    among them `time_shift_unreachable`, `time_shift_tight`, `net_leg_will_judge`, `benchmark_explains_little`,
    `no_costs` and `nulls_off`.
 2. `backtest explain SHEET --text` for the user's approval.
 3. A first exploratory run without null draws with `--null-estimate`: the summary's `null_estimate` gives the
    seconds a null of 200 draws (or the time shift's offsets) would take with the workers. Then write the held
    `nulls` answer (`evaluation.nulls.draws`).
-4. `backtest run SHEET`: show `plain.*`, `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`), `net_leg`,
+4. `backtest run SHEET`: show the summary's `conclusion` first, word for word (`gain`, then `text`: the result's
+   `plain.gain_text` and `plain.conclusion_text`), `conclusion.why` on request and `conclusion.next` as the only
+   actions offered; then, on request, `plain.*`, `decision` (`analytic_leg`, `degraded_reasons`, `bankrupt`), `net_leg`,
    `comparisons`, `costs`, `exposure`, `nulls.*.compared_on` and `p_net`, and the summary's `search`. A
    `timing_not_tested` disclosure (a relabelled book whose exposure varies) has no `validate` question on a book
    of 10 names or more: offer `evaluation.nulls.kind: time_shift` (it tests timing and selection together), then
@@ -2326,7 +2343,8 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    delistings `delisting_reversed`, `prices_resumed_as_new` (the amount not booked back for a held name),
    `late_after_reuse`, `implausible_growth`. `validate` also warns `fills_wait_for_publication` and
    `decisions_without_own_close` (closes known after the decision taken at them).
-7. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: its `plain`
+7. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: show
+   `conclusion_now` (the conclusion on today's count of tries) beside `conclusion` (the run's) when they differ; its `plain`
    starts with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
    (on the count then 0.053; at the run: recorded 0.053 by Šidák)"), `since` gives the runs and new
    variants recorded after it in its family and in the whole ledger, `notices` holds `runs_recorded_after` and
@@ -2336,8 +2354,8 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    `seed_twin_in_other_family`, `test_variants`, `seed_variants`, `net_leg_sidak_full_n`,
    `net_leg_threshold_raised` and `sidak_passes_dsr_does_not`; and `traded_without_cost`, `decimal_rate_above_one`
    and `cash_rate_high`. A `--ledger off` run exits 3 (`[not_recorded]`): recorded runs are the ones to show.
-8. `backtest report RUN_DIR` for a page to show or hand over: the same fields in plain words, with the gross, net
-   and cash curves; its `missing` names what the directory could not fill.
+8. `backtest report RUN_DIR` for a page to show or hand over: the answer first, then the same fields in plain
+   words, with the gross, net and cash curves; its `missing` names what the directory could not fill.
 
 Exit codes: `0` done; `1` an error or a refusal (a failed look-ahead test or journal check, a suspect dry run,
 an invalid sheet); `3` the run is complete but cannot answer (`degraded_reasons`, with `[degraded_data]`,

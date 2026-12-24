@@ -799,3 +799,82 @@ def test_an_ordered_list_marker_is_escaped_before_its_delimiter(text, want):
     assert rb._md_text(text) == want
     md = rb.to_markdown([rb.Para(text), rb.Bullets([text])])
     assert text not in md.splitlines() and f"- {text}" not in md.splitlines()
+
+
+# --- the answer first ------------------------------------------------------------------------------------
+
+RUNDIR_8063F1A = Path(__file__).resolve().parents[1] / "fixtures" / "rundir_8063f1a"
+
+
+def _section(md: str, heading: str) -> str:
+    start = md.index(f"## {heading}\n")
+    end = md.find("\n## ", start + 1)
+    return md[start : end if end != -1 else len(md)]
+
+
+def _lines(section: str) -> list[str]:
+    return [x for x in section.splitlines()[1:] if x.strip()]
+
+
+def test_report_answer_first(costly):
+    md, missing = _report(costly[0])
+    r = json.loads((costly[0] / "result.json").read_text(encoding="utf-8"))
+    c = r["conclusion"]
+    assert next(x for x in md.splitlines() if x.startswith("## ")) == "## The answer"
+    answer = _section(md, "The answer")
+    lines = _lines(answer)
+    assert lines[0] == rb._md_text(r["plain"]["gain_text"]) and lines[1] == rb._md_text(
+        r["plain"]["conclusion_text"]
+    )
+    assert rb._md_text(f"Why: {c['why']}") in lines
+    for action in c["next"]:
+        assert any(x.startswith(f"- {rb._md_text(action['action'])}") for x in lines)
+    assert "computed later" not in answer.lower()
+    from quant_lab.report.lint import lint_markdown
+
+    assert [i for i in lint_markdown(answer) if "jargon" in i] == []
+    assert "conclusion" not in missing
+
+
+def test_report_plain_lists_the_two_sentences_first(costly):
+    md, _ = _report(costly[0])
+    r = json.loads((costly[0] / "result.json").read_text(encoding="utf-8"))
+    lines = [x for x in _lines(_section(md, "In plain words")) if x.startswith("- ")]
+    assert lines[0] == f"- gain: {rb._md_text(r['plain']['gain_text'])}"
+    assert lines[1] == f"- conclusion: {rb._md_text(r['plain']['conclusion_text'])}"
+
+
+def test_report_old_result(tmp_path):
+    d = tmp_path / "run"
+    shutil.copytree(RUNDIR_8063F1A / "run", d)
+    r = json.loads((d / "result.json").read_text(encoding="utf-8"))
+    assert "conclusion" not in r
+    md, missing = _report(d)
+    answer = _section(md, "The answer")
+    assert "computed later from the stored fields" in answer
+    from quant_lab.backtest import conclude
+    from quant_lab.backtest.sheet import USEFUL_GAIN_DEFAULT
+
+    want = conclude(r, useful_gain=USEFUL_GAIN_DEFAULT, useful_gain_source="default", volatility_annual=None,
+                    net_mean_annual=None, computed_later=True)  # fmt: skip
+    lines = _lines(answer)
+    assert lines[0] == rb._md_text(want["gain"]["text"]) and lines[1] == rb._md_text(want["text"])
+    assert "conclusion" not in missing
+
+
+@pytest.mark.parametrize("bad", ["significant", [1, 2], 3])
+def test_report_a_conclusion_that_is_not_a_mapping_is_missing(costly, tmp_path, bad):
+    md, missing = _report(_variant(costly[0], tmp_path, lambda r: r.update(conclusion=bad)))
+    assert "conclusion" in missing
+    assert "The answer: not reported by this run." in _section(md, "The answer")
+
+
+def test_report_a_result_the_conclusion_cannot_read_is_missing(costly, tmp_path):
+    def broken(r):
+        del r["conclusion"]
+        r["decision"] = "not a mapping"
+        r["registered"] = [1]
+
+    md, missing = _report(_variant(costly[0], tmp_path, broken))
+    assert "## The answer" in md
+    assert isinstance(missing, dict)

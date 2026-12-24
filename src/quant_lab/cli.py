@@ -49,6 +49,7 @@ Subcommands (``quant-lab <command> --help`` for the options):
   backtests" in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
   later (``read_result``: the plain line prefixed "Šidák p on today's count X (on the count then Y; at the run: recorded
   Z by <route>)", the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+- ``guide``: prints the guide for language-model clients (package data ``quant_lab/guides/for_llm_clients.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -709,6 +710,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
                 "failed": sorted(k for k, v in check.checks.items() if not v.ok),
             },
             "answer": result.plain.answer,
+            "conclusion": _conclusion_summary(result.conclusion),
             "curves": {
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),
@@ -748,6 +750,34 @@ def _backtest_run(args: argparse.Namespace) -> int:
                         degraded_ok=args.degraded_ok) == EXIT_DEGRADED:  # fmt: skip
         code = EXIT_DEGRADED
     return code
+
+
+def _conclusion_summary(block: dict | None) -> dict:
+    """The run summary's two answers: ``label``, ``status``, ``gain`` (the gain line, ``plain.gain_text``) and
+    ``text`` (the conclusion sentence, ``plain.conclusion_text``); the rest is in ``result.json``."""
+    block = block or {}
+    return {
+        "label": block.get("label"),
+        "status": block.get("status"),
+        "gain": (block.get("gain") or {}).get("text"),
+        "text": block.get("text"),
+    }
+
+
+GUIDE = ("guides", "for_llm_clients.md")
+"""The guide for language-model clients, package data under ``quant_lab``."""
+
+
+def guide_text() -> str:
+    """The guide for language-model clients that drive the commands for a user (``quant-lab guide``)."""
+    from importlib.resources import files
+
+    return files("quant_lab").joinpath(*GUIDE).read_text(encoding="utf-8")
+
+
+def _guide(args: argparse.Namespace) -> int:
+    sys.stdout.write(guide_text())
+    return EXIT_OK
 
 
 def _search_summary(search: dict | None) -> dict:
@@ -1046,6 +1076,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--frac", type=float, default=0.8)
     sp.add_argument("--seed", type=int, default=0)
     sp.set_defaults(fn=_compare)
+
+    sp = sub.add_parser("guide", help="the guide for language-model clients (how to ask, show and offer)")
+    sp.set_defaults(fn=_guide)
 
     bt = sub.add_parser(
         "backtest",

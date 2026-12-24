@@ -30,3 +30,8 @@ jobs:
       - run: pip install -c constraints.txt build twine
       - run: python -m build
       - run: twine check dist/*
+      - name: The wheel ships the guide for language-model clients
+        run: >-
+          python -c "import glob, zipfile;
+          names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist();
+          assert 'quant_lab/guides/for_llm_clients.md' in names, 'the guide is not in the wheel'"
