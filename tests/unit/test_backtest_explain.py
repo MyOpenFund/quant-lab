@@ -233,7 +233,9 @@ def test_text_ends_with_the_exploratory_sentence():
     for name in SHEET_DICTS:
         ex = explain_sheet(example_sheet(name))
         assert ex.text.rstrip().endswith(EXPLORATORY_SENTENCE)
-    assert EXPLORATORY_SENTENCE == "Every run is exploratory until pre-registration exists: no yes or no."
+    assert EXPLORATORY_SENTENCE == (
+        "Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside."
+    )
 
 
 def test_explain_is_deterministic_and_ignores_key_order():
