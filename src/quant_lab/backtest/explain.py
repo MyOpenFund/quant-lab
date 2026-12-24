@@ -764,13 +764,30 @@ def hypothesis_sentence(s: StrategySheet) -> str:
     return HYPOTHESIS_TEMPLATES[key].format(cmp=_CMP[h.direction], threshold=t, benchmark=bench)
 
 
+def _percent(x: float) -> str:
+    """A share as a percent, ``0.01`` -> ``1 %`` (rounded at 10 decimals, so binary noise is never written)."""
+    return f"{fmt_number(round(float(x) * 100.0, 10))} %"
+
+
+def _useful_gain(s: StrategySheet, d: _Defaults) -> str:
+    """The useful gain: what a return quantity's gain must reach to count (stated as unused otherwise)."""
+    ev, h = s.evaluation, s.hypothesis
+    mark = d(ev, "useful_gain", "evaluation.useful_gain")
+    if h is None or h.quantity == "signal_link":
+        why = "no hypothesis" if h is None else "signal_link is not a return"
+        return f"The useful gain, {fmt_number(ev.useful_gain)}{mark}, is not used: {why}."
+    return (
+        f"A gain below {_percent(ev.useful_gain)} a year{mark} above the reference counts as no useful gain."
+    )
+
+
 def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
     h = s.hypothesis
     sentence = hypothesis_sentence(s)
     if h is None:
         d.paths.append("hypothesis")
-        return [sentence]
-    out = [sentence]
+        return [sentence, _useful_gain(s, d)]
+    out = [sentence, _useful_gain(s, d)]
     if "threshold" not in h.model_fields_set:
         d.paths.append("hypothesis.threshold")
     if h.quantity == "signal_link" and _one_entity(s):

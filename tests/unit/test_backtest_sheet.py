@@ -1000,3 +1000,81 @@ def test_a_mistyped_time_is_one_problem(bad, where):
     path = "schedule.time" if where == "schedule" else "execution.availability.cutoff_local"
     assert [(p.path, p.code) for p in e.problems] == [(path, "time_or_close")]
     assert "use close or a quoted HH:MM" in e.problems[0].message and "quote" in e.problems[0].fix
+
+
+# --- the useful gain ---------------------------------------------------------------------------------------
+
+
+def test_useful_gain_default():
+    assert parse_sheet(sheet_dict()).evaluation.useful_gain == 0.01
+
+
+def test_useful_gain_negative_refused():
+    e = raises_sheet(with_eval(useful_gain=-0.01))
+    assert [(p.path, p.code) for p in e.problems] == [("evaluation.useful_gain", "greater_than_equal")]
+    assert e.problems[0].fix
+
+
+def _with_threshold(quantity: str, threshold: float, useful_gain: float) -> dict:
+    h = {"quantity": quantity, "direction": "greater", "threshold": threshold}
+    return sheet_dict(hypothesis=h, evaluation={"useful_gain": useful_gain})
+
+
+def test_useful_gain_below_threshold():
+    # a threshold of 0.0001 a session is 0.0252 a year (252 sessions)
+    e = raises_sheet(_with_threshold("excess_return", 0.0001, 0.02))
+    p = problem(e, "useful_gain_below_threshold")
+    assert p.path == "evaluation.useful_gain" and p.fix and "0.0252" in p.message
+    assert parse_sheet(_with_threshold("excess_return", 0.0001, 0.03)).evaluation.useful_gain == 0.03
+    assert parse_sheet(_with_threshold("excess_return", -0.0001, 0.03)).evaluation.useful_gain == 0.03
+    e = raises_sheet(_with_threshold("excess_return", -0.0001, 0.02))
+    assert problem(e, "useful_gain_below_threshold")
+    for ug in (0.0, 0.02, 5.0):
+        assert parse_sheet(_with_threshold("signal_link", 0.05, ug)).evaluation.useful_gain == ug
+    # at its default, written or not, the useful gain is never refused: a sheet written before the field, or a
+    # run directory's sheet.yaml (every default written out), keeps loading
+    h = {"quantity": "excess_return", "direction": "greater", "threshold": 0.001}
+    assert parse_sheet(sheet_dict(hypothesis=h)).evaluation.useful_gain == 0.01
+    assert parse_sheet(_with_threshold("excess_return", 0.001, 0.01)).evaluation.useful_gain == 0.01
+
+
+def test_useful_gain_leaves_variant_hashes():
+    from explain_sheets import SHEET_DICTS
+    from quant_lab.backtest.search import inference_hash, rename_hash, seedless_hash
+    from quant_lab.backtest.sheet import VARIANT_REVISION
+
+    assert VARIANT_REVISION == 2
+    for name, pinned in VARIANT_HASHES.items():
+        s = parse_sheet(SHEET_DICTS[name]())
+        d = SHEET_DICTS[name]()
+        d.setdefault("evaluation", {})["useful_gain"] = (
+            0.06  # above the less example's threshold, 0.0504 a year
+        )
+        t = parse_sheet(d)
+        assert t.evaluation.useful_gain == 0.06
+        assert variant_hash(t) == variant_hash(s) == pinned
+        for f in (inference_hash, rename_hash, seedless_hash):
+            assert f(t) == f(s), (name, f.__name__)
+        assert sheet_hash(t) != sheet_hash(s)
+
+
+def test_sheet_hash_changes_once():
+    from explain_sheets import example_sheet, price_dict
+    from quant_lab.backtest.sheet import earlier_sheet_hash
+
+    s = example_sheet("price")
+    earlier = earlier_sheet_hash(s, revision=2)
+    assert earlier is not None and sheet_hash(s) != earlier
+    for ug in (0.01, 0.02):
+        d = price_dict()
+        d.setdefault("evaluation", {})["useful_gain"] = ug
+        assert earlier_sheet_hash(parse_sheet(d), revision=2) is None  # written, even at its default
+        assert earlier_sheet_hash(parse_sheet(d), revision=1) is None
+
+
+def test_earlier_sheet_hash_refuses_another_revision():
+    from quant_lab.backtest.sheet import earlier_sheet_hash
+
+    for r in (0, 3):
+        with pytest.raises(QuantLabError, match=r"^\[bad_option\]"):
+            earlier_sheet_hash(parse_sheet(sheet_dict()), revision=r)

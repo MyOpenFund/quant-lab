@@ -1963,3 +1963,50 @@ def test_a_rename_across_the_upgrade_is_detected_by_the_variant_hash():
     assert variant_in_other_family(mixed, starts[1]) == ("old", 1)
     assert variant_in_other_family(mixed, old) == ("new", 1)
     assert seed_twin_in_other_family(mixed, starts[1]) is None  # the same variant: not a seed twin
+
+
+# --- the useful gain on start entries ------------------------------------------------------------------------
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+def test_ledger_records_useful_gain(tmp_path):
+    from backtest_world import sheet_dict
+    from quant_lab.backtest import parse_sheet
+
+    book = SearchLedger(tmp_path / "led")
+    for ug, want in ((None, 0.01), (0.03, 0.03), (0, 0.0)):
+        d = sheet_dict() if ug is None else sheet_dict(evaluation={"useful_gain": ug})
+        rid = book.start(parse_sheet(d), data_fingerprint="fp", model_code_version={"source_sha256": "x"})
+        e = next(x for x in book.entries() if x.run_id == rid)
+        assert e.useful_gain == want and isinstance(e.useful_gain, float) and e.dump()["useful_gain"] == want
+        assert entry_hash(e) == e.hash
+    assert check_ledger(tmp_path / "led").ok
+    lines = (FIXTURES / "ledger_7beb545" / "entries.jsonl").read_text(encoding="utf-8").splitlines()
+    for line in lines:  # written before the field: dumped without it, each re-hashes to its stored hash
+        e = search._parse(line)
+        assert e.useful_gain is None and "useful_gain" not in e.dump() and entry_hash(e) == e.hash
+    done = next(json.loads(x) for x in lines if json.loads(x)["kind"] == "complete")
+    with pytest.raises(ValidationError, match="useful_gain is written on start entries only"):
+        search._parse(json.dumps({**done, "useful_gain": 0.01}))
+
+
+def _start(run_id: str, family: str | None, useful_gain: float | None) -> LedgerEntry:
+    return LedgerEntry(
+        kind="start", run_id=run_id, at=datetime(2026, 1, 1, tzinfo=UTC), prev_hash="0" * 64,
+        sheet_id="s", sheet_hash="h", family=family, data_fingerprint="fp", model_code_version={},
+        kind_of_run="run", prepared=False, useful_gain=useful_gain,
+    )  # fmt: skip
+
+
+def test_useful_gain_changed():
+    from quant_lab.backtest.search import useful_gain_changed
+
+    run = _start("r9", "f", 0.005)
+    prefix = [_start("r1", "f", 0.01), _start("r2", "f", 0.01), _start("r3", "f", 0.02),
+              _start("o1", "other", 0.5), _start("n1", "f", None), run]  # fmt: skip
+    assert useful_gain_changed(prefix, run) == (0.01, 0.02)
+    same = _start("r9", "f", 0.01)
+    assert useful_gain_changed([_start("r1", "f", 0.01), _start("o1", "other", 0.5), same], same) == ()
+    assert useful_gain_changed([_start("n1", "f", None), run], run) == ()
+    assert useful_gain_changed(prefix, _start("r9", "f", None)) == ()

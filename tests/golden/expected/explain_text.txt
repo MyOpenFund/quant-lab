@@ -54,6 +54,7 @@ The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its scores rank the next period's returns: a mean rank correlation greater than 0.
+The useful gain, 0.01 (default), is not used: signal_link is not a return.
 The test uses the EWC t of the mean rank correlation per decision; the decision rule asks for a p value below 0.05 after the Šidák correction for the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 
 Evaluation

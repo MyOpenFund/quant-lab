@@ -36,8 +36,21 @@ from quant_lab.errors import QuantLabError
 # ledger_family_ratio, implausible_growth, names_stopped_together, sparse_share, the classes' resume_beyond_bound
 # and prices_stop_share) and model params became hashed as the model validates them (a defaulted field enters
 # every sheet hash once), and again for the price example when it moved to ten years in the family
-# price-momentum. A description or an example never enters ``model_dump``, so it never changes a hash.
+# price-momentum, and again when the evaluation block gained useful_gain. A description or an example never
+# enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
+    "price": "c53e5442ff89a8024390ad65164b1533f7f55c6954617369cbfc92bc63419003",
+    "text": "2d1c797772d28d9cc853dcdbae1975e5dfa108d7ceddb4a9c1f92c3460ea980a",
+    "alpha": "b5e80e5a7fae593143cb31e87f289afd6957d9d32b9dcb287bb46f858d1e2913",
+    "less": "b5b9255fb72db02b6332cacda891e29f72eada1c7dbc0ed68f648f520df009cb",
+    "one_entity": "59d1395df71c3805d4fbe976c6e1fd30d08d0edcec579b1fcd092d297476801a",
+    "active": "cf6176eaa725f9a7aadc7712b8aadc85774008bc376300b1693e240e0e749743",
+    "no_hypothesis": "e71f51616d0f21dd3caf39d8ac1a56add607624c1c0e3d443bd2283745e94c90",
+}
+
+# The same fixtures' sheet hashes as quant-lab 8063f1a wrote them (sheet-hash revision 2, before
+# evaluation.useful_gain): ``earlier_sheet_hash(sheet, revision=2)`` recognises each.
+EARLIER_HASHES = {
     "price": "48ce8392771628e9941c8423831b8a6ca814241a3ab0593a7b2484fb4b33d91a",
     "text": "13de44fc235e275892bb9f90530daedd4077bbf36ac45971b1ad24d39344ee3f",
     "alpha": "a1a83e9d4be829f49b4ad31c36c36d9c5397cbba36194292b61f23663a6a564e",
@@ -373,6 +386,13 @@ def test_descriptions_do_not_change_hashes(name):
     assert sheet_hash(example_sheet(name)) == GOLDEN_HASHES[name]
 
 
+@pytest.mark.parametrize("name", sorted(EARLIER_HASHES))
+def test_the_earlier_hashes_are_recognised(name):
+    from quant_lab.backtest.sheet import earlier_sheet_hash
+
+    assert earlier_sheet_hash(example_sheet(name), revision=2) == EARLIER_HASHES[name]
+
+
 def test_price_example_file_hash_unchanged():
     from explain_sheets import PRICE_EXAMPLE
 
@@ -599,3 +619,20 @@ def test_explain_with_data_changes_only_the_mean_rate_sentence():
     a, b = bare.text.splitlines(), read.text.splitlines()
     assert len(a) == len(b) and sum(x != y for x, y in zip(a, b, strict=True)) == 1
     assert bare.defaults_applied == read.defaults_applied
+
+
+def test_explain_useful_gain_sentence():
+    gain = "A gain below 1 % a year (default) above the reference counts as no useful gain."
+    for name in ("price", "alpha", "less", "active"):
+        assert gain.replace(" (default)", "") in explain_sheet(example_sheet(name)).text.replace(
+            " (default)", ""
+        )
+    assert gain in explain_sheet(example_sheet("price")).text
+    d = price_dict()
+    d["evaluation"]["useful_gain"] = 0.035
+    text = explain_sheet(parse_sheet(d)).text
+    assert "A gain below 3.5 % a year above the reference counts as no useful gain." in text
+    for name in ("text", "one_entity", "no_hypothesis"):
+        text = explain_sheet(example_sheet(name)).text
+        assert "% a year" not in text and "counts as no useful gain" not in text
+        assert "useful gain" in text  # stated as unused

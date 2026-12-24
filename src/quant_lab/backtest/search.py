@@ -106,6 +106,7 @@ __all__ = [
     "seedless_hash",
     "since_run",
     "statistic_key",
+    "useful_gain_changed",
     "variant_in_other_family",
     "variant_key",
 ]
@@ -168,7 +169,8 @@ class LedgerEntry(_Strict):
     which entries written before them lack, the declared family, hypothesis, currency), the data
     fingerprint, the model code version, ``kind_of_run`` (``run`` or ``dryrun``), and how the run was driven:
     ``replay_sha256`` (the hash of the replayed predictions, or null), ``stop_after`` or ``stop_at`` (a cut
-    run) and ``prepared`` (a prepared rerun). ``complete``: the series file (exactly
+    run), ``prepared`` (a prepared rerun) and the sheet's ``useful_gain`` (absent from entries written before
+    it). ``complete``: the series file (exactly
     ``series/<run_id>.parquet``) and its sha256, the statistic's observation count ``n``, ``frequency``,
     ``quantity``, its non-annualised Sharpe, skewness, kurtosis (non-excess) and mean (``estimate``).
     ``fail``: ``error_code``."""
@@ -196,6 +198,7 @@ class LedgerEntry(_Strict):
     stop_after: int | None = None
     stop_at: AwareDatetime | None = None
     prepared: bool | None = None
+    useful_gain: float | None = None
     # complete
     series_file: str | None = None
     series_sha256: str | None = None
@@ -217,7 +220,7 @@ class LedgerEntry(_Strict):
         missing = [f for f in need if getattr(self, f) is None]
         if missing:
             raise ValueError(f"a {self.kind} entry needs {', '.join(missing)}")
-        for f in ("sharpe", "skew", "kurt", "estimate"):
+        for f in ("sharpe", "skew", "kurt", "estimate", "useful_gain"):
             v = getattr(self, f)
             if v is not None and not math.isfinite(v):
                 raise ValueError(f"{f} must be finite or null")
@@ -242,7 +245,7 @@ class LedgerEntry(_Strict):
         return json.loads(self.model_dump_json(by_alias=True, exclude=exclude or None))
 
 
-_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash", "rename_hash")
+_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash", "rename_hash", "useful_gain")
 """Fields added to the entry after the ledger format was first written: dumped only when set."""
 
 
@@ -769,6 +772,7 @@ class SearchLedger:
                 "kind_of_run": kind_of_run, "replay_sha256": replay_sha256,
                 "stop_after": None if stop_after is None else int(stop_after),
                 "stop_at": None if stop_at is None else stop_at.astimezone(UTC), "prepared": bool(prepared),
+                "useful_gain": float(sheet.evaluation.useful_gain),
             }
         )  # fmt: skip
         return run_id
@@ -1002,6 +1006,19 @@ def search_counts(entries: Sequence[LedgerEntry], sheet) -> SearchCounts:
         killed_or_failed=sum(1 for e in fam if e.run_id not in done),
         first_entry_at=entries[0].at if entries else None,
     )
+
+
+def useful_gain_changed(prefix: Sequence[LedgerEntry], start: LedgerEntry) -> tuple[float, ...]:
+    """The useful gains the family's earlier starts in ``prefix`` recorded that differ from ``start``'s, distinct
+    and in increasing order (a start without the field, written before it, is ignored); empty when ``start``
+    records none. A useful gain moved within a family is disclosed: it moves what counts as no useful gain."""
+    if start.useful_gain is None:
+        return ()
+    family = _entry_family(start)
+    seen = {e.useful_gain for e in prefix
+            if e.kind == "start" and e.run_id != start.run_id and e.useful_gain is not None
+            and _entry_family(e) == family}  # fmt: skip
+    return tuple(sorted(v for v in seen if v != start.useful_gain))
 
 
 def ledger_prefix(entries: Sequence[LedgerEntry], run_id: str) -> list[LedgerEntry]:

@@ -510,6 +510,10 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   booked back for a held name, from `FirstMark.across`), `late_after_reuse` and `implausible_growth`
   (`universe.delisting.implausible_growth`, 5). `MarkTracker(book, reuse_after_sessions=)`,
   `InstrumentBook(..., reuse_after_sessions=)`.
+- **Useful gain.** `evaluation.useful_gain` (default 0.01, a return a year above the reference; at least 0; for a
+  return quantity, a value moved from the default below `abs(hypothesis.threshold)` × 252 is refused,
+  `[useful_gain_below_threshold]`) says what gain is worth having; `explain` states it. It leaves the variant hash
+  and enters the sheet hash; ledger start entries record it (`search.useful_gain_changed`).
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -558,6 +562,12 @@ written against the development tree:
   `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
+- **`evaluation.useful_gain` moves every sheet hash once** (sheet-hash revision 3; variant, inference, rename and
+  seedless hashes do not move). A run directory written before it still checks, with and without data:
+  `earlier_sheet_hash(sheet, revision=2)` recognises its sheet (`earlier_sheet_hash` takes `revision`, default 1).
+  A null checkpoint written before it is bound to the old sheet hash and is discarded on resume. Older code refuses
+  a sheet that writes `useful_gain` and a ledger whose start entries record it (entries forbid unknown fields): do
+  not share a ledger between versions.
 - `--ledger off` runs (and runs of the library with `RunOptions(ledger=False)`) are degraded (`not_recorded`)
   and exit 3.
 - Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar
