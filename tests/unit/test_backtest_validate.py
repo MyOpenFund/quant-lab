@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import math
 from datetime import date, timedelta
 
 import pytest
@@ -191,7 +192,7 @@ def test_confirmatory_requirements():
 def test_complete_sheet_passes_confirmatory_and_asks_nothing():
     v = validate_sheet(complete(), confirmatory=True)
     assert v.ok and v.errors == () and v.questions == ()
-    assert codes(v.warnings) == {"catalog_not_checked"}
+    assert codes(v.warnings) == {"catalog_not_checked", "hard_to_conclude"}  # one year of data
 
 
 def test_confirmatory_cash_rate_for_excess_return_and_alpha():
@@ -1513,3 +1514,112 @@ def test_every_fix_of_fills_at_the_same_close_validates(schedule):
         alone = sheet_dict(schedule={**schedule, "time": "10:00"},
                            execution={"availability": {"cutoff_local": "10:00"}})  # fmt: skip
         assert "orders_cannot_fill" in codes(validate_sheet(alone).errors)
+
+
+# --- what the data can conclude on --------------------------------------------------------------------------
+
+
+def years_sheet(start: str, end: str, **over) -> dict:
+    as_of = (date.fromisoformat(end) + timedelta(days=31)).isoformat() + "T00:00:00Z"
+    return sheet_dict(period={"start": start, "end": end, "as_of": as_of}, **over)
+
+
+def recorded_variants(path, d: dict, seeds) -> None:
+    """One start entry per seed of ``d`` (each seed is another variant of its family)."""
+    from quant_lab.backtest import SearchLedger
+
+    led = SearchLedger(path)
+    for seed in seeds:
+        led.start(parse_sheet({**d, "seed": seed}), data_fingerprint="fp", model_code_version={})
+
+
+def test_can_conclude_example_values(tmp_path):
+    from quant_lab.backtest.conclusion import fill
+    from quant_lab.backtest.metrics import PERIODS_PER_YEAR
+
+    d = years_sheet("2005-01-03", "2018-12-31")
+    recorded_variants(tmp_path / "led", d, range(100, 111))  # 11 other variants of the family
+    cc = validate_sheet(d, ledger=tmp_path / "led").can_conclude
+    sessions = len(TradingCalendar("XNYS").sessions_in_range(date(2005, 1, 3), date(2018, 12, 31)))
+    assert cc.years == pytest.approx(sessions / PERIODS_PER_YEAR) and sessions != 14 * PERIODS_PER_YEAR
+    assert cc.tries == 12 and cc.tries_source == "ledger" and cc.recorded is False
+    assert cc.sharpe_needed == pytest.approx(0.92791, abs=1e-3)
+    assert cc.level == 0.05 and cc.corrected_level == pytest.approx(1 - 0.95 ** (1 / 12))
+    out = cc.to_dict()
+    assert set(out) == {"years", "tries", "tries_source", "recorded", "level", "corrected_level",
+                        "sharpe_needed", "text", "note"}  # fmt: skip
+    for path in ("years", "tries", "sharpe_needed"):
+        assert fill("{{ " + path + " | num }}", out) in cc.text
+    assert fill("{{ sharpe_needed | num }}", out) == "0.93"
+    assert "about" in cc.text and "a first run without nulls gives it" in cc.text
+    assert cc.note is not None and "pessimistic" in cc.note
+    assert validate_sheet(d, ledger=tmp_path / "led").to_dict()["can_conclude"] == out
+
+
+def test_tries_from_ledger(tmp_path):
+    d = years_sheet("2005-01-03", "2018-12-31")
+    led = tmp_path / "led"
+    recorded_variants(led, d, [7, 8, 9])  # this variant (seed 7) and two others
+    recorded_variants(led, {**d, "id": "another-family"}, [1, 2, 3, 4])
+    cc = validate_sheet(d, ledger=led).can_conclude
+    assert cc.tries == 3 and cc.recorded is True  # already recorded: no +1; the other family is ignored
+    cc = validate_sheet({**d, "seed": 10}, ledger=led).can_conclude
+    assert cc.tries == 4 and cc.recorded is False
+    none = validate_sheet(d).can_conclude
+    assert none.tries == 1 and none.tries_source == "no_ledger" and none.recorded is False
+    assert none.note == "no ledger read: counted as one try"
+    off = validate_sheet(d, ledger=False).can_conclude
+    assert off.tries == 1 and off.tries_source == "no_ledger" and off.note == none.note
+    missing = validate_sheet(d, ledger=tmp_path / "nowhere").can_conclude
+    assert missing.tries == 1 and missing.tries_source == "ledger" and missing.note is None
+    assert not (tmp_path / "nowhere").exists()  # reading creates nothing
+
+
+def test_hard_to_conclude(tmp_path):
+    from quant_lab.backtest.validate import CAN_CONCLUDE_WARN_SHARPE
+
+    d = years_sheet("2015-01-02", "2019-12-31")
+    recorded_variants(tmp_path / "led", d, range(100, 119))  # 19 others: 20 tries
+    v = validate_sheet(d, ledger=tmp_path / "led")
+    assert v.can_conclude.tries == 20 and v.can_conclude.sharpe_needed == pytest.approx(1.63, abs=0.01)
+    assert v.can_conclude.sharpe_needed > CAN_CONCLUDE_WARN_SHARPE == 1.0
+    (w,) = at(v.warnings, "hard_to_conclude")
+    assert w.path == "period.start" and "longer period" in w.fix and v.ok
+    long = validate_sheet(years_sheet("1990-01-02", "2019-12-31"))
+    assert long.can_conclude.sharpe_needed < 1.0 and not at(long.warnings, "hard_to_conclude")
+    short = validate_sheet(years_sheet("2020-01-02", "2020-06-30"))
+    assert short.can_conclude.years < 1.0 and math.isfinite(short.can_conclude.sharpe_needed)
+    assert at(short.warnings, "hard_to_conclude") and "less than a year" in short.can_conclude.text
+
+
+def test_signal_link_can_conclude():
+    d = years_sheet(
+        "2005-01-03", "2018-12-31", hypothesis={"quantity": "signal_link", "direction": "greater"}
+    )
+    cc = validate_sheet(d).can_conclude
+    assert cc.sharpe_needed is None and "rank correlation" in cc.text
+    assert not at(validate_sheet(d).warnings, "hard_to_conclude")
+
+
+def test_two_sided_needs_more():
+    one = validate_sheet(years_sheet("2005-01-03", "2018-12-31")).can_conclude
+    two = validate_sheet(years_sheet("2005-01-03", "2018-12-31", hypothesis={
+        "quantity": "excess_return", "direction": "two_sided"})).can_conclude  # fmt: skip
+    assert two.sharpe_needed > one.sharpe_needed
+
+
+def test_bad_sheet_has_no_can_conclude():
+    bad = sheet_dict(schedule={"weekly": "someday"})
+    v = validate_sheet(bad)
+    assert not v.ok and v.can_conclude is None and v.to_dict()["can_conclude"] is None
+    unknown = sheet_dict(schedule={"weekly": "tue", "calendar": "NOPE"})
+    v = validate_sheet(unknown)
+    assert "unknown_calendar" in codes(v.errors) and v.can_conclude is None
+
+
+def test_can_conclude_sentences_lint():
+    from quant_lab.backtest.validate import CAN_CONCLUDE_TEXT
+    from quant_lab.report.lint import lint_narrative
+
+    for t in CAN_CONCLUDE_TEXT.values():
+        assert lint_narrative(t, plain_section=True) == [], t

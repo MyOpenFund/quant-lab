@@ -63,6 +63,12 @@
       "fix": "set cost_bp on each class (one way, bp of the traded value)"
     },
     {
+      "path": "period.start",
+      "code": "hard_to_conclude",
+      "message": "with less than a year of data and 1 try counted, only a Sharpe ratio above about 3.54 can be told apart from luck, and few strategies show that much",
+      "fix": "is a longer period available? An earlier period.start lowers the Sharpe ratio needed"
+    },
+    {
       "path": "universe.delisting.delisting_return.long",
       "code": "delisting_return_favourable",
       "message": "a delisted long gains +5%: delisting then pays the strategy",
@@ -308,5 +314,16 @@
       },
       "default_consequence": "auto: the time shift, which cannot run here (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 0.5 years)"
     }
-  ]
+  ],
+  "can_conclude": {
+    "years": 0.49206349206349204,
+    "tries": 1,
+    "tries_source": "no_ledger",
+    "recorded": false,
+    "level": 0.05,
+    "corrected_level": 0.05,
+    "sharpe_needed": 3.5446511526671687,
+    "text": "With less than a year of data and 1 try counted, you will only be able to conclude on a Sharpe ratio above about 3.54 (the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a first run without nulls gives it.",
+    "note": "no ledger read: counted as one try"
+  }
 }

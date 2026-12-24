@@ -478,7 +478,7 @@ def _plain(v: float) -> str:
 
 def _fmt_num(path: str, v: float) -> str:
     leaf = path.rsplit(".", 1)[-1]
-    if leaf.endswith("sharpe"):
+    if "sharpe" in leaf.split("_"):
         return f"{v:.{SENTENCE_SHARPE_DECIMALS}f}"
     if leaf == "years_needed":
         return str(math.ceil(v))
