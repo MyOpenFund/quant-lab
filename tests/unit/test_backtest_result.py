@@ -1417,6 +1417,9 @@ def test_conclusion_of_reads_a_result_or_its_body(tmp_path):
 
     d = _rundir("rundir_8063f1a", tmp_path)
     f = d / "run" / "result.json"
-    by_model, by_body = conclusion_of(load_strategy_result(f)), conclusion_of(json.loads(f.read_text("utf-8")))
+    by_model, by_body = (
+        conclusion_of(load_strategy_result(f)),
+        conclusion_of(json.loads(f.read_text("utf-8"))),
+    )
     assert by_model == by_body and by_body["numbers"]["useful_gain_source"] == "default"
     assert by_body["computed_later"] is True
