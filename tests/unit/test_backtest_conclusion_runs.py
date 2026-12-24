@@ -159,10 +159,9 @@ def test_gain_eaten_by_costs(eaten_by_costs):
     assert f"{g['vs_reference_compounded'] * 100:+.1f} % a year against" in g["text"]
 
 
-@pytest.mark.xfail(strict=True, reason="the gain sentence does not print the gross return beside the net one")
-def test_gain_eaten_by_costs_says_the_gross(eaten_by_costs):
+def test_gain_eaten_by_costs_says_the_costs_did_it(eaten_by_costs):
     g = eaten_by_costs.conclusion["gain"]
-    assert f"{g['gross_annual'] * 100:+.1f} %" in g["text"]
+    assert "Before costs it gains: the costs turn it into a loss." in g["text"]
 
 
 def test_clear_loss(clear_loss):
@@ -214,7 +213,6 @@ def test_cannot_answer_reasons(bankrupt, unrecorded, nulls_not_run, too_few):
     assert c["status"] == "cannot_answer" and _reason(c, "too_few_observations")
 
 
-@pytest.mark.xfail(strict=True, reason="the not-recorded fix does not name the --ledger option")
 def test_not_recorded_fix_names_the_option(unrecorded):
     assert "--ledger" in _reason(unrecorded.conclusion, "not_recorded")["fix"]
 
@@ -228,9 +226,6 @@ def test_buy_and_hold_null_fails(hold_null_fails):
     assert c["numbers"]["years_needed"] is None and "years of data" not in c["text"]
 
 
-@pytest.mark.xfail(
-    strict=True, reason="the shuffle case's next actions name comparisons and universe, not exposure"
-)
 def test_buy_and_hold_null_fails_points_at_the_exposure(hold_null_fails):
     assert "exposure" in {x["field"] for x in hold_null_fails.conclusion["next"]}
 

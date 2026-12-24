@@ -320,7 +320,7 @@ REASONS: dict[str, tuple[str, str | None, str]] = {
     "net_leg_exposure_clamped": ("the exposure is beyond what the matched book can hold", "portfolio.gross",
                                  "lower the exposure"),
     "not_recorded": ("the run was not recorded in the search ledger, so its tries cannot be counted", None,
-                     "run again with the ledger on"),
+                     "run again without --ledger off, so the ledger counts every try"),
     "no_hypothesis": ("no hypothesis was declared", "hypothesis", "declare a hypothesis in the sheet"),
     "nulls_not_run": ("the shuffle test did not run", "evaluation.nulls.draws",
                       "set evaluation.nulls.draws and run again"),
@@ -362,6 +362,7 @@ TEMPLATES: dict[str, str] = {
                     "({{ gain.vs_reference_compounded | pct }} a year, compounded), against the hypothesis.",
     "gain.yes.less.short": "Yes: it underperforms {{ gain.reference_words }}, as hypothesised.",
     "gain.no.less.short": "No: it does not underperform {{ gain.reference_words }}, against the hypothesis.",
+    "gain.costs": " Before costs it gains: the costs turn it into a loss.",
     "gain.swings": " Its returns swing enough to turn a gain in the tests below into a compounded shortfall.",
     "gain.swings.up": " Compounding turns a shortfall in the tests below into a compounded gain.",
     "gain.not_a_return": "The signal's average rank correlation with the next returns is {{ gain.vs_reference | num }}; a correlation is not a gain in money.",
@@ -479,7 +480,9 @@ NEXT: dict[str, list[dict[str, Any]]] = {
          "why": "cannot conclude is an answer, not a failure"},
     ],
     "cannot_conclude.shuffle": [
-        {"action": "look at the exposure and the benchmark comparison", "field": "comparisons", "new_try": False,
+        {"action": "look at the book's exposure", "field": "exposure", "new_try": False,
+         "why": "holding the market alone can earn this much"},
+        {"action": "look at the benchmark comparison", "field": "comparisons", "new_try": False,
          "why": "the gain may come from the market rather than the signal"},
         {"action": "a different universe, decided before looking at its result", "field": "universe",
          "new_try": True, "why": f"the names may carry the gain; {_NEW_TRY}"},
@@ -677,6 +680,9 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
     elif vs_comp is None:
         key += ".nocomp" if comp is not None else ".short"
     out["text"] = fill(TEMPLATES[key], {"gain": out})
+    gross = out["gross_annual"]
+    if out["gains"] == "no" and leg.direction != "less" and gross is not None and gross > 0.0:
+        out["text"] += TEMPLATES["gain.costs"]
     if vs_comp is not None and (vs_comp > 0.0) != (vs > 0.0) and vs != 0.0:
         out["text"] += TEMPLATES["gain.swings" if vs > 0.0 else "gain.swings.up"]
     return out
