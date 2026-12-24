@@ -1606,9 +1606,12 @@ The evaluation blocks of `result.json` (absent, `None`, for a run cut before its
 (`target_mean`, `realised`, ...), `net_leg`, `comparisons` (`cash`, `equal_weight`, `benchmark`, `alpha`) and
 `costs` (`break_even_bp`, `break_even_multiple`, `net_at` with each entry's `direction`, `loses_before_costs`,
 ...). `nulls.*.p` is the p of the compared statistic (gross returns for a strategy-return quantity) under the
-same schema id: `compared_on` says which. The null run-time estimate is never written.
+same schema id: `compared_on` says which. The null run-time estimate is never written. Every result also carries
+`conclusion` ([The conclusion](#the-conclusion)), computed from the result body as written (a cut run's reads
+`cannot_answer`, `evaluation_not_run`); results written before it have none.
 
-The plain box (`plain`): `question`, `answer`, `lookahead`, `n_variants` (the ledger's and the family's counts,
+The plain box (`plain`): `question`, `gain_text` and `conclusion_text` (the conclusion's two sentences, first),
+`answer`, `lookahead`, `n_variants` (the ledger's and the family's counts,
 "(the sheet id: no family declared)" when the family is the default, the identical series merged), `mde_text`
 (with its annualised figure), `confidence` (the leg that judged: the corrected analytic p or the net leg's
 "judged against an equal-weight book at <x>x exposure: t <t>, Šidák p <p> over <n> trials", or "judged against the
@@ -1808,7 +1811,17 @@ stored.
 
 `conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
 (`{action, field, new_try, why}`; an action that makes a new variant says it counts as a new try).
-`conclusion.computed_later` marks a block built for a result that had none. Sentences round to
+`conclusion.computed_later` marks a block built for a result that had none.
+
+**What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`
+raised to `abs(hypothesis.threshold)` × 252 for a return quantity (`sheet.effective_useful_gain` [OURS]), so no
+useful gain is never claimed inside the threshold; `explain` states the same value and says when the threshold
+raised it. `numbers.volatility_annual` is the standard deviation (ddof 1) of the judged series a session × √252: the
+registered series (the Dimson residuals for `alpha`), or the net leg's judged series when it judged (none for
+`signal_link`); `gain.net_annual` the arithmetic mean of the attribution return over the sessions the metrics read,
+× 252 (`Evaluation.gain_inputs`, held beside the evaluation, not in its `to_dict()`). A run whose family's earlier
+start entries recorded another useful gain discloses `useful_gain_changed` (the earlier values; its count, how
+many), also among `read_result`'s notices. Sentences round to
 `SENTENCE_PCT_DECIMALS` (1) for a return a year and `SENTENCE_SHARPE_DECIMALS` (2) for a Sharpe ratio; `numbers`
 keeps full precision.
 
@@ -1853,7 +1866,8 @@ counts the result records (ledger runs, family runs, first entry) [OURS]; withou
 `run_not_in_ledger`. `backtest show` prints `run_id`, `sheet`, `plain`, `decision`, `since` and `notices` as JSON;
 exit 0, 1 on an error, a missing directory or result (named), or a directory not `completed`. Its `notices` also
 carry the run's own search disclosures, prefixed "at the run:" (`ledger_not_default`, `family_small_ledger_large`,
-`variant_in_other_family`, `seed_twin_in_other_family`, `test_variants`, `seed_variants`; `SEARCH_NOTICE_CODES`), and
+`variant_in_other_family`, `seed_twin_in_other_family`, `test_variants`, `seed_variants`, `useful_gain_changed`;
+`SEARCH_NOTICE_CODES`), and
 `renamed` also reads an identical stored series in another family (`by: series`; `by: variant` for the variant
 fields but the sheet id, `rename_hash`). When nothing moved, `plain` says "unchanged since the run"; the whole
 ledger's p is added whenever it differs from the family's.
@@ -2364,6 +2378,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | implausible growth | a single booked growth beyond x5 or /5 with no split in its segment is disclosed (`implausible_growth`) | `DelistingSpec.implausible_growth` (5) | [OURS] |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
 | useful gain | 0.01, a return a year above the reference; out of the variant hash, in the sheet hash | `EvaluationSpec.useful_gain`, `sheet.USEFUL_GAIN_DEFAULT` | [OURS] |
+| effective useful gain | `max(evaluation.useful_gain, abs(hypothesis.threshold) × 252)` for a return quantity, in the conclusion and `explain` | `sheet.effective_useful_gain` | [OURS] |
 | useful gain below the threshold | refused only when moved from its default (a sheet at 0.01 loads whatever its threshold, as a run directory's `sheet.yaml`, which writes every default, must) | `sheet._evaluation_checks` | [OURS] |
 | earlier sheet hashes | revision 1 (7beb545) and revision 2 (8063f1a, before `useful_gain`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |

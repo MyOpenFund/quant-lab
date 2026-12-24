@@ -68,6 +68,7 @@ __all__ = [
     "build_sheet_catalog",
     "canonical_sheet",
     "collect_sheet",
+    "effective_useful_gain",
     "load_sheet",
     "load_sheet_raw",
     "parse_sheet",
@@ -792,6 +793,19 @@ class SearchSpec(_Strict):
 USEFUL_GAIN_DEFAULT = 0.01
 """``evaluation.useful_gain``'s default: one percent a year above the reference [OURS]. A sheet at this value is
 never refused for a threshold above it (``[useful_gain_below_threshold]`` reads a value moved from it)."""
+
+
+def effective_useful_gain(sheet: StrategySheet) -> float:
+    """The useful gain a conclusion uses: ``evaluation.useful_gain``, raised to the hypothesis threshold a year
+    (``abs(threshold) x PERIODS_PER_YEAR``) for a return quantity, so no useful gain is never claimed inside the
+    threshold [OURS]; the sheet's value for ``signal_link`` and without a hypothesis."""
+    from quant_lab.backtest.metrics import PERIODS_PER_YEAR
+
+    ug = float(sheet.evaluation.useful_gain)
+    h = sheet.hypothesis
+    if h is None or h.quantity == "signal_link":
+        return ug
+    return max(ug, abs(float(h.threshold)) * PERIODS_PER_YEAR)
 
 
 class EvaluationSpec(_Strict):

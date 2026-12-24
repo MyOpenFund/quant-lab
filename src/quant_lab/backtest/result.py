@@ -43,7 +43,11 @@ and the plain box answers "indication, not a test". Fields:
   (``evaluation_not_run``);
 - ``ledger``: the run's search-ledger identity, ``{run_id, prefix_hash}`` (``None`` for a run recorded in no
   ledger, and in results written before it), read by ``read_result``;
-- ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
+- ``conclusion``: does it gain, can we conclude (``conclusion.conclude`` on the result body as written, with the
+  effective useful gain ``sheet.effective_useful_gain`` and ``Evaluation.gain_inputs``; a cut run's cannot answer);
+  ``None`` in results written before it;
+- ``plain``: the question, the conclusion's two sentences (``gain_text``, ``conclusion_text``), the answer, the
+  look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
   number a field of the result; the net leg's line when it judges the analytic leg) and what the run does not
   show.
 
@@ -69,9 +73,11 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from quant_lab.backtest.conclusion import conclude
 from quant_lab.backtest.jobs import scrub_paths
 from quant_lab.backtest.journal import check_journal_lines, journal_genesis
 from quant_lab.backtest.metrics import excess_returns, performance_metrics
+from quant_lab.backtest.sheet import effective_useful_gain
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
 from quant_lab.stats.hac import hac_mean
@@ -222,6 +228,8 @@ class Notice(_M):
 
 class PlainBox(_M):
     question: str
+    gain_text: str | None = None
+    conclusion_text: str | None = None
     answer: Literal["indication, not a test"]
     lookahead: str
     n_variants: str | None = None
@@ -269,6 +277,7 @@ class StrategyResult(_M):
     comparisons: dict[str, dict[str, Any]] | None = None
     costs: dict[str, Any] | None = None
     ledger: dict[str, str] | None = None
+    conclusion: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -632,7 +641,16 @@ def build_strategy_result(res) -> StrategyResult:
             "what_it_does_not_show": does_not_show,
         },
     }
-    return StrategyResult.model_validate(_safe(body))
+    first = StrategyResult.model_validate(_safe(body))
+    written = first.model_dump(mode="json", by_alias=True)  # the body as result.json holds it
+    inputs = ev.gain_inputs if ev is not None else {}
+    block = conclude(
+        written, useful_gain=effective_useful_gain(sheet),
+        volatility_annual=inputs.get("volatility_annual"), net_mean_annual=inputs.get("net_mean_annual"),
+    )  # fmt: skip
+    written["conclusion"] = block
+    written["plain"].update(gain_text=block["gain"]["text"], conclusion_text=block["text"])
+    return StrategyResult.model_validate(written)
 
 
 def _ledger_record(res) -> dict[str, str] | None:
@@ -965,6 +983,7 @@ SEARCH_NOTICE_CODES = (
     "seed_twin_in_other_family",
     "test_variants",
     "seed_variants",
+    "useful_gain_changed",
 )
 """The run's search disclosures that ``read_result`` carries into its notices."""
 

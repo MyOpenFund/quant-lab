@@ -623,11 +623,20 @@ def test_explain_with_data_changes_only_the_mean_rate_sentence():
 
 def test_explain_useful_gain_sentence():
     gain = "A gain below 1 % a year (default) above the reference counts as no useful gain."
-    for name in ("price", "alpha", "less", "active"):
-        assert gain.replace(" (default)", "") in explain_sheet(example_sheet(name)).text.replace(
-            " (default)", ""
-        )
-    assert gain in explain_sheet(example_sheet("price")).text
+    for name in ("price", "alpha"):
+        assert gain in explain_sheet(example_sheet(name)).text
+    # a threshold above the useful gain a year raises it: the conclusion uses the larger
+    raised = ("A gain below 2.52 % a year above the reference counts as no useful gain: the hypothesis threshold "
+              "a year, above the useful gain of 1 % (default).")  # fmt: skip
+    assert raised in explain_sheet(example_sheet("active")).text
+    less = (
+        "A shortfall smaller than 5.04 % a year below the reference counts as no useful gain: the hypothesis"
+    )
+    assert less in explain_sheet(example_sheet("less")).text
+    d = price_dict()
+    d["hypothesis"]["direction"] = "two_sided"
+    two = "A difference within 1 % a year (default) either way of the reference counts as no useful gain."
+    assert two in explain_sheet(parse_sheet(d)).text
     d = price_dict()
     d["evaluation"]["useful_gain"] = 0.035
     text = explain_sheet(parse_sheet(d)).text

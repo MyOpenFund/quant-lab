@@ -34,7 +34,13 @@ from quant_lab.backtest.nulls import (
 )
 from quant_lab.backtest.portfolio import effective_net, has_short_leg
 from quant_lab.backtest.search import effective_family
-from quant_lab.backtest.sheet import EW_EXPOSURE_MAX, STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
+from quant_lab.backtest.sheet import (
+    EW_EXPOSURE_MAX,
+    STRATEGY_SCHEMA,
+    EncoderFreeBaseline,
+    StrategySheet,
+    effective_useful_gain,
+)
 
 __all__ = [
     "BLOCKS",
@@ -776,9 +782,19 @@ def _useful_gain(s: StrategySheet, d: _Defaults) -> str:
     if h is None or h.quantity == "signal_link":
         why = "no hypothesis" if h is None else "signal_link is not a return"
         return f"The useful gain, {fmt_number(ev.useful_gain)}{mark}, is not used: {why}."
-    return (
-        f"A gain below {_percent(ev.useful_gain)} a year{mark} above the reference counts as no useful gain."
-    )
+    eff = effective_useful_gain(s)
+    raised = eff > float(ev.useful_gain)
+    size = f"{_percent(eff)} a year{'' if raised else mark}"
+    if h.direction == "less":
+        head = f"A shortfall smaller than {size} below the reference"
+    elif h.direction == "two_sided":
+        head = f"A difference within {size} either way of the reference"
+    else:
+        head = f"A gain below {size} above the reference"
+    if raised:
+        return (f"{head} counts as no useful gain: the hypothesis threshold a year, above the useful gain of "
+                f"{_percent(ev.useful_gain)}{mark}.")  # fmt: skip
+    return f"{head} counts as no useful gain."
 
 
 def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:

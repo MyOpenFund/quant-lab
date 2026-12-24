@@ -387,6 +387,7 @@ def index_book_world(
     n_long: int | None = None,
     rotate: bool = False,
     timing: bool = False,
+    start_year: int = 2010,
 ) -> IndexBookWorld:
     """A one-factor market: every name earns the market return (``drift_annual``, ``vol_annual``) plus its own noise
     (``idio_annual``). The strategy holds ``n_long`` names (default: every name without a selection edge, the first
@@ -394,14 +395,15 @@ def index_book_world(
     ``selection_annual`` more a year while held. ``rotate``: a new random set of ``n_long`` names at every decision
     (the edge follows it, so the book trades about its whole long leg each week); ``timing``: at each decision the
     book holds its names or stays in cash, a coin flip independent of the returns. An index ``SPX`` follows the
-    market. Costs ``cost_bp`` a trade."""
+    market. Costs ``cost_bp`` a trade. The run starts on the first session of ``start_year`` (a month of history
+    before it)."""
     from quant_lab.backtest.schedule import decision_schedule
     from quant_lab.pit.calendar import TradingCalendar
 
     cal = TradingCalendar("XNYS")
-    start = date(2010, 1, 4)
-    end = date(2010 + years - 1, 12, 31)
-    hist = cal.sessions_in_range(date(2009, 12, 1), date(2009, 12, 31))
+    start = cal.sessions_in_range(date(start_year, 1, 1), date(start_year, 1, 31))[0]
+    end = date(start_year + years - 1, 12, 31)
+    hist = cal.sessions_in_range(date(start_year - 1, 12, 1), date(start_year - 1, 12, 31))
     days = hist + cal.sessions_in_range(start, end)
     names = [f"N{i:02d}" for i in range(n_names)]
     if n_long is None:

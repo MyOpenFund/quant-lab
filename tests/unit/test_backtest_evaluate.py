@@ -1806,3 +1806,48 @@ def test_a_rename_alone_gives_the_whole_ledger_count(tmp_path):
     c = _codes(e)
     assert "variant_in_other_family" in c and "family_small_ledger_large" not in c
     assert e.search.ledger_wide is not None and e.search.ledger_wide["n_eff"] >= e.search.n_eff
+
+
+# --- the inputs of the conclusion the result does not store elsewhere ---------------------------------------------
+
+
+def test_gain_inputs_on_the_registered_leg(s, cat, real):
+    from quant_lab.backtest.inference import metrics_cut
+
+    e = evaluate(s, cat, real)
+    assert e.decision["analytic_leg"] == "registered"
+    v = np.asarray(real.statistic.values, dtype=float)
+    v = v[np.isfinite(v)]
+    assert e.gain_inputs["volatility_annual"] == pytest.approx(np.std(v, ddof=1) * math.sqrt(252), rel=1e-12)
+    eq, _ = metrics_cut(real)
+    r = eq["attribution_return"].to_numpy(dtype=float)
+    assert e.gain_inputs["net_mean_annual"] == pytest.approx(np.mean(r[np.isfinite(r)]) * 252, rel=1e-12)
+    assert "gain_inputs" not in e.to_dict()
+
+
+def test_gain_inputs_on_the_net_leg():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=2, drift_annual=0.08, selection_annual=0.05, n_names=6,
+                         idio_annual=0.1)  # fmt: skip
+    s = w.sheet()
+    real = w.real(s, ledger=None)
+    e = evaluate(s, w.catalog(), real)
+    assert e.decision["analytic_leg"] == "net_leg"
+    nl = e.net_leg
+    ew = evaluate_mod.equal_weight_run(s, w.catalog(), real, nl.exposure)
+    js = evaluate_mod.judged_series(s, real, against="equal_weight", exposure=nl.exposure, ew_matched=ew)
+    assert nl.judged_sd == pytest.approx(np.std(js.values, ddof=1), rel=1e-12)
+    assert e.gain_inputs["volatility_annual"] == pytest.approx(nl.judged_sd * math.sqrt(252), rel=1e-12)
+    assert "judged_sd" not in nl.to_dict()
+
+
+def test_gain_inputs_without_a_return_series():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.08, selection_annual=0.05, n_names=6,
+                         idio_annual=0.1)  # fmt: skip
+    s = w.sheet(hypothesis={"quantity": "signal_link", "direction": "greater"})
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    assert e.gain_inputs["volatility_annual"] is None  # a rank correlation moves no money
+    assert e.gain_inputs["net_mean_annual"] is not None

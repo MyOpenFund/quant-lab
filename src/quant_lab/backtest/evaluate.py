@@ -814,6 +814,9 @@ class NetLeg:
     reference_bankrupt: str | None = None
     exposure_raw: float | None = None
     clamped: bool = False
+    judged_sd: float | None = None
+    """The standard deviation (ddof 1) of the judged series a session, the scale of the conclusion's volatility;
+    not in ``to_dict``."""
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe({
@@ -894,11 +897,13 @@ def net_leg(
         return NetLeg(nu, ref, gap, threshold, plain, None, "none", n_trials, None, spec.match, disc,
                       exposure_raw=raw)  # fmt: skip
     js = None
+    judged_sd = None
     if spec.against == "alpha":
         against, judged = (
             "alpha",
             judged_series(sheet, real, against="alpha", exposure=nu, benchmark=benchmark),
         )
+        judged_sd = _alpha_sd(sheet, real, benchmark)
     elif h.quantity == "active_return":
         js = judged_series(sheet, real, against="scaled_benchmark", exposure=nu, benchmark=benchmark)
         against, judged = "scaled_benchmark", judged_inference(sheet, js)
@@ -935,8 +940,31 @@ def net_leg(
     # the series stops before a reference's fall in any case; the decision degrades for it only when the reference
     # went first (a strategy bankrupt on that session or before is degraded by its own bankruptcy)
     broke = None if rb is None or (own is not None and own <= rb) else rb.isoformat()
+    if js is not None:
+        judged_sd = _sd1(js.values)
     return NetLeg(nu, ref, gap, threshold, against, judged, "sidak", n_trials, corrected, spec.match,
-                  tuple(disc) + tuple(judged.disclosures), broke, raw)  # fmt: skip
+                  tuple(disc) + tuple(judged.disclosures), broke, raw, judged_sd=judged_sd)  # fmt: skip
+
+
+def _sd1(x) -> float | None:
+    """The standard deviation (ddof 1) of the finite values of ``x``; None with fewer than two."""
+    v = np.asarray(x, dtype=float)
+    v = v[np.isfinite(v)]
+    return float(np.std(v, ddof=1)) if v.size >= 2 else None
+
+
+def _alpha_sd(sheet: StrategySheet, real: BacktestResult, benchmark: BacktestResult | None) -> float | None:
+    """The standard deviation of the alpha net leg's residual series (``statistic_series`` of the registered
+    alpha the net leg judges against)."""
+    h = sheet.hypothesis
+    ref = h.benchmark if h is not None and h.benchmark is not None else sheet.evaluation.benchmark
+    hyp = HypothesisSpec(quantity="alpha", benchmark=ref, direction=h.direction if h is not None else "greater",
+                         threshold=float(h.threshold) if h is not None else 0.0)  # fmt: skip
+    try:
+        series = statistic_series(sheet.model_copy(update={"hypothesis": hyp}), real, benchmark=benchmark)
+    except QuantLabError:
+        return None
+    return _sd1(series.values)
 
 
 def _try_registered(sheet, res, bench, until=None) -> tuple[RegisteredInference | None, str | None]:
@@ -1187,6 +1215,10 @@ class Evaluation:
     null_estimate: dict[str, Any] | None = field(default=None, compare=False)
     """The opt-in run-time estimate of the null legs (``evaluate(null_estimate=True)``); wall-clock, so never in
     ``to_dict()``, the result, a golden or anything hashed."""
+    gain_inputs: dict[str, float | None] = field(default_factory=dict, compare=False)
+    """The conclusion's inputs no other block stores (``gain_inputs``): ``volatility_annual``, the standard
+    deviation of the judged series a year, and ``net_mean_annual``, the arithmetic mean net return a year. Not in
+    ``to_dict()``: the result stores them in its ``conclusion``."""
 
     @property
     def degraded(self) -> bool:
@@ -1320,12 +1352,14 @@ def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: Sear
                         trials: TrialSet) -> tuple[list[Disclosure], TrialSet | None, bool]:  # fmt: skip
     """``ledger_not_default`` (a ledger other than ``~/.quant-lab/ledger/``: its route, first entry and size),
     ``variant_in_other_family`` and ``seed_twin_in_other_family`` (the run's variant, or another seed of its sheet,
-    recorded in another family of its prefix) and, beyond ``evaluation.search.ledger_family_ratio``, the whole
+    recorded in another family of its prefix), ``useful_gain_changed`` (earlier starts of the family recorded
+    another ``evaluation.useful_gain``: the message lists them, the count is how many) and, beyond ``evaluation.search.ledger_family_ratio``, the whole
     ledger's trials (``family_small_ledger_large``), which a rename or a seed twin also computes (returned beside
     the disclosures, with whether the ratio fired). Disclosures only: nothing is blocked [OURS]."""
     from quant_lab.backtest.search import (
         is_home_ledger,
         seed_twin_in_other_family,
+        useful_gain_changed,
         variant_in_other_family,
     )
 
@@ -1359,6 +1393,13 @@ def _ledger_disclosures(sheet: StrategySheet, real: BacktestResult, counts: Sear
         out.append(Disclosure("seed_twin_in_other_family", f"another seed of this run's sheet is recorded in {where} "
                               f"({k} variant{'s' if k != 1 else ''}): a near-duplicate under another family name",
                               k))  # fmt: skip
+    moved = useful_gain_changed(prefix, start)
+    if moved:
+        k = len(moved)
+        earlier = ", ".join(f"{v:g}" for v in moved)
+        out.append(Disclosure("useful_gain_changed", f"earlier runs of the family set evaluation.useful_gain to "
+                              f"{earlier}; this run sets {start.useful_gain:g}: the useful gain moves what counts "
+                              "as no useful gain", k))  # fmt: skip
     ratio = float(sheet.evaluation.search.ledger_family_ratio)
     large = (counts.family is not None and counts.ledger_variants > counts.family_variants
              and counts.ledger_variants >= ratio * counts.family_variants)  # fmt: skip
@@ -1984,4 +2025,25 @@ def _evaluate(
         compared,
         costs,
         estimate,
+        gain_inputs(sheet, real, values, nl, decision),
     )
+
+
+def gain_inputs(sheet: StrategySheet, real: BacktestResult, values: np.ndarray, nl: NetLeg | None,
+                decision: dict[str, Any]) -> dict[str, float | None]:  # fmt: skip
+    """``Evaluation.gain_inputs``: ``volatility_annual`` the standard deviation (ddof 1) of the judged series
+    times the square root of ``PERIODS_PER_YEAR`` (the registered series, residuals for ``alpha``, or the net leg's
+    judged series when it judged; None for ``signal_link``, which is not a return), ``net_mean_annual`` the mean of
+    the attribution return on the sessions the metrics read (``metrics_cut``) times ``PERIODS_PER_YEAR``."""
+    h = sheet.hypothesis
+    quantity = h.quantity if h is not None else "excess_return"
+    sd = None
+    if quantity != "signal_link":
+        sd = nl.judged_sd if decision.get("analytic_leg") == "net_leg" and nl is not None else _sd1(values)
+    eq, _ = metrics_cut(real)
+    r = eq["attribution_return"].to_numpy(dtype=float) if len(eq) else np.zeros(0)
+    r = r[np.isfinite(r)]
+    return {
+        "volatility_annual": None if sd is None else _f(sd * math.sqrt(PERIODS_PER_YEAR)),
+        "net_mean_annual": _f(float(r.mean()) * PERIODS_PER_YEAR) if r.size else None,
+    }

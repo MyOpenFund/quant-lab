@@ -55,7 +55,7 @@ The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its return above cash is less than 0.0002 a session.
-A gain below 1 % a year (default) above the reference counts as no useful gain.
+A shortfall smaller than 5.04 % a year below the reference counts as no useful gain: the hypothesis threshold a year, above the useful gain of 1 % (default).
 The test uses the EWC t of the mean; the decision rule asks for a p value below 0.05 after the Šidák correction for the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 The null leg tests that a signal exists (no effect at all under the null); the analytic leg tests the threshold 0.0002.
 The declared net exposure 0 is within the threshold 0.2 of the reference exposure 0 of excess_return: the plain leg (over cash) judges it; the run checks the gap on the mean target net exposure.

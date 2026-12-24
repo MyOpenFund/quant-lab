@@ -514,6 +514,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   return quantity, a value moved from the default below `abs(hypothesis.threshold)` × 252 is refused,
   `[useful_gain_below_threshold]`) says what gain is worth having; `explain` states it. It leaves the variant hash
   and enters the sheet hash; ledger start entries record it (`search.useful_gain_changed`).
+- **Every result concludes.** `result.json` gains `conclusion` (does it gain, can we conclude: status, sentences,
+  numbers, why, next actions) and `plain.gain_text`, `plain.conclusion_text`; the conclusion's useful gain is
+  `evaluation.useful_gain` raised to the hypothesis threshold a year (`sheet.effective_useful_gain`), which `explain`
+  now states (shortfall and either-way wordings for `less` and `two_sided`). A run whose family recorded another
+  useful gain discloses `useful_gain_changed`. `Evaluation.gain_inputs` holds the judged series' volatility and the
+  arithmetic mean net return.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -568,6 +574,9 @@ written against the development tree:
   A null checkpoint written before it is bound to the old sheet hash and is discarded on resume. Older code refuses
   a sheet that writes `useful_gain` and a ledger whose start entries record it (entries forbid unknown fields): do
   not share a ledger between versions.
+- **New result fields** `conclusion`, `plain.gain_text` and `plain.conclusion_text`: code before this version
+  refuses a result that carries them (records forbid unknown fields); a result written before loads with them
+  absent (`None`).
 - `--ledger off` runs (and runs of the library with `RunOptions(ledger=False)`) are degraded (`not_recorded`)
   and exit 3.
 - Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar

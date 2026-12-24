@@ -1226,3 +1226,39 @@ def test_an_old_whole_ledger_result_matches_its_run(tmp_path):
     _as_old(out)
     r = read_result(out, ledger=led)
     assert r.since.status == "current" and "run_matched_by_content" in {n.code for n in r.notices}
+
+
+# --- the conclusion -----------------------------------------------------------------------------------------
+
+
+def test_every_result_carries_its_conclusion(base):
+    _, res = base
+    r = res.result
+    c = r.conclusion
+    assert c is not None and c["label"] == "exploratory" and c["computed_later"] is False
+    assert r.plain.gain_text == c["gain"]["text"] and r.plain.conclusion_text == c["text"]
+    d = r.model_dump(mode="json", by_alias=True)
+    assert list(d["plain"])[:3] == ["question", "gain_text", "conclusion_text"]  # the two answers first
+
+
+def test_a_cut_run_cannot_answer():
+    w = flat_world()
+    cut = run_backtest(constant_sheet(w, hypothesis={"quantity": "excess_return", "direction": "greater"}),
+                       w.catalog(), options=RunOptions(stop_after=5))  # fmt: skip
+    c = cut.result.conclusion
+    assert c["status"] == "cannot_answer" and c["case"] == "evaluation_not_run"
+    assert cut.result.plain.conclusion_text == c["text"]
+
+
+def test_a_result_without_a_conclusion_still_loads():
+    old = Path(__file__).parents[1] / "fixtures" / "rundir_8063f1a"
+    found = list(old.rglob("result.json"))
+    assert found
+    r = load_strategy_result(found[0])
+    assert r.conclusion is None and r.plain.gain_text is None and r.plain.conclusion_text is None
+
+
+def test_useful_gain_changed_is_a_search_notice():
+    from quant_lab.backtest.result import SEARCH_NOTICE_CODES
+
+    assert "useful_gain_changed" in SEARCH_NOTICE_CODES
