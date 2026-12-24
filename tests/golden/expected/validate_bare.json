@@ -34,7 +34,7 @@
     {
       "path": "period.start",
       "code": "hard_to_conclude",
-      "message": "with 1 year of data and 1 try counted, only a Sharpe ratio above about 2.48 can be told apart from luck, and few strategies show that much",
+      "message": "with 1.0 year of data and 1 try counted, only a Sharpe ratio above about 2.48 can be told apart from luck, and few strategies show that much",
       "fix": "is a longer period available? An earlier period.start lowers the Sharpe ratio needed"
     },
     {
@@ -329,7 +329,7 @@
     "level": 0.05,
     "corrected_level": 0.05,
     "sharpe_needed": 2.4815560132531704,
-    "text": "With 1 year of data and 1 try counted, you will only be able to conclude on a Sharpe ratio above about 2.48 (the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a first run without nulls gives it.",
+    "text": "With 1.0 year of data and 1 try counted, you will only be able to conclude on a Sharpe ratio above about 2.48 (the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a first run without nulls gives it.",
     "note": "no ledger read: counted as one try"
   }
 }

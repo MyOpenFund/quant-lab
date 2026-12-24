@@ -1857,8 +1857,10 @@ def _can_conclude(sheet: StrategySheet, ledger) -> tuple[CanConclude | None, lis
     link = h is not None and h.quantity == "signal_link"
     direction = "greater" if h is None else h.direction
     needed = None if link else sharpe_needed(years, tries, direction)
+    shown = fill("{{ years | num }}", {"years": years})  # the word follows the number shown
+    one_year = shown in ("1", "1.0")
     words = {"years": years, "tries": tries, "sharpe_needed": needed,
-             "year_word": "year" if round(years) == 1 else "years", "try_word": "try" if tries == 1 else "tries"}  # fmt: skip
+             "year_word": "year" if one_year else "years", "try_word": "try" if tries == 1 else "tries"}  # fmt: skip
     period = fill(CAN_CONCLUDE_TEXT["period" if years >= 1.0 else "period.under_year"], words)
     text = period + fill(CAN_CONCLUDE_TEXT["signal_link" if link else "return"], words)
     cc = CanConclude(years, tries, source, recorded, DECISION_LEVEL, sidak_level(DECISION_LEVEL, float(tries)),

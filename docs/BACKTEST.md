@@ -185,7 +185,8 @@ calendar is unknown) is information shown before a run, not a question:
   sentence says the test is on a rank correlation.
 - `text`: the sentence ("With 14 years of data and 12 tries counted, you will only be able to conclude on a
   Sharpe ratio above about 0.93 ..."), every number a placeholder on the block's fields
-  (`validate.CAN_CONCLUDE_TEXT`, formatted by `conclusion.fill`); a period under a year reads "less than a year".
+  (`validate.CAN_CONCLUDE_TEXT`, formatted by `conclusion.fill`: one decimal under two years); a period under a
+  year reads "less than a year".
 - `note`: what the count leaves out, or None.
 
 When `sharpe_needed` is above `CAN_CONCLUDE_WARN_SHARPE` (1.0 [OURS]), the warning `hard_to_conclude` (path
