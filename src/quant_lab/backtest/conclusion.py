@@ -114,6 +114,7 @@ class Figures:
     years_needed: float | None
     years_needed_over_cap: bool
     volatility_needed: float | None
+    beyond_annual: float | None = None
 
 
 def leg_kind(body: Mapping[str, Any]) -> Literal["registered", "net_leg", "full_n"]:
@@ -223,7 +224,7 @@ def figures(leg: Leg, *, useful_gain: float, volatility_annual: float | None,
     det_sharpe = (
         detectable / root_n * per_year if is_return and detectable is not None and root_n > 0 else None
     )
-    target = years_needed = vol_needed = None
+    target = years_needed = vol_needed = beyond = None
     over = False
     det_a = yr(detectable)
     if is_return:
@@ -248,7 +249,7 @@ def figures(leg: Leg, *, useful_gain: float, volatility_annual: float | None,
         upper_annual=yr(upper), detectable=detectable, detectable_annual=det_a, detectable_sharpe=det_sharpe,
         detectable_over_noise=None if detectable is None else detectable / se, noise_annual=yr(se),
         sharpe_annual=sharpe, years=years, target_annual=target, years_needed=years_needed,
-        years_needed_over_cap=over, volatility_needed=vol_needed,
+        years_needed_over_cap=over, volatility_needed=vol_needed, beyond_annual=beyond if is_return else None,
     )  # fmt: skip
 
 
@@ -346,48 +347,89 @@ _REFERENCE_WORDS = {
 }
 
 TEMPLATES: dict[str, str] = {
-    "gain.yes": "Yes: {{ gain.compounded | pct }} a year compounded after costs; {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average.",
-    "gain.no": "No: {{ gain.compounded | pct }} a year compounded after costs; {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average.",
-    "gain.yes.short": "Yes: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average, after costs.",
-    "gain.no.short": "No: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average, after costs.",
-    "gain.yes.less": "Yes: it underperforms {{ gain.reference_words }} ({{ gain.vs_reference_annual | pct }} a year on average), as hypothesised.",
-    "gain.no.less": "No: it does not underperform {{ gain.reference_words }} ({{ gain.vs_reference_annual | pct }} a year on average), against the hypothesis.",
-    "gain.not_a_return": "The signal's rank correlation with the next returns is {{ gain.vs_reference | num }} on "
-                         "average; a correlation is not a gain in money.",
+    "gain.yes": "Yes: {{ gain.compounded | pct }} a year compounded after costs, "
+                "{{ gain.vs_reference_compounded | pct }} a year against {{ gain.reference_words }} (compounded).",
+    "gain.no": "No: {{ gain.compounded | pct }} a year compounded after costs, "
+               "{{ gain.vs_reference_compounded | pct }} a year against {{ gain.reference_words }} (compounded).",
+    "gain.yes.nocomp": "Yes: {{ gain.compounded | pct }} a year compounded after costs, above "
+                       "{{ gain.reference_words }}.",
+    "gain.no.nocomp": "No: {{ gain.compounded | pct }} a year compounded after costs, below {{ gain.reference_words }}.",
+    "gain.yes.short": "Yes: it gains against {{ gain.reference_words }} after costs.",
+    "gain.no.short": "No: it loses against {{ gain.reference_words }} after costs.",
+    "gain.yes.less": "Yes: it underperforms {{ gain.reference_words }} ({{ gain.vs_reference_compounded | pct }} a "
+                     "year, compounded), as hypothesised.",
+    "gain.no.less": "No: it does not underperform {{ gain.reference_words }} "
+                    "({{ gain.vs_reference_compounded | pct }} a year, compounded), against the hypothesis.",
+    "gain.yes.less.short": "Yes: it underperforms {{ gain.reference_words }}, as hypothesised.",
+    "gain.no.less.short": "No: it does not underperform {{ gain.reference_words }}, against the hypothesis.",
+    "gain.swings": " Its returns swing enough to turn a gain in the tests below into a compounded shortfall.",
+    "gain.swings.up": " Compounding turns a shortfall in the tests below into a compounded gain.",
+    "gain.not_a_return": "The signal's average rank correlation with the next returns is {{ gain.vs_reference | num }}; a correlation is not a gain in money.",
     "gain.unmeasured": "Not measured: the gain against {{ gain.reference_words }} could not be measured.",
-    "gain.unmeasured.net": "Not measured: the gain against {{ gain.reference_words }} could not be measured; {{ gain.compounded | pct }} a year compounded after costs.",
+    "gain.unmeasured.net": "Not measured: the gain against {{ gain.reference_words }} could not be measured; "
+                           "{{ gain.compounded | pct }} a year compounded after costs.",
     "gain.unmeasured.ic": "Not measured: the link with the next returns could not be computed.",
     "gain.none": "No answer: the run has no hypothesis to measure a gain on.",
-    "status.significant": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (it cleared the bar of {{ numbers.bar_annual | pct }} a year and the shuffle test). To confirm on a period kept aside.",
+    "status.significant": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} "
+                          "is unlikely to be luck (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the "
+                          "bar of {{ numbers.bar_sharpe | num }} and the shuffle test). To confirm on a period kept "
+                          "aside.",
     "status.significant.ic": "Significant in exploration: after {{ numbers.tries_text }} counted, this link is "
                              "unlikely to be luck. To confirm on a period kept aside.",
-    "status.significant.less": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (it went below {{ numbers.bar_annual | pct }} a year against {{ gain.reference_words }} and passed the shuffle test). To confirm on a period kept aside.",
-    "status.cannot_conclude.noise": "Cannot conclude: this {{ gain.thing }} could be luck. Observed "
-                                    "{{ numbers.observed_annual | pct }} a year on average; to be told apart from luck it had "
-                                    "to exceed {{ numbers.bar_annual | pct }} a year here, because its average is "
-                                    "known to about {{ numbers.noise_annual | pct }} a year either way over "
-                                    "{{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
-    "status.cannot_conclude.noise.less": "Cannot conclude: this {{ gain.thing }} could be luck. Observed {{ numbers.observed_annual | pct }} a year on average; to be told apart from luck it had to fall below {{ numbers.bar_annual | pct }} a year against {{ gain.reference_words }}, because its average is known to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
+    "status.significant.less": "Significant in exploration: after {{ numbers.tries_text }} counted, this "
+                               "{{ gain.thing }} is unlikely to be luck (its Sharpe ratio, "
+                               "{{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }} and it "
+                               "passed the shuffle test). To confirm on a period kept aside.",
+    "status.significant.two_sided": "Significant in exploration: after {{ numbers.tries_text }} counted, this "
+                                    "{{ gain.thing }} is unlikely to be luck (its Sharpe ratio, "
+                                    "{{ numbers.observed_sharpe | num }}, was further than "
+                                    "{{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }} and it "
+                                    "passed the shuffle test). To confirm on a period kept aside.",
+    "status.cannot_conclude.noise": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is "
+                                    "{{ numbers.observed_sharpe | num }}; to be told apart from luck it had to exceed "
+                                    "{{ numbers.bar_sharpe | num }} here, over {{ numbers.years | num }} years with "
+                                    "{{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.less": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is "
+                                         "{{ numbers.observed_sharpe | num }}; to be told apart from luck it had to "
+                                         "fall below {{ numbers.bar_sharpe | num }} here, over "
+                                         "{{ numbers.years | num }} years with {{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.two_sided": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe "
+                                              "ratio is {{ numbers.observed_sharpe | num }}; to be told apart from "
+                                              "luck it had to be further than {{ numbers.bar_distance_sharpe | num }} "
+                                              "from {{ numbers.threshold_words }} here, over "
+                                              "{{ numbers.years | num }} years with {{ numbers.tries_text }} counted.",
     "status.cannot_conclude.noise.ic": "Cannot conclude: this link could be luck; the data are too noisy, with "
                                        "{{ numbers.tries_text }} counted.",
-    "status.cannot_conclude.shuffle": "Cannot conclude: the {{ gain.thing }} clears the noise bar, but books that keep the exposure without the signal's information do as well too often (the shuffle test gives a {{ numbers.null_p | pct }} chance): it may come from the market or the universe, not the signal.",
+    "status.cannot_conclude.shuffle": "Cannot conclude: the {{ gain.thing }} clears the noise bar, but books that keep "
+                                      "the exposure without the signal's information do as well too often (the "
+                                      "shuffle test gives a {{ numbers.null_p | pct }} chance): it may come from the "
+                                      "market or the universe, not the signal.",
     "status.cannot_conclude.shuffle.ic": "Cannot conclude: the link clears the noise bar, but books without the "
                                          "signal's information show links as strong too often (the shuffle test "
                                          "gives a {{ numbers.null_p | pct }} chance).",
-    "status.no_useful_gain.plain": "No useful gain: even the best plausible case ({{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays below the {{ numbers.useful_gain | pct }} a year set as useful.",
-    "status.no_useful_gain.significant_small": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but even the best plausible case ({{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays below the {{ numbers.useful_gain | pct }} a year set as useful.",
-    "status.significant.two_sided": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (it was more than {{ numbers.bar_distance_annual | pct }} a year away from {{ numbers.threshold_annual | pct }} and passed the shuffle test). To confirm on a period kept aside.",
-    "status.cannot_conclude.noise.two_sided": "Cannot conclude: this {{ gain.thing }} could be luck. Observed {{ numbers.observed_annual | pct }} a year on average; to be told apart from luck it had to be more than {{ numbers.bar_distance_annual | pct }} a year away from {{ numbers.threshold_annual | pct }}, because its average is known to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
-    "status.no_useful_gain.plain.less": "No useful gain: the plausible range reaches only {{ numbers.lower_annual | pct }} a year against {{ gain.reference_words }}, short of the {{ numbers.useful_gain | pct }} a year below it set as useful.",
-    "status.no_useful_gain.significant_small.less": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but the plausible range reaches only {{ numbers.lower_annual | pct }} a year against {{ gain.reference_words }}, short of the {{ numbers.useful_gain | pct }} a year below it set as useful.",
-    "status.no_useful_gain.plain.two_sided": "No useful gain: the plausible range ({{ numbers.lower_annual | pct }} to {{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays within {{ numbers.useful_gain | pct }} a year either way, the size set as useful.",
-    "status.no_useful_gain.significant_small.two_sided": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but the plausible range ({{ numbers.lower_annual | pct }} to {{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays within {{ numbers.useful_gain | pct }} a year either way, the size set as useful.",
+    "status.no_useful_gain.plain": "No useful gain: even its best plausible case stays below the "
+                                   "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.significant_small": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but even "
+                                               "its best plausible case stays below the "
+                                               "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.plain.less": "No useful gain: even its largest plausible shortfall stays smaller than the "
+                                        "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.significant_small.less": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but "
+                                                    "even its largest plausible shortfall stays smaller than the "
+                                                    "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.plain.two_sided": "No useful gain: its plausible range stays within "
+                                             "{{ numbers.useful_gain | pct }} a year either way, the size set as "
+                                             "useful.",
+    "status.no_useful_gain.significant_small.two_sided": "No useful gain: the {{ gain.thing }} is unlikely to be "
+                                                         "luck, but its plausible range stays within "
+                                                         "{{ numbers.useful_gain | pct }} a year either way, the size "
+                                                         "set as useful.",
     "status.cannot_answer": "Cannot answer: {{ reasons_text }}.",
     "part.counted_as": " ({{ numbers.count | num }} independent)",
-    "part.years_needed": " To settle a {{ numbers.settle_word }} of {{ numbers.gain_to_settle_annual | pct }} a year: about {{ numbers.years_needed | num }} years of data at this noise.",
-    "part.volatility_needed": " Or a strategy whose returns move about {{ numbers.volatility_needed | pct }} a "
-                              "year instead of {{ numbers.volatility_annual | pct }}.",
-    "part.over_cap": " To settle a {{ numbers.settle_word }} of {{ numbers.gain_to_settle_annual | pct }} a year would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
+    "part.years_needed": " To settle a Sharpe ratio of {{ numbers.sharpe_to_settle | num }}: about "
+                         "{{ numbers.years_needed | num }} years of data.",
+    "part.over_cap": " To settle a Sharpe ratio of {{ numbers.sharpe_to_settle | num }} would take more than "
+                     "{{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
     "part.no_third_answer": " The third answer, no useful gain, needs a gain in money and is not available for a "
                             "rank correlation.",
 }  # fmt: skip
@@ -396,28 +438,28 @@ TEMPLATES: dict[str, str] = {
 WHY: dict[str, str] = {
     "significant": "With {{ numbers.tries_text }} counted the bar rises, so a lucky variant rarely clears it. An "
                    "exploration still needs one period it has never seen to be confirmed.",
-    "cannot_conclude.noise": "A result is measured with noise. Over {{ numbers.years | num }} years this average is "
-                             "known to about {{ numbers.noise_annual | pct }} a year either way. To be caught most "
-                             "of the time, a true effect must stand clear of that noise by about "
+    "cannot_conclude.noise": "A Sharpe ratio (the gain a year divided by how much the returns move in a year) is "
+                             "measured with noise: over {{ numbers.years | num }} years it is known to about "
+                             "{{ numbers.noise_sharpe | num }} either way. To be caught most of the time, a true "
+                             "Sharpe ratio must stand clear of that noise by about "
                              "{{ numbers.detectable_over_noise | num }} times it: "
-                             "{{ numbers.detectable_annual | pct }} a year here, a Sharpe ratio of "
-                             "{{ numbers.detectable_sharpe | num }} (the gain divided by how much the returns "
-                             "move). A smaller true effect may exist; these data cannot show it.",
-    "cannot_conclude.noise.threshold": "A result is measured with noise. Over {{ numbers.years | num }} years this "
-                                       "average is known to about {{ numbers.noise_annual | pct }} a year either "
-                                       "way. To be caught most of the time, a true effect must stand clear of the "
-                                       "threshold of {{ numbers.threshold_annual | pct }} a year by about "
-                                       "{{ numbers.detectable_over_noise | num }} times that noise: "
-                                       "{{ numbers.detectable_annual | pct }} a year beyond the threshold here. A "
-                                       "smaller true gain may exist; these data cannot show it.",
+                             "{{ numbers.detectable_sharpe | num }} here. A smaller true effect may exist; these data "
+                             "cannot show it.",
+    "cannot_conclude.noise.threshold": "A Sharpe ratio (the gain a year divided by how much the returns move in a "
+                                       "year) is measured with noise: over {{ numbers.years | num }} years it is "
+                                       "known to about {{ numbers.noise_sharpe | num }} either way. To be caught "
+                                       "most of the time, a true effect must stand clear of the threshold by about "
+                                       "{{ numbers.detectable_over_noise | num }} times that noise: a Sharpe ratio "
+                                       "of {{ numbers.detectable_sharpe | num }} beyond the threshold here. A smaller "
+                                       "true effect may exist; these data cannot show it.",
     "cannot_conclude.noise.ic": "A link is measured with noise. Over {{ numbers.years | num }} years, with "
                                 "{{ numbers.tries_text }} counted, this one cannot be told apart from luck. A weaker "
                                 "true link may exist; these data cannot show it.",
     "cannot_conclude.shuffle": "The shuffle test builds books that keep the exposure but lose the signal's "
                                "information (names relabelled, dates shifted or texts drawn at random). When such "
                                "books do as well, the result does not come from the signal.",
-    "no_useful_gain": "Even at the edge of the range these data allow, the result stays short of what was set as worth "
-                      "having. More data would narrow the range, not lift it.",
+    "no_useful_gain": "Even at the edge of the range these data allow, the result stays short of what was set as "
+                      "worth having. More data would narrow the range, not lift it.",
     "cannot_answer": "A part of the test could not run, so no conclusion is drawn. Each reason comes with its fix.",
 }  # fmt: skip
 """The plain explanation of each status (``why``), filled with the run's numbers."""
@@ -592,7 +634,8 @@ def _thing(leg: Leg) -> str:
     return "gain" if est > 0.0 else "loss"
 
 
-def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | None) -> dict[str, Any]:
+def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | None,
+          reference_compounded: float | None = None) -> dict[str, Any]:  # fmt: skip
     metrics = body.get("metrics") or {}
     costs = body.get("costs") or {}
     gross = _num(costs.get("mean_gross"))
@@ -602,6 +645,7 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
         "reference": None if leg is None else leg.reference,
         "reference_words": None if leg is None else _REFERENCE_WORDS[leg.reference],
         "vs_reference": None if leg is None else leg.estimate, "vs_reference_annual": None,
+        "reference_compounded": reference_compounded, "vs_reference_compounded": None,
         "thing": "gain" if leg is None else _thing(leg), "text": "",
     }  # fmt: skip
     if leg is None:
@@ -619,14 +663,22 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
         return out
     vs = leg.estimate * PERIODS_PER_YEAR
     out["vs_reference_annual"] = vs
-    gains = vs < 0.0 if leg.direction == "less" else vs > 0.0
+    comp = out["compounded"]
+    if comp is not None and reference_compounded is not None and reference_compounded > -1.0:
+        out["vs_reference_compounded"] = (1.0 + comp) / (1.0 + reference_compounded) - 1.0
+    # "does it gain" is the compounded comparison when there is one (what an investor gets), else the mean
+    vs_comp = out["vs_reference_compounded"]
+    side = vs_comp if vs_comp is not None else vs
+    gains = side < 0.0 if leg.direction == "less" else side > 0.0
     out["gains"] = "yes" if gains else "no"
     key = f"gain.{out['gains']}"
     if leg.direction == "less":
-        key += ".less"
-    elif out["compounded"] is None:
-        key += ".short"
+        key += ".less" + ("" if vs_comp is not None else ".short")
+    elif vs_comp is None:
+        key += ".nocomp" if comp is not None else ".short"
     out["text"] = fill(TEMPLATES[key], {"gain": out})
+    if vs_comp is not None and (vs_comp > 0.0) != (vs > 0.0) and vs != 0.0:
+        out["text"] += TEMPLATES["gain.swings" if vs > 0.0 else "gain.swings.up"]
     return out
 
 
@@ -640,7 +692,7 @@ def _tries_text(tries: Any) -> str | None:
 def conclude(
     body: Mapping[str, Any], *, useful_gain: float, volatility_annual: float | None, net_mean_annual: float | None,
     useful_gain_source: Literal["sheet", "default"] = "sheet", count: float | None = None, tries: int | None = None,
-    corrected_p: float | None = None, computed_later: bool = False,
+    corrected_p: float | None = None, computed_later: bool = False, reference_compounded: float | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The ``conclusion`` block of a result body (see docs/BACKTEST.md, The conclusion). ``count``, ``tries`` and
     ``corrected_p`` restate it on another count (today's, for a result read later). Non-finite inputs read as
@@ -648,6 +700,7 @@ def conclude(
     from quant_lab.backtest.evaluate import DECISION_LEVEL
 
     volatility_annual, net_mean_annual = _num(volatility_annual), _num(net_mean_annual)
+    reference_compounded = _num(reference_compounded)
     count, corrected_p = _num(count), _num(corrected_p)
     decision = body.get("decision")
     leg = leg_of(body)
@@ -683,7 +736,21 @@ def conclude(
     numbers["bar_distance_annual"] = (
         None if fig is None or fig.noise_annual is None else fig.crit * fig.noise_annual
     )
-    gain = _gain(body, leg, net_mean_annual)
+    # every tested figure as an annual Sharpe ratio: the mean over its noise, sigma = se sqrt(n) a year
+    sigma = None
+    if leg is not None and _finite(leg.se) and leg.se > 0.0 and leg.n > 0 and leg.quantity != "signal_link":
+        sigma = leg.se * math.sqrt(leg.n) * math.sqrt(PERIODS_PER_YEAR)
+
+    def sh(v: float | None) -> float | None:
+        return None if v is None or sigma is None else v / sigma
+
+    numbers["observed_sharpe"] = None if fig is None else fig.sharpe_annual
+    numbers["bar_sharpe"] = sh(numbers["bar_annual"])
+    numbers["bar_distance_sharpe"] = sh(numbers["bar_distance_annual"])
+    numbers["noise_sharpe"] = None if sigma is None else math.sqrt(PERIODS_PER_YEAR / leg.n)
+    numbers["sharpe_to_settle"] = sh(None if fig is None else fig.beyond_annual)
+    numbers["threshold_words"] = "zero" if leg is None or leg.threshold == 0.0 else "the threshold"
+    gain = _gain(body, leg, net_mean_annual, reference_compounded)
     thing = gain["thing"]
     numbers["settle_word"] = (
         thing
@@ -740,8 +807,6 @@ def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str)
         text = fill(TEMPLATES[key], block)
         if not ic and nb["years_needed"] is not None:
             text += fill(TEMPLATES["part.years_needed"], block)
-            if nb["volatility_needed"] is not None:
-                text += fill(TEMPLATES["part.volatility_needed"], block)
         elif not ic and nb["years_needed_over_cap"]:
             text += fill(TEMPLATES["part.over_cap"], block)
     counted = nb["count_kind"] == "n_eff" and _finite(nb["count"]) and _finite(nb["tries"])
