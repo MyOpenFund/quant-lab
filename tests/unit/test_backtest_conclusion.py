@@ -507,7 +507,7 @@ def test_signal_link_never_prints_a_missing_number():
 def test_a_missing_estimate_is_not_a_missing_hypothesis():
     c = concl(body(estimate=None, corrected_p=None))
     assert "no hypothesis" not in c["gain"]["text"] and "could not be measured" in c["gain"]["text"]
-    assert "+4.5 %" in c["gain"]["text"]
+    assert "+5.0 % a year compounded" in c["gain"]["text"]
     cut = concl(dict(body(), decision=None))
     assert "no hypothesis" not in cut["gain"]["text"] and cut["gain"]["gains"] == "yes"
 
@@ -636,3 +636,13 @@ def test_whole_years_under_two_read_without_a_decimal():
     assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 1.0}}) == "1"
     assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 0.996}}) == "1"
     assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 1.4}}) == "1.4"
+
+
+def test_gain_line_leads_with_the_compounded_return():
+    c = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045)
+    g = c["gain"]["text"]
+    assert g.startswith("Yes: +4.0 % a year compounded after costs")
+    assert "a year against cash on average" in g and "+4.5 %" not in g
+    assert "a year on average" in c["text"]  # the tested figure says it is a mean
+    bankrupt = concl(body(estimate=-0.2 / DAY, degraded=("bankrupt",), cagr=None), net_mean_annual=-0.25)
+    assert "compounded" not in bankrupt["gain"]["text"] and "on average" in bankrupt["gain"]["text"]

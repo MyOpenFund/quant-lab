@@ -346,23 +346,16 @@ _REFERENCE_WORDS = {
 }
 
 TEMPLATES: dict[str, str] = {
-    "gain.yes": "Yes: {{ gain.net_annual | pct }} a year after costs, {{ gain.vs_reference_annual | pct }} a year "
-                "against {{ gain.reference_words }}.",
-    "gain.no": "No: {{ gain.net_annual | pct }} a year after costs, {{ gain.vs_reference_annual | pct }} a year "
-               "against {{ gain.reference_words }}.",
-    "gain.yes.short": "Yes: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }}, "
-                      "after costs.",
-    "gain.no.short": "No: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }}, "
-                     "after costs.",
-    "gain.yes.less": "Yes: it underperforms {{ gain.reference_words }} ({{ gain.vs_reference_annual | pct }} "
-                     "a year), as hypothesised.",
-    "gain.no.less": "No: it does not underperform {{ gain.reference_words }} "
-                    "({{ gain.vs_reference_annual | pct }} a year), against the hypothesis.",
+    "gain.yes": "Yes: {{ gain.compounded | pct }} a year compounded after costs; {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average.",
+    "gain.no": "No: {{ gain.compounded | pct }} a year compounded after costs; {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average.",
+    "gain.yes.short": "Yes: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average, after costs.",
+    "gain.no.short": "No: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }} on average, after costs.",
+    "gain.yes.less": "Yes: it underperforms {{ gain.reference_words }} ({{ gain.vs_reference_annual | pct }} a year on average), as hypothesised.",
+    "gain.no.less": "No: it does not underperform {{ gain.reference_words }} ({{ gain.vs_reference_annual | pct }} a year on average), against the hypothesis.",
     "gain.not_a_return": "The signal's rank correlation with the next returns is {{ gain.vs_reference | num }} on "
                          "average; a correlation is not a gain in money.",
     "gain.unmeasured": "Not measured: the gain against {{ gain.reference_words }} could not be measured.",
-    "gain.unmeasured.net": "Not measured: the gain against {{ gain.reference_words }} could not be measured; "
-    "{{ gain.net_annual | pct }} a year after costs.",
+    "gain.unmeasured.net": "Not measured: the gain against {{ gain.reference_words }} could not be measured; {{ gain.compounded | pct }} a year compounded after costs.",
     "gain.unmeasured.ic": "Not measured: the link with the next returns could not be computed.",
     "gain.none": "No answer: the run has no hypothesis to measure a gain on.",
     "status.significant": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (it cleared the bar of {{ numbers.bar_annual | pct }} a year and the shuffle test). To confirm on a period kept aside.",
@@ -370,11 +363,11 @@ TEMPLATES: dict[str, str] = {
                              "unlikely to be luck. To confirm on a period kept aside.",
     "status.significant.less": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (it went below {{ numbers.bar_annual | pct }} a year against {{ gain.reference_words }} and passed the shuffle test). To confirm on a period kept aside.",
     "status.cannot_conclude.noise": "Cannot conclude: this {{ gain.thing }} could be luck. Observed "
-                                    "{{ numbers.observed_annual | pct }} a year; to be told apart from luck it had "
+                                    "{{ numbers.observed_annual | pct }} a year on average; to be told apart from luck it had "
                                     "to exceed {{ numbers.bar_annual | pct }} a year here, because its average is "
                                     "known to about {{ numbers.noise_annual | pct }} a year either way over "
                                     "{{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
-    "status.cannot_conclude.noise.less": "Cannot conclude: this {{ gain.thing }} could be luck. Observed {{ numbers.observed_annual | pct }} a year; to be told apart from luck it had to fall below {{ numbers.bar_annual | pct }} a year against {{ gain.reference_words }}, because its average is known to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.less": "Cannot conclude: this {{ gain.thing }} could be luck. Observed {{ numbers.observed_annual | pct }} a year on average; to be told apart from luck it had to fall below {{ numbers.bar_annual | pct }} a year against {{ gain.reference_words }}, because its average is known to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
     "status.cannot_conclude.noise.ic": "Cannot conclude: this link could be luck; the data are too noisy, with "
                                        "{{ numbers.tries_text }} counted.",
     "status.cannot_conclude.shuffle": "Cannot conclude: the {{ gain.thing }} clears the noise bar, but books that keep the exposure without the signal's information do as well too often (the shuffle test gives a {{ numbers.null_p | pct }} chance): it may come from the market or the universe, not the signal.",
@@ -384,7 +377,7 @@ TEMPLATES: dict[str, str] = {
     "status.no_useful_gain.plain": "No useful gain: even the best plausible case ({{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays below the {{ numbers.useful_gain | pct }} a year set as useful.",
     "status.no_useful_gain.significant_small": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but even the best plausible case ({{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays below the {{ numbers.useful_gain | pct }} a year set as useful.",
     "status.significant.two_sided": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (it was more than {{ numbers.bar_distance_annual | pct }} a year away from {{ numbers.threshold_annual | pct }} and passed the shuffle test). To confirm on a period kept aside.",
-    "status.cannot_conclude.noise.two_sided": "Cannot conclude: this {{ gain.thing }} could be luck. Observed {{ numbers.observed_annual | pct }} a year; to be told apart from luck it had to be more than {{ numbers.bar_distance_annual | pct }} a year away from {{ numbers.threshold_annual | pct }}, because its average is known to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.two_sided": "Cannot conclude: this {{ gain.thing }} could be luck. Observed {{ numbers.observed_annual | pct }} a year on average; to be told apart from luck it had to be more than {{ numbers.bar_distance_annual | pct }} a year away from {{ numbers.threshold_annual | pct }}, because its average is known to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with {{ numbers.tries_text }} counted.",
     "status.no_useful_gain.plain.less": "No useful gain: the plausible range reaches only {{ numbers.lower_annual | pct }} a year against {{ gain.reference_words }}, short of the {{ numbers.useful_gain | pct }} a year below it set as useful.",
     "status.no_useful_gain.significant_small.less": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but the plausible range reaches only {{ numbers.lower_annual | pct }} a year against {{ gain.reference_words }}, short of the {{ numbers.useful_gain | pct }} a year below it set as useful.",
     "status.no_useful_gain.plain.two_sided": "No useful gain: the plausible range ({{ numbers.lower_annual | pct }} to {{ numbers.upper_annual | pct }} a year against {{ gain.reference_words }}) stays within {{ numbers.useful_gain | pct }} a year either way, the size set as useful.",
@@ -615,7 +608,7 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
         out["text"] = TEMPLATES["gain.none"]
         return out
     if leg.estimate is None:
-        key = "gain.unmeasured.net" if net_mean_annual is not None else "gain.unmeasured"
+        key = "gain.unmeasured.net" if out["compounded"] is not None else "gain.unmeasured"
         if leg.quantity == "signal_link":
             key = "gain.unmeasured.ic"
         out["text"] = fill(TEMPLATES[key], {"gain": out})
@@ -631,7 +624,7 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
     key = f"gain.{out['gains']}"
     if leg.direction == "less":
         key += ".less"
-    elif net_mean_annual is None:
+    elif out["compounded"] is None:
         key += ".short"
     out["text"] = fill(TEMPLATES[key], {"gain": out})
     return out

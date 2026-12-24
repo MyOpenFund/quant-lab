@@ -167,26 +167,31 @@ every entity of the series when the sheet names none. `explain` states the same 
 (`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`; data that cannot be read is said, with its
 error code), else "not read".
 
-**What the data can conclude on.** `can_conclude` (a `CanConclude`, None when the sheet does not parse or its
-calendar is unknown) is information shown before a run, not a question:
+**What the data can conclude on.** `can_conclude` (a `CanConclude`, None when the sheet does not parse, its
+calendar is unknown or the period holds no session) is information shown before a run, not a question:
 - `years`: the sessions of `schedule.calendar` from `period.start` to `period.end` over `PERIODS_PER_YEAR`
-  (252); no data is read beyond the calendar.
+  (252); no data is read beyond the calendar, so the sentence speaks of the period, not of the data (prices that
+  start later give the run fewer years than this).
 - `tries`: the variants of the sheet's family recorded in the search ledger (`search_counts(...).family_variants`)
   plus one, unless a family start entry already has this sheet's `variant_hash` (`recorded: true`). Without a
   ledger (`ledger=None`, the library default, or `False`) it is one try, `tries_source: "no_ledger"`, with the
   note "no ledger read: counted as one try"; a ledger directory that does not exist reads as empty
-  (`tries_source: "ledger"`); a ledger that cannot be read counts one try with a note naming its error code.
+  (`tries_source: "ledger"`); a ledger that cannot be read (damaged lines, bytes that are not text, a directory in place of the file) counts
+  one try, `tries_source: "ledger_unreadable"`, with a note naming its error and the warning `ledger_unreadable`
+  (path `family`): the figure may then be too hopeful.
   With more than one try the note says the figure is on the pessimistic side: every variant counts as a whole
   try, while the run counts similar variants as fewer (its N_eff).
 - `level` (`evaluate.DECISION_LEVEL`, 0.05) and `corrected_level`, its Šidák level over `tries`.
 - `sharpe_needed`: `conclusion.sharpe_needed(years, tries, direction)`, `(z(1 − a*) + z(0.80)) / √years`
   [OURS: the independent-returns approximation; the run's own figure uses the EWC t and N_eff, so the sentence
-  says "about"]; `a*` is halved for `two_sided`; `greater` without a hypothesis; None for `signal_link`, whose
-  sentence says the test is on a rank correlation.
-- `text`: the sentence ("With 14 years of data and 12 tries counted, you will only be able to conclude on a
+  says "about"]; `a*` is halved for `two_sided`; `greater` without a hypothesis (whose sentence says a hypothesis
+  must be declared first); None for `signal_link`, whose sentence says the test is on a rank correlation. A `less`
+  sentence speaks of a shortfall whose Sharpe ratio is below zero by more than the figure, a `two_sided` one of a
+  Sharpe ratio further than the figure from zero, either way.
+- `text`: the sentence ("With a period of 14 years and 12 tries counted, you will only be able to conclude on a
   Sharpe ratio above about 0.93 ..."), every number a placeholder on the block's fields
   (`validate.CAN_CONCLUDE_TEXT`, formatted by `conclusion.fill`: one decimal under two years); a period under a
-  year reads "less than a year".
+  year reads "under a year".
 - `note`: what the count leaves out, or None.
 
 When `sharpe_needed` is above `CAN_CONCLUDE_WARN_SHARPE` (1.0 [OURS]), the warning `hard_to_conclude` (path
@@ -1793,7 +1798,9 @@ carry its two sentences.
 **Does it gain?** (`conclusion.gain`) A fact about the past, no test: `net_annual` (the arithmetic mean net return,
 a year), `compounded` (`metrics.cagr`), `gross_annual`, `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
 `scaled_benchmark`, or `not_a_return` for a rank correlation) and `vs_reference_annual` (the judged estimate, a
-year). `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, or
+year). The sentence leads with the compounded return (`compounded`, the usual way to show performance) and gives the
+comparison with the reference as an arithmetic mean, said "on average": every tested figure (the bar, the noise, the
+detectable gain) is a mean, as the tests are. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, or
 `not_a_return`.
 
 **Can we conclude?** (`conclusion.status`, with `case`) One of `significant`, `cannot_conclude`, `no_useful_gain`,
@@ -1834,6 +1841,10 @@ detectable, `years × (detectable / gain)²`, only when it exceeds the years use
 the bar; beyond `YEARS_NEEDED_CAP` (100) the sentence says these data cannot settle it (`years_needed_over_cap`).
 `numbers.volatility_needed`: the volatility at which the same years would do, when the judged series' volatility is
 stored.
+
+**Calibration.** On search families with a known truth, a lucky best of 20 variants is `significant` at about
+the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in about 2 % of families: see
+[INFERENCE.md](INFERENCE.md#search-and-multiplicity) (The conclusion, measured).
 
 `conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
 (`{action, field, new_try, why}`; an action that makes a new variant says it counts as a new try).

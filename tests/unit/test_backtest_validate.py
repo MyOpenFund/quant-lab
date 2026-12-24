@@ -1589,7 +1589,7 @@ def test_hard_to_conclude(tmp_path):
     assert long.can_conclude.sharpe_needed < 1.0 and not at(long.warnings, "hard_to_conclude")
     short = validate_sheet(years_sheet("2020-01-02", "2020-06-30"))
     assert short.can_conclude.years < 1.0 and math.isfinite(short.can_conclude.sharpe_needed)
-    assert at(short.warnings, "hard_to_conclude") and "less than a year" in short.can_conclude.text
+    assert at(short.warnings, "hard_to_conclude") and "under a year" in short.can_conclude.text
 
 
 def test_signal_link_can_conclude():
@@ -1623,3 +1623,42 @@ def test_can_conclude_sentences_lint():
 
     for t in CAN_CONCLUDE_TEXT.values():
         assert lint_narrative(t, plain_section=True) == [], t
+
+
+def test_can_conclude_reads_each_direction():
+    hyp = {"quantity": "excess_return"}
+    less = validate_sheet(years_sheet("2015-01-02", "2019-12-31", hypothesis={**hyp, "direction": "less"}))
+    assert "below zero" in less.can_conclude.text and "above about" not in less.can_conclude.text
+    (w,) = at(less.warnings, "hard_to_conclude")
+    assert "below zero" in w.message
+    two = validate_sheet(
+        years_sheet("2015-01-02", "2019-12-31", hypothesis={**hyp, "direction": "two_sided"})
+    )
+    assert (
+        "either way" in two.can_conclude.text
+        and "either way" in at(two.warnings, "hard_to_conclude")[0].message
+    )
+    none = validate_sheet(years_sheet("2005-01-03", "2018-12-31", hypothesis=None))
+    assert "once a hypothesis is declared" in none.can_conclude.text
+
+
+def test_can_conclude_speaks_of_the_period_not_the_data():
+    cc = validate_sheet(years_sheet("2005-01-03", "2018-12-31")).can_conclude
+    assert cc.text.startswith("With a period of 14 years") and "of data" not in cc.text
+    short = validate_sheet(years_sheet("2020-01-02", "2020-06-30")).can_conclude
+    assert short.text.startswith("With a period under a year")
+
+
+@pytest.mark.parametrize("content", [b"garbage\n", b"\xff\xfe\n", "dir"])
+def test_an_unreadable_ledger_is_warned_and_never_crashes(tmp_path, content):
+    led = tmp_path / "led"
+    led.mkdir()
+    if content == "dir":
+        (led / "entries.jsonl").mkdir()
+    else:
+        (led / "entries.jsonl").write_bytes(content)
+    v = validate_sheet(years_sheet("2005-01-03", "2018-12-31"), ledger=led)
+    cc = v.can_conclude
+    assert cc.tries == 1 and cc.tries_source == "ledger_unreadable"
+    (w,) = at(v.warnings, "ledger_unreadable")
+    assert w.path == "family" and "one try" in w.message
