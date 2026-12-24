@@ -11,6 +11,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   corrected p and its route, the null p on gross with the net beside, the degraded reasons), the side by side
   comparisons and baselines, costs, exposure and the net leg, bankruptcy; it reads the run's fields defensively and
   adds no statistic.
+- **What the data can conclude on, before a run.** `validate_sheet(..., ledger=None)` returns `can_conclude`
+  (`CanConclude`: `years`, `tries`, `tries_source`, `recorded`, `level`, `corrected_level`, `sharpe_needed`,
+  `text`, `note`): the annual Sharpe ratio the period and the family's recorded tries can tell apart from luck,
+  in one plain sentence; the warning `hard_to_conclude` when it is above `CAN_CONCLUDE_WARN_SHARPE` (1.0).
+  `quant-lab backtest validate --ledger PATH|off` (default: the search ledger of `run`).
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
 - **Strategy sheet** `quant-lab/strategy/v1` (`quant_lab.backtest`): strict validation with one problem per
@@ -669,6 +674,8 @@ written against the development tree:
   `[action_session_collision]`, `[dividend_crosses_split]`, `[source_changed]`, `[reuse_not_after_stale]`,
   `[bad_model_params]`, `[model_not_installed]`, `[earlier_version]`. The data and schedule refusals come before the search ledger's
   start entry, so a refused run records no trial.
+- `Validation.to_dict()` adds `can_conclude`, and `validate` may warn `hard_to_conclude`; the CLI's `validate`
+  now reads the search ledger by default (`--ledger off` reads none). The golden `validate_*.json` outputs change.
 
 ## 0.1.0 (unreleased)
 

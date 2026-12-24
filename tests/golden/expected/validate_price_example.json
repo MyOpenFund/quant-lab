@@ -14,5 +14,16 @@
       "fix": "check the table records exits (0), or use one with point-in-time members"
     }
   ],
-  "questions": []
+  "questions": [],
+  "can_conclude": {
+    "years": 9.984126984126984,
+    "tries": 1,
+    "tries_source": "no_ledger",
+    "recorded": false,
+    "level": 0.05,
+    "corrected_level": 0.05,
+    "sharpe_needed": 0.7869171758710285,
+    "text": "With 10 years of data and 1 try counted, you will only be able to conclude on a Sharpe ratio above about 0.79 (the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a first run without the shuffle test gives it.",
+    "note": "no ledger read: counted as one try"
+  }
 }

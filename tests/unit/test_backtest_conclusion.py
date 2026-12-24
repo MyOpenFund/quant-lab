@@ -630,3 +630,9 @@ def test_older_decision_without_degraded_reasons_reads_not_enough_data():
     del d["degraded_reasons"]
     d["not_enough_data"] = ["too_few_observations"]
     assert concl(b)["status"] == "cannot_answer"
+
+
+def test_whole_years_under_two_read_without_a_decimal():
+    assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 1.0}}) == "1"
+    assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 0.996}}) == "1"
+    assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 1.4}}) == "1.4"
