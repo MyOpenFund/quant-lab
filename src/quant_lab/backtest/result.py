@@ -994,7 +994,8 @@ def _headline(result: StrategyResult, since) -> str:
     if since.renamed is not None:
         fam = since.renamed["family"]
         where = "the whole ledger" if fam is None else f"family {fam!r}"
-        return (f"{what} on the whole ledger's count {_num(wide)} (the variant is also in {where}; on today's "
+        thing = "stored series" if since.renamed.get("by") == "series" else "variant"
+        return (f"{what} on the whole ledger's count {_num(wide)} (the {thing} is also in {where}; on today's "
                 f"family count {_num(now)}, on the count then {_num(then)}; {rec})")  # fmt: skip
     ledger = (
         ""

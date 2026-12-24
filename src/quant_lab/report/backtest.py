@@ -885,14 +885,18 @@ def _md_text(x: str) -> str:
     rule)."""
     s = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join(x.split()))
     s = re.sub(r"([\[\]!])", r"\\\1", s)
+    m = _ORDERED.match(s)
+    if m:  # an ordered-list marker: the backslash goes before its delimiter
+        return m.group(1) + "\\" + s[len(m.group(1)) :]
     return _BLOCK.sub(r"\\\1", s)
 
 
 # a line that Markdown would read as a block: a heading, a quote, a list item (a marker then a space, or alone), a
 # fence or a rule; a number ("2.274", "-0.5") or a code span stays as written
-_BLOCK = re.compile(
-    r"^(#{1,6}(?=\s|$)|>|[-+*](?=\s|$)|\d+[.)](?=\s|$)|```|~~~|[-*_=](?=(?:\s*[-*_=]){2,}\s*$))"
-)
+_BLOCK = re.compile(r"^(#{1,6}(?=\s|$)|>|[-+*](?=\s|$)|```|~~~|[-*_=](?=(?:\s*[-*_=]){2,}\s*$))")
+_ORDERED = re.compile(
+    r"^(\d+)(?=[.)](?:\s|$))"
+)  # an ordered-list marker: digits, then "." or ")" and a space
 
 
 def to_markdown(blocks: list[Any]) -> str:

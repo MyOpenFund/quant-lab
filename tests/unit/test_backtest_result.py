@@ -992,6 +992,7 @@ def test_an_identical_series_in_another_family_is_a_rename(ledger_game):
     assert r.since.renamed == {"family": "elsewhere", "variants": 1, "by": "series"}
     note = {n.code: n for n in r.notices}["variant_in_other_family"]
     assert "stored series" in note.message and "(1 variant)" in note.message
+    assert "(the stored series is also in family 'elsewhere'" in r.plain
 
 
 def test_show_on_a_missing_directory_or_file_names_it(tmp_path):

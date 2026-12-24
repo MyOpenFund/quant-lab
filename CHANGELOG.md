@@ -566,7 +566,10 @@ written against the development tree:
   in any ledger other than `~/.quant-lab/ledger/` carries it). Start entries gain `seedless_hash` and `rename_hash`
   (the variant fields without the seed and the sheet id, and without the sheet id; left out of the dump when absent,
   so older entries keep their hashes; earlier code refuses a ledger holding new entries). A sheet whose id alone
-  changed on an identical series adds no trial (`seed_variants`), and an id and family rename is detected.
+  changed on an identical series adds no trial (`seed_variants`), and an id and family rename is detected. Across
+  the upgrade, an entry written before these hashes is matched by its variant hash: a family rename is detected, an
+  id and family rename is not (only `backtest show` finds it, by its identical stored series), and a seed or id twin
+  counts as a trial until the old variant is rerun.
 - `result.json` gains `ledger` (absent in older results, which `read_result` matches by content). The schema id
   stays `backtest-result/v1` and its records forbid unknown fields, so code before this version refuses a new
   `result.json` (`[bad_result]`): read new results with this version.

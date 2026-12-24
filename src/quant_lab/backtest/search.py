@@ -378,22 +378,29 @@ def seed_twin_in_other_family(
     return _twin(entries, start, "seedless_hash", same_variant=False)
 
 
-def _rename_key(e: LedgerEntry) -> str | None:
-    return e.rename_hash if e.rename_hash is not None else e.variant_hash
+def _same_rename(a: LedgerEntry, b: LedgerEntry) -> bool:
+    """The same variant fields but the id: both ``rename_hash`` set and equal, or both variant hashes set and equal (an
+    entry written before ``rename_hash``)."""
+    if a.rename_hash is not None and b.rename_hash is not None and a.rename_hash == b.rename_hash:
+        return True
+    return a.variant_hash is not None and a.variant_hash == b.variant_hash
 
 
 def _twin(entries, start, field_name: str, *, same_variant: bool):
-    def key_of(e):
-        return _rename_key(e) if field_name == "rename" else getattr(e, field_name)
-
-    key = key_of(start)
-    if key is None:
-        return None
+    if field_name == "rename":
+        if start.rename_hash is None and start.variant_hash is None:
+            return None
+        match = lambda e: _same_rename(e, start)
+    else:
+        key = getattr(start, field_name)
+        if key is None:
+            return None
+        match = lambda e: getattr(e, field_name) == key
     family = _start_family(start)
     for e in entries:
-        if e.kind != "start" or key_of(e) != key or _start_family(e) == family:
+        if e.kind != "start" or not match(e) or _start_family(e) == family:
             continue
-        if not same_variant and _rename_key(e) == _rename_key(start):
+        if not same_variant and _same_rename(e, start):
             continue
         other = _start_family(e)
         return other, len({variant_key(x) for x in _family_starts(entries, other)})

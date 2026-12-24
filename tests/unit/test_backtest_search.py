@@ -1946,3 +1946,20 @@ def test_an_id_and_family_rename_is_detected(seed):
     else:  # id, family and seed: a seed twin
         assert variant_in_other_family(entries, start) is None
         assert seed_twin_in_other_family(entries, start) == ("old", 1)
+
+
+def test_a_rename_across_the_upgrade_is_detected_by_the_variant_hash():
+    """An entry written before ``rename_hash`` existed (none) and a new one of the same variant hash in another
+    family: a rename."""
+    from quant_lab.backtest.search import seed_twin_in_other_family, variant_in_other_family
+
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="old"), np.zeros(5))
+    record(led, sheet(seed=0, family="new"), np.zeros(5))
+    entries = led.entries()
+    starts = [e for e in entries if e.kind == "start"]
+    old = starts[0].model_copy(update={"rename_hash": None, "seedless_hash": None})
+    mixed = [old if e is starts[0] else e for e in entries]
+    assert variant_in_other_family(mixed, starts[1]) == ("old", 1)
+    assert variant_in_other_family(mixed, old) == ("new", 1)
+    assert seed_twin_in_other_family(mixed, starts[1]) is None  # the same variant: not a seed twin

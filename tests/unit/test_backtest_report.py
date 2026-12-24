@@ -755,9 +755,7 @@ def test_the_command_names_the_current_directory(costly, tmp_path, capsys, monke
     assert json.loads(capsys.readouterr().out)["run_dir"] == "run"
 
 
-@pytest.mark.parametrize(
-    "payload", ["# HEAD", "- item", "> quote", "1. one", "``` fence", "---", "* x", "+ y"]
-)
+@pytest.mark.parametrize("payload", ["# HEAD", "- item", "> quote", "``` fence", "---", "* x", "+ y"])
 def test_a_stored_string_cannot_open_a_markdown_block(payload):
     assert rb._md_text(payload).startswith("\\")
     md = rb.to_markdown([rb.Para(payload), rb.Bullets([payload]), rb.Table(["a"], [[payload]])])
@@ -794,3 +792,10 @@ def test_the_whole_ledger_count_names_variants_on_the_net_leg_count(costly, tmp_
 
     md, _ = _report(_variant(costly[0], tmp_path, wide))
     assert "over the whole ledger: variants 40, corrected p 0.5" in md
+
+
+@pytest.mark.parametrize(("text", "want"), [("1. a", "1\\. a"), ("12) b", "12\\) b"), ("3.", "3\\.")])
+def test_an_ordered_list_marker_is_escaped_before_its_delimiter(text, want):
+    assert rb._md_text(text) == want
+    md = rb.to_markdown([rb.Para(text), rb.Bullets([text])])
+    assert text not in md.splitlines() and f"- {text}" not in md.splitlines()
