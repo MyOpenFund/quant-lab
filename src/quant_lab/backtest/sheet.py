@@ -72,6 +72,7 @@ __all__ = [
     "load_sheet",
     "load_sheet_raw",
     "parse_sheet",
+    "raised_useful_gain",
     "sheet_hash",
     "sheet_hash_status",
     "variant_fields",
@@ -797,15 +798,30 @@ never refused for a threshold above it (``[useful_gain_below_threshold]`` reads 
 
 def effective_useful_gain(sheet: StrategySheet) -> float:
     """The useful gain a conclusion uses: ``evaluation.useful_gain``, raised to the hypothesis threshold a year
-    (``abs(threshold) x PERIODS_PER_YEAR``) for a return quantity, so no useful gain is never claimed inside the
-    threshold [OURS]; the sheet's value for ``signal_link`` and without a hypothesis."""
+    when the threshold lies on the hypothesis' side of zero (``greater`` above it, ``less`` below it, either for
+    ``two_sided``), so no useful gain is never claimed inside the threshold [OURS]; the sheet's value for
+    ``signal_link``, without a hypothesis, and for a threshold on the other side (a non-inferiority margin)."""
+
+    h = sheet.hypothesis
+    return raised_useful_gain(
+        float(sheet.evaluation.useful_gain),
+        None if h is None else h.model_dump(mode="json"),
+    )
+
+
+def raised_useful_gain(useful_gain: float, hypothesis: Mapping[str, Any] | None) -> float:
+    """``effective_useful_gain`` on a useful gain and a hypothesis as stored (``quantity``, ``direction``,
+    ``threshold``): a result read later applies the same rule to its stored hypothesis."""
     from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 
-    ug = float(sheet.evaluation.useful_gain)
-    h = sheet.hypothesis
-    if h is None or h.quantity == "signal_link":
+    ug = float(useful_gain)
+    h = hypothesis or {}
+    if not h or h.get("quantity") == "signal_link":
         return ug
-    return max(ug, abs(float(h.threshold)) * PERIODS_PER_YEAR)
+    t = float(h.get("threshold") or 0.0)
+    d = h.get("direction") or "greater"
+    side = abs(t) if d == "two_sided" else t if d == "greater" else -t
+    return max(ug, side * PERIODS_PER_YEAR) if side > 0.0 else ug
 
 
 class EvaluationSpec(_Strict):

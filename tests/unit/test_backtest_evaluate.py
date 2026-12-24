@@ -1868,3 +1868,34 @@ def test_gain_inputs_without_a_return_series():
     e = evaluate(s, w.catalog(), w.real(s, ledger=None))
     assert e.gain_inputs["volatility_annual"] is None  # a rank correlation moves no money
     assert e.gain_inputs["net_mean_annual"] is not None
+
+
+@pytest.mark.parametrize("net_alpha", [False, True])
+def test_alpha_has_no_compounded_reference(tmp_path, net_alpha):
+    """The benchmark at a beta of one is not alpha's reference: the gain line follows the tested alpha."""
+    from backtest_world import index_book_world
+    from conclusion_world import run
+
+    bench = {"instrument": "idx", "entity": "SPX"}
+    w = index_book_world(gross=0.5 if net_alpha else 0.3, years=3, drift_annual=0.15, selection_annual=0.04,
+                         n_names=6, idio_annual=0.03, vol_annual=0.10, seed=1, n_long=3)  # fmt: skip
+    if net_alpha:
+        s = w.sheet(hypothesis={"quantity": "excess_return", "direction": "greater", "benchmark": bench},
+                    evaluation={"net_leg": {"against": "alpha"}})  # fmt: skip
+    else:
+        s = w.sheet(hypothesis={"quantity": "alpha", "benchmark": bench, "direction": "greater"})
+    r = run(w, s, ledger=tmp_path / "l").result
+    g = r.conclusion["gain"]
+    assert g["reference_compounded"] is None and g["vs_reference_compounded"] is None
+    assert g["vs_reference_annual"] > 0 and g["gains"] == "yes" and "swing" not in g["text"]
+
+
+def test_compounded_reference_needs_every_session():
+    import importlib
+
+    ev_mod = importlib.import_module("quant_lab.backtest.evaluate")
+    full = np.full(504, 0.0005)
+    holed = full.copy()
+    holed[:252] = np.nan
+    assert ev_mod._compounded(full) is not None
+    assert ev_mod._compounded(holed, expected=504) is None

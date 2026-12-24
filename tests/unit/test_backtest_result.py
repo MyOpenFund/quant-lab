@@ -1409,3 +1409,14 @@ def test_useful_gain_changed_notice(ledger_game):
     assert note.message.startswith(
         "at the run: earlier runs of the family set evaluation.useful_gain to 0.01"
     )
+
+
+def test_conclusion_of_reads_a_result_or_its_body(tmp_path):
+    """The report reads result.json as a mapping, show as a StrategyResult: one block for both."""
+    from quant_lab.backtest import conclusion_of
+
+    d = _rundir("rundir_8063f1a", tmp_path)
+    f = d / "run" / "result.json"
+    by_model, by_body = conclusion_of(load_strategy_result(f)), conclusion_of(json.loads(f.read_text("utf-8")))
+    assert by_model == by_body and by_body["numbers"]["useful_gain_source"] == "default"
+    assert by_body["computed_later"] is True

@@ -1078,3 +1078,19 @@ def test_earlier_sheet_hash_refuses_another_revision():
     for r in (0, 3):
         with pytest.raises(QuantLabError, match=r"^\[bad_option\]"):
             earlier_sheet_hash(parse_sheet(sheet_dict()), revision=r)
+
+
+def test_effective_useful_gain_raises_only_on_the_hypothesis_side():
+    from quant_lab.backtest.sheet import effective_useful_gain
+
+    def eff(direction, threshold):
+        d = sheet_dict(
+            hypothesis={"quantity": "excess_return", "direction": direction, "threshold": threshold}
+        )
+        return effective_useful_gain(parse_sheet(d))
+
+    assert eff("greater", 2e-4) == pytest.approx(2e-4 * 252)
+    assert eff("greater", -2e-4) == pytest.approx(0.01)  # non-inferiority: the threshold is below zero
+    assert eff("less", -2e-4) == pytest.approx(2e-4 * 252)
+    assert eff("less", 2e-4) == pytest.approx(0.01)
+    assert eff("two_sided", -2e-4) == pytest.approx(2e-4 * 252)

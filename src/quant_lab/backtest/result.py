@@ -647,6 +647,7 @@ def build_strategy_result(res) -> StrategyResult:
     inputs = ev.gain_inputs if ev is not None else {}
     block = conclude(
         written, useful_gain=effective_useful_gain(sheet),
+        useful_gain_source="sheet" if effective_useful_gain(sheet) == float(sheet.evaluation.useful_gain) else "threshold",
         volatility_annual=inputs.get("volatility_annual"), net_mean_annual=inputs.get("net_mean_annual"),
         reference_compounded=inputs.get("reference_compounded"),
     )  # fmt: skip
@@ -1043,10 +1044,10 @@ _SINCE_WORDS = {
 }
 
 
-def _run_useful_gain(d: Path, result: StrategyResult) -> float | None:
-    """The effective useful gain of the run's own sheet (``sheet.effective_useful_gain``): ``sheet.yaml`` in the run
-    directory when it loads and hashes to the result's sheet hash, today's or an earlier revision's
-    (``sheet.earlier_sheet_hash``); else None (a sheet missing, refused, its model not installed, or edited)."""
+def _run_sheet(d: Path, result: StrategyResult):
+    """The run's own sheet: ``sheet.yaml`` in the run directory when it loads and hashes to the result's sheet hash,
+    today's or an earlier revision's (``sheet.earlier_sheet_hash``); else None (a sheet missing, refused, its model
+    not installed, or edited)."""
     from quant_lab.backtest.sheet import (
         EARLIER_SHEET_REVISIONS,
         earlier_sheet_hash,
@@ -1065,7 +1066,7 @@ def _run_useful_gain(d: Path, result: StrategyResult) -> float | None:
         )
     except (QuantLabError, ValueError, OSError):
         return None
-    return effective_useful_gain(sheet) if ok else None
+    return sheet if ok else None
 
 
 def _finite_number(v: Any) -> bool:
@@ -1125,7 +1126,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     ``search.resolve_ledger``: ``QUANT_LAB_LEDGER``, else ``~/.quant-lab/ledger/``; ``"off"`` reads none). The
     run's ledger run id and prefix hash, its p and its leg come from the result; its sheet hash, variant and family
     from its start entry in the ledger (``search.since_run``); ``sheet.yaml`` only for the useful gain of a result
-    without a conclusion (``_run_useful_gain``). The conclusion at the run is ``conclusion.conclusion_of``, today's
+    without a conclusion (``_run_sheet``). The conclusion at the run is ``conclusion.conclusion_of``, today's
     ``_conclusion_now``; ``plain`` starts with both (``_conclusion_line``). A result
     written before results carried their ledger run id (``ledger`` absent) is matched by content
     (``_match_by_content``, notice ``run_matched_by_content``). An unreadable ledger is ``ledger_changed``
@@ -1219,7 +1220,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
             count=since.unhashed_starts))  # fmt: skip
     _then_vs_recorded(result, since, leg, notices)
     block = conclusion_of(
-        result, useful_gain=None if result.conclusion is not None else _run_useful_gain(Path(run_dir), result)
+        result, sheet=None if result.conclusion is not None else _run_sheet(Path(run_dir), result)
     )
     now = _conclusion_now(result, block, since)
     head = _headline(result, since)

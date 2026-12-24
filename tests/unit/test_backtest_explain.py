@@ -629,9 +629,8 @@ def test_explain_useful_gain_sentence():
     raised = ("A gain below 2.52 % a year above the reference counts as no useful gain: the hypothesis threshold "
               "a year, above the useful gain of 1 % (default).")  # fmt: skip
     assert raised in explain_sheet(example_sheet("active")).text
-    less = (
-        "A shortfall smaller than 5.04 % a year below the reference counts as no useful gain: the hypothesis"
-    )
+    # a less hypothesis with a threshold above zero is a margin on the other side: it does not raise the useful gain
+    less = "A shortfall smaller than 1 % a year (default) below the reference counts as no useful gain."
     assert less in explain_sheet(example_sheet("less")).text
     d = price_dict()
     d["hypothesis"]["direction"] = "two_sided"

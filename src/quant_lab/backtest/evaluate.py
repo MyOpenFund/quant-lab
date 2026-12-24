@@ -2041,9 +2041,10 @@ def gain_inputs(sheet: StrategySheet, real: BacktestResult, values: np.ndarray, 
     the attribution return on the sessions the metrics read (``metrics_cut``) times ``PERIODS_PER_YEAR``, and
     ``reference_compounded`` the compounded annual return of the judged leg's reference on those sessions, as
     ``metrics.cagr`` compounds the strategy's (``_compounded``): cash (the cash return) for the excess return, the
-    benchmark run for ``alpha`` and the active return, and when the net leg judged the matched book
-    (``matched``), the benchmark held at the net leg's exposure over cash, or the benchmark for its ``alpha``;
-    None for ``signal_link`` or a reference without a return on those sessions."""
+    benchmark run for the active return, and when the net leg judged the matched book (``matched``) or the
+    benchmark held at the net leg's exposure over cash; None for ``alpha`` (registered or the net leg's: its
+    reference is the benchmark at the book's own beta, which does not compound as a run), for ``signal_link``, and
+    for a reference without a return on every one of those sessions."""
     h = sheet.hypothesis
     quantity = h.quantity if h is not None else "excess_return"
     on_net = decision.get("analytic_leg") == "net_leg" and nl is not None
@@ -2070,23 +2071,26 @@ def gain_inputs(sheet: StrategySheet, real: BacktestResult, values: np.ndarray, 
     elif on_net and nl.against == "scaled_benchmark":
         b = on_sessions(benchmark)
         ref = None if b is None else cash + float(nl.exposure) * (b - cash)
-    elif on_net or quantity in ("alpha", "active_return"):
+    elif (on_net and nl.against == "alpha") or (not on_net and quantity == "alpha"):
+        ref = None  # alpha's reference is the benchmark at the book's own beta, not a run that compounds
+    elif on_net or quantity == "active_return":
         ref = on_sessions(benchmark)
     else:
         ref = cash
     return {
         "volatility_annual": None if sd is None else _f(sd * math.sqrt(PERIODS_PER_YEAR)),
         "net_mean_annual": _f(float(r.mean()) * PERIODS_PER_YEAR) if r.size else None,
-        "reference_compounded": None if ref is None else _compounded(ref),
+        "reference_compounded": None if ref is None else _compounded(ref, expected=len(sessions)),
     }
 
 
-def _compounded(returns: np.ndarray) -> float | None:
+def _compounded(returns: np.ndarray, *, expected: int | None = None) -> float | None:
     """``(prod(1 + r))^(PERIODS_PER_YEAR / T) - 1`` over the ``T`` finite returns, as ``metrics.cagr``; None
-    without a return or when the level reaches zero or below."""
+    without a return, when the level reaches zero or below, or when fewer than ``expected`` sessions have a return
+    (a reference that misses sessions would compound over another span than the strategy)."""
     v = np.asarray(returns, dtype=float)
     v = v[np.isfinite(v)]
-    if not v.size:
+    if not v.size or (expected is not None and v.size != expected):
         return None
     level = np.cumprod(1.0 + v)
     if not bool((level > 0).all()):

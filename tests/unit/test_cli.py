@@ -301,3 +301,40 @@ def test_null_of_a_prereg_runs_the_registered_rule(example, capsys):
     code, _, _ = run(["null", path, "--draws", "5"], capsys)
     r = load_result(example / "runs" / "null" / "result.json")
     assert code == 0 and r.study["decision_rule"]["analytic_alpha"] == 0.01
+
+
+# --- the guide for language-model clients -------------------------------------------------------------------
+
+
+def _guide_text() -> str:
+    from importlib.resources import files
+
+    return files("quant_lab").joinpath("guides", "for_llm_clients.md").read_text(encoding="utf-8")
+
+
+def test_cli_guide(capsys):
+    code, out, err = run(["guide"], capsys)
+    assert code == EXIT_OK and err == ""
+    assert out == _guide_text()
+
+
+def test_guide_content():
+    import re
+
+    from quant_lab.report.lint import lint_markdown
+
+    text = _guide_text()
+    assert len(text.splitlines()) <= 100
+    for name in ("conclusion", "plain.gain_text", "plain.conclusion_text", "can_conclude", "conclusion.next",
+                 "conclusion.why", "conclusion_now"):  # fmt: skip
+        assert f"`{name}`" in text, name
+    low = text.lower()
+    assert "repeat the engine's sentences" in low
+    assert "counts as a new try" in low
+    assert "cannot conclude" in low and "is an answer, not a failure" in low
+    assert "quant-lab backtest validate" in text and "quant-lab backtest show" in text
+    assert lint_markdown(text) == []
+    private = r"spec §|\bplan\b|\btask[ -]\d|chantier|\bphase \d"
+    assert re.findall(private, low) == []
+    # performance is a compounded return, a tested figure an annual Sharpe ratio: no average in the guide
+    assert re.findall(r"\b(?:mean|average|arithmetic)\b", low) == []

@@ -200,7 +200,7 @@ def _reason(c, code):
 def test_cannot_answer_reasons(bankrupt, unrecorded, nulls_not_run, too_few):
     c = bankrupt.conclusion
     assert c["status"] == "cannot_answer" and _reason(c, "bankrupt")
-    assert c["gain"]["gains"] == "no"  # a bankrupt run still says it lost
+    assert c["gain"]["gains"] in ("no", "even")  # the book is its own matched book: a tie, never "yes"
     c = unrecorded.conclusion
     assert c["status"] == "cannot_answer"
     assert "ledger" in _reason(c, "not_recorded")["fix"]
@@ -298,3 +298,22 @@ def test_real_gain_long_data(tmp_path):
     realised = c["numbers"]["observed_annual"] / c["numbers"]["volatility_annual"]
     assert 0.6 <= realised <= 1.0  # the judged series' appraisal Sharpe: the world is what it says
     print(f"wall time {time.perf_counter() - t0:.1f} s")
+
+
+# the pinned worlds: their observed figures on the fixed seeds (a change of world or engine moves them)
+PINNED = {
+    "clear_loss": (-0.03439963001267005, -0.8457866020719613),
+    "just_below": (0.005919738404392812, 1.2699045503296031),
+    "nulls_not_run": (0.11547902480765726, 2.6943646739233307),
+    "hold_null_fails": (0.08369967745728542, 0.5558176719066683),
+    "long_biased": (0.12893877684176136, 0.9258494452457379),
+    "eaten_by_costs": (-0.03938415647880727, -2.2726067186393433),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PINNED))
+def test_worlds_are_pinned(request, name):
+    n = request.getfixturevalue(name).conclusion["numbers"]
+    observed, sharpe = PINNED[name]
+    assert n["observed_annual"] == pytest.approx(observed, rel=1e-9)
+    assert n["observed_sharpe"] == pytest.approx(sharpe, rel=1e-9)

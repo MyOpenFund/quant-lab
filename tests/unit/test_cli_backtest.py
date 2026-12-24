@@ -1318,3 +1318,16 @@ def test_cli_show_json(tmp_path):
     assert out["conclusion_now"]["numbers"]["tries"] == 3  # the run, the noise variant and the last run
     code, stdout, _ = cli(["backtest", "show", g.dirs[0], "--ledger", "off", "--json"])
     assert code == EXIT_OK and json.loads(stdout)["conclusion_now"] is None
+
+
+def test_cli_run_summary_conclusion(ran):
+    from quant_lab.backtest import CONCLUSION_STATUSES
+
+    _code, stdout, _stderr, out = ran
+    body = json.loads(stdout)
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    c = body["conclusion"]
+    assert set(c) == {"label", "status", "gain", "text"}
+    assert c["status"] in CONCLUSION_STATUSES and c["label"] == "exploratory"
+    assert c["gain"] == result["plain"]["gain_text"] and c["text"] == result["plain"]["conclusion_text"]
+    assert c["status"] == result["conclusion"]["status"]

@@ -530,6 +530,15 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `ReadResult.conclusion_now` (the same block on today's count and tries, `None` without a count now); `backtest
   show` prints both, and its `plain` line starts with the status at the run and today ("At the run: significant
   after 1 try; today: cannot conclude after 31 tries.").
+- **The answer first.** The backtest report opens with "The answer" (the gain line, the conclusion sentence,
+  `why` and the `next` actions); for a result written before results carried a `conclusion` it computes the block
+  from the stored fields (`computed_later`, the default useful gain) and says so, and a `conclusion` that is not a
+  block joins `missing`. Its plain box lists `gain_text` and `conclusion_text` first. The `backtest run` summary
+  gains `conclusion` (`label`, `status`, `gain`, `text`).
+- **A guide for language-model clients.** `quant-lab guide` prints a one-page guide shipped in the package
+  (`quant_lab/guides/for_llm_clients.md`): what to ask before a run (`validate`'s questions and `can_conclude`),
+  what to show after it (the two sentences first, `why` on request), what to offer (`next` only), and three rules
+  with their reason. "For MCP clients" in `docs/BACKTEST.md` points to it first and stays the field reference.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -578,12 +587,15 @@ written against the development tree:
   `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
-- **`evaluation.useful_gain` moves every sheet hash once** (sheet-hash revision 3; variant, inference, rename and
-  seedless hashes do not move). A run directory written before it still checks, with and without data:
-  `earlier_sheet_hash(sheet, revision=2)` recognises its sheet (`earlier_sheet_hash` takes `revision`, default 1),
-  and so does `effective_trials` for a ledger start written then. A start written before it ran at the default
-  useful gain (0.01): `useful_gain_changed` counts it as such.
-  A null checkpoint written before it is bound to the old sheet hash and is discarded on resume. Older code refuses
+- **`evaluation.useful_gain` moves every sheet hash once.** The sheet hash this version writes is revision 3
+  (revision 1: the hash of quant-lab `7beb545`; revision 2: the hash of quant-lab `8063f1a`, the canonical sheet
+  without `useful_gain`); variant, inference, rename and seedless hashes do not move. A run directory written by
+  `8063f1a` still checks, with and without data: `earlier_sheet_hash(sheet, revision=2)` recognises its sheet
+  (`earlier_sheet_hash` takes `revision`, default 1), and so does `effective_trials` for a ledger start written then;
+  such a start ran at the default useful gain (0.01) and `useful_gain_changed` counts it as such. A null checkpoint
+  written before it is bound to the old sheet hash: a run directory's own checkpoint (`nulls/<kind>.jsonl`) is moved aside on resume
+  (`null_checkpoint_discarded`) and the leg reruns; a checkpoint given explicitly (`run_null(checkpoint=...)`) is
+  refused (`[bad_checkpoint]`). Older code refuses
   a sheet that writes `useful_gain` and a ledger whose start entries record it (entries forbid unknown fields): do
   not share a ledger between versions.
 - **New result fields** `conclusion`, `plain.gain_text` and `plain.conclusion_text`: code before this version
