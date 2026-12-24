@@ -16,19 +16,20 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
    variant run is recorded in the search ledger and raises the bar of the next conclusion; a change offered as
    free hides that cost, and trying versions until one passes is how a backtest finds luck.
 3. **"Cannot conclude" is an answer, not a failure: say what would be needed.** It means these data cannot tell
-   a gain of this size from luck; the result says how many years, or how much less noise, would settle it. Do
+   a gain of this size from luck; when more data would help, the result says how many years. Do
    not present it as a defect to fix by tuning.
 
 ## Before a run: what to ask
 
 - Run `quant-lab backtest validate SHEET` and ask its `questions`, in their order, each answer written to the
   sheet field the question names. Show its `warnings`.
-- Read its `can_conclude` block to the person before running: `can_conclude.text` says what Sharpe ratio (the
-  gain a year divided by how much the returns move in a year) these years and this many tries can tell apart
-  from luck. With the warning `hard_to_conclude`, ask whether a longer period exists before running.
+- Read its `can_conclude` block to the person before running: `can_conclude.text` gives two figures, the
+  Sharpe ratio (the gain a year divided by how much the returns move in a year) a result will have to clear to
+  be told apart from luck, and the higher one from which a true effect is caught most of the time. Do not call
+  the second one a bar. With the warning `hard_to_conclude`, ask whether a longer period exists before running.
 - Ask for the useful gain (`evaluation.useful_gain`, a return a year above the reference; the default is one
-  percent) before the first run, not after a result: a useful gain changed later is disclosed
-  (`useful_gain_changed`).
+  percent) before the first run, not after a result: a useful gain changed after earlier runs of the family is
+  said at the end of `conclusion.text` and disclosed as `useful_gain_changed`.
 - Run `quant-lab backtest explain SHEET --text` and get the person's approval of the sheet as restated.
 
 ## After a run: what to show
@@ -41,8 +42,13 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
 - `conclusion.status` is one of `significant`, `cannot_conclude`, `no_useful_gain`, `cannot_answer`. Every run
   of this version is labelled `exploratory` (`conclusion.label`): even `significant` is to be confirmed once on
   a period kept aside.
-- `cannot_answer` lists its `conclusion.reasons`, each with the sheet `field` to change and its `fix`. Exit
-  code 3 means the run is complete but cannot answer; it is not a success.
+- `cannot_answer` lists its `conclusion.reasons`, each with the field to change and its `fix`. When only the
+  shuffle test is missing and the main test passed, the sentence says so and gives the draws to set.
+- Exit code 3 means a part of the evaluation could not run (its reasons are printed); it is not a success, but
+  `conclusion.status` still says what can be said: a main test that fails on its own reads `cannot_conclude`
+  even when the shuffle test could not run.
+- Read to the person only `plain.gain_text` and `plain.conclusion_text`; the other `plain` lines are older,
+  technical lines kept for the audit.
 - Performance is spoken of as a compounded return a year, and every tested figure as an annual Sharpe ratio.
   Keep to those two units when you add your reading.
 
@@ -50,9 +56,11 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
 
 - Offer only the actions in `conclusion.next` (each `{action, field, new_try, why}`), in their words. When
   `new_try` is true, say that it counts as a new try.
-- For `cannot_conclude`, that is a longer period, a calmer version decided before looking at its result, or
-  accepting that these data cannot conclude. For `no_useful_gain`: stop, or a different hypothesis. For
-  `significant`: confirm once on a period kept aside.
+- The engine's actions are: for `cannot_conclude` on noise, a longer period, a calmer version decided before
+  looking at its result, or accepting that these data cannot conclude; when the shuffle test failed, looking at
+  the exposure and the benchmark comparison, or a different universe decided before looking. For
+  `no_useful_gain`: stop, or a different hypothesis. For `significant`: confirm once on a period kept aside.
+  Changing the period is a new variant too: those actions say it counts as a new try.
 - Do not invent other changes (another look-back, another universe, other costs) to try because a result
   disappointed. If the person asks for one, run it, and say before running that it counts as a new try.
 
@@ -62,7 +70,8 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
   of tries (`conclusion_now`) beside the one at the run (`conclusion`), and lists the runs recorded since. A
   status that changed with today's count is the one to say, with both counts.
 - A result written before results carried a conclusion gets one computed from its stored fields
-  (`conclusion.computed_later` is true); say so.
+  (`conclusion.computed_later` is true); say so. `conclusion_now` is always computed when read, so its
+  `computed_later` is true and says nothing about the result's age.
 
 ## What an MCP answer holds
 

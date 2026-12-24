@@ -80,4 +80,4 @@ A long-biased book's net leg (default) is judged against equal weight when its n
 Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book; the active return and the alpha need a benchmark, which this sheet does not name.
 The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series; a ledger with at least 5 times the family's variants is disclosed with its whole-ledger correction.
 Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
-Every run is exploratory until pre-registration exists: no yes or no.
+Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside.

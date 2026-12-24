@@ -1111,7 +1111,11 @@ def _conclusion_line(then: Mapping[str, Any], now: Mapping[str, Any] | None, sin
         return _STATUS_WORDS.get(c["status"], c["status"]) + (f" after {tries}" if tries else "")
 
     at_run = said(then)
-    if now is None:
+    if now is None and since.status in ("current", "runs_after") and then.get("status") == "cannot_answer":
+        line = (
+            f"{at_run}, at the run and today (its reasons do not depend on the count)"  # nothing to restate
+        )
+    elif now is None:
         why = _SINCE_WORDS.get(since.status, since.status.replace("_", " "))
         line = f"at the run: {at_run}; today: not known ({why})"
     elif said(now) == at_run:

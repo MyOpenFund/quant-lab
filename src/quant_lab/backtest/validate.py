@@ -44,7 +44,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
-from quant_lab.backtest.conclusion import fill, sharpe_needed
+from quant_lab.backtest.conclusion import bar_needed, fill, sharpe_needed
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN, declared_net, fmt_number, main_null
 from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.backtest.models import build_model
@@ -73,6 +73,7 @@ from quant_lab.backtest.sheet import (
 from quant_lab.backtest.universe import DelistingPolicy
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats.hac import ewc_nu
 from quant_lab.study.validate import MIN_CONFIRMATORY_NULL_DRAWS
 
 __all__ = [
@@ -198,6 +199,7 @@ class CanConclude:
     level: float
     corrected_level: float
     sharpe_needed: float | None
+    bar_needed: float | None
     text: str
     note: str | None
 
@@ -1804,37 +1806,23 @@ strategies show more]."""
 
 NO_LEDGER_NOTE = "no ledger read: counted as one try"
 RAW_TRIES_NOTE = (
-    "each variant tried counts as a whole try here, while the run counts similar variants as fewer tries: the "
-    "figure is on the pessimistic side"
+    "each variant tried counts as a whole try here, while the run counts similar variants as fewer tries, so the "
+    "run's own figures may differ a little"
 )
 LEDGER_UNREAD_NOTE = "the ledger could not be read ({code}): counted as one try"
 
 CAN_CONCLUDE_TEXT: dict[str, str] = {
     "period": "With a period of {{ years | num }} {{ year_word }} and {{ tries | num }} {{ try_word }} counted",
     "period.under_year": "With a period under a year and {{ tries | num }} {{ try_word }} counted",
-    "return": ", you will only be able to conclude on a Sharpe ratio above about {{ sharpe_needed | num }} "
-              "(the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends "
-              "on how much the strategy's returns move: a first run without the shuffle test gives it.",
-    "return.less": ", you will only be able to conclude on a shortfall whose Sharpe ratio is below zero by more "
-                   "than about {{ sharpe_needed | num }} (the result a year divided by how much the returns move in "
-                   "a year). As a result a year, the figure depends on how much the strategy's returns move: a "
-                   "first run without the shuffle test gives it.",
-    "return.two_sided": ", you will only be able to conclude on a Sharpe ratio further than about "
-                        "{{ sharpe_needed | num }} from zero, either way (the result a year divided by how much the "
-                        "returns move in a year). As a result a year, the figure depends on how much the "
-                        "strategy's returns move: a first run without the shuffle test gives it.",
-    "return.no_hypothesis": ", once a hypothesis is declared (a run without one cannot conclude), you will only be "
-    "able to conclude on a Sharpe ratio above about {{ sharpe_needed | num }} (the gain a year divided by how much "
-    "the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a "
-    "first run without the shuffle test gives it.",
+    "return": ", a result will have to clear a Sharpe ratio of about {{ bar_needed | num }} to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about {{ sharpe_needed | num }} (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "return.less": ", a shortfall will have to reach a Sharpe ratio below zero by more than about {{ bar_needed | num }} to be told apart from luck, and a true shortfall is caught most of the time only from about {{ sharpe_needed | num }} below zero (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "return.two_sided": ", a result will have to be further than about {{ bar_needed | num }} from zero, either way, to be told apart from luck, and a true effect is caught most of the time only from about {{ sharpe_needed | num }} either way (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "return.no_hypothesis": ", once a hypothesis is declared (a run without one cannot conclude), a result will have to clear a Sharpe ratio of about {{ bar_needed | num }} to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about {{ sharpe_needed | num }} (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
     "signal_link": ", the test is on a rank correlation between the scores and the next returns, not on a gain "
                    "a year: no Sharpe ratio can be stated before the run.",
-    "hard": ", only a Sharpe ratio above about {{ sharpe_needed | num }} can be told apart from luck, and few "
-            "strategies show that much.",
-    "hard.less": ", only a shortfall whose Sharpe ratio is below zero by more than about {{ sharpe_needed | num }} "
-                 "can be told apart from luck, and few strategies show that much.",
-    "hard.two_sided": ", only a Sharpe ratio further than about {{ sharpe_needed | num }} from zero, either way, can "
-                      "be told apart from luck, and few strategies show that much.",
+    "hard": ", a true Sharpe ratio is caught most of the time only from about {{ sharpe_needed | num }}, and few strategies show that much.",
+    "hard.less": ", a true shortfall is caught most of the time only from a Sharpe ratio of about {{ sharpe_needed | num }} below zero, and few strategies show that much.",
+    "hard.two_sided": ", a true effect is caught most of the time only from a Sharpe ratio of about {{ sharpe_needed | num }} either way, and few strategies show that much.",
     "hard.fix": "is a longer period available? An earlier period.start lowers the Sharpe ratio needed",
     "unreadable": "the search ledger could not be read ({{ code }}): the run's own count will be used, and this "
                   "figure counts one try, so it may be too hopeful",
@@ -1882,15 +1870,17 @@ def _can_conclude(sheet: StrategySheet, ledger) -> tuple[CanConclude | None, lis
     link = h is not None and h.quantity == "signal_link"
     direction = "greater" if h is None else h.direction
     variant = ".no_hypothesis" if h is None else "" if direction == "greater" else f".{direction}"
-    needed = None if link else sharpe_needed(years, tries, direction)
+    nu = ewc_nu(n)  # the run's EWC degrees of freedom on these sessions
+    needed = None if link else sharpe_needed(years, tries, direction, nu=nu)
+    bar = None if link else bar_needed(years, tries, direction, nu=nu)
     shown = fill("{{ years | num }}", {"years": years})  # the word follows the number shown
     one_year = shown in ("1", "1.0")
-    words = {"years": years, "tries": tries, "sharpe_needed": needed,
+    words = {"years": years, "tries": tries, "sharpe_needed": needed, "bar_needed": bar,
              "year_word": "year" if one_year else "years", "try_word": "try" if tries == 1 else "tries"}  # fmt: skip
     period = fill(CAN_CONCLUDE_TEXT["period" if years >= 1.0 else "period.under_year"], words)
     text = period + fill(CAN_CONCLUDE_TEXT["signal_link" if link else "return" + variant], words)
     cc = CanConclude(years, tries, source, recorded, DECISION_LEVEL, sidak_level(DECISION_LEVEL, float(tries)),
-                     needed, text, note)  # fmt: skip
+                     needed, bar, text, note)  # fmt: skip
     warn = []
     if needed is not None and needed > CAN_CONCLUDE_WARN_SHARPE:
         hard = "hard" + (variant if variant in (".less", ".two_sided") else "")

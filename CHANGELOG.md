@@ -600,7 +600,14 @@ written against the development tree:
   not share a ledger between versions.
 - **New result fields** `conclusion`, `plain.gain_text` and `plain.conclusion_text`: code before this version
   refuses a result that carries them (records forbid unknown fields); a result written before loads with them
-  absent (`None`).
+  absent (`None`). `conclusion.gain.gains` is `yes`, `no`, `even` (a tie at the precision shown) or
+  `not_a_return`; a bankrupt book always reads `no`. Exit codes are unchanged: `3` still means a degraded run, and
+  its `conclusion.status` may still be `cannot_conclude` when the main test settles it alone.
+- `validate`'s `can_conclude` gives two figures, `bar_needed` (the Sharpe ratio a result will have to clear) and
+  `sharpe_needed` (the one from which a true effect is caught most of the time), both on Student's t with the
+  run's EWC degrees of freedom, so `sharpe_needed` moves up slightly from the normal figure. `explain` ends with
+  "Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside."; the
+  `explain_*` and `validate_*` goldens change with it.
 - `--ledger off` runs (and runs of the library with `RunOptions(ledger=False)`) are degraded (`not_recorded`)
   and exit 3.
 - Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar

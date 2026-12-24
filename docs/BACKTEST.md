@@ -182,16 +182,18 @@ calendar is unknown or the period holds no session) is information shown before 
   With more than one try the note says the figure is on the pessimistic side: every variant counts as a whole
   try, while the run counts similar variants as fewer (its N_eff).
 - `level` (`evaluate.DECISION_LEVEL`, 0.05) and `corrected_level`, its Šidák level over `tries`.
-- `sharpe_needed`: `conclusion.sharpe_needed(years, tries, direction)`, `(z(1 − a*) + z(0.80)) / √years`
-  [OURS: the independent-returns approximation; the run's own figure uses the EWC t and N_eff, so the sentence
-  says "about"]; `a*` is halved for `two_sided`; `greater` without a hypothesis (whose sentence says a hypothesis
-  must be declared first); None for `signal_link`, whose sentence says the test is on a rank correlation. A `less`
-  sentence speaks of a shortfall whose Sharpe ratio is below zero by more than the figure, a `two_sided` one of a
-  Sharpe ratio further than the figure from zero, either way.
-- `text`: the sentence ("With a period of 14 years and 12 tries counted, you will only be able to conclude on a
-  Sharpe ratio above about 0.93 ..."), every number a placeholder on the block's fields
-  (`validate.CAN_CONCLUDE_TEXT`, formatted by `conclusion.fill`: one decimal under two years); a period under a
-  year reads "under a year".
+- `sharpe_needed`: `conclusion.sharpe_needed(years, tries, direction, nu=ewc_nu(sessions))`,
+  `(q(1 − a*) + q(0.80)) / √years` with `q` Student's t on the run's EWC degrees of freedom: the Sharpe ratio from
+  which a true effect is caught most of the time; `bar_needed`: `q(1 − a*) / √years`, the Sharpe ratio a result
+  will have to clear to be told apart from luck (lower: a result can clear the bar without power) [OURS: the
+  independent-returns approximation; the run's own figures use the EWC t and N_eff, so the sentence says "about"];
+  `a*` is halved for `two_sided`; `greater` without a hypothesis (whose sentence says a hypothesis must be declared
+  first); None for `signal_link`, whose sentence says the test is on a rank correlation. A `less` sentence speaks
+  of a shortfall below zero, a `two_sided` one of a Sharpe ratio further than the figure from zero, either way.
+- `text`: the sentence ("With a period of 14 years and 12 tries counted, a result will have to clear a Sharpe
+  ratio of about 0.72 to be told apart from luck, and a true Sharpe ratio is caught most of the time only from
+  about 0.95 ..."), every number a placeholder on the block's fields (`validate.CAN_CONCLUDE_TEXT`, formatted by
+  `conclusion.fill`: one decimal under two years); a period under a year reads "under a year".
 - `note`: what the count leaves out, or None.
 
 When `sharpe_needed` is above `CAN_CONCLUDE_WARN_SHARPE` (1.0 [OURS]), the warning `hard_to_conclude` (path
@@ -1846,10 +1848,15 @@ power (`numbers.detectable_annual`, the same figure as `mde`; `detectable_sharpe
 variants for the net leg and a long-biased book's plain leg (`numbers.count`, `count_kind`, `tries`).
 
 **What would settle it.** `numbers.years_needed`: the years at this noise for `max(observed, useful gain)` to be
-detectable, `years × (detectable / gain)²`, only when it exceeds the years used and the observed gain did not clear
-the bar; beyond `YEARS_NEEDED_CAP` (100) the sentence says these data cannot settle it (`years_needed_over_cap`).
-`numbers.volatility_needed`: the volatility at which the same years would do, when the judged series' volatility is
-stored.
+caught most of the time, `years × (detectable / gain)²` (distances beyond the threshold), only when it exceeds the
+years a sentence shows and the observed gain did not clear the bar; the sentence names the true Sharpe ratio to
+catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful gain" when it is the useful gain,
+`settle_from_useful`); beyond `YEARS_NEEDED_CAP` (100) it says these data cannot settle it
+(`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
+sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
+line reads "No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
+sheet, the period included, has `new_try: true`. A run whose useful gain changed after earlier runs of its family
+says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
 
 **Calibration.** On search families with a known truth, a lucky best of 20 variants is `significant` at about
 the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in about 2 % of families: see
@@ -2658,7 +2665,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
 | hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |
 | tries before a run | the family's recorded variants, plus one unless this variant hash is recorded; one without a ledger | `validate.validate_sheet` (`ledger`) | [OURS] (raw variants: pessimistic against N_eff) |
-| Sharpe needed before a run | `(z(1 − a*) + z(0.80)) / √years`, `a*` Šidák over the tries | `conclusion.sharpe_needed` | [OURS] (independent-returns approximation) |
+| Sharpe needed before a run | `(q(1 − a*) + q(0.80)) / √years` (`sharpe_needed`) and `q(1 − a*) / √years` (`bar_needed`), `q` Student's t on the run's EWC degrees of freedom, `a*` Šidák over the tries | `conclusion.sharpe_needed`, `conclusion.bar_needed` | [OURS] (independent-returns approximation) |
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % exact power on the noncentral t, t form; the Sharpe form beside it (`dsr_form`) for DSR-indicated hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |

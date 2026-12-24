@@ -133,7 +133,7 @@ Every backtest result answers two questions, in two sentences the engine writes 
 and against what the strategy is compared with (cash, the benchmark or a matched book). **Can we conclude?** says
 whether that gain can be told apart from luck once every variant tried is counted, in one of four answers:
 *significant* (still to confirm on a period kept aside), *cannot conclude* (the data are too short or too noisy
-for a gain of this size; the sentence says how many years would settle it), *no useful gain* (even the best
+for a gain of this size; when more data would help, the sentence says how many years), *no useful gain* (even the best
 plausible case stays below the gain set as worth having, one percent a year by default, `evaluation.useful_gain`)
 or *cannot answer* (a part of the test could not run; each reason comes with its fix). "Cannot conclude" is an
 answer, not a failure. Tested figures are given as an annual Sharpe ratio: the gain a year divided by how much

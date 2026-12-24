@@ -1543,16 +1543,25 @@ def test_can_conclude_example_values(tmp_path):
     sessions = len(TradingCalendar("XNYS").sessions_in_range(date(2005, 1, 3), date(2018, 12, 31)))
     assert cc.years == pytest.approx(sessions / PERIODS_PER_YEAR) and sessions != 14 * PERIODS_PER_YEAR
     assert cc.tries == 12 and cc.tries_source == "ledger" and cc.recorded is False
-    assert cc.sharpe_needed == pytest.approx(0.92791, abs=1e-3)
+    from quant_lab.backtest.conclusion import bar_needed, sharpe_needed
+    from quant_lab.stats.hac import ewc_nu
+
+    nu = ewc_nu(sessions)
+    assert cc.sharpe_needed == pytest.approx(sharpe_needed(cc.years, 12, "greater", nu=nu), rel=1e-12)
+    assert cc.bar_needed == pytest.approx(bar_needed(cc.years, 12, "greater", nu=nu), rel=1e-12)
+    assert cc.bar_needed < cc.sharpe_needed and cc.sharpe_needed == pytest.approx(0.92791, abs=0.02)
     assert cc.level == 0.05 and cc.corrected_level == pytest.approx(1 - 0.95 ** (1 / 12))
     out = cc.to_dict()
     assert set(out) == {"years", "tries", "tries_source", "recorded", "level", "corrected_level",
-                        "sharpe_needed", "text", "note"}  # fmt: skip
+                        "sharpe_needed", "bar_needed", "text", "note"}  # fmt: skip
     for path in ("years", "tries", "sharpe_needed"):
         assert fill("{{ " + path + " | num }}", out) in cc.text
-    assert fill("{{ sharpe_needed | num }}", out) == "0.93"
-    assert "about" in cc.text and "a first run without the shuffle test gives it" in cc.text
-    assert cc.note is not None and "pessimistic" in cc.note
+    assert (
+        fill("{{ sharpe_needed | num }}", out) == "0.95"
+    )  # the t on 3,523 sessions: a little above the normal 0.93
+    assert "will have to clear a Sharpe ratio of about" in cc.text and "caught most of the time" in cc.text
+    assert "first run" not in cc.text
+    assert cc.note is not None and "pessimistic" not in cc.note
     assert validate_sheet(d, ledger=tmp_path / "led").to_dict()["can_conclude"] == out
 
 
@@ -1581,7 +1590,7 @@ def test_hard_to_conclude(tmp_path):
     d = years_sheet("2015-01-02", "2019-12-31")
     recorded_variants(tmp_path / "led", d, range(100, 119))  # 19 others: 20 tries
     v = validate_sheet(d, ledger=tmp_path / "led")
-    assert v.can_conclude.tries == 20 and v.can_conclude.sharpe_needed == pytest.approx(1.63, abs=0.01)
+    assert v.can_conclude.tries == 20 and v.can_conclude.sharpe_needed == pytest.approx(1.70, abs=0.01)
     assert v.can_conclude.sharpe_needed > CAN_CONCLUDE_WARN_SHARPE == 1.0
     (w,) = at(v.warnings, "hard_to_conclude")
     assert w.path == "period.start" and "longer period" in w.fix and v.ok

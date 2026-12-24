@@ -79,7 +79,9 @@ EXPLAIN_SILENT = ("schema", "sources.*.kind")
 """The canonical fields ``explain`` does not state, by design: the schema id (one value in v1) and a source's
 connector kind (its connector ``name`` is stated). Patterns over dotted paths (``fnmatch``)."""
 
-EXPLORATORY_SENTENCE = "Every run is exploratory until pre-registration exists: no yes or no."
+EXPLORATORY_SENTENCE = (
+    "Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside."
+)
 
 RELABEL_MEDIAN_MIN = 10
 """``nulls.kind: auto`` relabels when the median universe has at least this many names, else shifts in time

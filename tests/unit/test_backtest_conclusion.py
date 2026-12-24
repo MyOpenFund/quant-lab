@@ -459,7 +459,7 @@ def test_today_count_overrides():
     assert c["numbers"]["corrected_level"] == pytest.approx(sidak_level(0.05, 40))
 
 
-# --- review findings -------------------------------------------------------------------------------------------
+# --- inputs a sentence must survive ------------------------------------------------------------------------------
 
 
 def test_clear_loss_prints_its_best_case_signed():
@@ -565,7 +565,7 @@ def test_sharpe_needed_refuses_bad_inputs():
         sharpe_needed(10, 0, "greater")
 
 
-# --- second review: less, two-sided and thresholds ---------------------------------------------------------------
+# --- less, two-sided and thresholds ------------------------------------------------------------------------------
 
 
 def _signed(v: float) -> str:
@@ -586,9 +586,9 @@ def test_best_case_is_in_the_frame_of_the_gain_line():
 
 def test_years_needed_names_what_is_settled():
     less = concl(body(direction="less", estimate=-0.03 / DAY, se=0.03 / DAY, corrected_p=0.4))
-    assert "To settle a Sharpe ratio of" in less["text"] and "a gain of" not in less["text"]
+    assert "To catch a true Sharpe ratio of" in less["text"] and "a gain of" not in less["text"]
     two = concl(body(direction="two_sided", estimate=-0.03 / DAY, se=0.03 / DAY, corrected_p=0.4))
-    assert "To settle a Sharpe ratio of" in two["text"]
+    assert "To catch a true Sharpe ratio of" in two["text"]
     for c in (less, two):
         assert "A gain is measured" not in c["why"] and "true gain" not in c["why"]
 
@@ -704,3 +704,108 @@ def test_one_year_reads_singular():
     c = concl(body(corrected_p=0.3, n=252))
     assert "over 1 year " in c["text"] or "over 1 year," in c["text"] and "1 years" not in c["text"]
     assert "1 years" not in c["why"]
+
+
+# --- the answers as a person reads them -------------------------------------------------------------------------
+
+
+def test_a_bankrupt_book_never_gains():
+    b = body(estimate=0.02 / DAY, corrected_p=0.3, cagr=None)
+    b["decision"]["bankrupt"] = {"session": "2010-09-20", "mode": "stop", "raw_final_attribution": 0.0}
+    b["decision"]["degraded_reasons"] = ["bankrupt"]
+    g = concl(b)["gain"]
+    assert g["gains"] == "no" and g["text"] == "No: the book went bankrupt on 2010-09-20."
+
+
+def test_signal_link_years_come_from_the_period():
+    b = body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.4, n=52)
+    b["metrics"]["sessions"] = 252.0
+    c = concl(b, net_mean_annual=None)
+    assert c["numbers"]["years"] == pytest.approx(1.0) and "0.2 years" not in c["why"]
+
+
+def test_a_one_entity_slope_is_not_called_a_correlation():
+    b = body(quantity="signal_link", estimate=0.0002, se=0.001, corrected_p=0.4)
+    b["mde"]["signal_link"]["units"] = "slope per unit of score"
+    t = concl(b, net_mean_annual=None)["gain"]["text"]
+    assert "correlation" not in t and "slope" in t
+
+
+def test_sharpe_to_settle_is_in_the_frame_of_the_bar():
+    less = concl(body(direction="less", estimate=-0.01 / DAY, se=0.012 / DAY, corrected_p=0.4))
+    assert less["numbers"]["sharpe_to_settle"] < 0 and "catch a true Sharpe ratio of -" in less["text"]
+    thr = concl(body(threshold=0.02 / DAY, estimate=0.03 / DAY, se=0.03 / DAY, corrected_p=0.4, n=2520 * 4),
+                useful_gain=0.0)  # fmt: skip
+    nb = thr["numbers"]
+    assert (
+        nb["sharpe_to_settle"] == pytest.approx(nb["observed_sharpe"], rel=1e-9) or nb["years_needed"] is None
+    )
+    two = concl(body(direction="two_sided", threshold=0.02 / DAY, estimate=0.06 / DAY, se=0.03 / DAY,
+                     corrected_p=0.4))  # fmt: skip
+    assert "from the threshold of" in two["text"]
+
+
+def test_years_needed_must_exceed_the_years_shown():
+    b = body(estimate=0.01 / DAY, se=0.02 / DAY, corrected_p=0.4, n=2011)  # 7.98 years, shown as 8
+    c = concl(b, useful_gain=0.2)
+    yn = c["numbers"]["years_needed"]
+    assert yn is None or math.ceil(yn) > 8
+
+
+def test_period_changes_count_as_new_tries():
+    for b in (body(corrected_p=0.3), body()):
+        for a in concl(b)["next"]:
+            if a["field"] in ("period.start", "period.end"):
+                assert a["new_try"] and "this counts as a new try" in a["why"]
+
+
+def test_a_main_test_that_passes_while_the_shuffle_test_waits_says_so():
+    c = concl(body(corrected_p=0.01, null="not_run"))
+    assert c["status"] == "cannot_answer"
+    assert "the main test passes" in c["text"] and "200 draws" in c["text"]
+
+
+def test_useful_gain_changed_reaches_the_sentence():
+    b = body(corrected_p=0.3)
+    b["disclosures"] = [{"code": "useful_gain_changed", "message": "earlier: 0.01", "count": 1}]
+    assert "useful gain was changed" in concl(b)["text"]
+
+
+def test_why_with_one_try_does_not_say_the_bar_rises():
+    c = concl(body(tries=1, n_eff=1.0))
+    assert c["status"] == "significant" and "bar rises" not in c["why"]
+
+
+def test_settle_from_the_useful_gain_says_so():
+    c = concl(body(estimate=0.001 / DAY, se=0.01 / DAY, corrected_p=0.8), useful_gain=0.02)
+    assert c["numbers"]["settle_from_useful"] and "the useful gain" in c["text"]
+
+
+def test_even_and_a_negative_yes_read_well():
+    even = concl(body(estimate=0.0, se=0.01 / DAY, corrected_p=1.0, cagr=None))
+    assert even["gain"]["text"] == "Even: after costs it matches cash."
+    neg = concl(body(cagr=-0.05, estimate=0.01 / DAY, corrected_p=0.4), reference_compounded=-0.08)
+    assert neg["gain"]["gains"] == "yes" and "although it lost money" in neg["gain"]["text"]
+
+
+def test_sharpe_needed_uses_the_runs_t_and_bar_needed_is_lower():
+    from scipy.stats import t as student_t
+
+    from quant_lab.backtest.conclusion import bar_needed
+
+    nu = 15
+    a = sidak_level(0.05, 4)
+    expect = (student_t.ppf(1 - a, nu) + student_t.ppf(0.8, nu)) / math.sqrt(1.0)
+    assert sharpe_needed(1.0, 4, "greater", nu=nu) == pytest.approx(expect, rel=1e-12)
+    assert sharpe_needed(1.0, 4, "greater", nu=nu) > sharpe_needed(1.0, 4, "greater")
+    assert bar_needed(1.0, 4, "greater", nu=nu) == pytest.approx(student_t.ppf(1 - a, nu), rel=1e-12)
+    assert bar_needed(10.0, 1, "greater") < sharpe_needed(10.0, 1, "greater")
+
+
+def test_a_failed_shuffle_on_a_correlation_offers_no_benchmark():
+    c = concl(
+        body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.01, null="fail"),
+        net_mean_annual=None,
+    )
+    assert c["case"] == "shuffle"
+    assert all(a["field"] not in ("comparisons", "exposure") for a in c["next"])
