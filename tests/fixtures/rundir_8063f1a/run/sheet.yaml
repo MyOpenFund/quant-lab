@@ -1,0 +1,114 @@
+schema: quant-lab/strategy/v1
+id: momentum-test
+label: Momentum test
+question: Do past winners keep winning?
+family: game
+seed: 0
+period:
+  start: '2024-01-02'
+  end: '2024-12-31'
+  as_of: '2030-01-01T00:00:00Z'
+sources:
+  mkt:
+    kind: files
+    name: series
+instruments:
+  stock:
+    source: mkt
+    currency: USD
+    rebase_min_sessions: 20
+    rebase_tolerance: 1.0e-06
+    resume_beyond_bound: new_instrument
+    non_session_rows: refuse
+    kind: price
+    close: close
+    dividends: dividends
+    splits: splits
+    dividend_basis: post_split
+cash:
+  short_borrow_bp: 25.0
+  financing_spread_bp: 0.0
+  initial_equity: 1.0
+universe:
+  static:
+    entities:
+    - E00
+    - E01
+    - E02
+    - E03
+    - E04
+    - E05
+  min_size: 1
+  delisting:
+    stale_sessions: 5
+    delisting_return:
+      long: -0.3
+      short: 0.0
+    prices_stop_share: 0.9
+    reuse_after_sessions: 60
+    implausible_growth: 5.0
+    names_stopped_together: 3
+    sparse_share: 0.9
+schedule:
+  calendar: XNYS
+  weekly: tue
+  roll: next
+  time: close
+  close_margin: 0
+signal:
+  model:
+    name: momentum
+    version: '1'
+    params:
+      lookback: 20
+      skip: 0
+  inputs: []
+  refit: never
+portfolio:
+  quantile:
+    n: 3
+    long: top
+    short: bottom
+  weighting: equal
+  vol_lookback: 63
+  gross: 1.0
+  long_only: false
+execution:
+  availability:
+    cutoff_local: close
+    lag_sessions: 0
+  fill: next_close
+  executor: default
+  unfilled: carry_closed
+hypothesis:
+  quantity: excess_return
+  direction: greater
+  threshold: 0.0
+evaluation:
+  baselines: []
+  nulls:
+    draws: 20
+    kind: auto
+    random_text: auto
+    time_shift:
+      min_independent: 20
+      margin_sessions: 20
+      max_offsets: 500
+  predictive_se: ols
+  lookahead_check: 'off'
+  lookahead_cuts: 3
+  on_bankrupt: stop
+  ruin_level: 0.0
+  equal_weight:
+    exposure: target_mean
+    cash_below: 0.05
+    realised: equity_weighted
+    target_gap: 0.05
+  net_leg:
+    against: equal_weight
+    exposure_threshold: 0.2
+    match: target_mean
+  search:
+    common_dates_session: 252
+    common_dates_decision: 60
+    ledger_family_ratio: 5.0

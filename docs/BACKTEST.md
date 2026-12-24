@@ -25,7 +25,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `close`, or a local `"HH:MM"`; `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`), `unfilled` (`carry_closed`, or `cancel`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
-| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2, at most 1), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1) |
+| `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2, at most 1), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1), `useful_gain` (0.01: the smallest gain worth having, a return a year above the reference; at least 0; for a return quantity, a value moved from 0.01 below `abs(hypothesis.threshold)` × 252 is refused, `[useful_gain_below_threshold]`; not used by `signal_link`) |
 
 `random_text_draws` is refused (`[random_text_draws_unused]`) when no random-text leg can run: `random_text: off`,
 or no `nulls.draws`. Whether the model reads text is in its `ModelInfo`, not in the sheet, so a
@@ -51,7 +51,7 @@ subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `family` (the cou
 the ledger is read: declaring the default family, or moving a sheet to `*` and back, is not another trial; the
 `id` stays hashed), `evaluation.nulls.draws`,
 `nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
-`lookahead_cuts`, `ruin_level`, `metrics` and `search.ledger_family_ratio`. They change the wording, a result's precision or what is shown
+`lookahead_cuts`, `ruin_level`, `metrics`, `search.ledger_family_ratio` and `useful_gain`. They change the wording, a result's precision or what is shown
 beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice. Every other field
 stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
 `lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
@@ -599,6 +599,9 @@ missing, unreadable or non-UTF-8 file is `[bad_run_dir]`. A run written by an ea
 1) hashed its sheet otherwise: `sheet_bound` recognises it by that hash (`sheet.earlier_sheet_hash`, which holds
 only for a sheet at the defaults of every field added since), and the check with data is refused
 (`[earlier_version]`: its re-derivation follows this version's rules; check it with the version that wrote it).
+A run written before `evaluation.useful_gain` (sheet-hash revision 2) is recognised the same way
+(`earlier_sheet_hash(sheet, revision=2)`: the sheet without `useful_gain`, which it must leave out), the
+`sheet_bound` detail naming the revision; its check with data runs, since the field changes no booking.
 
 `positions_recompute` (without data) also ties each position to its own line: a held position takes every
 growth the line books for its entity, in order, and a flat one takes none; a trade step comes right after the
@@ -1876,7 +1879,8 @@ test writes to the home directory and no test's runs change another's counts.
   hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
   version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
   `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
-  `stop_at` (a cut run) and `prepared`.
+  `stop_at` (a cut run), `prepared` and the sheet's `useful_gain` (absent from entries written before it;
+  `search.useful_gain_changed(prefix, start)` lists the other values the family's earlier starts recorded).
 - At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
   statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
   (`estimate`). The series file holds `date`, `attribution_return` (at the session closes, as session statistics are dated) and `statistic`, NaN where the
@@ -1950,7 +1954,7 @@ or both, naming that family and its variant count), another seed of the run's sh
 it (rerun it to read the current count). Keep one `family` name across every variant of an idea, and one ledger.
 
 **Older ledgers.** A start entry written before entries carried a variant hash has none and keys by its sheet
-hash; `LedgerEntry.dump()` leaves an absent `variant_hash` or `inference_hash` out of the canonical JSON, so every older line
+hash; `LedgerEntry.dump()` leaves an absent `variant_hash`, `inference_hash` or `useful_gain` out of the canonical JSON, so every older line
 re-hashes to its stored `hash` and an older ledger keeps a valid chain when new entries are appended
 (`tests/fixtures/ledger_a282090/`, written by the earlier code, is checked). A sheet rerun after the change
 is a new variant of an older ledger (its start carries a variant hash, and the sheet hash covered other fields):
@@ -2359,6 +2363,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | reused id | a name printing again after at least 60 sessions without a price is a new instrument (at least `stale_sessions + 2`); per class `resume_beyond_bound` (`new_instrument`, or `reverse` for permanent ids) | `DelistingSpec.reuse_after_sessions`, `resume_beyond_bound` | [OURS]: about 12 weeks on a weekday calendar |
 | implausible growth | a single booked growth beyond x5 or /5 with no split in its segment is disclosed (`implausible_growth`) | `DelistingSpec.implausible_growth` (5) | [OURS] |
 | whole-ledger disclosure ratio | 5 times the family's variants; out of the variant hash | `SearchSpec.ledger_family_ratio` | [OURS] |
+| useful gain | 0.01, a return a year above the reference; out of the variant hash, in the sheet hash | `EvaluationSpec.useful_gain`, `sheet.USEFUL_GAIN_DEFAULT` | [OURS] |
+| useful gain below the threshold | refused only when moved from its default (a sheet at 0.01 loads whatever its threshold, as a run directory's `sheet.yaml`, which writes every default, must) | `sheet._evaluation_checks` | [OURS] |
+| earlier sheet hashes | revision 1 (7beb545) and revision 2 (8063f1a, before `useful_gain`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |
@@ -2468,7 +2475,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family`, `sheet.FAMILY_WHOLE_LEDGER` (`"*"`) | [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
-| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
+| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`, `useful_gain`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
 | equal-weight exposure | `target_mean` (default), `realised_mean`, `declared`, or a number within ±10; a target-realised gap above 0.05 disclosed (`evaluation.equal_weight.target_gap`) | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
