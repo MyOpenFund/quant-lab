@@ -1839,6 +1839,10 @@ the bar; beyond `YEARS_NEEDED_CAP` (100) the sentence says these data cannot set
 `numbers.volatility_needed`: the volatility at which the same years would do, when the judged series' volatility is
 stored.
 
+**Calibration.** On search families with a known truth, a lucky best of 20 variants is `significant` at about
+the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in about 2 % of families: see
+[INFERENCE.md](INFERENCE.md#search-and-multiplicity) (The conclusion, measured).
+
 `conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
 (`{action, field, new_try, why}`; an action that makes a new variant says it counts as a new try).
 `conclusion.computed_later` marks a block built for a result that had none. Sentences round to

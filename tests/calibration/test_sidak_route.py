@@ -34,33 +34,25 @@ families of the 2,000 the full-size test measures.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
-import io
 import math
 import tempfile
-from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
-from scipy.signal import lfilter
 
 from backtest_world import sheet_dict
 from calibration_record import record
+from calibration_world import dates, entries, equicorrelated, wilson
 from quant_lab.backtest import parse_sheet
 from quant_lab.backtest.inference import StatisticSeries, registered_inference
-from quant_lab.backtest.search import LedgerEntry, LedgerHypothesis, _trial_set, series_file_of
+from quant_lab.backtest.search import _trial_set
 from quant_lab.stats import sidak
 
 evaluate_mod = importlib.import_module("quant_lab.backtest.evaluate")
 
 SEED = 20261223
-AR = 0.3
-RHO = 0.5
-T = 1250
-BURN = 200
 N_GRID = (5, 20)
 FAMILIES = 2_000
 REDUCED_FAMILIES = 300
@@ -84,35 +76,7 @@ REDUCED_HITS = {
 REDUCED_SLACK = 2
 
 SHEET = parse_sheet(sheet_dict(hypothesis={"quantity": "excess_return", "direction": "greater"}))
-HYP = LedgerHypothesis(quantity="excess_return", benchmark=None, direction="greater", threshold=0.0)
-AT = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-def _dates(n: int) -> tuple:
-    return tuple(pd.Timestamp("2000-01-03", tz="UTC") + pd.Timedelta(days=i) for i in range(n))
-
-
-DATES = _dates(PERIOD_LENGTH)
-
-
-def wilson(k: int, n: int, z: float = 1.959964) -> tuple[float, float]:
-    """The 95 % Wilson score interval of ``k`` hits in ``n``."""
-    p = k / n
-    centre = p + z * z / (2 * n)
-    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
-    d = 1 + z * z / n
-    return (centre - half) / d, (centre + half) / d
-
-
-def equicorrelated(n: int, rng: np.random.Generator, drift: float = 0.0) -> list[tuple[tuple, np.ndarray]]:
-    """``n`` AR(1) ``AR`` series of ``T`` values whose innovations share a common factor (correlation ``RHO``); the
-    first one drifts by ``drift``."""
-    common = rng.standard_normal(T + BURN)
-    own = rng.standard_normal((n, T + BURN))
-    shocks = math.sqrt(RHO) * common + math.sqrt(1.0 - RHO) * own
-    x = lfilter([1.0], [1.0, -AR], shocks, axis=1)[:, BURN:] * 0.01
-    x[0] += drift
-    return [(DATES[:T], v) for v in x]
+DATES = dates(PERIOD_LENGTH)
 
 
 def period_windows(rng: np.random.Generator) -> list[tuple[tuple, np.ndarray]]:
@@ -131,34 +95,6 @@ def staggered(rng: np.random.Generator) -> list[tuple[tuple, np.ndarray]]:
     return out
 
 
-def _key(d) -> str:
-    return d.isoformat()
-
-
-def _entries(series: list[tuple[tuple, np.ndarray]], root: Path) -> list[tuple[LedgerEntry, LedgerEntry]]:
-    """A start and a completion per series (one variant each, one family), its series file written under ``root``."""
-    out = []
-    for k, (dates, v) in enumerate(series):
-        rid = f"r{k:04d}"
-        f = root / series_file_of(rid)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        buf = io.BytesIO()
-        pd.DataFrame({"date": [_key(d) for d in dates], "attribution_return": v, "statistic": v}).to_parquet(
-            buf, index=False
-        )
-        raw = buf.getvalue()
-        f.write_bytes(raw)
-        h = hashlib.sha256(str(k).encode()).hexdigest()
-        start = LedgerEntry(kind="start", run_id=rid, at=AT, prev_hash="g", sheet_id="cal", sheet_hash=h,
-                            variant_hash=h, family="cal", hypothesis=HYP, currency="USD", data_fingerprint="fp",
-                            model_code_version={}, kind_of_run="run", prepared=False)  # fmt: skip
-        done = LedgerEntry(kind="complete", run_id=rid, at=AT, prev_hash="g", series_file=series_file_of(rid),
-                           series_sha256=hashlib.sha256(raw).hexdigest(), n=int(v.size), frequency="session",
-                           quantity="excess_return")  # fmt: skip
-        out.append((start, done))
-    return out
-
-
 def family_ps(series: list[tuple[tuple, np.ndarray]]) -> tuple[float, float, float]:
     """The best series' p uncorrected, through the route (``evaluate._route`` on ``search._trial_set``), and Sidak
     over the full N."""
@@ -168,7 +104,7 @@ def family_ps(series: list[tuple[tuple, np.ndarray]]) -> tuple[float, float, flo
     ]
     best = int(np.argmin([r.p_one_sided for r in regs]))
     with tempfile.TemporaryDirectory() as tmp:
-        pairs = _entries(series, Path(tmp))
+        pairs = entries(series, Path(tmp))
         window = [e for pair in pairs for e in pair]
         trials = _trial_set(
             window, pairs[best][0], pairs[best][1], family="cal", min_common=252, root=Path(tmp)

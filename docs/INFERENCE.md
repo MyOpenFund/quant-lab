@@ -485,6 +485,21 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   The t is oversized on short skewed samples, so a Šidák pass the DSR does not share is disclosed
   (`sidak_passes_dsr_does_not`). The linear N_eff over-corrects clustered families: two clusters of 25
   near-identical variants give ρ̄ 0.49 and N_eff 26 where 2 trials are true, a false-alarm rate near 0.4 %.
+- **The conclusion, measured** (`tests/calibration/test_conclusion_size.py`, seed 20261224, 2,000 families a
+  row). The same pieces as the route, then `conclusion.status_of` on the judged series, the shuffle test taken as
+  passed (the worst case for a false `significant`); useful gain 1 % a year. Rates with their binomial standard
+  error and 95 % Wilson interval; the bound on a size's Wilson upper bound is 8 %, the expected power must fall in
+  the Wilson interval widened by 3 points.
+
+  | Family | Measured | Rate | Standard error | Wilson interval |
+  |---|---|---|---|---|
+  | luck: 20 driftless series, AR(1) 0.3, innovations correlated at 0.5, T 1,250, the best judged | `significant` | 5.65 % | 0.52 % | [4.7 %, 6.7 %] |
+  | a useful edge: 5 such series of T 2,520, the first with a true mean of exactly 1 % a year, the first judged | `no_useful_gain` | 1.9 % | 0.31 % | [1.4 %, 2.6 %] |
+  | power: one iid series, annual Sharpe ratio 0.4 over 10 years (exact power of the EWC t: 34.8 %) | corrected p passes | 34.8 % | 1.07 % | [32.7 %, 36.9 %] |
+
+  A lucky best of 20 is `significant` at about the nominal rate, and otherwise `cannot_conclude`, never
+  `no_useful_gain`; a true edge at the useful gain is denied it in 1.9 % of families, below 5 % because the bound
+  sits at the corrected level over N_eff (it is `significant` in 2.3 %); every power pass is `significant`.
 - **In a backtest** (`effective_trials`, see [BACKTEST.md](BACKTEST.md#the-search-ledger)), M is the family's
   trials in the run's ledger prefix: its variants, comparable `signal_link` variants that store an identical IC
   series put to the same test (the same `inference_hash`) counting once. ρ̄ is the mean correlation of the comparable trials'
