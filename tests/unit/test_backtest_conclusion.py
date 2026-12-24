@@ -195,3 +195,262 @@ def test_result_leg_of_delegates(three_bodies):
 
     for kind, b in three_bodies.items():
         assert _leg_of(StrategyResult.model_validate(b))[0] == kind == cm.leg_kind(b)
+
+
+# --- the status, its sentences, explanations and next actions --------------------------------------------------
+
+DAY = 252
+
+
+def body(*, estimate=0.04 / DAY, se=0.01 / DAY, n=2520, corrected_p=0.01, null="pass", degraded=(),
+         quantity="excess_return", direction="greater", threshold=0.0, hypothesis=True, tries=3, n_eff=2.5,
+         cagr=0.05, mean_gross=0.05 / DAY):  # fmt: skip
+    """A stored result body with the fields the conclusion reads; ``null``: pass, fail, not_run or refused."""
+    null_p = {"pass": 0.01, "fail": 0.3, "not_run": None, "refused": None}[null]
+    notes = {"not_run": ["nulls_not_run"], "refused": ["null_refused"]}.get(null, [])
+    legs = [] if null == "not_run" else [{"kind": "relabel", "status": "refused" if null == "refused" else "done",
+                                          "p": null_p, "n_used": 200}]  # fmt: skip
+    attainable = null in ("pass", "fail") and not degraded and corrected_p is not None
+    reg = {"quantity": quantity, "direction": direction, "threshold": threshold, "estimate": estimate, "se": se,
+           "t": 0.0, "nu": None, "p_one_sided": 0.01, "p_two_sided": 0.02, "n": n, "method": "ewc_mean",
+           "reason": None, "extra": {}, "disclosures": []}  # fmt: skip
+    units = "rank correlation" if quantity == "signal_link" else "return per session"
+    return {
+        "hypothesis": {"quantity": quantity, "direction": direction, "threshold": threshold}
+        if hypothesis
+        else None,
+        "registered": reg,
+        "net_leg": None,
+        "decision": {
+            "rule": "",
+            "correction": "sidak",
+            "analytic_p_corrected": corrected_p,
+            "null_p": null_p,
+            "null_legs": legs,
+            "attainable": attainable,
+            "not_enough_data": [],
+            "degraded_reasons": list(degraded),
+            "disclosures": notes,
+            "verdict": None,
+            "analytic_leg": "registered",
+        },
+        "search": {"trials": {"n": tries, "n_eff": n_eff}, "counts": {"family_variants": tries}},
+        "mde": {quantity: {"units": units}},
+        "metrics": {"cagr": cagr},
+        "costs": {"mean_gross": mean_gross},
+    }
+
+
+def concl(b, **kw):
+    kw.setdefault("useful_gain", 0.01)
+    kw.setdefault("volatility_annual", 0.10)
+    kw.setdefault("net_mean_annual", 0.045)
+    return cm.conclude(b, **kw)
+
+
+@pytest.mark.parametrize(
+    ("analytic", "null", "degraded", "expected"),
+    [
+        ("pass", "pass", (), ("significant", "plain")),
+        ("pass", "fail", (), ("cannot_conclude", "shuffle")),
+        ("pass", "not_run", (), ("cannot_answer", "nulls_not_run")),
+        ("pass", "refused", (), ("cannot_answer", "null_refused")),
+        ("fail", "pass", (), ("cannot_conclude", "noise")),
+        ("fail", "fail", (), ("cannot_conclude", "noise")),
+        ("fail", "not_run", (), ("cannot_conclude", "noise")),
+        ("fail", "refused", (), ("cannot_conclude", "noise")),
+        ("pass", "pass", ("bankrupt",), ("cannot_answer", "degraded")),
+        ("fail", "not_run", ("bankrupt",), ("cannot_answer", "degraded")),
+    ],
+)
+def test_precedence_grid(analytic, null, degraded, expected):
+    b = body(corrected_p=0.01 if analytic == "pass" else 0.3, null=null, degraded=degraded)
+    c = concl(b)
+    assert (c["status"], c["case"]) == expected
+    assert c["status"] != "significant" or b["decision"]["attainable"]
+    assert c["label"] == "exploratory"
+
+
+def test_no_hypothesis_and_cut_run_cannot_answer():
+    c = concl(body(hypothesis=False))
+    assert c["status"] == "cannot_answer" and [r["code"] for r in c["reasons"]] == ["no_hypothesis"]
+    assert c["reasons"][0]["field"] == "hypothesis"
+    cut = concl(dict(body(), decision=None))
+    assert cut["status"] == "cannot_answer" and [r["code"] for r in cut["reasons"]] == ["evaluation_not_run"]
+    gone = concl(body(corrected_p=None))
+    assert gone["status"] == "cannot_answer" and gone["reasons"][0]["code"] == "analytic_leg_unavailable"
+
+
+def test_bankrupt_still_answers_gain():
+    c = concl(body(estimate=-0.2 / DAY, degraded=("bankrupt",), cagr=None), net_mean_annual=-0.25)
+    assert c["gain"]["gains"] == "no" and c["gain"]["vs_reference_annual"] < 0
+    assert c["status"] == "cannot_answer"
+    assert c["reasons"][0]["code"] == "bankrupt" and c["reasons"][0]["fix"]
+    assert c["text"].startswith("Cannot answer")
+
+
+def test_every_reason_has_a_fix():
+    from quant_lab.backtest.result import REASON_WORDS
+
+    extra = {
+        "no_hypothesis",
+        "nulls_not_run",
+        "null_refused",
+        "analytic_leg_unavailable",
+        "evaluation_not_run",
+    }
+    assert set(REASON_WORDS) | extra <= set(cm.REASONS)
+    for sentence, _field, fix in cm.REASONS.values():
+        assert sentence and fix
+    c = concl(body(degraded=("a_new_reason",)))
+    assert "a new reason" in c["reasons"][0]["text"]
+
+
+def test_significant_small():
+    # unlikely to be luck (both tests pass) yet even the upper bound stays below the useful gain
+    b = body(estimate=0.004 / DAY, se=0.001 / DAY, corrected_p=0.001, null="pass")
+    c = concl(b, useful_gain=0.01)
+    assert c["numbers"]["best_annual"] < 0.01
+    assert (c["status"], c["case"]) == ("no_useful_gain", "significant_small")
+    assert "unlikely to be luck" in c["text"] and "+1.0 %" not in c["text"] and "1.0 %" in c["text"]
+
+
+def test_clear_loss_is_no_useful_gain():
+    c = concl(body(estimate=-0.05 / DAY, se=0.01 / DAY, corrected_p=0.99), net_mean_annual=-0.055)
+    assert c["gain"]["gains"] == "no" and c["gain"]["text"].startswith("No:")
+    assert (c["status"], c["case"]) == ("no_useful_gain", "plain")
+
+
+def test_signal_link_sentences():
+    b = body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.3)
+    c = concl(b, net_mean_annual=None)
+    assert "a year" not in c["gain"]["text"]
+    assert c["gain"]["gains"] == "not_a_return"
+    assert "no useful gain" in c["text"].lower() and "not available" in c["text"]
+    small = concl(
+        body(quantity="signal_link", estimate=0.0001, se=0.01, corrected_p=0.9), net_mean_annual=None
+    )
+    assert small["status"] != "no_useful_gain"
+
+
+def test_less_reads_as_hypothesised():
+    c = concl(body(direction="less", estimate=-0.03 / DAY, corrected_p=0.01))
+    assert c["gain"]["gains"] == "yes"
+    assert "underperforms" in c["gain"]["text"] and "as hypothesised" in c["gain"]["text"]
+    assert "below cash" in c["text"] and "exceed" not in c["text"]
+    noisy = concl(body(direction="less", estimate=-0.01 / DAY, corrected_p=0.4))
+    assert "fall more than" in noisy["text"] and "-1.0 %" in noisy["text"]
+
+
+def test_threshold_names_its_cause():
+    c = concl(body(corrected_p=0.3))
+    nb = c["numbers"]
+    assert c["status"] == "cannot_conclude"
+    text = c["text"]
+    assert text.index(_pct(nb["bar_annual"])) < text.index(_pct(nb["noise_annual"]))
+    assert f"{round(nb['years'])} years" in text and f"{nb['tries']} tries" in text
+    assert "3 tries counted (2.5 independent)" in text  # 3 tries, N_eff 2.5
+    same = concl(body(corrected_p=0.3, n_eff=3.0))
+    assert "independent" not in same["text"]
+
+
+def _pct(v: float) -> str:
+    return f"{abs(v) * 100:.1f} %"
+
+
+def test_years_needed_sentence():
+    proposed = concl(
+        body(estimate=0.02 / DAY, se=0.012 / DAY, corrected_p=0.3, null="fail"), useful_gain=0.01
+    )
+    assert proposed["case"] == "noise"
+    assert proposed["numbers"]["years_needed"] is not None and "about" in proposed["text"]
+    tiny = concl(body(estimate=0.001 / DAY, se=0.03 / DAY, corrected_p=0.6), useful_gain=0.0)
+    assert tiny["numbers"]["years_needed_over_cap"] and "more than 100 years" in tiny["text"]
+    shuffle = concl(body(corrected_p=0.01, null="fail"))
+    assert shuffle["case"] == "shuffle" and shuffle["numbers"]["years_needed"] is None
+    assert "years of data" not in shuffle["text"]
+
+
+def test_next_actions():
+    by = {
+        "cannot_conclude": concl(body(corrected_p=0.3)),
+        "significant": concl(body()),
+        "no_useful_gain": concl(body(estimate=-0.05 / DAY, corrected_p=0.99)),
+        "cannot_answer": concl(body(null="not_run")),
+    }
+    fields = {s: [a["field"] for a in c["next"]] for s, c in by.items()}
+    assert "period.start" in fields["cannot_conclude"]
+    assert "period.end" in fields["significant"]
+    assert "hypothesis" in fields["no_useful_gain"]
+    assert "evaluation.nulls.draws" in fields["cannot_answer"]
+    for c in by.values():
+        for a in c["next"]:
+            assert "until it passes" not in a["action"] + a["why"]
+            if a.get("new_try"):
+                assert "this counts as a new try" in a["why"]
+    assert any(a.get("new_try") for a in by["cannot_conclude"]["next"])
+
+
+def _texts():
+    yield from cm.TEMPLATES.values()
+    yield from cm.WHY.values()
+    for actions in cm.NEXT.values():
+        for a in actions:
+            yield a["action"]
+            yield a["why"]
+    for sentence, _field, fix in cm.REASONS.values():
+        yield sentence
+        yield fix
+
+
+def test_templates_lint():
+    from quant_lab.report.lint import PLACEHOLDER, lint_narrative
+
+    blocks = [concl(body()), concl(body(corrected_p=0.3)), concl(body(null="fail")),
+              concl(body(quantity="signal_link", estimate=0.02, se=0.01)), concl(body(direction="less"))]  # fmt: skip
+    for t in _texts():
+        assert lint_narrative(t, plain_section=True) == [], t
+        low = t.lower()
+        for banned in ("must make", "target", "analytic p", "null p"):
+            assert banned not in low, (banned, t)
+        for m in PLACEHOLDER.finditer(t):
+            path = m.group("path").split(".")
+            assert any(_has(b, path) for b in blocks), (m.group(0), t)
+
+
+def _has(block, path) -> bool:
+    cur = block
+    for p in path:
+        if not isinstance(cur, dict) or p not in cur:
+            return False
+        cur = cur[p]
+    return True
+
+
+def test_fill_formats():
+    block = {"gain": {"net_annual": 0.041, "vs_reference_annual": -0.008}, "numbers": {"tries": 12.0,
+             "detectable_sharpe": 0.92791, "years_needed": 38.6, "null_p": 0.2034, "bar_annual": 0.052,
+             "noise_annual": None}}  # fmt: skip
+    assert cm.fill("{{ gain.net_annual | pct }}", block) == "+4.1 %"
+    assert cm.fill("{{ gain.vs_reference_annual | pct }}", block) == "-0.8 %"
+    assert cm.fill("{{ numbers.bar_annual | pct }}", block) == "5.2 %"
+    assert cm.fill("{{ numbers.tries | num }}", block) == "12"
+    assert cm.fill("{{ numbers.detectable_sharpe | num }}", block) == "0.93"
+    assert cm.fill("{{ numbers.years_needed | num }}", block) == "39"
+    assert cm.fill("{{ numbers.null_p | pct }}", block) == "20.3 %"
+    assert cm.fill("{{ numbers.noise_annual | pct }}", block) == "not available"
+
+
+def test_conclude_is_deterministic():
+    import json
+
+    a, b = concl(body()), concl(body())
+    assert a == b
+    json.dumps(a, allow_nan=False)
+    assert a["computed_later"] is False and concl(body(), computed_later=True)["computed_later"] is True
+
+
+def test_today_count_overrides():
+    c = concl(body(corrected_p=0.01), count=40.0, tries=40, corrected_p=0.3)
+    assert c["status"] == "cannot_conclude" and c["numbers"]["tries"] == 40
+    assert c["numbers"]["corrected_level"] == pytest.approx(sidak_level(0.05, 40))

@@ -1751,6 +1751,57 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
   `RUN_ID_CHARS` [OURS]), into the run directory or `--out DIR`, each written atomically. They are not `RUN_FILES`:
   a rerun into the directory neither binds nor removes them, and the earlier report stays under its own run id.
 
+## The conclusion
+
+Every result answers two questions in sentences the engine writes, so every client (the command line, the report,
+an MCP tool, a language model reading the result) shows the same words. The block is `conclusion` in `result.json`
+(`backtest.conclusion.conclude`, a function of stored fields only); `plain.gain_text` and `plain.conclusion_text`
+carry its two sentences.
+
+**Does it gain?** (`conclusion.gain`) A fact about the past, no test: `net_annual` (the arithmetic mean net return,
+a year), `compounded` (`metrics.cagr`), `gross_annual`, `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
+`scaled_benchmark`, or `not_a_return` for a rank correlation) and `vs_reference_annual` (the judged estimate, a
+year). `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, or
+`not_a_return`.
+
+**Can we conclude?** (`conclusion.status`, with `case`) One of `significant`, `cannot_conclude`, `no_useful_gain`,
+`cannot_answer` (`CONCLUSION_STATUSES`), labelled `exploratory` for every run of this version (`decision.verdict`
+stays null: it is the confirmatory verdict). Precedence, first match wins:
+
+1. no evaluation (a cut run: `evaluation_not_run`), no hypothesis (`no_hypothesis`), a degraded run (its
+   `degraded_reasons`), no corrected p (`analytic_leg_unavailable`): `cannot_answer`, each reason with a sentence,
+   the sheet field to change and its fix (`conclusion.reasons`, `backtest.conclusion.REASONS`);
+2. the best plausible case below the useful gain (`evaluation.useful_gain`, a return a year, default 1 %):
+   `no_useful_gain`; case `significant_small` when the rule would pass (a real but small gain, "unlikely to be
+   luck"). The best plausible case is the bound of the effect at the corrected level in the registered direction
+   (`numbers.best_annual`); a rank correlation never gets this answer;
+3. the corrected p at or above 5 %: `cannot_conclude`, case `noise` (the shuffle test cannot rescue it, so none is
+   asked for);
+4. the shuffle test not run or refused: `cannot_answer` (`nulls_not_run`, `null_refused`);
+5. its p at or above 5 %: `cannot_conclude`, case `shuffle` (the gain clears the noise bar, shuffled books gain as
+   much);
+6. else `significant`.
+
+**Two thresholds, two names.** After a run, a sentence compares the observed gain with the **bar it had to clear**
+(`numbers.bar_annual`: the critical value at the corrected level times the standard error of the mean, beyond the
+threshold). For planning, the **true gain the test would usually catch** is the minimum detectable effect at 80 %
+power (`numbers.detectable_annual`, the same figure as `mde`; `detectable_sharpe` as an annual Sharpe ratio;
+`detectable_over_noise` its multiple of the noise). The noise is the standard error of the mean, a year
+(`numbers.noise_annual`). The count is the one the analytic leg used: N_eff on the Šidák route, the family's
+variants for the net leg and a long-biased book's plain leg (`numbers.count`, `count_kind`, `tries`).
+
+**What would settle it.** `numbers.years_needed`: the years at this noise for `max(observed, useful gain)` to be
+detectable, `years × (detectable / gain)²`, only when it exceeds the years used and the observed gain did not clear
+the bar; beyond `YEARS_NEEDED_CAP` (100) the sentence says these data cannot settle it (`years_needed_over_cap`).
+`numbers.volatility_needed`: the volatility at which the same years would do, when the judged series' volatility is
+stored.
+
+`conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
+(`{action, field, new_try, why}`; an action that makes a new variant says it counts as a new try).
+`conclusion.computed_later` marks a block built for a result that had none. Sentences round to
+`SENTENCE_PCT_DECIMALS` (1) for a return a year and `SENTENCE_SHARPE_DECIMALS` (2) for a Sharpe ratio; `numbers`
+keeps full precision.
+
 ## Reading a result later
 
 A result's evaluation stays frozen on its ledger prefix. `read_result(run_dir, *, ledger=None)` (`quant-lab
@@ -2480,6 +2531,12 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | search correction | `sidak` with N_eff on the registered p for every hypothesis (the family's full n for a long-biased book's plain leg [OURS]); the DSR beside it for `excess_return` and `alpha`, `greater`, threshold 0, an indication; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; the Šidák route's size measured in `tests/calibration/test_sidak_route.py` |
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
+| years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
+| years needed | `years × (detectable / max(observed, useful gain))²`, proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |
+| conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
+| null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
+| conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
+| Sharpe needed before a run | `(z(1 − a*) + z(0.80)) / √years`, `a*` Šidák over the tries | `conclusion.sharpe_needed` | [OURS] (independent-returns approximation) |
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % exact power on the noncentral t, t form; the Sharpe form beside it (`dsr_form`) for DSR-indicated hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
 | forced relabelling that is the identity | reported `refused` (`null_identity`), the decision unattainable | `evaluate.evaluate` | [OURS] |

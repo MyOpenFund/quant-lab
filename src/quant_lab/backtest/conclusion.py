@@ -24,6 +24,7 @@ figure uses the EWC t and N_eff].
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -33,19 +34,30 @@ from scipy.stats import t as student_t
 
 from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.errors import QuantLabError
+from quant_lab.stats._common import json_safe
 from quant_lab.stats.multiple import sidak_level
 from quant_lab.stats.power import mde_t
 
 __all__ = [
+    "CONCLUSION_STATUSES",
+    "NEXT",
+    "PROPOSED_NULL_DRAWS",
+    "REASONS",
     "SENTENCE_PCT_DECIMALS",
     "SENTENCE_SHARPE_DECIMALS",
+    "SIGNED_PATHS",
+    "TEMPLATES",
+    "WHY",
     "YEARS_NEEDED_CAP",
     "Figures",
     "Leg",
+    "conclude",
     "figures",
+    "fill",
     "leg_kind",
     "leg_of",
     "sharpe_needed",
+    "status_of",
 ]
 
 YEARS_NEEDED_CAP = 100
@@ -232,3 +244,386 @@ def sharpe_needed(years: float, tries: int, direction: str) -> float:
     if direction == "two_sided":
         a /= 2.0
     return float((norm.ppf(1.0 - a) + norm.ppf(MDE_POWER)) / math.sqrt(years))
+
+
+# --- the status and its words ----------------------------------------------------------------------------------
+
+CONCLUSION_STATUSES = ("significant", "cannot_conclude", "no_useful_gain", "cannot_answer")
+"""The answers to "can we conclude?", in the order of the documentation."""
+
+PROPOSED_NULL_DRAWS = 200
+"""The null draws a fix proposes when the shuffle test did not run (the confirmatory minimum) [OURS]."""
+
+SIGNED_PATHS = ("gain.", "numbers.observed_annual")
+"""Placeholders whose percentage carries its sign ("+4.1 %"); every other percentage is a size ("5.2 %")."""
+
+REASONS: dict[str, tuple[str, str | None, str]] = {
+    "too_few_observations": ("there are too few observations", "period.start", "use a longer period"),
+    "rho_c_ge_1": ("the score is too persistent to correct", "signal", "use a score that changes more often"),
+    "zero_variance": ("the judged series does not vary", "signal", "check the signal and the universe"),
+    "series_hole": ("the statistic series has a hole", "period", "check the data over the period"),
+    "independent_shifts_below_min": ("too few independent time shifts for the shuffle test",
+                                     "evaluation.nulls.kind", "use relabelling or a longer period"),
+    "finite_shifts_below_min": ("too few time shifts could be tested", "evaluation.nulls.kind",
+                                "use relabelling or a longer period"),
+    "null_draws_below_20": ("too few shuffles were usable", "evaluation.nulls.draws",
+                            "set more draws in evaluation.nulls.draws"),
+    "null_p_floor_above_level": ("the shuffle test cannot reach a small enough chance with this universe",
+                                 "evaluation.nulls.kind", "use the time shift or a larger universe"),
+    "bankrupt": ("the book went bankrupt", "portfolio.gross", "lower the leverage or check the strategy"),
+    "net_leg_reference_bankrupt": ("the matched book went bankrupt first", "evaluation.net_leg",
+                                   "judge the book against cash or lower its exposure"),
+    "net_leg_exposure_clamped": ("the exposure is beyond what the matched book can hold", "portfolio.gross",
+                                 "lower the exposure"),
+    "not_recorded": ("the run was not recorded in the search ledger, so its tries cannot be counted", None,
+                     "run again with the ledger on"),
+    "no_hypothesis": ("no hypothesis was declared", "hypothesis", "declare a hypothesis in the sheet"),
+    "nulls_not_run": ("the shuffle test did not run", "evaluation.nulls.draws",
+                      "set evaluation.nulls.draws and run again"),
+    "null_refused": ("the shuffle test was refused", "evaluation.nulls.kind",
+                     "read the run's disclosures for the reason"),
+    "analytic_leg_unavailable": ("the main test could not be computed", None,
+                                 "read the run's disclosures for the reason"),
+    "evaluation_not_run": ("the evaluation did not run (the run was cut short)", "period",
+                           "run the whole period"),
+}  # fmt: skip
+"""Each reason a run cannot answer: ``(sentence, field to change or None, fix)``."""
+
+_REFERENCE_WORDS = {
+    "cash": "cash",
+    "benchmark": "the benchmark",
+    "alpha": "the benchmark, after its market exposure",
+    "matched_book": "the matched book (the same exposure spread over every name)",
+    "scaled_benchmark": "the benchmark held at the same exposure",
+    "not_a_return": "the next returns",
+}
+
+TEMPLATES: dict[str, str] = {
+    "gain.yes": "Yes: {{ gain.net_annual | pct }} a year after costs, {{ gain.vs_reference_annual | pct }} a year "
+                "against {{ gain.reference_words }}.",
+    "gain.no": "No: {{ gain.net_annual | pct }} a year after costs, {{ gain.vs_reference_annual | pct }} a year "
+               "against {{ gain.reference_words }}.",
+    "gain.yes.short": "Yes: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }}, "
+                      "after costs.",
+    "gain.no.short": "No: {{ gain.vs_reference_annual | pct }} a year against {{ gain.reference_words }}, "
+                     "after costs.",
+    "gain.yes.less": "Yes: it underperforms {{ gain.reference_words }} ({{ gain.vs_reference_annual | pct }} "
+                     "a year), as hypothesised.",
+    "gain.no.less": "No: it does not underperform {{ gain.reference_words }} "
+                    "({{ gain.vs_reference_annual | pct }} a year), against the hypothesis.",
+    "gain.not_a_return": "The signal's rank correlation with the next returns is {{ gain.vs_reference | num }} on "
+                         "average; a correlation is not a gain in money.",
+    "gain.none": "No answer: the run has no hypothesis to measure a gain on.",
+    "status.significant": "Significant in exploration: after {{ numbers.tries | num }} tries counted, this gain is "
+                          "unlikely to be luck (it cleared the bar of {{ numbers.bar_annual | pct }} a year and "
+                          "the shuffle test). To confirm on a period kept aside.",
+    "status.significant.ic": "Significant in exploration: after {{ numbers.tries | num }} tries counted, this link "
+                             "is unlikely to be luck. To confirm on a period kept aside.",
+    "status.significant.less": "Significant in exploration: after {{ numbers.tries | num }} tries counted, this "
+    "shortfall is unlikely to be luck (it went more than {{ numbers.bar_annual | pct }} a year below "
+    "{{ gain.reference_words }} and passed the shuffle test). To confirm on a period kept aside.",
+    "status.cannot_conclude.noise.less": "Cannot conclude: this shortfall could be luck. Observed "
+    "{{ numbers.observed_annual | pct }} a year; to be told apart from luck it had to fall more than "
+    "{{ numbers.bar_annual | pct }} a year below {{ gain.reference_words }} here, because its average is known "
+    "to about {{ numbers.noise_annual | pct }} a year either way over {{ numbers.years | num }} years, with "
+    "{{ numbers.tries | num }} tries counted.",
+    "status.cannot_conclude.noise": "Cannot conclude: this gain could be luck. Observed "
+                                    "{{ numbers.observed_annual | pct }} a year; to be told apart from luck it had "
+                                    "to exceed {{ numbers.bar_annual | pct }} a year here, because its average is "
+                                    "known to about {{ numbers.noise_annual | pct }} a year either way over "
+                                    "{{ numbers.years | num }} years, with {{ numbers.tries | num }} tries counted.",
+    "status.cannot_conclude.noise.ic": "Cannot conclude: this link could be luck; the data are too noisy, with "
+                                       "{{ numbers.tries | num }} tries counted.",
+    "status.cannot_conclude.shuffle": "Cannot conclude: the gain clears the noise bar "
+                                      "({{ numbers.bar_annual | pct }} a year), but the shuffle test finds gains as "
+                                      "large by chance in {{ numbers.null_p | pct }} of shuffles: it may come from "
+                                      "the market or the universe, not the signal.",
+    "status.no_useful_gain.plain": "No useful gain: even the best plausible case "
+                                   "({{ numbers.best_annual | pct }} a year against {{ gain.reference_words }}) "
+                                   "stays below the {{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.significant_small": "No useful gain: the gain is unlikely to be luck, but even the best "
+                                               "plausible case ({{ numbers.best_annual | pct }} a year) stays below "
+                                               "the {{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.cannot_answer": "Cannot answer: {{ reasons_text }}.",
+    "part.counted_as": " ({{ numbers.count | num }} independent)",
+    "part.years_needed": " To settle a gain of {{ numbers.gain_to_settle_annual | pct }} a year: about "
+                         "{{ numbers.years_needed | num }} years of data at this noise.",
+    "part.volatility_needed": " Or a strategy whose returns move about {{ numbers.volatility_needed | pct }} a "
+                              "year instead of {{ numbers.volatility_annual | pct }}.",
+    "part.over_cap": " To settle a gain of {{ numbers.gain_to_settle_annual | pct }} a year would take more than "
+                     "{{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
+    "part.no_third_answer": " The third answer, no useful gain, needs a gain a year and is not available for a "
+                            "rank correlation.",
+}  # fmt: skip
+"""The sentences of the block; every number is a placeholder on a field of the block."""
+
+WHY: dict[str, str] = {
+    "significant": "With {{ numbers.tries | num }} tries counted the bar rises, so a lucky variant rarely clears "
+                   "it. An exploration still needs one period it has never seen to be confirmed.",
+    "cannot_conclude.noise": "A gain is measured with noise. Over {{ numbers.years | num }} years this average is "
+                             "known to about {{ numbers.noise_annual | pct }} a year either way. To be caught most "
+                             "of the time, a true gain must stand clear of that noise by about "
+                             "{{ numbers.detectable_over_noise | num }} times it: "
+                             "{{ numbers.detectable_annual | pct }} a year here, a Sharpe ratio of "
+                             "{{ numbers.detectable_sharpe | num }} (the gain divided by how much the returns "
+                             "move). A smaller true gain may exist; these data cannot show it.",
+    "cannot_conclude.shuffle": "The shuffle test keeps the book's exposure and shuffles which names it holds. When "
+                               "shuffled books gain as much, the gain does not come from choosing these names.",
+    "no_useful_gain": "Even at the top of the range these data allow, the gain stays below what was set as worth "
+                      "having. More data would narrow the range, not lift it.",
+    "cannot_answer": "A part of the test could not run, so no conclusion is drawn. Each reason comes with its fix.",
+}  # fmt: skip
+"""The plain explanation of each status (``why``), filled with the run's numbers."""
+
+_NEW_TRY = "this counts as a new try"
+NEXT: dict[str, list[dict[str, Any]]] = {
+    "significant": [
+        {"action": "confirm once on a period kept aside", "field": "period.end", "new_try": False,
+         "why": "an exploration is confirmed on data it has not seen"},
+    ],
+    "cannot_conclude.noise": [
+        {"action": "use a longer period", "field": "period.start", "new_try": False,
+         "why": "more years shrink the noise of the average"},
+        {"action": "a calmer version of the strategy, decided before looking at its result", "field": None,
+         "new_try": True, "why": f"less noise lowers the bar; {_NEW_TRY}"},
+        {"action": "accept that these data cannot conclude", "field": None, "new_try": False,
+         "why": "cannot conclude is an answer, not a failure"},
+    ],
+    "cannot_conclude.shuffle": [
+        {"action": "look at the exposure and the benchmark comparison", "field": "comparisons", "new_try": False,
+         "why": "the gain may come from the market rather than the choice of names"},
+        {"action": "a different universe, decided before looking at its result", "field": "universe",
+         "new_try": True, "why": f"the names may carry the gain; {_NEW_TRY}"},
+    ],
+    "no_useful_gain": [
+        {"action": "stop here", "field": None, "new_try": False, "why": "the gain is too small to be worth having"},
+        {"action": "a different hypothesis", "field": "hypothesis", "new_try": True,
+         "why": f"another idea, not a tuned version of this one; {_NEW_TRY}"},
+    ],
+}  # fmt: skip
+"""The next actions a client may offer, by status (and case). None tunes a strategy until it passes."""
+
+_FILL = re.compile(r"\{\{ *([A-Za-z_][A-Za-z0-9_.\-]*) *(?:\| *(num|pct) *)?\}\}")
+
+
+def _lookup(block: Mapping[str, Any], path: str) -> Any:
+    cur: Any = block
+    for part in path.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _fmt_num(path: str, v: float) -> str:
+    leaf = path.rsplit(".", 1)[-1]
+    if leaf.endswith("sharpe"):
+        return f"{v:.{SENTENCE_SHARPE_DECIMALS}f}"
+    if leaf.startswith("years"):
+        return str(round(v))
+    if float(v).is_integer():
+        return str(int(v))
+    return f"{v:.2g}"
+
+
+def fill(template: str, block: Mapping[str, Any]) -> str:
+    """``template`` with each ``{{ path }}``, ``{{ path | num }}`` and ``{{ path | pct }}`` replaced from
+    ``block``: ``pct`` a percentage with ``SENTENCE_PCT_DECIMALS`` (signed on ``SIGNED_PATHS``), ``num`` a number
+    (Sharpe ratios with ``SENTENCE_SHARPE_DECIMALS``, years whole, whole numbers bare, else two significant
+    digits); a missing field reads "not available"."""
+
+    def one(m: re.Match) -> str:
+        path, flt = m.group(1), m.group(2)
+        v = _lookup(block, path)
+        if v is None:
+            return "not available"
+        if flt == "pct":
+            signed = any(path == s or (s.endswith(".") and path.startswith(s)) for s in SIGNED_PATHS)
+            x = float(v) * 100.0
+            return f"{x:+.{SENTENCE_PCT_DECIMALS}f} %" if signed else f"{abs(x):.{SENTENCE_PCT_DECIMALS}f} %"
+        if flt == "num":
+            return _fmt_num(path, float(v))
+        return str(v)
+
+    return _FILL.sub(one, template)
+
+
+def _finite(v: Any) -> bool:
+    return v is not None and isinstance(v, (int, float)) and math.isfinite(float(v))
+
+
+def _best(leg: Leg, fig: Figures) -> float | None:
+    """The most favourable bound of the effect in the registered direction, a year."""
+    if leg.direction == "greater":
+        return fig.upper_annual
+    if leg.direction == "less":
+        return None if fig.lower_annual is None else -fig.lower_annual
+    if fig.upper_annual is None or fig.lower_annual is None:
+        return None
+    return max(abs(fig.upper_annual), abs(fig.lower_annual))
+
+
+def status_of(leg: Leg | None, fig: Figures | None, decision: Mapping[str, Any] | None,
+              useful_gain: float, corrected_p: float | None = None) -> tuple[str, str, list[str]]:  # fmt: skip
+    """``(status, case, reason codes)`` by precedence: no evaluation or hypothesis, a degraded run, no corrected p
+    (cannot answer); the best bound below the useful gain (no useful gain, case ``significant_small`` when the rule
+    would pass); the corrected p at or above the level (cannot conclude, ``noise``); the shuffle test not done
+    (cannot answer); its p at or above the level (cannot conclude, ``shuffle``); else significant."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+
+    if decision is None:
+        return "cannot_answer", "evaluation_not_run", ["evaluation_not_run"]
+    if leg is None:
+        return "cannot_answer", "no_hypothesis", ["no_hypothesis"]
+    degraded = list(decision.get("degraded_reasons") or [])
+    if degraded:
+        return "cannot_answer", "degraded", degraded
+    p = decision.get("analytic_p_corrected") if corrected_p is None else corrected_p
+    notes = set(decision.get("disclosures") or [])
+    if not _finite(p) or "analytic_leg_unavailable" in notes:
+        return "cannot_answer", "analytic_leg_unavailable", ["analytic_leg_unavailable"]
+    null_p = decision.get("null_p")
+    null_missing = "nulls_not_run" in notes or "null_refused" in notes or not _finite(null_p)
+    would_pass = float(p) < DECISION_LEVEL and not null_missing and float(null_p) < DECISION_LEVEL
+    best = None if fig is None or leg.quantity == "signal_link" else _best(leg, fig)
+    if best is not None and best < float(useful_gain):
+        return "no_useful_gain", "significant_small" if would_pass else "plain", []
+    if float(p) >= DECISION_LEVEL:
+        return "cannot_conclude", "noise", []
+    if null_missing:
+        code = "null_refused" if "null_refused" in notes else "nulls_not_run"
+        return "cannot_answer", code, [code]
+    if float(null_p) >= DECISION_LEVEL:
+        return "cannot_conclude", "shuffle", []
+    if not decision.get("attainable", False) and corrected_p is None:
+        return "cannot_answer", "analytic_leg_unavailable", ["analytic_leg_unavailable"]
+    return "significant", "plain", []
+
+
+def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | None) -> dict[str, Any]:
+    metrics = body.get("metrics") or {}
+    costs = body.get("costs") or {}
+    gross = costs.get("mean_gross")
+    out: dict[str, Any] = {
+        "gains": None, "net_annual": net_mean_annual, "compounded": metrics.get("cagr"),
+        "gross_annual": None if gross is None else float(gross) * PERIODS_PER_YEAR,
+        "reference": None if leg is None else leg.reference,
+        "reference_words": None if leg is None else _REFERENCE_WORDS[leg.reference],
+        "vs_reference": None if leg is None else leg.estimate, "vs_reference_annual": None, "text": "",
+    }  # fmt: skip
+    if leg is None or leg.estimate is None:
+        out["text"] = TEMPLATES["gain.none"]
+        return out
+    if leg.quantity == "signal_link":
+        out["gains"] = "not_a_return"
+        out["text"] = fill(TEMPLATES["gain.not_a_return"], {"gain": out})
+        return out
+    vs = leg.estimate * PERIODS_PER_YEAR
+    out["vs_reference_annual"] = vs
+    gains = vs < 0.0 if leg.direction == "less" else vs > 0.0
+    out["gains"] = "yes" if gains else "no"
+    key = f"gain.{out['gains']}"
+    if leg.direction == "less":
+        key += ".less"
+    elif net_mean_annual is None:
+        key += ".short"
+    out["text"] = fill(TEMPLATES[key], {"gain": out})
+    return out
+
+
+def conclude(
+    body: Mapping[str, Any], *, useful_gain: float, volatility_annual: float | None, net_mean_annual: float | None,
+    useful_gain_source: Literal["sheet", "default"] = "sheet", count: float | None = None, tries: int | None = None,
+    corrected_p: float | None = None, computed_later: bool = False,
+) -> dict[str, Any]:  # fmt: skip
+    """The ``conclusion`` block of a result body (see docs/BACKTEST.md, The conclusion). ``count``, ``tries`` and
+    ``corrected_p`` restate it on another count (today's, for a result read later)."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+
+    decision = body.get("decision")
+    leg = leg_of(body) if decision is not None else None
+    fig = None if leg is None else figures(leg, useful_gain=useful_gain, volatility_annual=volatility_annual,
+                                           count=count)  # fmt: skip
+    status, case, codes = status_of(leg, fig, decision, useful_gain, corrected_p)
+    search = body.get("search") or {}
+    n_eff = (search.get("trials") or {}).get("n_eff")
+    is_return = leg is not None and leg.quantity != "signal_link"
+    observed = None
+    if leg is not None and leg.estimate is not None and is_return:
+        observed = leg.estimate * PERIODS_PER_YEAR
+    used_count = None if leg is None else (leg.count if count is None else float(count))
+    numbers: dict[str, Any] = {
+        "level": DECISION_LEVEL, "corrected_level": None if fig is None else fig.corrected_level,
+        "tries": None if leg is None else (leg.tries if tries is None else int(tries)),
+        "count": used_count, "count_kind": None if leg is None else leg.count_kind, "n_eff": n_eff,
+        "corrected_p": (decision or {}).get("analytic_p_corrected") if corrected_p is None else corrected_p,
+        "null_p": (decision or {}).get("null_p"), "observed_annual": observed,
+        "best_annual": None if fig is None or not is_return else _best(leg, fig),
+        "useful_gain": float(useful_gain), "useful_gain_source": useful_gain_source,
+        "volatility_annual": volatility_annual, "years_needed_cap": YEARS_NEEDED_CAP,
+        "null_draws_proposed": PROPOSED_NULL_DRAWS,
+    }  # fmt: skip
+    for name in ("upper_annual", "lower_annual", "bar_annual", "detectable_annual", "detectable_sharpe",
+                 "detectable_over_noise", "noise_annual", "years", "years_needed",
+                 "years_needed_over_cap", "volatility_needed"):  # fmt: skip
+        numbers[name] = None if fig is None else getattr(fig, name)
+    numbers["years_needed_over_cap"] = bool(numbers["years_needed_over_cap"])
+    numbers["gain_to_settle_annual"] = None if fig is None else fig.target_annual
+    gain = _gain(body, leg, net_mean_annual)
+    reasons = []
+    for code in codes:
+        sentence, field, fix = REASONS.get(code, (code.replace("_", " "), None, "read the run's disclosures"))
+        reasons.append({"code": code, "text": sentence, "field": field, "fix": fix})
+    block: dict[str, Any] = {
+        "label": "exploratory", "status": status, "case": case, "gain": gain, "numbers": numbers,
+        "reasons": reasons, "reasons_text": "; ".join(f"{r['text']} ({r['fix']})" for r in reasons),
+        "computed_later": bool(computed_later),
+    }  # fmt: skip
+    block["text"] = _status_text(block, leg, status, case)
+    why_key = status if status in ("significant", "no_useful_gain", "cannot_answer") else f"{status}.{case}"
+    block["why"] = fill(WHY[why_key], block)
+    block["next"] = _next(status, case, reasons)
+    return json_safe(block)
+
+
+def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str) -> str:
+    ic = leg is not None and leg.quantity == "signal_link"
+    nb = block["numbers"]
+    if status == "cannot_answer":
+        return fill(TEMPLATES["status.cannot_answer"], block)
+    if status == "significant":
+        key = "status.significant.ic" if ic else "status.significant"
+        if not ic and leg is not None and leg.direction == "less":
+            key = "status.significant.less"
+        text = fill(TEMPLATES[key], block)
+    elif status == "no_useful_gain":
+        text = fill(TEMPLATES[f"status.no_useful_gain.{case}"], block)
+    elif case == "shuffle":
+        text = fill(TEMPLATES["status.cannot_conclude.shuffle"], block)
+    else:
+        key = "status.cannot_conclude.noise.ic" if ic else "status.cannot_conclude.noise"
+        if not ic and leg is not None and leg.direction == "less":
+            key = "status.cannot_conclude.noise.less"
+        text = fill(TEMPLATES[key], block)
+        if not ic and nb["years_needed"] is not None:
+            text += fill(TEMPLATES["part.years_needed"], block)
+            if nb["volatility_needed"] is not None:
+                text += fill(TEMPLATES["part.volatility_needed"], block)
+        elif not ic and nb["years_needed_over_cap"]:
+            text += fill(TEMPLATES["part.over_cap"], block)
+    counted = nb["count_kind"] == "n_eff" and _finite(nb["count"]) and _finite(nb["tries"])
+    if counted and abs(float(nb["count"]) - float(nb["tries"])) > 1e-9 and "tries counted" in text:
+        part = fill(TEMPLATES["part.counted_as"], block)
+        text = text.replace("tries counted", "tries counted" + part, 1)
+    if ic:
+        text += TEMPLATES["part.no_third_answer"]
+    return text
+
+
+def _next(status: str, case: str, reasons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if status == "cannot_answer":
+        return [
+            {"action": r["fix"], "field": r["field"], "new_try": False, "why": r["text"]} for r in reasons
+        ]
+    key = status if status in NEXT else f"{status}.{case}"
+    return [dict(a) for a in NEXT[key]]
