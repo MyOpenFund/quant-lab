@@ -179,8 +179,8 @@ calendar is unknown or the period holds no session) is information shown before 
   (`tries_source: "ledger"`); a ledger that cannot be read (damaged lines, bytes that are not text, a directory in place of the file) counts
   one try, `tries_source: "ledger_unreadable"`, with a note naming its error and the warning `ledger_unreadable`
   (path `family`): the figure may then be too hopeful.
-  With more than one try the note says the figure is on the pessimistic side: every variant counts as a whole
-  try, while the run counts similar variants as fewer (its N_eff).
+  With more than one try the note says the run's own figures may differ a little: every variant counts as a
+  whole try here, while the run counts similar variants as fewer (its N_eff).
 - `level` (`evaluate.DECISION_LEVEL`, 0.05) and `corrected_level`, its Šidák level over `tries`.
 - `sharpe_needed`: `conclusion.sharpe_needed(years, tries, direction, nu=ewc_nu(sessions))`,
   `(q(1 − a*) + q(0.80)) / √years` with `q` Student's t on the run's EWC degrees of freedom: the Sharpe ratio from
@@ -1811,8 +1811,10 @@ return is known), and every tested figure as an annual Sharpe ratio (`numbers.ob
 `bar_distance_sharpe`, `noise_sharpe`, `detectable_sharpe`, `sharpe_to_settle`: a mean a year over `se × √n × √252`,
 the noise the tests use). Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
 `gains` follows the compounded comparison when there is one, else the mean; when the two disagree (large swings),
-the gain line says so. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, or
-`not_a_return`.
+the gain line says so. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
+the precision shown) or `not_a_return`; a bankrupt book reads `no` whatever the hypothesis' direction. A
+two-sided hypothesis with a non-zero threshold gets no years-needed figure: the effect to catch has no single
+frame there [OURS].
 
 **Can we conclude?** (`conclusion.status`, with `case`) One of `significant`, `cannot_conclude`, `no_useful_gain`,
 `cannot_answer` (`CONCLUSION_STATUSES`), labelled `exploratory` for every run of this version (`decision.verdict`

@@ -503,7 +503,7 @@ def test_signal_link_never_prints_a_missing_number():
         c = concl(b, net_mean_annual=None)
         for t in (c["text"], c["why"], c["gain"]["text"]):
             assert "not available a year" not in t and "a year" not in t, t
-            assert "not available" not in t.replace("is not available for a rank", ""), t
+            assert "not available" not in t.replace("is not available for a link", ""), t
 
 
 def test_a_missing_estimate_is_not_a_missing_hypothesis():
@@ -601,11 +601,7 @@ def test_thresholds_keep_their_sign():
     assert "beyond the threshold" in c["why"]
     two = concl(body(direction="two_sided", threshold=0.02 / DAY, estimate=-0.03 / DAY, se=0.04 / DAY,
                      corrected_p=0.4))  # fmt: skip
-    det, years = two["numbers"]["detectable_annual"], two["numbers"]["years"]
-    expect = years * (det / 0.05) ** 2  # 5 % away from the threshold
-    assert two["numbers"]["years_needed"] == pytest.approx(expect, rel=1e-9) or (
-        expect > cm.YEARS_NEEDED_CAP and two["numbers"]["years_needed_over_cap"]
-    )
+    assert two["numbers"]["years_needed"] is None and not two["numbers"]["years_needed_over_cap"]  # no frame
 
 
 def test_rounding_and_redundancy():
@@ -809,3 +805,40 @@ def test_a_failed_shuffle_on_a_correlation_offers_no_benchmark():
     )
     assert c["case"] == "shuffle"
     assert all(a["field"] not in ("comparisons", "exposure") for a in c["next"])
+
+
+def test_two_sided_with_a_threshold_proposes_no_years():
+    c = concl(body(direction="two_sided", threshold=0.05 / DAY, estimate=0.06 / DAY, se=0.03 / DAY,
+                   corrected_p=0.4), useful_gain=0.06)  # fmt: skip
+    assert c["numbers"]["years_needed"] is None and not c["numbers"]["years_needed_over_cap"]
+    assert "To catch" not in c["text"]
+
+
+def test_cannot_answer_actions_that_change_the_sheet_are_new_tries():
+    c = concl(body(degraded=("bankrupt", "too_few_observations")))
+    by = {a["field"]: a for a in c["next"]}
+    assert by["portfolio.gross"]["new_try"] and "this counts as a new try" in by["portfolio.gross"]["why"]
+    assert by["period.start"]["new_try"]
+    pending = concl(body(corrected_p=0.01, null="not_run"))
+    assert all(not a["new_try"] for a in pending["next"])  # more draws do not make a new variant
+
+
+def test_pending_sentence_reads_each_direction():
+    c = concl(body(direction="two_sided", estimate=-0.05 / DAY, corrected_p=0.01, null="not_run"))
+    assert "further than" in c["text"] and "cleared the bar of" not in c["text"]
+
+
+def test_less_on_the_wrong_side_names_the_useful_gain():
+    c = concl(body(direction="less", estimate=0.02 / DAY, se=0.04 / DAY, corrected_p=0.9), useful_gain=0.05)
+    if c["numbers"]["years_needed"] is not None or c["numbers"]["years_needed_over_cap"]:
+        assert "the useful gain" in c["text"]
+
+
+def test_a_slope_is_not_called_a_rank_correlation_anywhere():
+    b = body(quantity="signal_link", estimate=0.0002, se=0.001, corrected_p=0.4)
+    b["mde"]["signal_link"]["units"] = "slope per unit of score"
+    assert "rank correlation" not in concl(b, net_mean_annual=None)["text"]
+
+
+def test_bar_needed_prints_two_decimals():
+    assert cm.fill("{{ bar_needed | num }}", {"bar_needed": 1.7512}) == "1.75"

@@ -330,7 +330,7 @@
     "corrected_level": 0.05,
     "sharpe_needed": 2.6053863788961817,
     "bar_needed": 1.7424298970753205,
-    "text": "With a period of 1 year and 1 try counted, once a hypothesis is declared (a run without one cannot conclude), a result will have to clear a Sharpe ratio of about 1.7 to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about 2.61 (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "text": "With a period of 1 year and 1 try counted, once a hypothesis is declared (a run without one cannot conclude), a result will have to clear a Sharpe ratio of about 1.74 to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about 2.61 (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
     "note": "no ledger read: counted as one try"
   }
 }

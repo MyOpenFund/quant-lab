@@ -13,8 +13,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   adds no statistic.
 - **What the data can conclude on, before a run.** `validate_sheet(..., ledger=None)` returns `can_conclude`
   (`CanConclude`: `years`, `tries`, `tries_source`, `recorded`, `level`, `corrected_level`, `sharpe_needed`,
-  `text`, `note`): the annual Sharpe ratio the period and the family's recorded tries can tell apart from luck,
-  in one plain sentence; the warning `hard_to_conclude` when it is above `CAN_CONCLUDE_WARN_SHARPE` (1.0).
+  `bar_needed`, `text`, `note`): the annual Sharpe ratio a result will have to clear and the one from which a true
+  effect is caught most of the time, for the period and the family's recorded tries, in one plain sentence; the warning `hard_to_conclude` when it is above `CAN_CONCLUDE_WARN_SHARPE` (1.0).
   `quant-lab backtest validate --ledger PATH|off` (default: the search ledger of `run`).
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.

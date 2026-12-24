@@ -16,9 +16,10 @@ family's full variant count for the net leg and a long-biased book's plain leg).
   noise) [OURS: a planning figure]. None when it would not exceed the years already used, or when the observed gain
   already clears the bar; beyond ``YEARS_NEEDED_CAP`` it is None and ``years_needed_over_cap`` is true.
 
-``sharpe_needed`` is the planning figure before a run: the annual Sharpe ratio the data could show with its years
-and tries, ``(z(1 - a*) + z(power)) / sqrt(years)`` [OURS: the independent-returns approximation; the run's own
-figure uses the EWC t and N_eff].
+``sharpe_needed`` is the planning figure before a run: the annual Sharpe ratio from which a true effect is caught
+most of the time with its years and tries, ``(q(1 - a*) + q(power)) / sqrt(years)``, and ``bar_needed`` the one a
+result will have to clear, ``q(1 - a*) / sqrt(years)``; ``q`` is Student's t with the run's EWC degrees of freedom
+when given, else the normal [OURS: the independent-returns approximation; the run's own figures use N_eff].
 """
 
 from __future__ import annotations
@@ -246,7 +247,9 @@ def figures(leg: Leg, *, useful_gain: float, volatility_annual: float | None,
             target = max(sign * est * k, float(useful_gain))
             beyond = target - sign * leg.threshold * k
         cleared = abs(est - leg.threshold) > crit * se if two else sign * (est - bar) > 0.0
-        if det_a is not None and beyond > 0.0 and not cleared:
+        # two-sided with a threshold: the effect to catch has no single frame; no planning figure [OURS]
+        plan = not (two and leg.threshold != 0.0)
+        if plan and det_a is not None and beyond > 0.0 and not cleared:
             yn = years * (det_a / beyond) ** 2
             if yn > YEARS_NEEDED_CAP:
                 over = True
@@ -458,6 +461,8 @@ TEMPLATES: dict[str, str] = {
                                                          "{{ numbers.useful_gain | pct }} a year either way, the size "
                                                          "set as useful.",
     "status.cannot_answer.pending": "Cannot answer yet: the main test passes (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the bar of {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
+    "status.cannot_answer.pending.two_sided": "Cannot answer yet: the main test passes (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, was further than {{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
+    "status.cannot_answer.pending.less": "Cannot answer yet: the main test passes (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
     "status.cannot_answer": "Cannot answer: {{ reasons_text }}.",
     "part.counted_as": " ({{ numbers.count | num }} independent)",
     "part.years_needed": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time: about {{ numbers.years_needed | num }} years of data.",
@@ -465,7 +470,7 @@ TEMPLATES: dict[str, str] = {
     "part.over_cap.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
     "part.over_cap": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
     "part.no_third_answer": " The third answer, no useful gain, needs a gain in money and is not available for a "
-                            "rank correlation.",
+                            "link measured as a correlation or a slope.",
 }  # fmt: skip
 """The sentences of the block; every number is a placeholder on a field of the block."""
 
@@ -557,7 +562,7 @@ def _plain(v: float) -> str:
 
 def _fmt_num(path: str, v: float) -> str:
     leaf = path.rsplit(".", 1)[-1]
-    if "sharpe" in leaf.split("_"):
+    if "sharpe" in leaf.split("_") or leaf == "bar_needed":
         return f"{v:.{SENTENCE_SHARPE_DECIMALS}f}"
     if leaf == "years_needed":
         return str(math.ceil(v))
@@ -827,11 +832,15 @@ def conclude(
         frame = -1.0
     target = None if fig is None else fig.target_annual
     numbers["sharpe_to_settle"] = None if target is None else sh(frame * target)
-    observed_side = (
-        None
-        if observed is None
-        else (abs(observed) if frame < 0 or leg.direction == "two_sided" else observed)
-    )
+    observed_side = None
+    if observed is not None and leg is not None:
+        observed_side = (
+            abs(observed)
+            if leg.direction == "two_sided"
+            else -observed
+            if leg.direction == "less"
+            else observed
+        )
     numbers["settle_from_useful"] = bool(
         target is not None
         and observed_side is not None
@@ -918,7 +927,10 @@ def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str)
         pending = (
             case == "nulls_not_run" and _finite(p) and float(p) < nb["level"] and bar is not None and not ic
         )
-        text = fill(TEMPLATES["status.cannot_answer.pending" if pending else "status.cannot_answer"], block)
+        key = "status.cannot_answer"
+        if pending:
+            key += ".pending" + (".two_sided" if two else ".less" if less else "")
+        text = fill(TEMPLATES[key], block)
         return text + (TEMPLATES["gain.useful_changed"] if nb["useful_gain_changed"] else "")
     if status == "significant":
         key = "status.significant" + (".ic" if ic else ".less" if less else ".two_sided" if two else "")
@@ -955,9 +967,13 @@ def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str)
 
 def _next(status: str, case: str, reasons: list[dict[str, Any]], ic: bool = False) -> list[dict[str, Any]]:
     if status == "cannot_answer":
-        return [
-            {"action": r["fix"], "field": r["field"], "new_try": False, "why": r["text"]} for r in reasons
-        ]
+        out = []
+        for r in reasons:  # a fix that changes the sheet makes a new variant; more null draws do not
+            field = r["field"]
+            new = field is not None and not field.startswith("evaluation.nulls")
+            out.append({"action": r["fix"], "field": field, "new_try": new,
+                        "why": f"{r['text']}; {_NEW_TRY}" if new else r["text"]})  # fmt: skip
+        return out
     key = status if status in NEXT else f"{status}.{case}"
     if ic and f"{key}.ic" in NEXT:
         key = f"{key}.ic"
