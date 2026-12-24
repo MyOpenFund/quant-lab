@@ -1795,7 +1795,9 @@ carry its two sentences.
 **Does it gain?** (`conclusion.gain`) A fact about the past, no test: `net_annual` (the arithmetic mean net return,
 a year), `compounded` (`metrics.cagr`), `gross_annual`, `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
 `scaled_benchmark`, or `not_a_return` for a rank correlation) and `vs_reference_annual` (the judged estimate, a
-year). `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, or
+year). The sentence leads with the compounded return (`compounded`, the usual way to show performance) and gives the
+comparison with the reference as an arithmetic mean, said "on average": every tested figure (the bar, the noise, the
+detectable gain) is a mean, as the tests are. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, or
 `not_a_return`.
 
 **Can we conclude?** (`conclusion.status`, with `case`) One of `significant`, `cannot_conclude`, `no_useful_gain`,
