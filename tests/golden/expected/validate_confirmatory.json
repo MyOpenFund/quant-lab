@@ -323,7 +323,7 @@
     "level": 0.05,
     "corrected_level": 0.05,
     "sharpe_needed": 3.5446511526671687,
-    "text": "With less than a year of data and 1 try counted, you will only be able to conclude on a Sharpe ratio above about 3.54 (the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a first run without nulls gives it.",
+    "text": "With less than a year of data and 1 try counted, you will only be able to conclude on a Sharpe ratio above about 3.54 (the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends on how much the strategy's returns move: a first run without the shuffle test gives it.",
     "note": "no ledger read: counted as one try"
   }
 }

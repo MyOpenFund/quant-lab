@@ -483,7 +483,9 @@ def _fmt_num(path: str, v: float) -> str:
     if leaf == "years_needed":
         return str(math.ceil(v))
     if leaf.startswith("years"):
-        return str(round(v)) if v >= 2.0 else f"{v:.1f}"
+        if v >= 2.0 or round(v, 1).is_integer():
+            return str(round(v))
+        return f"{v:.1f}"
     if float(v).is_integer():
         return str(int(v))
     return _plain(v)

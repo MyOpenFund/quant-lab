@@ -167,7 +167,7 @@
     "level": 0.05,
     "corrected_level": 0.05,
     "sharpe_needed": null,
-    "text": "With 2.0 years of data and 1 try counted, the test is on a rank correlation between the scores and the next returns, not on a gain a year: no Sharpe ratio can be stated before the run.",
+    "text": "With 2 years of data and 1 try counted, the test is on a rank correlation between the scores and the next returns, not on a gain a year: no Sharpe ratio can be stated before the run.",
     "note": "no ledger read: counted as one try"
   }
 }

@@ -1813,7 +1813,7 @@ CAN_CONCLUDE_TEXT: dict[str, str] = {
     "period.under_year": "With less than a year of data and {{ tries | num }} {{ try_word }} counted",
     "return": ", you will only be able to conclude on a Sharpe ratio above about {{ sharpe_needed | num }} "
               "(the gain a year divided by how much the returns move in a year). As a gain a year, the figure depends "
-              "on how much the strategy's returns move: a first run without nulls gives it.",
+              "on how much the strategy's returns move: a first run without the shuffle test gives it.",
     "signal_link": ", the test is on a rank correlation between the scores and the next returns, not on a gain "
                    "a year: no Sharpe ratio can be stated before the run.",
     "hard": ", only a Sharpe ratio above about {{ sharpe_needed | num }} can be told apart from luck, and few "

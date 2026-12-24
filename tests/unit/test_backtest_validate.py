@@ -1551,7 +1551,7 @@ def test_can_conclude_example_values(tmp_path):
     for path in ("years", "tries", "sharpe_needed"):
         assert fill("{{ " + path + " | num }}", out) in cc.text
     assert fill("{{ sharpe_needed | num }}", out) == "0.93"
-    assert "about" in cc.text and "a first run without nulls gives it" in cc.text
+    assert "about" in cc.text and "a first run without the shuffle test gives it" in cc.text
     assert cc.note is not None and "pessimistic" in cc.note
     assert validate_sheet(d, ledger=tmp_path / "led").to_dict()["can_conclude"] == out
 
