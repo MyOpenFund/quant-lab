@@ -215,9 +215,9 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   status phase `random_text`. The null leg of the decision rule takes the larger p of the two legs.
 - **Evaluation and the result blocks** (`evaluate`, `Evaluation`, `run_baseline`, `BaselineResult`,
   `required_baselines`; `BacktestResult.evaluation`, `RunOptions.workers`): every complete run is evaluated in a
-  fixed order: the registered inference, the search on the run's own ledger prefix (the deflated Sharpe ratio for
-  `excess_return` and `alpha` with `greater` against 0, Sidak with the effective number of trials otherwise; a run
-  without a hypothesis reports each quantity it can compute with its own Sidak p), the declared baselines
+  fixed order: the registered inference, the search on the run's own ledger prefix (Sidak with the effective number of trials, the
+  deflated Sharpe ratio beside it for `excess_return` and `alpha` with `greater` against 0, see "The Šidák route"
+  below; a run without a hypothesis reports each quantity it can compute with its own Sidak p), the declared baselines
   (`equal_weight` and `encoder_free` rerun through the real run's `PreparedRun`, then the benchmark), the main
   null (relabelling or time shift) and the random-text leg, the minimum detectable effect at the corrected level
   with 80 % power, and the decision rule's components with `verdict: null` (`degraded` when the data cannot
@@ -235,8 +235,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`quant-lab/backtest-dryrun/v1`, no path). The look-ahead cuts run in the null runner's process pool and the
   report does not depend on the worker count. Status phases `dryrun_run`, `dryrun_lookahead`, `dryrun_nulls`,
   `dryrun_journal`.
-- **Evaluation and dry run, tightened.** The rule is attainable only with a finite corrected analytic p (and a
-  finite DSR on the DSR route; else `analytic_leg_unavailable`, with its reason) and a null whose p floor is
+- **Evaluation and dry run, tightened.** The rule is attainable only with a finite corrected analytic p (else
+  `analytic_leg_unavailable`, with its reason) and a null whose p floor is
   below the level (`null_p_floor_above_level` in `not_enough_data`); a null without an observed t because the
   series does not vary is `zero_variance`. A run directory's null checkpoint the leg refuses
   (`[bad_checkpoint]`, e.g. a head that differs only in the observed value) is moved aside and the leg rerun.
@@ -373,6 +373,45 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **The Šidák route.** Every hypothesis is corrected by Šidák on the registered EWC p with N_eff
+  (`correction: sidak`); for `excess_return` and `alpha`, `greater`, threshold 0 the deflated Sharpe ratio is
+  computed beside it as an indication only (`evaluate.dsr_indicated`), never in `attainable` or `not_enough_data`.
+  A long-biased book whose plain leg stands (`net_leg.against: cash`, or a matched book held at cash) is corrected
+  over the family's full variant count (`net_leg_sidak_full_n`, `evaluate.plain_leg_full_n`). `stats.mde_t` solves
+  the noncentral t for its stated power (new `stats.power_noncentral_t`). A calibration measures the route's size on
+  autocorrelated families (`tests/calibration/test_sidak_route.py`: 6.1 % at N 5, 5.7 % at N 20).
+- **An unrecorded run is never attainable.** `decision.degraded_reasons` gains `not_recorded`
+  (`evaluate.NOT_RECORDED_REASON`) for a run recorded in no search ledger; the command line prints `[not_recorded]`
+  and exits 3 (`--degraded-ok` for 0).
+- **Search guards.** ρ̄ is the correlation of the trials' sample means (each pair scaled by its overlap share), so
+  windows of one series on shifted periods no longer count as one trial, and a pair too short to measure enters
+  at 0; identical series are one column; any other setting on an identical series (a direction, a threshold, an
+  evaluation field: the seedless hash) is a trial of its own (`TrialSet.test_variants`, disclosed
+  `test_variants`); a pure seed change is no trial, disclosed `seed_variants`. N_eff never exceeds N. A long-biased book's plain leg is corrected
+  over the family's variants beyond the default gap 0.2 whatever its threshold (`evaluate.FULL_N_GAP`; a raised
+  threshold is disclosed `net_leg_threshold_raised`; the field is capped at 1). `sidak_passes_dsr_does_not` flags
+  a Šidák pass the DSR indication does not share. `mde_t` refuses an effect it did not solve.
+- **Family and ledger changes disclosed.** `ledger_not_default` (the ledger's route, first entry, runs and
+  variants; replaces `private_ledger`), `family_small_ledger_large` at `evaluation.search.ledger_family_ratio` with
+  `search.ledger_wide` (`{n_eff, corrected_p, counts}`), `variant_in_other_family` (an exact rename) and
+  `seed_twin_in_other_family` (another seed of the sheet in another family: start entries record `seedless_hash`;
+  `rename_hash` keys the rename without the sheet id).
+  Nothing is blocked. `effective_trials(..., family=)`; `search.ledger_route`, `is_home_ledger`.
+- **Run-side cost and cash-rate disclosures.** A run discloses `traded_without_cost` (the classes that traded with
+  no `cost_bp` declared, with their trade counts, beside `no_costs`), and `decimal_rate_above_one` and
+  `cash_rate_high` from `validate.cash_rate_warnings` on the rate known at `period.as_of`; the three are also the
+  result's warnings (`result.RUN_WARNED`). The backtest report names the Šidák route (N_eff, or the family's
+  variants; the whole ledger's count; the DSR as an indication), `not_recorded` in words and the run's ledger
+  identity.
+- **The price example on ten years.** `examples/price_momentum` runs 2010-2019 (data from 2009-06-01) in the family
+  `price-momentum` with `DRIFT` 0.0006, chosen on a grid recorded in `docs/BACKTEST.md` (Examples): net Sharpe
+  1.02, break-even 41.8 bp, gross null p 1/201 with no draw above, Šidák p 0.0007; `strategy_costly.yaml` is the
+  same sheet at 55 bp (significant gross, not net). The null's expected failure is gone.
+- **Reading a result later.** `read_result` / `ReadResult` and `quant-lab backtest show RUN_DIR [--ledger
+  PATH|off]`: the result with the runs recorded after it (`search.since_run`, `SinceRun`: family and ledger-wide
+  runs and new variants, the corrected p then and now, a renamed variant), from the recorded hashes only; the plain
+  line starts "Šidák p on today's count X (on the count then Y; at the run: recorded Z by <route>)". `effective_trials(..., through="ledger")`. A recorded run's result
+  gains `ledger` (`{run_id, prefix_hash}`).
 - **Sheet fields for closes, carried orders, stopped prices and reused ids.** `schedule.time` and
   `execution.availability.cutoff_local` default to `close`, with `schedule.close_margin` (0 minutes);
   `execution.unfilled` (`carry_closed`, or `cancel`); `universe.delisting.prices_stop_share` (0.9, none: off) and
@@ -400,6 +439,14 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. Rows known
   before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
   each series (`InstrumentBook.input_problems`).
+- **Run status, cash rate and costs checks.** `backtest status` exits 1 when the observed state is `failed` (an
+  interrupted run included), 0 otherwise. With the data, `validate` warns `decimal_rate_above_one` (a decimal rate
+  above 1.0 in absolute value: "did you mean units: percent?") and `cash_rate_high` (a rate above 15 % a year in
+  either unit, on the whole series known at `period.as_of`), and `Validation.checked["cash_rate"]` always states
+  the period's mean annual cash rate; `explain_sheet(sheet, catalog=...)` and `backtest explain --with-data` state
+  it too ("not read" without the data). The `costs` question stays open while any traded class leaves `cost_bp`
+  undeclared (`validate.traded_classes`: a class no universe name can reach, such as an index class only the
+  benchmark reads, does not count).
 - **Corrected fills re-priced.** A fill at a print corrected later (the same evening or after the next print) is
   re-priced at constant units: cash pays the value and cost differences in a new `repricing` leg at the fill
   session, the value held through a print corrected after the next one is attributed back to that session, and
@@ -505,6 +552,31 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- `decision.correction` and `search.correction` are `sidak` where they were `dsr`, and
+  `decision.analytic_p_corrected` is the Šidák p, not `1 − DSR`; `decision.dsr` and `search.dsr` keep their values
+  as an indication. `mde[q]` is the t form (`method: t`, with `se`); `mde.sharpe`, `mde.sharpe_annualised`,
+  `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
+  slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
+  refused. A result written before still loads (`correction: dsr` stays valid).
+- `--ledger off` runs (and runs of the library with `RunOptions(ledger=False)`) are degraded (`not_recorded`)
+  and exit 3.
+- Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar
+  they are not a calendar year's.
+- `private_ledger` is now `ledger_not_default`, and it fires for a `QUANT_LAB_LEDGER` ledger too (a run recorded
+  in any ledger other than `~/.quant-lab/ledger/` carries it). Start entries gain `seedless_hash` and `rename_hash`
+  (the variant fields without the seed and the sheet id, and without the sheet id; left out of the dump when absent,
+  so older entries keep their hashes; earlier code refuses a ledger holding new entries). A sheet whose id alone
+  changed on an identical series adds no trial (`seed_variants`), and an id and family rename is detected. Across
+  the upgrade, an entry written before these hashes is matched by its variant hash: a family rename is detected, an
+  id and family rename is not (only `backtest show` finds it, by its identical stored series), and a seed or id twin
+  counts as a trial until the old variant is rerun.
+- `result.json` gains `ledger` (absent in older results, which `read_result` matches by content). The schema id
+  stays `backtest-result/v1` and its records forbid unknown fields, so code before this version refuses a new
+  `result.json` (`[bad_result]`): read new results with this version.
+- N_eff moves: each pair's correlation is scaled by its overlap share (partly overlapping series count as more
+  trials), and an identical series under another setting than the seed or the sheet id adds a trial
+  (`test_variants`); a ledger re-read gives a larger N_eff for such families.
+  `evaluation.net_leg.exposure_threshold` is at most 1: a stored sheet above it is refused.
 - **Sheet, booking and variant hashes change once more**: the new defaulted fields (`schedule.time` and
   `close_margin`, `execution.availability.cutoff_local` and `unfilled`, `universe.delisting.prices_stop_share`,
   `reuse_after_sessions`, `implausible_growth`, `names_stopped_together` and `sparse_share`,
@@ -538,8 +610,12 @@ written against the development tree:
   (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
 - `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
   dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
-  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value fixed in advance is still earned at
-  its session: stamp `known_at` at that session's close).
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value
+  fixed in advance is still earned at its session: stamp `known_at` at that session's close).
+- `backtest status` exits 1 on a failed or interrupted run (a client that read only the JSON is unchanged). The
+  `validate` JSON gains `checked` (`cash_rate`); `explain` with a cash rate gains one sentence (the mean rate,
+  "not read" without the data); a sheet whose other classes declare costs reopens the `costs` question for a
+  traded class without one.
 - A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
   the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
   check unchanged (the missing leg reads as 0).

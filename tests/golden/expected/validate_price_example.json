@@ -2,151 +2,17 @@
   "ok": true,
   "confirmatory": false,
   "checked_catalog": true,
+  "checked": {
+    "cash_rate": "cash earns 1.50 % a year on average over the period (2010-01-01 to 2019-12-31)"
+  },
   "errors": [],
-  "warnings": [],
-  "questions": [
+  "warnings": [
     {
-      "id": "costs",
-      "field": "cash.short_borrow_bp",
-      "question": "What does borrowing a short position cost, in basis points a year of its value?",
-      "why": "The book holds a short leg and cash.short_borrow_bp is not declared: shorts pay the default 25 bp a year, cheap for small or hard-to-borrow names.",
-      "options": [
-        {
-          "value": {
-            "cash.short_borrow_bp": 25.0
-          },
-          "consequence": "25 bp a year to borrow: liquid large caps"
-        },
-        {
-          "value": {
-            "cash.short_borrow_bp": 50.0
-          },
-          "consequence": "50 bp a year to borrow: mid caps"
-        },
-        {
-          "value": {
-            "cash.short_borrow_bp": 150.0
-          },
-          "consequence": "150 bp a year to borrow: small caps or names hard to borrow"
-        },
-        {
-          "value": {
-            "cash.short_borrow_bp": 0.0
-          },
-          "consequence": "0 bp a year to borrow: frictionless on purpose: borrowing is free (not warned)"
-        }
-      ],
-      "default": {
-        "cash.short_borrow_bp": 25.0
-      },
-      "default_consequence": "shorts pay 25 bp a year to borrow"
-    },
-    {
-      "id": "delisting_return",
-      "field": "universe.delisting.delisting_return",
-      "question": "What return does a position get when its entity leaves the universe or stops printing?",
-      "why": "A members universe closes a position that leaves without a final price at its mark times (1 + this return), adverse to the position; a too kind value hides failures.",
-      "options": [
-        {
-          "value": {
-            "universe.delisting.delisting_return": {
-              "long": -0.3,
-              "short": 0.0
-            }
-          },
-          "consequence": "Shumway (1997) performance delistings: a long loses 30 %, a short gets no windfall"
-        },
-        {
-          "value": {
-            "universe.delisting.delisting_return": {
-              "long": -0.5,
-              "short": 0.0
-            }
-          },
-          "consequence": "harsher, for small or distressed names"
-        },
-        {
-          "value": {
-            "universe.delisting.delisting_return": {
-              "long": 0.0,
-              "short": 0.0
-            }
-          },
-          "consequence": "exit at the last mark: kind to longs in names that failed"
-        }
-      ],
-      "default": {
-        "universe.delisting.delisting_return": {
-          "long": -0.3,
-          "short": 0.0
-        }
-      },
-      "default_consequence": "long -30 %, short 0 %, reversed if prices resume"
-    },
-    {
-      "id": "fill_time",
-      "field": "schedule.time",
-      "question": "When is each decision taken, and until when can its orders reach the market?",
-      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (close both) decide at each session's close (16:00 New York on a regular day, an early close on its own day) on that close, and fill at the next session's close.",
-      "options": [
-        {
-          "value": {
-            "schedule.time": "close",
-            "execution.availability.cutoff_local": "close"
-          },
-          "consequence": "decide at the close (16:00 New York) on the day's close, fill at the next session's close"
-        },
-        {
-          "value": {
-            "schedule.time": "close",
-            "execution.availability.cutoff_local": "close",
-            "schedule.close_margin": 15
-          },
-          "consequence": "decide 15 minutes after the close (16:15 New York), so a close published within the quarter hour is seen; fill at the next session's close"
-        },
-        {
-          "value": {
-            "schedule.time": "15:00",
-            "execution.availability.cutoff_local": "close"
-          },
-          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close, except on the 11 sessions of the period that close at or before then (the first 2015-11-27), which fill at the next session's close"
-        }
-      ],
-      "default": {
-        "schedule.time": "close",
-        "execution.availability.cutoff_local": "close"
-      },
-      "default_consequence": "decide at the close (16:00 New York), fill at the next session's close"
-    },
-    {
-      "id": "family",
-      "field": "family",
-      "question": "Which family of variants does this sheet belong to?",
-      "why": "The multiple-testing correction counts the variants tried in the sheet's family: every variant of the idea must carry the same family, or the correction counts too few. The whole search ledger's count is printed beside the family's either way.",
-      "options": [
-        {
-          "value": {
-            "family": "price-momentum"
-          },
-          "consequence": "count only the variants of this idea; keep this name across every variant of it"
-        },
-        {
-          "value": {
-            "family": "<a project name>"
-          },
-          "consequence": "count the variants of a project: every sheet that declares the same name"
-        },
-        {
-          "value": {
-            "family": "*"
-          },
-          "consequence": "the whole ledger: every variant counts, unrelated ones included"
-        }
-      ],
-      "default": {
-        "family": "price-momentum"
-      },
-      "default_consequence": "the family is the sheet id price-momentum: only the variants with this id count, the whole ledger's count is printed beside it (disclosed family_defaulted); a renamed id is a new family"
+      "path": "universe.members",
+      "code": "members_never_leave",
+      "message": "no entity ever leaves the members table over 10.0 years: it may list only today's survivors",
+      "fix": "check the table records exits (0), or use one with point-in-time members"
     }
-  ]
+  ],
+  "questions": []
 }

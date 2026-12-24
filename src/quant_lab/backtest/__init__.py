@@ -110,7 +110,13 @@ from quant_lab.backtest.nulls import (
     time_shift_plan,
 )
 from quant_lab.backtest.reference import ReferenceFill, reference_fill, reference_growths
-from quant_lab.backtest.result import STRATEGY_RESULT_SCHEMA, StrategyResult, load_strategy_result
+from quant_lab.backtest.result import (
+    STRATEGY_RESULT_SCHEMA,
+    ReadResult,
+    StrategyResult,
+    load_strategy_result,
+    read_result,
+)
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_row, floor_equity, ruin_row
 from quant_lab.backtest.search import (
     FAMILY_DEFAULT,
@@ -119,6 +125,7 @@ from quant_lab.backtest.search import (
     LedgerEntry,
     SearchCounts,
     SearchLedger,
+    SinceRun,
     TrialSet,
     check_ledger,
     effective_family,
@@ -126,6 +133,7 @@ from quant_lab.backtest.search import (
     ledger_prefix,
     resolve_ledger,
     search_counts,
+    since_run,
     statistic_key,
 )
 from quant_lab.backtest.sheet import (
@@ -218,6 +226,7 @@ __all__ = [
     "Prediction",
     "PreparedRun",
     "Question",
+    "ReadResult",
     "ReferenceFill",
     "RegisteredInference",
     "Ruin",
@@ -229,6 +238,7 @@ __all__ = [
     "SheetProblem",
     "ShiftGap",
     "ShiftPlan",
+    "SinceRun",
     "StatisticSeries",
     "StrategyResult",
     "StrategySheet",
@@ -276,6 +286,7 @@ __all__ = [
     "performance_metrics",
     "random_text_inputs",
     "read_journal",
+    "read_result",
     "read_status",
     "reference_fill",
     "reference_growths",
@@ -295,6 +306,7 @@ __all__ = [
     "shift_gap",
     "shift_offsets",
     "shift_predictions",
+    "since_run",
     "statistic_key",
     "statistic_series",
     "strategy_schemas",

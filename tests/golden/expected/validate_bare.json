@@ -2,6 +2,9 @@
   "ok": true,
   "confirmatory": false,
   "checked_catalog": false,
+  "checked": {
+    "cash_rate": "no cash rate declared: cash earns nothing"
+  },
   "errors": [],
   "warnings": [
     {
@@ -50,7 +53,7 @@
               "threshold": 0.0
             }
           },
-          "consequence": "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
+          "consequence": "it must earn more than cash: the mean return over cash.rate, tested by the EWC t, corrected by Šidák over the family's effective trials (the deflated Sharpe ratio is shown as an indication) or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
         },
         {
           "value": {
@@ -63,7 +66,7 @@
               }
             }
           },
-          "consequence": "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return and one lag), judged by the deflated Sharpe ratio (needs cash.rate)"
+          "consequence": "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return and one lag), tested by its EWC t, corrected by Šidák over the family's effective trials (the deflated Sharpe ratio is shown as an indication; needs cash.rate)"
         },
         {
           "value": {

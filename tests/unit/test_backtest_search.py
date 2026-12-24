@@ -41,12 +41,14 @@ from quant_lab.backtest.search import (
     resolve_ledger,
     rho_bar_matrix,
     search_counts,
+    since_run,
     statistic_key,
     variant_key,
 )
 from quant_lab.backtest.sheet import sheet_hash, variant_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats.multiple import sidak
 from quant_lab.stats.sharpe import deflated_sharpe, psr, sharpe_moments
 
 CAL = TradingCalendar("XNYS")
@@ -98,6 +100,7 @@ def alpha(entity="A"):
 
 
 DATES = tuple(pd.bdate_range("2010-01-01", periods=600).date)
+BIG_DATES = tuple(pd.bdate_range("2000-01-03", periods=2500).date)
 
 
 def record(led: SearchLedger, s, values, *, dates=DATES, quantity=None, frequency="session", kind="run",
@@ -651,7 +654,7 @@ def test_explicit_ledger_option(tmp_path):
     res = run_backtest(run_sheet(w), w.catalog(), options=RunOptions(ledger=tmp_path / "mine"))
     assert [e.run_id for e in SearchLedger(tmp_path / "mine").entries()] == [res.ledger["run_id"]] * 2
     assert SearchLedger().entries() == []
-    assert "private_ledger" in codes(res.disclosures)
+    assert "ledger_not_default" in codes(res.evaluation.disclosures) and res.ledger["route"] == "option"
 
 
 def test_not_recorded_is_disclosed():
@@ -660,7 +663,7 @@ def test_not_recorded_is_disclosed():
     assert "not_recorded" in codes(res.disclosures) and not res.ledger["recorded"]
     assert SearchLedger().entries() == []
     plain = codes(run_backtest(run_sheet(w), w.catalog()).disclosures)
-    assert not {"not_recorded", "private_ledger", "replayed_run_recorded"} & set(plain)
+    assert not {"not_recorded", "replayed_run_recorded"} & set(plain)
 
 
 def test_out_dir_run_is_recorded(tmp_path):
@@ -723,14 +726,45 @@ def test_counts_are_bound_to_the_run_prefix():
     assert search_counts(led.entries(), s1).ledger_runs == 6
 
 
-def _pairwise_rho(cols: list[pd.Series]) -> float:
-    rs = []
+def _pairwise_rho(cols: list[pd.Series], min_common: int = COMMON_DATES_MIN["session"]) -> float:
+    """The oracle: over every pair of the trials in a qualifying pair, the share times the correlation of a
+    qualifying pair, 0 otherwise."""
+    pairs, measured = {}, set()
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):
             both = pd.concat([cols[i], cols[j]], axis=1).dropna()
-            if len(both) >= COMMON_DATES_MIN["session"]:
-                rs.append(float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]))
-    return min(1.0, max(0.0, float(np.mean(rs)))) if rs else 0.0
+            share = len(both) / np.sqrt(cols[i].notna().sum() * cols[j].notna().sum())
+            ok = len(both) >= min_common and both.iloc[:, 0].std() > 0 and both.iloc[:, 1].std() > 0
+            pairs[(i, j)] = share * float(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1]) if ok else 0.0
+            if ok:
+                measured |= {i, j}
+    rs = [v for (i, j), v in pairs.items() if i in measured and j in measured]
+    return min(1.0, max(0.0, float(np.mean(rs)))) if measured else 0.0
+
+
+def test_rho_is_the_correlation_of_the_sample_means():
+    """Two windows of one series sharing half their dates: the pair correlates at 1 on the common dates, but their
+    means correlate at the overlap share n_common / sqrt(n_i n_j) = 0.5."""
+    x = np.random.default_rng(90).normal(size=900)
+    f = np.full((900, 2), np.nan)
+    f[:600, 0] = x[:600]
+    f[300:900, 1] = x[300:900]
+    got = rho_bar_matrix(pd.DataFrame(f))
+    assert got.pairs_used == 1 and got.rho_bar == pytest.approx(0.5, abs=1e-12)
+
+
+def test_period_picking_does_not_collapse_n_eff():
+    """Eight 750-session windows of one driftless series, each shifted by 250: N_eff stays well above 1."""
+    x = np.random.default_rng(91).normal(0.0, 0.01, 2500)
+    led = SearchLedger()
+    rid = None
+    for k in range(8):
+        a = 250 * k
+        rid = record(led, sheet(seed=k), x[a : a + 750], dates=BIG_DATES[a : a + 750])
+    t = effective_trials(led.entries(), sheet(seed=7), current_run_id=rid, path=led.path)
+    # 7 pairs share 500 of 750 dates (2/3); 6 share 250, too few to measure, and 15 share none: both enter at 0
+    assert t.rho_bar == pytest.approx(7 * (2 / 3) / 28, abs=1e-9)
+    assert t.n_eff == pytest.approx(1 / 6 + 5 / 6 * 8, abs=1e-9) and t.n_eff <= t.n
 
 
 def test_rho_matrix_equals_pairwise_oracle():
@@ -765,7 +799,9 @@ def test_rho_matrix_5000_variants_is_fast():
     t0 = time.perf_counter()
     rho, pairs, _, _ = rho_bar_matrix(pd.DataFrame(x))
     elapsed = time.perf_counter() - t0
-    assert pairs == 5000 * 4999 // 2 and rho == pytest.approx(0.5, abs=0.03)
+    assert pairs == 5000 * 4999 // 2 and rho == pytest.approx(
+        0.45, abs=0.03
+    )  # 0.5 times the overlap share 0.9
     assert elapsed < 60, elapsed
     sub = pd.DataFrame(x[:, :30])
     oracle = _pairwise_rho([sub[c].dropna() for c in sub.columns])
@@ -1167,15 +1203,11 @@ def test_rho_matrix_random_partial_overlaps_match_the_oracle():
             x[rng.random(n) < 0.1, j] = np.nan
         df = pd.DataFrame(x)
         cols = [df[c].dropna() for c in df.columns]
-        rs = []
-        for i in range(k):
-            for j in range(i + 1, k):
-                both = pd.concat([cols[i], cols[j]], axis=1).dropna()
-                if len(both) >= COMMON_DATES_MIN["session"]:
-                    rs.append(np.corrcoef(both.iloc[:, 0], both.iloc[:, 1])[0, 1])
+        used = sum(len(pd.concat([cols[i], cols[j]], axis=1).dropna()) >= COMMON_DATES_MIN["session"]
+                   for i in range(k) for j in range(i + 1, k))  # fmt: skip
         got = rho_bar_matrix(df)
-        assert got.pairs_used == len(rs)
-        want = min(1.0, max(0.0, float(np.mean(rs)))) if rs else 0.0
+        assert got.pairs_used == used
+        want = _pairwise_rho(cols)
         worst = max(worst, abs(got.rho_bar - want))
     assert worst < 1e-9
 
@@ -1623,3 +1655,311 @@ def test_merge_is_disclosed_and_in_the_plain_box():
     d = next(x for x in r.evaluation.disclosures if x.code == "identical_series_merged")
     assert d.count == 1 and "1 variant" in d.message
     assert "1 identical series merged" in r.result.plain.n_variants
+
+
+# --- runs recorded after a result (since_run) --------------------------------------------------------------
+
+
+def _noise(seed: int, n: int = 600) -> np.ndarray:
+    return np.random.default_rng([seed, 31]).normal(0.0, 0.01, n)
+
+
+def _since(led: SearchLedger, rid: str, **kw):
+    entries = led.entries()
+    c = next(e for e in entries if e.kind == "complete" and e.run_id == rid)
+    kw = {"p_one_sided": 0.003, "leg": "registered", "net_leg_p": None, **kw}
+    return since_run(entries, run_id=rid, prefix_hash=kw.pop("prefix_hash", c.hash), path=led.path, **kw)
+
+
+def test_since_counts_the_family_and_the_ledger():
+    led = SearchLedger()
+    first = record(led, sheet(seed=0, family="f"), _noise(0))
+    for k in range(1, 4):
+        record(led, sheet(seed=k, family="f"), _noise(k))
+    for k in range(2):
+        record(led, sheet(seed=10 + k, family="g"), _noise(10 + k))
+    s = _since(led, first)
+    assert s.status == "runs_after" and s.counts == "n_eff"
+    assert (s.runs_after, s.variants_after, s.ledger_runs_after, s.ledger_variants_after) == (3, 3, 5, 5)
+    assert s.n_eff_then == 1.0 and 3.5 < s.n_eff_now <= 4.0  # independent noise: about four trials
+    assert s.corrected_p_then == sidak(0.003, 1.0) and s.corrected_p_now == sidak(0.003, s.n_eff_now)
+    assert s.corrected_p_now > s.corrected_p_then
+    assert s.ledger_wide_n_eff_now > s.n_eff_now and s.ledger_wide_corrected_p_now >= s.corrected_p_now
+    assert s.renamed is None
+
+
+def test_since_on_the_last_run_is_current():
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="f"), _noise(0))
+    last = record(led, sheet(seed=1, family="f"), _noise(1))
+    s = _since(led, last)
+    assert (s.status, s.runs_after, s.ledger_runs_after) == ("current", 0, 0)
+    assert s.n_eff_now == s.n_eff_then and s.corrected_p_now == s.corrected_p_then
+
+
+def test_since_a_rerun_adds_a_run_not_a_variant():
+    led = SearchLedger()
+    first = record(led, sheet(seed=0, family="f"), _noise(0))
+    other = record(led, sheet(seed=1, family="f"), _noise(1))
+    record(led, sheet(seed=0, family="f"), _noise(0))  # the first variant run again
+    s = _since(led, other)
+    assert (s.status, s.runs_after, s.variants_after) == ("runs_after", 1, 0)
+    assert s.n_eff_now == s.n_eff_then
+    assert _since(led, first).variants_after == 1
+
+
+def test_own_completion_represents_the_run():
+    """Two completions of one variant with different series: read later, each run is its variant's trial."""
+    led = SearchLedger()
+    base = _noise(1)
+    record(led, sheet(seed=5, family="f"), base + 0.002 * _noise(7))  # close to the first series
+    first = record(led, sheet(seed=0, family="f"), base)
+    second = record(led, sheet(seed=0, family="f"), _noise(2))
+    s = _since(led, first)
+    entries = led.entries()
+    own = effective_trials(entries, sheet(seed=0, family="f"), current_run_id=first, through="ledger").n_eff
+    latest = effective_trials(
+        entries, sheet(seed=0, family="f"), current_run_id=second, through="ledger"
+    ).n_eff
+    assert s.n_eff_now == own != latest and own < 1.2 < latest
+    assert effective_trials(entries, sheet(seed=0, family="f"), current_run_id=first).n_eff == own  # prefix
+
+
+def test_effective_trials_through_refuses_another_word():
+    led = SearchLedger()
+    rid = record(led, sheet(), _noise(0))
+    with pytest.raises(QuantLabError, match="bad_option"):
+        effective_trials(led.entries(), sheet(), current_run_id=rid, through="all")
+
+
+@pytest.mark.parametrize("leg", ["net_leg", "full_n"])
+def test_since_on_variants_for_the_net_leg_and_a_long_biased_plain_leg(leg):
+    led = SearchLedger()
+    first = record(led, sheet(seed=0, family="f"), _noise(0))
+    for k in range(1, 4):
+        record(led, sheet(seed=k, family="f"), _noise(0) + 0.001 * _noise(k))  # correlated: N_eff below 4
+    s = _since(led, first, leg=leg, net_leg_p=0.01 if leg == "net_leg" else None, p_one_sided=0.02)
+    p = 0.01 if leg == "net_leg" else 0.02
+    assert s.counts == "variants" and (s.n_eff_then, s.n_eff_now) == (1.0, 4.0)
+    assert s.corrected_p_now == sidak(p, 4) and s.corrected_p_then == sidak(p, 1)
+    assert _since(led, first).n_eff_now < 2.0  # the registered leg: N_eff
+
+
+def test_since_statuses():
+    led = SearchLedger()
+    rid = record(led, sheet(seed=0, family="f"), _noise(0))
+    record(led, sheet(seed=1, family="f"), _noise(1))
+    entries = led.entries()
+    first_at = entries[0].at
+    assert _since(led, rid, prefix_hash="0" * 64).status == "ledger_changed"
+    assert since_run(entries, run_id=None, prefix_hash=None, p_one_sided=0.1).status == "not_recorded"
+    gone = since_run(entries, run_id="nope", prefix_hash="0" * 64, p_one_sided=0.1, path=led.path)
+    assert gone.status == "run_not_in_ledger" and gone.corrected_p_now is None
+    same = since_run(entries, run_id="nope", prefix_hash="0" * 64, p_one_sided=0.1, path=led.path,
+                     first_entry_at=first_at)  # fmt: skip
+    assert same.status == "ledger_changed"  # the ledger the run was recorded in lost its entries
+    started = since_run(
+        entries[:-1], run_id=entries[-1].run_id, prefix_hash=None, p_one_sided=0.1, path=led.path
+    )
+    assert started.status == "ledger_changed"  # its start without its completion
+    broken = [entries[0], entries[2], entries[1], *entries[3:]]
+    assert (
+        since_run(broken, run_id=rid, prefix_hash=None, p_one_sided=0.1, path=led.path).status
+        == "ledger_changed"
+    )
+    assert (
+        since_run([], run_id=rid, prefix_hash=None, p_one_sided=0.1, path=led.path).status
+        == "run_not_in_ledger"
+    )
+    with pytest.raises(QuantLabError, match="bad_option"):
+        _since(led, rid, leg="other")
+
+
+def test_since_finds_the_variant_in_another_family():
+    led = SearchLedger()
+    rid = record(led, sheet(seed=0, family="f"), _noise(0))
+    record(led, sheet(seed=9, family="g"), _noise(9))
+    assert _since(led, rid).renamed is None  # a new variant in a new family is not a rename
+    record(led, sheet(seed=0, family="g"), _noise(0))  # the same variant hash under family g
+    assert _since(led, rid).renamed == {"family": "g", "variants": 2, "by": "variant"}
+
+
+def test_a_direction_or_threshold_picked_after_the_data_is_another_trial():
+    """One series put to greater, less, two-sided and a threshold: four tests of one series are four trials, outside
+    the correlation measure (the series correlate at 1)."""
+    v = np.random.default_rng(92).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    rid = None
+    for h in ({"quantity": "excess_return", "direction": "greater"},
+              {"quantity": "excess_return", "direction": "less"},
+              {"quantity": "excess_return", "direction": "two_sided"},
+              {"quantity": "excess_return", "direction": "greater", "threshold": 0.001}):  # fmt: skip
+        rid = record(led, sheet(hypothesis=h), v)
+    last = sheet(hypothesis={"quantity": "excess_return", "direction": "greater", "threshold": 0.001})
+    t = effective_trials(led.entries(), last, current_run_id=rid, path=led.path)
+    assert (t.n, t.test_variants, t.seed_variants) == (4, 3, 0)
+    assert t.n_eff == pytest.approx(4.0) and t.n_eff <= t.n  # one column for the series, three tests added
+
+
+def test_seeds_on_one_series_stay_one_trial_and_are_counted():
+    v = np.random.default_rng(93).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    rid = None
+    for k in range(6):
+        rid = record(led, sheet(seed=k), v)
+    t = effective_trials(led.entries(), sheet(seed=5), current_run_id=rid, path=led.path)
+    assert (t.n, t.seed_variants, t.test_variants) == (6, 5, 0) and t.n_eff == pytest.approx(1.0)
+
+
+def test_seedless_hash_joins_seeds_only():
+    from quant_lab.backtest.search import seedless_hash
+
+    assert (
+        seedless_hash(sheet(seed=1))
+        == seedless_hash(sheet(seed=2))
+        != seedless_hash(sheet(seed=1, hypothesis={"quantity": "excess_return", "direction": "less"}))
+    )
+    led = SearchLedger()
+    record(led, sheet(seed=3), np.zeros(5))
+    start = led.entries()[0]
+    assert start.seedless_hash == seedless_hash(sheet(seed=3)) and start.variant_hash == variant_hash(
+        sheet(seed=3)
+    )
+
+
+def test_rename_and_seed_twin_detectors():
+    from quant_lab.backtest.search import seed_twin_in_other_family, variant_in_other_family
+
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="old"), np.zeros(5))
+    record(led, sheet(seed=4, family="old"), np.zeros(5))
+    record(led, sheet(seed=0, family="new"), np.zeros(5))
+    record(led, sheet(seed=8, family="*"), np.zeros(5))
+    entries = led.entries()
+    starts = [e for e in entries if e.kind == "start"]
+    assert variant_in_other_family(entries, starts[2]) == ("old", 2)
+    assert seed_twin_in_other_family(entries, starts[2]) == ("old", 2)  # seed 4 differs only by its seed
+    assert variant_in_other_family(entries, starts[3]) is None
+    assert seed_twin_in_other_family(entries, starts[3])[0] == "old"
+    old = starts[0].model_copy(update={"variant_hash": None, "seedless_hash": None, "rename_hash": None})
+    assert variant_in_other_family(entries, old) is None and seed_twin_in_other_family(entries, old) is None
+
+
+def test_ledger_route_and_home(monkeypatch, tmp_path):
+    from quant_lab.backtest.search import is_home_ledger, ledger_route
+
+    assert ledger_route(tmp_path) == "option" and ledger_route() == "environment"
+    monkeypatch.delenv("QUANT_LAB_LEDGER")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert ledger_route() == "home" and is_home_ledger() and not is_home_ledger(tmp_path / "x")
+    assert is_home_ledger(tmp_path / ".quant-lab" / "ledger")
+
+
+def test_staggered_near_twins_count_their_models_not_their_windows():
+    """Ten models, each with a near-twin on its own window of 260 sessions, staggered by 10: the twins correlate at
+    about 1; models share 250 dates, too few to measure, and enter at 0: N_eff stays near the ten models, not
+    below."""
+    rng = np.random.default_rng(94)
+    led = SearchLedger()
+    rid = None
+    for i in range(10):
+        a, base = 10 * i, rng.normal(0.0, 0.01, 260)
+        for k, v in enumerate((base, base + 0.0005 * rng.normal(size=260))):
+            rid = record(led, sheet(seed=2 * i + k), v, dates=BIG_DATES[a : a + 260])
+    t = effective_trials(led.entries(), sheet(seed=19), current_run_id=rid, path=led.path)
+    assert t.n_measured == 20 and t.pairs_used == 10
+    assert 10.0 <= t.n_eff <= 20.0
+
+
+@pytest.mark.parametrize(
+    "evaluation",
+    [
+        {"predictive_se": "ewc"},
+        {"net_leg": {"against": "cash"}},
+        {"net_leg": {"exposure_threshold": 1.0}},
+        {"on_bankrupt": "continue"},
+    ],
+)
+def test_another_evaluation_setting_on_one_series_is_another_trial(evaluation):
+    v = np.random.default_rng(95).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    record(led, sheet(seed=1), v)
+    other = sheet(seed=1, evaluation={"lookahead_check": "off", **evaluation})
+    rid = record(led, other, v)
+    t = effective_trials(led.entries(), other, current_run_id=rid, path=led.path)
+    assert (t.n, t.test_variants, t.seed_variants) == (2, 1, 0) and t.n_eff == pytest.approx(2.0)
+
+
+def test_n_eff_never_exceeds_the_trials():
+    """Two directions on one series and two independent series: four trials, at most four."""
+    rng = np.random.default_rng(96)
+    v = rng.normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    record(led, sheet(seed=1), v)
+    record(led, sheet(seed=1, hypothesis={"quantity": "excess_return", "direction": "two_sided"}), v)
+    record(led, sheet(seed=2), rng.normal(0.0, 0.01, 600))
+    rid = record(led, sheet(seed=3), rng.normal(0.0, 0.01, 600))
+    t = effective_trials(led.entries(), sheet(seed=3), current_run_id=rid, path=led.path)
+    assert t.test_variants == 1 and 3.5 < t.n_eff <= t.n == 4
+
+
+def test_identical_short_series_of_two_seeds_are_one_trial():
+    v = np.random.default_rng(97).normal(0.0, 0.01, 200)  # shorter than the common-dates minimum
+    led = SearchLedger()
+    record(led, sheet(seed=1), v)
+    rid = record(led, sheet(seed=2), v)
+    t = effective_trials(led.entries(), sheet(seed=2), current_run_id=rid, path=led.path)
+    assert (t.seed_variants, t.n_eff) == (1, 1.0)
+
+
+def _with_id(s, new_id):
+    return s.model_copy(update={"id": new_id})
+
+
+def test_an_id_only_change_on_one_series_adds_no_trial():
+    from quant_lab.backtest.search import rename_hash, seedless_hash
+
+    assert seedless_hash(sheet(seed=1)) == seedless_hash(_with_id(sheet(seed=1), "other-id"))
+    assert rename_hash(sheet(seed=1)) == rename_hash(_with_id(sheet(seed=1), "other-id"))
+    assert rename_hash(sheet(seed=1)) != rename_hash(sheet(seed=2))
+    v = np.random.default_rng(98).normal(0.0, 0.01, 600)
+    led = SearchLedger()
+    record(led, sheet(seed=1, family="f"), v)
+    other = _with_id(sheet(seed=1, family="f"), "other-id")
+    rid = record(led, other, v)
+    t = effective_trials(led.entries(), other, current_run_id=rid, path=led.path)
+    assert (t.n, t.test_variants, t.seed_variants) == (2, 0, 1) and t.n_eff == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("seed", [0, 5])
+def test_an_id_and_family_rename_is_detected(seed):
+    from quant_lab.backtest.search import seed_twin_in_other_family, variant_in_other_family
+
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="old"), np.zeros(5))
+    record(led, _with_id(sheet(seed=seed, family="new"), "new-id"), np.zeros(5))
+    entries = led.entries()
+    start = [e for e in entries if e.kind == "start"][-1]
+    if seed == 0:  # id and family renamed: the same variant otherwise
+        assert variant_in_other_family(entries, start) == ("old", 1)
+        assert seed_twin_in_other_family(entries, start) is None
+    else:  # id, family and seed: a seed twin
+        assert variant_in_other_family(entries, start) is None
+        assert seed_twin_in_other_family(entries, start) == ("old", 1)
+
+
+def test_a_rename_across_the_upgrade_is_detected_by_the_variant_hash():
+    """An entry written before ``rename_hash`` existed (none) and a new one of the same variant hash in another
+    family: a rename."""
+    from quant_lab.backtest.search import seed_twin_in_other_family, variant_in_other_family
+
+    led = SearchLedger()
+    record(led, sheet(seed=0, family="old"), np.zeros(5))
+    record(led, sheet(seed=0, family="new"), np.zeros(5))
+    entries = led.entries()
+    starts = [e for e in entries if e.kind == "start"]
+    old = starts[0].model_copy(update={"rename_hash": None, "seedless_hash": None})
+    mixed = [old if e is starts[0] else e for e in entries]
+    assert variant_in_other_family(mixed, starts[1]) == ("old", 1)
+    assert variant_in_other_family(mixed, old) == ("new", 1)
+    assert seed_twin_in_other_family(mixed, starts[1]) is None  # the same variant: not a seed twin

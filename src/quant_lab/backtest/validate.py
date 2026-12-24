@@ -72,15 +72,23 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.study.validate import MIN_CONFIRMATORY_NULL_DRAWS
 
 __all__ = [
+    "CASH_RATE_WARN_ABOVE",
     "COST_TIERS",
+    "DECIMAL_RATE_WARN_ABOVE",
     "FILLS_WAIT_WARN_SHARE",
     "OWN_CLOSE_UNSEEN_MIN",
     "PROPOSED_NULL_DRAWS",
     "QUESTIONS",
     "UNIVERSE_TURNOVER_MIN_YEARS",
+    "CashAccrual",
     "Option",
     "Question",
     "Validation",
+    "cash_accrual",
+    "cash_rate_series",
+    "cash_rate_warnings",
+    "mean_cash_rate_text",
+    "traded_classes",
     "validate_sheet",
 ]
 
@@ -105,6 +113,16 @@ COST_TIERS = (
 )
 """The cost tiers a ``costs`` answer offers [OURS]: ``(cost_bp, short_borrow_bp, what)``, the one-way trading cost
 in basis points of the traded value and the annual borrow fee of a short leg, each tier one patch of both."""
+
+DECIMAL_RATE_WARN_ABOVE = 1.0
+"""Under ``cash.rate.units: decimal``, a rate whose absolute value is above this on the series known at
+``period.as_of`` is warned (``decimal_rate_above_one``): 1.5 read as a decimal is 150 % a year, usually a percent
+series declared in the wrong units."""
+
+CASH_RATE_WARN_ABOVE = 0.15
+"""A cash rate above this, a year as a decimal (15 %), anywhere on the series known at ``period.as_of`` and read in
+the declared units, is warned (``cash_rate_high``) [OURS]: a rate that high is more often a units or series slip
+than a market."""
 
 FILLS_WAIT_WARN_SHARE = 0.1
 """[OURS] With a catalog, ``fills_wait_for_publication`` warns when at least this share of the closes the orders
@@ -159,13 +177,15 @@ def _problem_dict(p: SheetProblem) -> dict:
 @dataclass(frozen=True)
 class Validation:
     """What ``validate_sheet`` found. ``ok`` is true when there is no error; warnings and questions do not stop
-    a run. ``checked_catalog`` says whether the data checks ran."""
+    a run. ``checked_catalog`` says whether the data checks ran; ``checked`` states what they read, in plain
+    words: ``cash_rate``, the period's mean annual cash rate (always given: "not read" without the data)."""
 
     errors: tuple[SheetProblem, ...]
     warnings: tuple[SheetProblem, ...]
     questions: tuple[Question, ...]
     checked_catalog: bool
     confirmatory: bool = False
+    checked: Mapping[str, str] = dataclasses.field(default_factory=dict, hash=False)
 
     @property
     def ok(self) -> bool:
@@ -176,6 +196,7 @@ class Validation:
             "ok": self.ok,
             "confirmatory": self.confirmatory,
             "checked_catalog": self.checked_catalog,
+            "checked": dict(self.checked),
             "errors": [_problem_dict(p) for p in self.errors],
             "warnings": [_problem_dict(p) for p in self.warnings],
             "questions": [q.to_dict() for q in self.questions],
@@ -197,7 +218,8 @@ QUESTIONS: dict[str, dict[str, Any]] = {
             (
                 {"hypothesis": {"quantity": "excess_return", "direction": "greater", "threshold": 0.0}},
                 (
-                    "it must earn more than cash: the mean return over cash.rate, judged by the deflated Sharpe ratio "
+                    "it must earn more than cash: the mean return over cash.rate, tested by the EWC t, corrected by "
+                    "Šidák over the family's effective trials (the deflated Sharpe ratio is shown as an indication) "
                     "or, for a long-biased book, the net leg against its matched reference (needs cash.rate)"
                 ),
             ),
@@ -211,7 +233,8 @@ QUESTIONS: dict[str, dict[str, Any]] = {
                 },
                 (
                     "it must beat a benchmark after its market exposure: the Dimson alpha (benchmark excess return "
-                    "and one lag), judged by the deflated Sharpe ratio (needs cash.rate)"
+                    "and one lag), tested by its EWC t, corrected by Šidák over the family's effective trials (the "
+                    "deflated Sharpe ratio is shown as an indication; needs cash.rate)"
                 ),
             ),
             (
@@ -1101,6 +1124,123 @@ def _own_close_warnings(s: StrategySheet, data: _Data, printed: dict[str, set[st
     ]
 
 
+# --- the cash rate ------------------------------------------------------------------------------------------
+
+CASH_RATE_NOT_READ = "the period's mean cash rate: not read (the data was not checked)"
+CASH_RATE_NONE = "no cash rate declared: cash earns nothing"
+CASH_RATE_HAS_ERRORS = "the period's mean cash rate: not read (cash.rate has errors)"
+
+
+def cash_rate_series(s: StrategySheet, catalog) -> pd.Series:
+    """The sheet's cash rate rows known at ``period.as_of``, annual decimals (``units`` applied): the latest version
+    of each valid date, for ``cash.rate.entity``, or for every entity of the series when the sheet names none (the
+    run reads the first entity visible at each close), indexed by valid date. Empty when the sheet declares no rate
+    or the series holds no row for it."""
+    from quant_lab.pit.view import PointInTimeView
+
+    r = s.cash.rate
+    if r is None:
+        return pd.Series(dtype=float)
+    p = PointInTimeView(catalog, s.period.as_of).panel(r.source, r.series_id)
+    cols = [r.entity] if r.entity is not None else list(p.columns)
+    parts = [p[c].dropna().astype(float) for c in cols if c in p.columns]
+    v = pd.concat(parts) if parts else pd.Series(dtype=float)
+    return v / 100.0 if r.units == "percent" else v
+
+
+@dataclass(frozen=True)
+class CashAccrual:
+    """How the run accrues cash over the period: ``mean`` the annual rate (a decimal) averaged over the calendar
+    days accrued at a known rate (``None`` when none is), ``days`` those days, ``days_without`` the days accrued
+    with no known rate (cash earns nothing on them)."""
+
+    mean: float | None
+    days: int
+    days_without: int
+
+
+def cash_accrual(s: StrategySheet, catalog) -> CashAccrual:
+    """The run's own accrual: at each session close from ``period.start`` to ``period.end`` the rate known at that
+    close (the engine's reader: the series' latest value dated on or before the session, for ``cash.rate.entity``,
+    else the first entity visible then) earns over the calendar days since the previous close (none at the first
+    close), actual/365."""
+    from quant_lab.backtest.engine import _rate_reader
+    from quant_lab.pit.view import PointInTimeView
+
+    cal = TradingCalendar(s.schedule.calendar)
+    read = _rate_reader(s, PointInTimeView(catalog, s.period.as_of))
+    units = s.cash.rate.units if s.cash.rate is not None else "percent"
+    total = days = without = 0
+    prev = None
+    for session in cal.sessions_in_range(s.period.start, s.period.end):
+        n = (session - prev).days if prev is not None else 0
+        prev = session
+        if not n:
+            continue
+        r = read(cal.close_utc(session), session)
+        if r is None:  # the reader drops NaN values
+            without += n
+            continue
+        total += (r / 100.0 if units == "percent" else r) * n
+        days += n
+    return CashAccrual(total / days if days else None, days, without)
+
+
+def mean_cash_rate_text(s: StrategySheet, catalog) -> str:
+    """The period's mean annual cash rate in plain words (``cash_accrual``), with the days accrued without a known
+    rate counted apart."""
+    start, end = s.period.start, s.period.end
+    if s.cash.rate is None:
+        return CASH_RATE_NONE
+    a = cash_accrual(s, catalog)
+    if a.mean is None:
+        if not a.days_without:
+            return f"no cash accrues over the period ({start} to {end}): it holds one session or none"
+        return f"no cash rate known over the period ({start} to {end}): cash earns nothing"
+    text = f"cash earns {100.0 * a.mean:.2f} % a year on average over the period ({start} to {end}"
+    if not a.days_without:
+        return text + ")"
+    return (
+        text
+        + f"), over its {a.days} day(s) accrued at a known rate; on its other {a.days_without} day(s) no rate "
+        "is known and cash earns nothing"
+    )
+
+
+def cash_rate_warnings(s: StrategySheet, rates: pd.Series) -> list[SheetProblem]:
+    """``decimal_rate_above_one`` and ``cash_rate_high`` on the whole series known at ``period.as_of``."""
+    r = s.cash.rate
+    if r is None or rates.empty:
+        return []
+    out = []
+    if r.units == "decimal":
+        over = rates[rates.abs() > DECIMAL_RATE_WARN_ABOVE]
+        if len(over):
+            top = float(over.abs().max())
+            out.append(
+                _p(
+                    "cash.rate",
+                    "decimal_rate_above_one",
+                    f"cash.rate is read as a decimal and {len(over)} row(s) are above {fmt_number(DECIMAL_RATE_WARN_ABOVE)} "
+                    f"in absolute value (largest {fmt_number(top)}, {fmt_number(100.0 * top)} % a year)",
+                    "did you mean units: percent?",
+                )
+            )
+    high = rates[rates > CASH_RATE_WARN_ABOVE]
+    if len(high):
+        top = float(high.max())
+        out.append(
+            _p(
+                "cash.rate",
+                "cash_rate_high",
+                f"the cash rate, read in {r.units}, reaches {100.0 * top:.2f} % a year on {len(high)} row(s) "
+                f"(first {high.index[0]}), above {fmt_number(100.0 * CASH_RATE_WARN_ABOVE)} % a year",
+                "check cash.rate.units and the series",
+            )
+        )
+    return out
+
+
 def _delay_words(seconds: float) -> str:
     minutes = seconds / 60.0
     if minutes < 120:
@@ -1215,12 +1355,12 @@ def _fill_time_values(s: StrategySheet) -> dict[str, str]:
     }
 
 
-def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Question]:
+def _questions(s: StrategySheet, info, benchmark_q: Question | None, reach=None) -> list[Question]:
     out = []
     first_class = next(iter(s.instruments))
     if not _declared(s, "hypothesis"):
         out.append(_question("hypothesis", {"instrument": first_class}))
-    costs = _costs_question(s)
+    costs = _costs_question(s, reach)
     if costs is not None:
         out.append(costs)
     if not _declared(s, "cash", "rate"):
@@ -1250,27 +1390,79 @@ def _questions(s: StrategySheet, info, benchmark_q: Question | None) -> list[Que
     return out
 
 
-def _costs_question(s: StrategySheet) -> Question | None:
-    """Open while no class declares ``cost_bp``, or, for a book with a short leg, while ``cash.short_borrow_bp``
-    is undeclared; each option is one ``COST_TIERS`` row written to the undeclared fields only."""
-    cost_open = not any("cost_bp" in c.model_fields_set for c in s.instruments.values())
+def _universe_names(s: StrategySheet, data: _Data) -> set[str] | None:
+    """The names the universe can hold, from the data: a static list, or every entity of the members table with a
+    row above 0 dated on or before ``period.end``; ``None`` when the members table cannot be read."""
+    if s.universe.static is not None:
+        return set(s.universe.static.entities)
+    m = s.universe.members
+    if m is None or m.series_id not in (data.series_ids(m.source) or set()):
+        return None
+    df = data.frame(m.source, m.series_id)
+    df = df[(df["value"] > 0) & (df["valid_date"] <= s.period.end)]
+    return set(df["entity"].astype(str)) or None  # an empty members table tells nothing of reach
+
+
+def traded_classes(s: StrategySheet, reach=None) -> list[str]:
+    """The instrument classes a universe name can reach, in sheet order. A class is not traded when its
+    ``entities`` list is declared and disjoint from a static universe's list, or, with the data (``reach``:
+    the entities each class's main series prints known at ``period.as_of``, within its ``entities``, and the
+    universe's names), when none of its entities is a universe name. Without the data an unrestricted class
+    counts as traded, and so does a class whose series could not be read; when no class is reachable, every class
+    counts as traded."""
+    static = set(s.universe.static.entities) if s.universe.static is not None else None
+    printed, names = reach if reach is not None else (None, None)
+    out = []
+    for n, c in s.instruments.items():
+        if c.entities is not None and static is not None and not set(c.entities) & static:
+            continue
+        if printed is not None and names is not None and n in printed and not printed[n] & names:
+            continue
+        out.append(n)
+    # no class reachable is a universe that matches no class (its own refusal), not a book that trades nothing
+    return out or list(s.instruments)
+
+
+def _costs_question(s: StrategySheet, reach=None) -> Question | None:
+    """Open while a traded class (``traded_classes``) leaves ``cost_bp`` undeclared (an explicit 0 closes it), or,
+    for a book with a short leg, while ``cash.short_borrow_bp`` is undeclared; each option is one ``COST_TIERS``
+    row written to the undeclared fields of the open classes only."""
+    open_classes = [n for n in traded_classes(s, reach) if "cost_bp" not in s.instruments[n].model_fields_set]
+    none_declared = not any("cost_bp" in c.model_fields_set for c in s.instruments.values())
+    cost_open = bool(open_classes)
     borrow_open = has_short_leg(s.portfolio) and not _declared(s, "cash", "short_borrow_bp")
     if not (cost_open or borrow_open):
         return None
-    cost_paths = [f"instruments.{n}.cost_bp" for n in s.instruments] if cost_open else []
+    cost_paths = [f"instruments.{n}.cost_bp" for n in open_classes]
     asks = []
     if cost_open:
         asks.append(
-            f"what does a trade cost, one way, in basis points of the traded value ({', '.join(s.instruments)})"
+            f"what does a trade cost, one way, in basis points of the traded value ({', '.join(open_classes)})"
         )
     if borrow_open:
         asks.append("what does borrowing a short position cost, in basis points a year of its value")
     why = []
     if cost_open:
-        why.append(
-            "No class declares cost_bp, so trades are booked free: returns are gross of costs and turnover is "
-            "free, which flatters a strategy that trades often."
+        who = (
+            "No class declares cost_bp"
+            if none_declared
+            else f"Class {open_classes[0]} can be traded and declares no cost_bp"
+            if len(open_classes) == 1
+            else f"Classes {', '.join(open_classes)} can be traded and declare no cost_bp"
         )
+        why.append(
+            f"{who}, so trades are booked free: returns are gross of costs and turnover is free, which flatters a "
+            "strategy that trades often."
+        )
+        guessed = [n for n in open_classes if s.instruments[n].entities is None]
+        if reach is None and len(s.instruments) > 1 and guessed:
+            why.append(
+                f"Class {guessed[0]} lists no entities and the data was not read, so it counts as traded: declare "
+                "its entities (or validate with the data) when only a benchmark uses it."
+                if len(guessed) == 1
+                else f"Classes {', '.join(guessed)} list no entities and the data was not read, so they count as "
+                "traded: declare their entities (or validate with the data) when only a benchmark uses them."
+            )
     if borrow_open:
         why.append(
             "The book holds a short leg and cash.short_borrow_bp is not declared: shorts pay the default "
@@ -1291,7 +1483,11 @@ def _costs_question(s: StrategySheet) -> Question | None:
         tail = (": " + "; ".join(tail)) if tail else ""
         options.append(Option(value, f"{' and '.join(said)}: {what}{tail}"))
     default: dict[str, Any] = dict.fromkeys(cost_paths)
-    said = ["no trading cost booked: returns gross of costs (disclosed no_costs)"] if cost_open else []
+    said = []
+    if cost_open and none_declared:
+        said.append("no trading cost booked: returns gross of costs (disclosed no_costs)")
+    elif cost_open:
+        said.append(f"no trading cost booked on {', '.join(open_classes)}: its trades are gross of costs")
     if borrow_open:
         default["cash.short_borrow_bp"] = s.cash.short_borrow_bp
         said.append(f"shorts pay {fmt_number(s.cash.short_borrow_bp)} bp a year to borrow")
@@ -1606,7 +1802,7 @@ def validate_sheet(
         warnings.append(
             _p("sources", "catalog_not_checked", "the sheet has errors: the data was not checked")
         )
-        return _done(errors, warnings, [], False, confirmatory)
+        return _done(errors, warnings, [], False, confirmatory, {"cash_rate": CASH_RATE_NOT_READ})
 
     info = _model_info(sheet, errors)
     reads_text = None if info is None else any(i in RANDOM_TEXT_INPUTS for i in info.inputs)
@@ -1623,10 +1819,12 @@ def validate_sheet(
         warnings.append(
             _p("sources", "catalog_not_checked", "the calendar is unknown: the data was not checked")
         )
-        return _done(errors, warnings, [], False, confirmatory)
+        return _done(errors, warnings, [], False, confirmatory, {"cash_rate": _cash_rate_unread(sheet)})
 
     checked = False
     benchmark_q = None
+    reach = None
+    said = {"cash_rate": _cash_rate_unread(sheet)}
     unchecked: list[SheetProblem] = []
     if catalog is None and base_dir is not None:
         try:
@@ -1671,6 +1869,13 @@ def validate_sheet(
                     )
             warnings += _turnover_warnings(sheet, data, printed)
             warnings += _own_close_warnings(sheet, data, printed)
+            reach = (printed, _universe_names(sheet, data))
+            if sheet.cash.rate is not None and not any(p.path.startswith("cash.rate") for p in found):
+                warnings += cash_rate_warnings(sheet, cash_rate_series(sheet, catalog))
+                said["cash_rate"] = mean_cash_rate_text(sheet, catalog)
+            elif sheet.cash.rate is not None:
+                said["cash_rate"] = CASH_RATE_HAS_ERRORS
+
             if "orders_cannot_fill" not in {e.code for e in errors}:  # the refusal already names the fix
                 warnings += _fills_wait_warnings(sheet, data, printed)
             checked = True
@@ -1678,14 +1883,20 @@ def validate_sheet(
             unchecked.append(_p("sources", "catalog_not_checked", f"the data cannot be read: {_scrub(e)}"))
     # a confirmatory run needs its data checked: sources that cannot be built or read are an error there
     (errors if confirmatory else warnings).extend(unchecked)
-    return _done(errors, warnings, _questions(sheet, info, benchmark_q), checked, confirmatory)
+    questions = _questions(sheet, info, benchmark_q, reach if checked else None)
+    return _done(errors, warnings, questions, checked, confirmatory, said)
 
 
-def _done(errors, warnings, questions, checked, confirmatory) -> Validation:
+def _cash_rate_unread(s: StrategySheet) -> str:
+    return CASH_RATE_NONE if s.cash.rate is None else CASH_RATE_NOT_READ
+
+
+def _done(errors, warnings, questions, checked, confirmatory, said) -> Validation:
     return Validation(
         tuple(sorted(set(errors), key=_key)),
         tuple(sorted(set(warnings), key=_key)),
         tuple(questions),
         checked,
         confirmatory,
+        dict(said),
     )

@@ -705,7 +705,7 @@ def test_variant_fields_of_a_small_sheet():
 # The variant hashes of the explain fixtures (variant revision 2): a refactor of the variant hash cannot move them
 # silently.
 VARIANT_HASHES = {
-    "price": "f5017815444a670f583dbaef77688adff47a5ae4fed6a175a5504e443cd6abf8",
+    "price": "428f2b62b5c0f096dc754ce037e09b1c9b1d84e18d08a94cc7c138fb2ebe49f8",  # the ten-year example
     "text": "84ff7e0fbab251cc002ec1c70f40f790dd6a8920f4c6ac3a66b58c211138d53b",
     "alpha": "dcfce3f37da3f9f4b8ed1c3bc5f1269b972af4eb2275ea271f8c3673963fa4b8",
     "less": "65b9863a933b0fbfa0ee1efaa444eaac42c9c120bca59c3bfc1d313bcf82585f",

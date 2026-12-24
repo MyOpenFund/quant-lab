@@ -1,0 +1,95 @@
+schema: quant-lab/strategy/v1
+id: fixture-7beb545
+label: Momentum test
+question: Do past winners keep winning?
+family: fixture
+seed: 0
+period:
+  start: '2024-01-02'
+  end: '2024-03-28'
+  as_of: '2030-01-01T00:00:00Z'
+sources:
+  mkt:
+    kind: mem
+    name: mem
+instruments:
+  stock:
+    source: mkt
+    currency: USD
+    rebase_min_sessions: 20
+    rebase_tolerance: 1.0e-06
+    non_session_rows: refuse
+    kind: price
+    close: close
+    dividends: dividends
+    splits: splits
+    dividend_basis: post_split
+cash:
+  short_borrow_bp: 25.0
+  financing_spread_bp: 50.0
+  initial_equity: 1.0
+universe:
+  static:
+    entities:
+    - A
+    - B
+  min_size: 1
+  delisting:
+    stale_sessions: 5
+    delisting_return:
+      long: -0.3
+      short: 0.0
+schedule:
+  calendar: XNYS
+  weekly: tue
+  roll: next
+  time: '16:00'
+signal:
+  model:
+    name: constant
+    version: '1'
+    params: {}
+  inputs: []
+  refit: never
+portfolio:
+  score: {}
+  weighting: equal
+  vol_lookback: 63
+  gross: 1.0
+  long_only: true
+execution:
+  availability:
+    cutoff_local: '16:00'
+    lag_sessions: 0
+  fill: next_close
+  executor: default
+hypothesis:
+  quantity: excess_return
+  direction: greater
+  threshold: 0.0
+evaluation:
+  baselines: []
+  nulls:
+    kind: auto
+    random_text: auto
+    time_shift:
+      min_independent: 20
+      margin_sessions: 20
+      max_offsets: 500
+  predictive_se: ols
+  lookahead_check: 'off'
+  lookahead_cuts: 3
+  on_bankrupt: stop
+  ruin_level: 0.0
+  equal_weight:
+    exposure: target_mean
+    cash_below: 0.05
+    realised: equity_weighted
+    target_gap: 0.05
+  net_leg:
+    against: cash
+    exposure_threshold: 0.2
+    match: target_mean
+  search:
+    common_dates_session: 252
+    common_dates_decision: 60

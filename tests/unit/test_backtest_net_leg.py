@@ -13,6 +13,7 @@ from backtest_world import IndexBookWorld, index_book_world, levered_crash_world
 from quant_lab.backtest import parse_sheet
 from quant_lab.backtest.inference import registered_inference, statistic_series
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats import sidak, sidak_level
 
 ev = importlib.import_module("quant_lab.backtest.evaluate")
 CAL = TradingCalendar("XNYS")
@@ -222,7 +223,7 @@ def test_a_2x_index_book_is_judged_against_its_matched_book():
     assert nl.judged.t == 0.0 and nl.corrected_p == 1.0 and nl.match == "target_mean"
     d = e.decision
     assert d["analytic_leg"] == "net_leg" and d["analytic_p_corrected"] == 1.0 and d["correction"] == "sidak"
-    assert d["degraded_reasons"] == []
+    assert d["degraded_reasons"] == ["not_recorded"]  # the world's runs are recorded in no ledger
     c = {x.code for x in e.disclosures}
     assert {"net_leg_exposure_matched", "net_leg_sidak_full_n", "net_leg_identical_to_baseline"} <= c
     assert e.to_dict()["net_leg"]["against"] == "equal_weight"
@@ -262,6 +263,30 @@ def test_market_neutral_stays_against_cash():
     nl = e.net_leg
     assert nl.against == "cash" and nl.judged is None and abs(nl.gap) <= 0.2
     assert e.decision["analytic_leg"] == "registered"
+    assert "net_leg_sidak_full_n" not in codes(e.disclosures)  # within the threshold: N_eff
+    assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, e.search.n_eff)
+
+
+def test_long_biased_cash_leg_uses_full_n():
+    """Three recorded variants of a long-biased book whose plain leg stands (net_leg against cash): the registered
+    p is corrected by Sidak over the family's three variants, not N_eff."""
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    from quant_lab.backtest import evaluate
+
+    cash = {"net_leg": {"against": "cash"}}
+    for seed in (1, 2):
+        w.real(w.sheet(seed=seed, evaluation=cash), ledger=None)
+    s = w.sheet(seed=3, evaluation=cash)
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    assert e.search.trials.n == 3 and e.search.n_eff < 3 and e.net_leg.judged is None
+    p = e.registered.p_one_sided
+    assert e.decision["analytic_p_corrected"] == sidak(p, 3) == e.search.corrected_p
+    assert e.search.by_quantity["excess_return"]["corrected_p"] == sidak(p, 3)
+    assert e.decision["analytic_leg"] == "registered" and e.decision["correction"] == "sidak"
+    msg = {x.code: x for x in e.disclosures}["net_leg_sidak_full_n"]
+    assert "3 variants" in msg.message and msg.count == 3
+    assert e.mde["excess_return"]["level"] == pytest.approx(sidak_level(0.05, 3))
 
 
 def test_active_return_on_a_2x_book_uses_the_scaled_benchmark():
@@ -331,7 +356,7 @@ def test_the_result_shows_the_net_leg_not_the_plain_dsr():
     s = w.sheet()
     real = w.real(s)
     e = real.evaluation
-    assert e.search.correction == "dsr" and e.net_leg.judged is not None
+    assert e.search.correction == "sidak" and e.net_leg.judged is not None
     assert e.decision["dsr"] is None and e.decision["correction"] == "sidak"
     assert e.search.to_dict()["corrected_p_leg"] == "registered"
     r = real.result
@@ -596,3 +621,31 @@ def test_a_short_only_book_declares_the_net_it_builds():
     assert e.exposure["declared"] == -0.5
     assert next(b for b in e.baselines if b.name == "equal_weight").exposure == -0.5
     assert net_leg_judges(w.sheet(portfolio=pf))
+
+
+def test_a_raised_threshold_keeps_the_full_n_correction_and_is_disclosed():
+    """A 1x long-only book with exposure_threshold 1: the plain leg stands, but it is still corrected over the
+    family's variants (the default threshold's rule) and the raised threshold is disclosed."""
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    from quant_lab.backtest import evaluate
+
+    raised = {"net_leg": {"exposure_threshold": 1.0}}
+    for seed in (1, 2):
+        w.real(w.sheet(seed=seed, evaluation=raised), ledger=None)
+    s = w.sheet(seed=3, evaluation=raised)
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    assert e.net_leg.judged is None and e.search.n_eff < 3
+    assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, 3)
+    c = {x.code: x for x in e.disclosures}
+    assert "net_leg_sidak_full_n" in c and "1" in c["net_leg_threshold_raised"].message
+    full = c["net_leg_sidak_full_n"].message
+    assert "more than 0.2 from the reference" in full and "the sheet's threshold is 1" in full
+
+
+def test_the_threshold_is_capped():
+    from quant_lab.backtest import SheetError
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.0, n_names=2)
+    with pytest.raises(SheetError):
+        w.sheet(evaluation={"net_leg": {"exposure_threshold": 5.0}})

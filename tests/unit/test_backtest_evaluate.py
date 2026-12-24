@@ -1,4 +1,4 @@
-"""The evaluation of a run: baselines on the prepared run, the search (DSR or Sidak on the ledger prefix), the
+"""The evaluation of a run: baselines on the prepared run, the search (Sidak on the ledger prefix, the DSR beside it), the
 null legs, the minimum detectable effect, the decision components, and the result blocks they feed."""
 
 from __future__ import annotations
@@ -265,13 +265,61 @@ def test_correction_choice(world, cat):
         sh = _sheet(world, hypothesis=h)
         return evaluate(sh, cat, run_backtest(sh, cat)).search.correction
 
-    assert corr(EXCESS) == "dsr"
+    assert corr(EXCESS) == "sidak"
     assert corr({"quantity": "excess_return", "direction": "less"}) == "sidak"
     assert corr({"quantity": "excess_return", "direction": "greater", "threshold": 0.001}) == "sidak"
-    assert corr({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"}) == "dsr"
+    assert corr({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"}) == "sidak"
     assert corr({"quantity": "active_return", "benchmark": BENCH, "direction": "greater"}) == "sidak"
     assert corr({"quantity": "signal_link", "direction": "greater"}) == "sidak"
     assert corr(None) == "none"
+
+
+def test_dsr_indicated_hypotheses(world):
+    def ind(h):
+        return evaluate_mod.dsr_indicated(_sheet(world, hypothesis=h))
+
+    assert ind(EXCESS) and ind({"quantity": "alpha", "benchmark": BENCH, "direction": "greater"})
+    assert not ind({"quantity": "excess_return", "direction": "less"})
+    assert not ind({"quantity": "excess_return", "direction": "greater", "threshold": 0.001})
+    assert not ind({"quantity": "active_return", "benchmark": BENCH, "direction": "greater"})
+    assert not ind(None)
+
+
+def test_excess_return_greater_zero_takes_sidak(s, cat, real):
+    e = real.evaluation
+    assert e.decision["correction"] == e.search.correction == "sidak"
+    assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, e.search.n_eff)
+    assert math.isfinite(e.decision["dsr"]) and e.search.dsr is not None
+    assert e.decision["dsr"] == e.search.dsr.dsr  # the DSR beside it, an indication
+    assert e.search.by_quantity["excess_return"]["correction"] == "sidak"
+
+
+SEED_AR = 5  # an AR(1) 0.3 series without drift whose PSR passes and whose EWC p does not
+
+
+def _ar1(rho: float, n: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    z = rng.normal(0.0, 0.01, n + 100)
+    e = np.empty_like(z)
+    e[0] = z[0]
+    for i in range(1, z.size):
+        e[i] = rho * e[i - 1] + z[i]
+    return e[100:]
+
+
+def test_autocorrelated_series_psr_passes_sidak_does_not(world):
+    from quant_lab.backtest.inference import StatisticSeries, registered_inference
+
+    v = _ar1(0.3, 1250, SEED_AR)
+    sh = _sheet(world)
+    dates = tuple(pd.Timestamp("2020-01-01", tz="UTC") + pd.Timedelta(days=i) for i in range(v.size))
+    reg = registered_inference(sh, None, StatisticSeries("excess_return", "session", dates, v))
+    correction, corrected_p, dsr = evaluate_mod._route(sh, reg, v, None)
+    assert correction == "sidak" and dsr.label == "psr"
+    assert (
+        1 - dsr.dsr < 0.05 and corrected_p > 0.05
+    )  # the PSR assumes independent returns; the EWC t does not
+    assert corrected_p == reg.p_one_sided
 
 
 def test_dsr_uses_ledger_trials(world, cat):
@@ -284,7 +332,7 @@ def test_dsr_uses_ledger_trials(world, cat):
     assert e.search.trials.n == 3 and e.search.trials.n_comparable == 3
     assert 1.0 < e.search.trials.n_eff < 3.0 and e.search.trials.pairs_used == 3
     assert e.search.dsr.n_eff == e.search.trials.n_eff and e.search.dsr.label == "dsr"
-    assert e.search.corrected_p == pytest.approx(1.0 - e.search.dsr.dsr)
+    assert e.search.corrected_p == sidak(e.registered.p_one_sided, e.search.trials.n_eff)
     assert e.search.counts.ledger_variants == 3 and e.search.ledger_check.ok
 
 
@@ -297,9 +345,23 @@ def test_identical_variants_do_not_deflate(world, cat):  # two seeds of a model 
     run_backtest(_sheet(world, seed=11), cat)
     sh = _sheet(world)
     e = evaluate(sh, cat, run_backtest(sh, cat))
-    t = e.search.trials  # the same excess-return series: never merged, but rho_bar 1 gives N_eff 1
-    assert (t.n, t.merged_identical) == (2, 0) and t.rho_bar == pytest.approx(1.0)
+    t = e.search.trials  # the same excess-return series: never merged, one column of the correlation, N_eff 1
+    assert (t.n, t.merged_identical) == (2, 0) and t.n_eff == pytest.approx(1.0)
     assert e.search.dsr.label == "psr" and e.search.dsr.sr0 == 0.0
+    d = {x.code: x for x in e.disclosures}["seed_variants"]
+    assert (
+        d.count == 1
+        and "same settings under another seed or another sheet id" in d.message
+        and t.seed_variants == 1
+    )
+
+
+def test_a_direction_flip_on_one_series_is_disclosed_and_counted(world, cat):
+    run_backtest(_sheet(world, hypothesis={"quantity": "excess_return", "direction": "less"}), cat)
+    sh = _sheet(world)
+    e = evaluate(sh, cat, run_backtest(sh, cat))
+    assert e.search.trials.test_variants == 1 and e.search.trials.n_eff == pytest.approx(2.0)
+    assert {x.code: x for x in e.disclosures}["test_variants"].count == 1
 
 
 def test_sidak_corrected_p(world, cat):
@@ -318,6 +380,28 @@ def test_unrecorded_run_counts_as_one_trial(s, cat):
     e = evaluate(s, cat, real)
     assert e.search.counts is None and e.search.trials is None and e.search.ledger_check is None
     assert e.search.dsr.label == "psr" and "search_not_recorded" in {d.code for d in e.disclosures}
+
+
+def test_unrecorded_is_degraded(s, cat):
+    e = run_backtest(s, cat, options=RunOptions(ledger=False)).evaluation
+    assert "not_recorded" in e.decision["degraded_reasons"] and not e.decision["attainable"]
+    assert e.decision["degraded_reasons"][-1] == evaluate_mod.NOT_RECORDED_REASON == "not_recorded"
+    assert "not_recorded" not in e.decision["not_enough_data"] and e.degraded
+
+
+def test_unrecorded_with_nulls_is_never_attainable(world, cat):
+    sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
+    e = run_backtest(sh, cat, options=RunOptions(ledger=False)).evaluation
+    assert e.nulls.main.status == "done" and e.decision["not_enough_data"] == []
+    assert e.decision["degraded_reasons"] == ["not_recorded"] and not e.decision["attainable"]
+    assert (
+        "a run not recorded in a search ledger"
+        in run_backtest(sh, cat, options=RunOptions(ledger=False)).result.plain.confidence
+    )
+
+
+def test_recorded_runs_unchanged(real):
+    assert "not_recorded" not in real.evaluation.decision["degraded_reasons"]
 
 
 def test_lazy_evaluation_is_bound_to_its_ledger_prefix(world, cat):
@@ -343,19 +427,32 @@ def test_mde_matches_stats(world, cat):
     two = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "two_sided"})
     e2 = evaluate(two, cat, run_backtest(two, cat))
     r2 = e2.registered
+    assert e2.search.trials.test_variants == 1  # the same series put to less, then two-sided: two trials
     assert e2.mde["excess_return"]["value"] == pytest.approx(
-        mde_t(r2.se, r2.nu, sidak_level(0.05, 1.0), sided="two")
+        mde_t(r2.se, r2.nu, sidak_level(0.05, 2.0), sided="two")
     )
 
 
 def test_mde_in_sharpe_units_for_dsr(s, cat, real):
     e = evaluate(s, cat, real)
-    m = e.mde["excess_return"]
+    m = e.mde["excess_return"]["dsr_form"]
     v = np.asarray(real.statistic.values, dtype=float)
     sm = sharpe_moments(v)
     sr = mde_sharpe(sm, e.search.dsr.sr0)
     assert m["method"] == "dsr" and m["sharpe"] == pytest.approx(sr)
     assert m["value"] == pytest.approx(sr * v.std(ddof=1))
+
+
+def test_mde_is_t_form_with_dsr_form_beside(world, cat, real):
+    e = real.evaluation
+    m = e.mde["excess_return"]
+    assert m["method"] == "t" and "sharpe" not in m and "sharpe_annualised" not in m
+    assert set(m["dsr_form"]) >= {"sharpe", "value", "sharpe_annualised", "level", "power", "reason"}
+    r = e.registered
+    assert m["value"] == pytest.approx(mde_t(r.se, r.nu, sidak_level(0.05, e.search.n_eff)))
+    assert m["level"] == pytest.approx(sidak_level(0.05, e.search.n_eff))
+    less = _sheet(world, hypothesis={"quantity": "excess_return", "direction": "less"})
+    assert "dsr_form" not in evaluate(less, cat, run_backtest(less, cat)).mde["excess_return"]
 
 
 def test_exploratory_without_hypothesis_reports_every_quantity(world, cat):
@@ -521,13 +618,17 @@ def test_result_blocks_and_plain_box(s, cat, real):
     assert r.plain.answer == "indication, not a test" and " tried" in r.plain.n_variants
     assert r.decision["verdict"] is None and r.hypothesis == {"quantity": "excess_return", "direction": "greater",
                                                               "threshold": 0.0, "benchmark": None}  # fmt: skip
-    assert r.registered["quantity"] == "excess_return" and r.search["correction"] == "dsr"
+    assert r.registered["quantity"] == "excess_return" and r.search["correction"] == "sidak"
     assert r.search["ledger_check"]["ok"] and r.search["first_entry_at"] is not None
     assert r.nulls == {"main": None, "random_text": None} and r.baselines == []
     assert "could not have been detected" in r.plain.mde_text
     x = r.mde["excess_return"]["value"]
     assert f"{x:.4g}" in r.plain.mde_text
     assert "PSR" in r.plain.confidence and f"{r.search['dsr']['dsr']:.4g}" in r.plain.confidence
+    assert (
+        r.plain.confidence.startswith("Šidák-corrected analytic p")
+        and "an indication only" in r.plain.confidence
+    )
     assert "1 variant tried" in r.plain.n_variants and "1 variants" not in r.plain.n_variants
     assert not any("variants tried" in x for x in r.plain.what_it_does_not_show)
     assert any("null" in x for x in r.plain.what_it_does_not_show)
@@ -556,6 +657,8 @@ def _strip(d: dict, *paths: str) -> dict:
         for k in head:
             x = x[k]
         x.pop(last)
+    # the ledger's size is a count: the disclosure that states it moves with every run recorded
+    d["disclosures"] = [x for x in d.get("disclosures", []) if x["code"] != "ledger_not_default"]
     return d
 
 
@@ -563,8 +666,9 @@ def test_double_run_results_differ_only_in_identity_and_counts(world, cat):
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}, "baselines": ["equal_weight"]})
     a = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
     b = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
-    keys = ("run_id", "created_at", "search.counts", "search.trials", "plain.n_variants")
+    keys = ("run_id", "created_at", "ledger", "search.counts", "search.trials", "plain.n_variants")
     assert a["search"]["counts"]["ledger_runs"] + 1 == b["search"]["counts"]["ledger_runs"]
+    assert a["ledger"]["run_id"] != b["ledger"]["run_id"]  # each run's own ledger identity
     assert _strip(a, *keys) == _strip(b, *keys)
 
 
@@ -659,7 +763,7 @@ def test_explicit_checkpoint_mismatch_stays_hard(tmp_path, world, cat):
         run_null(b, cat, run_backtest(b, cat), kind="relabel", draws=21, checkpoint=ck)
 
 
-KEYS = ("run_id", "created_at", "search.counts", "search.trials", "plain.n_variants")
+KEYS = ("run_id", "created_at", "ledger", "search.counts", "search.trials", "plain.n_variants")
 
 
 def test_result_does_not_depend_on_workers(tmp_path, world, cat):
@@ -998,7 +1102,7 @@ def test_too_few_observations_whatever_the_reason():
 
 def test_dsr_mde_names_its_sharpe_se(s, cat, real):
     m = evaluate(s, cat, real).mde["excess_return"]
-    assert "se" not in m and m["se_sharpe"] > 0 and m["level"] == 0.05
+    assert m["se"] > 0 and m["dsr_form"]["se_sharpe"] > 0 and m["dsr_form"]["level"] == 0.05
 
 
 def test_gaps_name_refused_nulls_text_off_and_missing_baselines(world, cat, tcat):
@@ -1072,18 +1176,20 @@ def test_attainable_needs_a_finite_corrected_analytic_p():
     assert not d["attainable"] and d["analytic_p_corrected"] is None
     assert "analytic_leg_unavailable" in d["disclosures"] and d["not_enough_data"] == []
     assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls)["attainable"]
-    why = evaluate_mod._analytic_unavailable(_inference(reason="degenerate_lrv"), "sidak", None, None)
+    why = evaluate_mod._analytic_unavailable(_inference(reason="degenerate_lrv"), "sidak", None)
     assert why is not None and "degenerate_lrv" in why
 
 
-def test_attainable_needs_a_finite_dsr():
+def test_dsr_never_changes_attainable():
     from quant_lab.stats.sharpe import DSRResult
 
-    nulls = evaluate_mod.NullsBlock(_leg(), None)
-    dsr = DSRResult(math.nan, math.nan, math.nan, False, "dsr", 3.0, False, "degenerate_moments")
-    d = evaluate_mod._decision(_inference(), "dsr", math.nan, dsr, nulls)
-    assert not d["attainable"] and "analytic_leg_unavailable" in d["disclosures"]
-    assert "degenerate_moments" in evaluate_mod._analytic_unavailable(_inference(), "dsr", None, dsr)
+    nulls = evaluate_mod.NullsBlock(_leg(p=0.005), None)
+    for why in ("too_few_observations", "degenerate_moments"):
+        dsr = DSRResult(math.nan, math.nan, math.nan, False, "dsr", 3.0, False, why)
+        d = evaluate_mod._decision(_inference(n=300), "sidak", 0.01, dsr, nulls)
+        assert d["attainable"] and why not in d["not_enough_data"] and d["not_enough_data"] == []
+        assert "analytic_leg_unavailable" not in d["disclosures"] and d["dsr"] is None
+        assert evaluate_mod._analytic_unavailable(_inference(), "sidak", 0.01) is None
 
 
 def test_a_null_whose_p_floor_is_above_the_level_is_not_attainable():
@@ -1318,11 +1424,16 @@ def test_a_bankruptcy_alone_makes_the_rule_unattainable(mode):
     from quant_lab.backtest.ruin import Bankruptcy
 
     nulls = evaluate_mod.NullsBlock(_leg(), None)
-    clean = SimpleNamespace(bankruptcy=None, ruin=None)
+    clean = SimpleNamespace(bankruptcy=None, ruin=None, ledger={"recorded": True})
     assert evaluate_mod._decision(_inference(), "sidak", 0.001, None, nulls, clean)["attainable"]
     bk = Bankruptcy(30, date(2024, 2, 14), mode, -0.2, -0.3)
     d = evaluate_mod._decision(
-        _inference(), "sidak", 0.001, None, nulls, SimpleNamespace(bankruptcy=bk, ruin=None)
+        _inference(),
+        "sidak",
+        0.001,
+        None,
+        nulls,
+        SimpleNamespace(bankruptcy=bk, ruin=None, ledger={"recorded": True}),
     )
     assert not d["attainable"] and d["degraded_reasons"] == ["bankrupt"] and d["not_enough_data"] == []
     assert d["bankrupt"]["mode"] == mode
@@ -1557,8 +1668,10 @@ def test_plain_texts_cover_every_kind():
 
 def test_mde_annualised(s, cat, real):
     m = evaluate(s, cat, real).mde["excess_return"]
-    assert m["method"] == "dsr" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
-    assert m["sharpe_annualised"] == pytest.approx(m["sharpe"] * math.sqrt(252), rel=1e-12)
+    assert m["method"] == "t" and m["annualised"] == pytest.approx(m["value"] * 252, rel=1e-12)
+    f = m["dsr_form"]
+    assert f["sharpe_annualised"] == pytest.approx(f["sharpe"] * math.sqrt(252), rel=1e-12)
+    assert f["annualised"] == pytest.approx(f["value"] * 252, rel=1e-12)
 
 
 def test_mde_annualised_on_the_t_form_and_not_for_a_rank_ic(world, cat):
@@ -1575,3 +1688,121 @@ def test_a_missing_observed_t_from_a_series_hole_keeps_its_reason():
     r = _inference(reason="series_hole", t=math.nan)
     d = evaluate_mod._decision(r, "sidak", None, None, evaluate_mod.NullsBlock(leg, None))
     assert d["not_enough_data"] == ["series_hole"] and not d["attainable"]
+
+
+def test_old_result_with_dsr_correction_loads():
+    from pathlib import Path
+
+    from quant_lab.backtest import load_strategy_result
+
+    f = Path(__file__).resolve().parents[1] / "fixtures" / "run_7beb545" / "result.json"
+    r = load_strategy_result(f)
+    assert r.decision["correction"] == "dsr" and r.search["correction"] == "dsr"
+    assert r.mde["excess_return"]["method"] == "dsr" and "dsr_form" not in r.mde["excess_return"]
+
+
+def test_sidak_passing_where_the_dsr_does_not_is_disclosed():
+    from quant_lab.stats.sharpe import DSRResult
+
+    def dsr(x):
+        return DSRResult(x, 0.0, 0.01, False, "psr", 1.0, False, None)
+
+    d = evaluate_mod._route_disagreement(0.01, dsr(0.90))
+    assert d.code == "sidak_passes_dsr_does_not" and "0.1" in d.message and "Šidák" in d.message
+    assert "hurdle" not in d.message  # one trial: no search to raise it
+    many = evaluate_mod._route_disagreement(0.01, DSRResult(0.90, 0.1, 0.01, False, "dsr", 3.0, False, None))
+    assert "variance of the trials' Sharpe ratios" in many.message
+    assert evaluate_mod._route_disagreement(0.01, dsr(0.97)) is None  # both pass
+    assert evaluate_mod._route_disagreement(0.20, dsr(0.90)) is None  # neither: nothing to flag
+    assert evaluate_mod._route_disagreement(0.01, None) is None
+    assert evaluate_mod._route_disagreement(0.01, dsr(math.nan)) is None
+
+
+# --- the ledger, the family and renamed variants ---------------------------------------------------------------
+
+
+def _ratio_game(tmp_path, ledger_variants: int, family_variants: int, *, renamed_seed=None):
+    """A real run in family ``game`` after ``family_variants - 1`` noise variants of its family and the rest of
+    ``ledger_variants`` in other families; with ``renamed_seed``, a variant of that seed recorded in family ``old``
+    first (the same variant hash)."""
+    from ledger_game import game_sheet, game_world, noise, record_noise
+
+    w = game_world()
+    led = tmp_path / "ledger"
+    book = SearchLedger(led)
+    if renamed_seed is not None:
+        record_noise(book, game_sheet(w, renamed_seed, family="old"), noise(7))
+    for k in range(family_variants - 1):
+        record_noise(book, game_sheet(w, 100 + k), noise(k))
+    others = ledger_variants - family_variants - (renamed_seed is not None)
+    for k in range(others):
+        other = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 30 + k, "skip": 0}}}
+        record_noise(book, game_sheet(w, 0, family=f"other{k % 3}", signal=other), noise(300 + k))
+    s = game_sheet(w, 0)
+    return run_backtest(s, w.catalog(), options=RunOptions(ledger=led)).evaluation
+
+
+def _codes(e):
+    return {d.code: d for d in e.disclosures}
+
+
+@pytest.mark.parametrize(
+    ("ledger", "family", "fires"), [(5, 1, True), (4, 1, False), (16, 4, False), (100, 20, True)]
+)
+def test_family_small_ledger_large_at_the_ratio(tmp_path, ledger, family, fires):
+    e = _ratio_game(tmp_path, ledger, family)
+    assert (e.search.counts.ledger_variants, e.search.counts.family_variants) == (ledger, family)
+    assert ("family_small_ledger_large" in _codes(e)) is fires
+    assert (e.search.ledger_wide is not None) is fires
+    if fires:
+        lw = e.search.ledger_wide
+        assert lw["corrected_p"] == sidak(e.registered.p_one_sided, lw["n_eff"])
+        assert lw["n_eff"] > e.search.n_eff and lw["corrected_p"] >= e.decision["analytic_p_corrected"]
+        assert e.to_dict()["search"]["ledger_wide"] == lw
+
+
+def test_a_renamed_variant_is_disclosed_with_the_whole_ledger(tmp_path):
+    e = _ratio_game(tmp_path, 6, 1, renamed_seed=0)  # the run's own variant first recorded in family "old"
+    c = _codes(e)
+    assert "family_small_ledger_large" in c and "old" in c["variant_in_other_family"].message
+    assert c["variant_in_other_family"].count == 1
+    assert not set(c) & set(e.decision["disclosures"]) - {"nulls_not_run"}  # disclosed, nothing is blocked
+
+
+def test_a_new_variant_in_a_new_family_is_not_a_rename(tmp_path):
+    assert "variant_in_other_family" not in _codes(_ratio_game(tmp_path, 6, 1))
+
+
+def test_a_seed_twin_in_another_family_is_flagged(tmp_path):
+    e = _ratio_game(tmp_path, 6, 1, renamed_seed=9)  # another seed of the run's sheet, in family "old"
+    c = _codes(e)
+    assert "variant_in_other_family" not in c and "old" in c["seed_twin_in_other_family"].message
+
+
+def test_the_environment_ledger_discloses_its_age_and_size(monkeypatch, tmp_path, s, cat):
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(tmp_path / "x"))
+    run_backtest(s, cat)
+    e = run_backtest(s, cat).evaluation
+    m = _codes(e)["ledger_not_default"].message
+    assert "QUANT_LAB_LEDGER" in m and "2 runs" in m and "1 variant" in m and "first entry" in m
+
+
+def test_an_option_ledger_names_the_option(tmp_path, s, cat):
+    e = run_backtest(s, cat, options=RunOptions(ledger=tmp_path / "own")).evaluation
+    m = _codes(e)["ledger_not_default"].message
+    assert "RunOptions.ledger" in m and "1 run" in m
+    assert "private_ledger" not in _codes(e)
+
+
+def test_the_home_ledger_discloses_nothing(monkeypatch, tmp_path, s, cat):
+    monkeypatch.delenv("QUANT_LAB_LEDGER")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    e = run_backtest(s, cat).evaluation
+    assert "ledger_not_default" not in _codes(e) and e.search.counts is not None
+
+
+def test_a_rename_alone_gives_the_whole_ledger_count(tmp_path):
+    e = _ratio_game(tmp_path, 2, 1, renamed_seed=0)  # 2 variants in all: below the ratio
+    c = _codes(e)
+    assert "variant_in_other_family" in c and "family_small_ledger_large" not in c
+    assert e.search.ledger_wide is not None and e.search.ledger_wide["n_eff"] >= e.search.n_eff

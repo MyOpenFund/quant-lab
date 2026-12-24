@@ -5,12 +5,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from backtest_world import World, close_at
+from ledger_game import LedgerGame, game_sheet, game_world, noise, record_noise
 from quant_lab.backtest import jobs
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.jobs import RUN_FILES, STATUS_SCHEMA, read_status, write_status
@@ -21,10 +24,13 @@ from quant_lab.backtest.result import (
     STRATEGY_RESULT_SCHEMA,
     StrategyResult,
     load_strategy_result,
+    read_result,
 )
+from quant_lab.backtest.search import SearchLedger
 from quant_lab.backtest.sheet import load_sheet, sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats import sidak
 from text_world import CARD, TERMS, panel_catalog, panel_data
 from text_world import sheet as text_sheet
 
@@ -914,6 +920,285 @@ def test_the_plain_box_names_data_reasons_in_words():
     assert _cannot_answer([], stated=set()) == ""
 
 
+# --- reading a result later: read_result -----------------------------------------------------------------------
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+@pytest.fixture
+def ledger_game(tmp_path):
+    return LedgerGame(tmp_path)
+
+
+def test_new_results_carry_their_ledger_run(ledger_game):
+    r = ledger_game.first
+    assert r.result.ledger == {"run_id": r.ledger["run_id"], "prefix_hash": r.ledger["prefix_hash"]}
+    assert run_backtest(game_sheet(ledger_game.w, 0), ledger_game.cat,
+                        options=RunOptions(ledger=False)).result.ledger is None  # fmt: skip
+
+
+def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants recorded after it
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    s, first = r.since, ledger_game.first.evaluation
+    assert (s.status, s.runs_after, s.variants_after, s.counts) == ("runs_after", 19, 19, "n_eff")
+    assert s.corrected_p_then == first.decision["analytic_p_corrected"]
+    assert s.n_eff_then == first.search.n_eff
+    assert s.corrected_p_now == sidak(first.registered.p_one_sided, s.n_eff_now)
+    assert s.corrected_p_now > s.corrected_p_then
+    assert "runs_recorded_after" in {n.code for n in r.notices}
+    assert r.plain.startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
+                              f"{s.corrected_p_then:.4g}; at the run: recorded {s.corrected_p_then:.4g} by Šidák); "
+                              "at the run: ")  # fmt: skip
+    assert s.corrected_p_recorded == s.corrected_p_then and s.correction_recorded == "sidak"
+    assert "then_differs_from_recorded" not in {n.code for n in r.notices}
+    assert r.plain.endswith(ledger_game.first.result.plain.confidence)
+
+
+def test_ledger_wide_counts(ledger_game):
+    ledger_game.run_other_family(5)
+    s = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger).since
+    assert (s.ledger_runs_after, s.ledger_variants_after, s.variants_after) == (24, 24, 19)
+    assert s.ledger_wide_corrected_p_now >= s.corrected_p_now
+
+
+def test_last_run_is_current(ledger_game):
+    r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
+    assert r.since.status == "current" and "runs_recorded_after" not in {n.code for n in r.notices}
+    assert r.since.corrected_p_now == r.since.corrected_p_then == r.result.decision["analytic_p_corrected"]
+    assert ", unchanged since the run (at the run: recorded " in r.plain
+
+
+def test_show_carries_the_runs_search_disclosures(ledger_game):
+    r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
+    notes = {n.code: n for n in r.notices}
+    assert notes["ledger_not_default"].message.startswith("at the run: ")  # the game's ledger is its own
+
+
+def test_an_identical_series_in_another_family_is_a_rename(ledger_game):
+    from datetime import datetime
+
+    import pandas as pd
+
+    from quant_lab.backtest.search import series_file_of
+
+    first = ledger_game.first
+    df = pd.read_parquet(ledger_game.ledger / series_file_of(first.ledger["run_id"]))
+    df = df[df["statistic"].notna()]
+    dates = [datetime.fromisoformat(x) for x in df["date"]]
+    other = game_sheet(ledger_game.w, 0, family="elsewhere",
+                       signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 40, "skip": 0}}})  # fmt: skip
+    record_noise(SearchLedger(ledger_game.ledger), other, df["statistic"].to_numpy(dtype=float), dates)
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.renamed == {"family": "elsewhere", "variants": 1, "by": "series"}
+    note = {n.code: n for n in r.notices}["variant_in_other_family"]
+    assert "stored series" in note.message and "(1 variant)" in note.message
+    assert "(the stored series is also in family 'elsewhere'" in r.plain
+
+
+def test_show_on_a_missing_directory_or_file_names_it(tmp_path):
+    with pytest.raises(QuantLabError, match="no run directory 'nowhere'"):
+        read_result(tmp_path / "nowhere")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(QuantLabError, match="no result.json in the run directory 'empty'"):
+        read_result(tmp_path / "empty")
+
+
+def test_a_rerun_adds_a_run_not_a_variant(ledger_game):
+    ledger_game.run(0)
+    s = read_result(ledger_game.dirs[-2], ledger=ledger_game.ledger).since
+    assert (s.runs_after, s.variants_after, s.n_eff_now == s.n_eff_then) == (1, 0, True)
+
+
+def test_sheet_yaml_is_never_read(ledger_game):
+    (ledger_game.dirs[0] / "sheet.yaml").write_text("tampered: true\n", encoding="utf-8")
+    assert read_result(ledger_game.dirs[0], ledger=ledger_game.ledger).since.status == "runs_after"
+
+
+def test_ledger_without_the_run(tmp_path, ledger_game):
+    s = read_result(ledger_game.dirs[0], ledger=tmp_path / "empty").since
+    assert s.status == "run_not_in_ledger" and s.corrected_p_now is None
+
+
+def test_truncated_ledger_is_ledger_changed(ledger_game):
+    f = ledger_game.ledger / "entries.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+    f.write_text("".join(lines[:-3]), encoding="utf-8")
+    r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
+    assert r.since.status == "ledger_changed" and r.plain.startswith("Šidák p not available (ledger changed)")
+
+
+def test_ledger_off_is_not_checked(ledger_game):
+    assert read_result(ledger_game.dirs[0], ledger="off").since.status == "not_checked"
+
+
+def test_an_unrecorded_run_is_not_recorded(tmp_path):
+    w = game_world()
+    out = tmp_path / "r"
+    run_backtest(game_sheet(w, 0), w.catalog(), options=RunOptions(ledger=False, out_dir=out))
+    assert read_result(out).since.status == "not_recorded"
+
+
+def test_a_directory_not_completed_is_refused(tmp_path):
+    write_status(tmp_path / "f", "failed", "decisions", 0, 1, error="boom")
+    with pytest.raises(QuantLabError, match="run_not_completed"):
+        read_result(tmp_path / "f")
+
+
+def test_net_leg_result_recomputed_on_variants(tmp_path):
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=2.0, years=2, drift_annual=0.08, selection_annual=0.05, n_names=10,
+                         idio_annual=0.05)  # fmt: skip
+    led = tmp_path / "ledger"
+    first = w.real(w.sheet(family="lb"), ledger=led, out_dir=tmp_path / "r0")
+    assert first.evaluation.decision["analytic_leg"] == "net_leg"
+    for k in range(1, 4):
+        record_noise(SearchLedger(led), w.sheet(seed=k, family="lb"), noise(k))
+    s = read_result(tmp_path / "r0", ledger=led).since
+    assert s.counts == "variants" and (s.n_eff_then, s.n_eff_now) == (1.0, 4.0)
+    assert s.corrected_p_now == sidak(first.evaluation.net_leg.judged.p_one_sided, 4)
+    assert s.corrected_p_then == first.evaluation.decision["analytic_p_corrected"]
+
+
+def _copy_fixture(name: str, dst: Path) -> Path:
+    shutil.copytree(FIXTURES / name, dst / name, ignore=shutil.ignore_patterns("README"))
+    return dst / name
+
+
+def test_7beb545_run_directory(tmp_path):
+    """A run directory and its ledger written by 7beb545 (no ledger run id in the result, the DSR route, a long-only
+    book whose plain leg stands): matched by content, read on its two variants."""
+    run = _copy_fixture("run_7beb545", tmp_path)
+    r = read_result(run, ledger=_copy_fixture("ledger_7beb545", tmp_path))
+    assert r.result.ledger is None and r.result.decision["correction"] == "dsr"
+    s = r.since
+    assert s.status == "current" and s.counts == "variants" and s.n_eff_now == s.n_eff_then == 2.0
+    assert s.corrected_p_now == sidak(r.result.registered["p_one_sided"], 2)
+    notes = {n.code: n for n in r.notices}
+    assert {"run_matched_by_content", "then_differs_from_recorded"} <= set(notes)
+    assert notes["run_matched_by_content"].count == 1
+    assert (
+        s.corrected_p_recorded == r.result.decision["analytic_p_corrected"] and s.correction_recorded == "dsr"
+    )
+    assert r.plain.startswith(f"Šidák p {s.corrected_p_now:.4g}, unchanged since the run (at the run: recorded "
+                              f"{s.corrected_p_recorded:.4g} by the deflated Sharpe ratio")  # fmt: skip
+    assert json.loads(json.dumps(r.to_dict()))["since"]["status"] == "current"
+
+
+FIXTURE_RUN_ID = (
+    "20261223T134543-1dbaab2d72264723"  # the second run of ledger_7beb545, the one run_7beb545 wrote
+)
+
+
+def test_7beb545_matches_its_own_run(tmp_path, monkeypatch):
+    from quant_lab.backtest import result as result_mod
+
+    run = _copy_fixture("run_7beb545", tmp_path)
+    led = _copy_fixture("ledger_7beb545", tmp_path)
+    seen = {}
+    real = result_mod._match_by_content
+
+    def spy(entries, res):
+        out = real(entries, res)
+        seen["match"] = out
+        return out
+
+    monkeypatch.setattr(result_mod, "_match_by_content", spy)
+    read_result(run, ledger=led)
+    assert seen["match"][0] == FIXTURE_RUN_ID and seen["match"][2] == 1
+
+
+@pytest.mark.parametrize("drop", [1, 2])
+def test_an_old_result_on_a_truncated_ledger_is_ledger_changed(tmp_path, drop):
+    """The run's completion lost (its start stays), or both its entries lost (the ledger's first entry is the
+    result's): the ledger changed, the run is not missing from another ledger."""
+    run = _copy_fixture("run_7beb545", tmp_path)
+    led = _copy_fixture("ledger_7beb545", tmp_path)
+    f = led / "entries.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+    f.write_text("".join(lines[:-drop]), encoding="utf-8")
+    assert read_result(run, ledger=led).since.status == "ledger_changed"
+
+
+def _as_old(run_dir: Path) -> None:
+    """Remove the result's ledger identity, as results written before it lack it."""
+    f = run_dir / "result.json"
+    body = json.loads(f.read_text(encoding="utf-8"))
+    body.pop("ledger")
+    f.write_text(json.dumps(body), encoding="utf-8")
+
+
+def test_content_match_of_two_identical_runs_takes_the_right_one(ledger_game):
+    rerun = ledger_game.run(0)  # the first variant again: one sheet hash, one fingerprint, one series
+    for d in (ledger_game.dirs[0], ledger_game.dirs[-1]):
+        _as_old(d)
+    first = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    again = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
+    assert first.since.status == "runs_after" and first.since.ledger_runs_after == 20
+    assert again.since.status == "current" and again.since.ledger_runs_after == 0
+    assert again.since.corrected_p_then == rerun.evaluation.decision["analytic_p_corrected"]
+
+
+def test_a_run_completed_after_is_not_current(ledger_game):
+    """A run started before the read run completed and completed after it: the ledger moved."""
+    book = SearchLedger(ledger_game.ledger)
+    rid = book.start(game_sheet(ledger_game.w, 900), data_fingerprint="fp", model_code_version={})
+    last = ledger_game.run(901)
+    from ledger_game import NOISE_DATES, _Stat
+
+    v = noise(900)
+    book.complete(rid, returns=__import__("pandas").Series(v, index=list(NOISE_DATES[: v.size])),
+                  statistic=_Stat("excess_return", "session", NOISE_DATES[: v.size], v))  # fmt: skip
+    s = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger).since
+    assert last.ledger["recorded"] and s.status == "runs_after"
+    assert (s.ledger_runs_after, s.completed_after) == (0, 1)
+
+
+def test_a_renamed_variant_headlines_the_whole_ledger(ledger_game):
+    book = SearchLedger(ledger_game.ledger)
+    record_noise(book, game_sheet(ledger_game.w, 0, family="renamed"), noise(0))  # the first variant, renamed
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.renamed == {"family": "renamed", "variants": 1, "by": "variant"}
+    assert r.plain.startswith(f"Šidák p on the whole ledger's count {r.since.ledger_wide_corrected_p_now:.4g} "
+                              "(the variant is also in family 'renamed'")  # fmt: skip
+
+
+def test_a_whole_ledger_twin_reads_the_whole_ledger(ledger_game):
+    record_noise(SearchLedger(ledger_game.ledger), game_sheet(ledger_game.w, 0, family="*"), noise(0))
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.renamed["family"] is None
+    note = {n.code: n for n in r.notices}["variant_in_other_family"]
+    assert "the whole ledger" in note.message and "None" not in note.message
+
+
+def test_an_unreadable_middle_line_is_ledger_changed(ledger_game):
+    f = ledger_game.ledger / "entries.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines[3] = "{not json\n"
+    f.write_text("".join(lines), encoding="utf-8")
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.status == "ledger_changed" and "ledger_unreadable" in {n.code for n in r.notices}
+
+
+def test_a_result_without_hypothesis_names_the_registered_quantity(tmp_path):
+    w = game_world()
+    out = tmp_path / "r"
+    led = tmp_path / "ledger"
+    run_backtest(game_sheet(w, 0, hypothesis=None), w.catalog(), options=RunOptions(ledger=led, out_dir=out))
+    r = read_result(out, ledger=led)
+    assert r.plain.startswith("Šidák p of the registered quantity ")
+    assert (
+        "no corrected p recorded (no hypothesis)" in r.plain and "corrected p " not in r.plain.split("(")[0]
+    )
+
+
+def test_correlated_variants_correct_over_n_eff_below_n(tmp_path):
+    g = LedgerGame(tmp_path, between=4, correlated=True)
+    s = read_result(g.dirs[0], ledger=g.ledger).since
+    assert s.counts == "n_eff" and 1.0 < s.n_eff_now < 6.0  # six variants, correlated
+    assert s.corrected_p_now == sidak(g.first.evaluation.registered.p_one_sided, s.n_eff_now)
+
+
 def test_a_run_dir_whose_model_is_not_installed_is_not_called_a_mismatch(tmp_path, monkeypatch):
     from quant_lab.backtest.models import base
 
@@ -930,3 +1215,14 @@ def test_a_run_dir_whose_model_is_not_installed_is_not_called_a_mismatch(tmp_pat
     )
     with pytest.raises(QuantLabError, match=r"^\[model_not_installed\]"):
         check_journal(tmp_path / "a", sheet_path=tmp_path / "a" / "sheet.yaml", with_data=True)
+
+
+def test_an_old_whole_ledger_result_matches_its_run(tmp_path):
+    """A family "*" result without its ledger identity: its family runs are the ledger's runs."""
+    w = game_world()
+    led, out = tmp_path / "ledger", tmp_path / "r"
+    record_noise(SearchLedger(led), game_sheet(w, 5, family="other"), noise(5))
+    run_backtest(game_sheet(w, 0, family="*"), w.catalog(), options=RunOptions(ledger=led, out_dir=out))
+    _as_old(out)
+    r = read_result(out, ledger=led)
+    assert r.since.status == "current" and "run_matched_by_content" in {n.code for n in r.notices}

@@ -1,11 +1,11 @@
 Header
 Strategy price-momentum (Synthetic price momentum).
 Question: Do the past half-year's winners beat its losers over the next week?
-No family declared: the multiple-testing correction counts the variants of the sheet id price-momentum, and the whole search ledger's count is printed beside it.
+Family price-momentum: the multiple-testing correction counts the variants of this family (the whole ledger's count is shown beside it).
 Seed 7: every random draw of the run derives from it.
 
 Period
-Decisions from 2015-01-01 to 2019-12-31.
+Decisions from 2010-01-01 to 2019-12-31.
 Data as known at 2020-01-31T00:00:00Z: nothing that became known later is read, and booking runs on to that instant.
 
 Universe
@@ -20,11 +20,11 @@ A class stock close, level or return on a day that is not a session is refused (
 Universe: the point-in-time members in series members of source mkt, as known at each decision.
 A decision holds only names with a price known by then.
 A decision with fewer than 1 names (default) is skipped and the holdings are kept.
-A name whose prices stop for 5 sessions (default) is closed at its last price with a return of -0.3 on a long position and 0 on a short one (default); prices that resume within 60 sessions book the reversal.
+A name whose prices stop for 5 sessions (default) is closed at its last price with a return of -0.3 on a long position and 0 on a short one; prices that resume within 60 sessions book the reversal.
 A window of 6 closes in which a share of at least 0.9 of a class's live names goes stale refuses the run as a price file that stops (default), and so do names printing too sparsely for the stale rule (sparse prints); a name that prints again after 60 sessions without a price (default) is a new instrument (its id was reused).
 
 Schedule
-Decisions every Tuesday, on the XNYS calendar (default), at each session's close (default) (16:00 New York on a regular day); an early close decides at its own close.
+Decisions every Tuesday, on the XNYS calendar (default), at each session's close (16:00 New York on a regular day); an early close decides at its own close.
 A Tuesday that is not a session rolls to the next session (default).
 Each decision sees only what was known at its instant.
 
@@ -42,20 +42,21 @@ Gross exposure 1 (default) and net 0 (none declared: 0 with a short leg): the lo
 No cap per name.
 
 Execution
-A price known at or after the session's close (16:00 New York on a regular day) (default) is usable from the next session, plus 0 sessions (default).
+A price known at or after the session's close (16:00 New York on a regular day) is usable from the next session, plus 0 sessions (default).
 Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision whose session has closed is kept pending (its price is not known yet); any other unfilled order is cancelled and replaced (default).
 A fill at a print corrected later is re-priced at the corrected print, at constant units (the difference paid in cash).
 
 Cash and costs
 Trades in class stock cost 5 bp of the traded value.
 Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in percent, accrued actual/365 over calendar days at the rate known then.
-Negative cash pays that rate plus 50 bp a year (default); short positions pay 25 bp a year on their value (default).
+The period's mean cash rate is not read here: explain was given no data (validate states it).
+Negative cash pays that rate plus 50 bp a year (default); short positions pay 25 bp a year on their value.
 The result reports the break-even cost (the one-way cost per traded value that takes the mean gross excess return to 0) and, with declared costs, the net excess return at 2 and 5 times the declared trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not scaled).
 The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its return above cash is greater than 0 a session.
-The test uses the EWC t of the mean; the decision rule asks for a deflated Sharpe ratio above 0.95 over the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
+The test uses the EWC t of the mean; the decision rule asks for a p value below 0.05 after the Šidák correction over the family's effective trials (the deflated Sharpe ratio is shown as an indication), and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 The declared net exposure 0 is within the threshold 0.2 of the reference exposure 0 of excess_return: the plain leg (over cash) judges it; the run checks the gap on the mean target net exposure.
 
 Evaluation

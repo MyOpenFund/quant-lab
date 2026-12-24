@@ -31,17 +31,27 @@ and the plain box answers "indication, not a test". Fields:
   ``corrections_booked`` (corrections of an entity's current mark, held or not, that the tracker applied) and
   ``delistings`` (positions closed at the delisting return: an entity with a non-zero position when its prices
   went stale; a stale entity not held is not counted);
-- ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``most_orders_cancelled``
+- ``disclosures``, ``ex_post_metadata``, ``warnings`` (``all_decisions_skipped``; ``RUN_WARNED`` disclosures;
+  ``most_orders_cancelled``
   when more than ``CANCELLED_WARN_SHARE`` of the orders placed were cancelled unfilled), ``licences``;
 - the evaluation blocks (``BacktestResult.evaluation``, ``evaluate.Evaluation``): ``hypothesis``, ``registered``,
-  ``risk``, ``search`` (counts, trials, correction, the plain leg's corrected p, ``corrected_p_leg``, DSR,
+  ``risk``, ``search`` (counts, trials, correction (``sidak``, or ``dsr`` in results written before the Sidak
+  route), the plain leg's corrected p, ``corrected_p_leg``, the DSR as an indication,
   ``first_entry_at``, ``ledger_check.ok``, ``by_quantity``; no ledger path), ``baselines``, ``nulls`` (the reports
   without their timings), ``mde``, ``decision`` (the rule's components, ``analytic_leg``, ``verdict`` None),
   ``exposure`` and ``net_leg`` (``Evaluation.exposure``, ``Evaluation.net_leg``); ``None`` blocks for a cut run
   (``evaluation_not_run``);
+- ``ledger``: the run's search-ledger identity, ``{run_id, prefix_hash}`` (``None`` for a run recorded in no
+  ledger, and in results written before it), read by ``read_result``;
 - ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
   number a field of the result; the net leg's line when it judges the analytic leg) and what the run does not
   show.
+
+``read_result(run_dir, *, ledger=None)`` reads a completed run directory later: the result as written and the runs
+recorded after it in the ledger as it stands (``ReadResult``: ``result``, ``since`` (``search.SinceRun``),
+``notices``, ``plain``). It reads ``status.json`` and ``result.json`` only: the run's ledger run id, prefix hash,
+p and leg from the result, its sheet hash, variant and family from its start entry; ``sheet.yaml`` is never read
+or hashed.
 """
 
 from __future__ import annotations
@@ -69,19 +79,26 @@ from quant_lab.stats.hac import hac_mean
 __all__ = [
     "CANCELLED_WARN_SHARE",
     "EXPLORATORY_ANSWER",
+    "LEDGER_NOT_CHECKED",
     "STRATEGY_RESULT_SCHEMA",
     "CardSplit",
     "PlainBox",
+    "ReadResult",
     "SplitSide",
     "StrategyResult",
     "build_strategy_result",
     "first_release_curve",
     "load_strategy_result",
+    "read_result",
 ]
 
 STRATEGY_RESULT_SCHEMA = "quant-lab/backtest-result/v1"
 EXPLORATORY_ANSWER = "indication, not a test"
 # most_orders_cancelled: more than this share of the orders placed were cancelled unfilled [OURS].
+RUN_WARNED = ("decimal_rate_above_one", "cash_rate_high", "traded_without_cost")
+"""The run's disclosures that are also its result's warnings: a cash rate likely in the wrong units, or a traded
+class without a declared cost."""
+
 CANCELLED_WARN_SHARE = 0.5
 # What an exploratory run does not show, always [OURS: wording].
 DOES_NOT_SHOW = ("a verdict: an exploratory run computes the decision rule's components, not a test",)
@@ -251,6 +268,7 @@ class StrategyResult(_M):
     net_leg: dict[str, Any] | None = None
     comparisons: dict[str, dict[str, Any]] | None = None
     costs: dict[str, Any] | None = None
+    ledger: dict[str, str] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -512,6 +530,8 @@ def build_strategy_result(res) -> StrategyResult:
                                f"unfilled (more than {CANCELLED_WARN_SHARE:.0%}): prices arrive later than the "
                                "schedule trades", count=unfilled))  # fmt: skip
 
+    warnings.extend(Notice(code=d.code, message=d.message, count=d.count) for d in res.disclosures
+                    if d.code in RUN_WARNED)  # fmt: skip
     ev = res.evaluation
     if ev is None:
         disclosures.append(Notice(code="evaluation_not_run", message="the run was cut (stop_after or stop_at): no "
@@ -603,6 +623,7 @@ def build_strategy_result(res) -> StrategyResult:
         "warnings": warnings,
         "licences": _licences(catalog),
         **_evaluation_blocks(ev, sheet),
+        "ledger": _ledger_record(res),
         "plain": {
             "question": sheet.question,
             "answer": EXPLORATORY_ANSWER,
@@ -612,6 +633,15 @@ def build_strategy_result(res) -> StrategyResult:
         },
     }
     return StrategyResult.model_validate(_safe(body))
+
+
+def _ledger_record(res) -> dict[str, str] | None:
+    """The run's search-ledger identity, ``{run_id, prefix_hash}`` (its start entry's run id and its completion
+    entry's hash), for a reader of the result later (``read_result``); ``None`` for a run recorded in no ledger."""
+    led = getattr(res, "ledger", None) or {}
+    if not led.get("recorded"):
+        return None
+    return {"run_id": str(led["run_id"]), "prefix_hash": str(led["prefix_hash"])}
 
 
 def _evaluation_blocks(ev, sheet) -> dict[str, Any]:
@@ -696,10 +726,15 @@ def _plain_evaluation(ev, sheet) -> dict[str, str | None]:
 
         first = (f"the net leg cannot judge: the book's exposure {_num(nl.exposure_raw)}x is beyond "
                  f"±{EW_EXPOSURE_MAX:g}")  # fmt: skip
-    elif s.correction == "dsr":
-        first = f"{s.dsr.label.upper()} {_num(d['dsr'])} (corrected p {_num(d['analytic_p_corrected'])})"
     elif s.correction == "sidak":
-        first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} (N_eff {_num(s.n_eff)})"
+        over = f"N_eff {_num(s.n_eff)}"
+        if any(x.code == "net_leg_sidak_full_n" for x in ev.disclosures):  # a long-biased book's plain leg
+            over = f"over the family's {_count(nl.n_trials, 'variant')}, not N_eff"
+        first = f"Šidák-corrected analytic p {_num(d['analytic_p_corrected'])} ({over})"
+        if s.dsr is not None:  # a DSR-indicated hypothesis: the DSR beside it, never the rule
+            why = ("it assumes independent returns" if s.dsr.label == "psr"
+                   else "it assumes independent returns and is conservative after a search")  # fmt: skip
+            first += f"; {s.dsr.label.upper()} {_num(d['dsr'])}: an indication only ({why})"
     else:
         first = f"no hypothesis: uncorrected analytic p {_num(ev.registered.p_one_sided)} for {q}"
     null = "null p not run" if ev.nulls.main is None else f"null p {_num(d['null_p'])}"
@@ -733,6 +768,7 @@ REASON_WORDS = {
     "bankrupt": "a bankruptcy",
     "net_leg_reference_bankrupt": "the net leg's reference went bankrupt first",
     "net_leg_exposure_clamped": "an exposure beyond the matched book's bound",
+    "not_recorded": "a run not recorded in a search ledger",
 }
 """The plain words of each degraded reason in the plain box (another reason reads with its underscores as spaces)."""
 
@@ -825,3 +861,265 @@ def _safe(obj: Any) -> Any:
     if isinstance(obj, list | tuple):
         return [_safe(v) for v in obj]
     return json_safe(obj)
+
+
+# --- reading a result later ----------------------------------------------------------------------------------
+
+LEDGER_NOT_CHECKED = "off"
+"""``read_result(..., ledger=LEDGER_NOT_CHECKED)`` reads no ledger: ``since.status`` is ``not_checked``."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ReadResult:
+    """A run directory's result read later (``read_result``): the ``result`` as written, ``since`` (the runs
+    recorded after it, ``search.SinceRun``, with what the result recorded), ``notices`` (``runs_recorded_after``,
+    ``variant_in_other_family``, ``starts_without_variant_hash``, ``run_matched_by_content``,
+    ``then_differs_from_recorded``, ``ledger_unreadable``) and ``plain``: the result's plain confidence line
+    prefixed with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
+    (on the count then 0.053; at the run: recorded 0.053 by Šidák); ...")."""
+
+    result: StrategyResult
+    since: Any
+    notices: tuple[Notice, ...]
+    plain: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return _safe({
+            "run_id": self.result.run_id, "sheet": self.result.sheet.model_dump(mode="json", by_alias=True),
+            "plain": self.plain, "decision": self.result.decision, "since": self.since.to_dict(),
+            "notices": [n.model_dump(mode="json") for n in self.notices],
+        })  # fmt: skip
+
+
+def _leg_of(result: StrategyResult) -> tuple[str, float | None, float | None]:
+    """``(leg, registered p, net leg p)`` from the result's recorded blocks: ``net_leg`` when the net leg judged the
+    analytic leg, ``full_n`` for a long-biased book's plain leg (beyond ``evaluate.FULL_N_GAP``, the net leg not
+    judging nor clamped), else ``registered``."""
+    reg = result.registered or {}
+    p = reg.get("p_one_sided")
+    nl = result.net_leg or {}
+    d = result.decision or {}
+    judged = nl.get("judged") or {}
+    if d.get("analytic_leg") == "net_leg":
+        return "net_leg", p, judged.get("p_one_sided")
+    from quant_lab.backtest.evaluate import FULL_N_GAP
+
+    gap = nl.get("gap")
+    if gap is not None and abs(float(gap)) > FULL_N_GAP and not nl.get("clamped"):
+        return "full_n", p, None
+    return "registered", p, None
+
+
+def _recorded_count(result: StrategyResult, leg: str) -> float | None:
+    """The count the result's correction used: N_eff, or the family's variants for the net leg and a long-biased
+    book's plain leg."""
+    trials = (result.search or {}).get("trials") or {}
+    v = trials.get("n" if leg != "registered" else "n_eff")
+    return None if v is None else float(v)
+
+
+def _prefix_counts(entries, done: int, family: str | None) -> tuple[int, int, Any]:
+    """``(ledger runs, family runs, first entry)`` of the prefix ending at ``entries[done]``."""
+    from quant_lab.backtest.search import _start_family
+
+    starts = [e for e in entries[: done + 1] if e.kind == "start"]
+    fam = len(starts) if family is None else sum(1 for e in starts if _start_family(e) == family)  # "*": all
+    return len(starts), fam, entries[0].at if entries else None
+
+
+def _match_by_content(entries, result: StrategyResult) -> tuple[str | None, str | None, int, str | None]:
+    """A result written before results carried their ledger run id: ``(run id, completion hash, matches, status)``.
+    A candidate is a completed run whose start entry records the result's sheet hash and data fingerprint, whose
+    completion records its registered estimate and observation count (each compared when both sides have it), and
+    whose prefix reproduces the counts the result records (ledger runs, family runs, first entry); the earliest
+    match is taken. Without one the status says why: ``ledger_changed`` when a start of that sheet and data is
+    there (its completion lost, or its prefix changed) or the ledger's first entry is the result's, else
+    ``run_not_in_ledger``."""
+    from quant_lab.backtest.search import _start_family
+
+    reg = result.registered or {}
+    search = result.search or {}
+    counts = search.get("counts") or {}
+    first = search.get("first_entry_at")
+    first_at = None if first is None else datetime.fromisoformat(first)
+    starts = {e.run_id: e for e in entries if e.kind == "start" and e.kind_of_run == "run"
+              and e.sheet_hash == result.sheet.sheet_hash
+              and e.data_fingerprint == result.data_fingerprint.snapshot_id}  # fmt: skip
+    est, n = reg.get("estimate"), reg.get("n")
+    found = []
+    for i, e in enumerate(entries):
+        if e.kind != "complete" or e.run_id not in starts:
+            continue
+        if est is not None and e.estimate is not None and not math.isclose(e.estimate, est, rel_tol=1e-12):
+            continue
+        if n is not None and e.n is not None and e.n != n:
+            continue
+        runs, fam, at = _prefix_counts(entries, i, _start_family(starts[e.run_id]))
+        if (counts.get("ledger_runs") in (None, runs) and counts.get("family_runs") in (None, fam)
+                and (first_at is None or at == first_at)):  # fmt: skip
+            found.append(e)
+    if found:
+        return found[0].run_id, found[0].hash, len(found), None
+    same = first_at is not None and bool(entries) and entries[0].at == first_at
+    return None, None, 0, "ledger_changed" if starts or same else "run_not_in_ledger"
+
+
+SEARCH_NOTICE_CODES = (
+    "ledger_not_default",
+    "family_small_ledger_large",
+    "variant_in_other_family",
+    "seed_twin_in_other_family",
+    "test_variants",
+    "seed_variants",
+)
+"""The run's search disclosures that ``read_result`` carries into its notices."""
+
+_ROUTE_WORDS = {"sidak": "Šidák", "dsr": "the deflated Sharpe ratio (1 − DSR)", "none": "no correction"}
+
+
+def _headline(result: StrategyResult, since) -> str:
+    """The plain line's head: the Šidák p on today's count, on the count then, and what the result recorded; the
+    whole ledger's count when the run's variant is also in another family."""
+    d = result.decision or {}
+    hyp = d.get("correction") not in (None, "none")
+    what = "Šidák p" if hyp else "Šidák p of the registered quantity"
+    if since.corrected_p_now is None and since.corrected_p_then is None:
+        return f"{what} not available ({since.status.replace('_', ' ')})"
+    if hyp:
+        rec = (f"at the run: recorded {_num(since.corrected_p_recorded)} by "
+               f"{_ROUTE_WORDS.get(since.correction_recorded, since.correction_recorded)}")  # fmt: skip
+    else:
+        rec = "at the run: no corrected p recorded (no hypothesis)"
+    now, then, wide = since.corrected_p_now, since.corrected_p_then, since.ledger_wide_corrected_p_now
+    if since.renamed is not None:
+        fam = since.renamed["family"]
+        where = "the whole ledger" if fam is None else f"family {fam!r}"
+        thing = "stored series" if since.renamed.get("by") == "series" else "variant"
+        return (f"{what} on the whole ledger's count {_num(wide)} (the {thing} is also in {where}; on today's "
+                f"family count {_num(now)}, on the count then {_num(then)}; {rec})")  # fmt: skip
+    ledger = (
+        ""
+        if wide is None or now is None or _num(wide) == _num(now)
+        else f"; over the whole ledger {_num(wide)}"
+    )
+    if since.status == "current" and _num(now) == _num(then):
+        return f"{what} {_num(now)}, unchanged since the run{ledger} ({rec})"
+    return f"{what} on today's count {_num(now)} (on the count then {_num(then)}{ledger}; {rec})"
+
+
+def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> ReadResult:
+    """Read a completed run directory's ``result.json`` and the runs recorded after it in ``ledger`` (default
+    ``search.resolve_ledger``: ``QUANT_LAB_LEDGER``, else ``~/.quant-lab/ledger/``; ``"off"`` reads none). The
+    run's ledger run id and prefix hash, its p and its leg come from the result; its sheet hash, variant and family
+    from its start entry in the ledger (``search.since_run``): ``sheet.yaml`` is never read or hashed. A result
+    written before results carried their ledger run id (``ledger`` absent) is matched by content
+    (``_match_by_content``, notice ``run_matched_by_content``). An unreadable ledger is ``ledger_changed``
+    (notice ``ledger_unreadable``). ``[run_not_completed]`` for a directory whose status is not ``completed``;
+    ``[bad_result]`` for an unreadable result."""
+    from quant_lab.backtest.jobs import require_completed
+    from quant_lab.backtest.search import SearchLedger, SinceRun, since_run
+
+    d = Path(run_dir)
+    if not d.is_dir():
+        raise QuantLabError("bad_result", f"no run directory {d.name!r}")
+    require_completed(d)
+    if not (d / "result.json").is_file():
+        raise QuantLabError("bad_result", f"no result.json in the run directory {d.name!r}")
+    result = load_strategy_result(d / "result.json")
+    notices: list[Notice] = []
+    search = result.search
+    leg, p, p_net = _leg_of(result)
+    if search is None:
+        since = SinceRun("not_checked")
+    elif search.get("counts") is None:
+        since = SinceRun("not_recorded")
+    elif isinstance(ledger, str) and ledger == LEDGER_NOT_CHECKED:
+        since = SinceRun("not_checked")
+    else:
+        book = SearchLedger(ledger)
+        try:
+            entries = book.entries()
+        except QuantLabError as e:
+            if e.code != "ledger_corrupt":
+                raise
+            entries = None
+            since = SinceRun("ledger_changed")
+            notices.append(
+                Notice(code="ledger_unreadable", message=f"the ledger cannot be read: {e.message}")
+            )
+        if entries is not None:
+            rec = result.ledger or {}
+            run_id, prefix_hash = rec.get("run_id"), rec.get("prefix_hash")
+            status = None
+            if run_id is None:
+                run_id, prefix_hash, k, status = _match_by_content(entries, result)
+                if run_id is not None:
+                    notices.append(Notice(code="run_matched_by_content", message=(
+                        "the result predates the ledger run id in results: its run was matched by its sheet hash, "
+                        "data fingerprint, registered estimate and count, and the ledger runs, family runs and "
+                        f"first entry its result records ({k} match{'es' if k != 1 else ''}"
+                        f"{', the earliest taken' if k > 1 else ''})"), count=k))  # fmt: skip
+            if run_id is None:
+                since = SinceRun(status or "run_not_in_ledger")
+            else:
+                first = search.get("first_entry_at")
+                trials = search.get("trials") or {}
+                since = since_run(
+                    entries, run_id=run_id, prefix_hash=prefix_hash, p_one_sided=p, leg=leg, net_leg_p=p_net,
+                    path=book.path, min_common=trials.get("min_common"),
+                    first_entry_at=None if first is None else datetime.fromisoformat(first),
+                )  # fmt: skip
+    dec = result.decision or {}
+    since = dataclasses.replace(since, corrected_p_recorded=dec.get("analytic_p_corrected"),
+                                correction_recorded=dec.get("correction"))  # fmt: skip
+    if since.status == "runs_after":
+        notices.append(Notice(code="runs_recorded_after", message=(
+            f"{since.ledger_runs_after} run{'s' if since.ledger_runs_after != 1 else ''} started and "
+            f"{since.completed_after} completed after this one ({since.runs_after} started in its family, "
+            f"{since.variants_after} new variant{'s' if since.variants_after != 1 else ''}): the Šidák p on "
+            f"today's count is {_num(since.corrected_p_now)}, {_num(since.ledger_wide_corrected_p_now)} over the "
+            "whole ledger"), count=since.ledger_runs_after))  # fmt: skip
+    if since.renamed is not None:
+        r = since.renamed
+        where = "the whole ledger (family '*')" if r["family"] is None else f"family {r['family']!r}"
+        notices.append(Notice(code="variant_in_other_family", message=(
+            f"this run's {'stored series' if r.get('by') == 'series' else 'variant'} is also recorded in {where} "
+            f"({r['variants']} variant{'s' if r['variants'] != 1 else ''}): a renamed family does not reset the "
+            "search"), count=int(r["variants"])))  # fmt: skip
+    if since.seed_twin is not None and since.renamed is None:
+        t = since.seed_twin
+        where = "the whole ledger (family '*')" if t["family"] is None else f"family {t['family']!r}"
+        notices.append(Notice(code="seed_twin_in_other_family", message=(
+            f"another seed of this run's sheet is recorded in {where} ({t['variants']} variant"
+            f"{'s' if t['variants'] != 1 else ''}): a near-duplicate under another family name"),
+            count=int(t["variants"])))  # fmt: skip
+    have = {n.code for n in notices}
+    for d in result.disclosures:  # the run's own search disclosures, as the result recorded them
+        if d.code in SEARCH_NOTICE_CODES and d.code not in have:
+            notices.append(Notice(code=d.code, message=f"at the run: {d.message}", count=d.count))
+    if since.unhashed_starts:
+        notices.append(Notice(code="starts_without_variant_hash", message=(
+            f"{since.unhashed_starts} start entr{'ies' if since.unhashed_starts != 1 else 'y'} of the ledger carry "
+            "no variant hash (written before it): the renamed-variant check cannot see them"),
+            count=since.unhashed_starts))  # fmt: skip
+    _then_vs_recorded(result, since, leg, notices)
+    head = _headline(result, since)
+    plain = head if result.plain.confidence is None else f"{head}; at the run: {result.plain.confidence}"
+    return ReadResult(result, since, tuple(notices), plain)
+
+
+def _then_vs_recorded(result: StrategyResult, since, leg: str, notices: list[Notice]) -> None:
+    """``then_differs_from_recorded`` when the count or the Šidák p recomputed on the run's prefix is not what the
+    result recorded (another route, as the DSR's, or a ledger read differently)."""
+    if since.corrected_p_then is None:
+        return
+    count = _recorded_count(result, leg)
+    p_rec = since.corrected_p_recorded
+    count_ok = count is None or math.isclose(count, since.n_eff_then, rel_tol=1e-9)
+    p_ok = p_rec is None or math.isclose(p_rec, since.corrected_p_then, rel_tol=1e-9, abs_tol=1e-15)
+    if count_ok and p_ok and since.correction_recorded in ("sidak", "none", None):
+        return
+    route = _ROUTE_WORDS.get(since.correction_recorded, since.correction_recorded)
+    notices.append(Notice(code="then_differs_from_recorded", message=(
+        f"on the run's prefix today's route gives the Šidák p {_num(since.corrected_p_then)} over "
+        f"{_num(since.n_eff_then)}; the result recorded {_num(p_rec)} by {route} over {_num(count)}")))  # fmt: skip

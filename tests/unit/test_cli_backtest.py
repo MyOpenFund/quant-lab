@@ -311,7 +311,7 @@ def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(
     left = sorted(p.name for p in run_copy.iterdir())
     assert left == ["nulls", "status.json"]  # the completed run's files are gone; its null checkpoints stay
     code, stdout, stderr = cli(["backtest", "status", run_copy])
-    assert code == EXIT_OK and json.loads(stdout)["state"] == "failed"
+    assert code == EXIT_ERROR and json.loads(stdout)["state"] == "failed"  # a failed run exits 1
     code, stdout, stderr = cli(["backtest", "journal", "check", run_copy])
     assert code == EXIT_ERROR and stderr.startswith("quant-lab: [run_not_completed]")
 
@@ -412,12 +412,28 @@ def test_a_killed_run_reads_as_interrupted(tmp_path):
     (d / ".run.lock").write_text("")  # left by the killed process, its flock gone with it
     code, stdout, _ = cli(["backtest", "status", d])
     body = json.loads(stdout)
-    assert code == EXIT_OK and body["state"] == "failed" and body["written_state"] == "running"
+    assert code == EXIT_ERROR and body["state"] == "failed" and body["written_state"] == "running"
     assert body["error"].startswith("interrupted") and body["phase"] == "nulls" and body["done"] == 7
     with run_lock(d):  # a live run holds the lock: running stays running
         write_status(d, "running", "nulls", 8, 20)
-        body = json.loads(cli(["backtest", "status", d])[1])
-    assert body["state"] == "running" and "written_state" not in body
+        code, stdout, _ = cli(["backtest", "status", d])
+        body = json.loads(stdout)
+    assert code == EXIT_OK and body["state"] == "running" and "written_state" not in body
+
+
+@pytest.mark.parametrize(
+    ("state", "phase", "error", "code"),
+    [("completed", "done", None, EXIT_OK), ("failed", "decisions", "X: y", EXIT_ERROR)],
+)
+def test_status_exit_code_follows_the_observed_state(tmp_path, state, phase, error, code):
+    """``backtest status`` exits 1 on a failed run (its status JSON still on stdout), 0 otherwise."""
+    from quant_lab.backtest import write_status
+
+    write_status(tmp_path, state, phase, 1, 1, error)
+    got, stdout, stderr = cli(["backtest", "status", tmp_path])
+    body = json.loads(stdout)
+    assert got == code and body["state"] == state and stderr == ""
+    assert body["error"] == error
 
 
 def test_backtest_status_missing_dir_is_a_coded_error(tmp_path):
@@ -482,6 +498,21 @@ def test_journal_check_sheet_needs_with_data(ran, folder):
 # --- run --ledger --------------------------------------------------------------------------------------------
 
 
+def test_cli_ledger_off_exits_3(folder, tmp_path):
+    code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r",
+                                "--no-lookahead", "--ledger", "off"])  # fmt: skip
+    assert code == EXIT_DEGRADED, stderr
+    assert "quant-lab: [not_recorded] " in stderr and "[degraded_data]" not in stderr
+    assert json.loads(stdout)["degraded_reasons"] == ["not_recorded"]
+
+
+def test_degraded_ok_turns_not_recorded_into_a_warning(folder, tmp_path):
+    code, _, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r", "--no-lookahead",
+                           "--ledger", "off", "--degraded-ok"])  # fmt: skip
+    assert code == EXIT_OK, stderr
+    assert "quant-lab: warning [not_recorded] " in stderr
+
+
 def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
@@ -497,10 +528,16 @@ def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
             "off",
         ]
     )
-    assert code == EXIT_OK, stderr
+    assert code == EXIT_DEGRADED, stderr  # an unrecorded run is never attainable
     body = assert_clean_json(stdout, folder, tmp_path)
     assert "not_recorded" in body["disclosures"]
-    assert body["ledger"] == {"dir": "off", "recorded": False, "prefix_hash": None}
+    assert body["ledger"] == {
+        "dir": "off",
+        "recorded": False,
+        "run_id": None,
+        "route": None,
+        "prefix_hash": None,
+    }
     result = json.loads((tmp_path / "r" / "result.json").read_text(encoding="utf-8"))
     assert "not_recorded" in {d["code"] for d in result["disclosures"]}
     assert SearchLedger(shared).entries() == []
@@ -528,7 +565,7 @@ def test_run_records_in_the_given_ledger(folder, tmp_path, monkeypatch):
     assert search_counts(entries, load_sheet(folder / "strategy.yaml")).ledger_runs == 1
     assert body["ledger"]["recorded"] and body["ledger"]["prefix_hash"] == entries[-1].hash
     assert body["ledger"]["dir"] == "L"  # outside the sheet folder: its name only
-    assert "private_ledger" in body["disclosures"] and "not_recorded" not in body["disclosures"]
+    assert "ledger_not_default" in body["disclosures"] and "not_recorded" not in body["disclosures"]
     assert SearchLedger(shared).entries() == []
 
 
@@ -540,7 +577,9 @@ def test_run_default_ledger_is_the_shared_one(folder, tmp_path, monkeypatch):
     )
     assert code == EXIT_OK, stderr
     body = assert_clean_json(stdout, folder, tmp_path)
-    assert body["ledger"]["dir"] == "default" and body["ledger"]["recorded"]
+    assert body["ledger"]["dir"] == "environment" and body["ledger"]["recorded"]
+    assert body["ledger"]["route"] == "environment" and body["ledger"]["run_id"] != body["run_id"]
+    assert body["ledger"]["run_id"] == SearchLedger(shared).entries()[0].run_id
     assert len([e for e in SearchLedger(shared).entries() if e.kind == "start"]) == 1
 
 
@@ -606,10 +645,8 @@ def test_validate_prints_the_validation_and_exits_0_without_errors(price_example
     assert code == EXIT_OK and stderr == ""
     body = assert_clean_json(stdout, price_example)
     assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
-    assert body["ok"] and body["questions"] and not body["errors"] and body["checked_catalog"]
-    q = body["questions"][0]
-    assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
-    assert all(set(o) == {"value", "consequence"} for o in q["options"])
+    assert body["ok"] and not body["errors"] and body["checked_catalog"]
+    assert body["questions"] == []  # the example writes out the defaults that close them
 
 
 def test_validate_the_text_example(text_example):
@@ -617,7 +654,18 @@ def test_validate_the_text_example(text_example):
     assert code == EXIT_OK, stderr
     body = assert_clean_json(stdout, text_example)
     assert body["ok"] and body["checked_catalog"] and body["questions"]
-    assert set(body) == {"ok", "confirmatory", "checked_catalog", "errors", "warnings", "questions"}
+    q = body["questions"][0]
+    assert set(q) == {"id", "field", "question", "why", "options", "default", "default_consequence"}
+    assert all(set(o) == {"value", "consequence"} for o in q["options"])
+    assert set(body) == {
+        "ok",
+        "confirmatory",
+        "checked_catalog",
+        "checked",
+        "errors",
+        "warnings",
+        "questions",
+    }
 
 
 def test_validate_with_errors_prints_the_json_then_exits_1(price_example):
@@ -679,6 +727,20 @@ def test_explain_text_prints_the_golden_text(price_example):
     assert stdout == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
 
 
+def test_explain_with_data_states_the_mean_cash_rate(price_example):
+    sheet = price_example / "strategy.yaml"
+    code, stdout, stderr = cli(["backtest", "explain", sheet, "--text", "--with-data"])
+    assert code == EXIT_OK, stderr
+    golden = (GOLDEN / "explain_price.txt").read_text(encoding="utf-8").splitlines()
+    got = stdout.splitlines()
+    (changed,) = [i for i, (a, b) in enumerate(zip(golden, got, strict=True)) if a != b]
+    assert "not read" in golden[changed] and re.search(
+        r"Cash earns \d+\.\d\d % a year on average", got[changed]
+    )
+    v = json.loads(cli(["backtest", "validate", sheet])[1])
+    assert v["checked"]["cash_rate"][0].upper() + v["checked"]["cash_rate"][1:] + "." == got[changed]
+
+
 def test_explain_the_text_example(text_example):
     code, stdout, stderr = cli(["backtest", "explain", text_example / "strategy.yaml"])
     assert code == EXIT_OK, stderr
@@ -718,9 +780,7 @@ def test_run_workers_default_is_min_of_4_and_the_cpu_count(folder, tmp_path, mon
     seen = _spy_run_backtest(monkeypatch)
     monkeypatch.setattr("os.cpu_count", lambda: cpus)
     sheet = folder / "strategy.yaml"
-    code, stdout, stderr = cli(
-        ["backtest", "run", sheet, "--out", tmp_path / "r", "--no-lookahead", "--ledger", "off"]
-    )
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "r", "--no-lookahead"])
     assert code == EXIT_OK, stderr
     assert [o.workers for o in seen] == [expected]
     assert json.loads(stdout)["workers"] == expected
@@ -736,8 +796,6 @@ def test_run_workers_is_passed_to_the_run_options(folder, tmp_path, monkeypatch)
         "--out",
         tmp_path / "r",
         "--no-lookahead",
-        "--ledger",
-        "off",
         "--workers",
         "3",
     ]
@@ -896,7 +954,7 @@ def test_cli_bankrupt_exits_3(tmp_path):
 
     sheet = levered_crash_world().write(tmp_path / "crash")
     out = tmp_path / "run"
-    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off"])
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out])
     assert code == EXIT_DEGRADED, stderr
     assert "quant-lab: [bankrupt] " in stderr and "[degraded_data]" not in stderr
     assert scrub_paths(stderr) == stderr
@@ -919,7 +977,7 @@ def test_cli_ruin_flag_alone_exits_0(tmp_path):
     from backtest_world import levered_crash_world
 
     sheet = levered_crash_world(gross=1.0, crash=-0.95, ruin_level=0.9).write(tmp_path / "ruin")
-    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run", "--ledger", "off"])
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", tmp_path / "run"])
     assert code == EXIT_OK, stderr
     assert json.loads(stdout)["degraded_reasons"] == []
 
@@ -937,9 +995,7 @@ def test_dryrun_bankrupt_exits_3(tmp_path):
 
     sheet = levered_crash_world().write(tmp_path / "crash")
     out = tmp_path / "dry"
-    code, stdout, stderr = cli(
-        ["backtest", "dryrun", sheet, "--out", out, "--workers", "1", "--ledger", "off"]
-    )
+    code, stdout, stderr = cli(["backtest", "dryrun", sheet, "--out", out, "--workers", "1"])
     assert code == EXIT_DEGRADED, stderr
     body = assert_clean_json(stdout, tmp_path)
     assert body["verdict"] == "clean" and body["degraded_reasons"] == ["bankrupt"]
@@ -984,7 +1040,7 @@ def test_plain_box_costs_and_null_text(ran):
 
     result = json.loads((ran[3] / "result.json").read_text(encoding="utf-8"))
     plain = result["plain"]
-    assert plain["costs_text"] == costs_text(result["costs"]) and "before costs" in plain["costs_text"]
+    assert plain["costs_text"] == costs_text(result["costs"]) and "break-even cost" in plain["costs_text"]
     assert NULL_PLAIN_TEXT["relabel"] in plain["null_text"]
     assert "compared on gross returns (before costs); net p " in plain["null_text"]
     assert re.search(r"about -?\d+\.\d\d% a year", plain["mde_text"]), plain["mde_text"]
@@ -1022,7 +1078,7 @@ def test_degraded_ok_exits_0_and_warns(tmp_path):
 
     sheet = levered_crash_world().write(tmp_path / "crash")
     out = tmp_path / "run"
-    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--ledger", "off", "--degraded-ok"])
+    code, stdout, stderr = cli(["backtest", "run", sheet, "--out", out, "--degraded-ok"])
     assert code == EXIT_OK, stderr
     assert "quant-lab: warning [bankrupt] " in stderr and "quant-lab: [bankrupt]" not in stderr
     assert json.loads(stdout)["degraded_reasons"] == ["bankrupt"]
@@ -1079,15 +1135,17 @@ def test_degraded_lines_follow_the_reasons_order(capsys):
     ev = importlib.import_module("quant_lab.backtest.evaluate")
     assert cli.REFERENCE_BANKRUPT_REASON == ev.REFERENCE_BANKRUPT_REASON
     assert cli.EXPOSURE_CLAMPED_REASON == ev.EXPOSURE_CLAMPED_REASON
+    assert cli.NOT_RECORDED_REASON == ev.NOT_RECORDED_REASON
     d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
-                              "net_leg_exposure_clamped"],
+                              "net_leg_exposure_clamped", "not_recorded"],
          "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
     cli._report_degraded(
         d, "the result's decision", {"reference_bankrupt": "2024-01-31", "exposure_raw": 12.0}
     )
     lines = capsys.readouterr().err.splitlines()
     tags = [ln.split("]")[0].split("[")[-1] for ln in lines]
-    assert tags == ["degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped"]
+    assert tags == ["degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped", "not_recorded"]
+    assert "not_recorded" not in lines[0]
     assert "net_leg_reference_bankrupt" not in lines[0] and "net_leg_exposure_clamped" not in lines[0]
     assert "12" in lines[3]
 
@@ -1127,7 +1185,7 @@ def test_degraded_ok_turns_every_line_into_a_warning(capsys):
     from quant_lab import cli
 
     d = {"degraded_reasons": ["too_few_observations", "bankrupt", "net_leg_reference_bankrupt",
-                              "net_leg_exposure_clamped"],
+                              "net_leg_exposure_clamped", "not_recorded"],
          "bankrupt": {"session": "2024-02-01", "mode": "stop"}}  # fmt: skip
     code = cli._report_degraded(
         d,
@@ -1139,8 +1197,58 @@ def test_degraded_ok_turns_every_line_into_a_warning(capsys):
     assert code == cli.EXIT_OK
     assert [ln.split("]")[0] for ln in lines] == [
         f"quant-lab: warning [{c}"
-        for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped")
+        for c in ("degraded_data", "bankrupt", "reference_bankrupt", "exposure_clamped", "not_recorded")
     ]
+
+
+# --- show -------------------------------------------------------------------------------------------------------
+
+
+def test_cli_show(tmp_path):
+    from ledger_game import LedgerGame
+
+    g = LedgerGame(tmp_path)
+    code, stdout, stderr = cli(["backtest", "show", g.dirs[0], "--ledger", g.ledger])
+    assert code == EXIT_OK, stderr
+    out = assert_clean_json(stdout, tmp_path)
+    assert out["since"]["runs_after"] == 19 and out["since"]["status"] == "runs_after"
+    assert out["plain"].startswith("Šidák p on today's count") and out["decision"]["correction"] == "sidak"
+    assert (
+        "runs_recorded_after" in {n["code"] for n in out["notices"]}
+        and out["run_id"] == g.first.result.run_id
+    )
+    code, stdout, _ = cli(["backtest", "show", g.dirs[0], "--ledger", "off"])
+    assert code == EXIT_OK and json.loads(stdout)["since"]["status"] == "not_checked"
+
+
+def test_cli_show_reads_the_default_ledger(tmp_path, monkeypatch):
+    from ledger_game import LedgerGame
+
+    g = LedgerGame(tmp_path, between=1)
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(g.ledger))
+    code, stdout, stderr = cli(["backtest", "show", g.dirs[-1]])
+    assert code == EXIT_OK, stderr
+    assert json.loads(stdout)["since"]["status"] == "current"
+
+
+def test_cli_show_on_a_failed_dir_exits_1(tmp_path):
+    write_status(tmp_path / "f", "failed", "decisions", 0, 1, error="boom")
+    code, stdout, stderr = cli(["backtest", "show", tmp_path / "f"])
+    assert code == EXIT_ERROR and "[run_not_completed]" in stderr and stdout == ""
+    code, _, stderr = cli(["backtest", "show", tmp_path / "missing"])
+    assert code == EXIT_ERROR and "[bad_result]" in stderr and str(tmp_path) not in stderr
+
+
+def test_cli_show_a_7beb545_run_directory(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    run, led = tmp_path / "run", tmp_path / "ledger"
+    shutil.copytree(fixtures / "run_7beb545", run)
+    shutil.copytree(fixtures / "ledger_7beb545", led, ignore=shutil.ignore_patterns("README"))
+    code, stdout, stderr = cli(["backtest", "show", run, "--ledger", led])
+    assert code == EXIT_OK, stderr
+    out = assert_clean_json(stdout, tmp_path)
+    assert out["since"]["status"] == "current" and out["decision"]["correction"] == "dsr"
+    assert "run_matched_by_content" in {n["code"] for n in out["notices"]}
 
 
 @pytest.mark.parametrize(

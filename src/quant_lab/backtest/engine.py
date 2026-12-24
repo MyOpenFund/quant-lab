@@ -512,7 +512,7 @@ def _recorded_run(
                        "the search counts do not include it")
         )  # fmt: skip
         return res
-    from quant_lab.backtest.search import SearchLedger, ledger_statistic, replay_hash, resolve_ledger
+    from quant_lab.backtest.search import SearchLedger, ledger_route, ledger_statistic, replay_hash
 
     book = SearchLedger(opts.ledger)
     run_id: list[str] = []
@@ -548,12 +548,37 @@ def _recorded_run(
                        "other predictions is another trial (a variant of its own); internal reruns pass "
                        "RunOptions(ledger=False)")
         )  # fmt: skip
-    if opts.ledger is not None and book.path.resolve() != resolve_ledger().resolve():
-        res.disclosures.append(
-            Disclosure("private_ledger", "the run was recorded in a ledger of its own (RunOptions.ledger), not "
-                       "the shared one: the shared counts do not include it")
-        )  # fmt: skip
+    res.ledger["route"] = ledger_route(opts.ledger)  # the evaluation discloses a ledger off the home one
     return res
+
+
+def _cost_and_rate_disclosures(sheet, catalog, intervals, book) -> list[Disclosure]:
+    """``traded_without_cost`` (the classes that traded with no ``cost_bp`` declared, beside ``no_costs`` when some
+    class declares one; its count the trades) and the cash rate's ``decimal_rate_above_one`` and ``cash_rate_high``
+    (``validate``'s warnings on the series known at ``period.as_of``)."""
+    from quant_lab.backtest.validate import cash_rate_series, cash_rate_warnings
+
+    out = []
+    if not all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
+        per: dict[str, int] = {}
+        for rec in intervals:
+            for tr in rec.trades:
+                c = book.class_of(tr.entity)
+                if c is not None and sheet.instruments[c].cost_bp is None:
+                    per[c] = per.get(c, 0) + 1
+        if per:
+            what = ", ".join(f"{c} ({k} trade{'s' if k != 1 else ''})" for c, k in sorted(per.items()))
+            out.append(Disclosure("traded_without_cost", f"traded without a declared cost_bp: {what}; these trades "
+                                  "are booked gross of costs (declare 0 for a class that truly costs nothing)",
+                                  sum(per.values())))  # fmt: skip
+    if sheet.cash.rate is not None:
+        try:
+            rates = cash_rate_series(sheet, catalog)
+        except QuantLabError:
+            rates = None
+        if rates is not None:
+            out.extend(Disclosure(p.code, p.message) for p in cash_rate_warnings(sheet, rates))
+    return out
 
 
 def _run(
@@ -1072,6 +1097,7 @@ def _run(
             f"reuse_after_sessions, {ledger.reversed_share:.2%} of equity booked back", counters["reversals"]))  # fmt: skip
     if all(c.cost_bp in (None, 0.0) for c in sheet.instruments.values()):
         disc.append(Disclosure("no_costs", "no transaction costs declared: results are gross of costs"))
+    disc.extend(_cost_and_rate_disclosures(sheet, catalog, res.intervals, book))
     if sheet.cash.rate is None:  # the sheet declares no rate: every day is without one, by design
         days = counters.pop("cash_rate_missing_days", 0)
         counters["no_cash_rate_days"] = days

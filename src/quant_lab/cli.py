@@ -9,7 +9,8 @@ is not degraded data (panel methods have none): the report lists it under limita
 exits ``3`` too, after writing the run directory, when the run's decision lists degraded reasons
 (``degraded_reasons``: the ``not_enough_data`` reasons, ``[degraded_data]`` on stderr, then ``bankrupt``,
 ``[bankrupt]``, then ``net_leg_reference_bankrupt``, ``[reference_bankrupt]``, then ``net_leg_exposure_clamped``,
-``[exposure_clamped]``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
+``[exposure_clamped]``, then ``not_recorded``, ``[not_recorded]``: a run recorded in no search ledger, so
+``--ledger off`` exits ``3``), and so does ``backtest dryrun`` (its real run's decision) when its verdict is ``clean``;
 ``--degraded-ok`` on either exits ``0`` and prints those lines as warnings. A ``suspect`` dry run exits ``1``
 (``[dryrun_suspect]``) after writing ``dryrun.json``.
 
@@ -44,8 +45,10 @@ Subcommands (``quant-lab <command> --help`` for the options):
 - ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
   prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
   ``schema`` prints every one;
-- ``backtest run|status|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy backtests" in
-  ``docs/BACKTEST.md``);
+- ``backtest run|status|show|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy
+  backtests" in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
+  later (``read_result``: the plain line prefixed "Šidák p on today's count X (on the count then Y; at the run: recorded
+  Z by <route>)", the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -77,6 +80,7 @@ from quant_lab.backtest import (
     dry_run_sheet,
     explain_sheet,
     load_sheet,
+    read_result,
     read_status,
     run_backtest,
     sheet_hash_status,
@@ -499,10 +503,11 @@ VACUOUS_LOOKAHEAD_EXIT = EXIT_OK
 # ``readable`` [OURS: a client gets one signal for a journal that does not check].
 UNREADABLE_CHECK = "readable"
 # A complete run whose decision lists degraded reasons (``degraded_reasons``: the ``not_enough_data`` reasons, then
-# ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``; exploratory runs included)
-# exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that order: ``quant-lab:
-# [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``, ``[reference_bankrupt] ...``
-# and ``[exposure_clamped] ...``: "the run cannot answer" is not a success [OURS]. ``--degraded-ok`` exits
+# ``bankrupt``, then ``net_leg_reference_bankrupt``, then ``net_leg_exposure_clamped``, then ``not_recorded``;
+# exploratory runs included) exits ``EXIT_DEGRADED`` after every file is written, one stderr line each, in that
+# order: ``quant-lab: [degraded_data] ...`` for the data reasons (phase 1's line), ``[bankrupt] ...``,
+# ``[reference_bankrupt] ...``, ``[exposure_clamped] ...`` and ``[not_recorded] ...`` (``--ledger off``): "the run
+# cannot answer" is not a success [OURS]. ``--degraded-ok`` exits
 # ``EXIT_OK`` instead and prints the same lines as warnings (``quant-lab: warning [<code>] ...``). An error exit (a
 # failed look-ahead test or journal check, a suspect dry run) takes precedence either way.
 DEGRADED_CODE = "degraded_data"
@@ -511,6 +516,9 @@ REFERENCE_BANKRUPT_REASON = "net_leg_reference_bankrupt"  # evaluate.REFERENCE_B
 REFERENCE_BANKRUPT_CODE = "reference_bankrupt"
 EXPOSURE_CLAMPED_REASON = "net_leg_exposure_clamped"  # evaluate.EXPOSURE_CLAMPED_REASON (a test checks)
 EXPOSURE_CLAMPED_CODE = "exposure_clamped"
+NOT_RECORDED_REASON = (
+    "not_recorded"  # evaluate.NOT_RECORDED_REASON (a test checks); its line has the same code
+)
 
 
 def _degraded_reasons(decision: dict | None) -> list[str]:
@@ -529,9 +537,8 @@ def _degraded_lines(decision: dict | None, where: str, net_leg: dict | None = No
     result's block) and ``exposure_clamped`` (a book beyond the matched book's bound; its raw exposure)."""
     reasons = _degraded_reasons(decision)
     out = []
-    data = [
-        r for r in reasons if r not in (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON)
-    ]
+    own = (BANKRUPT_CODE, REFERENCE_BANKRUPT_REASON, EXPOSURE_CLAMPED_REASON, NOT_RECORDED_REASON)
+    data = [r for r in reasons if r not in own]
     if data:
         out.append((DEGRADED_CODE, f"the data cannot answer: {data} (see {where})"))
     if BANKRUPT_CODE in reasons:
@@ -549,6 +556,10 @@ def _degraded_lines(decision: dict | None, where: str, net_leg: dict | None = No
         what = "an exposure" if raw is None else f"the exposure {raw:g}x"
         msg = f"{what} is beyond the matched book's bound: the net leg cannot judge"
         out.append((EXPOSURE_CLAMPED_CODE, f"{msg} (see {where})"))
+    if NOT_RECORDED_REASON in reasons:
+        msg = ("the run is recorded in no search ledger (--ledger off): nothing counts the variants tried, so "
+               "the rule is never attainable")  # fmt: skip
+        out.append((NOT_RECORDED_REASON, f"{msg} (see {where})"))
     return out
 
 
@@ -595,11 +606,13 @@ def _workers_arg(text: str) -> int:
 
 
 def _ledger_shown(arg: Path | Literal[False] | None, base: Path) -> str:
-    """Where the run was recorded, without an absolute path: ``off``, ``default`` (``QUANT_LAB_LEDGER``, else
-    ``~/.quant-lab/ledger/``) or the given directory as ``_shown`` prints it."""
+    """Where the run was recorded, without an absolute path: ``off``, ``environment`` (``QUANT_LAB_LEDGER``),
+    ``home`` (``~/.quant-lab/ledger/``) or the given directory as ``_shown`` prints it."""
     if arg is False:
         return LEDGER_OFF
-    return "default" if arg is None else _shown(arg, base)
+    if arg is None:
+        return "environment" if os.environ.get("QUANT_LAB_LEDGER") else "home"
+    return _shown(arg, base)
 
 
 def _warn(code: str, message: str) -> None:
@@ -702,6 +715,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
             "ledger": {
                 "dir": _ledger_shown(args.ledger, base),
                 "recorded": res.ledger["recorded"],
+                "run_id": res.ledger["run_id"],
+                "route": res.ledger.get("route"),
                 "prefix_hash": res.ledger["prefix_hash"],
             },
             "search": _search_summary(result.search),
@@ -812,9 +827,11 @@ def _backtest_validate(args: argparse.Namespace) -> int:
 
 
 def _backtest_explain(args: argparse.Namespace) -> int:
-    """``explain_sheet`` as JSON with the sheet's id and hash, or (``--text``) its text alone."""
+    """``explain_sheet`` as JSON with the sheet's id and hash, or (``--text``) its text alone; ``--with-data``
+    builds the sheet's sources (paths relative to the sheet) so the text states the period's mean cash rate."""
     sheet = load_sheet(args.sheet)
-    ex = explain_sheet(sheet)
+    catalog = build_sheet_catalog(sheet, Path(args.sheet).parent) if args.with_data else None
+    ex = explain_sheet(sheet, catalog=catalog)
     if args.text:
         sys.stdout.write(ex.text)
     else:
@@ -825,7 +842,16 @@ def _backtest_explain(args: argparse.Namespace) -> int:
 
 
 def _backtest_status(args: argparse.Namespace) -> int:
-    _print_json(observed_status(args.dir))
+    """``observed_status`` as JSON; exit 1 when the run failed (an interrupted run included), else 0, so a
+    client polling a run reads the outcome from the exit code."""
+    body = observed_status(args.dir)
+    _print_json(body)
+    return EXIT_ERROR if body["state"] == "failed" else EXIT_OK
+
+
+def _backtest_show(args: argparse.Namespace) -> int:
+    ledger = "off" if args.ledger is False else args.ledger
+    _print_json(read_result(args.dir, ledger=ledger).to_dict())
     return EXIT_OK
 
 
@@ -1020,7 +1046,8 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=_compare)
 
     bt = sub.add_parser(
-        "backtest", help="strategy backtests: run, status, journal check, validate, explain, dryrun, report"
+        "backtest",
+        help="strategy backtests: run, status, show, journal check, validate, explain, dryrun, report",
     ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
@@ -1064,10 +1091,21 @@ def _parser() -> argparse.ArgumentParser:
     degraded_ok_flag(sp)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
-    sp = bt.add_parser("status", help="the status file of a run directory")
+    sp = bt.add_parser("status", help="the status file of a run directory; exit 1 when the run failed")
     sp.add_argument("dir", type=Path)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_status))
+    sp = bt.add_parser("show", help="a completed run's result read later, with the runs recorded since")
+    sp.add_argument("dir", type=Path)
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger to read, or 'off' to read none (default: QUANT_LAB_LEDGER, else ~/.quant-lab/ledger/)",
+    )
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_show, unexpected="show_failed"))
     journal = bt.add_parser("journal", help="journal tools").add_subparsers(
         dest="journal_action", required=True, parser_class=_Parser
     )
@@ -1087,6 +1125,11 @@ def _parser() -> argparse.ArgumentParser:
     fmt = sp.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="the default: JSON with the text and its sections")
     fmt.add_argument("--text", action="store_true", help="print the plain text alone")
+    sp.add_argument(
+        "--with-data",
+        action="store_true",
+        help="read the sheet's sources to state the period's mean cash rate",
+    )
     sp.set_defaults(fn=_json_errors(_backtest_explain, unexpected="explain_failed"))
     sp = bt.add_parser("dryrun", help="the dry run of a sheet; writes dryrun.json; exit 1 when suspect")
     sp.add_argument("sheet", type=Path)

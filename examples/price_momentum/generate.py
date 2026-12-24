@@ -12,7 +12,7 @@ The closes are raw, as an exchange prints them:
 - ``SPLITS`` lists three splits (entity, ex-date, factor), announced the same way; the close is divided by the
   factor on the ex-date.
 
-Prices start at ``DATA_START``, half a year before the backtest period (2015-01-01 to 2019-12-31), so the
+Prices start at ``DATA_START``, half a year before the backtest period (2010-01-01 to 2019-12-31), so the
 momentum look-back is filled at the first decision. The universe (series ``members``) holds every entity from
 the start but two: ``ENTRANT`` lists and joins on ``ENTRY_DATE``; ``DELISTED`` prints its last close on
 ``LAST_PRINT`` and then nothing more, no final price and no exit row (the engine's delisting policy closes it).
@@ -51,10 +51,10 @@ from quant_lab.pit.calendar import TradingCalendar
 
 SEED = 7
 CALENDAR = "XNYS"
-DATA_START = date(2014, 6, 2)
+DATA_START = date(2009, 6, 1)
 DATA_END = date(2019, 12, 31)
 N_ENTITIES = 30
-DRIFT = 0.0004  # daily drift per unit of z: the planted effect
+DRIFT = 0.0006  # daily drift per unit of z: the planted effect (chosen on a grid, docs/BACKTEST.md, Examples)
 RHO = 0.999  # persistence of z
 NOISE = 0.015  # daily noise
 START_PRICE = (20.0, 120.0)  # first close drawn uniformly in this range
