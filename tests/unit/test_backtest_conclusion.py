@@ -454,3 +454,109 @@ def test_today_count_overrides():
     c = concl(body(corrected_p=0.01), count=40.0, tries=40, corrected_p=0.3)
     assert c["status"] == "cannot_conclude" and c["numbers"]["tries"] == 40
     assert c["numbers"]["corrected_level"] == pytest.approx(sidak_level(0.05, 40))
+
+
+# --- review findings -------------------------------------------------------------------------------------------
+
+
+def test_clear_loss_prints_its_best_case_signed():
+    c = concl(body(estimate=-0.05 / DAY, se=0.01 / DAY, corrected_p=0.999), net_mean_annual=-0.055)
+    assert c["numbers"]["best_annual"] < 0
+    assert "(-3.0 % a year against cash)" in c["text"]
+
+
+def test_a_loss_is_never_called_a_gain():
+    sig = concl(body(direction="two_sided", estimate=-0.04 / DAY, corrected_p=0.01))
+    assert sig["status"] == "significant" and "this loss is unlikely to be luck" in sig["text"]
+    noisy = concl(body(estimate=-0.01 / DAY, se=0.012 / DAY, corrected_p=0.8), useful_gain=-1.0)
+    assert noisy["case"] == "noise" and "this gain" not in noisy["text"] and "this loss" in noisy["text"]
+    less_up = concl(
+        body(direction="less", estimate=0.01 / DAY, se=0.012 / DAY, corrected_p=0.8), useful_gain=-1.0
+    )
+    assert "shortfall could be luck" not in less_up["text"]
+
+
+def test_years_needed_counts_from_the_threshold():
+    # threshold 2 % a year: a 3 % gain is 1 % beyond it; detectable is a distance beyond the threshold
+    b = body(threshold=0.02 / DAY, estimate=0.03 / DAY, se=0.012 / DAY, corrected_p=0.3)
+    c = concl(b, useful_gain=0.03)
+    nb = c["numbers"]
+    assert nb["years_needed"] is None and nb["years_needed_over_cap"]  # 10 x (3.5/1)^2 = 122 years
+    assert "beyond the threshold" in c["why"]
+
+
+def test_null_reasons_do_not_block_an_answer_the_main_test_gives():
+    c = concl(body(corrected_p=0.6, degraded=("independent_shifts_below_min",)))
+    assert (c["status"], c["case"]) == ("cannot_conclude", "noise")
+    sig = concl(body(corrected_p=0.01, degraded=("null_draws_below_20",)))
+    assert sig["status"] == "cannot_answer" and sig["reasons"][0]["code"] == "null_draws_below_20"
+    bk = concl(body(corrected_p=0.6, degraded=("bankrupt", "null_draws_below_20")))
+    assert bk["status"] == "cannot_answer" and [r["code"] for r in bk["reasons"]] == ["bankrupt"]
+
+
+def test_signal_link_never_prints_a_missing_number():
+    for b in (body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.01, null="fail"),
+              body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.4)):  # fmt: skip
+        c = concl(b, net_mean_annual=None)
+        for t in (c["text"], c["why"], c["gain"]["text"]):
+            assert "not available a year" not in t and "a year" not in t, t
+            assert "not available" not in t.replace("is not available for a rank", ""), t
+
+
+def test_a_missing_estimate_is_not_a_missing_hypothesis():
+    c = concl(body(estimate=None, corrected_p=None))
+    assert "no hypothesis" not in c["gain"]["text"] and "could not be measured" in c["gain"]["text"]
+    assert "+4.5 %" in c["gain"]["text"]
+    cut = concl(dict(body(), decision=None))
+    assert "no hypothesis" not in cut["gain"]["text"] and cut["gain"]["gains"] == "yes"
+
+
+def test_a_book_identical_to_its_reference_has_nothing_to_judge():
+    c = concl(body(estimate=0.0, se=0.0, corrected_p=1.0))
+    assert c["status"] == "cannot_answer" and c["reasons"][0]["code"] == "nothing_to_judge"
+    assert "not available" not in c["text"]
+
+
+def test_no_scientific_notation_in_sentences():
+    block = {"numbers": {"count": 123.4, "small": 1.2e-5, "n": 2.53}}
+    assert cm.fill("{{ numbers.count | num }}", block) == "123"
+    assert cm.fill("{{ numbers.small | num }}", block) == "0.000012"
+    assert cm.fill("{{ numbers.n | num }}", block) == "2.5"
+
+
+def test_non_finite_inputs_never_reach_a_sentence():
+    b = body(corrected_p=0.3)
+    b["search"]["trials"]["n_eff"] = float("nan")
+    c = concl(b, net_mean_annual=float("nan"), volatility_annual=float("nan"))
+    for t in (c["text"], c["why"], c["gain"]["text"]):
+        assert "nan" not in t.lower(), t
+    assert c["numbers"]["volatility_annual"] is None
+    zero_nu = body()
+    zero_nu["registered"]["nu"] = 0
+    assert "nan" not in concl(zero_nu)["text"].lower()
+
+
+def test_attainable_guards_significant_on_every_path():
+    b = body()
+    b["decision"]["attainable"] = False
+    assert concl(b)["status"] == "cannot_answer"
+    assert concl(b, corrected_p=0.01)["status"] == "cannot_answer"
+    small = body(estimate=0.004 / DAY, se=0.001 / DAY, corrected_p=0.001)
+    small["decision"]["attainable"] = False
+    assert concl(small)["case"] == "plain"
+
+
+def test_counts_read_as_words():
+    one = concl(body(corrected_p=0.3, tries=1, n_eff=1.0))
+    assert "1 try counted" in one["text"] and "1 tries" not in one["text"]
+    short = concl(body(corrected_p=0.3, n=100))
+    assert "over 0 years" not in short["text"] and "0.4 years" in short["text"]
+
+
+def test_sharpe_needed_refuses_bad_inputs():
+    from quant_lab.errors import QuantLabError
+
+    with pytest.raises(QuantLabError):
+        sharpe_needed(10, 1, "sideways")
+    with pytest.raises(QuantLabError):
+        sharpe_needed(10, 0, "greater")
