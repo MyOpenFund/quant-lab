@@ -895,19 +895,13 @@ def _leg_of(result: StrategyResult) -> tuple[str, float | None, float | None]:
     """``(leg, registered p, net leg p)`` from the result's recorded blocks: ``net_leg`` when the net leg judged the
     analytic leg, ``full_n`` for a long-biased book's plain leg (beyond ``evaluate.FULL_N_GAP``, the net leg not
     judging nor clamped), else ``registered``."""
-    reg = result.registered or {}
-    p = reg.get("p_one_sided")
-    nl = result.net_leg or {}
-    d = result.decision or {}
-    judged = nl.get("judged") or {}
-    if d.get("analytic_leg") == "net_leg":
-        return "net_leg", p, judged.get("p_one_sided")
-    from quant_lab.backtest.evaluate import FULL_N_GAP
+    from quant_lab.backtest.conclusion import leg_kind
 
-    gap = nl.get("gap")
-    if gap is not None and abs(float(gap)) > FULL_N_GAP and not nl.get("clamped"):
-        return "full_n", p, None
-    return "registered", p, None
+    p = (result.registered or {}).get("p_one_sided")
+    kind = leg_kind({"decision": result.decision, "net_leg": result.net_leg})
+    if kind == "net_leg":
+        return kind, p, ((result.net_leg or {}).get("judged") or {}).get("p_one_sided")
+    return kind, p, None
 
 
 def _recorded_count(result: StrategyResult, leg: str) -> float | None:
