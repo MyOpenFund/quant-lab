@@ -669,3 +669,11 @@ def test_a_compounded_loss_with_a_positive_mean_is_explained():
     assert c["gain"]["gains"] == "no" and "swing enough" in c["gain"]["text"]
     plain = concl(body(cagr=0.05, estimate=0.03 / DAY, corrected_p=0.3), reference_compounded=0.02)
     assert "swing" not in plain["gain"]["text"]
+
+
+def test_costs_sentence_only_when_the_costs_turn_it():
+    b = body(cagr=-0.01, estimate=-0.01 / DAY, corrected_p=0.9, mean_gross=0.02 / DAY)
+    b["costs"]["mean_cost"] = 0.03 / DAY
+    assert "Before costs it gains" in concl(b, reference_compounded=0.0)["gain"]["text"]
+    b["costs"]["mean_cost"] = 0.005 / DAY  # gross minus costs still positive: the costs did not turn it
+    assert "Before costs" not in concl(b, reference_compounded=0.0)["gain"]["text"]

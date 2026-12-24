@@ -681,7 +681,9 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
         key += ".nocomp" if comp is not None else ".short"
     out["text"] = fill(TEMPLATES[key], {"gain": out})
     gross = out["gross_annual"]
-    if out["gains"] == "no" and leg.direction != "less" and gross is not None and gross > 0.0:
+    cost = _num(costs.get("mean_cost"))
+    eaten = gross is not None and cost is not None and gross > 0.0 >= gross - cost * PERIODS_PER_YEAR
+    if out["gains"] == "no" and leg.direction != "less" and eaten:  # the costs, not the market, turned it
         out["text"] += TEMPLATES["gain.costs"]
     if vs_comp is not None and (vs_comp > 0.0) != (vs > 0.0) and vs != 0.0:
         out["text"] += TEMPLATES["gain.swings" if vs > 0.0 else "gain.swings.up"]
