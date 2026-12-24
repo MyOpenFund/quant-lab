@@ -38,7 +38,9 @@ COST_MULTIPLES = (2.0, 5.0)
 
 
 def session_cost_terms(res: BacktestResult) -> tuple[np.ndarray, np.ndarray]:
-    """Per row of ``res.equity``: the booked trading costs and the traded value (``sum |trade.value|``), each over
+    """Per row of ``res.equity``: the booked trading costs and the traded value (``sum |trade.value|``, the
+    orders of one name filling on one print counted at their net value; a fill
+    re-priced at a corrected print adds its cost and traded value differences on its fill session), each over
     the previous attribution equity (the initial equity for the first row). A trade of a session without an equity
     row joins the last row, as ``nulls.gross_returns`` places it. A row whose previous attribution equity is not
     above 0 (``on_bankrupt: continue`` after a fall to zero) is NaN in both, so ``cost_sensitivity`` drops it. Cut
@@ -51,10 +53,18 @@ def session_cost_terms(res: BacktestResult) -> tuple[np.ndarray, np.ndarray]:
     cost = np.zeros(n)
     traded = np.zeros(n)
     for rec in res.intervals:
+        net: dict[tuple, float] = {}  # the orders of one name filling on one print trade their net value
         for tr in rec.trades:
             i = pos.get(tr.session, n - 1)
             cost[i] += tr.cost
-            traded[i] += abs(tr.value)
+            key = (tr.entity, tr.session, tr.fill_at)
+            net[key] = net.get(key, 0.0) + tr.value
+        for (_, s, _), v in net.items():
+            traded[pos.get(s, n - 1)] += abs(v)
+        for rp in getattr(rec, "repriced", ()):  # a fill re-priced at a corrected print, on its fill session
+            i = pos.get(rp.session, n - 1)
+            cost[i] += rp.d_cost
+            traded[i] += rp.d_traded
     lv = eq["attribution"].to_numpy(dtype=float)
     prev = np.concatenate([[float(res.result_inputs["initial_equity"])], lv[:-1]])
     with np.errstate(divide="ignore", invalid="ignore"):

@@ -373,6 +373,96 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `search` gains `recorded` (`family` `"*"` for the whole ledger) and its `costs` `loses_before_costs`.
   `run_lock` retries for `jobs.LOCK_RETRY_SECONDS` (a status probe never refuses a starting run) and
   `observed_status` re-reads a status the probe found unlocked.
+- **Sheet fields for closes, carried orders, stopped prices and reused ids.** `schedule.time` and
+  `execution.availability.cutoff_local` default to `close`, with `schedule.close_margin` (0 minutes);
+  `execution.unfilled` (`carry_closed`, or `cancel`); `universe.delisting.prices_stop_share` (0.9, none: off) and
+  `reuse_after_sessions` (60, at least `stale_sessions + 2`); `evaluation.search.ledger_family_ratio` (5, out of the
+  variant hash). Model params are hashed as the model validates them (`models.base.params_dump`).
+- **Decisions and the price cutoff at each calendar's close.** At the defaults a decision is taken at its
+  session's close (`close_utc`, early closes included, plus `close_margin`) and a price known before the
+  session's close trades at it; `AvailabilityRule` compares instants (its `cutoff_local` accepts `close`, its
+  default; `cutoff_instant(day)`), which fixes `24/7`, where every decision went to the next session. Daily
+  sheets off XNYS at the defaults now fill (at 16:00 their orders were replaced before their session).
+  `validate`'s `fill_time` question is worded from the calendar's close.
+- **The data fingerprint identifies the data.** Snapshot inputs carry their source's table roles other than
+  `observations` (`SnapshotInput.roles`), so reading a table as system knowledge changes the fingerprint (a prepared
+  run of the other reading is `[prepared_mismatch]`). File sources hash the bytes they parse; a file changed on disk
+  after it was read refuses the run (`[source_changed]`); `collect_inputs(basis="disk")` and the sources'
+  `disk_fingerprint()` hash the disk as it stands, `read_fingerprint()` and `basis="read"` the bytes read
+  (`sources.base.source_inputs`; every catalog view forwards both); `verify_snapshot` refuses a changed disk and a
+  catalog that read other bytes than the disk holds. `load_embedding_set` takes `files=` (bytes
+  already read).
+- **Dates of input rows.** A close, level or return dated more than one session after the local date of its
+  `known_at` is refused (`[dated_after_known]`, `instruments.DATED_AFTER_KNOWN_SLACK_SESSIONS`). A dividend or split
+  dated on a day that is not a session moves to the next session in both `non_session_rows` modes
+  (`actions_moved_to_session`), in the tracker, `MarketReader` and the reference path; two landing on one session
+  are refused (`[action_session_collision]`), and so is a post-split dividend moved across a split
+  (`[dividend_crosses_split]`); both read the latest non-neutral value of each date up to the period's end. Rows known
+  before their session's close are counted (`value_rows_known_before_close`). `validate` lists the first refusal of
+  each series (`InstrumentBook.input_problems`).
+- **Corrected fills re-priced.** A fill at a print corrected later (the same evening or after the next print) is
+  re-priced at constant units: cash pays the value and cost differences in a new `repricing` leg at the fill
+  session, the value held through a print corrected after the next one is attributed back to that session, and
+  the counter and disclosure `fills_repriced` replace the counter `fills_on_corrected_prices`. The journal lines
+  gain `repriced` (omitted when empty), read by the cash recompute, `nulls.gross_returns` and
+  `costs.session_cost_terms`; the check with data gains `repricing_rederived` (both ways). `OlderCorrection` gains
+  `ratio`, `carried_to` and `after`; a correction's ratio is the level's (a dividend booked in the corrected
+  session's growth does not scale), and through such a dividend the level from the next mark on is rescaled by
+  `after`. A corrected resume print moves its reversal. `late_dividend_through_bad_print` discloses a late
+  action's cash grown through a print corrected later (not redone); a rescale that leaves a flow unattributed is
+  `[ledger_rescale]`. A delisted holding's fill at its corrected stale mark is re-priced too, and its exit-return change goes
+  to the delisting session. The registered statistic's booked returns place an older correction on its session.
+  `repricing_large` and `benchmark_fills_repriced` are disclosed.
+- **Orders replaced before their session.** A schedule whose orders mostly go to a session that closes after the
+  next decision (an explicit 16:00 daily off XNYS, `lag_sessions: 1` daily) is refused, `[orders_cannot_fill]`,
+  before the ledger records it: at least `execution.ORDERS_REPLACED_REFUSE_SHARE` (0.5) of the decisions and at
+  least `ORDERS_REPLACED_REFUSE_MIN` (5) of them. The refusal names its fixes (a lag of 0 first, `cutoff_local:
+  close` to trade the same session, the defaults, deciding less often); below it the run discloses
+  `orders_replaced_before_session` with the orders cancelled. `validate` reports it at `schedule.time` (at
+  `execution.availability.lag_sessions` for a lagged schedule) and, with a catalog, warns
+  `fills_wait_for_publication` (`FILLS_WAIT_WARN_SHARE`, 0.1) with a fix the sheet accepts.
+- **Carried orders** (`execution.unfilled: carry_closed`, the default). An order still unfilled at the next
+  decision whose session has closed (its price published late, or the name did not trade) is kept pending, and
+  the next orders are sized net of it (`w E / L - u_held - u_carried`, over the target's names, the held names and
+  the names with a carried order); `orders_carried` counts and discloses them. `cancel` cancels them as before
+  (`cancelled_after_session_closed`) and reproduces the `7beb545` booking. A carried order on a name stale at a
+  decision taken before the close is cancelled `stale` at the decision. Several orders of one name filling on one
+  print book one trade of their net units, one cost on the net value (each order keeps its record, the cost split
+  by `|units|`); `filled_after_first_session` discloses a fill at a session after the order's first. Turnover and
+  exposure at a decision count carried units as held at the last level (none at an equity at or below zero);
+  `PortfolioState.pending` shows them to a model. The executor protocol is `settle(at) -> (cancelled, carried)`,
+  `place`, `on_mark` (a list of trades), `cancel` (a count) and `pending()` (a list of orders per entity, oldest
+  first); `DefaultExecutor` and `get_executor` take the required keywords `calendar` and `unfilled`.
+- **The journal of carried and netted orders.** Journal lines gain `carried` (omitted when empty: `{entity,
+  decision, units, first_session, value}`) and each cancellation its order's `decision` (omitted when unknown), so
+  a journal written before hashes as written. Without data, each order is followed from its decision to its one
+  fill or cancellation (carried once per line at every decision between, constant units and first session; a
+  carried trade is its carried value grown to the fill; a cancellation of an earlier decision's order has its
+  carried line); a decision without a target holds trades of carried orders only; a moved target name has an order
+  (`journal.ORDER_WEIGHT_TOL`); exposure and turnover add the carried values; a name's fills on one print tie to
+  one trade step at their net value, share one level and split the cost by `|units|`. With data: a carried
+  order's session had closed by the carrying decision and its fill was not known then; under `carry_closed` an
+  `unfilled` cancellation's session had not closed; a netted cost is the net value at the class's `cost_bp`.
+  `costs.session_cost_terms` counts a netted fill at its net value as traded.
+  The check with data re-derives the lines' `levels` from the revisions of booked prints both ways
+  (`levels_rederived`); the reference records a revision of a reused id's first print, as the ledger books one.
+- **A price file that stops, sparse prints.** When a share of at least the class's `prices_stop_share` (its own,
+  `off` to disable it, else the universe's 0.9) of the names live at the start of a window of `stale_sessions + 1`
+  closes goes stale in it (a staggered stop, renamed ids), the run is refused (`[prices_stop]`). The rule is replayed
+  before the run close by close on the prints known then (publication lags), so a refused run records no ledger
+  entry; a class whose prices all stop before the period is refused too, and so are names printing sparsely, each
+  name's spacing at or above `stale_sessions` (`[sparse_prints]`); `validate` reports both. `names_stopped_together`
+  (3), `sparse_names` and `constant_prints_at_end` are disclosed (`universe.pre_run_checks`, `StopWindow`,
+  `prices_stop_check`, `class_share`; `universe.delisting.names_stopped_together` and `sparse_share` are sheet
+  fields). `PointInTimeView.panel_first_known` is a logged read.
+- **Reused ids and bounded reversals.** A name that prints again after at least `reuse_after_sessions` sessions
+  without a price is a new instrument (tracker, `MarketReader`, ledger, reference, journal check and
+  `next_period_returns` alike): the restart keeps the actions dated after it, `MarketReader` decides it on the
+  prints in arrival order, and a class sets `resume_beyond_bound: reverse` for permanent ids. Shorter gaps book the
+  reversal. Disclosed: `delisting_reversed` (and the counter `reversals`), `prices_resumed_as_new` (the amount not
+  booked back for a held name, from `FirstMark.across`), `late_after_reuse` and `implausible_growth`
+  (`universe.delisting.implausible_growth`, 5). `MarkTracker(book, reuse_after_sessions=)`,
+  `InstrumentBook(..., reuse_after_sessions=)`.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -415,6 +505,75 @@ written against the development tree:
   client that polls `status.json` must accept the new phases.
 - A long-only or levered book's `decision.analytic_p_corrected` and minimum detectable effect change (the net
   leg); the `costs` question of a short book now asks the borrow fee.
+- **Sheet, booking and variant hashes change once more**: the new defaulted fields (`schedule.time` and
+  `close_margin`, `execution.availability.cutoff_local` and `unfilled`, `universe.delisting.prices_stop_share`,
+  `reuse_after_sessions`, `implausible_growth`, `names_stopped_together` and `sparse_share`,
+  `evaluation.search.ledger_family_ratio`, each class's `resume_beyond_bound` and `prices_stop_share`) enter every
+  sheet hash and every booking hash (a prepared run built before is `[prepared_mismatch]`: rerun), model params
+  are hashed as validated (a default written or left out is one sheet; refused params raise `[bad_model_params]`
+  before hashing), and `VARIANT_REVISION` is 2, so every variant hash changes: a family that spans the change
+  counts its old and new entries as different variants (start a new ledger, or accept the larger N). A sheet that
+  wrote `time: "16:00"` or `cutoff_local: "16:00"` is now a non-default leaf, another variant than the default.
+- **Decision instants move**: an XNYS sheet at the defaults keeps its decisions except on early-close days
+  (16:00 becomes 13:00 local); a sheet off XNYS at the defaults decides at its exchange's close, so a weekly or
+  monthly sheet on XLON sees the decision day's close when that close is known at the close (plus the margin);
+  it saw the previous one. Write `time: "16:00"` and `cutoff_local: "16:00"` to keep the earlier instants.
+  `AvailabilityRule()` defaults to `cutoff_local="close"` (the same answers on XNYS); `PanelDesign`'s default
+  rule keeps a 16:00 cutoff.
+- **Now `[decision_after_as_of]`**: a `24/7` sheet whose `as_of` is 23:59:59 of `period.end` (its last decision
+  is at 00:00 the next day), and an XNYS sheet whose `as_of` is the last close plus a margin shorter than
+  `close_margin`. Move `as_of` later.
+- **Explicit earlier times off XNYS**: a sheet off XNYS that wrote only an earlier `time` (say 16:00 on XLON)
+  and left `cutoff_local` at its default now fills at the same session's close (the cutoff is the close, not
+  16:00); before it filled at the next session's.
+- **Studies keep 16:00**: a study's `availability.cutoff_local` still defaults to "16:00", so off XNYS a
+  study's effect can include the move from a session to the next one, which a default backtest (deciding at the
+  close) does not earn; `schedule.time: "16:00"` and `cutoff_local: "16:00"` restore the alignment.
+- **Model authors**: sheet hashes read the params as the model validates them, so adding a defaulted parameter
+  to a model without a version bump moves the sheet hash of every sheet naming that model and version; bump
+  the version. A sheet whose model is not installed hashes its params as written (`sheet_hash_status` says
+  the hash is provisional); a check against a recorded hash refuses it (`[model_not_installed]`).
+- **Data fingerprints change only for a catalog with a `system_knowledge` table** (its roles enter the fingerprint);
+  a manifest without `roles` reads and keeps its id. A file source edited after it was built is `[source_changed]`
+  (it gave the new hash before, over data parsed from the old bytes): rebuild the catalog after editing its files.
+- `non_session_rows` applies to closes, levels and returns only: a weekend or holiday dividend or split, refused or
+  dropped before, now moves to the next session (a `drop` run that lost a split books it). Data with a value row
+  dated more than one session after it was known, or two actions on one session, is refused: fix the rows (a value fixed in advance is still earned at
+  its session: stamp `known_at` at that session's close).
+- A run with a fill at a corrected print books other P&L (no phantom gain or loss) and every journal line carries
+  the `repricing` leg: an earlier reader refuses these journals (unknown leg); journals written before read and
+  check unchanged (the missing leg reads as 0).
+- **Refused schedules and carried orders change bookings**: a daily sheet that wrote `time: "16:00"` off XNYS, or
+  daily with `lag_sessions` above 0, is refused (`[orders_cannot_fill]`); a sheet whose closes are known after its
+  next decision now carries those orders and fills them (it cancelled them); write `execution.unfilled: cancel` for
+  the earlier booking. Code that called `DefaultExecutor(rule, book)` or `get_executor(name, rule, book)` passes
+  `calendar=` and `unfilled=`; code that read `pending()[entity]` as one `Order`, `on_mark` as one trade or `cancel`
+  as a bool reads a list, a list and a count.
+- **New refusals for stopping and sparse data**: a sheet whose class has every name (or 90 %) of those live at
+  the start of a window of `stale_sessions + 1` closes stop in it, a one-name class included, is `[prices_stop]`
+  (it booked delistings), and so is a class whose prices all stop before the period; monthly or quarterly prints are
+  `[sparse_prints]` (they booked churn at -30 %). Raise `stale_sessions`, extend or cut the data, or set
+  `prices_stop_share: null`.
+- **A name back after 60 sessions is a new instrument**: a delisting whose prices resume that late keeps its exit
+  (it booked a reversal at the resumed price, a gain when a ticker was reused). Use permanent ids, or set
+  `resume_beyond_bound: reverse` on the class. `reuse_after_sessions` must now be at least `stale_sessions + 2`
+  (was above `stale_sessions`): a stored sheet with `reuse_after_sessions = stale_sessions + 1` is refused
+  (`[reuse_not_after_stale]`).
+- **Run directories written before**: their sheets hash otherwise now. `journal check` recognises a run of variant
+  revision 1 by the hash its sheet had then (`sheet.earlier_sheet_hash`): the check without data holds; the check
+  with data is refused `[earlier_version]` (its re-derivation follows this version's rules): check such a run
+  with the version that wrote it.
+- **Renamed and changed for clients**: the counter `fills_on_corrected_prices` is now `fills_repriced` (a re-priced
+  fill, disclosed with the same name); the `fill_time` question's options are now `close` for both
+  fields (the default), the same with `schedule.close_margin: 15`, and an explicit time an hour before the
+  calendar's close with the cutoff at the close; they were `16:00`/`16:00`, `15:30`/`16:00` and `09:00`/`16:00`: a
+  client that stored an option's patch reads it again from `validate`. `validate` adds the warning `fills_at_the_same_close` (an explicit
+  time before the close with the cutoff at the close fills that same session).
+- **Refusal codes added** (each message names its fix; see "For MCP clients" in `docs/BACKTEST.md`):
+  `[orders_cannot_fill]`, `[margin_without_close]`, `[prices_stop]`, `[sparse_prints]`, `[dated_after_known]`,
+  `[action_session_collision]`, `[dividend_crosses_split]`, `[source_changed]`, `[reuse_not_after_stale]`,
+  `[bad_model_params]`, `[model_not_installed]`, `[earlier_version]`. The data and schedule refusals come before the search ledger's
+  start entry, so a refused run records no trial.
 
 ## 0.1.0 (unreleased)
 

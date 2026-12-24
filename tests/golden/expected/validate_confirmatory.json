@@ -32,6 +32,12 @@
       "code": "benchmark_absent",
       "message": "'NDX' has no stock price known at period.as_of",
       "fix": "pick an entity of the class with prices (see the benchmark question)"
+    },
+    {
+      "path": "universe.delisting.stale_sessions",
+      "code": "sparse_prints",
+      "message": "class 'stock': 4 of 4 names print sparsely, every 62 sessions (each name's median spacing leaves at least stale_sessions 5 sessions without a price between prints: A, B, C, SPX): every such name would go stale between prints; set universe.delisting.stale_sessions to at least 82 (the longest spacing 82 plus the publication lag 0) and reuse_after_sessions at least 2 above it",
+      "fix": "raise universe.delisting.stale_sessions to 82 and reuse_after_sessions to 84 or more"
     }
   ],
   "warnings": [
@@ -213,36 +219,37 @@
     {
       "id": "fill_time",
       "field": "schedule.time",
-      "question": "At what local time is each decision taken, and until when can its orders reach the market?",
-      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (16:00 both) decide on the day's close and fill at the next close.",
+      "question": "When is each decision taken, and until when can its orders reach the market?",
+      "why": "schedule.time is the decision instant (the model sees what is known then); an order fills at the close of the first session whose close and execution.availability.cutoff_local are after it. The defaults (close both) decide at each session's close (16:00 New York on a regular day, an early close on its own day) on that close, and fill at the next session's close.",
       "options": [
         {
           "value": {
-            "schedule.time": "16:00",
-            "execution.availability.cutoff_local": "16:00"
+            "schedule.time": "close",
+            "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide on the day's close, fill at the next session's close"
+          "consequence": "decide at the close (16:00 New York) on the day's close, fill at the next session's close"
         },
         {
           "value": {
-            "schedule.time": "15:30",
-            "execution.availability.cutoff_local": "16:00"
+            "schedule.time": "close",
+            "execution.availability.cutoff_local": "close",
+            "schedule.close_margin": 15
           },
-          "consequence": "decide before the close without that day's close, fill at that day's close"
+          "consequence": "decide 15 minutes after the close (16:15 New York), so a close published within the quarter hour is seen; fill at the next session's close"
         },
         {
           "value": {
-            "schedule.time": "09:00",
-            "execution.availability.cutoff_local": "16:00"
+            "schedule.time": "15:00",
+            "execution.availability.cutoff_local": "close"
           },
-          "consequence": "decide before the open on the previous close, fill at that day's close"
+          "consequence": "decide at 15:00 New York, before the close, without that day's close; fill at that day's close"
         }
       ],
       "default": {
-        "schedule.time": "16:00",
-        "execution.availability.cutoff_local": "16:00"
+        "schedule.time": "close",
+        "execution.availability.cutoff_local": "close"
       },
-      "default_consequence": "decide at 16:00 local on the day's close, fill at the next session's close"
+      "default_consequence": "decide at the close (16:00 New York), fill at the next session's close"
     },
     {
       "id": "family",

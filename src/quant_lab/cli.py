@@ -72,7 +72,6 @@ from quant_lab.backtest import (
     FAMILY_WHOLE_LEDGER,
     RUN_FILES,
     RunOptions,
-    SheetError,
     build_sheet_catalog,
     check_journal,
     dry_run_sheet,
@@ -80,7 +79,7 @@ from quant_lab.backtest import (
     load_sheet,
     read_status,
     run_backtest,
-    sheet_hash,
+    sheet_hash_status,
     strategy_schemas,
     validate_sheet,
 )
@@ -806,7 +805,9 @@ def _backtest_validate(args: argparse.Namespace) -> int:
     print(scrub_paths(json.dumps(v.to_dict(), indent=2, sort_keys=True, allow_nan=False, default=str)))
     if not v.ok:
         codes = sorted({p.code for p in v.errors})
-        raise QuantLabError("sheet_invalid", f"the sheet has {len(v.errors)} error(s): {codes}")
+        err = QuantLabError("sheet_invalid", f"the sheet has {len(v.errors)} error(s): {codes}")
+        err.problems = tuple(v.errors)  # the stderr object lists them, as for a sheet that does not parse
+        raise err
     return EXIT_OK
 
 
@@ -817,7 +818,9 @@ def _backtest_explain(args: argparse.Namespace) -> int:
     if args.text:
         sys.stdout.write(ex.text)
     else:
-        _print_json({"sheet": {"id": sheet.id, "sheet_hash": sheet_hash(sheet)}, **ex.to_dict()})
+        h, note = sheet_hash_status(sheet)
+        head = {"id": sheet.id, "sheet_hash": h} | ({} if note is None else {"sheet_hash_note": note})
+        _print_json({"sheet": head, **ex.to_dict()})
     return EXIT_OK
 
 
@@ -881,7 +884,9 @@ def _json_errors(fn, unexpected: str | None = None):
                     raise
                 raise QuantLabError(unexpected, scrub_paths(f"{type(e).__name__}: {e}")) from e
         except QuantLabError as e:
-            problems = [dataclasses.asdict(p) for p in e.problems] if isinstance(e, SheetError) else []
+            problems = [
+                dataclasses.asdict(p) for p in getattr(e, "problems", ()) if dataclasses.is_dataclass(p)
+            ]
             body = {"code": e.code, "message": e.message, "problems": problems}
             e.json_detail = scrub_paths(json.dumps(body, indent=2, sort_keys=True, default=str))
             e.coded_line = scrub_paths(str(e))

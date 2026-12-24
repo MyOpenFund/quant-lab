@@ -9,7 +9,7 @@ import math
 import numpy as np
 import pytest
 
-from backtest_world import index_book_world, levered_crash_world
+from backtest_world import badprint_world, index_book_world, levered_crash_world
 from quant_lab.backtest import RunOptions, run_backtest
 from quant_lab.backtest.costs import COST_MULTIPLES, cost_sensitivity, costs_text, session_cost_terms
 from quant_lab.backtest.nulls import gross_returns
@@ -221,3 +221,12 @@ def test_the_plain_box_states_the_break_even_and_both_multiples():
         f"break-even cost {c['break_even_bp']:.3g} bp of the traded value; at twice the declared costs the mean "
         f"excess is {two:.2%} a year, at five times {five:.2%}"
     )
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_session_cost_terms_read_the_repriced_fills(when):
+    """A fill re-priced at a corrected print: its cost and traded value are the truth's, on the fill session."""
+    bad, truth = badprint_world(when).run(), badprint_world(None).run()
+    for got, want in zip(session_cost_terms(bad), session_cost_terms(truth), strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=0.0)
+    assert session_cost_terms(bad)[0][1] > 0.0  # the fill session's row

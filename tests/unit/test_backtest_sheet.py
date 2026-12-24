@@ -117,7 +117,7 @@ def test_spec_defaults():
         s.execution.fill,
         s.evaluation.lookahead_check,
         s.evaluation.lookahead_cuts,
-    ) == (25, 50, "16:00", "next", "next_close", "on", 3)
+    ) == (25, 50, "close", "next", "next_close", "on", 3)
 
 
 def test_alpha_hypothesis_needs_a_declared_benchmark():
@@ -698,20 +698,20 @@ def test_variant_fields_of_a_small_sheet():
         "schedule.weekly": "tue",
         "signal.model.name": "momentum",
         "signal.model.version": "1",
-        "signal.model.params": {"lookback": 252},
         "portfolio.quantile.n": 3,
     }
 
 
-# The variant hashes of the explain fixtures: a refactor of the variant hash cannot move them silently.
+# The variant hashes of the explain fixtures (variant revision 2): a refactor of the variant hash cannot move them
+# silently.
 VARIANT_HASHES = {
-    "price": "cb81624fb090b4e38dd4c428a129f144a32207be60ea2c2f080f19b682ce70f3",
-    "text": "5479e4a5e6e8fd3d183e9ba4675f9382e13cb16b53023645f13a948ebb8cacab",
-    "alpha": "c2eb38e75b6c61154c3fb6ff6b48432d11bc1873b50f4f51e8564f89acdb26c4",
-    "less": "0c7e557624349fa97fad17d47996403e94a9aaa2fdfc806af354b092ddd7091b",
-    "one_entity": "8732fbba28f2fb1a56cf6aa4a3f488566c5ce6870d33a6e863ddda5b98b8b5a8",
-    "active": "8637c4a0e45812320f8588d1ebabda648ea0191898a02ab69cdaabd32b7b9b22",
-    "no_hypothesis": "7f3f05c593b648dfc5afe950c5b3a61cda2a8616d22883394cc6aa3b4a9f81dd",
+    "price": "f5017815444a670f583dbaef77688adff47a5ae4fed6a175a5504e443cd6abf8",
+    "text": "84ff7e0fbab251cc002ec1c70f40f790dd6a8920f4c6ac3a66b58c211138d53b",
+    "alpha": "dcfce3f37da3f9f4b8ed1c3bc5f1269b972af4eb2275ea271f8c3673963fa4b8",
+    "less": "65b9863a933b0fbfa0ee1efaa444eaac42c9c120bca59c3bfc1d313bcf82585f",
+    "one_entity": "d3b35bfe8e17774fb6bce9a56b2ca8865a07043a044b7e17212439bc26af6f3b",
+    "active": "24ec181393c4e16556b8c38891c74ad19cf845d0b39945917cc26887984e88c9",
+    "no_hypothesis": "b949f7e354c10ceb9818e986aa3e001ee0867c971d2696c3d63cbf7c2d8fee36",
 }
 
 
@@ -771,3 +771,232 @@ def test_family_is_not_in_the_variant_hash():  # counts are scoped by family at 
     for fam in ("momentum-test", "*", "other"):
         assert variant_hash(parse_sheet(sheet_dict(family=fam))) == variant_hash(a)
     assert variant_hash(parse_sheet(sheet_dict(id="other-id"))) != variant_hash(a)  # the id stays hashed
+
+
+# --- the close, carried orders, prices stop, reuse, the ledger ratio; params hashed as validated ---------
+
+
+def with_schedule(**sc) -> dict:
+    return sheet_dict(schedule={"weekly": "tue", **sc})
+
+
+def with_delisting(**dl) -> dict:
+    return sheet_dict(universe={"static": {"entities": ["A", "B", "C"]}, "delisting": dl})
+
+
+def with_model(name: str, params: dict) -> dict:
+    return sheet_dict(signal={"model": {"name": name, "version": "1", "params": params}})
+
+
+def test_close_carry_prices_stop_reuse_and_ratio_defaults():
+    s = parse_sheet(sheet_dict())
+    assert (s.schedule.time, s.schedule.close_margin, s.execution.availability.cutoff_local) == (
+        "close",
+        0,
+        "close",
+    )
+    assert s.execution.unfilled == "carry_closed"
+    assert (s.universe.delisting.prices_stop_share, s.universe.delisting.reuse_after_sessions) == (0.9, 60)
+    assert s.evaluation.search.ledger_family_ratio == 5.0
+
+
+def test_explicit_time_kept():
+    s = parse_sheet(with_schedule(time="16:00"))
+    assert s.schedule.time == "16:00"
+    assert (
+        parse_sheet(
+            sheet_dict(execution={"availability": {"cutoff_local": "16:30"}})
+        ).execution.availability.cutoff_local
+        == "16:30"
+    )
+
+
+def test_close_margin_bounds_and_needs_close():
+    assert parse_sheet(with_schedule(close_margin=15)).schedule.close_margin == 15
+    assert (
+        problem(raises_sheet(with_schedule(close_margin=-1)), "greater_than_equal").path
+        == "schedule.close_margin"
+    )
+    assert (
+        problem(raises_sheet(with_schedule(close_margin=721)), "less_than_equal").path
+        == "schedule.close_margin"
+    )
+    p = problem(raises_sheet(with_schedule(time="16:00", close_margin=5)), "margin_without_close")
+    assert p.path == "schedule.close_margin" and p.fix
+    assert parse_sheet(with_schedule(time="16:00", close_margin=0)).schedule.close_margin == 0
+
+
+def test_unfilled_values():
+    assert parse_sheet(sheet_dict(execution={"unfilled": "cancel"})).execution.unfilled == "cancel"
+    assert (
+        problem(raises_sheet(sheet_dict(execution={"unfilled": "keep"})), "literal_error").path
+        == "execution.unfilled"
+    )
+
+
+def test_prices_stop_share_bounds_and_off():
+    assert parse_sheet(with_delisting(prices_stop_share=None)).universe.delisting.prices_stop_share is None
+    assert parse_sheet(with_delisting(prices_stop_share=1.0)).universe.delisting.prices_stop_share == 1.0
+    for bad, code in ((0.0, "greater_than"), (1.1, "less_than_equal")):
+        p = problem(raises_sheet(with_delisting(prices_stop_share=bad)), code)
+        assert p.path == "universe.delisting.prices_stop_share"
+
+
+def test_reuse_must_exceed_stale():
+    p = problem(
+        raises_sheet(with_delisting(stale_sessions=60, reuse_after_sessions=60)), "reuse_not_after_stale"
+    )
+    assert p.path == "universe.delisting.reuse_after_sessions" and p.fix
+    assert problem(raises_sheet(with_delisting(reuse_after_sessions=1)), "greater_than_equal")
+    assert (
+        parse_sheet(
+            with_delisting(stale_sessions=21, reuse_after_sessions=23)
+        ).universe.delisting.reuse_after_sessions
+        == 23
+    )
+
+
+def test_ledger_family_ratio_leaves_the_variant_hash():
+    a, b = parse_sheet(sheet_dict()), parse_sheet(with_eval(search={"ledger_family_ratio": 9}))
+    assert variant_hash(a) == variant_hash(b) and sheet_hash(a) != sheet_hash(b)
+    assert problem(raises_sheet(with_eval(search={"ledger_family_ratio": 0.5})), "greater_than_equal")
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"execution": {"unfilled": "cancel"}},
+        {"universe": {"static": {"entities": ["A", "B", "C"]}, "delisting": {"prices_stop_share": None}}},
+        {"universe": {"static": {"entities": ["A", "B", "C"]}, "delisting": {"reuse_after_sessions": 90}}},
+        {"schedule": {"weekly": "tue", "close_margin": 15}},
+        {"schedule": {"weekly": "tue", "time": "16:00"}},
+        {"execution": {"availability": {"cutoff_local": "16:00"}}},
+    ],
+)
+def test_booking_fields_change_the_variant_and_booking_hashes(over):
+    a, b = parse_sheet(sheet_dict()), parse_sheet(sheet_dict(**over))
+    assert variant_hash(a) != variant_hash(b) and booking_hash(a) != booking_hash(b)
+
+
+def test_default_params_written_or_not_hash_alike():
+    a, b, c = (
+        parse_sheet(with_model("momentum", p))
+        for p in ({}, {"lookback": 252, "skip": 21}, {"lookback": 252.0, "skip": 21})
+    )
+    assert sheet_hash(a) == sheet_hash(b) == sheet_hash(c) and variant_hash(a) == variant_hash(
+        b
+    ) == variant_hash(c)
+    assert canonical_sheet(a)["signal"]["model"]["params"] == {"lookback": 252, "skip": 21}
+
+
+def test_declaring_a_default_param_keeps_both_hashes():
+    a, b = parse_sheet(with_model("momentum", {"skip": 21})), parse_sheet(with_model("momentum", {}))
+    assert variant_hash(a) == variant_hash(b) and sheet_hash(a) == sheet_hash(b)
+
+
+def test_a_non_default_param_is_a_variant():
+    from quant_lab.backtest.sheet import variant_fields
+
+    a = parse_sheet(with_model("momentum", {"lookback": 126}))
+    assert variant_hash(a) != variant_hash(parse_sheet(with_model("momentum", {})))
+    assert variant_fields(a)["signal.model.params"] == {"lookback": 126, "skip": 21}
+    assert "signal.model.params" not in variant_fields(parse_sheet(with_model("momentum", {"lookback": 252})))
+
+
+def test_required_param_model():  # measure_score has required params: its default dump cannot be built
+    base = {"measure": "novelty.terms", "text_source": "text", "doc_type": "news"}
+    a = parse_sheet(with_model("measure_score", base))
+    b = parse_sheet(with_model("measure_score", {**base, "measure_params": {}}))
+    c = parse_sheet(with_model("measure_score", {**base, "measure": "novelty.tfidf"}))
+    assert variant_hash(a) == variant_hash(b) != variant_hash(c)
+    assert sheet_hash(a) == sheet_hash(b) != sheet_hash(c)
+
+
+def test_bad_params_refused_before_hashing():
+    for params in ({"lookback": 0}, {"lookback": 5, "skip": 5}, {"nope": 1}):
+        s = parse_sheet(with_model("momentum", params))
+        for f in (sheet_hash, variant_hash):
+            with pytest.raises(QuantLabError, match=r"^\[bad_model_params\]"):
+                f(s)
+        assert booking_hash(s) == booking_hash(parse_sheet(sheet_dict()))  # the booking blocks hold no model
+
+
+def test_unknown_model_or_version_hashes_params_as_written():
+    assert canonical_sheet(parse_sheet(with_model("nope", {"x": 1})))["signal"]["model"]["params"] == {"x": 1}
+    d = sheet_dict(signal={"model": {"name": "momentum", "version": "99", "params": {"skip": 3}}})
+    assert canonical_sheet(parse_sheet(d))["signal"]["model"]["params"] == {"skip": 3}
+
+
+def test_registered_model_never_reads_entry_points(monkeypatch):
+    from quant_lab.backtest.models import base as base_mod
+
+    monkeypatch.setattr(base_mod, "_plugins", lambda name=None: pytest.fail("entry points read"))
+    s = parse_sheet(with_model("momentum", {}))
+    sheet_hash(s), variant_hash(s), booking_hash(s)
+
+
+def test_variant_revision_two():
+    from quant_lab.backtest.sheet import VARIANT_REVISION
+
+    assert VARIANT_REVISION == 2
+
+
+def _plugin(tmp_path, monkeypatch, name: str, version: str, default: int = 3):
+    mod = f"pl_{name}_{version.replace('.', '_')}"
+    (tmp_path / f"{mod}.py").write_text(
+        "from pydantic import BaseModel\n"
+        "from quant_lab.backtest.models import ModelInfo\n"
+        f"class P(BaseModel):\n    k: int = {default}\n"
+        "class M:\n"
+        f"    info = ModelInfo(name={name!r}, version={version!r}, params=P, lookback=0, horizon=0,"
+        " inputs=('prices',))\n"
+        "    def __init__(self, params):\n        self.params = params\n"
+    )
+    dist = tmp_path / f"{mod}-{version}.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {mod}\nVersion: {version}\n")
+    (dist / "entry_points.txt").write_text(f"[quant_lab.models]\n{name} = {mod}:M\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+
+def test_a_plugin_version_of_a_registered_name_is_dumped(tmp_path, monkeypatch):
+    from quant_lab.backtest.models.base import params_dump
+
+    _plugin(tmp_path, monkeypatch, "momentum", "7")
+    assert params_dump("momentum", "7", {}) == {"k": 3}
+    assert params_dump("momentum", "1", {}) == {"lookback": 252, "skip": 21}
+
+
+def test_hash_status_names_a_model_not_installed_and_refused_params():
+    from quant_lab.backtest.sheet import sheet_hash_status
+
+    h, note = sheet_hash_status(parse_sheet(with_model("momentum", {})))
+    assert h == sheet_hash(parse_sheet(with_model("momentum", {}))) and note is None
+    h, note = sheet_hash_status(parse_sheet(with_model("nope", {"x": 1})))
+    assert h is not None and note == "hash provisional: model 'nope' version '1' not installed"
+    h, note = sheet_hash_status(parse_sheet(with_model("momentum", {"lookback": 0})))
+    assert h is None and note.startswith("[bad_model_params]")
+
+
+def test_verified_sheet_hash_refuses_a_model_not_installed():
+    from quant_lab.backtest.sheet import verified_sheet_hash
+
+    s = parse_sheet(with_model("momentum", {}))
+    assert verified_sheet_hash(s) == sheet_hash(s)
+    with pytest.raises(
+        QuantLabError,
+        match=r"^\[model_not_installed\] model 'nope' version '1' not installed: "
+        "cannot verify the sheet hash",
+    ):
+        verified_sheet_hash(parse_sheet(with_model("nope", {})))
+
+
+@pytest.mark.parametrize("bad", ["99:99", "16h00", 960, "Close", "4pm"])
+@pytest.mark.parametrize("where", ["schedule", "availability"])
+def test_a_mistyped_time_is_one_problem(bad, where):
+    d = (with_schedule(time=bad) if where == "schedule"
+         else sheet_dict(execution={"availability": {"cutoff_local": bad}}))  # fmt: skip
+    e = raises_sheet(d)
+    path = "schedule.time" if where == "schedule" else "execution.availability.cutoff_local"
+    assert [(p.path, p.code) for p in e.problems] == [(path, "time_or_close")]
+    assert "use close or a quoted HH:MM" in e.problems[0].message and "quote" in e.problems[0].fix

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -390,11 +391,20 @@ def test_unfilled_orders_are_journaled_as_cancelled():
     s = w.sheet(
         signal={"model": {"name": "constant", "version": "1", "params": {}}},
         portfolio={"score": {}, "long_only": True},
+        execution={"unfilled": "cancel"},  # its session closed: carried otherwise
         evaluation={"lookahead_check": "off"},
     )
     lines = run_backtest(s, w.catalog()).journal
     assert [(c.entity, c.reason, c.at) for c in lines[0].cancelled] == [("A", "unfilled", lines[1].t_d)]
     assert check_journal_lines(lines).ok
+    s = w.sheet(
+        signal={"model": {"name": "constant", "version": "1", "params": {}}},
+        portfolio={"score": {}, "long_only": True},
+        evaluation={"lookahead_check": "off"},
+    )
+    lines = run_backtest(s, w.catalog()).journal  # carry_closed: carried at decision 1, it fills on Jan 10
+    assert lines[0].cancelled == [] and [(c.entity, c.decision) for c in lines[1].carried] == [("A", 0)]
+    assert any(t.decision == 0 for t in lines[1].trades) and check_journal_lines(lines).ok
 
 
 # --- review fixes ---------------------------------------------------------------------------------------------
@@ -576,7 +586,7 @@ def test_trade_session_and_cancellation_out_of_their_interval(messy):
                 w.price(e, d, 100.0, known=close_at(date(2024, 1, 10)), observed=close_at(d))
             else:
                 w.price(e, d, 100.0)
-    lines = _copy(run_backtest(_const_sheet(w), w.catalog()).journal)
+    lines = _copy(run_backtest(_const_sheet(w, execution={"unfilled": "cancel"}), w.catalog()).journal)
     assert lines[0].cancelled[0].reason == "unfilled"
     lines[0].cancelled[0].at = lines[0].t_d
     assert "line 0: unfilled cancellation of 'A'" in _detail(rehash(lines), "fills_after_decisions")
@@ -659,7 +669,10 @@ def test_trade_of_another_decision_breaks_fills(messy):
     lines = _copy(messy.journal)
     i = next(k for k, x in enumerate(lines) if x.trades)
     lines[i].trades[0].decision = 99
-    assert "belongs to decision 99" in _detail(rehash(lines), "fills_after_decisions")
+    assert "of decision 99 without a carried order" in _detail(rehash(lines), "fills_after_decisions")
+    lines = _copy(messy.journal)
+    lines[i].trades[0].decision_at -= timedelta(seconds=1)
+    assert f"belongs to decision {lines[i].decision_id} at" in _detail(rehash(lines), "fills_after_decisions")
 
 
 def test_view_not_at_the_decision_breaks_monotone(messy):
@@ -860,10 +873,14 @@ def test_stale_and_end_of_run_cancellations_are_journaled():
             if e == "A" and d > date(2024, 1, 2):
                 continue
             w.price(e, d, 100.0)
-    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    # cancel: the order's session closes before the next decision without a price (carried otherwise)
+    lines = run_backtest(_const_sheet(w, execution={"unfilled": "cancel"}), w.catalog()).journal
     stale = [(c.entity, c.reason, c.at) for c in lines[1].cancelled]
     assert ("A", "stale", close_at(date(2024, 1, 10))) in stale
     assert check_journal_lines(lines).ok
+    carried = run_backtest(_const_sheet(w), w.catalog()).journal  # carried, then cancelled stale as such
+    stale = [(c.entity, c.reason, c.decision) for x in carried for c in x.cancelled if c.reason == "stale"]
+    assert ("A", "stale", 0) in stale and check_journal_lines(carried).ok
     w = _messy_world()
     cut = run_backtest(_messy_sheet(w), w.catalog(), options=RunOptions(stop_after=2)).journal
     ends = cut[-1].cancelled
@@ -1062,10 +1079,12 @@ def test_non_finite_steps_and_other_invalid_values_have_their_codes(messy):
 
 
 def test_a_first_mark_sets_the_mark_age():
-    """A's only print is its first one, known at the decision instant: the mark age is 0, not unknown."""
+    """A's only print is its first one, known at the decision instant: the mark age is 0, not unknown (the
+    price-stop refusal, which a one-print file meets, is off)."""
     w = World(("A",), start=DAYS[0], end=DAYS[-1])
     w.price("A", DAYS[0], 100.0)
-    lines = run_backtest(_const_sheet(w), w.catalog()).journal
+    off = {"static": {"entities": ["A"]}, "delisting": {"prices_stop_share": None}}
+    lines = run_backtest(_const_sheet(w, universe=off), w.catalog()).journal
     assert lines[0].t_d == close_at(DAYS[0]) and lines[0].mark_age_hours == 0.0
 
 
@@ -1075,3 +1094,55 @@ def test_a_listed_position_is_held_or_stepped(messy):
     assert "line 2: 'QQ' is listed but neither held nor stepped" in _detail(
         rehash(lines), "positions_recompute"
     )
+
+
+# --- re-priced fills and the journal of an older version -------------------------------------------------------
+
+JOURNAL_7BEB545 = Path(__file__).resolve().parents[1] / "fixtures" / "journal_7beb545" / "journal.jsonl"
+
+
+def test_7beb545_journal_reads_and_checks_without_the_repricing_leg():
+    """``fixtures/journal_7beb545`` (see its README): its lines carry no ``repricing`` leg and no ``repriced``
+    field, and still read, hash and check."""
+    lines = read_journal(JOURNAL_7BEB545)
+    assert lines and all("repricing" not in x.cash.legs and not x.repriced for x in lines)
+    assert all(line_hash(x) == x.hash for x in lines)
+    assert check_journal_lines(lines).ok
+
+
+def test_an_empty_repriced_field_is_not_written(messy, tmp_path):
+    write_journal(messy.journal, tmp_path / "j.jsonl")
+    raw = (tmp_path / "j.jsonl").read_text(encoding="utf-8").splitlines()
+    assert raw and all('"repriced"' not in x and '"repricing":0.0' in x for x in raw)
+
+
+def _badprint_lines(when="after_next_print"):
+    from backtest_world import badprint_world
+
+    return badprint_world(when).run().journal
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_a_repriced_journal_checks(when):
+    lines = _badprint_lines(when)
+    assert [len(x.repriced) for x in lines] == [1]
+    assert check_journal_lines(lines).ok
+    (r,) = lines[0].repriced
+    assert (r.entity, r.session) == ("A", date(2024, 1, 3))
+    assert lines[0].cash.legs["repricing"] == pytest.approx(-(r.d_value + r.d_cost), rel=1e-12)
+
+
+@pytest.mark.parametrize("field", ["d_value", "d_cost"])
+def test_a_tampered_repricing_record_is_caught(field):
+    lines = _copy(_badprint_lines())
+    i = next(k for k, x in enumerate(lines) if x.repriced)
+    setattr(lines[i].repriced[0], field, getattr(lines[i].repriced[0], field) + 1e-6)
+    c = check_journal_lines(rehash(lines))
+    assert not c.checks["cash_recomputes"].ok and f"line {i}" in c.checks["cash_recomputes"].detail
+
+
+def test_a_dropped_repricing_record_is_caught():
+    lines = _copy(_badprint_lines())
+    lines[0].repriced = []
+    c = check_journal_lines(rehash(lines))
+    assert not c.checks["cash_recomputes"].ok

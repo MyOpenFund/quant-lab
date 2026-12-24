@@ -80,7 +80,7 @@ from quant_lab.backtest.jobs import PHASES, read_status, run_lock, write_status
 from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.backtest.models import InputServices, Prediction, build_model, model_code_version
 from quant_lab.backtest.schedule import decision_schedule
-from quant_lab.backtest.sheet import StrategySheet, TimeShiftSpec, sheet_hash
+from quant_lab.backtest.sheet import StrategySheet, TimeShiftSpec, sheet_hash, verified_sheet_hash
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 
@@ -570,8 +570,8 @@ def _mask_differs(predictions, universes, skipped, span, offsets) -> tuple[int, 
 
 
 def gross_returns(res: BacktestResult) -> np.ndarray:
-    """Per session of ``res.equity``: the attribution return plus that session's trading costs over the previous
-    attribution equity [OURS: the net path's gross return, not a zero-cost rerun; sizing differs by
+    """Per session of ``res.equity``: the attribution return plus that session's trading costs (a re-priced fill's
+    cost difference on its fill session included) over the previous attribution equity [OURS: the net path's gross return, not a zero-cost rerun; sizing differs by
     the costs' path dependence]. Costs of a session without an equity row join the last row, as the equity frame
     places late entries. After a bankruptcy floored under ``on_bankrupt: stop`` (``res.bankruptcy``) the gross
     return is 0, as the floored attribution return is: the book holds nothing to earn on."""
@@ -584,6 +584,8 @@ def gross_returns(res: BacktestResult) -> np.ndarray:
     for rec in res.intervals:
         for tr in rec.trades:
             cost[pos.get(tr.session, n - 1)] += tr.cost
+        for rp in getattr(rec, "repriced", ()):  # a fill re-priced at a corrected print: its cost difference
+            cost[pos.get(rp.session, n - 1)] += rp.d_cost
     lv = eq["attribution"].to_numpy(dtype=float)
     initial = float(res.result_inputs["initial_equity"])
     prev = np.concatenate([[initial], lv[:-1]])
@@ -1537,7 +1539,7 @@ def _run_null(
         raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {workers!r}")
     if shared_cache is not None and (kind != "random_text" or workers > 1):
         raise QuantLabError("bad_option", "shared_cache is a serial random-text test hook (workers=1)")
-    if real.sheet_hash != sheet_hash(sheet):
+    if real.sheet_hash != verified_sheet_hash(sheet):
         raise QuantLabError("bad_option", "the real run is of another sheet: pass the sheet it ran")
     if real.prepared is None or not real.prepared.complete or real.equity is None:
         raise QuantLabError(

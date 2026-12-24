@@ -13,7 +13,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from backtest_world import World
+from backtest_world import World, badprint_world
 from null_world import no_effect_world
 from quant_lab.backtest import Prediction, RunOptions, SearchLedger, nulls, resolve_ledger, run_backtest
 from quant_lab.backtest.engine import RELABEL_STREAM
@@ -1034,3 +1034,10 @@ def test_net_disclosure_ignores_a_rounding_gap():
     assert nulls._net_disclosure(0.41 * (1 + 1e-9), 0.41, "greater", 0.0) is None
     assert nulls._net_disclosure(0.41 * (1 + nulls.NET_TURNOVER_RTOL / 2), 0.41, "greater", 0.0) is None
     assert nulls._net_disclosure(0.41 * (1 + 2 * nulls.NET_TURNOVER_RTOL), 0.41, "greater", 0.0) is not None
+
+
+@pytest.mark.parametrize("when", ["same_evening", "after_next_print"])
+def test_gross_returns_read_the_repriced_fills(when):
+    """The gross return adds the re-priced cost back on the fill session: it is the truth's."""
+    bad, truth = badprint_world(when).run(), badprint_world(None).run()
+    np.testing.assert_allclose(nulls.gross_returns(bad), nulls.gross_returns(truth), rtol=1e-12, atol=1e-15)

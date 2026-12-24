@@ -8,8 +8,8 @@ at gross 1; no hypothesis and no look-ahead test. Period, sources, schedule, cas
 delisting policy are the sheet's own. The benchmark run's ``result_inputs["sheet"]`` is the sheet it ran.
 
 ``benchmark_run(sheet, catalog)`` runs it through the engine, so the benchmark is booked as the strategy is:
-first release (a late print or a correction is booked when it becomes known, never back-filled), the sheet's
-cash, the same fills. It refuses:
+first release (a late print is booked when it becomes known, never back-filled; a correction is attributed to the
+session it corrects, as the strategy's), the sheet's cash, the same fills. It refuses:
 
 - ``[benchmark_absent]``: no price row of the benchmark entity visible at ``period.as_of`` (or its class
   excludes it);
@@ -30,8 +30,8 @@ unavoidable stretch (to the first session an order of decision 0 can fill) are d
 
 ``statistic_series(sheet, real, *, benchmark)`` gives the series whose mean is the registered quantity (excess
 return, Dimson alpha residual, active return, per-decision rank IC, or on one entity the Amihud-Hurvich z
-series), read from ``booked_entity_returns`` and ``next_period_returns`` (the run's first-release booked
-growths) and, for the benchmark quantities, from the paired observations of ``_benchmark_pairs``.
+series), read from ``booked_entity_returns`` and ``next_period_returns`` (the run's booked growths: first release, a
+correction placed on the session it corrects) and, for the benchmark quantities, from the paired observations of ``_benchmark_pairs``.
 ``registered_inference`` gives its analytic leg and ``benchmark_risk`` the beta and correlation to the
 benchmark. See docs/INFERENCE.md (the registered statistic of a backtest) and docs/BACKTEST.md.
 """
@@ -41,6 +41,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
+from itertools import pairwise
 from typing import Any, Literal
 
 import numpy as np
@@ -55,8 +56,10 @@ from quant_lab.backtest.instruments import (
     MarkBatch,
     MarkCorrection,
     NewMark,
+    OlderCorrection,
     SegmentDelta,
 )
+from quant_lab.backtest.schedule import availability_rule
 from quant_lab.backtest.sheet import (
     BenchmarkRef,
     EvaluationSpec,
@@ -67,11 +70,10 @@ from quant_lab.backtest.sheet import (
     StrategySheet,
     UniverseSpec,
     _Empty,
-    sheet_hash,
+    verified_sheet_hash,
 )
 from quant_lab.data.snapshot import catalog_fingerprint
 from quant_lab.errors import QuantLabError
-from quant_lab.pit.availability import AvailabilityRule
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean, ols_hac
@@ -250,7 +252,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
     serves: a run of another sheet, or a partial run, is ``[bad_option]``; on other data ``[data_mismatch]``."""
     b = _benchmark_ref(sheet)
     if real is not None:
-        if real.sheet_hash != sheet_hash(sheet):
+        if real.sheet_hash != verified_sheet_hash(sheet):
             raise QuantLabError("bad_option", "the real run given is a run of another sheet")
         if real.prepared is None or not real.prepared.complete or real.root_as_of != sheet.period.as_of:
             raise QuantLabError(
@@ -286,6 +288,14 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
             "wrong; complete its returns, or choose a price or index benchmark",
         )
     res.counters["benchmark_stale_sessions"] = n
+    if res.counters.get("fills_repriced"):  # reaches the strategy's result with the other benchmark_ codes
+        res.disclosures.append(
+            Disclosure(
+                "benchmark_fills_repriced",
+                f"{res.counters['fills_repriced']} benchmark fill(s) re-priced at a corrected print at constant units",
+                res.counters["fills_repriced"],
+            )
+        )
     if n:
         res.disclosures.append(
             Disclosure(
@@ -296,8 +306,7 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
         )
     u = len(flags.uninvested)
     res.counters["benchmark_uninvested_sessions"] = u
-    hh, mm = (int(x) for x in bs.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(bs.schedule.calendar, time(hh, mm), bs.execution.availability.lag_sessions)
+    avail = availability_rule(bs)
     earliest = avail.first_tradable_session(res.decisions[0].at)
     unavoidable = sum(1 for s in flags.uninvested if s <= earliest)
     if u > unavoidable:
@@ -439,6 +448,9 @@ def _factor_rows(prepared: PreparedRun):
     known: list[datetime | None] = []  # a mark's known_at, None for other factors
     firsts: dict[str, tuple[date, datetime]] = {}  # the first marks (no growth): session and known_at
     deltas: list[tuple[int, SegmentDelta]] = []
+    lives: dict[
+        str, list[tuple[date, datetime, int]]
+    ] = {}  # each first mark: session, known_at, factor rows before
     for items in (*prepared.intervals, prepared.final):
         for it in items:
             t = type(it)
@@ -464,6 +476,15 @@ def _factor_rows(prepared: PreparedRun):
                 fac.append(it.ratio)
                 prev.append(_NO_PREV)
                 known.append(None)
+            elif t is OlderCorrection and it.ratio is not None:
+                # the move goes back to the corrected session, from the session that carried it (as the ledger)
+                for at, f in ((it.session, it.ratio), (it.carried_to, it.after / it.ratio)):
+                    ents.append(it.entity)
+                    place.append(at)
+                    eff.append(at)
+                    fac.append(f)
+                    prev.append(_NO_PREV)
+                    known.append(None)
             elif t is SegmentDelta:
                 deltas.append((len(fac), it))
                 ents.append(it.entity)
@@ -472,9 +493,10 @@ def _factor_rows(prepared: PreparedRun):
                 fac.append(math.nan)  # resolved below
                 prev.append(_NO_PREV)
                 known.append(None)
-            elif t is FirstMark:
-                firsts.setdefault(it.entity, (it.session, it.known_at))
-    return ents, place, eff, fac, prev, known, firsts, deltas
+            elif t is FirstMark:  # the latest one: a reused id restarts the name (see ``_booked``)
+                firsts[it.entity] = (it.session, it.known_at)
+                lives.setdefault(it.entity, []).append((it.session, it.known_at, len(fac)))
+    return ents, place, eff, fac, prev, known, firsts, deltas, lives
 
 
 def _resolve_deltas(ents, eff, fac, deltas) -> None:
@@ -506,6 +528,8 @@ class _Booked:
     delisted: (
         np.ndarray
     )  # per name, the close at which the policy delists it for good (day; _NO_PREV when not)
+    # per name code, the earlier lives of a reused id: (exit close day or _NO_PREV, the next life's first mark day)
+    restarts: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def _final_delistings(last_print, last_known, sessions, sheet: StrategySheet, cal: TradingCalendar):
@@ -535,7 +559,7 @@ def _final_delistings(last_print, last_known, sessions, sheet: StrategySheet, ca
 
 def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
     sessions = list(real.equity["session"]) if real.equity is not None else []
-    ents, place, eff, fac, prev, known, firsts, deltas = _factor_rows(real.prepared)
+    ents, place, eff, fac, prev, known, firsts, deltas, lives = _factor_rows(real.prepared)
     _resolve_deltas(ents, eff, fac, deltas)
     names = sorted(set(ents) | set(firsts))
     col = {e: j for j, e in enumerate(names)}
@@ -562,9 +586,23 @@ def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
         rev = rows[::-1]
         codes, at = np.unique(ci[rev], return_index=True)
         for c, r in zip(codes.tolist(), rev[at].tolist(), strict=True):
-            last[c], last_known[c] = _day(place[r]), known[r].timestamp()
-    delisted = _final_delistings(last, last_known, sessions, _run_sheet(real), calendar)
-    return _Booked(sessions, names, out, pv, last, delisted)
+            if (
+                r >= lives.get(names[c], [(None, None, 0)])[-1][2]
+            ):  # a mark of the last life (a restart's first mark stands otherwise)
+                last[c], last_known[c] = _day(place[r]), known[r].timestamp()
+    sheet = _run_sheet(real)
+    delisted = _final_delistings(last, last_known, sessions, sheet, calendar)
+    # a reused id: each life but the last ends in its own exit, at the close where its last mark goes stale
+    restarts: dict[int, list[tuple[int, int]]] = {}
+    for e, firsts_e in lives.items():
+        for (s0, k0, _), (s1, _, n1) in pairwise(firsts_e):
+            mine = [r for r in rows.tolist() if r < n1 and ents[r] == e]
+            lp, lk = (
+                (_day(place[mine[-1]]), known[mine[-1]].timestamp()) if mine else (_day(s0), k0.timestamp())
+            )
+            x = _final_delistings(np.array([lp]), np.array([lk]), sessions, sheet, calendar)[0]
+            restarts.setdefault(col[e], []).append((int(x), _day(s1)))
+    return _Booked(sessions, names, out, pv, last, delisted, restarts)
 
 
 def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
@@ -572,8 +610,9 @@ def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     placed on that session, minus 1. Growths are the run's first-release ones: ``NewMark`` and ``MarkBatch``
     growths on their session, mark corrections on the corrected mark's session, late actions and late returns
     (``SegmentDelta``) on their own session as the factor ``1 + delta / (L(b) / L(a))`` of their segment, as
-    the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) and a late
-    first print (``LatePrint``) are never booked, so never here. NaN where nothing is booked. An entity's
+    the attribution curve places their P&L. A revision of an older session (``OlderCorrection``) is the factor
+    ``ratio`` on its session and ``after / ratio`` on the session that carried it, as the attribution moves it; a late
+    first print (``LatePrint``) is never booked, so never here. NaN where nothing is booked. An entity's
     factors are booked whether or not the run held it; a delisting return is a position's exit, not a growth,
     and is not here (``next_period_returns`` applies it). The sessions are the run's own."""
     bk = _booked(real, _calendar(real, calendar))
@@ -583,8 +622,7 @@ def booked_entity_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
 
 def _fill_sessions(real: BacktestResult, calendar: TradingCalendar) -> list[date]:
     sheet = _run_sheet(real)
-    hh, mm = (int(x) for x in sheet.execution.availability.cutoff_local.split(":"))
-    avail = AvailabilityRule(calendar.name, time(hh, mm), sheet.execution.availability.lag_sessions)
+    avail = availability_rule(sheet)
     return [avail.first_tradable_session(d.at) for d in real.decisions]
 
 
@@ -634,6 +672,17 @@ def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
         out[k, after[k]] = np.nan
         partial[k] = (bk.last_print < end) & (bk.delisted == _NO_PREV)
         out[k, partial[k]] = np.nan
+        for (
+            j,
+            lives_j,
+        ) in bk.restarts.items():  # an earlier life: its exit, then NaN up to the next first mark
+            for x, first in lives_j:
+                if x != _NO_PREV and start < x <= end:
+                    out[k, j] = base[j] * xr - 1.0 if seen[j] else xr - 1.0
+                    dl[k, j], partial[k, j] = True, False
+                elif x != _NO_PREV and x <= start < first:
+                    out[k, j] = np.nan
+                    after[k, j] = True
     return _Windows(out, bk.names, spans, dl, partial, after)
 
 

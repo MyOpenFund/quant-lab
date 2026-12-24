@@ -148,6 +148,7 @@ from quant_lab.backtest.sheet import (
     load_sheet_raw,
     parse_sheet,
     sheet_hash,
+    sheet_hash_status,
     variant_fields,
     variant_hash,
 )
@@ -290,6 +291,7 @@ __all__ = [
     "search_counts",
     "series_disclosures",
     "sheet_hash",
+    "sheet_hash_status",
     "shift_gap",
     "shift_offsets",
     "shift_predictions",

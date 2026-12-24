@@ -9,7 +9,11 @@ print to print, the growth the mark tracker books (``instruments.MarkTracker``):
   ex-date in ``(m, x]``, ``x`` the dividend ex-dates in ``(m, s']`` (``pre_split`` dividends unscaled);
 - index: ``level(s') / level(m)``; return: ``1 + r(s')``.
 
-Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
+An action dated on a day that is not a session keeps its own date, as the tracker books it: the cumulative
+split factors and dividends run over the sessions and the action dates together and are read at the sessions,
+so it counts at the next session, after a split dated before it and before one dated after it. A name that prints again after at least ``universe.delisting.reuse_after_sessions`` sessions without a price is
+a new instrument, as the tracker books it: no growth crosses the gap, the cells before its new first print in
+the window are NaN and it reads 1.0 there. Actions wait for the next print: a session without a print has growth 1.0 (the last close is carried, a zero
 return [OURS]), so a split or a dividend on a session with no print, or known before a close that is known
 late, never shows as a jump. Cells before an entity's first print are NaN. The values are 1.0 at the session
 before the window (the base) for an entity priced by then, else 1.0 at its first print in the window.
@@ -39,6 +43,46 @@ CALENDAR_DAYS_PER_SESSION = 1.6
 CALENDAR_MARGIN_DAYS = 10
 
 
+def _restarts(has: np.ndarray, reuse: int | None, first: np.ndarray | None = None) -> np.ndarray | None:
+    """The cells (sessions x names, consecutive sessions) whose print, when it arrived, followed the newest print
+    known before it after at least ``reuse`` sessions without a price: a reused id, a new instrument, as the
+    tracker decides it on arrival (``first``: each cell's first-known instant; without it, the visible order).
+    A print dated before the newest one known when it arrived (a late row) never restarts. None when none."""
+    if reuse is None or not has.any():
+        return None
+    n_rows = has.shape[0]
+    rows_ = np.arange(n_rows)[:, None]
+    if first is not None:
+        # a name whose prints arrived in session order (the common case) restarts where the visible gap does: no sort
+        low = np.iinfo("int64").min
+        seen = np.maximum.accumulate(np.where(has, first, low), axis=0)
+        ordered = ((first == seen) | ~has).all(axis=0)
+        if ordered.all():
+            first = None
+    if first is None:
+        last = np.maximum.accumulate(np.where(has, rows_, -1), axis=0)
+        prev_ = np.full_like(last, -1)
+        prev_[1:] = last[:-1]
+        out = has & (rows_ - prev_ - 1 >= reuse)
+        return out if out.any() else None
+    r, c = np.nonzero(has)
+    f = first[r, c]
+    order = np.lexsort((r, f, c))  # by name, then arrival (first-known, then session, as the tracker sorts)
+    r, c = r[order], c[order]
+    key = r + c * (n_rows + 1)
+    run = np.maximum.accumulate(key)
+    prev = np.full(len(r), -1, dtype=np.int64)
+    same = np.zeros(len(r), dtype=bool)
+    same[1:] = c[1:] == c[:-1]
+    prev[1:] = np.where(same[1:], run[:-1] - c[1:] * (n_rows + 1), -1)
+    # no print known before it within ``reuse`` sessions (none at all counts: the grid reaches ``reuse`` sessions
+    # before the rows the caller keeps, so an older print could only be further back)
+    hit = (r > prev) & (r - prev - 1 >= reuse)
+    out = np.zeros(has.shape, dtype=bool)
+    out[r[hit], c[hit]] = True
+    return out if out.any() else None
+
+
 def _first_session(cal) -> date:
     return cal.first_session
 
@@ -63,13 +107,20 @@ class MarketReader:
             sessions.pop()
         return sessions[-k:]
 
-    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float) -> np.ndarray:
-        """sessions x ents values of one series (``fill`` where a cell has no visible row)."""
-        out = np.full((len(idx), len(ents)), fill)
+    def _panel(self, source: str, sid: str | None, ents: list[str], idx: pd.Index) -> pd.DataFrame | None:
         if sid is None:
-            return out
+            return None
         p = self.view.panel(source, sid, entities=ents, start=idx[0], end=idx[-1])
-        if p.size == 0:
+        return None if p.size == 0 else p
+
+    def _grid(self, source: str, sid: str | None, ents: list[str], idx: pd.Index, fill: float,
+              p: pd.DataFrame | None = None) -> np.ndarray:  # fmt: skip
+        """``idx`` x ents values of one series (``fill`` where a cell has no visible row); ``p`` its panel when
+        already read."""
+        out = np.full((len(idx), len(ents)), fill)
+        if p is None:
+            p = self._panel(source, sid, ents, idx)
+        if p is None:
             return out
         v = p.to_numpy(dtype=float)
         ri = idx.get_indexer(p.index)
@@ -107,18 +158,29 @@ class MarketReader:
         if spec.kind == "index":
             g = p / pm
         else:
-            k = self._grid(spec.source, spec.splits, ents, idx, 1.0)
-            d = self._grid(spec.source, spec.dividends, ents, idx, 0.0)
+            # actions on their own dates (the tracker's rule): the cumulative factors run over the sessions and
+            # the action dates together, then are read at the sessions, so an action on a non-session counts
+            # between the two sessions around it, before or after a split exactly as its date says
+            ks = self._panel(spec.source, spec.splits, ents, idx)
+            ds = self._panel(spec.source, spec.dividends, ents, idx)
+            extra = {x for q in (ks, ds) if q is not None for x in q.index} - set(idx)
+            u = pd.Index(sorted({*idx, *extra}), dtype=object) if extra else idx
+            at = u.get_indexer(idx) if extra else None
+            k = self._grid(spec.source, spec.splits, ents, u, 1.0, ks)
+            d = self._grid(spec.source, spec.dividends, ents, u, 0.0, ds)
             splits = bool((k != 1.0).any())
             c = np.cumprod(k, axis=0) if splits else None  # F(m, x) = c[x] / c[m]
-            cm = at_m(c) if splits else None
-            g = p * (c / cm) if splits else p.copy()
+            cs = (c if at is None else c[at]) if splits else None
+            cm = at_m(cs) if splits else None
+            g = p * (cs / cm) if splits else p.copy()
             if (d != 0.0).any():
                 if spec.dividend_basis == "post_split" and splits:
                     cd = np.cumsum(d * c, axis=0)
+                    cd = cd if at is None else cd[at]
                     g += (cd - at_m(cd)) / cm
                 else:
                     sd = np.cumsum(d, axis=0)
+                    sd = sd if at is None else sd[at]
                     g += sd - at_m(sd)
             g /= pm
         return np.where(ok, g, 1.0), has
@@ -140,9 +202,23 @@ class MarketReader:
             c = self.book.class_of(e) or self._guess_class(e)
             if c is not None:
                 by_class.setdefault(c, []).append(e)
+        reuse = getattr(self.book, "reuse_after_sessions", None)
         for c, ents in by_class.items():
-            g, has = self._class_growth(self.book.classes[c], ents, idx)
+            spec = self.book.classes[c]
+            g, has = self._class_growth(spec, ents, idx)
+            new = (
+                reuse is not None
+                and getattr(spec, "resume_beyond_bound", "new_instrument") == "new_instrument"
+            )
+            fresh = self._fresh(spec, ents, idx, reuse) if new else None
+            if fresh is not None:
+                g = np.where(fresh, 1.0, g)
             tr = np.where(np.logical_or.accumulate(has, axis=0), np.cumprod(g, axis=0), np.nan)
+            if fresh is not None:  # a reused id: the window starts at its new life's first print
+                for j in np.flatnonzero(fresh.any(axis=0)):
+                    r = int(np.flatnonzero(fresh[:, j])[-1])
+                    tr[:r, j] = np.nan
+                    tr[r:, j] = tr[r:, j] / tr[r, j]
             values[:, [pos[e] for e in ents]] = tr
         out = values[-n:]
         b = len(read) - n - 1
@@ -151,6 +227,38 @@ class MarketReader:
             out = out / np.where(np.isfinite(base), base, 1.0)
         out = out[:, [pos[e] for e in entities]]
         return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
+
+    def _fresh(self, spec, ents: list[str], idx: pd.Index, reuse: int) -> np.ndarray | None:
+        """``idx`` x ents: the prints that restart a name (``_restarts``), decided on a grid that reaches ``reuse``
+        sessions before ``idx``, so a print whose previous one lies before the window is judged as the tracker
+        judged it on arrival."""
+        ext_idx = pd.Index(
+            self._sessions(len(idx) + reuse), dtype=object, name=idx.name
+        )  # ends where idx ends
+        first = self._first_known(spec, ents, ext_idx)
+        if first is None:
+            return None
+        has = first != np.iinfo("int64").max
+        out = _restarts(has, reuse, first)
+        if out is None:
+            return None
+        keep = out[len(ext_idx) - len(idx) :]
+        return keep if keep.any() else None
+
+    def _first_known(self, spec, ents: list[str], idx: pd.Index) -> np.ndarray | None:
+        """sessions x ents: the instant each value print was first known (int64 ns), as the tracker met them."""
+        get = getattr(self.view, "panel_first_known", None)
+        if get is None:
+            return None
+        sid = getattr(spec, {"price": "close", "index": "level", "return": "returns"}[spec.kind])
+        p = get(spec.source, sid, entities=ents, start=idx[0], end=idx[-1])
+        out = np.full((len(idx), len(ents)), np.iinfo("int64").max, dtype=np.int64)
+        if p.size:
+            ri = idx.get_indexer(p.index)
+            ci = pd.Index(ents).get_indexer(p.columns)
+            rk, ck = ri >= 0, ci >= 0
+            out[np.ix_(ri[rk], ci[ck])] = p.to_numpy(dtype=np.int64)[np.ix_(rk, ck)]
+        return out
 
     def _guess_class(self, e: str) -> str | None:
         """The class of an entity not assigned yet (no mark booked): the class that admits it; when several

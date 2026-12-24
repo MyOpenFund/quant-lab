@@ -16,14 +16,15 @@ Class stock applies the splits of series splits.
 Class stock dividend basis post_split (default): a dividend is scaled by the splits between the mark and its ex-date.
 Class stock admits every entity of its series (default).
 A class stock series where one update rewrites at least 20 past sessions (default) by a common factor (within 1e-06 (default)) is refused as re-based.
-A class stock row on a day that is not a session is refused (default).
+A class stock close, level or return on a day that is not a session is refused (default); a dividend or split on such a day takes effect at the next session.
 Universe: the point-in-time members in series members of source mkt, as known at each decision.
 A decision holds only names with a price known by then.
 A decision with fewer than 1 names (default) is skipped and the holdings are kept.
-A name whose prices stop for 5 sessions (default) is closed at its last price with a return of -0.3 on a long position and 0 on a short one (default); prices that resume book the reversal.
+A name whose prices stop for 5 sessions (default) is closed at its last price with a return of -0.3 on a long position and 0 on a short one (default); prices that resume within 60 sessions book the reversal.
+A window of 6 closes in which a share of at least 0.9 of a class's live names goes stale refuses the run as a price file that stops (default), and so do names printing too sparsely for the stale rule (sparse prints); a name that prints again after 60 sessions without a price (default) is a new instrument (its id was reused).
 
 Schedule
-Decisions every Tuesday, on the XNYS calendar (default), at 16:00 local time (default).
+Decisions every Tuesday, on the XNYS calendar (default), at each session's close (default) (16:00 New York on a regular day); an early close decides at its own close.
 A Tuesday that is not a session rolls to the next session (default).
 Each decision sees only what was known at its instant.
 
@@ -41,8 +42,9 @@ Gross exposure 1 (default) and net 0 (none declared: 0 with a short leg): the lo
 No cap per name.
 
 Execution
-A price known at or after 16:00 local time (default) (or the session close when earlier) is usable from the next session, plus 0 sessions (default).
-Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision is cancelled and replaced.
+A price known at or after the session's close (16:00 New York on a regular day) (default) is usable from the next session, plus 0 sessions (default).
+Orders placed at a decision fill at the first close known after it (next_close (default)), through executor default (default); an order still unfilled at the next decision whose session has closed is kept pending (its price is not known yet); any other unfilled order is cancelled and replaced (default).
+A fill at a print corrected later is re-priced at the corrected print, at constant units (the difference paid in cash).
 
 Cash and costs
 Trades in class stock cost 5 bp of the traded value.
@@ -74,6 +76,6 @@ No ruin flag (ruin_level 0 (default)).
 The equal-weight baseline (default) is held at the target mean net exposure, the realised one measured equity weighted, at cash below an absolute exposure of 0.05; a gap above 0.05 between the mean target and the realised net exposure is disclosed.
 A long-biased book's net leg (default) is judged against equal weight when its net exposure is more than 0.2 from the reference, the matched book held at the mean target net exposure.
 Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book; the active return and the alpha need a benchmark, which this sheet does not name.
-The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series.
+The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series; a ledger with at least 5 times the family's variants is disclosed with its whole-ledger correction.
 Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
 Every run is exploratory until pre-registration exists: no yes or no.

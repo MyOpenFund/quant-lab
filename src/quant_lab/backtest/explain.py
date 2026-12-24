@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 
 from pydantic import BaseModel
@@ -337,11 +337,25 @@ def _class(name: str, c, d: _Defaults) -> list[str]:
         + d(c, "rebase_tolerance", f"{at}.rebase_tolerance")
         + ") is refused as re-based."
     )
+    own = getattr(c, "prices_stop_share", None)
+    if own is not None:  # the default (the universe's share) is stated with the delisting rule
+        what = "never refuses the run" if own == "off" else f"refuses the run at a share of {fmt_number(own)}"
+        out.append(
+            f"A class {name} price stop {what}"
+            + d(c, "prices_stop_share", f"{at}.prices_stop_share")
+            + " (its own share, not the universe's)."
+        )
+    if getattr(c, "resume_beyond_bound", "new_instrument") == "reverse":  # the default is stated with reuse
+        out.append(
+            f"A class {name} name that prints again after the reuse bound resumes its old life: the delisting"
+            + d(c, "resume_beyond_bound", f"{at}.resume_beyond_bound")
+            + " is reversed, as for a suspension."
+        )
     rows = "refused" if c.non_session_rows == "refuse" else "dropped and disclosed"
     out.append(
-        f"A class {name} row on a day that is not a session is {rows}"
+        f"A class {name} close, level or return on a day that is not a session is {rows}"
         + d(c, "non_session_rows", f"{at}.non_session_rows")
-        + "."
+        + "; a dividend or split on such a day takes effect at the next session."
     )
     return out
 
@@ -382,8 +396,43 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
         + f" is closed at its last price with a return of {fmt_number(r.long)} on a long position and "
         f"{fmt_number(r.short)} on a short one"
         + (dd or d(dl, "delisting_return", "universe.delisting.delisting_return"))
-        + "; prices that resume book the reversal."
+        + f"; prices that resume within {dl.reuse_after_sessions} sessions book the reversal."
     )
+    if dl.prices_stop_share is None:
+        stop = "prices that stop on one close for many names of a class are booked as delistings"
+    else:
+        stop = (
+            f"a window of {dl.stale_sessions + 1} closes in which a share of at least "
+            f"{fmt_number(dl.prices_stop_share)} of a class's live names goes stale refuses the run as a price "
+            "file that stops"
+        )
+    out.append(
+        stop[0].upper() + stop[1:]
+        + (dd or d(dl, "prices_stop_share", "universe.delisting.prices_stop_share"))
+        + ", and so do names printing too sparsely for the stale rule (sparse prints)"
+        + f"; a name that prints again after {dl.reuse_after_sessions} sessions without a price"
+        + (dd or d(dl, "reuse_after_sessions", "universe.delisting.reuse_after_sessions"))
+        + " is a new instrument (its id was reused)."
+    )  # fmt: skip
+    fields = type(dl).model_fields
+    if dl.implausible_growth != fields["implausible_growth"].default:  # the defaults are stated in the docs
+        out.append(
+            f"A booked growth beyond x{fmt_number(dl.implausible_growth)} with no split is disclosed"
+            + d(dl, "implausible_growth", "universe.delisting.implausible_growth")
+            + "."
+        )
+    if dl.names_stopped_together != fields["names_stopped_together"].default:
+        out.append(
+            f"{dl.names_stopped_together} names of a class stopping with one last price are disclosed"
+            + d(dl, "names_stopped_together", "universe.delisting.names_stopped_together")
+            + "."
+        )
+    if dl.sparse_share != fields["sparse_share"].default:
+        out.append(
+            f"Without a price-stop share, a share of {fmt_number(dl.sparse_share)} of sparse names refuses the run"
+            + d(dl, "sparse_share", "universe.delisting.sparse_share")
+            + "."
+        )
     return out
 
 
@@ -402,10 +451,57 @@ def _schedule(s: StrategySheet, d: _Defaults) -> list[str]:
         rolls = f"Roll {sc.roll}{roll} is read by weekly schedules only."
     return [
         f"Decisions {when}, on the {sc.calendar} calendar" + d(sc, "calendar", "schedule.calendar") +
-        f", at {sc.time} local time" + d(sc, "time", "schedule.time") + ".",
+        _decision_time(s, d) + ".",
         rolls,
         "Each decision sees only what was known at its instant.",
     ]  # fmt: skip
+
+
+def _close_words(s: StrategySheet) -> str:
+    """`` (16:30 London on a regular day)``: the calendar's regular close over the period; empty for a calendar
+    that is not known."""
+    from quant_lab.backtest.schedule import calendar_place, regular_close
+    from quant_lab.errors import QuantLabError
+
+    try:
+        close = regular_close(s.schedule.calendar, s.period.start, s.period.end)
+        place = calendar_place(s.schedule.calendar)
+    except QuantLabError:
+        return ""
+    if close == time(0, 0):  # a close at midnight ends the session day (24/7)
+        return f" (the end of the session day, 00:00 {place})"
+    return f" ({close.strftime('%H:%M')} {place} on a regular day)"
+
+
+def _before_close(s: StrategySheet) -> bool:
+    """Whether the explicit decision time is before the calendar's regular close (on a regular day)."""
+    from quant_lab.backtest.schedule import regular_close
+
+    try:
+        close = regular_close(s.schedule.calendar, s.period.start, s.period.end)
+    except Exception:  # noqa: BLE001 - an unknown calendar is refused elsewhere; no clause then
+        return False
+    hh, mm = (int(x) for x in s.schedule.time.split(":"))
+    return (hh, mm) < (close.hour, close.minute)
+
+
+def _decision_time(s: StrategySheet, d: _Defaults) -> str:
+    sc = s.schedule
+    if sc.time != "close":
+        same = (
+            "; its orders fill at the same session's close (prices are usable up to the close)"
+            if s.execution.availability.cutoff_local == "close" and _before_close(s)
+            else ""
+        )
+        return f", at {sc.time} local time" + d(sc, "time", "schedule.time") + same
+    if sc.close_margin:
+        margin = f" plus {sc.close_margin} minutes" + d(sc, "close_margin", "schedule.close_margin")
+    else:
+        margin = d.note(sc, "close_margin", "schedule.close_margin")
+    return (
+        ", at each session's close" + d(sc, "time", "schedule.time") + _close_words(s) + margin
+        + "; an early close decides at its own close"
+    )  # fmt: skip
 
 
 def _signal(s: StrategySheet, d: _Defaults) -> list[str]:
@@ -527,16 +623,34 @@ def _execution(s: StrategySheet, d: _Defaults) -> list[str]:
     ex = s.execution
     av = ex.availability
     da = "" if "availability" in ex.model_fields_set else d(ex, "availability", "execution.availability")
+    cutoff = (
+        "at or after the session's close" + _close_words(s)
+        if av.cutoff_local == "close"
+        else f"at or after {av.cutoff_local} local time (or the session close when earlier)"
+    )
+    carry = (
+        "an order still unfilled at the next decision whose session has closed is kept pending (its price is "
+        "not known yet); any other unfilled order is cancelled and replaced"
+        if ex.unfilled == "carry_closed"
+        else "an order still unfilled at the next decision is cancelled and replaced"
+    )
+    corrected = (
+        "A fill at a print corrected later is re-priced at the corrected print, at constant units (the "
+        "difference paid in cash)."
+    )
     return [
-        f"A price known at or after {av.cutoff_local} local time"
+        f"A price known {cutoff}"
         + (da or d(av, "cutoff_local", "execution.availability.cutoff_local"))
-        + f" (or the session close when earlier) is usable from the next session, plus {av.lag_sessions} "
+        + f" is usable from the next session, plus {av.lag_sessions} "
         "sessions" + (da or d(av, "lag_sessions", "execution.availability.lag_sessions")) + ".",
         f"Orders placed at a decision fill at the first close known after it ({ex.fill}"
         + d(ex, "fill", "execution.fill")
         + f"), through executor {ex.executor}"
         + d(ex, "executor", "execution.executor")
-        + "; an order still unfilled at the next decision is cancelled and replaced.",
+        + f"; {carry}"
+        + d(ex, "unfilled", "execution.unfilled")
+        + ".",
+        corrected,
     ]
 
 
@@ -926,7 +1040,10 @@ def _evaluation(s: StrategySheet, d: _Defaults) -> list[str]:
         + se("common_dates_session")
         + f" for a pair of per-session series or {ev.search.common_dates_decision} common decisions"
         + se("common_dates_decision")
-        + " for a pair of per-decision series."
+        + " for a pair of per-decision series; a ledger with at least "
+        + f"{fmt_number(ev.search.ledger_family_ratio)} times the family's variants"
+        + se("ledger_family_ratio")
+        + " is disclosed with its whole-ledger correction."
     )
     out.append(
         "Two signal_link variants of the same test whose stored statistic series are identical (same dates, same "

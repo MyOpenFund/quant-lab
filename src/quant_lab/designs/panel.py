@@ -4,7 +4,7 @@
 
 - **Row date and decision instant.** Each document event (a filing, a report) gets its row date ``d``
   from availability, never from trimming: ``availability.first_tradable_session(event_known_at(e))``
-  (default ``AvailabilityRule()``: XNYS, 16:00 New York cutoff, so an after-hours or weekend document
+  (default ``AvailabilityRule(cutoff_local=time(16, 0))``: XNYS, 16:00 New York cutoff, so an after-hours or weekend document
   moves to the next session, DST handled by the calendar's time zone). The row's **decision instant**
   is the rule's effective cutoff on ``d``: ``min(cutoff_local on d, close of d)``. Universe membership
   and series controls are read as known **strictly before** that instant (a membership change stamped
@@ -83,7 +83,7 @@ import warnings
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime, time
 from typing import Any, Literal
 
 import numpy as np
@@ -126,10 +126,13 @@ _JUST_BEFORE = pd.Timedelta(1, "ns")
 
 
 def decision_instant(rule: AvailabilityRule, d: date) -> datetime:
-    """The rule's effective cutoff on session ``d``: ``min(cutoff_local on d, close of d)``, in UTC."""
-    cal = TradingCalendar(rule.calendar)
-    cutoff = datetime.combine(d, rule.cutoff_local, tzinfo=cal.tz).astimezone(UTC)
-    return min(cutoff, cal.close_utc(d))
+    """The rule's effective cutoff on session ``d``: ``min(cutoff_local on d, close of d)``, in UTC (the close
+    for ``cutoff_local="close"``)."""
+    return min(rule.cutoff_instant(d), TradingCalendar(rule.calendar).close_utc(d))
+
+
+def _cutoff_text(cutoff) -> str:
+    return cutoff if cutoff == "close" else cutoff.isoformat()
 
 
 @dataclass(frozen=True)
@@ -180,7 +183,7 @@ class PanelDesign:
     min_entities: int = 10
     universe: str
     universe_source: str | None = None
-    availability: AvailabilityRule = field(default_factory=AvailabilityRule)
+    availability: AvailabilityRule = field(default_factory=lambda: AvailabilityRule(cutoff_local=time(16, 0)))
     require_member: bool = True
     event_type: str | None = None
     delisted_member: Literal["to_cash", "exclude"] = "to_cash"
@@ -466,7 +469,7 @@ class PanelDesign:
             ],
             "availability": {
                 "calendar": self.availability.calendar,
-                "cutoff_local": self.availability.cutoff_local.isoformat(),
+                "cutoff_local": _cutoff_text(self.availability.cutoff_local),
                 "lag_sessions": self.availability.lag_sessions,
             },
             "target_vintage": TARGET_VINTAGE,

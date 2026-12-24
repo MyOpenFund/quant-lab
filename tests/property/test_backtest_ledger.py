@@ -11,7 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from quant_lab.backtest.accounting import Ledger
-from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, SegmentDelta
+from quant_lab.backtest.instruments import FirstMark, MarkCorrection, NewMark, OlderCorrection, SegmentDelta
 from quant_lab.backtest.universe import DelistingPolicy
 from quant_lab.errors import QuantLabError
 
@@ -21,7 +21,7 @@ ENTS = ["A", "B", "C"]
 
 steps = st.lists(
     st.tuples(
-        st.sampled_from(["mark", "trade", "corr", "delta", "accrue", "delist"]),
+        st.sampled_from(["mark", "trade", "corr", "older", "delta", "accrue", "delist"]),
         st.sampled_from(ENTS),
         st.floats(0.5, 1.5),
         st.floats(-2.0, 2.0),
@@ -32,6 +32,7 @@ steps = st.lists(
 
 def replay(seq, led: Ledger) -> None:
     marks = {e: DAY0 for e in ENTS}
+    booked = {e: [DAY0] for e in ENTS}
     for e in ENTS:
         led.apply(FirstMark(e, AT, DAY0, 100.0, AT))
     day = DAY0
@@ -40,10 +41,14 @@ def replay(seq, led: Ledger) -> None:
             day += timedelta(days=1)
             led.apply(NewMark(e, AT, day, marks[e], r, 100.0, AT))
             marks[e] = day
+            booked[e].append(day)
         elif op == "trade":
             led.trade(e, x, AT, marks[e], 5.0)
         elif op == "corr":
             led.apply(MarkCorrection(e, AT, marks[e], r))
+        elif op == "older":  # a revision of the session before the mark, carried to the mark
+            if len(booked[e]) >= 2:
+                led.apply(OlderCorrection(e, AT, booked[e][-2], r, booked[e][-1]))
         elif op == "delta":
             led.apply(SegmentDelta(e, AT, DAY0, marks[e], marks[e], x / 10, "late_action"))
         elif op == "accrue":

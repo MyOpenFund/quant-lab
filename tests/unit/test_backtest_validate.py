@@ -7,10 +7,11 @@ from datetime import date, timedelta
 
 import pytest
 
-from backtest_world import World, sheet_dict
+from backtest_world import World, close_at, sheet_dict
 from examples_util import materialise
 from quant_lab.backtest import Validation, load_sheet, parse_sheet, required_baselines, validate_sheet
 from quant_lab.backtest.validate import MIN_CONFIRMATORY_NULL_DRAWS, QUESTIONS
+from quant_lab.pit.calendar import TradingCalendar
 from text_world import TERMS
 
 
@@ -942,3 +943,257 @@ def test_the_unreachable_time_shift_names_the_relabel_patch():
     assert "evaluation.nulls.kind: relabel" in question(v, "nulls").options[0].consequence
     one = one_entity_raw()  # one name: no relabel patch to name
     assert "evaluation.nulls.kind: relabel" not in warning(validate_sheet(one), "time_shift_unreachable").fix
+
+
+def _fill_time(d: dict):
+    return next(q for q in validate_sheet(d).questions if q.id == "fill_time")
+
+
+def test_fill_time_default_follows_the_calendars_close():
+    q = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XLON"}))
+    assert q.default == {"schedule.time": "close", "execution.availability.cutoff_local": "close"}
+    assert "16:30 London" in q.default_consequence and "next session's close" in q.default_consequence
+    values = [o.value for o in q.options]
+    assert values[0] == q.default
+    assert values[1] == {**q.default, "schedule.close_margin": 15} and "16:45" in q.options[1].consequence
+    assert values[2] == {"schedule.time": "15:30", "execution.availability.cutoff_local": "close"}
+    assert "that day's close" in q.options[2].consequence
+    ny = _fill_time(sheet_dict(schedule={"weekly": "tue"}))
+    assert "16:00 New York" in ny.default_consequence and ny.options[2].value["schedule.time"] == "15:00"
+    tokyo = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XTKS"}))
+    assert "15:00 Tokyo" in tokyo.default_consequence  # early closes on 24 or 31 December never set the close
+
+
+@pytest.mark.parametrize(
+    "model", [{"name": "no_such_model", "version": "1"}, {"name": "momentum", "version": "9"}]
+)
+def test_model_not_installed_says_the_hash_is_provisional(model):
+    v = validate_sheet(sheet_dict(signal={"model": {**model, "params": {}}}))
+    assert "hash provisional: model" in v.errors[0].message and "not installed" in v.errors[0].message
+
+
+def _stamped(stamp, start=date(2019, 11, 25), end=date(2019, 12, 31)) -> World:
+    cal = TradingCalendar("XNYS")
+    w = World(("A", "B"), start, end)
+    for d in cal.sessions_in_range(start, end):
+        for e in w.entities:
+            k = stamp(d)
+            w.price(e, d, 100.0, known=k, observed=min(k, cal.close_utc(d)))
+    return w
+
+
+def test_decisions_that_do_not_see_their_own_close_warn():
+    from datetime import UTC, datetime, time
+
+    from quant_lab.backtest.validate import OWN_CLOSE_UNSEEN_MIN
+
+    # fixed 21:00 UTC stamps: on time at the 16:00 EST close, 8 hours late on the 13:00 early closes
+    w = _stamped(lambda d: datetime.combine(d, time(21, 0), UTC))
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    p = at(v.warnings, "decisions_without_own_close")[0]
+    assert OWN_CLOSE_UNSEEN_MIN == 1 and p.path == "schedule.close_margin"
+    assert p.message.startswith("2 of 25 decisions do not see their own session's close (known a median of 180 "
+                                "minutes later)") and "close_margin" in p.fix  # fmt: skip
+    on_time = _stamped(lambda d: TradingCalendar("XNYS").close_utc(d))
+    v = validate_sheet(world_sheet(on_time, schedule={"daily": True}), catalog=on_time.catalog())
+    assert "decisions_without_own_close" not in codes(v.warnings)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": "16:00"}), catalog=w.catalog())
+    assert "decisions_without_own_close" not in codes(v.warnings)  # an explicit time decides before the close
+
+
+def test_fill_time_on_24_7_is_the_end_of_the_session_day():
+    q = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "24/7"}))
+    assert "the end of the session day (00:00 UTC)" in q.default_consequence
+
+
+def test_fill_time_earlier_option_says_when_it_misses_the_close():
+    # XNYS 2020 has two 13:00 early closes (27 November, 24 December): 15:00 is after them
+    q = _fill_time(sheet_dict(schedule={"weekly": "tue"}))
+    c = q.options[2].consequence
+    assert "fill at that day's close" in c and "2 sessions" in c and "next session's close" in c
+    tokyo = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "XTKS"}))
+    assert "next session" not in tokyo.options[2].consequence  # no early close in 2020 before 14:00
+    # BVMF closes at 17:00 or 18:00 across the year: an hour before its regular close is not always before
+    period = {"start": "2019-10-01", "end": "2020-12-31", "as_of": "2021-01-31T00:00:00Z"}
+    bvmf = _fill_time(sheet_dict(schedule={"weekly": "tue", "calendar": "BVMF"}, period=period))
+    assert bvmf.options[2].value["schedule.time"] == "17:00"  # 286 closes at 18:00, 24 at 17:00
+    assert (
+        "24 sessions" in bvmf.options[2].consequence and "next session's close" in bvmf.options[2].consequence
+    )
+
+
+def test_calendar_places():
+    from quant_lab.backtest.schedule import calendar_place
+
+    assert [calendar_place(c) for c in ("XETR", "XNYS", "XLON", "XNZE", "24/7")] == [
+        "Frankfurt", "New York", "London", "Wellington", "UTC"]  # fmt: skip
+
+
+def test_validate_reports_dated_after_known_and_action_collisions():
+    """One refusal per series: a close dated after it was known, and two dividends landing on one session."""
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.price("A", date(2024, 12, 2), 100.0, known=close_at(date(2024, 2, 12)))
+    w.dividend("B", date(2024, 3, 16), 0.5).dividend("B", date(2024, 3, 18), 0.4)
+    kinds = {
+        "stock": {
+            "kind": "price",
+            "source": "mkt",
+            "currency": "USD",
+            "close": "close",
+            "dividends": "dividends",
+        }
+    }
+    v = validate_sheet(world_sheet(w, instruments=kinds), catalog=w.catalog())
+    got = {(p.path, p.code) for p in v.errors}
+    assert {("instruments", "dated_after_known"), ("instruments", "action_session_collision")} <= got
+
+
+def test_validate_refuses_a_dividend_moved_across_a_split():
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    w.dividend("A", date(2024, 3, 16), 1.0).split("A", date(2024, 3, 18), 2.0)
+    kinds = {"stock": {"kind": "price", "source": "mkt", "currency": "USD", "close": "close", "dividends": "dividends",
+                       "splits": "splits"}}  # fmt: skip
+    v = validate_sheet(world_sheet(w, instruments=kinds), catalog=w.catalog())
+    assert ("instruments", "dividend_crosses_split") in {(p.path, p.code) for p in v.errors}
+
+
+# --- orders replaced before their session; fills waiting for publication -------------------------------------
+
+
+def test_orders_cannot_fill_is_an_error_at_schedule_time():
+    d = sheet_dict(schedule={"daily": True, "calendar": "XLON", "time": "16:00"},
+                   execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    v = validate_sheet(d)
+    (p,) = at(v.errors, "orders_cannot_fill")
+    assert p.path == "schedule.time" and "16:30 London" in p.message
+    ok = sheet_dict(schedule={"daily": True, "calendar": "XLON"})
+    assert "orders_cannot_fill" not in codes(validate_sheet(ok).errors)
+    weekly = sheet_dict(schedule={"weekly": "tue", "calendar": "XLON", "time": "16:00"},
+                        execution={"availability": {"cutoff_local": "16:00"}})  # fmt: skip
+    assert "orders_cannot_fill" not in codes(validate_sheet(weekly).errors)
+
+
+def delayed_validation_world(share: float, minutes: int = 1) -> World:
+    """XNYS 2024-01-02..2024-03-28, two names, every close known at the close except one in ``1 / share``
+    (rounded), known ``minutes`` after it."""
+    from quant_lab.pit.calendar import TradingCalendar
+
+    cal = TradingCalendar("XNYS")
+    days = cal.sessions_in_range(date(2024, 1, 2), date(2024, 3, 28))
+    w = World(("A", "B"), days[0], days[-1])
+    every = round(1 / share)
+    for i, d in enumerate(days):
+        for e in ("A", "B"):
+            k = cal.close_utc(d) + timedelta(minutes=minutes if i % every == 0 else 0)
+            w.price(e, d, 100.0 + i, known=k, observed=cal.close_utc(d))
+    return w
+
+
+@pytest.mark.parametrize("share,warned", [(0.05, False), (0.2, True)])
+def test_fills_wait_for_publication_on_a_share(share, warned):
+    from quant_lab.backtest.validate import FILLS_WAIT_WARN_SHARE
+
+    assert FILLS_WAIT_WARN_SHARE == 0.1
+    w = delayed_validation_world(share)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": "16:00"}), catalog=w.catalog())
+    got = at(v.warnings, "fills_wait_for_publication")
+    assert bool(got) == warned
+    if warned:
+        assert "1 minute" in got[0].message and "% of" in got[0].message and got[0].path == "schedule.time"
+
+
+def test_fills_wait_reads_the_next_decision_not_the_close():  # weekly: a minute late is before next Tuesday
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"weekly": "tue"}), catalog=w.catalog())
+    assert "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_fills_wait_counts_first_prints_not_corrections():
+    from quant_lab.pit.calendar import TradingCalendar
+
+    w = delayed_validation_world(0.05)
+    cal = TradingCalendar("XNYS")
+    for d in cal.sessions_in_range(date(2024, 1, 2), date(2024, 3, 28)):  # every close corrected a day later
+        w.price("A", d, 99.0, known=cal.close_utc(d) + timedelta(days=1), observed=cal.close_utc(d))
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    assert "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_a_lagged_refusal_lands_on_lag_sessions():
+    d = sheet_dict(schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}})
+    (p,) = at(validate_sheet(d).errors, "orders_cannot_fill")
+    assert p.path == "execution.availability.lag_sessions"
+
+
+@pytest.mark.parametrize("time_, fix", [("16:00", "set schedule.time to close and schedule.close_margin"),
+                                        ("close", "set schedule.close_margin")])  # fmt: skip
+def test_fills_wait_names_a_fix_the_sheet_accepts(time_, fix):
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True, "time": time_}), catalog=w.catalog())
+    (p,) = at(v.warnings, "fills_wait_for_publication")
+    assert p.fix.startswith(fix) and "about 1 minute)" in p.fix
+
+
+def test_a_delay_beyond_the_margin_cap_is_not_offered_as_a_margin():
+    w = delayed_validation_world(0.5, minutes=1500)  # a day late
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    (p,) = at(v.warnings, "fills_wait_for_publication")
+    assert "cannot cover" in p.fix and "carry_closed" in p.fix and "close_margin to" not in p.fix
+
+
+def test_the_fills_wait_warning_is_dropped_beside_orders_cannot_fill():
+    w = delayed_validation_world(0.5)
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}, execution={"availability": {"lag_sessions": 1}}),
+                       catalog=w.catalog())  # fmt: skip
+    assert "orders_cannot_fill" in codes(v.errors) and "fills_wait_for_publication" not in codes(v.warnings)
+
+
+def test_an_own_close_delay_beyond_the_cap_says_the_margin_cannot_cover_it():
+    from datetime import timedelta as td
+
+    cal = TradingCalendar("XNYS")
+    w = _stamped(lambda d: cal.close_utc(d) + td(hours=14))
+    v = validate_sheet(world_sheet(w, schedule={"daily": True}), catalog=w.catalog())
+    (p,) = at(v.warnings, "decisions_without_own_close")
+    assert "cannot cover" in p.fix
+
+
+@pytest.mark.parametrize(
+    ("over", "code"),
+    [({"execution": {"availability": {"lag_sessions": 1}}}, "orders_cannot_fill"),
+     ({"period": {"start": "2020-01-02", "end": "2020-12-31", "as_of": "2020-06-01T00:00:00Z"}},
+      "decision_after_as_of")],
+)  # fmt: skip
+def test_refusals_of_the_run_s_steps_carry_a_fix(over, code):
+    d = sheet_dict(schedule={"daily": True}, **over)
+    (p,) = at(validate_sheet(d).errors, code)
+    assert p.fix
+
+
+@pytest.mark.parametrize("code", ["not_a_session", "dated_after_known"])
+def test_input_refusals_carry_a_fix(code):
+    w = priced(World(("A", "B")), ("A", "B"), date(2024, 1, 2), date(2024, 12, 31))
+    if code == "not_a_session":
+        w.price("A", date(2024, 3, 2), 100.0)  # a Saturday
+    else:
+        w.price("B", date(2024, 12, 2), 100.0, known=close_at(date(2024, 2, 12)))
+    (p,) = at(validate_sheet(world_sheet(w), catalog=w.catalog()).errors, code)
+    assert p.fix
+
+
+@pytest.mark.parametrize("schedule", [{"daily": True}, {"weekly": "tue"}])
+def test_every_fix_of_fills_at_the_same_close_validates(schedule):
+    d = sheet_dict(
+        schedule={**schedule, "time": "10:00"}, execution={"availability": {"cutoff_local": "close"}}
+    )
+    (p,) = at(validate_sheet(d).warnings, "fills_at_the_same_close")
+    fixed = sheet_dict(schedule={"weekly": "tue", "time": "10:00"} if "daily" in schedule else {**schedule,
+                       "time": "10:00"}, execution={"availability": {"cutoff_local": "10:00"}})  # fmt: skip
+    assert '"10:00"' in p.fix and "orders_cannot_fill" not in codes(validate_sheet(fixed).errors)
+    if (
+        "daily" in schedule
+    ):  # the cutoff alone on a daily schedule is refused: the fix names deciding less often
+        assert "decide less often" in p.fix
+        alone = sheet_dict(schedule={**schedule, "time": "10:00"},
+                           execution={"availability": {"cutoff_local": "10:00"}})  # fmt: skip
+        assert "orders_cannot_fill" in codes(validate_sheet(alone).errors)

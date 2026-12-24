@@ -40,6 +40,7 @@ __all__ = [
     "make_context",
     "model",
     "model_code_version",
+    "params_dump",
     "validate_prediction",
 ]
 
@@ -200,6 +201,28 @@ def builtin_model_info(name: str, version: str, params: Mapping[str, Any] | None
         return None
 
 
+def _validated_params(name: str, cls: type, params: Mapping[str, Any] | None) -> BaseModel:
+    try:
+        return cls.info.params.model_validate(dict(params or {}))
+    except ValidationError as e:
+        msg = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
+        raise QuantLabError("bad_model_params", f"model {name!r}: {msg}") from None
+
+
+def params_dump(name: str, version: str, params: Mapping[str, Any] | None) -> dict | None:
+    """``params`` as the model validates them (defaults filled, values coerced), as JSON: what the sheet hash
+    reads, so a default written or left out, or ``252.0`` for ``252``, is one sheet. The registry first; the
+    ``quant_lab.models`` entry points only when the registry has no model ``name`` at ``version`` (so a sheet
+    naming a registered model and version never imports a plugin). ``None`` for an unknown name or version (the params are then
+    hashed as written); refused params raise ``[bad_model_params]``."""
+    cls = _REGISTRY.get(name, {}).get(str(version))
+    if cls is None:
+        cls = _plugins(name).get(name, {}).get(str(version))
+    if cls is None:
+        return None
+    return _validated_params(name, cls, params).model_dump(mode="json")
+
+
 def build_model(name: str, version: str, params: Mapping[str, Any] | None = None):
     """The registry first, then the ``quant_lab.models`` entry points named ``name``. Refused: an unknown
     name, a version that is not there, bad params, a broken plugin, or a plugin colliding with a registered
@@ -216,12 +239,7 @@ def build_model(name: str, version: str, params: Mapping[str, Any] | None = None
             "model_version_mismatch",
             f"model {name!r} has versions {sorted(versions)!r}, not {str(version)!r}",
         )
-    try:
-        p = cls.info.params.model_validate(dict(params or {}))
-    except ValidationError as e:
-        msg = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
-        raise QuantLabError("bad_model_params", f"model {name!r}: {msg}") from None
-    return cls(p)
+    return cls(_validated_params(name, cls, params))
 
 
 def model_code_version(m) -> dict:

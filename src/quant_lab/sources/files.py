@@ -7,11 +7,17 @@ Readers never drop a malformed row silently. Each row a reader refuses (naive ti
 shared contract suite reports ``problems()`` as contract failures.
 
 Rows dropped on purpose (exclusion list, imprecise dates without opt-in) are counted by ``dropped()``.
+
+Every file is read once: its bytes are hashed and parsed from the same bytes, so ``fingerprint()`` names the
+data the source serves. ``fingerprint()`` first checks that the disk still holds those bytes and refuses with
+``[source_changed]`` when it does not (a file edited after the source read it: rebuild the source);
+``disk_fingerprint()`` hashes the disk as it stands, for ``verify_snapshot``.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 from collections.abc import Sequence
@@ -46,8 +52,46 @@ def _existing(path: str | Path) -> Path:
     return p
 
 
+def _disk_bytes(path: Path) -> bytes:
+    """The file's bytes now; ``[source_not_found]`` when it is gone (also when deleted while being read)."""
+    try:
+        return path.read_bytes()
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as e:
+        raise QuantLabError(
+            "source_not_found", f"no file at {path.name!r} (it was read once, it is gone now)"
+        ) from e
+
+
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(_disk_bytes(path)).hexdigest()
+
+
+def _read_hashed(path: Path) -> tuple[bytes, str]:
+    """The file's bytes and their sha256: the source parses these bytes, and its fingerprint is this hash."""
+    data = path.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def _stat(path: Path) -> tuple[int, int] | None:
+    """(size, modification time in ns) of a file, ``None`` when it is gone."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def _check_disk(path: Path, loaded: str) -> str:
+    """``loaded`` when the disk still holds the bytes the source read, else ``[source_changed]`` (a file gone is
+    ``[source_not_found]``)."""
+    now = _sha256(path)
+    if now != loaded:
+        raise QuantLabError(
+            "source_changed",
+            f"{path.name} changed (sha256 {loaded[:12]} when read, {now[:12]} now) since the source read it: the run "
+            "would not be the data it fingerprints; rebuild the catalog to read the file again",
+        )
+    return loaded
 
 
 def _parse_time(value: Any, field: str) -> datetime:
@@ -73,10 +117,15 @@ def _entity(value: Any) -> EntityRef:
     return EntityRef(str(value["scheme"]), str(value["value"]))
 
 
-def _read_jsonl(path: Path) -> list[tuple[int, Any]]:
-    """(line number, parsed row or the QuantLabError) for every non-blank line."""
+def _text(data: bytes) -> str:
+    """The file's text as ``Path.read_text`` reads it (UTF-8, universal newlines)."""
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+
+
+def _read_jsonl(data: bytes) -> list[tuple[int, Any]]:
+    """(line number, parsed row or the QuantLabError) for every non-blank line of the file's bytes."""
     rows: list[tuple[int, Any]] = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for n, line in enumerate(_text(data).splitlines(), 1):
         if not line.strip():
             continue
         try:
@@ -125,6 +174,7 @@ class FileDocuments:
     ) -> None:
         self._path = _existing(path)
         self._exclusions_path = _existing(exclusions) if exclusions is not None else None
+        self._exclusions_sha: str | None = None
         self._excluded = self._read_exclusions() if self._exclusions_path else {}
         self.allow_imprecise = allow_imprecise
         self.name = name or self._path.stem
@@ -136,7 +186,8 @@ class FileDocuments:
 
     def _read_exclusions(self) -> dict[str, str]:
         assert self._exclusions_path is not None
-        entries = yaml.safe_load(self._exclusions_path.read_text(encoding="utf-8")) or []
+        data, self._exclusions_sha = _read_hashed(self._exclusions_path)
+        entries = yaml.safe_load(_text(data)) or []
         if not isinstance(entries, list):
             raise QuantLabError(
                 "bad_exclusions", "the exclusion file must be a list of {doc_id, reason, reference}"
@@ -152,7 +203,8 @@ class FileDocuments:
 
     def _read(self) -> None:
         seen: set[str] = set()
-        for n, row in _read_jsonl(self._path):
+        data, self._sha = _read_hashed(self._path)
+        for n, row in _read_jsonl(data):
             where = f"{self._path.name} line {n}"
             if isinstance(row, QuantLabError):
                 self._problems.append(_problem(row, where))
@@ -227,11 +279,11 @@ class FileDocuments:
             docs = [d for d in docs if d.doc_id in wanted]
         return [c for d in docs for c in chunk_document(d)]
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _inputs(self, sha: Any) -> list[SnapshotInput]:
         out = [
             SnapshotInput(
                 self._path.name,
-                _sha256(self._path),
+                sha(self._path, self._sha),
                 len(self._docs),
                 _max_time([d.known_at.at for d in self._docs]),
             )
@@ -239,10 +291,25 @@ class FileDocuments:
         if self._exclusions_path is not None:
             out.append(
                 SnapshotInput(
-                    self._exclusions_path.name, _sha256(self._exclusions_path), len(self._excluded), None
+                    self._exclusions_path.name,
+                    sha(self._exclusions_path, self._exclusions_sha),
+                    len(self._excluded),
+                    None,
                 )
             )
         return out
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        """The hashes of the bytes read; ``[source_changed]`` when the disk no longer holds them."""
+        return self._inputs(_check_disk)
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` with the files hashed as they stand on disk."""
+        return self._inputs(lambda p, _: _sha256(p))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hashes of the bytes read."""
+        return self._inputs(lambda _, loaded: loaded)
 
 
 def chunk_document(doc: Document) -> list[Chunk]:
@@ -283,11 +350,12 @@ class FileSeries:
 
     def _load(self) -> pd.DataFrame:
         suffix = self._path.suffix.lower()
+        if suffix not in (".parquet", ".csv"):
+            raise QuantLabError("bad_format", f"{self._path.name}: expected .parquet or .csv")
+        data, self._sha = _read_hashed(self._path)
         if suffix == ".parquet":
-            return pd.read_parquet(self._path)
-        if suffix == ".csv":
-            return pd.read_csv(self._path, dtype=str, keep_default_na=False)
-        raise QuantLabError("bad_format", f"{self._path.name}: expected .parquet or .csv")
+            return pd.read_parquet(io.BytesIO(data))
+        return pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False)
 
     def _read(self) -> None:
         df = self._load()
@@ -338,9 +406,21 @@ class FileSeries:
     def system_knowledge_reasons(self) -> dict[str, str]:
         return dict(self._system_knowledge)
 
-    def fingerprint(self) -> list[SnapshotInput]:
+    def _inputs(self, sha: str) -> list[SnapshotInput]:
         times = [t for f in self._frames.values() if (t := f.max_known_at()) is not None]
-        return [SnapshotInput(self._path.name, _sha256(self._path), self._rows, _max_time(times))]
+        return [SnapshotInput(self._path.name, sha, self._rows, _max_time(times))]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        """The hash of the bytes read; ``[source_changed]`` when the disk no longer holds them."""
+        return self._inputs(_check_disk(self._path, self._sha))
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` with the file hashed as it stands on disk."""
+        return self._inputs(_sha256(self._path))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hash of the bytes read."""
+        return self._inputs(self._sha)
 
 
 class FileEvents:
@@ -374,13 +454,15 @@ class FileEvents:
             self.licence = licence or DEFAULT_LICENCE
         self._events: list[Event] = []
         self._problems: list[str] = []
+        self._sha = ""
         if self._path is not None:
             self._read()
 
     def _read(self) -> None:
         assert self._path is not None
         seen: set[tuple[str, str]] = set()
-        for n, row in _read_jsonl(self._path):
+        data, self._sha = _read_hashed(self._path)
+        for n, row in _read_jsonl(data):
             where = f"{self._path.name} line {n}"
             try:
                 if isinstance(row, QuantLabError):
@@ -436,18 +518,35 @@ class FileEvents:
             raise QuantLabError("unknown_event_type", f"{self.name}: no event type {event_type!r}")
         return sorted(out, key=lambda e: (e.event_time, e.event_id))
 
-    def fingerprint(self) -> list[SnapshotInput]:
-        if self._docs is not None:
-            return self._docs.fingerprint()
+    def _inputs(self, sha: str) -> list[SnapshotInput]:
         assert self._path is not None
         return [
             SnapshotInput(
-                self._path.name,
-                _sha256(self._path),
-                len(self._events),
-                _max_time([e.event_time for e in self._events]),
+                self._path.name, sha, len(self._events), _max_time([e.event_time for e in self._events])
             )
         ]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        """The hash of the bytes read (the documents' for derived events); ``[source_changed]`` when the disk no
+        longer holds them."""
+        if self._docs is not None:
+            return self._docs.fingerprint()
+        assert self._path is not None
+        return self._inputs(_check_disk(self._path, self._sha))
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` with the files hashed as they stand on disk."""
+        if self._docs is not None:
+            return self._docs.disk_fingerprint()
+        assert self._path is not None
+        return self._inputs(_sha256(self._path))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hashes of the bytes read."""
+        if self._docs is not None:
+            return self._docs.read_fingerprint()
+        assert self._path is not None
+        return self._inputs(self._sha)
 
 
 class FileVectors:
@@ -457,7 +556,9 @@ class FileVectors:
     The set is read and its hashes checked when the source is built: a missing directory is refused with
     ``[source_not_found]``, a missing file or a hash difference with the ``load_embedding_set`` codes. A
     set is all-or-nothing (its hashes cover every row), so it has no per-row ``problems()``.
-    ``load()`` returns the same set each time; its vectors are read-only.
+    ``load()`` returns the same set each time; its vectors are read-only. The three files are read once, hashed
+    and parsed from those bytes: ``load()`` and ``fingerprint()`` refuse with ``[source_changed]`` once the disk
+    no longer holds them.
     """
 
     def __init__(
@@ -466,16 +567,44 @@ class FileVectors:
         self._dir = Path(directory)
         if not self._dir.is_dir():
             raise QuantLabError("source_not_found", f"no directory at {self._dir.name!r}")
-        self._set = load_embedding_set(self._dir)
+        files: dict[str, bytes] = {}
+        self._shas: dict[str, str] = {}
+        self._stats: dict[str, tuple[int, int] | None] = {}
+        for n in (INDEX_FILE, META_FILE, VECTORS_FILE):
+            if (self._dir / n).is_file():
+                self._stats[n] = _stat(self._dir / n)
+                files[n], self._shas[n] = _read_hashed(self._dir / n)
+        self._set = load_embedding_set(self._dir, files=files)
+        del files
         self.name = name or self._dir.name
         self.licence = licence
         self.encoder: EncoderCard = self._set.card
 
     def load(self) -> EmbeddingSet:
+        """The set read at construction; ``[source_changed]`` once the disk no longer holds its files. A view
+        loads the set at every read, so ``load()`` checks each file's size and modification time and hashes it
+        again only when they moved (a touched file with the same bytes keeps its new size and time: hashed once);
+        ``fingerprint()`` hashes every file in full."""
+        for n, st in self._stats.items():
+            now = _stat(self._dir / n)
+            if now != st:
+                _check_disk(self._dir / n, self._shas[n])
+                self._stats[n] = now
         return self._set
 
-    def fingerprint(self) -> list[SnapshotInput]:
-        """One input per backing file (sorted by name); vectors carry no known_at."""
+    def _inputs(self, sha: Any) -> list[SnapshotInput]:
         n_rows = len(self._set.chunk_ids)
         rows = {INDEX_FILE: n_rows, META_FILE: 1, VECTORS_FILE: n_rows}
-        return [SnapshotInput(n, _sha256(_existing(self._dir / n)), rows[n], None) for n in sorted(rows)]
+        return [SnapshotInput(n, sha(self._dir / n, self._shas[n]), rows[n], None) for n in sorted(rows)]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        """One input per backing file (sorted by name), the hashes of the bytes read; vectors carry no known_at."""
+        return self._inputs(_check_disk)
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` with the files hashed as they stand on disk."""
+        return self._inputs(lambda p, _: _sha256(p))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hashes of the bytes read."""
+        return self._inputs(lambda _, loaded: loaded)
