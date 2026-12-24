@@ -417,7 +417,7 @@ def _lookup(block: Mapping[str, Any], path: str) -> Any:
 
 def _fmt_num(path: str, v: float) -> str:
     leaf = path.rsplit(".", 1)[-1]
-    if leaf.endswith("sharpe"):
+    if "sharpe" in leaf.split("_"):
         return f"{v:.{SENTENCE_SHARPE_DECIMALS}f}"
     if leaf.startswith("years"):
         return str(round(v))

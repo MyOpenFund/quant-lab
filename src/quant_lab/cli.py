@@ -82,6 +82,7 @@ from quant_lab.backtest import (
     load_sheet,
     read_result,
     read_status,
+    resolve_ledger,
     run_backtest,
     sheet_hash_status,
     strategy_schemas,
@@ -816,7 +817,8 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
 
 def _backtest_validate(args: argparse.Namespace) -> int:
     """``validate_sheet`` as JSON on stdout (paths scrubbed); with errors, then ``[sheet_invalid]``."""
-    v = validate_sheet(args.sheet, confirmatory=args.confirmatory)
+    ledger = args.ledger if args.ledger is False else resolve_ledger(args.ledger)  # a missing ledger is empty
+    v = validate_sheet(args.sheet, confirmatory=args.confirmatory, ledger=ledger)
     print(scrub_paths(json.dumps(v.to_dict(), indent=2, sort_keys=True, allow_nan=False, default=str)))
     if not v.ok:
         codes = sorted({p.code for p in v.errors})
@@ -1118,6 +1120,14 @@ def _parser() -> argparse.ArgumentParser:
     sp = bt.add_parser("validate", help="a sheet's errors, warnings and open questions; exit 1 on errors")
     sp.add_argument("sheet", type=Path)
     sp.add_argument("--confirmatory", action="store_true", help="add what a confirmatory run will require")
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger whose variants count as tries in can_conclude, or 'off' to read none (one try; "
+        "default: QUANT_LAB_LEDGER, else ~/.quant-lab/ledger/)",
+    )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_validate, unexpected="validate_failed"))
     sp = bt.add_parser("explain", help="a sheet restated in plain language")

@@ -161,9 +161,17 @@ from quant_lab.backtest.sheet import (
     variant_fields,
     variant_hash,
 )
-from quant_lab.backtest.validate import Option, Question, Validation, validate_sheet
+from quant_lab.backtest.validate import (
+    CAN_CONCLUDE_WARN_SHARPE,
+    CanConclude,
+    Option,
+    Question,
+    Validation,
+    validate_sheet,
+)
 
 __all__ = [
+    "CAN_CONCLUDE_WARN_SHARPE",
     "CONCLUSION_STATUSES",
     "DEFAULT_CRITERIA",
     "DRYRUN_SCHEMA",
@@ -202,6 +210,7 @@ __all__ = [
     "Bankruptcy",
     "BaselineResult",
     "BenchmarkSessions",
+    "CanConclude",
     "CheckItem",
     "DecisionContext",
     "EqualWeightSpec",

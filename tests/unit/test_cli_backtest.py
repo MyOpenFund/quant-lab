@@ -641,7 +641,9 @@ def text_example(tmp_path_factory) -> Path:
 
 
 def test_validate_prints_the_validation_and_exits_0_without_errors(price_example):
-    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
+    code, stdout, stderr = cli(
+        ["backtest", "validate", price_example / "strategy.yaml", "--ledger", "off", "--json"]
+    )
     assert code == EXIT_OK and stderr == ""
     body = assert_clean_json(stdout, price_example)
     assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
@@ -665,7 +667,27 @@ def test_validate_the_text_example(text_example):
         "errors",
         "warnings",
         "questions",
+        "can_conclude",
     }
+
+
+def test_validate_cli_ledger_off(price_example, tmp_path, monkeypatch):
+    sheet = price_example / "strategy.yaml"
+    code, stdout, stderr = cli(["backtest", "validate", sheet, "--ledger", "off", "--json"])
+    assert code == EXIT_OK, stderr
+    cc = json.loads(stdout)["can_conclude"]
+    assert cc["tries"] == 1 and cc["tries_source"] == "no_ledger"
+    led = tmp_path / "led"
+    for seed in (101, 102):
+        SearchLedger(led).start(load_sheet(sheet).model_copy(update={"seed": seed}), data_fingerprint="fp",
+                                model_code_version={})  # fmt: skip
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(led))
+    cc = json.loads(cli(["backtest", "validate", sheet])[1])[
+        "can_conclude"
+    ]  # the default reads the environment
+    assert cc["tries"] == 3 and cc["tries_source"] == "ledger"
+    cc = json.loads(cli(["backtest", "validate", sheet, "--ledger", tmp_path / "other"])[1])["can_conclude"]
+    assert cc["tries"] == 1 and cc["tries_source"] == "ledger"
 
 
 def test_validate_with_errors_prints_the_json_then_exits_1(price_example):

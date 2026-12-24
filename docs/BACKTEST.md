@@ -74,10 +74,11 @@ the measure cache and prepared reruns; see [POINT_IN_TIME.md](POINT_IN_TIME.md#s
 
 ## Validate
 
-`validate_sheet(source, *, catalog=None, base_dir=None, confirmatory=False)` reads a sheet (a YAML path, a raw
-mapping or a `StrategySheet`) and returns a `Validation`: `errors`, `warnings` (each a `SheetProblem`:
-path, code, message, fix), `questions`, `checked_catalog` and `confirmatory`; `to_dict()` is its JSON form, with
-`ok` (no error). It never raises on a bad sheet. Errors and warnings are sorted by (path, code, message), so
+`validate_sheet(source, *, catalog=None, base_dir=None, confirmatory=False, ledger=None)` reads a sheet (a YAML
+path, a raw mapping or a `StrategySheet`) and returns a `Validation`: `errors`, `warnings` (each a
+`SheetProblem`: path, code, message, fix), `questions`, `checked_catalog`, `confirmatory` and `can_conclude`
+(see [What the data can conclude on](#what-the-data-can-conclude-on)); `to_dict()` is its JSON form, with `ok`
+(no error). It never raises on a bad sheet. Errors and warnings are sorted by (path, code, message), so
 the output is deterministic.
 
 **Errors** stop a run.
@@ -165,6 +166,30 @@ without the data, "not read"; with a `cash.rate` error, "not read (cash.rate has
 every entity of the series when the sheet names none. `explain` states the same sentence when given the data
 (`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`; data that cannot be read is said, with its
 error code), else "not read".
+
+**What the data can conclude on.** `can_conclude` (a `CanConclude`, None when the sheet does not parse or its
+calendar is unknown) is information shown before a run, not a question:
+- `years`: the sessions of `schedule.calendar` from `period.start` to `period.end` over `PERIODS_PER_YEAR`
+  (252); no data is read beyond the calendar.
+- `tries`: the variants of the sheet's family recorded in the search ledger (`search_counts(...).family_variants`)
+  plus one, unless a family start entry already has this sheet's `variant_hash` (`recorded: true`). Without a
+  ledger (`ledger=None`, the library default, or `False`) it is one try, `tries_source: "no_ledger"`, with the
+  note "no ledger read: counted as one try"; a ledger directory that does not exist reads as empty
+  (`tries_source: "ledger"`); a ledger that cannot be read counts one try with a note naming its error code.
+  With more than one try the note says the figure is on the pessimistic side: every variant counts as a whole
+  try, while the run counts similar variants as fewer (its N_eff).
+- `level` (`evaluate.DECISION_LEVEL`, 0.05) and `corrected_level`, its Šidák level over `tries`.
+- `sharpe_needed`: `conclusion.sharpe_needed(years, tries, direction)`, `(z(1 − a*) + z(0.80)) / √years`
+  [OURS: the independent-returns approximation; the run's own figure uses the EWC t and N_eff, so the sentence
+  says "about"]; `a*` is halved for `two_sided`; `greater` without a hypothesis; None for `signal_link`, whose
+  sentence says the test is on a rank correlation.
+- `text`: the sentence ("With 14 years of data and 12 tries counted, you will only be able to conclude on a
+  Sharpe ratio above about 0.93 ..."), every number a placeholder on the block's fields
+  (`validate.CAN_CONCLUDE_TEXT`, formatted by `conclusion.fill`); a period under a year reads "less than a year".
+- `note`: what the count leaves out, or None.
+
+When `sharpe_needed` is above `CAN_CONCLUDE_WARN_SHARPE` (1.0 [OURS]), the warning `hard_to_conclude` (path
+`period.start`) states the figure and asks whether a longer period is available.
 
 **Questions** are the decisions a sheet leaves to a default and that change the result, in this order:
 `hypothesis`, `costs` (a traded class leaves `cost_bp` undeclared, or a book with a short leg leaves
@@ -2093,10 +2118,12 @@ The backtest commands print JSON on stdout (`--json` is accepted and changes not
 the plain text instead) and name no absolute path. `quant-lab schema strategy` prints `strategy_schemas()`
 (the bare `quant-lab schema` prints these with the study, pre-registration and result schemas).
 
-- `quant-lab backtest validate SHEET [--confirmatory]` prints `validate_sheet(SHEET)` (the data checks on the
-  catalog its sources build, relative paths from the sheet's folder; `--confirmatory` adds what a confirmatory
-  run requires) as `Validation.to_dict()`: `ok`, `confirmatory`, `checked_catalog`, `errors`, `warnings` and
-  `questions` (see [Validate](#validate)), absolute paths in messages replaced by `<path>`. Warnings and
+- `quant-lab backtest validate SHEET [--confirmatory] [--ledger PATH|off]` prints `validate_sheet(SHEET)` (the
+  data checks on the catalog its sources build, relative paths from the sheet's folder; `--confirmatory` adds
+  what a confirmatory run requires; `--ledger` the search ledger whose variants `can_conclude` counts, by default
+  `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`, a missing directory read as empty; `off` reads none, one try)
+  as `Validation.to_dict()`: `ok`, `confirmatory`, `checked_catalog`, `errors`, `warnings`, `questions` and
+  `can_conclude` (see [Validate](#validate)), absolute paths in messages replaced by `<path>`. Warnings and
   questions exit `0`, so a client asks the questions before running; any error exits `1` with
   `[sheet_invalid]` (its error codes) on stderr after the JSON. A sheet that does not parse, or a missing file,
   is a list of errors too, not a crash.
@@ -2536,6 +2563,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
 | null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
+| hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |
+| tries before a run | the family's recorded variants, plus one unless this variant hash is recorded; one without a ledger | `validate.validate_sheet` (`ledger`) | [OURS] (raw variants: pessimistic against N_eff) |
 | Sharpe needed before a run | `(z(1 − a*) + z(0.80)) / √years`, `a*` Šidák over the tries | `conclusion.sharpe_needed` | [OURS] (independent-returns approximation) |
 | minimum detectable effect | 5 % at the corrected (Sidak) level, 80 % exact power on the noncentral t, t form; the Sharpe form beside it (`dsr_form`) for DSR-indicated hypotheses | `evaluate.DECISION_LEVEL`, `evaluate.MDE_POWER` | spec; the Sharpe form [OURS] |
 | main null kind | `auto`: relabelling when the run's median universe has at least 10 names, else the time shift | `explain.RELABEL_MEDIAN_MIN`, `evaluate.evaluate` | [OURS] (the spec: universes under 10 entities) |
