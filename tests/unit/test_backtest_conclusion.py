@@ -337,9 +337,9 @@ def test_less_reads_as_hypothesised():
     c = concl(body(direction="less", estimate=-0.03 / DAY, corrected_p=0.01))
     assert c["gain"]["gains"] == "yes"
     assert "underperforms" in c["gain"]["text"] and "as hypothesised" in c["gain"]["text"]
-    assert "below -2.0 % a year against cash" in c["text"] and "exceed" not in c["text"]
+    assert "went below -" in c["text"] and "Sharpe ratio" in c["text"] and "exceed" not in c["text"]
     noisy = concl(body(direction="less", estimate=-0.01 / DAY, corrected_p=0.4))
-    assert "fall below" in noisy["text"] and "-1.0 %" in noisy["text"]
+    assert "fall below -" in noisy["text"] and "% a year" not in noisy["text"]
 
 
 def test_threshold_names_its_cause():
@@ -347,8 +347,10 @@ def test_threshold_names_its_cause():
     nb = c["numbers"]
     assert c["status"] == "cannot_conclude"
     text = c["text"]
-    assert text.index(_pct(nb["bar_annual"])) < text.index(_pct(nb["noise_annual"]))
+    assert f"Its Sharpe ratio is {nb['observed_sharpe']:.2f}" in text
+    assert f"it had to exceed {nb['bar_sharpe']:.2f}" in text
     assert f"{round(nb['years'])} years" in text and f"{nb['tries']} tries" in text
+    assert f"about {nb['noise_sharpe']:.2f} either way" in c["why"]
     assert "3 tries counted (2.5 independent)" in text  # 3 tries, N_eff 2.5
     same = concl(body(corrected_p=0.3, n_eff=3.0))
     assert "independent" not in same["text"]
@@ -463,7 +465,7 @@ def test_today_count_overrides():
 def test_clear_loss_prints_its_best_case_signed():
     c = concl(body(estimate=-0.05 / DAY, se=0.01 / DAY, corrected_p=0.999), net_mean_annual=-0.055)
     assert c["numbers"]["best_annual"] < 0
-    assert "(-3.0 % a year against cash)" in c["text"]
+    assert "best plausible case stays below the 1.0 % a year" in c["text"] and "3.0 %" not in c["text"]
 
 
 def test_a_loss_is_never_called_a_gain():
@@ -572,23 +574,21 @@ def _signed(v: float) -> str:
 
 def test_best_case_is_in_the_frame_of_the_gain_line():
     two = concl(body(direction="two_sided", estimate=-0.004 / DAY, se=0.001 / DAY, corrected_p=0.001))
-    nb = two["numbers"]
     assert two["status"] == "no_useful_gain" and "the loss is unlikely to be luck" in two["text"]
-    assert _signed(nb["lower_annual"]) in two["text"] and _signed(nb["upper_annual"]) in two["text"]
-    assert "+0.6 %" not in two["text"]
+    assert (
+        "plausible range stays within 1.0 % a year either way" in two["text"] and "0.6 %" not in two["text"]
+    )
     less = concl(body(direction="less", estimate=-0.004 / DAY, se=0.001 / DAY, corrected_p=0.001))
-    assert "the shortfall is unlikely to be luck" in less["text"]
-    assert _signed(less["numbers"]["lower_annual"]) in less["text"]  # -0.6 %, not +0.6 %
+    assert "the shortfall is unlikely to be luck" in less["text"] and "0.6 %" not in less["text"]
     up = concl(body(direction="less", estimate=0.02 / DAY, se=0.002 / DAY, corrected_p=0.99))
-    assert up["status"] == "no_useful_gain" and "-1.6 %" not in up["text"]
-    assert _signed(up["numbers"]["lower_annual"]) in up["text"]  # +1.6 %: the book gains
+    assert up["status"] == "no_useful_gain" and "1.6 %" not in up["text"]
 
 
 def test_years_needed_names_what_is_settled():
     less = concl(body(direction="less", estimate=-0.03 / DAY, se=0.03 / DAY, corrected_p=0.4))
-    assert "To settle a shortfall of" in less["text"] and "a gain of" not in less["text"]
+    assert "To settle a Sharpe ratio of" in less["text"] and "a gain of" not in less["text"]
     two = concl(body(direction="two_sided", estimate=-0.03 / DAY, se=0.03 / DAY, corrected_p=0.4))
-    assert "To settle a loss of" in two["text"]
+    assert "To settle a Sharpe ratio of" in two["text"]
     for c in (less, two):
         assert "A gain is measured" not in c["why"] and "true gain" not in c["why"]
 
@@ -597,8 +597,8 @@ def test_thresholds_keep_their_sign():
     c = concl(
         body(threshold=-0.05 / DAY, estimate=-0.04 / DAY, se=0.01 / DAY, corrected_p=0.3), useful_gain=-0.045
     )
-    assert _signed(c["numbers"]["bar_annual"]) in c["text"]  # -3.0 %
-    assert "-5.0 %" in c["why"]
+    assert c["numbers"]["bar_sharpe"] < 0 and f"exceed {c['numbers']['bar_sharpe']:.2f}" in c["text"]
+    assert "beyond the threshold" in c["why"]
     two = concl(body(direction="two_sided", threshold=0.02 / DAY, estimate=-0.03 / DAY, se=0.04 / DAY,
                      corrected_p=0.4))  # fmt: skip
     det, years = two["numbers"]["detectable_annual"], two["numbers"]["years"]
@@ -639,10 +639,33 @@ def test_whole_years_under_two_read_without_a_decimal():
 
 
 def test_gain_line_leads_with_the_compounded_return():
-    c = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045)
+    c = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045, reference_compounded=0.019)
     g = c["gain"]["text"]
-    assert g.startswith("Yes: +4.0 % a year compounded after costs")
-    assert "a year against cash on average" in g and "+4.5 %" not in g
-    assert "a year on average" in c["text"]  # the tested figure says it is a mean
+    assert g == "Yes: +4.0 % a year compounded after costs, +2.1 % a year against cash (compounded)."
+    assert c["gain"]["vs_reference_compounded"] == pytest.approx(1.04 / 1.019 - 1)
+    without = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045)
+    assert without["gain"]["text"] == "Yes: +4.0 % a year compounded after costs, above cash."
+    eaten = concl(body(cagr=0.01, estimate=0.001 / DAY, corrected_p=0.9), reference_compounded=0.02)
+    assert eaten["gain"]["gains"] == "no" and eaten["gain"]["text"].startswith("No: +1.0 % a year compounded")
     bankrupt = concl(body(estimate=-0.2 / DAY, degraded=("bankrupt",), cagr=None), net_mean_annual=-0.25)
-    assert "compounded" not in bankrupt["gain"]["text"] and "on average" in bankrupt["gain"]["text"]
+    assert bankrupt["gain"]["text"] == "No: it loses against cash after costs."
+
+
+def test_sentences_speak_only_of_compounded_returns_and_sharpe_ratios():
+    from quant_lab.report.lint import PLACEHOLDER
+
+    allowed = {"gain.compounded", "gain.vs_reference_compounded", "numbers.useful_gain", "numbers.null_p"}
+    texts = list(cm.TEMPLATES.values()) + list(cm.WHY.values())
+    for t in texts:
+        assert "on average" not in t, t
+        for m in PLACEHOLDER.finditer(t):
+            if m.group("filter") == "pct":
+                assert m.group("path") in allowed, (m.group(0), t)
+
+
+def test_a_compounded_loss_with_a_positive_mean_is_explained():
+    # mean excess +2 % a year, but the swings turn it into a compounded shortfall against cash
+    c = concl(body(cagr=0.01, estimate=0.02 / DAY, corrected_p=0.3), reference_compounded=0.02)
+    assert c["gain"]["gains"] == "no" and "swing enough" in c["gain"]["text"]
+    plain = concl(body(cagr=0.05, estimate=0.03 / DAY, corrected_p=0.3), reference_compounded=0.02)
+    assert "swing" not in plain["gain"]["text"]
