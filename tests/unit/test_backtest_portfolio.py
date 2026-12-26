@@ -94,6 +94,65 @@ def test_inverse_vol_weighting():  # sigma 0.01 and 0.02
     )
 
 
+def _listing_world(prints_b) -> World:
+    """A prints every session (1 % moves); B, as volatile, only on the sessions of ``prints_b``."""
+    w = World(("A", "B"))
+    for i, d in enumerate(DAYS):
+        p = 100.0 * (1.01 if i % 2 else 1.0)
+        w.price("A", d, p)
+        if i in prints_b:
+            w.price("B", d, p)
+    return w
+
+
+def _inverse_vol(w, **kw):
+    pf = {"top_k": {"k": 2}, "weighting": "inverse_vol", "vol_lookback": 63, **kw}
+    return target(pf, {"A": 1.0, "B": 1.0}, w)
+
+
+def test_inverse_vol_needs_a_minimum_of_returns():
+    n = len(DAYS)
+    for prints, enters in ((3, False), (20, False), (21, True)):  # 21 prints, 20 returns
+        t = _inverse_vol(_listing_world(range(n - prints, n)))
+        assert ("B" in t.weights) is enters, prints
+        assert t.short_history == (() if enters else ("B",))
+        assert sum(t.weights.values()) == pytest.approx(1.0)
+    w = _listing_world(range(n - 3, n))
+    assert "B" in _inverse_vol(w, vol_min_returns=2).weights
+    assert _inverse_vol(w, vol_min_returns=3).short_history == ("B",)
+
+
+def test_a_session_without_a_print_is_not_a_return():
+    """B prints one session in four: 63 sessions hold about 16 returns, not 63 (the zeros of a carried level)."""
+    n = len(DAYS)
+    t = _inverse_vol(_listing_world(range(n - 1, 0, -4)))
+    assert t.short_history == ("B",) and set(t.weights) == {"A"}
+
+
+def test_the_minimum_follows_a_short_lookback():
+    def least(**kw):
+        return parse_sheet(sheet_dict(portfolio={"rank": {}, **kw})).portfolio.min_vol_returns
+
+    assert [least(vol_lookback=k) for k in (2, 3, 10, 11, 39, 40, 63, 252)] == [2, 2, 5, 6, 20, 20, 20, 20]
+    assert least(vol_lookback=63, vol_min_returns=40) == 40
+
+
+def test_a_minimum_above_the_lookback_is_refused():
+    with pytest.raises(QuantLabError) as e:
+        parse_sheet(sheet_dict(portfolio={"rank": {}, "vol_lookback": 10, "vol_min_returns": 11}))
+    (p,) = e.value.problems
+    assert (p.path, p.code) == ("portfolio.vol_min_returns", "vol_min_returns_above_lookback")
+
+
+def test_a_leg_of_short_histories_stays_in_cash():
+    n = len(DAYS)
+    w = World(("A", "B"))
+    for i in range(n - 5, n):
+        w.price("A", DAYS[i], 100.0 + i).price("B", DAYS[i], 50.0 + i % 2)
+    t = _inverse_vol(w)
+    assert t.weights == {} and t.cash == 1.0 and t.short_history == ("A", "B")
+
+
 def test_max_weight_redistributes_then_cash():  # 3 names long only, max 0.3
     t = target({"top_k": {"k": 3}, "max_weight": 0.3}, {"A": 3.0, "B": 2.0, "C": 1.0})
     assert all(w == pytest.approx(0.3) for w in t.weights.values()) and t.cash == pytest.approx(0.1)

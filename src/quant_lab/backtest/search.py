@@ -1218,8 +1218,8 @@ def effective_trials(
     or on every entry now (``"ledger"``: the run read later, its own variant represented by its own completion),
     within the sheet's family (``effective_family``; ``family=None`` the whole ledger, another string that family).
     The hash chain read is verified first
-    (``[ledger_chain_broken]``); the run's start entry must record the sheet's hash, or the hash quant-lab 8063f1a
-    wrote for it (``sheet.earlier_sheet_hash(sheet, revision=2)``), else ``[ledger_sheet_mismatch]``. Each variant is its latest completed uncut run (its latest cut run only when it has
+    (``[ledger_chain_broken]``); the run's start entry must record the sheet's hash, or the hash an
+    earlier version wrote for it (``sheet.earlier_sheet_hash``, revisions 2 and 3), else ``[ledger_sheet_mismatch]``. Each variant is its latest completed uncut run (its latest cut run only when it has
     no uncut one); a variant without a completion counts as independent. Comparable ``signal_link`` variants whose
     series files are read, hash-checked and identical (``statistic_key``), put to the same test
     (``inference_hash``), are one trial; a variant without a readable series is never merged. ``path`` is the
@@ -1239,9 +1239,10 @@ def effective_trials(
     cur_start = next((e for e in prefix if e.kind == "start" and e.run_id == current_run_id), None)
     if cur_start is None:
         raise QuantLabError("ledger_unknown_run", f"no start entry for run {current_run_id!r} in the ledger")
-    if cur_start.sheet_hash != verified_sheet_hash(sheet) and cur_start.sheet_hash != earlier_sheet_hash(
-        sheet, revision=2
-    ):  # a run recorded before evaluation.useful_gain entered the sheet hash is still its sheet's
+    if cur_start.sheet_hash != verified_sheet_hash(sheet) and cur_start.sheet_hash not in (
+        earlier_sheet_hash(sheet, revision=2),
+        earlier_sheet_hash(sheet, revision=3),
+    ):  # a run recorded before a field entered the sheet hash is still its sheet's
         raise QuantLabError(
             "ledger_sheet_mismatch", f"run {current_run_id!r} ran another sheet than the one given"
         )

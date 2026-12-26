@@ -25,16 +25,16 @@ from quant_lab.sources.registry import Catalog
 
 CAL = TradingCalendar("XNYS")
 S = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 6, 28))
-# the example sheets' hashes (sheet, booking, variant) before the block existed (0b08185)
+# the example sheets' hashes (sheet, booking, variant) before the block existed (4c6136a)
 BEFORE = {
     "price_momentum/strategy.yaml": (
-        "c53e5442ff89a8024390ad65164b1533f7f55c6954617369cbfc92bc63419003",
-        "32ee6a98c4c89d54f3d3aedd27ce9f0625975c00f2d22d6b3e9a5957b507252c",
+        "436183f71eaeaf2ca65091071d8c46aa6e54496237362df99b9a9e5881f27ca2",
+        "ba7a478bb896d9ff44cc309f5bb214c235607107926a66597798f1769d25225f",
         "428f2b62b5c0f096dc754ce037e09b1c9b1d84e18d08a94cc7c138fb2ebe49f8",
     ),
     "text_novelty/strategy.yaml": (
-        "2d1c797772d28d9cc853dcdbae1975e5dfa108d7ceddb4a9c1f92c3460ea980a",
-        "98cd21d80bb752ebd7fe1da652a2edaecc1fe3ae92ef5edf6b28d8d7c1f7467b",
+        "781bc6d63e76820e89ea6de18d4073b813d2e0fae76ba418ed8c1b96048ae101",
+        "320b5bdbb21e748c9816f532ba87c5d0249dbce486e88c45214efd2e4df1313a",
         "84ff7e0fbab251cc002ec1c70f40f790dd6a8920f4c6ac3a66b58c211138d53b",
     ),
 }
