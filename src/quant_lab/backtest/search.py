@@ -591,13 +591,16 @@ def write_null_draws(path: str | Path | None, run_id: str, legs: Mapping[str, Ma
 
 def seed_twin_runs(
     entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None = None
-) -> list[tuple[str, bool]]:
-    """The seed twins of the run ``current_run_id`` on its ledger prefix, whatever their family or sheet id, in
-    ledger order: ``(run_id, series_ok)`` for each earlier completed, uncut ``run`` (not a dry run) whose start
-    records the run's settings without the seed (``_setting_of``) and whose comparable series file
-    (``statistic_key``) is the run's; ``series_ok`` false for one whose start records the run's ``seedless_hash``
-    but whose series file is missing or does not match its sha256 (it cannot be told apart from a twin, so its
-    draws count as missing). Empty when the run's own series cannot be read."""
+) -> list[tuple[str, bool, str]]:
+    """The seed twins of the run ``current_run_id`` on its ledger prefix, whatever their family, sheet id or kind of
+    run (a dry run's real run included), in ledger order: ``(run_id, series_ok, seed_key)`` for each earlier
+    completed, uncut run whose start records the run's settings without the seed (``_setting_of``) and whose
+    comparable series file (``statistic_key``) is the run's, and whose seed is not the run's own. ``seed_key`` names
+    its seed from the chained start entry (``inference_hash``: under the same settings, two starts differ in it by
+    their seed only; ``rename_hash``, then the run id, for an entry without it), so twins of one seed are one group.
+    ``series_ok`` is false for a start that records the run's ``seedless_hash`` but whose series file is missing or
+    does not match its sha256, or for every such start when the run's own series cannot be read: it cannot be told
+    apart from a twin, so its draws count as missing."""
     root = resolve_ledger(path)
     prefix = ledger_prefix(entries, current_run_id)
     starts = {e.run_id: e for e in prefix if e.kind == "start"}
@@ -616,24 +619,26 @@ def seed_twin_runs(
         df = pd.read_parquet(io.BytesIO(raw), columns=["date", "statistic"])
         return statistic_key(df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float))
 
+    def seed_key(e: LedgerEntry) -> str:
+        return e.inference_hash or e.rename_hash or e.run_id
+
     own = key_of(cur_c)
-    if own is None:
-        return []
+    mine = seed_key(cur_s)
     want = (cur_c.quantity, _benchmark(cur_s), cur_s.currency, cur_c.frequency)
-    out: list[tuple[str, bool]] = []
+    out: list[tuple[str, bool, str]] = []
     for c in prefix:
         s = starts.get(c.run_id)
-        if c.kind != "complete" or c.run_id == current_run_id or s is None or s.cut or s.kind_of_run != "run":
+        if c.kind != "complete" or c.run_id == current_run_id or s is None or s.cut or seed_key(s) == mine:
             continue
         if (c.quantity, _benchmark(s), s.currency, c.frequency) != want or _setting_of(s) != _setting_of(
             cur_s
         ):
             continue
-        k = key_of(c)
-        if k == own:
-            out.append((c.run_id, True))
+        k = None if own is None else key_of(c)
+        if own is not None and k == own:
+            out.append((c.run_id, True, seed_key(s)))
         elif k is None and s.seedless_hash is not None and s.seedless_hash == cur_s.seedless_hash:
-            out.append((c.run_id, False))
+            out.append((c.run_id, False, seed_key(s)))
     return out
 
 

@@ -124,7 +124,7 @@ def test_the_time_shift_is_not_pooled(twins):
     root, runs = twins
     r = runs[-1]
     own = replace(r.evaluation.nulls.main, kind="time_shift", details={})
-    twins = [(x.ledger["run_id"], True) for x in runs[:-1]]
+    twins = [(x.ledger["run_id"], True, str(k)) for k, x in enumerate(runs[:-1])]
     assert ev._pooled(own, root / "ledger", twins, 2) is own
 
 
@@ -176,3 +176,55 @@ def test_a_damaged_draws_file_counts_as_missing(tmp_path, damage):
 
     _, second = _first_then(tmp_path, {}, {}, between=edit)
     assert second.evaluation.nulls.main.details["pooled"]["missing"] == 1
+
+
+def test_a_rerun_of_the_same_seed_is_not_a_missing_twin(tmp_path):
+    """Second review of #19: an earlier run of the run's own seed without stored draws (written before them) is no
+    twin: the same seed draws the same draws."""
+
+    def forget(led, first):
+        (led / null_draws_file(first.ledger["run_id"])).unlink()
+
+    _, again = _first_then(tmp_path, {}, {}, second_seed=0, between=forget)
+    main = again.evaluation.nulls.main
+    assert "pooled" not in main.details
+    assert "seed_twin_draws_missing" not in again.evaluation.decision["degraded_reasons"]
+
+
+def test_one_seed_group_is_pooled_from_its_run_with_draws(tmp_path):
+    """An old run of seed 0 without draws, then seed 0 again (draws stored), then seed 1: seed 0 is pooled once."""
+    w = game_world()
+    cat = w.catalog()
+    led = tmp_path / "ledger"
+    old = _run(w, cat, led, tmp_path / "a", 0)
+    (led / null_draws_file(old.ledger["run_id"])).unlink()
+    _run(w, cat, led, tmp_path / "b", 0)
+    third = _run(w, cat, led, tmp_path / "c", 1)
+    info = third.evaluation.nulls.main.details["pooled"]
+    assert (info["seed_twins"], info["missing"], info["draws"]) == (1, 0, 2 * DRAWS)
+
+
+def test_a_dry_run_seed_is_a_twin(tmp_path):
+    """Second review of #19: a dry run's real run runs the seeded null too: dry-running seeds is no free draw."""
+    w = game_world()
+    cat = w.catalog()
+    led = tmp_path / "ledger"
+    sheet = game_sheet(
+        w, 0, evaluation={"lookahead_check": "off", "nulls": {"kind": "relabel", "draws": DRAWS}}
+    )
+    dry = run_backtest(
+        sheet, cat, options=RunOptions(ledger=led, out_dir=tmp_path / "dry", kind_of_run="dryrun")
+    )
+    assert dry.ledger["recorded"]
+    r = _run(w, cat, led, tmp_path / "b", 1)
+    assert r.evaluation.nulls.main.details["pooled"]["seed_twins"] == 1
+
+
+def test_a_no_t_draw_is_scored_as_null_score_does():
+    """Second review of #19: the stored draws read back as the p reads them."""
+    ev = importlib.import_module("quant_lab.backtest.evaluate")
+    from quant_lab.backtest.nulls import WORST_VALUE
+
+    assert ev._scored([None], [True], "positive") == [WORST_VALUE["positive"]]  # a no-t net t: the worst
+    assert np.isnan(ev._scored([None], [True], "positive", [True])[0])  # a gross t it never had stays missing
+    assert np.isnan(ev._scored([None], [False], "positive")[0])

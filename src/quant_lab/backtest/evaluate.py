@@ -1537,96 +1537,102 @@ reason: it blocks only "significant") [OURS]."""
 
 def _draws_of(r: NullReport, seed: int) -> dict[str, Any]:
     """What ``search.write_null_draws`` keeps of a leg: the seed that drew it, its draw count, tail, what it compares
-    on, observed values, and each draw's compared and net statistic as computed (non-finite as null) with whether it
-    went bankrupt with no t (``null_score`` reads it as the worst value)."""
-    compared = [d.statistic_gross if r.compared_on == "gross" else d.statistic for d in r.draws_detail]
+    on, observed values, and each draw's compared and net statistic as computed (non-finite as null), whether it
+    went bankrupt with no t and whether its compared statistic was None (``null_score`` reads a no-t draw as the
+    worst value, unless that statistic was None)."""
+    gross = r.compared_on == "gross"
+    compared = [d.statistic_gross if gross else d.statistic for d in r.draws_detail]
     return json_safe({"kind": r.kind, "seed": int(seed), "draws": len(r.draws_detail), "tail": r.tail,
                       "compared_on": r.compared_on, "observed": r.observed, "observed_net": r.observed_net,
                       "compared": compared, "net": [d.statistic for d in r.draws_detail],
-                      "no_t": [d.bankrupt == "no_t" for d in r.draws_detail]})  # fmt: skip
+                      "no_t": [d.bankrupt == "no_t" for d in r.draws_detail],
+                      "compared_none": [gross and d.statistic_gross is None for d in r.draws_detail]})  # fmt: skip
 
 
-def _scored(values: list, no_t: list, tail: str) -> list[float]:
-    """The draws as the p reads them (``nulls.null_score``): a ``no_t`` draw with a statistic takes the worst value,
-    a missing one is NaN. ``[bad_option]`` on a value that is neither a number nor null."""
+def _scored(values: list, no_t: list, tail: str, none: list | None = None) -> list[float]:
+    """The draws as the p reads them (``nulls.null_score``): a ``no_t`` draw takes the worst value unless its value
+    was None before it was stored (``none``); any other missing value is NaN. ``[bad_option]`` on a value that is
+    neither a number nor null."""
     worst = nulls_mod.WORST_VALUE[tail]
+    flags = none if none is not None else [False] * len(values)
     out = []
-    for v, bad in zip(values, no_t, strict=True):
+    for v, bad, was_none in zip(values, no_t, flags, strict=True):
         if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
             raise QuantLabError("bad_option", "a stored null draw is not a number")
-        out.append(math.nan if v is None else worst if bad else float(v))
+        out.append(worst if bad and not was_none else math.nan if v is None else float(v))
     return out
 
 
 def _twin_leg(stored: Any, r: NullReport) -> dict[str, Any] | None:
-    """A twin's stored leg when it is one ``_pooled`` can use: the same tail and comparison, a seed, and as many
-    compared, net and ``no_t`` values as its draw count."""
+    """A twin's stored leg when ``_pooled`` can use it: the same tail and comparison, a seed, the run's own draw
+    count (the same settings draw as many) and as many values of each kind."""
     if (
         not isinstance(stored, dict)
         or stored.get("tail") != r.tail
         or stored.get("compared_on") != r.compared_on
     ):
         return None
-    n = stored.get("draws")
-    if (
-        isinstance(stored.get("seed"), bool)
-        or not isinstance(stored.get("seed"), int)
-        or not isinstance(n, int)
-    ):
+    seed, n = stored.get("seed"), stored.get("draws")
+    if isinstance(seed, bool) or not isinstance(seed, int) or n != len(r.draws_detail):
         return None
-    if not all(isinstance(stored.get(k), list) and len(stored[k]) == n for k in ("compared", "net", "no_t")):
+    keys = ("compared", "net", "no_t", "compared_none")
+    if not all(isinstance(stored.get(k), list) and len(stored[k]) == n for k in keys):
         return None
     return stored
 
 
 def _pooled(
-    r: NullReport | None, ledger: Path | None, twins: list[tuple[str, bool]], seed: int
+    r: NullReport | None, ledger: Path | None, twins: list[tuple[str, bool, str]], seed: int
 ) -> NullReport | None:
     """``r`` with its p (and net p) over its own draws and its seed twins' (``search.seed_twin_runs``, their draws
-    read from ``ledger``): one Phipson-Smyth p over every draw, the run's own observed value against them, one run
-    per seed (a twin of the run's own seed, or of a seed already pooled, draws the same draws: left out).
-    ``details["pooled"]`` holds ``seed_twins`` (the seeds pooled besides the run's), ``draws``, ``own_draws``,
-    ``missing`` (twins whose draws are not stored, not usable, or whose series cannot be read), ``p_own`` and
-    ``p_net_own``; ``draws`` and ``n_used`` count every pooled draw. A leg not done, not seeded
+    read from ``ledger``): one Phipson-Smyth p over every draw, the run's own observed value against them. Twins of
+    one ``seed_key`` draw the same draws: the first of the group with usable draws is pooled, and the group is
+    missing only when none has them (the run's own seed is never a twin). ``details["pooled"]`` holds ``seed_twins``
+    (the other seeds pooled), ``draws``, ``own_draws``, ``missing`` (the seeds without usable draws), ``p_own`` and
+    ``p_net_own``; the leg's ``draws`` and ``n_used`` count every pooled draw. A leg not done, not seeded
     (``POOLED_NULL_KINDS``) or without twins is returned as it is."""
     if r is None or not twins or r.status != "done" or r.kind not in POOLED_NULL_KINDS or ledger is None:
         return r
     own = _draws_of(r, seed)
-    compared = _scored(own["compared"], own["no_t"], r.tail)
+    compared = _scored(own["compared"], own["no_t"], r.tail, own["compared_none"])
     net = _scored(own["net"], own["no_t"], r.tail)
+    groups: dict[str, list[str]] = {}
+    for rid, series_ok, key in twins:  # in ledger order; a twin without its series has no usable draws
+        groups.setdefault(key, []).append(rid if series_ok else "")
     missing, seeds = 0, {int(seed)}
-    for rid, series_ok in twins:
-        leg = _twin_leg((read_null_draws(ledger, rid) or {}).get(r.kind), r) if series_ok else None
-        if leg is None:
+    for runs in groups.values():
+        got = None
+        for rid in runs:
+            leg = _twin_leg((read_null_draws(ledger, rid) or {}).get(r.kind), r) if rid else None
+            if leg is None or leg["seed"] in seeds:
+                continue
+            try:
+                got = (leg["seed"], _scored(leg["compared"], leg["no_t"], r.tail, leg["compared_none"]),
+                       _scored(leg["net"], leg["no_t"], r.tail))  # fmt: skip
+                break
+            except QuantLabError:
+                continue
+        if got is None:
             missing += 1
             continue
-        if leg["seed"] in seeds:
-            continue
-        try:
-            more, more_net = (
-                _scored(leg["compared"], leg["no_t"], r.tail),
-                _scored(leg["net"], leg["no_t"], r.tail),
-            )
-        except QuantLabError:
-            missing += 1
-            continue
-        seeds.add(leg["seed"])
-        compared += more
-        net += more_net
+        seeds.add(got[0])
+        compared += got[1]
+        net += got[2]
     p, n_used, n_nan = monte_carlo_p(np.asarray(compared, dtype=float), r.observed, r.tail)
     p_net = r.p_net
     if r.observed_net is not None:
         p_net = monte_carlo_p(np.asarray(net, dtype=float), r.observed_net, r.tail)[0]
     k = len(seeds) - 1
-    if not k and not missing:
-        return r
     info = {"seed_twins": k, "draws": len(compared), "own_draws": len(own["compared"]), "missing": missing,
             "p_own": r.p, "p_net_own": r.p_net}  # fmt: skip
-    note = Disclosure("null_pooled_over_seed_twins", f"this run has {k} seed twin{'s' if k != 1 else ''} of another "
-                      "seed (the same series under the same settings): the shuffle test's p is taken over "
-                      f"{len(compared)} draws, its own {len(own['compared'])} and theirs"
-                      + (f"; {missing} twin{'s' if missing != 1 else ''} without usable stored draws" if missing
-                         else ""), k)  # fmt: skip
+    gone = f"{missing} seed{'s' if missing != 1 else ''} of its twins without usable stored draws"
+    if k:
+        text = (f"this run has twins of {k} other seed{'s' if k != 1 else ''} (the same series under the same "
+                f"settings): the shuffle test's p is taken over {len(compared)} draws, its own "
+                f"{len(own['compared'])} and theirs" + (f"; {gone}" if missing else ""))  # fmt: skip
+    else:
+        text = f"this run has seed twins but {gone}: their draws cannot be pooled, so the shuffle test cannot pass"
+    note = Disclosure("null_pooled_over_seed_twins", text, k)
     return replace(r, p=p, p_net=p_net, draws=len(compared), n_used=n_used, n_nan=n_nan, mc_se=mc_se(p, n_used),
                    disclosures=(*r.disclosures, note), details={**r.details, "pooled": info})  # fmt: skip
 

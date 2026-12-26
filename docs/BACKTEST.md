@@ -1986,8 +1986,31 @@ or whose series file is missing while its start records the run's `seedless_hash
 unavailable: the degraded reason `seed_twin_draws_missing`, a shuffle-test reason that blocks only `significant`.
 The evaluation reads the twins' files when it runs: a lazily evaluated run read before its earlier twins were
 evaluated gets the reason too (evaluate the earlier seeds first). The time shift enumerates offsets no seed moves:
-it is not pooled. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
+it is not pooled. Twins of one seed (equal `inference_hash`: same settings, same seed) are one group, pooled
+once from its first run with usable draws; the run's own seed is left out; a dry run is a twin like a run. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
 change it (the ledger's tamper evidence covers its entries and series files, not these) [OURS: open].
+
+- A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
+  variant hash, the declared `family` (`None` when undeclared), the
+  hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
+  version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
+  `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
+  `stop_at` (a cut run), `prepared` and the sheet's `useful_gain` (absent from entries written before it;
+  `search.useful_gain_changed(prefix, start)` lists the other values the family's earlier starts recorded, a start
+  without the field counting as the default 0.01).
+- At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
+  statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
+  (`estimate`). The series file holds `date`, `attribution_return` (at the session closes, as session statistics are dated) and `statistic`, NaN where the
+  other has none; `date` is an ISO date, or an aware instant in UTC ISO form, so two decisions on one day are
+  two keys (a naive instant other than midnight is `[ledger_bad_series]`). The file and its directory are
+  synced before the entry is written. The statistic is the run's registered statistic series
+  (`res.statistic`, see [the registered statistic](#the-registered-statistic)); a run without one (cut by
+  `stop_after` or `stop_at`, or run with `statistic=False`) stores its per-session excess return at the session
+  closes, under quantity `excess_return`. Internal reruns (look-ahead, benchmark) pass `ledger=False` and
+  `statistic=False`: they record nothing and carry no statistic.
+- A run that raises writes a `fail` entry with the error's code (or its type name). A run killed between its
+  start and its end keeps its start alone; it still counts as a run and as an independent variant.
+- No entry names an absolute path or a host.
 
 **Integrity.**
 - Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
