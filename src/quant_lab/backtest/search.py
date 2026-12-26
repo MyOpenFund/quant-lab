@@ -875,6 +875,21 @@ def _chain_problems(entries: Sequence[LedgerEntry]) -> list[str]:
     return out
 
 
+def orphan_series(root: Path, entries: list[LedgerEntry]) -> list[str]:
+    """The series files under ``root`` that no entry of ``entries`` accounts for (``series/<run_id>.parquet``
+    whose run has no completion and no open start), sorted: the trace of entries removed, a cut tail included,
+    which the chain alone cannot show."""
+    started = {e.run_id for e in entries if e.kind == "start"}
+    closed = {e.run_id for e in entries if e.kind != "start"}
+    named = {e.series_file for e in entries if e.kind == "complete"}
+    open_runs = started - closed
+    sdir = Path(root) / SERIES_DIR
+    if not sdir.is_dir():
+        return []
+    return [f"{SERIES_DIR}/{f.name}" for f in sorted(sdir.glob("*.parquet"))
+            if f"{SERIES_DIR}/{f.name}" not in named and f.stem not in open_runs]  # fmt: skip
+
+
 def check_ledger(path: str | Path | None = None, *, expect_hash: str | None = None) -> LedgerCheck:
     """Check the ledger in ``path`` (resolved as ``resolve_ledger``): every line readable, each ``hash`` the
     sha256 of its entry, each ``prev_hash`` the previous one's (the genesis first), completions and failures
@@ -933,16 +948,10 @@ def check_ledger(path: str | Path | None = None, *, expect_hash: str | None = No
         elif _sha(f.read_bytes()) != e.series_sha256:
             series_ok = False
             problems.append(f"run {e.run_id}: series file does not match its sha256")
-    open_runs = started - closed
-    orphans = 0
-    sdir = root / SERIES_DIR
-    if sdir.is_dir():
-        for f in sorted(sdir.glob("*.parquet")):
-            rel = f"{SERIES_DIR}/{f.name}"
-            if rel not in named and f.stem not in open_runs:
-                orphans += 1
-                if orphans <= 3:
-                    problems.append(f"orphan series {rel}: no entry completes it (entries removed?)")
+    found_orphans = orphan_series(root, entries)
+    orphans = len(found_orphans)
+    for rel in found_orphans[:3]:
+        problems.append(f"orphan series {rel}: no entry completes it (entries removed?)")
     if lines.partial:
         last = entries[-1] if entries else None
         what = ("a whole entry without its newline (not an interrupted write; the next write refuses it)"

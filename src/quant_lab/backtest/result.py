@@ -1189,6 +1189,13 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
                     path=book.path, min_common=trials.get("min_common"),
                     first_entry_at=None if first is None else datetime.fromisoformat(first),
                 )  # fmt: skip
+            gone = _removed_series(book, entries) if since.status in ("current", "runs_after") else []
+            if gone:  # m2 of #15: a cut tail leaves the prefix whole; its series files remain
+                since = SinceRun("ledger_changed")
+                notices.append(Notice(code="ledger_entries_removed", message=(
+                    f"{len(gone)} series file{'s' if len(gone) != 1 else ''} of the ledger "
+                    f"{'have' if len(gone) != 1 else 'has'} no entry: entries recorded after this run were removed, "
+                    "so today's count cannot be known"), count=len(gone)))  # fmt: skip
     dec = result.decision or {}
     since = dataclasses.replace(since, corrected_p_recorded=dec.get("analytic_p_corrected"),
                                 correction_recorded=dec.get("correction"))  # fmt: skip
@@ -1228,9 +1235,33 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     )
     now = _conclusion_now(result, block, since)
     head = _headline(result, since)
-    plain = head if result.plain.confidence is None else f"{head}; at the run: {result.plain.confidence}"
+    plain = (head if result.plain.confidence is None
+             else f"{head}; older technical line, kept for the audit: {result.plain.confidence}")  # fmt: skip
     plain = f"{_conclusion_line(block, now, since)} {plain}"
     return ReadResult(result, since, tuple(notices), plain, block, now)
+
+
+def _removed_series(book, entries) -> list[str]:
+    """The series files of ``book`` whose run has no start entry at all: the trace of entries removed (a cut tail),
+    not of a completion whose append failed (its start and failure entries are there). Read twice when one is
+    found, so a run recorded between the two reads is not taken for one removed."""
+    from quant_lab.backtest.search import orphan_series
+
+    def gone(es) -> list[str]:
+        started = {e.run_id for e in es if e.kind == "start"}
+        return [
+            f
+            for f in orphan_series(book.path, es)
+            if f.rsplit("/", 1)[-1].removesuffix(".parquet") not in started
+        ]
+
+    first = gone(entries)
+    if not first:
+        return first
+    try:
+        return gone(book.entries())
+    except QuantLabError:  # unreadable on the second read: the first read stands
+        return first
 
 
 def _then_vs_recorded(result: StrategyResult, since, leg: str, notices: list[Notice]) -> None:

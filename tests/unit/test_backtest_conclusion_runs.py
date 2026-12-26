@@ -317,3 +317,48 @@ def test_worlds_are_pinned(request, name):
     observed, sharpe = PINNED[name]
     assert n["observed_annual"] == pytest.approx(observed, rel=1e-9)
     assert n["observed_sharpe"] == pytest.approx(sharpe, rel=1e-9)
+
+
+# --- a gain that is its market beta (daily reviews 2026-12-23, finding 11, and 2026-12-24, finding 5) ----------
+
+SPX = {"instrument": "idx", "entity": "SPX"}
+BETA_HYPOTHESIS = {"quantity": "excess_return", "direction": "greater", "benchmark": SPX}
+
+
+def _beta_world(seed: int):
+    """Ten names, no selection edge; the five held have a market beta of 1.8, the others 0.2; the market gains
+    12 % a year at 14 % for 10 years: any gain of a book holding the first five is its beta."""
+    return index_book_world(gross=1.0, years=10, drift_annual=0.12, n_names=10, n_long=5, vol_annual=0.14,
+                            idio_annual=0.10, seed=seed, betas=[1.8] * 5 + [0.2] * 5)  # fmt: skip
+
+
+def test_a_long_book_whose_gain_is_its_beta_says_so(tmp_path):
+    """Seed 12: the net leg judges against the matched book and the main test passes on beta alone."""
+    w = _beta_world(12)
+    r = run(w, w.sheet(hypothesis=BETA_HYPOTHESIS), ledger=tmp_path).result
+    c = r.conclusion
+    assert r.decision["analytic_leg"] == "net_leg"
+    assert c["text"].startswith("Cannot answer yet: the main test passes")
+    assert r.risk["beta_dimson"] == pytest.approx(1.79, abs=0.01)
+    assert r.comparisons["alpha"]["p_one_sided"] > 0.05
+    assert (
+        "Its beta to the benchmark is 1.8; after that market exposure the gain is not told apart from zero"
+        in c["text"]
+    )
+    assert "excess_return_carries_beta" not in [
+        d.code for d in r.disclosures
+    ]  # the net leg is not against cash
+
+
+def test_a_dollar_neutral_book_on_beta_discloses_its_beta(tmp_path):
+    """Seed 1: long the high-beta names, short the low-beta ones, net 0: the plain leg judges it against cash."""
+    w = _beta_world(1)
+    s = w.sheet(
+        hypothesis=BETA_HYPOTHESIS, portfolio={"quantile": {"n": 2, "long": "top", "short": "bottom"}}
+    )
+    r = run(w, s, ledger=tmp_path).result
+    assert r.decision["analytic_leg"] == "registered"
+    assert r.conclusion["text"].startswith("Cannot answer yet: the main test passes")
+    assert "Its beta to the benchmark is 0.81" in r.conclusion["text"]
+    d = next(d for d in r.disclosures if d.code == "excess_return_carries_beta")
+    assert "0.808" in d.message and "alpha" in d.message

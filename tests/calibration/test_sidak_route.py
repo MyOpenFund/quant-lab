@@ -6,7 +6,7 @@ entries and series files, as a ledger holds them) and the corrected p of the fam
 Families:
 
 - ``equicorrelated``: N series without drift (N 5 and 20), each AR(1) 0.3 with innovations correlated at 0.5,
-  T 1250;
+  T 1250; ``close_variants`` the same with N 5 and a correlation of 0.9 (a few close variants of one sheet);
 - ``period``: one driftless series of 2,500 sessions cut into 8 windows of 750, each shifted by 250 (a period picked
   after the data); the windows correlate at 1 on their common dates, so N_eff rests on the overlap share;
 - ``staggered``: 10 models, each with a near-twin (its series plus noise of 5 % of its scale), on windows of 260
@@ -25,9 +25,11 @@ lower bound above ``SIZE_BOUND``), the route sits between Sidak over the full N 
 least once), and every drifted family is rejected. Every rate is a function of the seeds only.
 
 Measured (seed 20261223, full size, the route's false-alarm rate with its Wilson upper bound; uncorrected; Sidak over
-the full N): equicorrelated N 5, 6.1 % (7.2 %; 14.7 %; 4.3 %); N 20, 5.7 % (6.8 %; 33.3 %; 3.9 %); period, 3.7 %
+the full N): equicorrelated N 5, 6.1 % (7.2 %; 14.7 %; 4.3 %); N 20, 5.7 % (6.8 %; 33.3 %; 3.9 %); close variants
+(N 5, innovations correlated at 0.9), 7.3 % (8.5 %; 10.4 %; 2.2 %), above ``SIZE_BOUND``: its own bound
+``CLOSE_BOUND``, the oversize open; period, 3.7 %
 (4.6 %; 23.5 %; 3.4 %); staggered near-twins, 2.4 % (3.2 %; 40.8 %; 2.1 %); skewed monthly (10,000 series), the
-route 6.7 % (7.2 %), the PSR 5.1 %. Reduced copy (300 families): route hits 27, 15, 6 and 9; 27 of 300 (9 %) at N 5
+route 6.7 % (7.2 %), the PSR 5.1 %. Reduced copy (300 families): route hits 27, 15, 23 (close variants), 6 and 9; 27 of 300 (9 %) at N 5
 is 2.1 binomial standard errors above the full-size 6.1 %: a draw that happens about once in fifty, the first 300
 families of the 2,000 the full-size test measures.
 """
@@ -62,14 +64,20 @@ DRIFT = 0.003  # a return per session on one series of the drifted families: a t
 DRIFTED_FAMILIES = 50
 SKEW_T = 60
 SKEW_SHAPE = 2.0
+CLOSE_RHO = 0.9
+"""The innovations' correlation of ``close_variants``: a few close variants of one sheet (m5 of the daily review of
+2026-12-24: the formula alone reaches 7.0 % at N 5 and a correlation of 0.7 to 0.9)."""
 LEVEL = 0.05
 SIZE_BOUND = 0.08
 """The bound on the route's false-alarm rate at a nominal 5 % [OURS: measured]."""
+CLOSE_BOUND = 0.10
+"""The bound on ``close_variants`` [OURS: a regression guard on a measured oversize: 7.3 %, Wilson upper 8.5 %]."""
 SKEW_BOUND = 0.15
 """The bound on the skewed monthly case [OURS: a regression guard on a measured oversize]."""
 REDUCED_HITS = {
     ("equicorrelated", 5): 27,
     ("equicorrelated", 20): 15,
+    ("close_variants", 5): 23,
     ("period", PERIOD_N): 6,
     ("staggered", 2 * STAGGER_K): 9,
 }
@@ -116,13 +124,15 @@ def family_ps(series: list[tuple[tuple, np.ndarray]]) -> tuple[float, float, flo
 
 def _families(kind: str, n: int, count: int, drift: float = 0.0):
     rng = np.random.default_rng(
-        [SEED, n, {"equicorrelated": 0, "period": 1, "drifted": 2, "staggered": 4}[kind]]
+        [SEED, n, {"equicorrelated": 0, "period": 1, "drifted": 2, "staggered": 4, "close_variants": 5}[kind]]
     )
     for _ in range(count):
         if kind == "period":
             yield period_windows(rng)
         elif kind == "staggered":
             yield staggered(rng)
+        elif kind == "close_variants":
+            yield equicorrelated(n, rng, drift, rho=CLOSE_RHO)
         else:
             yield equicorrelated(n, rng, drift)
 
@@ -151,7 +161,13 @@ def skewed(count: int) -> tuple[int, int]:
     return route, psr
 
 
-CASES = [("equicorrelated", 5), ("equicorrelated", 20), ("period", PERIOD_N), ("staggered", 2 * STAGGER_K)]
+CASES = [
+    ("equicorrelated", 5),
+    ("equicorrelated", 20),
+    ("close_variants", 5),
+    ("period", PERIOD_N),
+    ("staggered", 2 * STAGGER_K),
+]
 
 
 @pytest.mark.calibration
@@ -161,7 +177,7 @@ def test_sidak_route_size(kind, n):
     upper = wilson(h["route"], FAMILIES)[1]
     record(f"sidak_route_size_{kind}", h["route"] / FAMILIES, n=n, families=FAMILIES, seed=SEED, wilson_upper=upper,
            uncorrected=h["uncorrected"] / FAMILIES, full_n=h["full_n"] / FAMILIES)  # fmt: skip
-    assert upper <= SIZE_BOUND, (kind, n, h)
+    assert upper <= (CLOSE_BOUND if kind == "close_variants" else SIZE_BOUND), (kind, n, h)
 
 
 @pytest.mark.calibration
@@ -181,7 +197,8 @@ def test_sidak_route_size_reduced(kind, n):
     pinned = REDUCED_HITS[(kind, n)]
     if pinned is not None:
         assert abs(h["route"] - pinned) <= REDUCED_SLACK, h
-    assert wilson(h["uncorrected"], REDUCED_FAMILIES)[0] > SIZE_BOUND, h  # the search is there to correct
+    if kind != "close_variants":  # close variants are nearly one series: the uncorrected best is barely oversized
+        assert wilson(h["uncorrected"], REDUCED_FAMILIES)[0] > SIZE_BOUND, h  # the search is there to correct
     assert h["full_n"] <= h["route"] <= h["uncorrected"] and h["route"] > 0, h
 
 

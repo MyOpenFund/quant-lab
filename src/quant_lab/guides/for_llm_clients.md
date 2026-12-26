@@ -50,7 +50,13 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
 - Read to the person only `plain.gain_text` and `plain.conclusion_text`; the other `plain` lines are older,
   technical lines kept for the audit.
 - Performance is spoken of as a compounded return a year, and every tested figure as an annual Sharpe ratio.
-  Keep to those two units when you add your reading.
+  Keep to those two units when you add your reading. The Sharpe ratio of the sentences is the tested one (against
+  the judged reference, its noise measured to allow for returns that follow each other): call it that, and do not
+  set it beside the plain `metrics.sharpe_naive`.
+- A run whose look-ahead test failed or whose journal fails its check reads `cannot_answer` first, and its gain line
+  says why the figures are not a gain: do not report them as one.
+- A claim of a gain says the book's beta to the benchmark and whether its alpha also passes. When the alpha does
+  not, say that the gain may be the market's, earned through the book's exposure.
 
 ## What to offer next
 

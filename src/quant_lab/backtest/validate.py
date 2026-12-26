@@ -1789,7 +1789,8 @@ def _exposure_warnings(s: StrategySheet) -> list[SheetProblem]:
                 f"the declared net exposure {fmt_number(net)} is within {fmt_number(threshold)} of 0 (a "
                 f"market-neutral book): the benchmark likely explains little of its returns, so {h.quantity} "
                 "says little more than the excess return; the run discloses the measured beta",
-                "test excess_return instead, or keep the benchmark knowingly",
+                "keep alpha if the scores may line up with the names' market exposure (alpha removes it, the excess "
+                "return does not); else excess_return says as much",
             )
         )
     return out
