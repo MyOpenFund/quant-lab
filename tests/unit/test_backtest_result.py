@@ -1446,3 +1446,22 @@ def test_show_heads_the_old_line_as_kept_for_the_audit(ledger_game):
         f"; older technical line, kept for the audit: {old}" in r.plain
         and f"; at the run: {old}" not in r.plain
     )
+
+
+def test_a_completion_whose_append_failed_is_not_a_removed_entry(ledger_game):
+    """Review of #18: a run whose series was written but whose completion failed has start and fail entries: its
+    series file is no trace of a cut tail."""
+    import shutil as _shutil
+
+    from quant_lab.backtest.search import SearchLedger, series_file_of
+
+    book = SearchLedger(ledger_game.ledger)
+    rid = book.start(
+        game_sheet(ledger_game.w, 900), data_fingerprint="fp", model_code_version={"source_sha256": "x"}
+    )
+    src = ledger_game.ledger / series_file_of(ledger_game.first.ledger["run_id"])
+    _shutil.copy(src, ledger_game.ledger / series_file_of(rid))
+    book.fail(rid, "ledger_locked")
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.status != "ledger_changed"
+    assert "ledger_entries_removed" not in {n.code for n in r.notices}

@@ -959,3 +959,34 @@ def test_an_older_dsr_route_result_says_its_p_was_restated(tmp_path):
     assert "restates it by Šidák" in _section(md, "The answer")
     c = conclusion_of(r)
     assert c["numbers"]["corrected_p_restated_from"]["correction"] == "dsr"
+
+
+@pytest.mark.parametrize("bad", [[1], {"a": 1}])
+def test_the_status_line_survives_unhashable_fields(long_book, tmp_path, bad):
+    def damage(r):
+        r["decision"]["degraded_reasons"] = []
+        r["lookahead_test"]["status"] = bad
+        r["journal"]["check"]["ok"] = bad
+
+    line = _status_line(_report(_variant(long_book[0], tmp_path, damage))[0])
+    assert line.startswith("Status: exploratory") and "not reported" in line
+
+
+def test_the_status_line_reads_an_older_decision_and_a_cut_run(long_book, tmp_path):
+    def older(r):
+        r["decision"].pop("degraded_reasons")
+        r["decision"]["not_enough_data"] = ["too_few_observations"]
+
+    line = _status_line(_report(_variant(long_book[0], tmp_path / "a", older))[0])
+    assert line.startswith("Status: cannot answer")
+    cut = _status_line(_report(_variant(long_book[0], tmp_path / "b", lambda r: r.update(decision=None)))[0])
+    assert cut.startswith("Status: cannot answer")
+
+
+def test_a_bankruptcy_is_said_once(long_book, tmp_path):
+    def broke(r):
+        r["decision"]["bankrupt"] = {}
+        r["decision"]["degraded_reasons"] = ["bankrupt"]
+
+    line = _status_line(_report(_variant(long_book[0], tmp_path, broke))[0])
+    assert line.count("bankrupt") == 1

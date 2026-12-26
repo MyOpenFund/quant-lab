@@ -999,3 +999,36 @@ def test_three_gain_lines_give_the_compounded_return():
         "Not measured: the run was cut short before the gain could be measured; +2.0 % a year compounded "
         "after costs over the part run."
     )
+
+
+def test_a_two_sided_claim_reads_the_alpha_two_sided():
+    """Review of #18: the alpha comparison is one-sided ``greater`` for a two-sided hypothesis."""
+    b = _beta(body(direction="two_sided", estimate=-0.04 / DAY), 1.2, 0.995)
+    c = concl(b)
+    assert c["status"] == "significant"
+    assert c["numbers"]["alpha_p"] == pytest.approx(0.01)
+    assert "its alpha also clears zero (p 0.01, uncorrected)" in c["text"]
+    near = concl(_beta(body(direction="two_sided"), 1.2, 0.04))
+    assert near["numbers"]["alpha_p"] == pytest.approx(0.08) and "not told apart from zero" in near["text"]
+
+
+def test_a_gated_gain_line_gives_no_verdict():
+    c = concl(_with(body(), lookahead_test={"status": "failed"}), reference_compounded=0.0)
+    rest = c["gain"]["text"].removeprefix(cm.TEMPLATES["gain.read_ahead"])
+    assert rest.startswith("As booked: ") and not rest.startswith(("Yes", "No"))
+
+
+def test_a_stored_conclusion_is_recomputed_when_the_lookahead_test_failed():
+    """Review of #18: a result written before rule 4 keeps no stored answer that ignores a failed test."""
+    b = body()
+    b["conclusion"] = concl(body())
+    assert b["conclusion"]["status"] == "significant"
+    assert cm.conclusion_of(b) is b["conclusion"]  # nothing to gate: the stored block
+    b["lookahead_test"] = {"status": "failed"}
+    c = cm.conclusion_of(b)
+    assert c["status"] == "cannot_answer" and c["case"] == "lookahead_failed" and c["computed_later"]
+
+
+def test_an_alpha_claim_offers_no_benchmark_comparison():
+    c = concl(_beta(body(quantity="alpha"), 1.79, 0.01))
+    assert c["status"] == "significant" and all(a["field"] != "comparisons" for a in c["next"])
