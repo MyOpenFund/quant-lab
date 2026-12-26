@@ -268,8 +268,8 @@ def benchmark_run(sheet: StrategySheet, catalog, real: BacktestResult | None = N
         raise QuantLabError(
             "benchmark_delisted",
             f"benchmark {b.entity!r} went without a booked print until {policy.stale_sessions} sessions lay between "
-            f"its last print and a close: the run would book the delisting return ({policy.delisting_return.long}) "
-            "as a benchmark loss; complete the benchmark's prices, or choose another benchmark",
+            f"its last print and a close: the run would book an exit's return ({policy.delisting_return.long} without a "
+            "table of exits) as the benchmark's; complete the benchmark's prices, or choose another benchmark",
         )
     flags = benchmark_session_flags(res)
     if flags.first_fill is None:
@@ -435,6 +435,10 @@ def _day(d: date) -> int:
     return int(np.datetime64(d, "D").astype(np.int64))
 
 
+def _date(day: int) -> date:
+    return np.datetime64(int(day), "D").astype(date)
+
+
 def _factor_rows(prepared: PreparedRun):
     """Per booked event, in stream order: entity, the session it is placed on (as the attribution curve places
     its P&L), the session from which it scales the entity's level, its growth factor and, for a mark's growth,
@@ -528,8 +532,9 @@ class _Booked:
     delisted: (
         np.ndarray
     )  # per name, the close at which the policy delists it for good (day; _NO_PREV when not)
-    # per name code, the earlier lives of a reused id: (exit close day or _NO_PREV, the next life's first mark day)
-    restarts: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    # per name code, the earlier lives of a reused id: (exit close day or _NO_PREV, the next life's first mark day,
+    # the life's last print day)
+    restarts: dict[int, list[tuple[int, int, int]]] = field(default_factory=dict)
 
 
 def _final_delistings(last_print, last_known, sessions, sheet: StrategySheet, cal: TradingCalendar):
@@ -593,7 +598,7 @@ def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
     sheet = _run_sheet(real)
     delisted = _final_delistings(last, last_known, sessions, sheet, calendar)
     # a reused id: each life but the last ends in its own exit, at the close where its last mark goes stale
-    restarts: dict[int, list[tuple[int, int]]] = {}
+    restarts: dict[int, list[tuple[int, int, int]]] = {}
     for e, firsts_e in lives.items():
         for (s0, k0, _), (s1, _, n1) in pairwise(firsts_e):
             mine = [r for r in rows.tolist() if r < n1 and ents[r] == e]
@@ -601,7 +606,7 @@ def _booked(real: BacktestResult, calendar: TradingCalendar) -> _Booked:
                 (_day(place[mine[-1]]), known[mine[-1]].timestamp()) if mine else (_day(s0), k0.timestamp())
             )
             x = _final_delistings(np.array([lp]), np.array([lk]), sessions, sheet, calendar)[0]
-            restarts.setdefault(col[e], []).append((int(x), _day(s1)))
+            restarts.setdefault(col[e], []).append((int(x), _day(s1), int(lp)))
     return _Booked(sessions, names, out, pv, last, delisted, restarts)
 
 
@@ -626,6 +631,33 @@ def _fill_sessions(real: BacktestResult, calendar: TradingCalendar) -> list[date
     return [avail.first_tradable_session(d.at) for d in real.decisions]
 
 
+def _exit_policy(real: BacktestResult):
+    """The policy the run booked its exits with."""
+    from quant_lab.backtest.universe import DelistingPolicy
+
+    policy = real.result_inputs.get("policy")
+    if policy is None:
+        sheet = _run_sheet(real)
+        if sheet.universe.delisting.exits is not None:
+            raise QuantLabError(
+                "exit_policy_missing",
+                "the sheet declares a table of exits and the result does not carry the policy that read it: use the "
+                "result of run_backtest",
+            )
+        policy = DelistingPolicy.from_sheet(sheet)
+    return policy
+
+
+def _long_exits(policy, names: list[str], last_print: np.ndarray) -> np.ndarray:
+    """Per name, 1 + the return a long position books when it leaves after its last print."""
+    out = np.full(len(names), 1.0 + policy.return_long)
+    if policy.table is not None:
+        for j in np.flatnonzero(last_print != _NO_PREV).tolist():
+            if names[j] in policy.table.entities:
+                out[j] = 1.0 + policy.exit_for(names[j], _date(last_print[j]), 1.0).ret
+    return out
+
+
 @dataclass(frozen=True)
 class _Windows:
     returns: np.ndarray  # decisions x names
@@ -638,7 +670,8 @@ class _Windows:
 
 def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
     bk = _booked(real, calendar)
-    xr = 1.0 + float(_run_sheet(real).universe.delisting.delisting_return.long)
+    policy = _exit_policy(real)
+    xr = _long_exits(policy, bk.names, bk.last_print)
     sessions = np.array(bk.sessions, dtype=object)
     f = _fill_sessions(real, calendar)
     shape = (len(f), len(bk.names))
@@ -666,7 +699,7 @@ def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
         # the exit is booked once, in the window whose interval holds the delisting close; an earlier window in
         # which prints stop keeps its booked growths; a later one has no return
         gone_here = (bk.delisted > start) & (bk.delisted <= end)
-        out[k, gone_here] = base[gone_here] * xr - 1.0
+        out[k, gone_here] = base[gone_here] * xr[gone_here] - 1.0
         dl[k] = gone_here
         after[k] = bk.delisted <= start
         out[k, after[k]] = np.nan
@@ -676,9 +709,10 @@ def _windows(real: BacktestResult, calendar: TradingCalendar) -> _Windows:
             j,
             lives_j,
         ) in bk.restarts.items():  # an earlier life: its exit, then NaN up to the next first mark
-            for x, first in lives_j:
+            for x, first, lp in lives_j:
                 if x != _NO_PREV and start < x <= end:
-                    out[k, j] = base[j] * xr - 1.0 if seen[j] else xr - 1.0
+                    xl = 1.0 + policy.exit_for(bk.names[j], _date(lp), 1.0).ret
+                    out[k, j] = base[j] * xl - 1.0 if seen[j] else xl - 1.0
                     dl[k, j], partial[k, j] = True, False
                 elif x != _NO_PREV and x <= start < first:
                     out[k, j] = np.nan
@@ -691,7 +725,8 @@ def next_period_returns(real: BacktestResult, calendar=None) -> pd.DataFrame:
     sessions after decision d's first tradable session ``f_d`` (where its orders fill, at the close) up to and
     including ``f_{d+1}``; the last decision runs to the run's last session. A name's window starts at its first
     print on or after ``f_d``, as a fill does: a mark's growth from a session before ``f_d`` (a name stale at
-    the fill) is left out (``attrs["return_spans_fill"]``). The policy's long delisting return is booked once
+    the fill) is left out (``attrs["return_spans_fill"]``). The return of a long's exit
+    (``DelistingPolicy.exit_for``: the declared table's, else the policy's long return) is booked once
     per name, as the strategy books it: in the window whose interval holds the delisting close, compounded with
     what was booked there (``attrs["delisted"]``). An earlier window in which the prints stop keeps its booked
     growths; a later window is NaN (``attrs["after_delisting"]``). A name whose prints stop with no delisting in

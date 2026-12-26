@@ -44,6 +44,7 @@ import pandas as pd
 from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor, replaced_decisions
+from quant_lab.backtest.exits import exit_table
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -208,7 +209,9 @@ class RunOptions:
     null legs (``evaluate.evaluate``); the result does not depend on it. ``kind_of_run`` is the ledger entry's
     ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded).
     ``null_estimate`` (off by default) asks the evaluation for the null legs' run-time estimate
-    (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result)."""
+    (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result). ``exit_table=False``
+    books every exit at ``delisting_return`` although the sheet declares a table of exits: the internal comparison
+    run, so it needs ``ledger=False``."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -224,11 +227,17 @@ class RunOptions:
     workers: int = 1
     kind_of_run: Literal["run", "dryrun"] = "run"
     null_estimate: bool = False
+    exit_table: bool = True
 
     def __post_init__(self) -> None:
         w = self.workers
         if isinstance(w, bool) or not isinstance(w, int) or w < 1:
             raise QuantLabError("bad_option", f"workers must be an integer of at least 1, got {w!r}")
+        if not self.exit_table and self.ledger is not False:
+            raise QuantLabError(
+                "bad_option",
+                "exit_table=False leaves out what the sheet declares: the run cannot be recorded, pass ledger=False",
+            )
         if self.kind_of_run not in ("run", "dryrun"):
             raise QuantLabError(
                 "bad_option", f"kind_of_run must be 'run' or 'dryrun', got {self.kind_of_run!r}"
@@ -250,6 +259,9 @@ class BacktestResult:
     booking_curve: list[tuple[datetime, float]] = field(default_factory=list)
     equity: pd.DataFrame | None = None
     counters: dict[str, int] = field(default_factory=dict)
+    exits: list = field(
+        default_factory=list
+    )  # every exit booked (``accounting.BookedExit``), in booking order
     disclosures: list[Disclosure] = field(default_factory=list)
     ex_post_metadata: list[str] = field(default_factory=list)
     cache_stats: dict[str, Any] = field(default_factory=dict)
@@ -668,7 +680,7 @@ def _run(
     executor = get_executor(
         sheet.execution.executor, avail, book, calendar=cal, unfilled=sheet.execution.unfilled
     )
-    policy = DelistingPolicy.from_sheet(sheet)
+    policy = DelistingPolicy.from_sheet(sheet, exit_table(sheet, catalog, cal) if opts.exit_table else None)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
     inputs = _run_inputs(opts, fingerprint)
@@ -1018,6 +1030,7 @@ def _run(
     ledger.check_identity()
 
     res.booking_curve = list(ledger.booking_curve)
+    res.exits = list(ledger.exits)
     res.equity = _equity_frame(ledger, exposures, cash_returns, sheet.cash.initial_equity)
     res.bankruptcy = bankruptcy_of(res.equity, sheet.evaluation.on_bankrupt)
     res.ruin = ruin_of(res.equity, sheet.cash.initial_equity, sheet.evaluation.ruin_level)
@@ -1162,7 +1175,7 @@ def _run(
         "snapshot_inputs": tuple(snapshot_inputs), "mark_values": mark_values, "accrual_cash": accrual_cash,
         "names": ledger.entities, "initial_equity": sheet.cash.initial_equity, "workers": opts.workers,
         "null_estimate": opts.null_estimate,
-        "cut": opts.stop_after is not None or opts.stop_at is not None,
+        "cut": opts.stop_after is not None or opts.stop_at is not None, "policy": policy,
     }  # fmt: skip
     if lookahead:  # reruns on derived catalogs: they read the result, never write to it
         from quant_lab.backtest.lookahead import lookahead_test

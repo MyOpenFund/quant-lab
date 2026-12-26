@@ -29,7 +29,7 @@ Each entity has a value ``V``, a synthetic level ``L`` (1.0 at its first mark) a
 - A trade of ``units`` at the fill session: ``tau = units L``; ``cash -= tau + |tau| cost_bp / 1e4``.
 - Accrual at a session close on the balances carried into it, over calendar days (actual/365): positive cash
   earns the rate; negative cash pays the rate plus ``spread_bp``; shorts pay ``borrow_bp`` on ``|V|``.
-- Delisting: ``cash += V (1 + exit_return(V))``, ``V = 0``; the entity is provisional and its next mark books
+- Delisting: ``cash += V (1 + r)`` with ``r`` the policy's ``exit_for`` (``universe``), ``V = 0``; the entity is provisional and its next mark books
   the reversal ``V_exit R - V_exit (1 + exit_return)``.
 
 A separate tally ``E`` adds every P&L entry; ``check_identity`` requires ``|cash + sum V - E| <=
@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import reduce
 from types import MappingProxyType
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
@@ -131,6 +131,17 @@ class PortfolioState:
     pending: dict[str, float] = field(default_factory=dict)  # units of carried orders, by entity
 
 
+@dataclass
+class BookedExit:
+    """An exit the ledger booked: what it books and why (an ``exits.ExitBooking``), the session of the close, the
+    position's value at its last price, and whether prices came back since (its reversal is booked)."""
+
+    booking: Any
+    session: date
+    value: float
+    reversed: bool = False
+
+
 class IntervalRecord:
     """The journal's raw material for one interval. ``positions`` (per entity ``{start, steps, end}``) and
     ``growths`` (per entity ``[[session, R], ...]``) are expanded from the ledger's raw operations on first
@@ -144,6 +155,7 @@ class IntervalRecord:
         self.cancelled: list[tuple[str, str, datetime]] = []  # (entity, reason, at), filled by the engine
         self.repriced: list[Repricing] = []  # the fills re-priced in the interval, in booking order
         self.carried: list = []  # the orders the interval's decision carried (Orders), filled by the engine
+        self.exits: list = []  # the ExitBookings of the interval, in booking order, under a table of exits only
         self._names = names if names is not None else []
         self._ops: list[tuple] = []
         self._end: np.ndarray | None = None
@@ -220,6 +232,7 @@ class IntervalRecord:
         out.cancelled = list(self.cancelled)
         out.repriced = list(self.repriced)
         out.carried = list(self.carried)
+        out.exits = list(self.exits)
         out._ops, out._end = self._ops, self._end
         return out
 
@@ -268,6 +281,7 @@ class Ledger:
         # each delisting: [exit mark, delisting session, exit value, exit return, resume session, held value at
         # the resume], the last two None while it is provisional; re-pricing scales them
         self._exits: dict[str, list[list]] = defaultdict(list)
+        self.exits: list[BookedExit] = []  # every exit booked, in booking order
         self._late_booked: set[str] = set()  # entities with a booked late entry
         self._late_spans: dict[str, list[list]] = defaultdict(
             list
@@ -539,6 +553,7 @@ class Ledger:
             v_exit, xr = self._provisional.pop(e)
             rec = self._exits[e][-1]
             rec[4], rec[5] = s, v_exit * r
+            next(x for x in reversed(self.exits) if x.booking.entity == e).reversed = True
             amount = v_exit * r - v_exit * (1.0 + xr)
             eq = self.equity
             self.reversed_share += amount / eq if eq > 0 else 0.0
@@ -921,7 +936,11 @@ class Ledger:
         v = float(self._V[i])
         if v == 0.0 or e in self._provisional:
             return
-        xr = policy.exit_return(v)
+        x = policy.exit_for(e, self.mark(e), v)
+        xr = x.ret
+        self.exits.append(BookedExit(x, session, v))
+        if policy.table is not None:
+            self._interval.exits.append(x)
         self.cash += v * (1.0 + xr)
         self._V[i] = 0.0
         self._into[i] = 0.0

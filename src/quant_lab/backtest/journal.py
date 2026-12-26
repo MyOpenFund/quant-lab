@@ -10,7 +10,8 @@ fills re-priced at a corrected print, ``(entity, session, d_value, d_cost)``: th
 cost differences, booked in the ``repricing`` leg (a journal without that leg reads it as 0). ``carried`` (omitted
 when empty) lists the orders of earlier decisions carried at the decision, and ``levels`` (omitted when empty)
 the level changes without a growth booked in the interval (a correction, a rescale), per entity ``(n, ratio)``
-with ``n`` the entity's growths booked before it.
+with ``n`` the entity's growths booked before it. ``exits`` (omitted when empty; written only under a table of
+exits) lists the exits booked: the entity, the session of its last price, the return and the case.
 
 Each line carries ``prev_hash`` and ``hash``: ``hash`` is the sha256 of the line's canonical JSON without
 ``hash`` (sorted keys, no whitespace, UTF-8, an optional non-finite float written as null, datetimes as aware
@@ -95,6 +96,7 @@ _OMITTED_WHEN_EMPTY = (
     "repriced",
     "carried",
     "levels",
+    "exits",
 )  # optional line fields left out of the JSON (and the hash) when empty
 
 Step = tuple[Literal["g", "t", "c", "d"], FiniteFloat]
@@ -171,6 +173,17 @@ class RepricedLine(_Rec):
     d_cost: FiniteFloat
 
 
+class ExitLine(_Rec):
+    """An exit booked under a table of exits: ``session`` the last price's, ``case`` one of ``exits.EXIT_CASES``."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    entity: str
+    session: date
+    ret: FiniteFloat = Field(alias="return")
+    case: str
+
+
 class CashRecord(_Rec):
     start: FiniteFloat
     legs: dict[str, FiniteFloat]
@@ -221,6 +234,7 @@ class JournalLine(_Rec):
     # per entity, the level changes without a growth (a correction, a rescale) as (growths booked before, ratio);
     # omitted from the JSON when empty
     levels: dict[str, list[tuple[int, FiniteFloat]]] = Field(default_factory=dict)
+    exits: list[ExitLine] = Field(default_factory=list)  # omitted from the JSON when empty
     equity_end: FiniteFloat
     # chain
     prev_hash: str
@@ -463,6 +477,10 @@ def build_journal(
                 repriced=[
                     RepricedLine(entity=r.entity, session=r.session, d_value=r.d_value, d_cost=r.d_cost)
                     for r in getattr(rec, "repriced", ())
+                ],
+                exits=[
+                    ExitLine(entity=x.entity, session=x.mark, ret=x.ret, case=x.case)
+                    for x in getattr(rec, "exits", ())
                 ],
                 equity_end=rec.equity_end,
                 prev_hash=prev,
@@ -1166,8 +1184,6 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                 i,
                 f"decision {x.decision_id} at {x.t_d.isoformat()}, the schedule's {d.index} is at {d.at.isoformat()}",
             )
-    long_r = sheet.universe.delisting.delisting_return.long
-    short_r = sheet.universe.delisting.delisting_return.short
     provisional: dict[str, list] = {}  # entity -> [exit value, exit return, delisting close]
     # entity -> [exit value, exit return, value held at the resume, exit mark, resume session, resume known_at]
     resumed: dict[str, list] = {}
@@ -1272,6 +1288,7 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
         # delistings: a held stale entity is closed at its first stale close, at its exit value
         dl = f["delistings_rederived"]
         exit_leg, reversal_leg, terms = 0.0, 0.0, []
+        left: list[tuple] = []  # the exits the reference books: entity, last price's session, return, case
         for e in sorted(x.positions):
             problem, steps = tie_steps(x, e)
             if problem is not None:
@@ -1300,7 +1317,10 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
                     if skipped:  # a mark known before the stale close is a growth the position held
                         dl.add(i, f"{e!r} is delisted at {c.isoformat()} before its mark(s) {skipped}")
                         break
-                    xr = long_r if val > 0 else short_r
+                    last = ref.mark_at(e, c)
+                    xr, case = ref.exit_return(e, last, val)
+                    if sheet.universe.delisting.exits is not None:
+                        left.append((e, last, xr, case))
                     exit_leg += val * xr
                     terms.append(val * xr)
                     provisional[e] = [val, xr, c]
@@ -1310,6 +1330,15 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
             else:
                 if v != 0.0 and (c := _first_close(closes, cursor, hi, inclusive=True)) is not None:
                     dl.add(i, f"{e!r} is held when it goes stale at {c.isoformat()} and is not delisted")
+        said = sorted((z.entity, z.session, z.ret, z.case) for z in x.exits)
+        for got in [z for z in said if z not in left]:
+            dl.add(
+                i,
+                f"the exit of {got[0]!r} after {got[1]} is booked at {got[2]!r} ({got[3]}), not the reference's",
+            )
+        for want_x in [z for z in left if z not in said]:
+            dl.add(i, f"the reference books the exit of {want_x[0]!r} after {want_x[1]} at {want_x[2]!r} "
+                      f"({want_x[3]}), the line does not")  # fmt: skip
         for e in sorted(provisional):
             v_exit, xr, at = provisional[e]
             resume = next(iter(ref.marks_in(e, at, root)), None)
