@@ -719,12 +719,13 @@ else `[bad_run_dir]`.
   only, and `cash_rate_missing` adds the date of the last value and the first close that did not use it. The
   default lets a quarterly series through when its values are dated the first day of their quarter: each is
   replaced two quarters later (184 days at most), plus about five weeks to publish. An annual series needs a higher
-  value.
+  value; for a daily series, whose stop would go unsaid for up to 220 days, set a few days or weeks.
 - `inverse_vol` weighs a name only on at least `portfolio.vol_min_returns` returns inside `vol_lookback` (20, or
   half of the lookback, rounded up, when that is less). A return counts when its session holds a print of the name and
   the window holds an earlier one; a session without a print carries the level and is not counted. A name below
   the minimum gets no position, as one whose volatility cannot be computed; its share goes to the leg's other
-  names, or to cash when none is left (or `max_weight` binds). The run discloses `vol_short_history`: the count
+  names, or to cash when none is left (or `max_weight` binds): a long-short book with one leg emptied so is no longer at
+  its declared net. The run discloses `vol_short_history`: the count
   of name-decisions left out, and the names.
 - `RunOptions.out_dir` writes the run directory (see [the result and the run directory](#the-result-and-the-run-directory)).
 

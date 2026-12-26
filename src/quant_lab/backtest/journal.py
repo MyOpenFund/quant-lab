@@ -1111,9 +1111,8 @@ def check_journal(
         sheet = load_sheet(sheet_path)
         got = verified_sheet_hash(sheet)
         earlier = None if got == run.sheet_hash else _earlier_revision(sheet, run.sheet_hash)
-        if (
-            earlier == 1
-        ):  # a run of revision 2 or 3 re-derives by today's rules: no check reads their new fields
+        # a run of revision 2 or 3 re-derives by today's rules: no check reads their new fields
+        if earlier == 1:
             raise QuantLabError(
                 "earlier_version",
                 "this run was written by an earlier version of quant-lab (variant revision 1: decisions at 16:00, "

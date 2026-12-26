@@ -307,7 +307,10 @@ def test_defaults_are_said():
 
 
 def test_no_defaults_left_on_the_full_sheet():
-    ex = explain_sheet(example_sheet("alpha"))
+    d = alpha_dict()  # its hashes are pinned: the fields added since are written here
+    d["cash"]["rate"]["max_age_days"] = 100
+    d["portfolio"]["vol_min_returns"] = 30
+    ex = explain_sheet(parse_sheet(d))
     assert "costs" not in ex.defaults_applied
     assert not [p for p in ex.defaults_applied if p.startswith(("cash", "portfolio", "universe", "signal"))]
 

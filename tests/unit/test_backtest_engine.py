@@ -540,7 +540,7 @@ def test_the_rate_age_limit_is_inclusive_and_the_series_can_resume():
     assert d0.isoformat() in said and back.isoformat() in said  # both stops: June's value ends too
 
 
-@pytest.mark.parametrize("months, lag", [(1, 45), (3, 30)])
+@pytest.mark.parametrize("months, lag", [(1, 45), (3, 36)])
 def test_the_default_age_lets_a_monthly_and_a_quarterly_rate_through(months, lag):
     """A value dated the first day of its month or quarter and published ``lag`` days after its end."""
     days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2025, 6, 30))
