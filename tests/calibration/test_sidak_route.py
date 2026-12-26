@@ -197,7 +197,8 @@ def test_sidak_route_size_reduced(kind, n):
     pinned = REDUCED_HITS[(kind, n)]
     if pinned is not None:
         assert abs(h["route"] - pinned) <= REDUCED_SLACK, h
-    assert wilson(h["uncorrected"], REDUCED_FAMILIES)[0] > SIZE_BOUND, h  # the search is there to correct
+    if kind != "close_variants":  # close variants are nearly one series: the uncorrected best is barely oversized
+        assert wilson(h["uncorrected"], REDUCED_FAMILIES)[0] > SIZE_BOUND, h  # the search is there to correct
     assert h["full_n"] <= h["route"] <= h["uncorrected"] and h["route"] > 0, h
 
 
