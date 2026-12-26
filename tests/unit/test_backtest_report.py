@@ -989,4 +989,4 @@ def test_a_bankruptcy_is_said_once(long_book, tmp_path):
         r["decision"]["degraded_reasons"] = ["bankrupt"]
 
     line = _status_line(_report(_variant(long_book[0], tmp_path, broke))[0])
-    assert line.count("bankrupt") == 1
+    assert line.count("bankrupt") + line.count("capital fell to zero") == 1

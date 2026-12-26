@@ -1032,3 +1032,30 @@ def test_a_stored_conclusion_is_recomputed_when_the_lookahead_test_failed():
 def test_an_alpha_claim_offers_no_benchmark_comparison():
     c = concl(_beta(body(quantity="alpha"), 1.79, 0.01))
     assert c["status"] == "significant" and all(a["field"] != "comparisons" for a in c["next"])
+
+
+def test_a_two_sided_alpha_of_the_other_sign_does_not_carry_the_gain():
+    """Second review of #18: a significantly negative alpha under a positive two-sided gain."""
+    c = concl(_beta(body(direction="two_sided"), 1.2, 0.995))
+    assert c["numbers"]["alpha_p"] == pytest.approx(1.0) and "not told apart from zero" in c["text"]
+
+
+def test_an_alpha_hypothesis_never_offers_the_benchmark_comparison():
+    c = concl(_beta(body(quantity="alpha", null="fail"), 1.79, 0.01))
+    assert c["case"] == "shuffle" and all(a["field"] != "comparisons" for a in c["next"])
+
+
+@pytest.mark.parametrize("bad", [["failed"], "failed", 3])
+def test_conclusion_of_reads_a_damaged_lookahead_block(bad):
+    b = body()
+    b["conclusion"] = concl(body())
+    b["lookahead_test"] = bad
+    assert cm.conclusion_of(b) is b["conclusion"]
+    assert cm.conclusion_of(dict(b, conclusion="not a block")) == "not a block"
+
+
+def test_a_gated_line_without_a_verdict_keeps_its_words():
+    c = concl(_with(body(hypothesis=False, cagr=0.05), lookahead_test={"status": "failed"}))
+    assert (
+        "No answer: the run has no hypothesis" in c["gain"]["text"] and "As booked" not in c["gain"]["text"]
+    )

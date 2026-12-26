@@ -514,8 +514,8 @@ class _Sections:
         if ok is False:
             core.append("the journal fails its own check")
         bk = dec.get("bankrupt")
-        said_bk = isinstance(bk, Mapping) or (bk is not None and bk is not False)
-        if isinstance(bk, Mapping):
+        said_bk = bool(bk) if isinstance(bk, (Mapping, bool)) or bk is None else True  # as status_of reads it
+        if said_bk and isinstance(bk, Mapping):
             core.append(f"the book went bankrupt on {_s(bk.get('session'))}")
         elif said_bk:
             core.append("the book went bankrupt (its session not reported)")

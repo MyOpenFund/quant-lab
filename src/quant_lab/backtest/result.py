@@ -1256,7 +1256,12 @@ def _removed_series(book, entries) -> list[str]:
         ]
 
     first = gone(entries)
-    return gone(book.entries()) if first else first
+    if not first:
+        return first
+    try:
+        return gone(book.entries())
+    except QuantLabError:  # unreadable on the second read: the first read stands
+        return first
 
 
 def _then_vs_recorded(result: StrategyResult, since, leg: str, notices: list[Notice]) -> None:

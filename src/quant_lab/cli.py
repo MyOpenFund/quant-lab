@@ -781,7 +781,7 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
         if isinstance(gain, str):
             ahead = TEMPLATES["gain.read_ahead"]
             rest = gain.removeprefix(ahead)
-            rest = re.sub(r"^(Yes|No|Even|Not measured|No answer): ", "As booked: ", rest)
+            rest = re.sub(r"^(Yes|No|Even): ", "As booked: ", rest)
             gain = (ahead if gain.startswith(ahead) else "") + TEMPLATES["gain.journal_broken"] + rest
         out.update(status="cannot_answer", text=text, gain=gain)
     return out
