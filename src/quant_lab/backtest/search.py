@@ -64,6 +64,7 @@ import pandas as pd
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from quant_lab.errors import QuantLabError
+from quant_lab.stats._common import json_safe
 from quant_lab.stats.multiple import effective_n
 from quant_lab.stats.sharpe import sharpe_moments
 
@@ -78,6 +79,7 @@ __all__ = [
     "MERGE_MIN_DISTINCT",
     "MERGE_QUANTITIES",
     "NO_HYPOTHESIS_QUANTITY",
+    "NULL_DRAWS_SCHEMA",
     "SINCE_LEGS",
     "SINCE_STATUSES",
     "LedgerCheck",
@@ -97,6 +99,8 @@ __all__ = [
     "ledger_prefix",
     "ledger_route",
     "ledger_statistic",
+    "null_draws_file",
+    "read_null_draws",
     "rename_hash",
     "replay_hash",
     "resolve_ledger",
@@ -109,6 +113,7 @@ __all__ = [
     "useful_gain_changed",
     "variant_in_other_family",
     "variant_key",
+    "write_null_draws",
 ]
 
 LEDGER_SCHEMA = "quant-lab/ledger/v1"
@@ -117,6 +122,8 @@ ENTRIES_FILE = "entries.jsonl"
 PARTIAL_PREFIX = "entries.partial-"
 LOCK_FILE = "ledger.lock"
 SERIES_DIR = "series"
+NULLS_DIR = "nulls"
+NULL_DRAWS_SCHEMA = "quant-lab/ledger-null-draws/v1"
 
 LOCK_TIMEOUT_S = 30.0
 """How long a write waits for the lock before ``[ledger_locked]`` [OURS]."""
@@ -555,6 +562,43 @@ def _fsync_dir(d: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+# --- the null draws of a run (pooled over seed twins) ---------------------------------------------------------
+
+
+def null_draws_file(run_id: str) -> str:
+    """Where a recorded run keeps its null draws in the ledger: ``nulls/<run_id>.json``."""
+    return f"{NULLS_DIR}/{run_id}.json"
+
+
+def write_null_draws(path: str | Path | None, run_id: str, legs: Mapping[str, Mapping[str, Any]]) -> None:
+    """Write the null draws of the recorded run ``run_id`` (``legs``: kind -> ``{tail, observed, observed_net,
+    compared, net}``, the draws' statistics as the p reads them, NaN as null) to ``null_draws_file`` in the ledger,
+    atomically, so a later seed twin pools them (``read_null_draws``). Not chained: the file holds draws, not a
+    trial; a missing or changed file makes a twin's pooled p unavailable, never smaller."""
+    root = resolve_ledger(path)
+    target = root / null_draws_file(run_id)
+    body = {"schema": NULL_DRAWS_SCHEMA, "run_id": run_id, "legs": json_safe(dict(legs))}
+    with _ledger_io():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(_dumps(body), encoding="utf-8")
+        os.replace(tmp, target)
+
+
+def read_null_draws(path: str | Path | None, run_id: str) -> dict[str, Any] | None:
+    """The legs ``write_null_draws`` stored for ``run_id``, or None when the file is missing, unreadable or not of
+    ``NULL_DRAWS_SCHEMA`` for that run."""
+    f = resolve_ledger(path) / null_draws_file(run_id)
+    try:
+        body = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get("schema") != NULL_DRAWS_SCHEMA or body.get("run_id") != run_id:
+        return None
+    legs = body.get("legs")
+    return legs if isinstance(legs, dict) else None
 
 
 # --- reading ------------------------------------------------------------------------------------------------
@@ -1063,7 +1107,9 @@ class TrialSet:
       counts the extra settings an identical series was put to (any variant field but the seed: a direction, a
       threshold, an evaluation setting; ``seedless_hash``), each a trial [OURS: a setting picked after seeing the
       data is a search]; ``seed_variants`` counts the variants storing an identical series under the same settings
-      and another seed: no trial, disclosed (``seed_variants``). ``n_eff <= n``;
+      and another seed: no trial, disclosed (``seed_variants``); ``seed_twins`` the run ids of the run's own seed
+      twins (the other trials storing its series under its settings), in ledger order, whose null draws the
+      evaluation pools with the run's (rule 9 of the daily review of 2026-12-24). ``n_eff <= n``;
       ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
     - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
       (independent) and ``no_series`` (no completion: killed, failed or in flight); ``series_missing`` and
@@ -1085,9 +1131,12 @@ class TrialSet:
     min_common: int = COMMON_DATES_MIN["session"]
     test_variants: int = 0
     seed_variants: int = 0
+    seed_twins: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d["seed_twins"] = list(self.seed_twins)
+        return d
 
 
 class RhoBar(NamedTuple):
@@ -1287,6 +1336,8 @@ def _trial_set(
     cols: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     seen: set[tuple] = set()  # (test, statistic key) of the trials with a read series
     same_series: dict[str, dict[tuple, int]] = {}  # statistic key -> (direction, threshold) -> trials
+    groups: dict[tuple, list[str]] = {}  # (statistic key, setting) -> the run ids storing it, in ledger order
+    cur_group: tuple | None = None
     merged = 0
     for v in order:
         c = latest.get(v)
@@ -1327,6 +1378,10 @@ def _trial_set(
             seen.add(sk)
         comparable.append(c)
         if skey is not None:  # one column per distinct series: an identical one is a test of it, or a seed
+            g = (skey, _setting_of(s))
+            groups.setdefault(g, []).append(c.run_id)
+            if c.run_id == cur_c.run_id:
+                cur_group = g
             tests = same_series.setdefault(skey, {})
             tests[_setting_of(s)] = tests.get(_setting_of(s), 0) + 1
             if sum(tests.values()) > 1:
@@ -1355,6 +1410,7 @@ def _trial_set(
         n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
         n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())), merged_identical=merged,
         min_common=min_common, test_variants=test_variants, seed_variants=seed_variants,
+        seed_twins=tuple(r for r in groups.get(cur_group, []) if r != cur_c.run_id) if cur_group else (),
     )  # fmt: skip
 
 

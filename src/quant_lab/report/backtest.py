@@ -359,6 +359,7 @@ REASON_TEXT = {
     "zero_variance": "the registered series does not vary",
     "null_draws_below_20": "a null leg ran with fewer than 20 usable draws (its p cannot go below 0.05)",
     "null_p_floor_above_level": "the relabelling's smallest attainable p is not below the level",
+    "seed_twin_draws_missing": "an earlier seed of this sheet has no stored shuffle draws, so the pooled p cannot be formed",
     "bankrupt": "the capital fell to zero",
     "net_leg_reference_bankrupt": "the net leg's matched reference went bankrupt first",
     "net_leg_exposure_clamped": "the matched book's exposure is beyond its bound: the net leg cannot judge",

@@ -115,7 +115,9 @@ from quant_lab.backtest.search import (
     _sha,
     effective_trials,
     ledger_prefix,
+    read_null_draws,
     search_counts,
+    write_null_draws,
 )
 from quant_lab.backtest.sheet import (
     EW_EXPOSURE_MAX,
@@ -131,7 +133,7 @@ from quant_lab.backtest.sheet import (
     verified_sheet_hash,
 )
 from quant_lab.errors import QuantLabError
-from quant_lab.stats._common import json_safe
+from quant_lab.stats._common import json_safe, mc_se, monte_carlo_p
 from quant_lab.stats.hac import ewc_lrv, ewc_nu, hac_mean
 from quant_lab.stats.multiple import sidak, sidak_level
 from quant_lab.stats.power import mde_t
@@ -1521,7 +1523,86 @@ def _no_dsr(label: str, n_eff: float, reason: str) -> DSRResult:
 _NULL_P_FLOOR = "null_p_floor_above_level"
 
 
+POOLED_NULL_KINDS = ("relabel", "random_text")
+"""The null legs whose draws a seed draws (``nulls``: ``default_rng([seed, ..., b])``), so the legs pooled over
+seed twins (rule 9 of the daily review of 2026-12-24); the time shift enumerates offsets that no seed moves."""
+
+SEED_TWIN_DRAWS_MISSING_REASON = "seed_twin_draws_missing"
+"""The degraded reason of a null leg whose seed twins' draws are not all stored in the ledger (recorded before
+draws were, or their file removed): the pooled p cannot be formed, so the shuffle test cannot pass (a shuffle-test
+reason: it blocks only "significant") [OURS]."""
+
+
+def _draws_of(r: NullReport) -> dict[str, Any]:
+    """What ``search.write_null_draws`` keeps of a leg: its tail, observed values, and each draw's compared and net
+    statistic as computed (NaN as null) with whether it went bankrupt with no t (``null_score`` reads it as the
+    worst value)."""
+    compared = [d.statistic_gross if r.compared_on == "gross" else d.statistic for d in r.draws_detail]
+    return {"kind": r.kind, "tail": r.tail, "compared_on": r.compared_on, "observed": r.observed,
+            "observed_net": r.observed_net, "compared": compared, "net": [d.statistic for d in r.draws_detail],
+            "no_t": [d.bankrupt == "no_t" for d in r.draws_detail]}  # fmt: skip
+
+
+def _scored(values: list, no_t: list, tail: str) -> list[float]:
+    worst = nulls_mod.WORST_VALUE[tail]
+    out = []
+    for v, bad in zip(values, no_t, strict=True):
+        if bad:
+            out.append(worst)
+        else:
+            out.append(math.nan if v is None else float(v))
+    return out
+
+
+def _pooled(r: NullReport | None, ledger: Path | None, twins: tuple[str, ...]) -> NullReport | None:
+    """``r`` with its p (and net p) over its own draws and its seed twins' (``twins``, read from ``ledger``): one
+    Phipson-Smyth p over every draw, the run's own observed value against them; ``details["pooled"]`` holds
+    ``seed_twins``, ``draws``, ``missing`` (twins without stored draws for this leg), ``p_own`` and ``p_net_own``.
+    A leg not done, not seeded (``POOLED_NULL_KINDS``) or without twins is returned as it is."""
+    if r is None or not twins or r.status != "done" or r.kind not in POOLED_NULL_KINDS or ledger is None:
+        return r
+    own = _draws_of(r)
+    compared = _scored(own["compared"], own["no_t"], r.tail)
+    net = _scored(own["net"], own["no_t"], r.tail)
+    missing = 0
+    for rid in twins:
+        leg = (read_null_draws(ledger, rid) or {}).get(r.kind)
+        ok = (isinstance(leg, dict) and leg.get("tail") == r.tail and leg.get("compared_on") == r.compared_on
+              and all(isinstance(leg.get(k), list) for k in ("compared", "net", "no_t"))
+              and len(leg["compared"]) == len(leg["net"]) == len(leg["no_t"]))  # fmt: skip
+        if not ok:
+            missing += 1
+            continue
+        compared += _scored(leg["compared"], leg["no_t"], r.tail)
+        net += _scored(leg["net"], leg["no_t"], r.tail)
+    p, n_used, n_nan = monte_carlo_p(np.asarray(compared, dtype=float), r.observed, r.tail)
+    p_net = r.p_net
+    if r.observed_net is not None:
+        p_net = monte_carlo_p(np.asarray(net, dtype=float), r.observed_net, r.tail)[0]
+    k = len(twins)
+    info = {"seed_twins": k, "draws": len(compared), "missing": missing, "p_own": r.p, "p_net_own": r.p_net}
+    note = Disclosure("null_pooled_over_seed_twins", f"this run has {k} seed twin{'s' if k != 1 else ''} (the same "
+                      "series under the same settings, another seed): the shuffle test's p is taken over "
+                      f"{len(compared)} draws, its own {len(own['compared'])} and theirs"
+                      + (f"; {missing} twin{'s' if missing != 1 else ''} without stored draws" if missing else ""),
+                      k)  # fmt: skip
+    return replace(r, p=p, p_net=p_net, n_used=n_used, n_nan=n_nan, mc_se=mc_se(p, n_used),
+                   disclosures=(*r.disclosures, note), details={**r.details, "pooled": info})  # fmt: skip
+
+
+def _store_draws(real: BacktestResult, legs: list[NullReport | None]) -> None:
+    """Keep a recorded run's own seeded draws in its ledger (``search.write_null_draws``), for a later twin."""
+    led = getattr(real, "ledger", None) or {}
+    path = (getattr(real, "result_inputs", None) or {}).get("ledger_path")
+    keep = {r.kind: _draws_of(r) for r in legs if r is not None and r.status == "done"
+            and r.kind in POOLED_NULL_KINDS}  # fmt: skip
+    if led.get("recorded") and path is not None and keep:
+        write_null_draws(path, str(led["run_id"]), keep)
+
+
 def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
+    if (r.details.get("pooled") or {}).get("missing"):
+        return [SEED_TWIN_DRAWS_MISSING_REASON]
     if r.status == "not_enough_data":
         if math.isnan(r.observed):  # the run's own t is missing: the registered reason says why
             if registered.reason in ("zero_variance", "series_hole"):
@@ -1832,7 +1913,8 @@ def _evaluate(
         k = trials.seed_variants
         disclosures.append(Disclosure("seed_variants", f"{k} variant{'s' if k > 1 else ''} stored a series another "
                                       "variant stored with the same settings under another seed or another sheet id: "
-                                      "they count as one trial", k))  # fmt: skip
+                                      "they count as one trial, and their null draws are pooled into one p (a seed "
+                                      "draws the shuffle test again)", k))  # fmt: skip
     if counts is not None and trials.test_variants:
         k = trials.test_variants
         disclosures.append(Disclosure("test_variants", f"an identical series was put to {k} other setting"
@@ -1930,6 +2012,10 @@ def _evaluate(
     if sheet.hypothesis is None:
         disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
+    _store_draws(real, [main, text])  # the run's own draws, before any twin's are added
+    led_path = (getattr(real, "result_inputs", None) or {}).get("ledger_path")
+    twins = trials.seed_twins if trials is not None else ()
+    main, text = _pooled(main, led_path, twins), _pooled(text, led_path, twins)
     nulls = NullsBlock(main, text)
     # 5. the net leg of a long-biased book (the matched reference instead of the plain one)
     # one matched equal-weight book for the net leg and the comparison beside it (none when held at cash); the
