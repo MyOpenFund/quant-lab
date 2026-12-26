@@ -19,7 +19,7 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
 | `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `resume_beyond_bound` (`new_instrument`, or `reverse`), `prices_stop_share` (none: the universe's; a share; `off`) |
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`, `max_age_days` 220; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
-| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`), `implausible_growth` 5.0, `names_stopped_together` 3, `sparse_share` 0.9, `exits` (none; `source`, `match_sessions` 5, `takeover_return` 0 and 0: [exits by reason](#exits-by-reason))) |
+| `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`), `implausible_growth` 5.0, `names_stopped_together` 3, `sparse_share` 0.9, `exits` (none; `source`, `match_sessions` 5, `takeover_return` 0 and 0, `unexplained_stops` `refuse`: [exits by reason](#exits-by-reason))) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
 | `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63 and `vol_min_returns`: 20, or half of `vol_lookback` when that is less; at most `vol_lookback`, else `[vol_min_returns_above_lookback]`), `max_weight`, `gross` (1.0), `net`, `long_only` |
@@ -555,15 +555,17 @@ The table changes the return of an exit, never its day, for a held share as for 
   `match_sessions` is at most `stale_sessions` (`match_beyond_stale`), so a row is always dated before the close
   that books it; two rows of one entity that one exit could both match are refused (`[exit_rows_too_close]`).
   Each life of a reused id has its own row.
-- **A hole in the prices is not an exit.** A row dated more than `match_sessions` sessions after the last price says
-  the share still traded when the data had stopped. A complete run is then refused before it starts, and before its
-  search-ledger entry (`[exit_after_prices_stop]`, with the shares and the sessions missing; `validate` says it too),
-  whatever the row's reason: closing the share there would turn an outage of the data into a loss, and carrying it
-  to a day the data did not know would let the table steer the book. Only an exit that would stand is refused: not
-  a stop whose prices come back within `reuse_after_sessions` (it is undone), nor a share outside the universe
-  (the static list, or who was ever a member), nor one the period ends before closing. An outage of the whole file is
-  refused without a table too (`[prices_stop]`). A share that stops alone and that no row names cannot be told from
-  an exit: it is booked at `delisting_return` and counted in `no_row`.
+- **A stop of the prices is not always an exit.** With a table, a stop that no row explains while the data show the
+  share later is an outage of the data or a suspension: a price comes back, or a row dates its last trade after the
+  stop. Booking it shows a loss that never happened, for good or until the prices come back. A complete run is then
+  refused before it starts and before its search-ledger entry (`[false_exit]`, with the shares and days; `validate`
+  says it too). The stale rule is replayed on the prices known at each close, so a price published or repaired late
+  counts as missing until it came. A stop counts for a share that was a member at one of the `MEMBER_DECISIONS`
+  decisions before its last price, or at one before the exit's close. For true suspensions,
+  `unexplained_stops: disclose` books `delisting_return`, and its reversal when the prices come back in time, and
+  names the shares (`false_exit`). A run cut short, as the look-ahead reruns are, does not ask. Two cases stay: an
+  outage of the whole file is refused without a table too (`[prices_stop]`), and a share that stops alone and that
+  nothing shows later cannot be told from an exit: it is booked at `delisting_return` and counted in `no_row`.
 - **A move is not an exit.** While prices go on under the id nothing is booked. When they stop, the data lost the
   share: it is closed at its last price (`exit_moved`), and prices that come back book the usual reversal.
 - **The table is not for decisions.** It says today what became of each share and has no clock. The point-in-time view
@@ -582,8 +584,8 @@ The table changes the return of an exit, never its day, for a held share as for 
 - **The journal** lists the exits of each interval (`exits`: entity, last price's session, return, case), and the
   check with data re-derives each through its own reading of the table.
 
-A known limit, with or without a table: a last price published after its exit was booked undoes the exit, and the
-share, no longer held, is not closed a second time.
+A known limit without a table (or with `unexplained_stops: disclose`): a last price published after its exit was
+booked undoes the exit, and the share, no longer held, is not closed a second time.
 
 A sheet without `exits` keeps its hashes, its numbers and its journal.
 
@@ -2555,8 +2557,10 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | cash | a declared `rate` for excess returns (else `no_cash_rate`); borrow 25 bp, financing spread 50 bp, actual/365 on calendar days | `CashSpec` | [OURS] |
 | initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
-| table of exits, distance of a row | its reason is used within 5 sessions of the last price, at most `stale_sessions`; dated later than that, the run is refused (`[exit_after_prices_stop]`); its measured return on the exact session only | `ExitsSpec.match_sessions` | [OURS] |
+| table of exits, distance of a row | its reason is used within 5 sessions of the last price, at most `stale_sessions`; its measured return on the exact session only | `ExitsSpec.match_sessions` | [OURS] |
 | takeover without a usable measured return | 0 for a long and a short: paid at the last price | `ExitsSpec.takeover_return` | [OURS] |
+| stop of the prices that is not an exit | refuses the run (`[false_exit]`), or `disclose` | `ExitsSpec.unexplained_stops` | [OURS]: an outage of the data must not read as a loss |
+| possibly held at a stop | a member at one of the 3 decisions before the last price, or at one before the exit's close | `exits.MEMBER_DECISIONS` | [OURS]: a leaver stays held until a later decision sells it |
 | large takeover return | a measured one beyond ±50 % is disclosed (`exit_return_large`) | `exits.EXIT_RETURN_LARGE` | [OURS] |
 | stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |
 | decision time and price cutoff | `close`: each session's close (early closes included); a local `HH:MM` when written | `ScheduleSpec.time`, `AvailabilityBlock.cutoff_local` | [OURS]: a decision sees its own session's close on every calendar |

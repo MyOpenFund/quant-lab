@@ -16,14 +16,15 @@ are refused, so a match is never ambiguous. The cases (``EXIT_CASES``):
   the table is never booked: the assumption stays one number in the sheet;
 - ``move``: 0. The share went on trading elsewhere and the data lost it.
 
-A row dated later than the last price by more than ``match_sessions`` says that the share still traded when our prices
-had stopped: a hole in the data, not an exit. A complete run is refused before it starts (``holes_check``), since
-booking the stop would turn an outage of ours into a loss.
+A stop of the prices that no row explains, while a later price or a later row shows that the share had not left, is a
+hole in the data or a suspension, not an exit. A complete run is refused before it starts (``stops_check``), since
+booking it would show a loss that never happened, unless ``unexplained_stops`` is ``disclose``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import bisect
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from itertools import pairwise
@@ -31,6 +32,7 @@ from typing import Any
 
 import numpy as np
 
+from quant_lab.backtest.instruments import Disclosure
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.sources.base import ExitRow, ExitSource
@@ -40,15 +42,18 @@ __all__ = [
     "EXIT_GUESSES",
     "EXIT_NAMES_SHOWN",
     "EXIT_RETURN_LARGE",
+    "MEMBER_DECISIONS",
     "ExitBooking",
     "ExitTable",
+    "FalseExit",
     "case_counts",
     "exit_disclosures",
     "exit_table",
     "exits_block",
+    "false_exits",
     "gain_of",
-    "holes_check",
     "rows_not_met",
+    "stops_check",
 ]
 
 EXIT_CASES = (
@@ -148,74 +153,122 @@ def exit_table(sheet, catalog, calendar: TradingCalendar | None = None) -> ExitT
     return ExitTable(src.exit_rows(), cal, spec.match_sessions)
 
 
-# --- a hole in the prices ------------------------------------------------------------------------------------
+# --- a stop that is not an exit -------------------------------------------------------------------------------
 
 
-def _universe_names(view, sheet, end: date) -> set[str]:
-    """The names the universe can hold by ``end``: the static list, or who was ever a member."""
+@dataclass(frozen=True)
+class FalseExit:
+    """A stop of the prices the run would book as an exit although the share had not left: no row of the table explains
+    it, and the data show the share later, by a price (``again``) or by a row dating its last trade (``row_day``)."""
+
+    entity: str
+    last_price: date
+    again: date | None
+    row_day: date | None
+
+    def __str__(self) -> str:
+        if self.again is not None:
+            return f"{self.entity} (no price after {self.last_price}, prices again from {self.again})"
+        return f"{self.entity} (no price after {self.last_price}, last traded {self.row_day} by the table)"
+
+
+def _member_at(view, sheet, names: Iterable[str]) -> Callable[[str, date], bool]:
+    """Whether a name could be in the universe at a session: always for the static list, else its latest row."""
     u = sheet.universe
     if u.static is not None:
-        return set(u.static.entities)
+        listed = frozenset(u.static.entities)
+        return lambda e, s: e in listed
     df = view.series(u.members.source, u.members.series_id).df
-    df = df[(df["value"] > 0).to_numpy(dtype=bool) & (df["valid_date"] <= end).to_numpy(dtype=bool)]
-    return set(df["entity"].astype(str))
+    df = df[df["entity"].isin(set(names))].sort_values(["valid_date", "known_at"], kind="stable")
+    rows = {
+        str(e): (g["valid_date"].tolist(), g["value"].tolist()) for e, g in df.groupby("entity", sort=False)
+    }
+
+    def member(e: str, s: date) -> bool:
+        days, values = rows.get(e, ((), ()))
+        k = bisect.bisect_right(days, s)
+        return k > 0 and values[k - 1] > 0
+
+    return member
 
 
-def _price_positions(view, book, names: set[str], end: date) -> dict[str, tuple[np.ndarray, bool]]:
-    """Per name of ``names``, the sorted calendar positions of its prices up to ``end``, and whether a long gap makes
-    its id a new instrument."""
-    days = book.calendar.session_days()
-    out: dict[str, tuple[np.ndarray, bool]] = {}
-    for s in book.series:
-        if s.role not in ("close", "level", "returns"):
+MEMBER_DECISIONS = 3
+"""A share counts as possibly held at a stop when it was a member at one of this many decisions before its last price,
+or at one between it and the close that books the exit: a leaver stays held until a later decision sells it [OURS]."""
+
+
+def false_exits(view, book, sheet, table: ExitTable) -> list[FalseExit]:
+    """The false exits of a complete run, by share then day. ``view`` is the root view. The stale rule is replayed at each
+    close of the period on the prices known by then, as the run does, so a price published late counts as missing
+    until it came."""
+    from quant_lab.backtest.schedule import decision_schedule
+    from quant_lab.backtest.universe import class_prints
+
+    cal, stale = book.calendar, sheet.universe.delisting.stale_sessions
+    sessions = cal.sessions_in_range(sheet.period.start, sheet.period.end)
+    closes = [(table.position(s), c) for s in sessions if (c := cal.close_utc(s)) <= view.as_of]
+    if not closes:
+        return []
+    at = np.array([p for p, _ in closes], dtype=np.int64)
+    when = np.array([np.datetime64(c.replace(tzinfo=None), "ns").astype(np.int64) for _, c in closes])
+    prints = class_prints(view, book, min(view.as_of.date(), cal.last_session))
+    stops: list[tuple[str, int, int, np.ndarray]] = []
+    for per in prints.values():
+        for e, (days, known, _) in per.items():
+            if (np.diff(days) <= stale + 1).all() and days[-1] >= at[-1] - stale:
+                late = known > np.r_[when, np.iinfo(np.int64).max][np.searchsorted(at, days)]
+                if not late.any():  # a full history, known at each close: the common case
+                    continue
+            o = np.argsort(known, kind="stable")
+            newest = np.maximum.accumulate(days[o])
+            k = np.searchsorted(known[o], when, side="right") - 1
+            mark = np.where(k >= 0, newest[np.maximum(k, 0)], -1)
+            gone = (mark >= 0) & (at - mark - 1 >= stale) & (mark + stale + 1 >= at[0])
+            for m in np.unique(mark[gone]).tolist():
+                stops.append((e, m, int(at[np.flatnonzero(gone & (mark == m))[0]]), days))
+    member = _member_at(view, sheet, {e for e, *_ in stops})
+    decided = [d.session for d in decision_schedule(sheet)]
+    decided_at = [table.position(d) for d in decided]
+    out = []
+    for e, m, booked, days in sorted(stops, key=lambda x: (x[0], x[1])):
+        rows = [(table.position(r.exit_day), r) for r in table.rows(e)]
+        if any(abs(q - m) <= table.match_sessions for q, _ in rows):
             continue
-        spec = book.classes[s.cls]
-        df = view.series(s.source, s.series_id).df
-        wanted = names if spec.entities is None else names & set(spec.entities)
-        df = df[df["entity"].isin(wanted) & (df["valid_date"] <= end).to_numpy(dtype=bool)]
-        for e, d in df.groupby("entity")["valid_date"]:
-            at = np.searchsorted(days, np.array(sorted(set(d)), dtype="datetime64[D]"), side="right") - 1
-            out[str(e)] = (np.unique(at), spec.resume_beyond_bound == "new_instrument")
+        after = days[np.searchsorted(days, m, side="right") :]
+        later = next((r for q, r in rows if q > m), None)
+        if not len(after) and later is None:
+            continue
+        lo = max(bisect.bisect_right(decided_at, m) - MEMBER_DECISIONS, 0)
+        if not any(member(e, d) for d in decided[lo : bisect.bisect_right(decided_at, booked)]):
+            continue
+        again = table.session_at(int(after[0])) if len(after) else None
+        out.append(FalseExit(e, table.session_at(m), again, None if later is None else later.exit_day))
     return out
 
 
-def holes_check(view, book, sheet, table: ExitTable) -> None:
-    """Refuse (``[exit_after_prices_stop]``) a complete run in which a share of the universe would be booked as gone
-    although a row of the table dates its last trade more than ``match_sessions`` sessions after its last price.
-    ``view`` is the root view: a run cut short does not ask, since the prices after its cut are not a hole. Whatever
-    the row's reason, it says the share still traded; a stop whose prices come back is undone and not refused."""
-    dl, cal = sheet.universe.delisting, book.calendar
-    sessions = cal.sessions_in_range(sheet.period.start, sheet.period.end)
-    first, last = table.position(sessions[0]), table.position(sessions[-1])
-    names = table.entities & _universe_names(view, sheet, sessions[-1])
-    holes = []
-    for e, (at, restarts) in sorted(_price_positions(view, book, names, sessions[-1]).items()):
-        rows = [(table.position(r.exit_day), r) for r in table.rows(e)]
-        for p, nxt in zip(at.tolist(), [*at.tolist()[1:], None], strict=True):
-            if nxt is not None and (not restarts or nxt - p - 1 < dl.reuse_after_sessions):
-                continue  # prices come back under the same life: no exit stands here
-            if not first <= p + dl.stale_sessions + 1 <= last:
-                continue  # the exit is not booked in this run
-            if any(abs(q - p) <= table.match_sessions for q, _ in rows):
-                continue
-            later = [(q, r) for q, r in rows if q > p and (nxt is None or q < nxt)]
-            if later:
-                q, r = later[0]
-                holes.append((e, table.session_at(p), r.exit_day, q - p))
-    if not holes:
-        return
-    shown = "; ".join(
-        f"{e} (last price {a}, last traded {b}, {k} sessions missing)"
-        for e, a, b, k in holes[:EXIT_NAMES_SHOWN]
-    )
-    more = f"; and {len(holes) - EXIT_NAMES_SHOWN} more" if len(holes) > EXIT_NAMES_SHOWN else ""
-    raise QuantLabError(
-        "exit_after_prices_stop",
-        f"{len(holes)} share(s) still traded, by the table of exits, more than {table.match_sessions} sessions after "
-        f"their last price: {shown}{more}. This is a hole in the prices, not an exit: booking it would invent a loss. "
-        "Fill the missing prices; or correct exit_day, the last session traded and not the legal delisting date; or "
-        "leave the share out of the universe",
-    )
+def stops_check(view, book, sheet, table: ExitTable) -> tuple[QuantLabError | None, list[Disclosure]]:
+    """Before a complete run: the refusal ``[false_exit]`` when it would book a false exit, or its disclosure under
+    ``unexplained_stops: disclose``. A run cut short does not ask: what comes after its cut is unknown to it."""
+    found = false_exits(view, book, sheet, table)
+    if not found:
+        return None, []
+    n = len({x.entity for x in found})
+    shown = "; ".join(str(x) for x in found[:EXIT_NAMES_SHOWN])
+    if len(found) > EXIT_NAMES_SHOWN:
+        shown += f"; and {len(found) - EXIT_NAMES_SHOWN} more"
+    if sheet.universe.delisting.exits.unexplained_stops == "disclose":
+        return None, [Disclosure(
+            "false_exit", f"{n} share(s) had not left when their prices stopped, and no row explains the stop: "
+            f"{shown}. A position held then is closed at delisting_return, undone only if the prices come back in time "
+            "(unexplained_stops: disclose)", len(found),
+        )]  # fmt: skip
+    return QuantLabError(
+        "false_exit",
+        f"{n} share(s) would be booked as gone although they had not left: {shown}. Either prices are missing, or a "
+        "row's exit_day is not the last session traded (the legal delisting date comes later), or an id used again "
+        "has no row for its first life. Correct the prices or the table; if a share was truly suspended, "
+        "universe.delisting.exits.unexplained_stops: disclose books delisting_return and names it",
+    ), []
 
 
 # --- what a run says of its exits ----------------------------------------------------------------------------

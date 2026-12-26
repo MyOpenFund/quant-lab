@@ -366,6 +366,11 @@ class ExitsSpec(_Strict):
         default_factory=TakeoverReturn,
         description="The return booked for a takeover without a usable measured return (0: paid at the last price).",
     )
+    unexplained_stops: Literal["refuse", "disclose"] = Field(
+        default="refuse",
+        description="Prices that stop without a matching row while a later price or row shows that the share had not "
+        "left (missing prices, a suspension): the run is refused, or books delisting_return and names the shares.",
+    )
 
 
 class DelistingSpec(_Strict):

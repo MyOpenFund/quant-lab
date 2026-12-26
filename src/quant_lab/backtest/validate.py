@@ -860,14 +860,17 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
 def _exits_errors(s: StrategySheet, catalog, prices_ok: bool) -> list[SheetProblem]:
     """The declared table of exits, read and checked against the prices as the run does: a refusal is an error at its
     source."""
-    from quant_lab.backtest.exits import exit_table, holes_check
+    from quant_lab.backtest.exits import exit_table, stops_check
     from quant_lab.backtest.instruments import InstrumentBook
     from quant_lab.pit.view import PointInTimeView
 
     try:
         table = exit_table(s, catalog)
         if table is not None and prices_ok:
-            holes_check(PointInTimeView(catalog, s.period.as_of), InstrumentBook.from_sheet(s), s, table)
+            root = PointInTimeView(catalog, s.period.as_of)
+            err, _ = stops_check(root, InstrumentBook.from_sheet(s), s, table)
+            if err is not None:
+                raise err
     except QuantLabError as e:
         return [_p("universe.delisting.exits.source", e.code, e.message)]
     return []

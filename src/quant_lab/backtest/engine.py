@@ -44,7 +44,7 @@ import pandas as pd
 from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor, replaced_decisions
-from quant_lab.backtest.exits import exit_disclosures, exit_table, gain_of, holes_check, rows_not_met
+from quant_lab.backtest.exits import exit_disclosures, exit_table, gain_of, rows_not_met, stops_check
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -698,7 +698,10 @@ def _run(
         if err is not None:
             raise err
         if exits is not None and opts.stop_after is None and opts.stop_at is None:
-            booking_read(holes_check, root, book, sheet, exits)
+            err, more = booking_read(stops_check, root, book, sheet, exits)
+            if err is not None:
+                raise err
+            notes = [*notes, *more]
         book.disclosures.extend(notes)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)

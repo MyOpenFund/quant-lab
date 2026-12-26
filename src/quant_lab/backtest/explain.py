@@ -430,8 +430,10 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
             + "; a move to another market books nothing; the rest keeps the return above. A row counts within "
             f"{x.match_sessions} sessions of the last price"
             + d(x, "match_sessions", "universe.delisting.exits.match_sessions")
-            + ". A row dated later than that means a hole in the prices, and the run is refused. The point-in-time view does "
-            "not serve the table to the model."
+            + ". Prices that stop without such a row while a later price or row shows that the share had not left "
+            + ("refuse the run" if x.unexplained_stops == "refuse" else "book the return above and are named")
+            + d(x, "unexplained_stops", "universe.delisting.exits.unexplained_stops")
+            + ". The point-in-time view does not serve the table to the model."
         )
     if dl.prices_stop_share is None:
         stop = "prices that stop on one close for many names of a class are booked as delistings"

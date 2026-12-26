@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import numpy as np
 import pytest
 
+from backtest_world import close_at
 from exits_world import BOOKED, CAL, DAYS, LAST, catalog, market, row, run, sheet, write_sheet
 from quant_lab.backtest import engine
 from quant_lab.backtest.engine import RunOptions, run_backtest
@@ -20,6 +21,7 @@ from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.report import render_backtest_report
 
 NAMES = ("A", "B", "C", "D", "E", "F")
+LONG = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 8, 30))
 WIDE = {"universe": {"static": {"entities": list(NAMES)}, "delisting": {"prices_stop_share": None}}}
 TOP = RunOptions(ledger=False)
 
@@ -339,9 +341,9 @@ def test_the_cut_hides_the_exits_of_the_last_closed_session(calendar, hours):
     assert [r.reason for r in fut] == ["takeover"] * 2 + ["failure"] * 3
 
 
-# --- a hole in the prices is not an exit ----------------------------------------------------------------------
+# --- a stop that is not an exit ----------------------------------------------------------------------
 
-HOLE = "exit_after_prices_stop"
+HOLE = "false_exit"
 
 
 def month(resumes: bool):
@@ -376,10 +378,8 @@ def test_one_share_the_table_says_traded_after_our_last_price_refuses_the_run(r,
     ledger = tmp_path / "ledger"
     with pytest.raises(QuantLabError, match=HOLE) as e:
         run(market(), r, options=RunOptions(ledger=ledger))
-    assert f"B (last price {LAST}, last traded {r.exit_day}, " in e.value.message
+    assert f"B (no price after {LAST}, last traded {r.exit_day} by the table)" in e.value.message
     assert not (ledger / "entries.jsonl").exists()  # before the search ledger's entry
-    if r.exit_day == DAYS[41]:
-        assert "21 sessions missing" in e.value.message
 
 
 def test_half_the_market_missing_names_every_share():
@@ -387,7 +387,7 @@ def test_half_the_market_missing_names_every_share():
     with pytest.raises(QuantLabError, match=HOLE) as e:
         run(w, *[row(x, day=DAYS[41]) for x in "BCD"], **WIDE)
     assert e.value.message.startswith("3 share(s)") and all(
-        f"{x} (last price" in e.value.message for x in "BCD"
+        f"{x} (no price after" in e.value.message for x in "BCD"
     )
 
 
@@ -396,47 +396,118 @@ def test_within_the_tolerance_the_reason_is_booked_and_no_loss_invented():
     assert [x.booking.case for x in res.exits] == ["takeover_assumed"] and res.booking_curve[-1][1] == 1.0
 
 
-def test_a_hole_that_fills_again_costs_nothing():
-    """One share without a price for a month, then its true exit: the first exit is undone, the last one matched."""
-    res = run(market(gone={"B": lambda i: 20 < i <= 41 or i > 50}), row(day=DAYS[50], ret=0.02))
-    assert [(x.booking.case, x.reversed) for x in res.exits] == [
-        ("no_row", True),
-        ("takeover_measured", False),
-    ]
-    assert res.booking_curve[-1][1] == pytest.approx(1.01)
+DISCLOSE = {"unexplained_stops": "disclose"}
 
 
-def test_what_is_not_a_hole_is_not_refused():
+@pytest.mark.parametrize("last_missing", [27, 41, 79, 80, 81])  # gaps of 7, 21, 59, 60 and 61 sessions
+@pytest.mark.parametrize("rows", [[], [row(day=LONG[110], ret=0.0)]])
+def test_one_share_whose_prices_come_back_is_refused(last_missing, rows):
+    """On either side of reuse_after_sessions (60), whether a row dates its true exit later or none names it."""
+    w = market(gone={"B": lambda i: 20 < i <= last_missing or (i > 110 and bool(rows))}, days=LONG)
+    with pytest.raises(QuantLabError, match=HOLE) as e:
+        run(w, *rows)
+    assert f"B (no price after {LONG[20]}, prices again from {LONG[last_missing + 1]})" in e.value.message
+    res = run(w, *rows, exits=DISCLOSE)
+    assert codes(res)["false_exit"].count == 1 and res.exits[0].booking.case == "no_row"
+    assert res.exits[0].reversed == (last_missing < 81 - 1)
+    assert res.equity["attribution"].min() < 0.86  # the loss that never happened, on the curve
+
+
+def test_a_gap_the_stale_rule_lets_pass_is_not_a_stop():
+    for last_missing, refused in ((25, False), (26, True)):  # 5 sessions missing, then 6
+        w = market(gone={"B": lambda i, k=last_missing: 20 < i <= k})
+        if refused:
+            with pytest.raises(QuantLabError, match=HOLE):
+                run(w)
+        else:
+            assert run(w).exits == []
+
+
+def test_prices_repaired_later_were_still_missing():
+    """The feed is down for 21 sessions and the prices are filled in afterwards: every day has a price today, and the
+    run still knew none for a month."""
+    w = market(gone={})
+    for r in w.rows:
+        if r["entity"] == "B" and DAYS[20] < r["valid_date"] <= DAYS[41]:
+            r["known_at"] = close_at(DAYS[42]) - timedelta(hours=1)
+    with pytest.raises(QuantLabError, match=HOLE) as e:
+        run(w)
+    assert f"no price after {LAST}, prices again from {DAYS[21]}" in e.value.message
+    for r in w.rows:  # a routine lag of one day is not an outage
+        r["known_at"] = close_at(r["valid_date"]) + timedelta(hours=20)
+    assert run(w).exits == []
+
+
+@pytest.mark.parametrize("kind", ["index", "return"])
+def test_every_kind_of_instrument_is_checked(kind):
+    w = market(gone={}, names=("A",))
+    for e, stops in (("A", False), ("B", True)):
+        for i, d in enumerate(DAYS):
+            if not (stops and 20 < i <= 41):
+                (w.level(e, d, 100.0) if kind == "index" else w.ret(e, d, 0.0))
+    w.entities = ("A", "B")
+    key = "level" if kind == "index" else "returns"
+    series = {"index": "level", "return": "ret"}[kind]
+    series = next(r["series_id"] for r in w.rows if r["series_id"] != "close")
+    kinds = {"x": {"kind": kind, "source": "mkt", "currency": "USD", key: series}}
+    with pytest.raises(QuantLabError, match=HOLE):
+        run(w, kinds=kinds)
+
+
+def test_what_is_not_a_false_exit_is_not_refused():
     n = len(DAYS)
     late = market(gone={"B": lambda i: i > n - 6})  # the period ends before any exit is booked
     assert run(late, row(day=date(2024, 6, 3))).exits == []
     out = {"universe": {"static": {"entities": ["A"]}}}  # B has prices and is not in the universe
     assert run(market(), row(day=DAYS[41]), **out).exits == []
-    days = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 8, 30))
-    twice = market(gone={"B": lambda i: 20 < i < 100 or i > 120}, days=days)  # a row for the second life only
-    assert [x.booking.case for x in run(twice, row(day=days[120])).exits] == ["no_row", "takeover_measured"]
+    assert [x.booking.case for x in run(market()).exits] == ["no_row"]  # nothing shows B later
+    twice = market(gone={"B": lambda i: 20 < i < 100 or i > 120}, days=LONG)  # an id used again
+    second = row(day=LONG[120])
+    assert [x.booking.case for x in run(twice, row(), second).exits] == ["takeover_measured"] * 2
+    with pytest.raises(QuantLabError, match=HOLE):  # without a row for the first life
+        run(twice, second)
 
 
-def test_a_members_universe_is_checked_on_who_was_ever_a_member():
-    w = market()
-    for e in "AB":
-        w.member(e, DAYS[0], 1)
+@pytest.mark.parametrize(("first", "refused"), [(20, True), (26, True), (27, False)])
+def test_a_stop_at_the_start_of_the_period(first, refused):
+    """B's last price is LONG[20] and its exit would be booked at LONG[26]; decided every day, the period starts at
+    ``first``: from 27 on, B was stale before the period and no close of it books the exit."""
+    w = market(gone={"B": lambda i: 20 < i <= 41}, days=LONG)
+    w.start = LONG[first]
+    over = {"schedule": {"daily": True}}
+    if refused:
+        with pytest.raises(QuantLabError, match=HOLE):
+            run(w, **over)
+    else:
+        assert run(w, **over).exits == []
+
+
+def test_a_members_universe_asks_about_who_could_be_held():
     over = {"universe": {"members": {"source": "mkt", "series_id": "members"}}}
-    with pytest.raises(QuantLabError, match=HOLE):
-        run(w, row(day=DAYS[41]), **over)
-    w = market()
-    w.member("A", DAYS[0], 1)
-    w.member("B", DAYS[0], 0)
-    assert run(w, row(day=DAYS[41]), **over).exits == []
+
+    def world(*b):
+        w = market(gone={"B": lambda i: 20 < i <= 41})
+        w.member("A", DAYS[0], 1)
+        for d, v in b:
+            w.member("B", d, v)
+        return w
+
+    # a member then; one who left at the last decision before the stop, still held until it is sold
+    for b in ([(DAYS[0], 1)], [(DAYS[0], 1), (DAYS[19], 0)]):
+        with pytest.raises(QuantLabError, match=HOLE):
+            run(world(*b), **over)
+    # never a member; a leaver sold long before; a share that joins after the hole
+    for b in ([(DAYS[0], 0)], [(DAYS[0], 1), (DAYS[3], 0)], [(DAYS[0], 0), (DAYS[45], 1)]):
+        assert run(world(*b), **over).exits == []
 
 
-def test_a_cut_run_does_not_mistake_the_future_for_a_hole():
+def test_a_cut_run_does_not_ask():
     """The look-ahead reruns stop inside B's hole, where its later exit row is not yet explained by its later
     prices: they book what the run booked, and never refuse."""
     from quant_lab.backtest.lookahead import lookahead_test
 
     w = market(gone={"B": lambda i: 20 < i <= 41 or i > 50})
-    s, cat = sheet(w, schedule={"daily": True}), catalog(w, [row(day=DAYS[50], ret=0.02)])
+    s, cat = sheet(w, exits=DISCLOSE, schedule={"daily": True}), catalog(w, [row(day=DAYS[50], ret=0.02)])
     res = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False, lookahead=False))
     rep = lookahead_test(s, cat, res, k=2, extra=(21, 25, 27, 30, 40, 43, 52, 57))
     assert rep.status == "passed", rep.box_text()
@@ -486,7 +557,8 @@ def test_explain_says_what_is_booked():
     w = market()
     on = explain_sheet(sheet(w, exits={"match_sessions": 2, "takeover_return": {"long": -0.01}})).text
     assert "why each share left" in on and "within 2 sessions" in on and "does not serve the table" in on
-    assert "-0.01 on a long and 0 on a short" in on
+    assert "-0.01 on a long and 0 on a short" in on and "had not left refuse the run" in on
+    assert "are named" in explain_sheet(sheet(w, exits=DISCLOSE)).text
     assert "why each share left" not in explain_sheet(sheet(w, table=False)).text
 
 
