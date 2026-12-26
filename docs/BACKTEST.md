@@ -563,7 +563,8 @@ The table changes the return of an exit, never its day, for a held share as for 
   counts as missing until it came. A stop counts for a share that was a member at one of the `MEMBER_DECISIONS`
   decisions before its last price, or at one before the exit's close. For true suspensions,
   `unexplained_stops: disclose` books `delisting_return`, and its reversal when the prices come back in time, and
-  names the shares (`false_exit`). A run cut short, as the look-ahead reruns are, does not ask. Two cases stay: an
+  names the shares (`false_exit`). The check does not know the book: it can refuse a stop at which the share was not
+  held. A run cut short, as the look-ahead reruns are, does not ask. Two cases stay: an
   outage of the whole file is refused without a table too (`[prices_stop]`), and a share that stops alone and that
   nothing shows later cannot be told from an exit: it is booked at `delisting_return` and counted in `no_row`.
 - **A move is not an exit.** While prices go on under the id nothing is booked. When they stop, the data lost the
@@ -584,8 +585,8 @@ The table changes the return of an exit, never its day, for a held share as for 
 - **The journal** lists the exits of each interval (`exits`: entity, last price's session, return, case), and the
   check with data re-derives each through its own reading of the table.
 
-A known limit without a table (or with `unexplained_stops: disclose`): a last price published after its exit was
-booked undoes the exit, and the share, no longer held, is not closed a second time.
+A known limit, with or without a table: a last price published after its exit was booked undoes the exit, and the
+share, no longer held, is not closed a second time. With a table the run is refused, unless a row matches the stop too.
 
 A sheet without `exits` keeps its hashes, its numbers and its journal.
 

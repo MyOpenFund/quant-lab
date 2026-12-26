@@ -501,6 +501,33 @@ def test_a_members_universe_asks_about_who_could_be_held():
         assert run(world(*b), **over).exits == []
 
 
+def test_prices_after_the_period_show_the_share_too():
+    w = market(gone={"B": lambda i: 20 < i <= 41})
+    w.end = DAYS[30]
+    with pytest.raises(QuantLabError, match=HOLE) as e:
+        run(w)
+    assert f"prices again from {DAYS[42]}" in e.value.message
+
+
+def test_a_run_stopped_by_hand_does_not_ask():
+    w = market(gone={"B": lambda i: 20 < i <= 41})
+    res = run(w, options=RunOptions(ledger=False, statistic=False, stop_after=10))
+    assert [x.reversed for x in res.exits] == [True]
+
+
+def test_validate_asks_only_of_prices_it_could_read(tmp_path):
+    import json
+
+    from quant_lab.backtest.validate import validate_sheet
+
+    path = write_sheet(market(), [row(day=DAYS[41])], tmp_path)
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d["instruments"]["stock"]["close"] = "absent"
+    path.write_text(json.dumps(d), encoding="utf-8")
+    v = validate_sheet(path, ledger=False)
+    assert v.errors and not [p for p in v.errors if "exits" in p.path]
+
+
 def test_a_cut_run_does_not_ask():
     """The look-ahead reruns stop inside B's hole, where its later exit row is not yet explained by its later
     prices: they book what the run booked, and never refuse."""
