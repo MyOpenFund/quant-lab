@@ -64,6 +64,7 @@ import pandas as pd
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from quant_lab.errors import QuantLabError
+from quant_lab.stats._common import json_safe
 from quant_lab.stats.multiple import effective_n
 from quant_lab.stats.sharpe import sharpe_moments
 
@@ -78,6 +79,7 @@ __all__ = [
     "MERGE_MIN_DISTINCT",
     "MERGE_QUANTITIES",
     "NO_HYPOTHESIS_QUANTITY",
+    "NULL_DRAWS_SCHEMA",
     "SINCE_LEGS",
     "SINCE_STATUSES",
     "LedgerCheck",
@@ -97,18 +99,22 @@ __all__ = [
     "ledger_prefix",
     "ledger_route",
     "ledger_statistic",
+    "null_draws_file",
+    "read_null_draws",
     "rename_hash",
     "replay_hash",
     "resolve_ledger",
     "rho_bar_matrix",
     "search_counts",
     "seed_twin_in_other_family",
+    "seed_twin_runs",
     "seedless_hash",
     "since_run",
     "statistic_key",
     "useful_gain_changed",
     "variant_in_other_family",
     "variant_key",
+    "write_null_draws",
 ]
 
 LEDGER_SCHEMA = "quant-lab/ledger/v1"
@@ -117,6 +123,8 @@ ENTRIES_FILE = "entries.jsonl"
 PARTIAL_PREFIX = "entries.partial-"
 LOCK_FILE = "ledger.lock"
 SERIES_DIR = "series"
+NULLS_DIR = "nulls"
+NULL_DRAWS_SCHEMA = "quant-lab/ledger-null-draws/v1"
 
 LOCK_TIMEOUT_S = 30.0
 """How long a write waits for the lock before ``[ledger_locked]`` [OURS]."""
@@ -555,6 +563,97 @@ def _fsync_dir(d: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+# --- the null draws of a run (pooled over seed twins) ---------------------------------------------------------
+
+
+def null_draws_file(run_id: str) -> str:
+    """Where a recorded run keeps its null draws in the ledger: ``nulls/<run_id>.json``."""
+    return f"{NULLS_DIR}/{run_id}.json"
+
+
+def write_null_draws(path: str | Path | None, run_id: str, legs: Mapping[str, Mapping[str, Any]]) -> None:
+    """Write the null draws of the recorded run ``run_id`` (``legs``: kind -> ``{tail, observed, observed_net,
+    compared, net}``, the draws' statistics as the p reads them, NaN as null) to ``null_draws_file`` in the ledger,
+    atomically, so a later seed twin pools them (``read_null_draws``). Not chained: a missing file makes a twin's
+    pooled p unavailable, but an edited one can change it (the ledger's tamper evidence covers the entries and the
+    series files, not these)."""
+    root = resolve_ledger(path)
+    target = root / null_draws_file(run_id)
+    body = {"schema": NULL_DRAWS_SCHEMA, "run_id": run_id, "legs": json_safe(dict(legs))}
+    with _ledger_io():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")  # one per writer
+        tmp.write_text(_dumps(body), encoding="utf-8")
+        os.replace(tmp, target)
+
+
+def seed_twin_runs(
+    entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None = None
+) -> list[tuple[str, bool, str]]:
+    """The seed twins of the run ``current_run_id`` on its ledger prefix, whatever their family, sheet id or kind of
+    run (a dry run's real run included), in ledger order: ``(run_id, series_ok, seed_key)`` for each earlier
+    completed, uncut run whose start records the run's settings without the seed (``_setting_of``) and whose
+    comparable series file (``statistic_key``) is the run's, and whose seed is not the run's own. ``seed_key`` names
+    its seed from the chained start entry (``inference_hash``: under the same settings, two starts differ in it by
+    their seed only; ``rename_hash``, then the run id, for an entry without it), so twins of one seed are one group.
+    ``series_ok`` is false for a start that records the run's ``seedless_hash`` but whose series file is missing or
+    does not match its sha256, or for every such start when the run's own series cannot be read: it cannot be told
+    apart from a twin, so its draws count as missing."""
+    root = resolve_ledger(path)
+    prefix = ledger_prefix(entries, current_run_id)
+    starts = {e.run_id: e for e in prefix if e.kind == "start"}
+    cur_s = starts.get(current_run_id)
+    cur_c = next((e for e in prefix if e.kind == "complete" and e.run_id == current_run_id), None)
+    if cur_s is None or cur_c is None:
+        return []
+
+    def key_of(c: LedgerEntry) -> str | None:
+        f = root / c.series_file
+        if not f.is_file():
+            return None
+        raw = f.read_bytes()
+        if _sha(raw) != c.series_sha256:
+            return None
+        df = pd.read_parquet(io.BytesIO(raw), columns=["date", "statistic"])
+        return statistic_key(df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float))
+
+    def seed_key(e: LedgerEntry) -> str:
+        return e.inference_hash or e.rename_hash or e.run_id
+
+    own = key_of(cur_c)
+    mine = seed_key(cur_s)
+    want = (cur_c.quantity, _benchmark(cur_s), cur_s.currency, cur_c.frequency)
+    out: list[tuple[str, bool, str]] = []
+    for c in prefix:
+        s = starts.get(c.run_id)
+        if c.kind != "complete" or c.run_id == current_run_id or s is None or s.cut or seed_key(s) == mine:
+            continue
+        if (c.quantity, _benchmark(s), s.currency, c.frequency) != want or _setting_of(s) != _setting_of(
+            cur_s
+        ):
+            continue
+        k = None if own is None else key_of(c)
+        if own is not None and k == own:
+            out.append((c.run_id, True, seed_key(s)))
+        elif k is None and s.seedless_hash is not None and s.seedless_hash == cur_s.seedless_hash:
+            out.append((c.run_id, False, seed_key(s)))
+    return out
+
+
+def read_null_draws(path: str | Path | None, run_id: str) -> dict[str, Any] | None:
+    """The legs ``write_null_draws`` stored for ``run_id``, or None when the file is missing, unreadable or not of
+    ``NULL_DRAWS_SCHEMA`` for that run."""
+    f = resolve_ledger(path) / null_draws_file(run_id)
+    try:
+        body = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get("schema") != NULL_DRAWS_SCHEMA or body.get("run_id") != run_id:
+        return None
+    legs = body.get("legs")
+    return legs if isinstance(legs, dict) else None
 
 
 # --- reading ------------------------------------------------------------------------------------------------

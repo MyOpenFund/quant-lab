@@ -510,7 +510,10 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   when every trial is measured]. Identical series are one column of ρ̄; each other setting an identical series was
   put to (a direction, a threshold, an evaluation field: any variant field but the seed) adds one trial
   (`test_variants` [OURS]), and another seed alone adds none (disclosed `seed_variants`), so N_eff never exceeds
-  N. A pair's correlation is that of the two sample means: the correlation on the common dates times the overlap
+  N. A seed draws the relabelling null again, so the null draws of seed twins are pooled into one p (the null leg's
+  p over every twin's draws, [BACKTEST.md](BACKTEST.md#the-search-ledger)): without it, on pure noise near the
+  level, re-rolling the seed passes the shuffle test by its Monte-Carlo error alone (2 seeds of 8 at 200 draws in
+  the daily review of 2026-12-24). A pair's correlation is that of the two sample means: the correlation on the common dates times the overlap
   share n_common / √(n_i·n_j) [OURS: windows of one series on shifted periods correlate at 1 on their common
   dates; without it eight 750-session windows shifted by 250 count as one trial]. `n_eff_unreliable` compares the comparable trials with the run's observation
   count. V is the ddof = 1 variance of the comparable trials' non-annualised statistic Sharpes, one per trial (a

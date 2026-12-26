@@ -1969,7 +1969,28 @@ baselines, the benchmark run), since they read no new real result. The tests poi
 fresh directory per test (`tests/conftest.py`; module- and session-scoped fixtures use one per session), so no
 test writes to the home directory and no test's runs change another's counts.
 
-**What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet` and `ledger.lock`.
+**What.** The directory holds `entries.jsonl`, `series/<run_id>.parquet`, `nulls/<run_id>.json` and `ledger.lock`.
+
+**Seed twins share one shuffle test** (rule 9 of the daily review of 2026-12-24). A recorded run writes the draws
+of its seeded null legs (relabelling, random text; `evaluate.POOLED_NULL_KINDS`) to `nulls/<run_id>.json`
+(`search.write_null_draws`, schema `quant-lab/ledger-null-draws/v1`: per leg the seed, the draw count, the tail,
+what it compares on, the observed values and each draw's compared and net statistic, with whether it went bankrupt
+without a t). Its seed twins are found on its whole prefix, whatever their family or sheet id
+(`search.seed_twin_runs`): earlier completed, uncut runs whose start records its settings without the seed and
+whose series file is its own. The run takes its leg's p over its own draws and theirs, one run per seed (the same
+seed draws the same draws): one Phipson–Smyth p, its own observed value against every draw (`details.pooled`:
+`seed_twins`, `draws`, `own_draws`, `missing`, `p_own`, `p_net_own`; disclosure `null_pooled_over_seed_twins`;
+the leg's `draws` and `n_used` count every pooled draw), so another seed is a larger shuffle test, never a second
+chance at it. A twin whose draws are not stored or not usable (recorded before them, a file removed or damaged),
+or whose series file is missing while its start records the run's `seedless_hash`, makes the pooled p
+unavailable: the degraded reason `seed_twin_draws_missing`, a shuffle-test reason that blocks only `significant`.
+The evaluation reads the twins' files when it runs: a lazily evaluated run read before its earlier twins were
+evaluated gets the reason too (evaluate the earlier seeds first). The time shift enumerates offsets no seed moves:
+it is not pooled. Twins of one seed (equal `inference_hash`: same settings, same seed) are one group, pooled
+once from its first run with usable draws; the run's own seed is left out; a dry run is a twin like a run;
+a twin drawn at another `evaluation.nulls.draws` is pooled with its own count. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
+change it (the ledger's tamper evidence covers its entries and series files, not these) [OURS: open].
+
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
   variant hash, the declared `family` (`None` when undeclared), the
   hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
@@ -2119,7 +2140,8 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
   direction, a threshold, an evaluation setting; entries written before it, by direction and threshold, so the
   same sheet recorded by an earlier version counts once more): each is a trial [OURS: a setting picked after the
   data is a search], disclosed `test_variants`. Variants storing an identical series with the same settings under
-  another seed or another sheet id are no trial, disclosed `seed_variants`. N_eff never exceeds N.
+  another seed or another sheet id are no trial, disclosed `seed_variants`; a seed draws the relabelling and the
+  random text again, so the null draws of seed twins are pooled (below). N_eff never exceeds N.
   The linear formula over-corrects clustered families: two clusters of 25 near-identical variants give ρ̄ 0.49 and
   N_eff 26 where 2 trials are true, so the false-alarm rate falls to about 0.4 % (inherited from eq. (9)).
   `family_small_ledger_large` reads every comparable series file of the ledger again (the family's are read for
@@ -2658,6 +2680,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | baseline metrics | `performance_metrics` with the journal's turnover and the cash legs, without building the journal | `evaluate.run_baseline` | as the result |
 | search correction | `sidak` with N_eff on the registered p for every hypothesis (the family's full n for a long-biased book's plain leg [OURS]); the DSR beside it for `excess_return` and `alpha`, `greater`, threshold 0, an indication; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; the Šidák route's size measured in `tests/calibration/test_sidak_route.py` |
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
+| seed twins | the null draws of seed twins (same series and settings, another seed; any family, a dry run included) are pooled into one Phipson–Smyth p, one run per seed; the relabelling and the random text only; a twin without usable draws is `seed_twin_draws_missing`, which blocks only `significant` | `evaluate.POOLED_NULL_KINDS`, `evaluate.SEED_TWIN_DRAWS_MISSING_REASON`, `search.seed_twin_runs` | rule 9 of the daily review of 2026-12-24 (Marc); the missing-draws rule [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
 | years needed | `years × (detectable / gain beyond the threshold)²` with the gain `max(observed, useful gain)` (two-sided: the larger of the distance from the threshold and the useful gain beyond it), proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |
