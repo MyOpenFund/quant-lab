@@ -186,16 +186,23 @@ class MarketReader:
         return np.where(ok, g, 1.0), has
 
     def total_return(self, entities, n_sessions: int) -> pd.DataFrame:
+        return self._total_return(entities, n_sessions)[0]
+
+    def _total_return(self, entities, n_sessions: int) -> tuple[pd.DataFrame, np.ndarray]:
+        """``total_return`` and, cell by cell, whether the session holds a print of the entity (a session without
+        one carries the level)."""
         entities = list(entities)
         n = max(int(n_sessions), 1)
         read = self._sessions(n + 1 + BASE_MARGIN_SESSIONS)
         cols = pd.Index(entities, name="entity")
         if not read:
-            return pd.DataFrame(np.empty((0, len(entities))), index=pd.Index([], dtype=object, name="valid_date"),
-                                columns=cols)  # fmt: skip
+            empty = pd.DataFrame(np.empty((0, len(entities))), index=pd.Index([], dtype=object, name="valid_date"),
+                                 columns=cols)  # fmt: skip
+            return empty, np.zeros((0, len(entities)), dtype=bool)
         idx = pd.Index(read, dtype=object, name="valid_date")
         uniq = list(dict.fromkeys(entities))
         values = np.full((len(read), len(uniq)), np.nan)
+        printed = np.zeros((len(read), len(uniq)), dtype=bool)
         pos = {e: j for j, e in enumerate(uniq)}
         by_class: dict[str, list[str]] = {}
         for e in uniq:
@@ -220,13 +227,14 @@ class MarketReader:
                     tr[:r, j] = np.nan
                     tr[r:, j] = tr[r:, j] / tr[r, j]
             values[:, [pos[e] for e in ents]] = tr
+            printed[:, [pos[e] for e in ents]] = has
         out = values[-n:]
         b = len(read) - n - 1
         if b >= 0:
             base = values[b]
             out = out / np.where(np.isfinite(base), base, 1.0)
-        out = out[:, [pos[e] for e in entities]]
-        return pd.DataFrame(out, index=idx[-len(out) :], columns=cols)
+        order = [pos[e] for e in entities]
+        return pd.DataFrame(out[:, order], index=idx[-len(out) :], columns=cols), printed[-n:][:, order]
 
     def _fresh(self, spec, ents: list[str], idx: pd.Index, reuse: int) -> np.ndarray | None:
         """``idx`` x ents: the prints that restart a name (``_restarts``), decided on a grid that reaches ``reuse``
@@ -283,5 +291,12 @@ class MarketReader:
         return bool(p.size) and bool(p.notna().to_numpy().any())
 
     def returns(self, entities, n_sessions: int) -> pd.DataFrame:
-        tr = self.total_return(entities, n_sessions + 1)
-        return (tr / tr.shift(1) - 1.0).iloc[1:]
+        return self.counted_returns(entities, n_sessions)[0]
+
+    def counted_returns(self, entities, n_sessions: int) -> tuple[pd.DataFrame, dict[str, int]]:
+        """``returns`` and each entity's number of returns in them: the sessions with a print and an earlier one in
+        the window. A session without a print shows a return of 0 (the level is carried) and is not counted."""
+        tr, printed = self._total_return(entities, n_sessions + 1)
+        rets = (tr / tr.shift(1) - 1.0).iloc[1:]
+        n = (printed[1:] & rets.notna().to_numpy()).sum(axis=0)
+        return rets, dict(zip(rets.columns, n.tolist(), strict=True))

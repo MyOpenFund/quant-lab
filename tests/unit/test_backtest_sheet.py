@@ -1072,10 +1072,32 @@ def test_sheet_hash_changes_once():
         assert earlier_sheet_hash(parse_sheet(d), revision=1) is None
 
 
+@pytest.mark.parametrize(
+    "block, field, value", [("cash", "max_age_days", 220), ("portfolio", "vol_min_returns", 20)]
+)
+def test_the_rate_age_and_the_minimum_returns_entered_the_hash(block, field, value):
+    """Revision 3 (before both fields) is recognised for a sheet that writes neither; both move the variant hash
+    only away from their defaults."""
+    from explain_sheets import example_sheet, price_dict
+    from quant_lab.backtest.sheet import earlier_sheet_hash
+
+    s = example_sheet("price")
+    assert earlier_sheet_hash(s, revision=3) not in (None, sheet_hash(s), earlier_sheet_hash(s, revision=2))
+    d = price_dict()
+    (d["cash"]["rate"] if block == "cash" else d["portfolio"])[field] = value
+    for r in (1, 2, 3):
+        assert earlier_sheet_hash(parse_sheet(d), revision=r) is None  # written, even at its default
+    assert (variant_hash(parse_sheet(d)) == variant_hash(s)) is (
+        block == "cash"
+    )  # 20 is written, not the default
+    (d["cash"]["rate"] if block == "cash" else d["portfolio"])[field] = value + 1
+    assert variant_hash(parse_sheet(d)) != variant_hash(s)
+
+
 def test_earlier_sheet_hash_refuses_another_revision():
     from quant_lab.backtest.sheet import earlier_sheet_hash
 
-    for r in (0, 3):
+    for r in (0, 4):
         with pytest.raises(QuantLabError, match=r"^\[bad_option\]"):
             earlier_sheet_hash(parse_sheet(sheet_dict()), revision=r)
 

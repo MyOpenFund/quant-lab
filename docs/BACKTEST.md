@@ -18,11 +18,11 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `period` | `start`, `end` (dates, the decisions' range), `as_of` (aware UTC: the root view's instant; booking runs to it) |
 | `sources` | the core's source specs (`kind`, `name`, `config`); relative paths resolve from the sheet's folder, `${ENV}` in `config` only |
 | `instruments.<class>` | `kind`: `price` (`close`, `dividends`, `splits`, `dividend_basis` `post_split`), `index` (`level`) or `return` (`returns`); `source`, `currency` (one currency per sheet), `cost_bp` (none), `entities`, `rebase_min_sessions` (20), `rebase_tolerance` (1e-6), `non_session_rows` (`refuse`, or `drop`; closes, levels and returns only), `resume_beyond_bound` (`new_instrument`, or `reverse`), `prices_stop_share` (none: the universe's; a share; `off`) |
-| `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
+| `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`, `max_age_days` 220; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
 | `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`), `implausible_growth` 5.0, `names_stopped_together` 3, `sparse_share` 0.9) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
 | `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
-| `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63), `max_weight`, `gross` (1.0), `net`, `long_only` |
+| `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63 and `vol_min_returns`: 20, or half of `vol_lookback` when that is less; at most `vol_lookback`, else `[vol_min_returns_above_lookback]`), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `close`, or a local `"HH:MM"`; `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`), `unfilled` (`carry_closed`, or `cancel`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
 | `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2, at most 1), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1), `useful_gain` (0.01: the smallest gain worth having, a return a year above the reference; at least 0; for a return quantity, a value moved from 0.01 below `abs(hypothesis.threshold)` × 252 is refused, `[useful_gain_below_threshold]`; not used by `signal_link`) |
@@ -87,7 +87,9 @@ the output is deterministic.
   of the raw mapping are still checked. `parse_sheet` raises the same list in one `SheetError`; an unset
   `${ENV}` is `missing_env` at `sources.<name>.config` (`parse_sheet` still raises `[missing_env]`).
 - The model that cannot be built: `unknown_model`, `model_version_mismatch`, `bad_model_params` (unknown
-  parameters included), at `signal.model.name`, `.version` or `.params`.
+  parameters included), at `signal.model.name`, `.version` or `.params`; and a model that declares
+  `needs_labels` (`labels_unavailable`, at `signal.model.name`): this version builds no labels, so `fit` would
+  train on an empty set. The run refuses it too, before the search ledger records a trial.
 - A `text_source` or `measure_params.vector_source` the model reads but the sheet does not declare
   (`unknown_source`).
 - What the run builds before its first decision, refused as the run would refuse it (`validate.BUILD_PATHS`): an
@@ -161,7 +163,8 @@ the rate known at that close (the engine's reader, so a rate published late coun
 without `cash.rate.entity` the first entity visible then) earns over the calendar days since the previous close
 (none at the first close); the mean is over the days accrued at a known rate ("cash earns 1.50 % a year on
 average over the period (2010-01-01 to 2019-12-31)"), and the days accrued with no known rate are counted apart
-(cash earns nothing on them). Without a declared rate it says "no cash rate declared: cash earns nothing";
+(cash earns nothing on them), with the date of the last value when it had grown older than
+`cash.rate.max_age_days`. Without a declared rate it says "no cash rate declared: cash earns nothing";
 without the data, "not read"; with a `cash.rate` error, "not read (cash.rate has errors)". The warnings read
 every entity of the series when the sheet names none. `explain` states the same sentence when given the data
 (`explain_sheet(sheet, catalog=...)`, `backtest explain --with-data`; data that cannot be read is said, with its
@@ -634,7 +637,9 @@ only for a sheet at the defaults of every field added since), and the check with
 (`[earlier_version]`: its re-derivation follows this version's rules; check it with the version that wrote it).
 A run written before `evaluation.useful_gain` (sheet-hash revision 2) is recognised the same way
 (`earlier_sheet_hash(sheet, revision=2)`: the sheet without `useful_gain`, which it must leave out), the
-`sheet_bound` detail naming the revision; its check with data runs, since the field changes no booking.
+`sheet_bound` detail naming the revision; its check with data runs, since the field changes no booking. So is a
+run written before `cash.rate.max_age_days` and `portfolio.vol_min_returns` (revision 3): the check with data
+re-derives neither cash interest nor target weights.
 
 `positions_recompute` (without data) also ties each position to its own line: a held position takes every
 growth the line books for its entity, in order, and a flat one takes none; a trade step comes right after the
@@ -709,6 +714,19 @@ else `[bad_run_dir]`.
   decision; a breach is `[ledger_identity]`, a ledger bug.
 - A sheet without a cash rate discloses `no_cash_rate` (cash earns nothing, negative cash pays the spread
   only); a declared rate with no value known on a day discloses `cash_rate_missing` with the day count.
+- A cash rate is carried from its last value (by `valid_date`) for at most `cash.rate.max_age_days` calendar days
+  (220). Past that the day counts as one without a known rate: cash earns nothing, negative cash pays the spread
+  only, and `cash_rate_missing` adds the date of the last value and the first close that did not use it. The
+  default lets a quarterly series through when its values are dated the first day of their quarter: each is
+  replaced two quarters later (184 days at most), plus about five weeks to publish. An annual series needs a higher
+  value; for a daily series, whose stop would go unsaid for up to 220 days, set a few days or weeks.
+- `inverse_vol` weighs a name only on at least `portfolio.vol_min_returns` returns inside `vol_lookback` (20, or
+  half of the lookback, rounded up, when that is less). A return counts when its session holds a print of the name and
+  the window holds an earlier one; a session without a print carries the level and is not counted. A name below
+  the minimum gets no position, as one whose volatility cannot be computed; its share goes to the leg's other
+  names, or to cash when none is left (or `max_weight` binds): a long-short book with one leg emptied so is no longer at
+  its declared net. The run discloses `vol_short_history`: the count
+  of name-decisions left out, and the names.
 - `RunOptions.out_dir` writes the run directory (see [the result and the run directory](#the-result-and-the-run-directory)).
 
 ## `measure_score` and the measure cache
@@ -2366,13 +2384,15 @@ A client that drives the commands for a user (a brainstorm, then a run) reads th
    - `[dated_after_known]`, `[not_a_session]`, `[action_session_collision]`, `[dividend_crosses_split]`
      (`instruments`): fix the rows as the message says (stamp `known_at`, drop or redate non-session values,
      merge or correct actions); `[source_changed]`: a file changed after the catalog read it, rebuild the catalog;
-   - `[bad_model_params]`, `[model_not_installed]`: fix the params, install the model.
+   - `[bad_model_params]`, `[model_not_installed]`: fix the params, install the model; `[labels_unavailable]`: the
+     model needs labels, which no run gives: use another.
 6. Show the run's new disclosures with their counts: on fills `orders_carried`, `cancelled_after_session_closed`,
    `orders_replaced_before_session`, `filled_after_first_session`, `fills_repriced`, `repricing_large`,
    `late_dividend_through_bad_print`; on the data `actions_moved_to_session`, `non_session_rows_dropped`,
    `value_rows_known_before_close`, `names_stopped_together`, `sparse_names`, `constant_prints_at_end`; on
    delistings `delisting_reversed`, `prices_resumed_as_new` (the amount not booked back for a held name),
-   `late_after_reuse`, `implausible_growth`. `validate` also warns `fills_wait_for_publication` and
+   `late_after_reuse`, `implausible_growth`; on cash and weights `cash_rate_missing` (with the date the series
+   stopped), `vol_short_history`. `validate` also warns `fills_wait_for_publication` and
    `decisions_without_own_close` (closes known after the decision taken at them).
 7. `backtest show RUN_DIR [--ledger PATH|off]` to read a result later, never `result.json` alone: show
    `conclusion_now` (the conclusion on today's count of tries) beside `conclusion` (the run's) when they differ; its
@@ -2479,7 +2499,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | useful gain | 0.01, a return a year above the reference; out of the variant hash, in the sheet hash | `EvaluationSpec.useful_gain`, `sheet.USEFUL_GAIN_DEFAULT` | [OURS] |
 | effective useful gain | `max(evaluation.useful_gain, threshold × 252)` when the threshold lies on the hypothesis' side of zero, for a return quantity, in the conclusion and `explain` | `sheet.effective_useful_gain` | [OURS] |
 | useful gain below the threshold | refused only when moved from its default (a sheet at 0.01 loads whatever its threshold, as a run directory's `sheet.yaml`, which writes every default, must) | `sheet._evaluation_checks` | [OURS] |
-| earlier sheet hashes | revision 1 (7beb545) and revision 2 (8063f1a, before `useful_gain`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
+| cash rate age | a rate dated more than 220 calendar days before a close is not used there | `RateSpec.max_age_days`, `sheet.RATE_MAX_AGE_DAYS` | [OURS]: two quarters plus about five weeks |
+| volatility minimum | an `inverse_vol` weight needs 20 returns, or half of `vol_lookback` when that is less (at least 2) | `PortfolioSpec.vol_min_returns`, `sheet.VOL_MIN_RETURNS` | [OURS]: a standard error of the volatility of about 16 % at 20 returns |
+| earlier sheet hashes | revision 1 (7beb545), revision 2 (8063f1a, before `useful_gain`) and revision 3 (0b08185, before `max_age_days` and `vol_min_returns`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
 | price inputs | raw close plus corporate actions; re-based levels refused | `instruments.InstrumentBook.check_inputs` | market-data contracts + [OURS] |
 | re-base detection | at least 20 past sessions rewritten by a common factor at one `known_at`, tolerance 1e-6 | `rebase_min_sessions`, `rebase_tolerance` | [OURS] |

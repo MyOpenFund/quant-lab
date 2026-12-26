@@ -41,6 +41,7 @@ __all__ = [
     "model",
     "model_code_version",
     "params_dump",
+    "refuse_labels",
     "validate_prediction",
 ]
 
@@ -240,6 +241,16 @@ def build_model(name: str, version: str, params: Mapping[str, Any] | None = None
             f"model {name!r} has versions {sorted(versions)!r}, not {str(version)!r}",
         )
     return cls(_validated_params(name, cls, params))
+
+
+def refuse_labels(info: ModelInfo) -> None:
+    """A model that declares ``needs_labels`` is refused (``[labels_unavailable]``): this version builds no
+    labels, and ``fit`` would train on an empty set."""
+    if getattr(info, "needs_labels", False):
+        raise QuantLabError(
+            "labels_unavailable", f"model {info.name!r} version {info.version!r} needs labels (needs_labels) and "
+            "this version of quant-lab builds none: it would be trained on an empty set",
+        )  # fmt: skip
 
 
 def model_code_version(m) -> dict:
