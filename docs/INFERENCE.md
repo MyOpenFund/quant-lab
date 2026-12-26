@@ -478,11 +478,15 @@ A backtest is rarely the first variant tried. The library corrects the best of N
   |---|---|---|---|---|
   | 5 series, AR(1) 0.3, innovations correlated at 0.5, T 1,250 | 6.1 % | 7.2 % | 14.7 % | 4.3 % |
   | 20 such series | 5.7 % | 6.8 % | 33.3 % | 3.9 % |
+  | a few close variants: 5 such series, innovations correlated at 0.9 | 7.3 % | 8.5 % | 10.4 % | 2.2 % |
   | a period picked after the data: 8 windows of 750 sessions of one driftless series, shifted by 250 | 3.7 % | 4.6 % | 23.5 % | 3.4 % |
   | staggered near-twins: 10 models, each with a near-twin, on 260-session windows staggered by 10 | 2.4 % | 3.2 % | 40.8 % | 2.1 % |
   | one short skewed series: 60 monthly values, left-skewed (the PSR: 5.1 %) | 6.7 % | 7.2 % | — | — |
 
-  The t is oversized on short skewed samples, so a Šidák pass the DSR does not share is disclosed
+  A few close variants of one sheet are the route's worst measured case: the linear N_eff (about 1.4 here) is
+  below the 5 tries and the EWC t adds its own oversize, so the rate is 7.3 % and its Wilson upper bound passes the
+  8 % bound; that row has its own regression bound, 10 % (`CLOSE_BOUND`), and the oversize is open [OURS: measured,
+  daily review of 2026-12-24, m5 of #15]. The t is oversized on short skewed samples, so a Šidák pass the DSR does not share is disclosed
   (`sidak_passes_dsr_does_not`). The linear N_eff over-corrects clustered families: two clusters of 25
   near-identical variants give ρ̄ 0.49 and N_eff 26 where 2 trials are true, a false-alarm rate near 0.4 %.
 - **The conclusion, measured** (`tests/calibration/test_conclusion_size.py`, seed 20261224, 2,000 families a

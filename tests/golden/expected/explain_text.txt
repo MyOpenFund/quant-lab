@@ -62,7 +62,7 @@ Every performance metric is reported (default).
 Baselines beside the strategy: equal weight (the same universe, equally weighted).
 200 null draws.
 Null kind auto (default): the relabelling null when the median universe has at least 10 names, the time shift otherwise.
-A random draw hands the run's scores to other names at random, the same reassignment at every decision, and measures the result again. The real result is compared with the draws: a small p means few random reassignments did as well, so the result depends on which names got which scores, not only on the scores' spread or on the market.
+A random draw hands the run's scores to other names at random, the same reassignment at every decision, and measures the result again. The real result is compared with the draws: a small p means few random reassignments did as well, so the result depends on which names got which scores, not only on the scores' spread. It does not remove the market: scores that line up with the names' market exposure pass it on the market's return.
 Each null leg compares the signal itself (the registered statistic of the scores).
 Random text auto (default): if the model reads text, a random-text leg reruns it on random text, with 20 draws.
 Each draw replaces the text the model reads by random words of the same length and vocabulary, then measures the run again. The real result is compared with the draws: a small p means random text rarely did as well, so the result depends on what the text says, not on its volume or form.

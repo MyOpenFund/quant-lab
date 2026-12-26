@@ -180,7 +180,8 @@ NULL_PLAIN_TEXT = {
         "A random draw hands the run's scores to other names at random, the same reassignment at every decision, "
         "and measures the result again. The real result is compared with the draws: a small p means few random "
         "reassignments did as well, so the result depends on which names got which scores, not only on the "
-        "scores' spread or on the market."
+        "scores' spread. It does not remove the market: scores that line up with the names' market exposure pass "
+        "it on the market's return."
     ),
     "time_shift": (
         "Each draw shifts the scores in time against the returns, by one offset, and measures the shifted run. The "

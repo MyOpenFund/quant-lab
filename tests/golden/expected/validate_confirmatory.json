@@ -54,7 +54,7 @@
       "path": "hypothesis.benchmark",
       "code": "benchmark_explains_little",
       "message": "the declared net exposure 0 is within 0.2 of 0 (a market-neutral book): the benchmark likely explains little of its returns, so alpha says little more than the excess return; the run discloses the measured beta",
-      "fix": "test excess_return instead, or keep the benchmark knowingly"
+      "fix": "keep alpha if the scores may line up with the names' market exposure (alpha removes it, the excess return does not); else excess_return says as much"
     },
     {
       "path": "instruments",

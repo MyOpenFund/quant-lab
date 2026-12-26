@@ -1486,7 +1486,10 @@ The order is fixed:
    hypothesis' direction (`greater` without one or for `two_sided` [OURS]); the registered quantity's threshold and
    corrected p stay in `decision`. Without a benchmark the last two carry `reason: "no_benchmark"`. With one, a
    Dimson beta (`risk.beta_dimson`) below `evaluate.BENCHMARK_LOW_BETA` (0.2) in absolute value is disclosed
-   `benchmark_explains_little`: alpha and the active return then say little more than the excess return.
+   `benchmark_explains_little`: alpha and the active return then say little more than the excess return. A beta at
+   or above it while the plain leg judges an excess return against cash is disclosed `excess_return_carries_beta`:
+   the market's return is part of what is judged, and a book whose scores line up with beta passes both tests on
+   it (the relabelling keeps each name's exposure); the alpha comparison removes it.
 7. **Costs** (`evaluate.run_costs`, `Evaluation.costs`, from the booked costs: no rerun; the formulas in
    `quant_lab.backtest.costs`). On the rows the statistics read (up to the bankruptcy row under `stop`), per
    session `g` the gross excess return (`nulls.gross_returns` minus the cash return), `k` the booked trading costs
@@ -1771,19 +1774,25 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
   (`INITIAL_EQUITY_SOURCES` [OURS]); a non-finite return carries a curve flat (`CARRY_NONFINITE` [OURS], counted).
   The benchmark and the matched equal-weight book have no curve in the run directory: they appear in the side by
   side tables only.
-- **Sections**, in order: the header (sheet, run id, the `result.json` sha256, period); **the answer** (the
+- **Sections**, in order: the header (a status line under the title, from stored fields: "Status: cannot answer:
+  …" for a look-ahead test that failed, a journal that fails its check, a bankruptcy or the degraded reasons, else
+  "Status: exploratory, no verdict; …" with the look-ahead test and the journal check as stored; then sheet, run
+  id, the `result.json` sha256, period); **the answer** (the
   conclusion's gain line and conclusion sentence, then `why` and the `next` actions; for a result written before
   results carried a `conclusion`, the block computed from the stored fields by `conclusion_of`, as `backtest show`
   computes it but with the default useful gain (the report reads no `sheet.yaml`) and `computed_later`, and said so; a `conclusion` stored but not a block, or a result
-  the conclusion cannot read, joins `missing` as `conclusion`); the run's own plain box (`gain_text` and
-  `conclusion_text` first);
+  the conclusion cannot read, joins `missing` as `conclusion`; a corrected p restated by Šidák from an earlier
+  route is said, `numbers.corrected_p_restated_from`); the run's own plain box (`gain_text` and
+  `conclusion_text` first, then its other lines under "Older technical lines, kept for the audit");
   the decision in plain words (the rule verbatim; the corrected analytic p with its route: Šidák over N_eff (1 for a
   run in no ledger), over the family's variants for the net leg or a long-biased book's plain leg, with the whole
   ledger's count when the result has `search.ledger_wide`, the DSR beside it as an indication; 1 − DSR or PSR for
   a result written before the Šidák route; the null p,
   the largest of the legs; each null leg's p with what it is compared on and its net p; `attainable`; the
   degraded reasons and the decision's disclosures in words, an unknown code printed as itself; the verdict or its
-  absence; a reminder that the p values are as stored at the run); the curves with their finals and a table at
+  absence; a reminder that the p values are as stored at the run, with the command that reads them against the
+  ledger now, `quant-lab backtest show RUN_DIR`, and `--ledger PATH` when the run discloses `ledger_not_default`);
+  the curves with their finals and a table at
   each year's last session; the side by side tables (`comparisons`, then the metrics of the strategy and of each
   baseline); costs (`costs` and the cash legs); exposure and the net leg (one sentence from the stored fields:
   judges, cannot judge, does not judge); bankruptcy and ruin; disclosures and warnings verbatim; run facts (with the run's search-ledger identity,
@@ -1803,13 +1812,19 @@ an MCP tool, a language model reading the result) shows the same words. The bloc
 carry its two sentences.
 
 **Does it gain?** (`conclusion.gain`) A fact about the past, no test: `net_annual` (the arithmetic mean net return,
-a year), `compounded` (`metrics.cagr`), `gross_annual`, `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
+a year), `compounded` (`metrics.cagr`), `gross_annual` (on the basis of `net_annual`: the net return with the
+booked costs added back, `net_annual + costs.mean_cost × 252`; None without both), `gross_excess_annual` (the gross
+return over cash, `costs.mean_gross × 252`), `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
 `scaled_benchmark`, or `not_a_return` for a rank correlation) and `vs_reference_annual` (the judged estimate, a
 year). Sentences speak in two units only: performance as a compounded return a year (`compounded`, `metrics.cagr`, and
 `vs_reference_compounded`, `(1 + compounded) / (1 + reference_compounded) − 1`, when the reference's compounded
 return is known), and every tested figure as an annual Sharpe ratio (`numbers.observed_sharpe`, `bar_sharpe`,
 `bar_distance_sharpe`, `noise_sharpe`, `detectable_sharpe`, `sharpe_to_settle`: a mean a year over `se × √n × √252`,
-the noise the tests use). Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
+the noise the tests use). The sentences call it the **tested Sharpe ratio**: it is the judged series' (against its
+reference, the matched book when the net leg judges) with the long-run (EWC) standard error, so it differs from
+the plain Sharpe ratio of `metrics` (`sharpe_naive`) when returns follow each other or the reference is not cash;
+`why` says so. A net leg that could not judge (`net_leg_exposure_clamped`) names the registered reference, cash
+for an excess return. Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
 `gains` follows the compounded comparison when there is one, else the mean; when the two disagree (large swings),
 the gain line says so. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
 the precision shown) or `not_a_return`; a bankrupt book reads `no` whatever the hypothesis' direction. A
@@ -1820,6 +1835,10 @@ frame there [OURS].
 `cannot_answer` (`CONCLUSION_STATUSES`), labelled `exploratory` for every run of this version (`decision.verdict`
 stays null: it is the confirmatory verdict). Precedence, first match wins:
 
+0. a look-ahead test that failed (`lookahead_test.status` `failed`: `lookahead_failed`) or a journal that fails its
+   own check (`journal.check.ok` false: `journal_check_failed`): `cannot_answer`, ahead of every other answer
+   (`conclusion.INTEGRITY_REASONS`; rule 4 of the daily review of 2026-12-24); the gain line opens with why its
+   figures are not a gain, and `gain.gains` is null (`gain.read_ahead`, `gain.journal_broken`);
 1. no evaluation (a cut run: `evaluation_not_run`), no hypothesis (`no_hypothesis`), a degraded run (its
    `degraded_reasons`, except those of the shuffle test, `NULL_REASONS`, which block only step 6), no corrected p
    (`analytic_leg_unavailable`), a judged series that does not vary (`nothing_to_judge`): `cannot_answer`, each
@@ -1836,6 +1855,15 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 5. its p at or above 5 %: `cannot_conclude`, case `shuffle` (the gain clears the noise bar, shuffled books gain as
    much);
 6. a decision the evaluation found not attainable: `cannot_answer` (`not_attainable`); else `significant`.
+
+A claim of a gain (`significant`, and the `cannot_answer` sentence that says the main test passes) says what it
+owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "Its beta to the benchmark is x;
+after that market exposure the gain is not told apart from zero (alpha p y)", or that its alpha also clears zero
+(uncorrected); "Its market exposure was not measured: no benchmark is declared" without a benchmark
+(`numbers.beta`, `alpha_p`, `market_unmeasured`); nothing for an `alpha` hypothesis or a link. `significant` also
+offers "look at the benchmark comparison" in `next`. A result stored on another route than Šidák (the DSR's,
+before ruling 16 of 2026-12-23) and read later is restated by Šidák on its stored one-sided p and count, so its
+status, bar and bound read one route (`numbers.corrected_p_restated_from`: `{correction, stored_p}`).
 
 A sentence calls the result a gain, a loss, a shortfall for a `less` hypothesis, or a result when it rounds to zero
 (`gain.thing`), never a loss a gain; bars, bounds and thresholds are printed with their sign, in the frame of the gain
@@ -1936,9 +1964,11 @@ the tries moved, "At the run: cannot answer; today: not known (no ledger read)."
 on today's count X (on the count then Y; at the run: recorded Z by <route>)" ("Šidák p of the registered
 quantity ... (at the run: no corrected p recorded (no hypothesis))" without a hypothesis; "Šidák p X, unchanged
 since the run (...)" when nothing moved; "Šidák p on the whole ledger's count ..." when the variant is also in
-another family; "Šidák p not available (<status>)" without one), then "at the run:" and the result's confidence
-line. Notices: `runs_recorded_after`, `variant_in_other_family`, `starts_without_variant_hash`,
-`ledger_unreadable`, `then_differs_from_recorded` (the count or the p recomputed on the prefix with today's route is
+another family; "Šidák p not available (<status>)" without one), then "older technical line, kept for the
+audit:" and the result's confidence line. Notices: `runs_recorded_after`, `variant_in_other_family`, `starts_without_variant_hash`,
+`ledger_unreadable`, `ledger_entries_removed` (series files of the ledger that no entry accounts for: entries
+recorded after the run were removed, a cut tail the prefix hash cannot see; the status is then `ledger_changed`),
+`then_differs_from_recorded` (the count or the p recomputed on the prefix with today's route is
 not what the result recorded, as for a result of the DSR route) and `run_matched_by_content`: a result written
 before results carried `ledger` is matched to the earliest completed run whose start entry records its sheet hash
 and data fingerprint, whose completion records its registered estimate and count, and whose prefix reproduces the
@@ -2602,7 +2632,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | net-leg reference and threshold | `equal_weight` (`alpha` needs a benchmark: `[benchmark_missing]`; `cash`), a net exposure more than 0.2 from the reference | `evaluation.net_leg.against`, `evaluation.net_leg.exposure_threshold` | [OURS] |
 | reference exposure | 0 for `excess_return`, 1 for `active_return`; none for `alpha` and `signal_link` | `evaluate.REFERENCE_EXPOSURE` | spec |
 | comparisons | cash, matched equal-weight, benchmark, alpha; against 0, uncorrected, the hypothesis' direction (`greater` for `two_sided` or none) | `evaluate.COMPARISONS` | spec; the direction rule [OURS] |
-| low beta | `|beta_dimson| < 0.2` discloses `benchmark_explains_little` | `evaluate.BENCHMARK_LOW_BETA` | [OURS] |
+| low beta | `|beta_dimson| < 0.2` discloses `benchmark_explains_little`; at or above it, with the plain leg judging an excess return, `excess_return_carries_beta` | `evaluate.BENCHMARK_LOW_BETA` | [OURS] |
 | proposed null draws | 200, the confirmatory minimum | `validate.PROPOSED_NULL_DRAWS` | spec |
 | null run-time estimate | opt-in; one timed draw scaled to the proposed draws (or the time shift's offsets) over the workers; never in `result.json` | `evaluate(null_estimate=)`, `RunOptions.null_estimate`, `backtest run --null-estimate` | spec; opt-in [OURS] |
 | annualised minimum detectable effect | a return per session × 252, the Sharpe form × √252; none for a rank correlation or a slope | `evaluate._mde` | spec; none for non-returns [OURS] |

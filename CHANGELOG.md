@@ -5,6 +5,22 @@
 The backtest engine, its command line and a price example; its honesty layer (the registered quantity, the
 benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 
+- **Daily reviews of 2026-12-23 and 24, lot D.** A run whose look-ahead test failed or whose journal fails its own
+  check reads "cannot answer" ahead of every other answer, and its gain line says why the figures are not a gain
+  (`conclusion.INTEGRITY_REASONS`). The report opens with a status line from stored fields (a failed look-ahead
+  test, a broken journal, a bankruptcy, the degraded reasons; else exploratory, no verdict), names `quant-lab
+  backtest show RUN_DIR` (with `--ledger PATH` for a run recorded off the home ledger) and heads the older plain
+  lines as kept for the audit. The sentences name the tested Sharpe ratio, and `why` says what it is. A claim of a
+  gain says its beta to the benchmark and whether the alpha also passes, or that the market exposure was not
+  measured; `significant` offers the benchmark comparison; the plain leg of an excess return with a beta of at
+  least 0.2 discloses `excess_return_carries_beta`, and the relabelling's plain text no longer says it removes the
+  market. A result of the DSR route read later is restated by Šidák (`numbers.corrected_p_restated_from`).
+  `gain.gross_annual` is now on the basis of `net_annual` (the net return with the costs added back);
+  `gain.gross_excess_annual` keeps the gross return over cash. A net leg that could not judge names cash, not the
+  matched book; the no-hypothesis, even and cut-run gain lines give the compounded return. `backtest show` reads a
+  ledger whose later entries were cut as `ledger_changed` (notice `ledger_entries_removed`) and heads the result's
+  old confidence line as kept for the audit. A calibration cell for a few close variants (N 5, correlation 0.9).
+
 - **Backtest report** (`quant_lab.report.render_backtest_report`, `write_backtest_report`; `quant-lab backtest
   report RUN_DIR [--out DIR] [--format md|html|both]`): one completed run directory in Markdown and a
   self-contained HTML page: the net, gross (costs added back) and cash curves, the decision in plain words (the

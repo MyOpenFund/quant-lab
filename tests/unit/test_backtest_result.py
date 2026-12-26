@@ -953,7 +953,7 @@ def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants record
     assert "runs_recorded_after" in {n.code for n in r.notices}
     assert _sidak(r).startswith(f"Šidák p on today's count {s.corrected_p_now:.4g} (on the count then "
                               f"{s.corrected_p_then:.4g}; at the run: recorded {s.corrected_p_then:.4g} by Šidák); "
-                              "at the run: ")  # fmt: skip
+                              "older technical line, kept for the audit: ")  # fmt: skip
     assert s.corrected_p_recorded == s.corrected_p_then and s.correction_recorded == "sidak"
     assert "then_differs_from_recorded" not in {n.code for n in r.notices}
     assert r.plain.endswith(ledger_game.first.result.plain.confidence)
@@ -1423,3 +1423,26 @@ def test_conclusion_of_reads_a_result_or_its_body(tmp_path):
     )
     assert by_model == by_body and by_body["numbers"]["useful_gain_source"] == "default"
     assert by_body["computed_later"] is True
+
+
+def test_a_ledger_whose_later_entries_were_cut_is_not_unchanged(ledger_game):
+    """m2 of #15: a cut tail leaves the run's prefix whole; the series the removed entries completed are still on
+    disk, and say so."""
+    f = ledger_game.ledger / "entries.jsonl"
+    lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+    f.write_text("".join(lines[:-4]), encoding="utf-8")  # the last run and the noise before it
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    assert r.since.status == "ledger_changed"
+    n = next(n for n in r.notices if n.code == "ledger_entries_removed")
+    assert n.count == 2 and "series" in n.message
+    assert "unchanged since the run" not in r.plain
+
+
+def test_show_heads_the_old_line_as_kept_for_the_audit(ledger_game):
+    """m4 of #16: the run's confidence line, older than the answer, is named for what it is."""
+    r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
+    old = r.result.plain.confidence
+    assert (
+        f"; older technical line, kept for the audit: {old}" in r.plain
+        and f"; at the run: {old}" not in r.plain
+    )

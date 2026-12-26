@@ -398,7 +398,17 @@ COMPUTED_LATER_TEXT = (
 )
 STORED_CAVEAT = (
     "These p values are as stored at the run; runs recorded in the search ledger since may change the corrected "
-    "p (`quant-lab backtest show` reads it against the ledger now)."
+    "p (`quant-lab backtest show RUN_DIR`, RUN_DIR this run's directory, reads it against the ledger now)."
+)
+STORED_CAVEAT_LEDGER = (
+    "These p values are as stored at the run; runs recorded in the search ledger since may change the corrected "
+    "p (`quant-lab backtest show RUN_DIR --ledger PATH`, RUN_DIR this run's directory and PATH the ledger it was "
+    "recorded in, not the default one, reads it against the ledger now)."
+)
+OLD_LINES_TEXT = "Older technical lines, kept for the audit (the answer above replaces them):"
+RESTATED_TEXT = (
+    "The run stored its corrected p by an earlier route ({route}: {stored}); the answer restates it by Šidák on the "
+    "stored one-sided p and count ({p}), so its status, its bar and its bound read one route."
 )
 
 
@@ -470,7 +480,7 @@ class _Sections:
     # 1
     def header(self) -> None:
         r = self.r
-        self.add(Heading(1, f"Backtest report: {_sheet_title(r)}"))
+        self.add(Heading(1, f"Backtest report: {_sheet_title(r)}"), Para(self._status_line()))
         q = _get(r, "sheet.question")
         if isinstance(q, str):
             self.add(Para(f"Question: {q}"))
@@ -486,6 +496,42 @@ class _Sections:
                 ],
             )
         )  # fmt: skip
+
+    def _status_line(self) -> str:
+        """One line under the title from stored fields (finding 13 of 2026-12-23): a failed look-ahead test, a
+        journal that fails its check, a bankruptcy and the degraded reasons say "cannot answer" before any figure;
+        else the run is exploratory, with the look-ahead test and the journal check as stored."""
+        from quant_lab.backtest.conclusion import NULL_REASONS
+
+        r = self.r
+        look = _get(r, "lookahead_test.status")
+        ok = _get(r, "journal.check.ok")
+        dec = _get(r, "decision")
+        dec = dec if isinstance(dec, Mapping) else {}
+        core, shuffle = [], []
+        if look == "failed":
+            core.append("the look-ahead test failed: the model read data from after its decisions")
+        if ok is False:
+            core.append("the journal fails its own check")
+        bk = dec.get("bankrupt")
+        if isinstance(bk, Mapping):
+            core.append(f"the book went bankrupt on {_s(bk.get('session'))}")
+        elif bk is not None and bk is not False:
+            core.append("the book went bankrupt (its session not reported)")
+        for code in _codes(dec.get("degraded_reasons")):
+            if code == "bankrupt" and bk:
+                continue
+            text = REASON_TEXT.get(code, code.replace("_", " "))
+            (shuffle if code in NULL_REASONS else core).append(text)
+        if core:
+            return "Status: cannot answer: " + "; ".join(core + shuffle) + "."
+        looked = {"passed": "the look-ahead test passed", "vacuous": "the look-ahead test tested no decision",
+                  "not_run": "the look-ahead test was not run"}.get(look, "the look-ahead test: not reported")  # fmt: skip
+        journal = {True: "the journal check passed", None: "the journal check: not reported"}.get(ok, "")
+        tail = "; ".join(x for x in (looked, journal) if x)
+        if shuffle:
+            tail += "; the shuffle test could not run fully: " + "; ".join(shuffle)
+        return f"Status: exploratory, no verdict; {tail}."
 
     # 2
     def _conclusion(self) -> tuple[Mapping | None, str | None]:
@@ -532,6 +578,11 @@ class _Sections:
             self.add(Para("What a next step could be:"), Bullets(items))
         if c.get("computed_later") is True:
             self.add(Para(COMPUTED_LATER_TEXT))
+        restated = _get(c, "numbers.corrected_p_restated_from")
+        if isinstance(restated, Mapping):
+            self.add(Para(RESTATED_TEXT.format(route=_s(restated.get("correction")),
+                                               stored=fmt_num(restated.get("stored_p")),
+                                               p=fmt_num(_get(c, "numbers.corrected_p")))))  # fmt: skip
 
     # 3
     def plain(self) -> None:
@@ -539,7 +590,7 @@ class _Sections:
         if not isinstance(p, Mapping):
             return self.absent("plain", "In plain words")
         self.add(Heading(2, "In plain words"), Para("The run's own plain-language box, as written."))
-        items = []
+        items, old = [], []
         for key, label in (
             ("gain_text", "gain"),
             ("conclusion_text", "conclusion"),
@@ -553,9 +604,13 @@ class _Sections:
         ):
             v = p.get(key)
             if isinstance(v, str):
-                items.append(v if label is None else f"{label}: {v}")
+                (items if key in ("gain_text", "conclusion_text") else old).append(
+                    v if label is None else f"{label}: {v}"
+                )
         if items:
             self.add(Bullets(items))
+        if old:  # m4 of #16: the lines written before results carried their answer, apart from it
+            self.add(Para(OLD_LINES_TEXT), Bullets(old))
         dont = [x for x in _list(p.get("what_it_does_not_show")) if isinstance(x, str)]
         if dont:
             self.add(Para("What this run does not show:"), Bullets(dont))
@@ -643,7 +698,8 @@ class _Sections:
             )
             self.add(Para(lead), Bullets([_reason(c) for c in notes]))
         self.nulls()
-        self.add(Para(STORED_CAVEAT))
+        codes = set(_codes(_get(r, "disclosures")))
+        self.add(Para(STORED_CAVEAT_LEDGER if "ledger_not_default" in codes else STORED_CAVEAT))
 
     def nulls(self) -> None:
         nulls = _get(self.r, "nulls")

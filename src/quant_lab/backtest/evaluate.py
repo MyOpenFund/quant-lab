@@ -1125,6 +1125,24 @@ def run_costs(sheet: StrategySheet, real: BacktestResult) -> dict[str, Any]:
     return out
 
 
+def _beta_on_cash(risk: dict[str, Any] | None, quantity: str | None, analytic_leg: str) -> Disclosure | None:
+    """``excess_return_carries_beta`` when the plain leg judges an excess return against cash and the book's Dimson
+    beta to its benchmark is at least ``BENCHMARK_LOW_BETA`` in absolute value (finding 11 of the daily review of
+    2026-12-23): the market's return is part of what is judged, and the shuffle test can pass on it too."""
+    beta = None if risk is None else _f(risk.get("beta_dimson"))
+    if (
+        beta is None
+        or abs(beta) < BENCHMARK_LOW_BETA
+        or quantity != "excess_return"
+        or analytic_leg != "registered"
+    ):
+        return None
+    return Disclosure("excess_return_carries_beta", f"the book's Dimson beta to its benchmark is {beta:.3g}, at "
+                      f"least {BENCHMARK_LOW_BETA:g} in absolute value, and its excess return is judged against "
+                      "cash: the market's return is part of it, and a book whose scores line up with beta passes "
+                      "both tests on it; the alpha comparison removes it")  # fmt: skip
+
+
 def _low_beta(risk: dict[str, Any] | None) -> Disclosure | None:
     beta = None if risk is None else _f(risk.get("beta_dimson"))
     if beta is None or abs(beta) >= BENCHMARK_LOW_BETA:
@@ -2004,6 +2022,10 @@ def _evaluate(
                                       f"ledger the count is {n_w:.4g} and the corrected p {_num_text(lw['corrected_p'])}",
                                       c.ledger_variants))  # fmt: skip
     decision = _decision(registered, correction, corrected_p, dsr, nulls, real, net_leg=nl)
+    on_cash = _beta_on_cash(risk, None if sheet.hypothesis is None else sheet.hypothesis.quantity,
+                            decision["analytic_leg"])  # fmt: skip
+    if on_cash is not None:
+        disclosures.append(on_cash)
     if decision["analytic_leg"] == "registered":
         disagree = _route_disagreement(corrected_p, dsr)
         if disagree is not None:
