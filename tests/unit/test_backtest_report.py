@@ -878,3 +878,84 @@ def test_report_a_result_the_conclusion_cannot_read_is_missing(costly, tmp_path)
     md, missing = _report(_variant(costly[0], tmp_path, broken))
     assert "## The answer" in md
     assert isinstance(missing, dict)
+
+
+# --- daily reviews 2026-12-23 and 24, lot D ----------------------------------------------------------------------
+
+
+def _status_line(md: str) -> str:
+    lines = [x for x in md.splitlines() if x.strip()]
+    assert lines[0].startswith("# Backtest report")
+    return lines[1]
+
+
+def _failed_lookahead(r):
+    r["lookahead_test"] = {**(r.get("lookahead_test") or {}), "status": "failed"}
+    r.pop("conclusion", None)  # as a result whose conclusion predates rule 4: computed from the stored fields
+
+
+def test_a_status_line_heads_a_run_whose_lookahead_test_failed(costly, tmp_path):
+    """Finding 13 (2026-12-23): the failure is said under the title, before any figure."""
+    md, _ = _report(_variant(costly[0], tmp_path, _failed_lookahead))
+    line = _status_line(md)
+    assert line.startswith("Status: cannot answer") and "the look-ahead test failed" in line
+    assert "Cannot answer: the model read data from after its decisions" in _section(md, "The answer")
+
+
+def test_a_status_line_heads_a_broken_journal_and_a_bankrupt_run(costly, crash, tmp_path):
+    md, _ = _report(_variant(costly[0], tmp_path, lambda r: r["journal"]["check"].update(ok=False)))
+    assert "the journal fails its own check" in _status_line(md)
+    line = _status_line(_report(crash[0])[0])
+    assert line.startswith("Status: cannot answer") and "bankrupt on" in line
+
+
+def test_a_clean_run_status_line_says_exploratory(costly, long_book, tmp_path):
+    def recorded(r):
+        r["decision"]["degraded_reasons"] = []
+
+    line = _status_line(_report(_variant(long_book[0], tmp_path, recorded))[0])
+    assert line.startswith("Status: exploratory, no verdict") and "look-ahead test" in line
+    degraded = _status_line(_report(costly[0])[0])  # not recorded in a search ledger: degraded
+    assert degraded.startswith("Status: cannot answer") and "not recorded" in degraded
+
+
+def test_the_report_names_a_command_that_exists_with_its_directory(costly, tmp_path):
+    """Finding 14 (2026-12-23) and m3 of #16: `backtest show` with the run directory, and the ledger when the run's
+    is not the home one."""
+    from quant_lab.cli import _parser
+
+    md, _ = _report(costly[0])
+    assert "`quant-lab backtest show RUN_DIR`" in md and "show RUN_DIR --ledger" not in md
+    args = _parser().parse_args(["backtest", "show", "RUN_DIR", "--ledger", "PATH"])
+    assert args.dir.name == "RUN_DIR"
+
+    def elsewhere(r):
+        r["disclosures"] = [*r["disclosures"], {"code": "ledger_not_default", "message": "x", "count": None}]
+
+    md2, _ = _report(_variant(costly[0], tmp_path, elsewhere))
+    assert "`quant-lab backtest show RUN_DIR --ledger PATH`" in md2
+
+
+def test_the_old_lines_are_headed_as_kept_for_the_audit(costly):
+    """m4 of #16: the run's older plain lines sit apart from the answer, named for what they are."""
+    md, _ = _report(costly[0])
+    plain = _section(md, "In plain words")
+    assert "Older technical lines, kept for the audit (the answer above replaces them):" in plain
+    lines = _lines(plain)
+    k = lines.index("Older technical lines, kept for the audit (the answer above replaces them):")
+    assert all(x.startswith(("- gain:", "- conclusion:")) for x in lines[:k] if x.startswith("- "))
+    assert any(x.startswith("- answer:") for x in lines[k:])
+
+
+def test_an_older_dsr_route_result_says_its_p_was_restated(tmp_path):
+    """Finding 7 (2026-12-24)."""
+    from quant_lab.backtest.conclusion import conclusion_of
+
+    d = tmp_path / "run"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "fixtures" / "run_7beb545", d)
+    r = json.loads((d / "result.json").read_text(encoding="utf-8"))
+    assert r["decision"]["correction"] == "dsr" and "conclusion" not in r
+    md, _ = _report(d)
+    assert "restates it by Šidák" in _section(md, "The answer")
+    c = conclusion_of(r)
+    assert c["numbers"]["corrected_p_restated_from"]["correction"] == "dsr"

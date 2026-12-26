@@ -347,7 +347,7 @@ def test_threshold_names_its_cause():
     nb = c["numbers"]
     assert c["status"] == "cannot_conclude"
     text = c["text"]
-    assert f"Its Sharpe ratio is {nb['observed_sharpe']:.2f}" in text
+    assert f"Its tested Sharpe ratio is {nb['observed_sharpe']:.2f}" in text
     assert f"it had to exceed {nb['bar_sharpe']:.2f}" in text
     assert f"{round(nb['years'])} years" in text and f"{nb['tries']} tries" in text
     assert f"about {nb['noise_sharpe']:.2f} either way" in c["why"]
@@ -842,3 +842,160 @@ def test_a_slope_is_not_called_a_rank_correlation_anywhere():
 
 def test_bar_needed_prints_two_decimals():
     assert cm.fill("{{ bar_needed | num }}", {"bar_needed": 1.7512}) == "1.75"
+
+
+# --- daily reviews 2026-12-23 and 24, lot D and rules 4 and 9 -------------------------------------------------
+
+
+def _with(b, **over):
+    out = dict(b)
+    out.update(over)
+    return out
+
+
+@pytest.mark.parametrize("null", ["pass", "fail", "not_run"])
+@pytest.mark.parametrize("degraded", [(), ("bankrupt",)])
+def test_a_failed_lookahead_test_cannot_answer_ahead_of_every_other_answer(null, degraded):
+    """Rule 4 (2026-12-24): a model that read ahead gives no answer, whatever its tests say."""
+    b = _with(body(null=null, degraded=degraded), lookahead_test={"status": "failed"})
+    c = concl(b, reference_compounded=0.0)
+    assert c["status"] == "cannot_answer" and c["case"] == "lookahead_failed"
+    assert c["reasons"][0]["code"] == "lookahead_failed"
+    assert c["text"].startswith("Cannot answer: the model read data from after its decisions")
+    assert c["gain"]["gains"] is None and c["gain"]["read_ahead"] is True
+    assert c["gain"]["text"].startswith(
+        "The look-ahead test failed: the model read data from after its decisions"
+    )
+    assert "the shuffle test" not in c["text"] and "Sharpe" not in c["text"]
+
+
+def test_a_broken_journal_cannot_answer():
+    b = _with(body(), journal={"check": {"ok": False}})
+    c = concl(b)
+    assert c["status"] == "cannot_answer" and [r["code"] for r in c["reasons"]] == ["journal_check_failed"]
+    assert c["gain"]["gains"] is None and "journal" in c["gain"]["text"]
+    both = concl(_with(b, lookahead_test={"status": "failed"}))
+    assert [r["code"] for r in both["reasons"]] == ["lookahead_failed", "journal_check_failed"]
+
+
+@pytest.mark.parametrize("status", ["passed", "vacuous", "not_run", None])
+def test_a_lookahead_test_that_did_not_fail_leaves_the_answer(status):
+    b = _with(
+        body(), lookahead_test=None if status is None else {"status": status}, journal={"check": {"ok": True}}
+    )
+    assert concl(b)["status"] == "significant"
+    assert (
+        concl(_with(body(), journal=None))["status"] == "significant"
+    )  # an older result without a journal block
+
+
+def test_the_sentences_name_the_tested_sharpe_ratio():
+    """Finding 6 (2026-12-24): the figure is the tested one (EWC standard error, against the judged reference), not
+    the plain Sharpe ratio of the metrics table."""
+    for t in list(cm.TEMPLATES.values()) + list(cm.WHY.values()):
+        low = t.lower()
+        assert "its sharpe ratio" not in low, t
+        assert "a sharpe ratio (the gain a year divided by how much the returns move" not in low, t
+    c = concl(body(corrected_p=0.3), reference_compounded=0.0)
+    assert "Its tested Sharpe ratio is" in c["text"]
+    assert "returns that follow each other" in c["why"] and "against cash" in c["why"]
+
+
+def _dsr_body(stored_p: float, t: float, n_eff: float = 2.0):
+    """A result of the DSR route: its stored corrected p ``1 - DSR`` beside a registered t (normal, so its one-sided
+    p is ``1 - Phi(t)``)."""
+    from scipy.stats import norm
+
+    b = body(corrected_p=stored_p, n_eff=n_eff, estimate=t * 0.01 / DAY)
+    b["decision"]["correction"] = "dsr"
+    b["registered"]["p_one_sided"] = float(norm.sf(t))
+    return b
+
+
+@pytest.mark.parametrize(("stored_p", "t"), [(0.06, 4.0), (0.01, 1.0)])
+def test_an_older_dsr_route_result_is_restated_by_sidak(stored_p, t):
+    """Finding 7 (2026-12-24): the status, the bar and the bound come from one route (a DSR that did not pass
+    beside a bar cleared, then a DSR that passed beside a bar not cleared)."""
+    from scipy.stats import norm
+
+    from quant_lab.stats import sidak
+
+    p_one_sided = float(norm.sf(t))
+    b = _dsr_body(stored_p, t)
+    c = cm.conclusion_of(b)
+    want = sidak(p_one_sided, 2.0)
+    assert c["numbers"]["corrected_p"] == pytest.approx(want)
+    assert c["numbers"]["corrected_p_restated_from"] == {"correction": "dsr", "stored_p": stored_p}
+    cleared = c["numbers"]["observed_sharpe"] > c["numbers"]["bar_sharpe"]
+    assert cleared == (want < 0.05)
+    assert (c["status"] == "cannot_conclude") == (not cleared)
+    sidak_body = body(corrected_p=want, n_eff=2.0)
+    assert cm.conclusion_of(sidak_body)["numbers"]["corrected_p_restated_from"] is None
+
+
+def test_gross_is_net_with_the_costs_added_back():
+    """Finding 8 (2026-12-24): with a cash rate, the gross excess over cash was below the net return in full."""
+    day_cost = 0.002 / DAY
+    b = body(mean_gross=0.1732 / DAY)  # 17.3 % over a 5 % cash rate
+    b["costs"]["mean_cost"] = day_cost
+    g = concl(b, net_mean_annual=0.2225)["gain"]
+    assert g["gross_annual"] == pytest.approx(0.2225 + 0.002)
+    assert g["gross_annual"] >= g["net_annual"]
+    assert g["gross_excess_annual"] == pytest.approx(0.1732)
+    assert concl(b, net_mean_annual=None)["gain"]["gross_annual"] is None
+
+
+def _beta(b, beta, alpha_p, reason=None):
+    b = dict(b)
+    b["risk"] = None if beta is None else {"beta_dimson": beta}
+    b["comparisons"] = {"alpha": {"estimate": 1e-5, "p_one_sided": alpha_p, "reason": reason}}
+    return b
+
+
+def test_a_significant_gain_says_its_beta_and_whether_alpha_passes():
+    """Finding 5 (2026-12-24) and 11 (2026-12-23): a gain that is its market beta says so."""
+    c = concl(_beta(body(), 1.79, 0.81))
+    assert c["status"] == "significant"
+    assert "Its beta to the benchmark is 1.8; after that market exposure the gain is not told apart from zero " \
+           "(alpha p 0.81)." in c["text"]  # fmt: skip
+    assert c["numbers"]["beta"] == pytest.approx(1.79) and c["numbers"]["alpha_p"] == pytest.approx(0.81)
+    assert any(a["action"] == "look at the benchmark comparison" for a in c["next"])
+    passes = concl(_beta(body(), 1.79, 0.01))["text"]
+    assert "its alpha also clears zero (p 0.01, uncorrected)" in passes
+    pending = concl(_beta(body(null="not_run"), 1.79, 0.81))
+    assert pending["text"].startswith("Cannot answer yet") and "not told apart from zero" in pending["text"]
+    unmeasured = concl(_beta(body(), None, None, reason="no_benchmark"))["text"]
+    assert "Its market exposure was not measured: no benchmark is declared." in unmeasured
+    noise = concl(_beta(body(corrected_p=0.3), 1.79, 0.81))["text"]
+    assert "beta" not in noise  # no claim, nothing to qualify
+    older = concl(body())["text"]
+    assert "beta" not in older and "market exposure" not in older  # a result without the blocks says nothing
+    alpha = concl(_beta(body(quantity="alpha"), 1.79, 0.81))["text"]
+    assert "beta" not in alpha  # alpha already removes the market exposure
+
+
+def test_a_net_leg_that_cannot_judge_names_cash():
+    """m1 of #16: exposure beyond the matched book's bound: no matched book ran."""
+    b = body(corrected_p=None)
+    b["decision"]["analytic_leg"] = "net_leg"
+    b["net_leg"] = {"judged": None, "clamped": True, "against": "equal_weight", "gap": 10.0}
+    lg = leg_of(b)
+    assert lg.kind == "net_leg" and lg.reference == "cash"
+    assert "matched book" not in concl(b)["gain"]["text"]
+
+
+def test_three_gain_lines_give_the_compounded_return():
+    """m6 of #16."""
+    assert concl(body(hypothesis=False, cagr=0.051))["gain"]["text"] == (
+        "No answer: the run has no hypothesis to measure a gain on; +5.1 % a year compounded after costs."
+    )
+    assert concl(body(hypothesis=False, cagr=None))["gain"]["text"] == (
+        "No answer: the run has no hypothesis to measure a gain on."
+    )
+    even = concl(body(estimate=0.0, cagr=0.051), reference_compounded=0.051)["gain"]["text"]
+    assert even == "Even: after costs it matches cash (+5.1 % a year compounded after costs)."
+    cut = concl(dict(body(cagr=0.02), registered=None))["gain"]["text"]
+    assert cut == (
+        "Not measured: the run was cut short before the gain could be measured; +2.0 % a year compounded "
+        "after costs over the part run."
+    )

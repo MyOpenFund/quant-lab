@@ -1137,7 +1137,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     (notice ``ledger_unreadable``). ``[run_not_completed]`` for a directory whose status is not ``completed``;
     ``[bad_result]`` for an unreadable result."""
     from quant_lab.backtest.jobs import require_completed
-    from quant_lab.backtest.search import SearchLedger, SinceRun, since_run
+    from quant_lab.backtest.search import SearchLedger, SinceRun, orphan_series, since_run
 
     d = Path(run_dir)
     if not d.is_dir():
@@ -1189,6 +1189,13 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
                     path=book.path, min_common=trials.get("min_common"),
                     first_entry_at=None if first is None else datetime.fromisoformat(first),
                 )  # fmt: skip
+            gone = orphan_series(book.path, entries) if since.status in ("current", "runs_after") else []
+            if gone:  # m2 of #15: a cut tail leaves the prefix whole; its series files remain
+                since = SinceRun("ledger_changed")
+                notices.append(Notice(code="ledger_entries_removed", message=(
+                    f"{len(gone)} series file{'s' if len(gone) != 1 else ''} of the ledger "
+                    f"{'have' if len(gone) != 1 else 'has'} no entry: entries recorded after this run were removed, "
+                    "so today's count cannot be known"), count=len(gone)))  # fmt: skip
     dec = result.decision or {}
     since = dataclasses.replace(since, corrected_p_recorded=dec.get("analytic_p_corrected"),
                                 correction_recorded=dec.get("correction"))  # fmt: skip
@@ -1228,7 +1235,8 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     )
     now = _conclusion_now(result, block, since)
     head = _headline(result, since)
-    plain = head if result.plain.confidence is None else f"{head}; at the run: {result.plain.confidence}"
+    plain = (head if result.plain.confidence is None
+             else f"{head}; older technical line, kept for the audit: {result.plain.confidence}")  # fmt: skip
     plain = f"{_conclusion_line(block, now, since)} {plain}"
     return ReadResult(result, since, tuple(notices), plain, block, now)
 

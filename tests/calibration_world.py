@@ -44,12 +44,13 @@ def wilson(k: int, n: int, z: float = 1.959964) -> tuple[float, float]:
 
 
 def equicorrelated(n: int, rng: np.random.Generator, drift: float = 0.0, *,
-                   t: int = T) -> list[tuple[tuple, np.ndarray]]:  # fmt: skip
+                   t: int = T, rho: float = RHO) -> list[tuple[tuple, np.ndarray]]:  # fmt: skip
     """``n`` AR(1) ``AR`` series of ``t`` values whose innovations (sd ``SCALE``) share a common factor
-    (correlation ``RHO``); the first one drifts by ``drift`` a session, so its true mean is exactly ``drift``."""
+    (correlation ``rho``, default ``RHO``); the first one drifts by ``drift`` a session, so its true mean is exactly
+    ``drift``."""
     common = rng.standard_normal(t + BURN)
     own = rng.standard_normal((n, t + BURN))
-    shocks = math.sqrt(RHO) * common + math.sqrt(1.0 - RHO) * own
+    shocks = math.sqrt(rho) * common + math.sqrt(1.0 - rho) * own
     x = lfilter([1.0], [1.0, -AR], shocks, axis=1)[:, BURN:] * SCALE
     x[0] += drift
     d = dates(t)
