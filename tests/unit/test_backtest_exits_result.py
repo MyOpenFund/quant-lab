@@ -71,7 +71,7 @@ def test_the_result_counts_each_case_and_shows_the_single_value():
     assert b["gain"]["compounded"] == pytest.approx(res.result.metrics["cagr"], rel=1e-12)
     t = res.result.plain.exits_text
     assert t == b["text"]
-    assert t.startswith("5 shares left while held: 1 at a measured return (1 takeover), 1 moved to another market, "
+    assert t.startswith("5 exits of shares held: 1 at a measured return (1 takeover), 1 moved to another market, "
                         "3 on an assumption. Gain a year: -")  # fmt: skip
     assert "with the same predictions and every exit at the single value (long -30.0 %, short +0.0 %): -" in t
 
@@ -94,7 +94,8 @@ def test_the_disclosures_name_the_shares():
     assert d["delisting_return_used"].count == 2 and "a guess" in d["delisting_return_used"].message
     assert d["exit_table_used"].count == 4 and "4 of the 5 exit(s)" in d["exit_table_used"].message
     assert not {"exit_rows_unmatched", "exit_not_booked_yet", "exit_return_large"} & set(d)
-    assert "exit_return_large" in codes(run(market(), row(ret=1.6)))
+    for r, large in ((1.6, True), (-0.6, True), (0.5, False)):
+        assert ("exit_return_large" in codes(run(market(), row(ret=r)))) == large
 
 
 def test_without_a_table_the_disclosure_is_the_old_one():
@@ -133,6 +134,36 @@ def test_an_exit_the_data_end_before_is_named():
     d = codes(res)
     assert res.exits == [] and d["exit_not_booked_yet"].message.endswith(": B")
     assert "exit_rows_unmatched" not in d
+    assert "exit_not_booked_yet" not in codes(run(w, row("Z")))  # stopped, without a row
+    assert "exit_not_booked_yet" not in codes(run(market(gone={}), row(day=DAYS[-2])))  # a row, still priced
+
+
+def test_which_rows_are_named_at_the_limits():
+    from quant_lab.backtest.exits import ExitTable, rows_not_met
+
+    def named(day, stopped, known=("B",), end=40):
+        t = ExitTable([row(day=day)], CAL, 5)
+        return len(rows_not_met(t, {"B": stopped}, known, DAYS[0], DAYS[end], 5))
+
+    assert [named(DAYS[20], [DAYS[k]]) for k in (14, 15, 25, 26)] == [1, 0, 0, 1]
+    assert [named(DAYS[k], []) for k in (29, 30)] == [1, 0]  # 5 + 5 + 1 closes are needed to tell
+    assert named(DAYS[20], [], known=("A",)) == 0 and named(DAYS[0], []) == 1
+
+
+def test_an_undone_exit_and_a_short_are_said():
+    w = market(gone={"B": lambda i: 20 < i <= 28})
+    b = run(w, row(ret=-0.4), options=TOP).result.exits
+    assert b["names"][0]["reversed"] is True and b["reversed"] == 1
+    assert (
+        "1 exit of shares held: 1 at a measured return (1 takeover). 1 undone since: prices came back."
+        in b["text"]
+    )
+    over = {"portfolio": {"quantile": {"n": 2, "long": "top", "short": "bottom"}}}
+    s, cat = sheet(market(), **over), catalog(market(), [row()])
+    n = len(run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False)).decisions)
+    replay = {k: Prediction({"A": 2.0, "B": 1.0} if k < 5 else {"A": 1.0}) for k in range(n)}
+    b = run_backtest(s, cat, options=RunOptions(ledger=False, replay=replay)).result.exits
+    assert [x["side"] for x in b["names"]] == ["short"]
 
 
 def test_a_bankruptcy_in_the_single_value_run_or_in_the_run():
@@ -144,13 +175,13 @@ def test_a_bankruptcy_in_the_single_value_run_or_in_the_run():
         and b["single_value"]["bankrupt_session"] == BOOKED.isoformat()
     )
     assert "single value (long -30.0 %, short +0.0 %): not defined (the capital fell to zero)." in b["text"]
-    c = run(market(), row(reason="failure", ret=-1.0), options=TOP,
-            exits=None, universe={"static": {"entities": ["A", "B"]}, "delisting": {"delisting_return": {"long": 0.0}}},
-            **over).result.exits  # fmt: skip
+    # A rises after the run went bankrupt: the decisions the run skipped are predicted in the other one
+    w = market(price=lambda e, i: 100.0 * 1.002 ** max(i - 30, 0) if e == "A" else 100.0)
+    over["universe"] = {"static": {"entities": ["A", "B"]}, "delisting": {"delisting_return": {"long": 0.0}}}
+    c = run(w, row(reason="failure", ret=-1.0), options=TOP, **over).result.exits
     assert "Gain a year: not defined (the capital fell to zero)" in c["text"]
-    assert c["single_value"]["compounded"] == pytest.approx(
-        0.0, abs=1e-12
-    )  # its skipped decisions are predicted
+    plain = run_backtest(sheet(w, table=False, **over), w.catalog(), options=TOP)
+    assert c["single_value"]["compounded"] == plain.result.metrics["cagr"] > 1.0
 
 
 def test_no_comparison_when_nothing_changed_and_none_in_internal_runs(monkeypatch):
@@ -243,6 +274,32 @@ def test_a_model_reading_the_raw_table_fails_the_look_ahead_test():
     assert {"truncated"} <= {f.variant for f in res.lookahead.failures}
 
 
+def _left_the_session_before(ctx):
+    last = max(d for d in DAYS if CAL.close_utc(d) <= ctx.at)
+    rows = ctx.view._catalog.get("exits").exit_rows()
+    return [r for r in rows if r.exit_day == last and r.reason == "takeover"]
+
+
+_reader("exits_yesterday", _left_the_session_before)
+
+
+def test_the_look_ahead_test_cuts_the_last_closed_session():
+    """A decision at 10:00 that asks the raw table who traded for the last time the session before: the default cut
+    (the UTC date) would leave that row in."""
+    from quant_lab.backtest.lookahead import lookahead_test
+
+    over = {"schedule": {"daily": True, "time": "10:00"}}
+    cat = catalog(market(), [row("A", day=DAYS[10])])
+    for name, status in (("exits_yesterday", "failed"), ("constant", "passed")):
+        s = sheet(market(), **_signal(name), **over)
+        res = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False, lookahead=False))
+        j = next(d.index for d in res.decisions if d.session == DAYS[11])
+        rep = lookahead_test(s, cat, res, k=1, extra=(j,))
+        assert rep.status == status, rep.box_text()
+        if status == "failed":
+            assert {(f.decision, f.variant) for f in rep.failures} >= {(j, "truncated"), (j, "future")}
+
+
 def test_an_honest_run_passes_at_every_decision_around_an_exit():
     """Weekly decisions and their booking cuts before, inside and after the stale window, with other shares' rows
     just after the cuts."""
@@ -323,9 +380,8 @@ def test_explain_says_what_is_booked():
 
     w = market()
     on = explain_sheet(sheet(w, exits={"match_sessions": 2, "takeover_return": {"long": -0.01}})).text
-    assert (
-        "why each share left" in on and "within 2 sessions" in on and "No decision can read the table" in on
-    )
+    assert "why each share left" in on and "within 2 sessions" in on and "does not serve the table" in on
+    assert "-0.01 on a long and 0 on a short" in on
     assert "why each share left" not in explain_sheet(sheet(w, table=False)).text
 
 
@@ -345,3 +401,18 @@ def test_sources_check_lists_the_table(tmp_path, monkeypatch, capsys):
     assert cli._sources_check(argparse.Namespace(study="x")) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["exits"]["kind"] == "exits" and out["exits"]["rows"] == 1
+
+
+def test_the_command_line_and_the_report_say_the_exits(tmp_path, capsys):
+    import json
+
+    from quant_lab import cli
+
+    path = write_sheet(market(gone={"B": lambda i: 20 < i <= 28}), [row(ret=-0.4)], tmp_path / "in")
+    code = cli.main(
+        ["backtest", "run", str(path), "--out", str(tmp_path / "out"), "--ledger", "off", "--degraded-ok"]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["exits"].startswith("1 exit of shares held")
+    md = render_backtest_report(tmp_path / "out")
+    assert "prices came back" in (md if isinstance(md, str) else md.markdown)

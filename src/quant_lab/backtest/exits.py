@@ -206,7 +206,7 @@ def exit_disclosures(policy, exits: list, known: Iterable[str], not_met: list[Ex
     out = [(
         "exit_table_used", (f"the table of exits has {len(t)} row(s), {here} for the shares of this run; "
         f"{len(exits) - n['no_row']} of the {len(exits)} exit(s) booked found a row. It says today what became of each "
-        "share: it is read only when an exit is booked, and no decision can read it"), here,
+        "share: it is read only when an exit is booked, and the point-in-time view does not serve it to a model"), here,
     )]  # fmt: skip
     single = n["failure_assumed"] + n["unknown"] + n["no_row"]
     if single:
@@ -292,7 +292,7 @@ def _count(n: int, word: str) -> str:
 def _text(b: Mapping[str, Any], policy) -> str:
     total, n = b["booked"], b["by_case"]
     if not total:
-        return "A table of exits is declared; no share left the market while held."
+        return "A table of exits is declared; no share held left the market."
     parts = []
     t, f = n["takeover_measured"], n["failure_measured"]
     if t + f:
@@ -302,9 +302,9 @@ def _text(b: Mapping[str, Any], policy) -> str:
         parts.append(f"{n['move']} moved to another market")
     if b["guesses"]:
         parts.append(f"{b['guesses']} on an assumption")
-    text = f"{_count(total, 'share')} left while held: {', '.join(parts)}."
+    text = f"{_count(total, 'exit')} of shares held: {', '.join(parts)}."
     if b["reversed"]:
-        text += f" {b['reversed']} of these exits undone: prices came back."
+        text += f" {b['reversed']} undone since: prices came back."
     if b["single_value"] is None:
         return text
 

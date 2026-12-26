@@ -554,7 +554,7 @@ The table changes the return of an exit, never its day, for a held share as for 
   Each life of a reused id has its own row.
 - **A move is not an exit.** While prices go on under the id nothing is booked. When they stop, the data lost the
   share: it is closed at its last price (`exit_moved`), and prices that come back book the usual reversal.
-- **No decision reads the table.** It says today what became of each share and has no clock. The point-in-time view
+- **The table is not for decisions.** It says today what became of each share and has no clock. The point-in-time view
   serves no such source, so a model, a measure or the universe cannot read it; the engine asks it only at the
   close where it closes the position anyway. The look-ahead test cuts it at the last session closed by the decision,
   that session's rows included, and changes them, so a model reaching behind the view fails. It is in the data fingerprint, and disclosed
@@ -562,8 +562,8 @@ The table changes the return of an exit, never its day, for a held share as for 
   measured long after the exit is still booked at the exit, as a published delisting return is.
 - **What the result says.** `exits`: the count of each case, how many rest on an assumption, each share with its
   return and source, and `gain` beside `single_value`: the compounded gain a year with the same predictions and
-  every exit at `delisting_return` (a replay on the run's own events, recorded nowhere, run only when the table
-  changed a booked return; a model that reads its portfolio might have predicted otherwise). `exits.text`, also
+  every exit at `delisting_return` (a replay on the run's own events, recorded nowhere, run only on a complete run with
+  its statistic, when the table changed a booked return; a model that reads its portfolio might have predicted otherwise). `exits.text`, also
   `plain.exits_text`, says it in words. Other disclosures: `exit_takeover_assumed`, `exit_return_large` (a measured
   takeover return beyond `EXIT_RETURN_LARGE`), `exit_rows_unmatched` (a takeover or failure row for a share whose
   prices do not stop near that day, held or not) and `exit_not_booked_yet` (the data end before the exit).

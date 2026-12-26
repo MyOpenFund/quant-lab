@@ -753,9 +753,11 @@ def _run(
         if len(stopped_at) < len(marks):
             new = np.full(len(marks) - len(stopped_at), np.datetime64("NaT", "D"))
             stopped_at = np.concatenate([stopped_at, new])
-        for i in np.flatnonzero(stale & (marks != stopped_at)).tolist():
+        fresh = np.flatnonzero(stale & (marks != stopped_at)).tolist()
+        names = ledger.entities if fresh else ()
+        for i in fresh:
             stopped_at[i] = marks[i]
-            stopped.setdefault(ledger.entities[i], []).append(marks[i].astype(date))
+            stopped.setdefault(names[i], []).append(marks[i].astype(date))
 
     def book_stream(items) -> None:
         for it in items:
@@ -1236,7 +1238,7 @@ def _run(
         ):
             skipped_at = {dl["decision"] for dl in res.decision_lines if dl["skipped"]}
             replay = {k: None if k in skipped_at else p for k, p in res.predictions.items()}
-            single = RunOptions(replay=replay, prepared=res.prepared, inputs=opts.inputs, lookahead=False,
+            single = RunOptions(replay=replay, prepared=res.prepared, inputs=inputs, lookahead=False,
                                 measure_cache=opts.measure_cache, ledger=False, statistic=False,
                                 exit_table=False)  # fmt: skip
             res.exits_at_single_value = gain_of(_run(sheet, catalog, single))

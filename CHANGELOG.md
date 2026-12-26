@@ -15,7 +15,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   name a table saying why each share left the market (takeover, move, failure, unknown). A return measured from the
   last price is booked as it is, for a long and a short alike; everything else stays an assumption of the sheet
   (`takeover_return`, `delisting_return`), counted as a guess. The ledger, the signal link and the journal check
-  book the same return; no decision can read the table; the result's `exits` block shows the gain with every exit
+  book the same return; the point-in-time view
+  does not serve the table; the result's `exits` block shows the gain with every exit
   at the single value beside. A sheet without a table keeps its hashes, numbers and journal. Journal lines gain an
   optional `exits` field: an earlier version refuses a journal that carries it. *Migration:* a sheet that wrote
   failures into its prices as one more session (with `delisting_return` at 0) can drop those rows, put the
