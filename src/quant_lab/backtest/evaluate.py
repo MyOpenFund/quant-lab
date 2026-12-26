@@ -1564,8 +1564,9 @@ def _scored(values: list, no_t: list, tail: str, none: list | None = None) -> li
 
 
 def _twin_leg(stored: Any, r: NullReport) -> dict[str, Any] | None:
-    """A twin's stored leg when ``_pooled`` can use it: the same tail and comparison, a seed, the run's own draw
-    count (the same settings draw as many) and as many values of each kind."""
+    """A twin's stored leg when ``_pooled`` can use it: the same tail and comparison, a seed, and a draw count with
+    as many values of each kind (the count may differ from the run's: ``evaluation.nulls.draws`` is not a variant
+    field, and a Phipson-Smyth p over draw sets of unequal size stays valid)."""
     if (
         not isinstance(stored, dict)
         or stored.get("tail") != r.tail
@@ -1573,7 +1574,7 @@ def _twin_leg(stored: Any, r: NullReport) -> dict[str, Any] | None:
     ):
         return None
     seed, n = stored.get("seed"), stored.get("draws")
-    if isinstance(seed, bool) or not isinstance(seed, int) or n != len(r.draws_detail):
+    if isinstance(seed, bool) or not isinstance(seed, int) or isinstance(n, bool) or not isinstance(n, int):
         return None
     keys = ("compared", "net", "no_t", "compared_none")
     if not all(isinstance(stored.get(k), list) and len(stored[k]) == n for k in keys):
@@ -2066,7 +2067,7 @@ def _evaluate(
         disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
     _store_draws(real, [main, text], sheet.seed)  # the run's own draws, before any twin's are added
-    twins: list[tuple[str, bool]] = []
+    twins: list[tuple[str, bool, str]] = []
     led_path = None
     if trials is not None:  # the twins on the whole prefix, any family or sheet id (rule 9)
         led_path = resolve_ledger((getattr(real, "result_inputs", None) or {}).get("ledger_path"))

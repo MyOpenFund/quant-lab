@@ -1987,7 +1987,8 @@ unavailable: the degraded reason `seed_twin_draws_missing`, a shuffle-test reaso
 The evaluation reads the twins' files when it runs: a lazily evaluated run read before its earlier twins were
 evaluated gets the reason too (evaluate the earlier seeds first). The time shift enumerates offsets no seed moves:
 it is not pooled. Twins of one seed (equal `inference_hash`: same settings, same seed) are one group, pooled
-once from its first run with usable draws; the run's own seed is left out; a dry run is a twin like a run. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
+once from its first run with usable draws; the run's own seed is left out; a dry run is a twin like a run;
+a twin drawn at another `evaluation.nulls.draws` is pooled with its own count. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
 change it (the ledger's tamper evidence covers its entries and series files, not these) [OURS: open].
 
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and

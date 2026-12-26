@@ -228,3 +228,17 @@ def test_a_no_t_draw_is_scored_as_null_score_does():
     assert ev._scored([None], [True], "positive") == [WORST_VALUE["positive"]]  # a no-t net t: the worst
     assert np.isnan(ev._scored([None], [True], "positive", [True])[0])  # a gross t it never had stays missing
     assert np.isnan(ev._scored([None], [False], "positive")[0])
+
+
+def test_a_twin_drawn_at_another_count_is_pooled(tmp_path):
+    """Third check of #19: raising evaluation.nulls.draws (as the pending sentence asks) keeps the earlier seed."""
+    w = game_world()
+    cat = w.catalog()
+    led = tmp_path / "ledger"
+    _run(w, cat, led, tmp_path / "a", 0)
+    ev = {"lookahead_check": "off", "nulls": {"kind": "relabel", "draws": 2 * DRAWS}}
+    r = run_backtest(
+        game_sheet(w, 1, evaluation=ev), cat, options=RunOptions(ledger=led, out_dir=tmp_path / "b")
+    )
+    info = r.evaluation.nulls.main.details["pooled"]
+    assert (info["seed_twins"], info["missing"], info["draws"]) == (1, 0, 3 * DRAWS)
