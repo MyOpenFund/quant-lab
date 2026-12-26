@@ -15,6 +15,10 @@ are refused, so a match is never ambiguous. The cases (``EXIT_CASES``):
 - ``failure_assumed``, ``unknown``, ``no_row`` (no row matches): the sheet's ``delisting_return``. A guess written in
   the table is never booked: the assumption stays one number in the sheet;
 - ``move``: 0. The share went on trading elsewhere and the data lost it.
+
+A row dated later than the last price by more than ``match_sessions`` says that the share still traded when our prices
+had stopped: a hole in the data, not an exit. A complete run is refused before it starts (``holes_check``), since
+booking the stop would turn an outage of ours into a loss.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ __all__ = [
     "exit_table",
     "exits_block",
     "gain_of",
+    "holes_check",
     "rows_not_met",
 ]
 
@@ -113,7 +118,10 @@ class ExitTable:
 
     def session_of(self, d: date) -> date:
         """The session on or before ``d``."""
-        return self._days[self.position(d)].astype(date)
+        return self.session_at(self.position(d))
+
+    def session_at(self, position: int) -> date:
+        return self._days[position].astype(date)
 
     def match(self, entity: str, mark: date) -> ExitRow | None:
         """The row of ``entity`` within ``match_sessions`` sessions of ``mark``, if any."""
@@ -138,6 +146,76 @@ def exit_table(sheet, catalog, calendar: TradingCalendar | None = None) -> ExitT
         )
     cal = calendar if calendar is not None else TradingCalendar(sheet.schedule.calendar)
     return ExitTable(src.exit_rows(), cal, spec.match_sessions)
+
+
+# --- a hole in the prices ------------------------------------------------------------------------------------
+
+
+def _universe_names(view, sheet, end: date) -> set[str]:
+    """The names the universe can hold by ``end``: the static list, or who was ever a member."""
+    u = sheet.universe
+    if u.static is not None:
+        return set(u.static.entities)
+    df = view.series(u.members.source, u.members.series_id).df
+    df = df[(df["value"] > 0).to_numpy(dtype=bool) & (df["valid_date"] <= end).to_numpy(dtype=bool)]
+    return set(df["entity"].astype(str))
+
+
+def _price_positions(view, book, names: set[str], end: date) -> dict[str, tuple[np.ndarray, bool]]:
+    """Per name of ``names``, the sorted calendar positions of its prices up to ``end``, and whether a long gap makes
+    its id a new instrument."""
+    days = book.calendar.session_days()
+    out: dict[str, tuple[np.ndarray, bool]] = {}
+    for s in book.series:
+        if s.role not in ("close", "level", "returns"):
+            continue
+        spec = book.classes[s.cls]
+        df = view.series(s.source, s.series_id).df
+        wanted = names if spec.entities is None else names & set(spec.entities)
+        df = df[df["entity"].isin(wanted) & (df["valid_date"] <= end).to_numpy(dtype=bool)]
+        for e, d in df.groupby("entity")["valid_date"]:
+            at = np.searchsorted(days, np.array(sorted(set(d)), dtype="datetime64[D]"), side="right") - 1
+            out[str(e)] = (np.unique(at), spec.resume_beyond_bound == "new_instrument")
+    return out
+
+
+def holes_check(view, book, sheet, table: ExitTable) -> None:
+    """Refuse (``[exit_after_prices_stop]``) a complete run in which a share of the universe would be booked as gone
+    although a row of the table dates its last trade more than ``match_sessions`` sessions after its last price.
+    ``view`` is the root view: a run cut short does not ask, since the prices after its cut are not a hole. Whatever
+    the row's reason, it says the share still traded; a stop whose prices come back is undone and not refused."""
+    dl, cal = sheet.universe.delisting, book.calendar
+    sessions = cal.sessions_in_range(sheet.period.start, sheet.period.end)
+    first, last = table.position(sessions[0]), table.position(sessions[-1])
+    names = table.entities & _universe_names(view, sheet, sessions[-1])
+    holes = []
+    for e, (at, restarts) in sorted(_price_positions(view, book, names, sessions[-1]).items()):
+        rows = [(table.position(r.exit_day), r) for r in table.rows(e)]
+        for p, nxt in zip(at.tolist(), [*at.tolist()[1:], None], strict=True):
+            if nxt is not None and (not restarts or nxt - p - 1 < dl.reuse_after_sessions):
+                continue  # prices come back under the same life: no exit stands here
+            if not first <= p + dl.stale_sessions + 1 <= last:
+                continue  # the exit is not booked in this run
+            if any(abs(q - p) <= table.match_sessions for q, _ in rows):
+                continue
+            later = [(q, r) for q, r in rows if q > p and (nxt is None or q < nxt)]
+            if later:
+                q, r = later[0]
+                holes.append((e, table.session_at(p), r.exit_day, q - p))
+    if not holes:
+        return
+    shown = "; ".join(
+        f"{e} (last price {a}, last traded {b}, {k} sessions missing)"
+        for e, a, b, k in holes[:EXIT_NAMES_SHOWN]
+    )
+    more = f"; and {len(holes) - EXIT_NAMES_SHOWN} more" if len(holes) > EXIT_NAMES_SHOWN else ""
+    raise QuantLabError(
+        "exit_after_prices_stop",
+        f"{len(holes)} share(s) still traded, by the table of exits, more than {table.match_sessions} sessions after "
+        f"their last price: {shown}{more}. This is a hole in the prices, not an exit: booking it would invent a loss. "
+        "Fill the missing prices; or correct exit_day, the last session traded and not the legal delisting date; or "
+        "leave the share out of the universe",
+    )
 
 
 # --- what a run says of its exits ----------------------------------------------------------------------------

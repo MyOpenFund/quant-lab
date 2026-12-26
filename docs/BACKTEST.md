@@ -552,6 +552,15 @@ The table changes the return of an exit, never its day, for a held share as for 
   `match_sessions` is at most `stale_sessions` (`match_beyond_stale`), so a row is always dated before the close
   that books it; two rows of one entity that one exit could both match are refused (`[exit_rows_too_close]`).
   Each life of a reused id has its own row.
+- **A hole in the prices is not an exit.** A row dated more than `match_sessions` sessions after the last price says
+  the share still traded when the data had stopped. A complete run is then refused before it starts, and before its
+  search-ledger entry (`[exit_after_prices_stop]`, with the shares and the sessions missing; `validate` says it too),
+  whatever the row's reason: closing the share there would turn an outage of the data into a loss, and carrying it
+  to a day the data did not know would let the table steer the book. Only an exit that would stand is refused: not
+  a stop whose prices come back within `reuse_after_sessions` (it is undone), nor a share outside the universe
+  (the static list, or who was ever a member), nor one the period ends before closing. An outage of the whole file is
+  refused without a table too (`[prices_stop]`). A share that stops alone and that no row names cannot be told from
+  an exit: it is booked at `delisting_return` and counted in `no_row`.
 - **A move is not an exit.** While prices go on under the id nothing is booked. When they stop, the data lost the
   share: it is closed at its last price (`exit_moved`), and prices that come back book the usual reversal.
 - **The table is not for decisions.** It says today what became of each share and has no clock. The point-in-time view
@@ -2526,7 +2535,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | cash | a declared `rate` for excess returns (else `no_cash_rate`); borrow 25 bp, financing spread 50 bp, actual/365 on calendar days | `CashSpec` | [OURS] |
 | initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
-| table of exits, distance of a row | its reason is used within 5 sessions of the last price, at most `stale_sessions`; its measured return on the exact session only | `ExitsSpec.match_sessions` | [OURS] |
+| table of exits, distance of a row | its reason is used within 5 sessions of the last price, at most `stale_sessions`; dated later than that, the run is refused (`[exit_after_prices_stop]`); its measured return on the exact session only | `ExitsSpec.match_sessions` | [OURS] |
 | takeover without a usable measured return | 0 for a long and a short: paid at the last price | `ExitsSpec.takeover_return` | [OURS] |
 | large takeover return | a measured one beyond ±50 % is disclosed (`exit_return_large`) | `exits.EXIT_RETURN_LARGE` | [OURS] |
 | stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |

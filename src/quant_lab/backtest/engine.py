@@ -44,7 +44,7 @@ import pandas as pd
 from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor, replaced_decisions
-from quant_lab.backtest.exits import exit_disclosures, exit_table, gain_of, rows_not_met
+from quant_lab.backtest.exits import exit_disclosures, exit_table, gain_of, holes_check, rows_not_met
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -663,6 +663,7 @@ def _run(
         )
         return out
 
+    exits = exit_table(sheet, catalog) if opts.exit_table else None
     if checked:
         book.disclosures = list(prepared.input_disclosures)
         rule = None
@@ -674,6 +675,8 @@ def _run(
         err, notes = booking_read(pre_run_checks, root, book, sheet)
         if err is not None:
             raise err
+        if exits is not None and opts.stop_after is None and opts.stop_at is None:
+            booking_read(holes_check, root, book, sheet, exits)
         book.disclosures.extend(notes)
         rule_disclosures = tuple(rule.disclosures)
     cal = TradingCalendar(sheet.schedule.calendar)
@@ -683,7 +686,7 @@ def _run(
     executor = get_executor(
         sheet.execution.executor, avail, book, calendar=cal, unfilled=sheet.execution.unfilled
     )
-    policy = DelistingPolicy.from_sheet(sheet, exit_table(sheet, catalog, cal) if opts.exit_table else None)
+    policy = DelistingPolicy.from_sheet(sheet, exits)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
     constructor = build_constructor(sheet.portfolio)
     inputs = _run_inputs(opts, fingerprint)

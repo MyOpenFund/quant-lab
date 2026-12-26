@@ -269,7 +269,7 @@ def test_a_model_reading_the_table_through_the_view_is_refused():
 
 def test_a_model_reading_the_raw_table_fails_the_look_ahead_test():
     over = {"evaluation": {"lookahead_check": "on", "lookahead_cuts": 3}}
-    res = run(market(), row(day=DAYS[-10]), **_signal("exits_raw"), **over)
+    res = run(market(), row("A", day=DAYS[-10]), **_signal("exits_raw"), **over)
     assert res.lookahead.status == "failed"
     assert {"truncated"} <= {f.variant for f in res.lookahead.failures}
 
@@ -339,6 +339,109 @@ def test_the_cut_hides_the_exits_of_the_last_closed_session(calendar, hours):
     assert [r.reason for r in fut] == ["takeover"] * 2 + ["failure"] * 3
 
 
+# --- a hole in the prices is not an exit ----------------------------------------------------------------------
+
+HOLE = "exit_after_prices_stop"
+
+
+def month(resumes: bool):
+    """No price from DAYS[21] on, for a month of sessions or for good."""
+    return lambda i: 20 < i <= 41 if resumes else i > 20
+
+
+@pytest.mark.parametrize("resumes", [True, False])
+@pytest.mark.parametrize("names", [("A", "B"), NAMES])
+def test_a_month_without_any_price_is_refused_as_a_file_that_stops(resumes, names, tmp_path):
+    w = market(gone=dict.fromkeys(names, month(resumes)), names=names)
+    ledger = tmp_path / "ledger"
+    with pytest.raises(QuantLabError, match="prices_stop"):
+        run(w, *[row(e, day=DAYS[50]) for e in names], options=RunOptions(ledger=ledger))
+    assert not (ledger / "entries.jsonl").exists()
+    with pytest.raises(QuantLabError, match="prices_stop"):  # and without a row either
+        run(w)
+
+
+@pytest.mark.parametrize(
+    "r",
+    [
+        row(day=DAYS[41]),
+        row(day=DAYS[41], reason="failure", ret=-0.9),
+        row(day=DAYS[41], reason="move", ret=0.0),
+        row(day=DAYS[41], reason="unknown", ret=None, basis="assumed"),
+        row(day=DAYS[26]),  # one session beyond the tolerance
+        row(day=date(2026, 6, 1)),  # long after the period
+    ],
+)
+def test_one_share_the_table_says_traded_after_our_last_price_refuses_the_run(r, tmp_path):
+    ledger = tmp_path / "ledger"
+    with pytest.raises(QuantLabError, match=HOLE) as e:
+        run(market(), r, options=RunOptions(ledger=ledger))
+    assert f"B (last price {LAST}, last traded {r.exit_day}, " in e.value.message
+    assert not (ledger / "entries.jsonl").exists()  # before the search ledger's entry
+    if r.exit_day == DAYS[41]:
+        assert "21 sessions missing" in e.value.message
+
+
+def test_half_the_market_missing_names_every_share():
+    w = market(gone=dict.fromkeys(("B", "C", "D"), month(False)), names=NAMES)
+    with pytest.raises(QuantLabError, match=HOLE) as e:
+        run(w, *[row(x, day=DAYS[41]) for x in "BCD"], **WIDE)
+    assert e.value.message.startswith("3 share(s)") and all(
+        f"{x} (last price" in e.value.message for x in "BCD"
+    )
+
+
+def test_within_the_tolerance_the_reason_is_booked_and_no_loss_invented():
+    res = run(market(), row(day=DAYS[25]))
+    assert [x.booking.case for x in res.exits] == ["takeover_assumed"] and res.booking_curve[-1][1] == 1.0
+
+
+def test_a_hole_that_fills_again_costs_nothing():
+    """One share without a price for a month, then its true exit: the first exit is undone, the last one matched."""
+    res = run(market(gone={"B": lambda i: 20 < i <= 41 or i > 50}), row(day=DAYS[50], ret=0.02))
+    assert [(x.booking.case, x.reversed) for x in res.exits] == [
+        ("no_row", True),
+        ("takeover_measured", False),
+    ]
+    assert res.booking_curve[-1][1] == pytest.approx(1.01)
+
+
+def test_what_is_not_a_hole_is_not_refused():
+    n = len(DAYS)
+    late = market(gone={"B": lambda i: i > n - 6})  # the period ends before any exit is booked
+    assert run(late, row(day=date(2024, 6, 3))).exits == []
+    out = {"universe": {"static": {"entities": ["A"]}}}  # B has prices and is not in the universe
+    assert run(market(), row(day=DAYS[41]), **out).exits == []
+    days = CAL.sessions_in_range(date(2024, 1, 2), date(2024, 8, 30))
+    twice = market(gone={"B": lambda i: 20 < i < 100 or i > 120}, days=days)  # a row for the second life only
+    assert [x.booking.case for x in run(twice, row(day=days[120])).exits] == ["no_row", "takeover_measured"]
+
+
+def test_a_members_universe_is_checked_on_who_was_ever_a_member():
+    w = market()
+    for e in "AB":
+        w.member(e, DAYS[0], 1)
+    over = {"universe": {"members": {"source": "mkt", "series_id": "members"}}}
+    with pytest.raises(QuantLabError, match=HOLE):
+        run(w, row(day=DAYS[41]), **over)
+    w = market()
+    w.member("A", DAYS[0], 1)
+    w.member("B", DAYS[0], 0)
+    assert run(w, row(day=DAYS[41]), **over).exits == []
+
+
+def test_a_cut_run_does_not_mistake_the_future_for_a_hole():
+    """The look-ahead reruns stop inside B's hole, where its later exit row is not yet explained by its later
+    prices: they book what the run booked, and never refuse."""
+    from quant_lab.backtest.lookahead import lookahead_test
+
+    w = market(gone={"B": lambda i: 20 < i <= 41 or i > 50})
+    s, cat = sheet(w, schedule={"daily": True}), catalog(w, [row(day=DAYS[50], ret=0.02)])
+    res = run_backtest(s, cat, options=RunOptions(ledger=False, statistic=False, lookahead=False))
+    rep = lookahead_test(s, cat, res, k=2, extra=(21, 25, 27, 30, 40, 43, 52, 57))
+    assert rep.status == "passed", rep.box_text()
+
+
 # --- before the run -------------------------------------------------------------------------------------------
 
 
@@ -357,6 +460,8 @@ def test_validate_reads_the_table_as_the_run_does(tmp_path):
     assert [(p.path, p.code) for p in v.errors] == [(at, "exit_rows_too_close")]
     _, v = _validated(tmp_path / "ids", [row(entity="BBB")])
     assert [p.path for p in v.warnings if p.code == "exits_name_no_entity"] == [at]
+    _, v = _validated(tmp_path / "hole", [row(day=DAYS[41])])
+    assert [(p.path, p.code) for p in v.errors] == [(at, HOLE)]
     path, _ = _validated(tmp_path / "bad", [row()])
     f = path.parent / "exits.csv"
     f.write_text(f.read_text(encoding="utf-8").replace("0.02", "-30"), encoding="utf-8")

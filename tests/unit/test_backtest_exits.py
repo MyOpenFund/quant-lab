@@ -43,7 +43,7 @@ def cases(res) -> list[tuple]:
         (row(reason="unknown", ret=None, basis="assumed"), -0.3, "unknown"),
         (row(entity="B2"), -0.3, "no_row"),  # the other share of the same company
         (row(day=DAYS[18]), -0.01, "takeover_assumed"),  # two sessions off: the reason, not the return
-        (row(day=DAYS[26]), -0.3, "no_row"),  # one session beyond the tolerance
+        (row(day=DAYS[14]), -0.3, "no_row"),  # one session beyond the tolerance, before the last price
     ],
 )
 def test_a_long_books_the_return_of_its_case(r, ret, case):
