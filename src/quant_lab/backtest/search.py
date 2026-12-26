@@ -107,6 +107,7 @@ __all__ = [
     "rho_bar_matrix",
     "search_counts",
     "seed_twin_in_other_family",
+    "seed_twin_runs",
     "seedless_hash",
     "since_run",
     "statistic_key",
@@ -575,16 +576,65 @@ def null_draws_file(run_id: str) -> str:
 def write_null_draws(path: str | Path | None, run_id: str, legs: Mapping[str, Mapping[str, Any]]) -> None:
     """Write the null draws of the recorded run ``run_id`` (``legs``: kind -> ``{tail, observed, observed_net,
     compared, net}``, the draws' statistics as the p reads them, NaN as null) to ``null_draws_file`` in the ledger,
-    atomically, so a later seed twin pools them (``read_null_draws``). Not chained: the file holds draws, not a
-    trial; a missing or changed file makes a twin's pooled p unavailable, never smaller."""
+    atomically, so a later seed twin pools them (``read_null_draws``). Not chained: a missing file makes a twin's
+    pooled p unavailable, but an edited one can change it (the ledger's tamper evidence covers the entries and the
+    series files, not these)."""
     root = resolve_ledger(path)
     target = root / null_draws_file(run_id)
     body = {"schema": NULL_DRAWS_SCHEMA, "run_id": run_id, "legs": json_safe(dict(legs))}
     with _ledger_io():
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".json.tmp")
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")  # one per writer
         tmp.write_text(_dumps(body), encoding="utf-8")
         os.replace(tmp, target)
+
+
+def seed_twin_runs(
+    entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None = None
+) -> list[tuple[str, bool]]:
+    """The seed twins of the run ``current_run_id`` on its ledger prefix, whatever their family or sheet id, in
+    ledger order: ``(run_id, series_ok)`` for each earlier completed, uncut ``run`` (not a dry run) whose start
+    records the run's settings without the seed (``_setting_of``) and whose comparable series file
+    (``statistic_key``) is the run's; ``series_ok`` false for one whose start records the run's ``seedless_hash``
+    but whose series file is missing or does not match its sha256 (it cannot be told apart from a twin, so its
+    draws count as missing). Empty when the run's own series cannot be read."""
+    root = resolve_ledger(path)
+    prefix = ledger_prefix(entries, current_run_id)
+    starts = {e.run_id: e for e in prefix if e.kind == "start"}
+    cur_s = starts.get(current_run_id)
+    cur_c = next((e for e in prefix if e.kind == "complete" and e.run_id == current_run_id), None)
+    if cur_s is None or cur_c is None:
+        return []
+
+    def key_of(c: LedgerEntry) -> str | None:
+        f = root / c.series_file
+        if not f.is_file():
+            return None
+        raw = f.read_bytes()
+        if _sha(raw) != c.series_sha256:
+            return None
+        df = pd.read_parquet(io.BytesIO(raw), columns=["date", "statistic"])
+        return statistic_key(df["date"].to_numpy(dtype=object), df["statistic"].to_numpy(dtype=float))
+
+    own = key_of(cur_c)
+    if own is None:
+        return []
+    want = (cur_c.quantity, _benchmark(cur_s), cur_s.currency, cur_c.frequency)
+    out: list[tuple[str, bool]] = []
+    for c in prefix:
+        s = starts.get(c.run_id)
+        if c.kind != "complete" or c.run_id == current_run_id or s is None or s.cut or s.kind_of_run != "run":
+            continue
+        if (c.quantity, _benchmark(s), s.currency, c.frequency) != want or _setting_of(s) != _setting_of(
+            cur_s
+        ):
+            continue
+        k = key_of(c)
+        if k == own:
+            out.append((c.run_id, True))
+        elif k is None and s.seedless_hash is not None and s.seedless_hash == cur_s.seedless_hash:
+            out.append((c.run_id, False))
+    return out
 
 
 def read_null_draws(path: str | Path | None, run_id: str) -> dict[str, Any] | None:
@@ -1107,9 +1157,7 @@ class TrialSet:
       counts the extra settings an identical series was put to (any variant field but the seed: a direction, a
       threshold, an evaluation setting; ``seedless_hash``), each a trial [OURS: a setting picked after seeing the
       data is a search]; ``seed_variants`` counts the variants storing an identical series under the same settings
-      and another seed: no trial, disclosed (``seed_variants``); ``seed_twins`` the run ids of the run's own seed
-      twins (the other trials storing its series under its settings), in ledger order, whose null draws the
-      evaluation pools with the run's (rule 9 of the daily review of 2026-12-24). ``n_eff <= n``;
+      and another seed: no trial, disclosed (``seed_variants``). ``n_eff <= n``;
       ``n_eff_unreliable`` when ``n_comparable`` exceeds the run's observation count.
     - ``not_comparable`` counts variants by reason: ``quantity``, ``benchmark``, ``currency``, ``frequency``
       (independent) and ``no_series`` (no completion: killed, failed or in flight); ``series_missing`` and
@@ -1131,12 +1179,9 @@ class TrialSet:
     min_common: int = COMMON_DATES_MIN["session"]
     test_variants: int = 0
     seed_variants: int = 0
-    seed_twins: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
-        d = asdict(self)
-        d["seed_twins"] = list(self.seed_twins)
-        return d
+        return asdict(self)
 
 
 class RhoBar(NamedTuple):
@@ -1336,8 +1381,6 @@ def _trial_set(
     cols: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     seen: set[tuple] = set()  # (test, statistic key) of the trials with a read series
     same_series: dict[str, dict[tuple, int]] = {}  # statistic key -> (direction, threshold) -> trials
-    groups: dict[tuple, list[str]] = {}  # (statistic key, setting) -> the run ids storing it, in ledger order
-    cur_group: tuple | None = None
     merged = 0
     for v in order:
         c = latest.get(v)
@@ -1378,10 +1421,6 @@ def _trial_set(
             seen.add(sk)
         comparable.append(c)
         if skey is not None:  # one column per distinct series: an identical one is a test of it, or a seed
-            g = (skey, _setting_of(s))
-            groups.setdefault(g, []).append(c.run_id)
-            if c.run_id == cur_c.run_id:
-                cur_group = g
             tests = same_series.setdefault(skey, {})
             tests[_setting_of(s)] = tests.get(_setting_of(s), 0) + 1
             if sum(tests.values()) > 1:
@@ -1410,7 +1449,6 @@ def _trial_set(
         n_eff=float(n_eff), n_eff_unreliable=n_c > t_obs, trial_sharpe_var=var, trial_var_n=len(sharpes),
         n_measured=rb.n_measured, not_comparable=dict(sorted(reasons.items())), merged_identical=merged,
         min_common=min_common, test_variants=test_variants, seed_variants=seed_variants,
-        seed_twins=tuple(r for r in groups.get(cur_group, []) if r != cur_c.run_id) if cur_group else (),
     )  # fmt: skip
 
 

@@ -62,11 +62,13 @@ def test_the_twins_draws_are_pooled_into_one_p(twins):
         pooled += _compared(r)
         want, used, _ = monte_carlo_p(np.asarray(pooled), main.observed, main.tail)
         assert r.evaluation.search.trials.seed_variants == k
+        assert main.draws == DRAWS * (k + 1)
         assert r.evaluation.decision["null_p"] == pytest.approx(want)
         assert main.p == pytest.approx(want) and main.n_used == used
         if k:
             info = main.details["pooled"]
             assert info["seed_twins"] == k and info["draws"] == DRAWS * (k + 1) and info["missing"] == 0
+            assert info["own_draws"] == DRAWS
             own, _, _ = monte_carlo_p(np.asarray(_compared(r)), main.observed, main.tail)
             assert info["p_own"] == pytest.approx(own)
             assert "null_pooled_over_seed_twins" in [d.code for d in main.disclosures]
@@ -105,7 +107,6 @@ def test_another_sheet_is_not_pooled(tmp_path):
     other = {"model": {"name": "momentum", "version": "1", "params": {"lookback": 10, "skip": 0}}}
     r = _run(w, cat, tmp_path / "ledger", tmp_path / "b", 1, signal=other)
     assert "pooled" not in r.evaluation.nulls.main.details
-    assert r.evaluation.search.trials.seed_twins == ()
 
 
 def test_an_unrecorded_run_writes_no_draws(tmp_path):
@@ -123,4 +124,55 @@ def test_the_time_shift_is_not_pooled(twins):
     root, runs = twins
     r = runs[-1]
     own = replace(r.evaluation.nulls.main, kind="time_shift", details={})
-    assert ev._pooled(own, root / "ledger", r.evaluation.search.trials.seed_twins) is own
+    twins = [(x.ledger["run_id"], True) for x in runs[:-1]]
+    assert ev._pooled(own, root / "ledger", twins, 2) is own
+
+
+def _first_then(tmp_path, first_over: dict, second_over: dict, second_seed: int = 1, between=None):
+    w = game_world()
+    cat = w.catalog()
+    first = _run(w, cat, tmp_path / "ledger", tmp_path / "a", 0, **first_over)
+    if between is not None:
+        between(tmp_path / "ledger", first)
+    return first, _run(w, cat, tmp_path / "ledger", tmp_path / "b", second_seed, **second_over)
+
+
+def test_a_twin_in_another_family_is_pooled(tmp_path):
+    """Review of #19: another family name plus another seed is still the same series."""
+    _, second = _first_then(tmp_path, {}, {"family": "elsewhere"})
+    assert second.evaluation.nulls.main.details["pooled"]["seed_twins"] == 1
+
+
+def test_a_twin_whose_series_file_is_gone_counts_as_missing(tmp_path):
+    """Review of #19: removing the earlier seed's series file must not remove the twin."""
+    from quant_lab.backtest.search import series_file_of
+
+    def drop(led, first):
+        (led / series_file_of(first.ledger["run_id"])).unlink()
+
+    _, second = _first_then(tmp_path, {}, {}, between=drop)
+    assert second.evaluation.nulls.main.details["pooled"]["missing"] == 1
+    assert "seed_twin_draws_missing" in second.evaluation.decision["degraded_reasons"]
+
+
+def test_the_same_seed_under_another_id_is_not_pooled_twice(tmp_path):
+    """Review of #19: the same seed draws the same draws: pooling them would only shrink the p."""
+    first, second = _first_then(tmp_path, {}, {"id": "other-id"}, second_seed=0)
+    main = second.evaluation.nulls.main
+    assert "pooled" not in main.details and main.p == pytest.approx(first.evaluation.nulls.main.p)
+
+
+@pytest.mark.parametrize("damage", ["short", "strings"])
+def test_a_damaged_draws_file_counts_as_missing(tmp_path, damage):
+    def edit(led, first):
+        f = led / null_draws_file(first.ledger["run_id"])
+        body = json.loads(f.read_text(encoding="utf-8"))
+        leg = body["legs"]["relabel"]
+        if damage == "short":
+            leg["compared"] = leg["compared"][:-1]
+        else:
+            leg["compared"] = ["x"] * len(leg["compared"])
+        f.write_text(json.dumps(body), encoding="utf-8")
+
+    _, second = _first_then(tmp_path, {}, {}, between=edit)
+    assert second.evaluation.nulls.main.details["pooled"]["missing"] == 1

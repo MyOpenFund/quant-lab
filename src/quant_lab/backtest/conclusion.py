@@ -343,8 +343,9 @@ REASONS: dict[str, tuple[str, str | None, str]] = {
     "null_p_floor_above_level": ("the shuffle test cannot reach a small enough chance with this universe",
                                  "evaluation.nulls.kind", "use the time shift or a larger universe"),
     "seed_twin_draws_missing": ("an earlier seed of this sheet has no stored shuffle draws to pool with this run's",
-                                "evaluation.nulls.draws",
-                                "run the earlier seeds again so their draws are stored, then this one"),
+                                None,
+                                ("evaluate the earlier seeds first (or run them again) so their draws are stored, "
+                                 "then this one")),
     "bankrupt": ("the book went bankrupt", "portfolio.gross", "lower the leverage or check the strategy"),
     "net_leg_reference_bankrupt": ("the matched book went bankrupt first", "evaluation.net_leg",
                                    "judge the book against cash or lower its exposure"),

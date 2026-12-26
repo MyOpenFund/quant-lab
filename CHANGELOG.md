@@ -7,8 +7,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 
 - **Seed twins share one shuffle test** (rule 9 of the daily review of 2026-12-24). A recorded run keeps the draws
   of its relabelling and random-text legs in its ledger (`nulls/<run_id>.json`, `search.write_null_draws`); a run
-  whose sheet was run before with another seed (`trials.seed_twins`) takes the leg's p over its own draws and its
-  twins' (`details.pooled`, disclosure `null_pooled_over_seed_twins`), so a new seed no longer redraws the shuffle
+  whose sheet was run before with another seed, in any family (`search.seed_twin_runs`), takes the leg's p over
+  its own draws and its twins', one run per seed (`details.pooled`, disclosure `null_pooled_over_seed_twins`), so a new seed no longer redraws the shuffle
   test for free; a twin without stored draws is the degraded reason `seed_twin_draws_missing` (blocks
   `significant` only).
 

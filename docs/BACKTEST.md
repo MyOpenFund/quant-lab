@@ -1973,37 +1973,21 @@ test writes to the home directory and no test's runs change another's counts.
 
 **Seed twins share one shuffle test** (rule 9 of the daily review of 2026-12-24). A recorded run writes the draws
 of its seeded null legs (relabelling, random text; `evaluate.POOLED_NULL_KINDS`) to `nulls/<run_id>.json`
-(`search.write_null_draws`, schema `quant-lab/ledger-null-draws/v1`: per leg its tail, what it compares on, the
-observed values and each draw's compared and net statistic, with whether it went bankrupt without a t). A run with
-seed twins in its prefix (`trials.seed_twins`) takes its leg's p over its own draws and theirs: one Phipson–Smyth
-p, its own observed value against every draw (`details.pooled`: `seed_twins`, `draws`, `missing`, `p_own`,
-`p_net_own`; disclosure `null_pooled_over_seed_twins`), so another seed is a larger shuffle test, never a second
-chance at it. A twin whose draws are not stored (recorded before them, or the file removed) makes the pooled p
-unavailable: the degraded reason `seed_twin_draws_missing`, a shuffle-test reason that blocks only
-`significant` (its fix: run the earlier seeds again, then this one). The time shift enumerates offsets no seed
-moves: it is not pooled. The draw files are not chained: they hold draws, not trials, and a missing or changed one
-can only withhold a pooled p.
-- A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
-  variant hash, the declared `family` (`None` when undeclared), the
-  hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
-  version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
-  `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
-  `stop_at` (a cut run), `prepared` and the sheet's `useful_gain` (absent from entries written before it;
-  `search.useful_gain_changed(prefix, start)` lists the other values the family's earlier starts recorded, a start
-  without the field counting as the default 0.01).
-- At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
-  statistic's count `n`, `frequency`, `quantity`, non-annualised Sharpe, skewness, non-excess kurtosis and mean
-  (`estimate`). The series file holds `date`, `attribution_return` (at the session closes, as session statistics are dated) and `statistic`, NaN where the
-  other has none; `date` is an ISO date, or an aware instant in UTC ISO form, so two decisions on one day are
-  two keys (a naive instant other than midnight is `[ledger_bad_series]`). The file and its directory are
-  synced before the entry is written. The statistic is the run's registered statistic series
-  (`res.statistic`, see [the registered statistic](#the-registered-statistic)); a run without one (cut by
-  `stop_after` or `stop_at`, or run with `statistic=False`) stores its per-session excess return at the session
-  closes, under quantity `excess_return`. Internal reruns (look-ahead, benchmark) pass `ledger=False` and
-  `statistic=False`: they record nothing and carry no statistic.
-- A run that raises writes a `fail` entry with the error's code (or its type name). A run killed between its
-  start and its end keeps its start alone; it still counts as a run and as an independent variant.
-- No entry names an absolute path or a host.
+(`search.write_null_draws`, schema `quant-lab/ledger-null-draws/v1`: per leg the seed, the draw count, the tail,
+what it compares on, the observed values and each draw's compared and net statistic, with whether it went bankrupt
+without a t). Its seed twins are found on its whole prefix, whatever their family or sheet id
+(`search.seed_twin_runs`): earlier completed, uncut runs whose start records its settings without the seed and
+whose series file is its own. The run takes its leg's p over its own draws and theirs, one run per seed (the same
+seed draws the same draws): one Phipson–Smyth p, its own observed value against every draw (`details.pooled`:
+`seed_twins`, `draws`, `own_draws`, `missing`, `p_own`, `p_net_own`; disclosure `null_pooled_over_seed_twins`;
+the leg's `draws` and `n_used` count every pooled draw), so another seed is a larger shuffle test, never a second
+chance at it. A twin whose draws are not stored or not usable (recorded before them, a file removed or damaged),
+or whose series file is missing while its start records the run's `seedless_hash`, makes the pooled p
+unavailable: the degraded reason `seed_twin_draws_missing`, a shuffle-test reason that blocks only `significant`.
+The evaluation reads the twins' files when it runs: a lazily evaluated run read before its earlier twins were
+evaluated gets the reason too (evaluate the earlier seeds first). The time shift enumerates offsets no seed moves:
+it is not pooled. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
+change it (the ledger's tamper evidence covers its entries and series files, not these) [OURS: open].
 
 **Integrity.**
 - Every read and write takes an exclusive lock on `ledger.lock` (`fcntl.flock`; `msvcrt.locking` on Windows),
@@ -2132,9 +2116,8 @@ equal the run's; otherwise it counts as independent, by reason (`not_comparable`
   direction, a threshold, an evaluation setting; entries written before it, by direction and threshold, so the
   same sheet recorded by an earlier version counts once more): each is a trial [OURS: a setting picked after the
   data is a search], disclosed `test_variants`. Variants storing an identical series with the same settings under
-  another seed or another sheet id are no trial, disclosed `seed_variants`; they are the run's seed twins
-  (`trials.seed_twins`, their run ids), and a seed draws the relabelling and the random text again, so their null
-  draws are pooled (below). N_eff never exceeds N.
+  another seed or another sheet id are no trial, disclosed `seed_variants`; a seed draws the relabelling and the
+  random text again, so the null draws of seed twins are pooled (below). N_eff never exceeds N.
   The linear formula over-corrects clustered families: two clusters of 25 near-identical variants give ρ̄ 0.49 and
   N_eff 26 where 2 trials are true, so the false-alarm rate falls to about 0.4 % (inherited from eq. (9)).
   `family_small_ledger_large` reads every comparable series file of the ledger again (the family's are read for
