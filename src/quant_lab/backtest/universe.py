@@ -12,7 +12,8 @@
 
 ``DelistingPolicy``: an entity whose prices stop is closed at its mark times
 ``1 + exit_return``, adverse to the position (long ``return_long``, default -30 %, Shumway 1997; short
-``return_short``, default 0 %, no windfall). It is stale when at least ``stale_sessions`` sessions lie strictly
+``return_short``, default 0 %, no windfall), or at the return a declared table of exits gives it (``exit_for``,
+``quant_lab.backtest.exits``). It is stale when at least ``stale_sessions`` sessions lie strictly
 between its mark and the session [OURS: the open interval leaves one session of grace for publication].
 
 A price file that stops is not a wave of delistings: when, within a window of ``stale_sessions + 1`` closes, a share of
@@ -27,12 +28,13 @@ stopping together, sparse names below the share and forward-filled ends.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 
 import numpy as np
 import pandas as pd
 
+from quant_lab.backtest.exits import ExitBooking, ExitTable
 from quant_lab.backtest.instruments import Disclosure
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
@@ -50,15 +52,44 @@ class DelistingPolicy:
     stale_sessions: int = 5
     return_long: float = -0.30
     return_short: float = 0.0
+    takeover_long: float = 0.0
+    takeover_short: float = 0.0
+    table: ExitTable | None = None
 
     @classmethod
-    def from_sheet(cls, sheet) -> DelistingPolicy:
+    def from_sheet(cls, sheet, table: ExitTable | None = None) -> DelistingPolicy:
+        """The sheet's policy; ``table`` is its table of exits (``exits.exit_table``), without which every exit is
+        booked at ``delisting_return``."""
         d = sheet.universe.delisting
-        return cls(d.stale_sessions, d.delisting_return.long, d.delisting_return.short)
+        out = cls(d.stale_sessions, d.delisting_return.long, d.delisting_return.short)
+        if table is None or d.exits is None:
+            return out
+        t = d.exits.takeover_return
+        return replace(out, takeover_long=t.long, takeover_short=t.short, table=table)
 
     def exit_return(self, value: float) -> float:
         """The exit return for a position of signed ``value``: adverse to the position."""
         return self.return_long if value > 0 else self.return_short
+
+    def exit_for(self, entity: str, mark: date, value: float) -> ExitBooking:
+        """What the exit of ``entity``, last priced at ``mark``, books on a position of signed ``value``, and why.
+        A row's own return is booked when it was measured from the price of ``mark``; any other takeover books
+        ``takeover_return``, a move nothing, and the rest ``exit_return``."""
+        row = self.table.match(entity, mark) if self.table is not None else None
+        if row is None:
+            return ExitBooking(entity, mark, self.exit_return(value), "no_row")
+        if row.reason == "move":
+            return ExitBooking(entity, mark, 0.0, "move", row)
+        if row.reason == "unknown":
+            return ExitBooking(entity, mark, self.exit_return(value), "unknown", row)
+        measured = row.basis == "measured"
+        if measured and self.table.session_of(row.exit_day) == mark:
+            return ExitBooking(entity, mark, float(row.ret), f"{row.reason}_measured", row)
+        if row.reason == "takeover":
+            r = self.takeover_long if value > 0 else self.takeover_short
+        else:
+            r = self.exit_return(value)
+        return ExitBooking(entity, mark, r, f"{row.reason}_assumed", row, day_differs=measured)
 
     def is_stale(self, calendar: TradingCalendar, mark: date, session: date) -> bool:
         return calendar.sessions_strictly_between(mark, session) >= self.stale_sessions

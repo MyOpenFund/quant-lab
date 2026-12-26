@@ -330,6 +330,29 @@ class DelistingReturn(_Strict):
     short: float = Field(default=0.0, gt=-1.0, description="The return applied to a short position.")
 
 
+class TakeoverReturn(_Strict):
+    """The return booked for a takeover whose own return was not measured."""
+
+    long: float = Field(default=0.0, gt=-1.0, description="The return applied to a long position.")
+    short: float = Field(default=0.0, gt=-1.0, description="The return applied to a short position.")
+
+
+class ExitsSpec(_Strict):
+    """A table saying why each share left the market, read only when an exit is booked."""
+
+    source: Name = Field(
+        description="The declared source of the table (kind files, name exits).", examples=["exits"]
+    )
+    match_sessions: int = Field(
+        default=5, ge=0, description="How many sessions a row's exit_day may be from the last price for its "
+        "reason to be used, at most stale_sessions; its measured return needs the exact day.",
+    )  # fmt: skip
+    takeover_return: TakeoverReturn = Field(
+        default_factory=TakeoverReturn,
+        description="The return booked for a takeover without a usable measured return (0: paid at the last price).",
+    )
+
+
 class DelistingSpec(_Strict):
     """When a name that stops printing is closed, and at what return."""
 
@@ -360,6 +383,11 @@ class DelistingSpec(_Strict):
         default=0.9, gt=0.0, le=1.0, description="The share of a class's names printing sparsely that refuses the "
         "run (sparse_prints) when the class has no price-stop share (prices_stop_share none or off).",
     )  # fmt: skip
+    exits: ExitsSpec | None = Field(
+        default=None,
+        description="A table of exits (takeover, move, failure, unknown) with their returns; none books every exit "
+        "at delisting_return.",
+    )
 
 
 class UniverseSpec(_Strict):
@@ -1227,6 +1255,8 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
         refs.append(("cash.rate.source", s.cash.rate.source))
     if s.universe.members is not None:
         refs.append(("universe.members.source", s.universe.members.source))
+    if s.universe.delisting.exits is not None:
+        refs.append(("universe.delisting.exits.source", s.universe.delisting.exits.source))
     for path, src in refs:
         if src not in s.sources:
             out.append(
@@ -1244,6 +1274,15 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
                 "schedule.close_margin", "margin_without_close", f"close_margin ({sc.close_margin} minutes) "
                 f"moves a decision taken at the close; schedule.time is {sc.time!r}",
                 'set schedule.time to close, or remove close_margin',
+            )
+        )  # fmt: skip
+    if dl.exits is not None and dl.exits.match_sessions > dl.stale_sessions:
+        out.append(
+            _problem(
+                "universe.delisting.exits.match_sessions", "match_beyond_stale",
+                f"match_sessions ({dl.exits.match_sessions}) is above stale_sessions ({dl.stale_sessions}): a row could "
+                "be dated after the close that books its exit",
+                f"set match_sessions to {dl.stale_sessions} or less, or raise stale_sessions",
             )
         )  # fmt: skip
     if dl.reuse_after_sessions < dl.stale_sessions + 2:
@@ -1313,6 +1352,11 @@ def _raw_source_refs(raw: Mapping[str, Any]) -> list[SheetProblem]:
         ref = b.get(key) if isinstance(b, Mapping) else None
         if isinstance(ref, Mapping):
             refs.append((path, ref.get("source")))
+    b = raw.get("universe")
+    b = b.get("delisting") if isinstance(b, Mapping) else None
+    ref = b.get("exits") if isinstance(b, Mapping) else None
+    if isinstance(ref, Mapping):
+        refs.append(("universe.delisting.exits.source", ref.get("source")))
     return [
         _problem(path, "unknown_source", f"no source {src!r}", f"declare it under sources or use one of {sorted(sources)}")
         for path, src in refs
@@ -1419,6 +1463,8 @@ def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
     d.pop("label", None)
     d.pop("description", None)
     d["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "config"} for k, v in d["sources"].items()}
+    if sheet.universe.delisting.exits is None:  # added later: a sheet without it keeps the hash it had
+        d["universe"]["delisting"].pop("exits", None)
     if params:
         m = sheet.signal.model
         dumped = _params_dump(m.name, m.version, m.params)
@@ -1428,7 +1474,8 @@ def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
 
 
 def canonical_sheet(sheet: StrategySheet) -> dict:
-    """The hashed content: defaults filled, without label, description and source configs; the model's params
+    """The hashed content: defaults filled, without label, description, source configs and a table of exits that is
+    not declared (``universe.delisting.exits: null``, so the sheets written before it keep their hash); the model's params
     as the model validates them (``models.base.params_dump``: defaults filled, values coerced; a plugin is read
     only for a model and version the registry lacks; an unknown model or version keeps its params as written,
     and the hash is provisional (``sheet_hash_status``); refused params raise ``[bad_model_params]``)."""
@@ -1635,7 +1682,10 @@ def _field_default(info) -> tuple[bool, Any]:
 def _jsonable(v: Any) -> Any:
     from pydantic_core import to_jsonable_python
 
-    return to_jsonable_python(v.model_dump(mode="json", by_alias=True) if isinstance(v, BaseModel) else v)
+    out = to_jsonable_python(v.model_dump(mode="json", by_alias=True) if isinstance(v, BaseModel) else v)
+    if isinstance(v, DelistingSpec) and v.exits is None:
+        del out["exits"]  # as ``_canonical`` leaves it out
+    return out
 
 
 def _variant_leaves(model: BaseModel, canonical: dict, prefix: str = "") -> dict[str, Any]:

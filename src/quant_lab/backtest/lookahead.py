@@ -37,7 +37,7 @@ import dataclasses
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -261,10 +261,15 @@ class _VariantVectors:
 
 
 def _variant_catalog(
-    catalog, variant: Variant, t: datetime, rng: np.random.Generator, n_inject: int
+    catalog, variant: Variant, t: datetime, rng: np.random.Generator, n_inject: int, tz: Any = UTC
 ) -> Catalog:
-    """``catalog`` truncated at ``t`` or with future rows injected after it, its vector sources wrapped."""
-    out = catalog.truncated(t) if variant == "truncated" else catalog.with_future_rows(t, rng, n_inject)
+    """``catalog`` truncated at ``t`` or with future rows injected after it, its vector sources wrapped. A table of
+    exits is cut at ``t``'s date in ``tz``, the calendar's time zone: the exits of that day are not known yet."""
+    day = t.astimezone(tz).date()
+    if variant == "truncated":
+        out = catalog.truncated(t, exits_before=day)
+    else:
+        out = catalog.with_future_rows(t, rng, n_inject, exits_before=day)
     vectors = [n for n in catalog.names() if isinstance(catalog.get(n), VectorSource)]
     if not vectors:
         return out
@@ -423,7 +428,7 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
         rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
         opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(job.inputs), lookahead=False,
                           measure_cache=job.measure_cache, ledger=False, statistic=False)  # fmt: skip
-        r = rerun(variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject), opts)
+        r = rerun(variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject, job.cal.tz), opts)
         if r is not None:
             record(variant, _compare(_cut_checks(real, r, j, t)))
         step()
@@ -434,7 +439,9 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
     opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
                       inputs=_fresh_inputs(job.inputs), lookahead=False, measure_cache=job.measure_cache,
                       ledger=False, statistic=False)  # fmt: skip
-    r = rerun("truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject), opts)
+    r = rerun(
+        "truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject, job.cal.tz), opts
+    )
     if r is not None:
         record("truncated", _compare(_booking_checks(real, r, u)))
     step()
