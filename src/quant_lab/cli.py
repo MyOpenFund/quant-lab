@@ -66,6 +66,7 @@ import dataclasses
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -771,12 +772,18 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
     if not journal_ok and out["status"] is not None and "journal_check_failed" not in codes:
         sentence, _field, fix = REASONS["journal_check_failed"]
         said = f"{sentence} ({fix})"
-        text = (f"{str(out['text']).rstrip('.')}; {said}." if out["status"] == "cannot_answer"
-                and isinstance(out["text"], str) else f"Cannot answer: {said}.")  # fmt: skip
-        head = TEMPLATES["gain.journal_broken"]
-        out.update(
-            status="cannot_answer", text=text, gain=None if out["gain"] is None else head + out["gain"]
-        )
+        read_ahead = (
+            "lookahead_failed" in codes
+        )  # keep its sentence, then the journal's (as conclude orders them)
+        text = (f"{str(out['text']).rstrip('.')}; {said}." if read_ahead and isinstance(out["text"], str)
+                else f"Cannot answer: {said}.")  # fmt: skip
+        gain = out["gain"]
+        if isinstance(gain, str):
+            ahead = TEMPLATES["gain.read_ahead"]
+            rest = gain.removeprefix(ahead)
+            rest = re.sub(r"^(Yes|No|Even|Not measured|No answer): ", "As booked: ", rest)
+            gain = (ahead if gain.startswith(ahead) else "") + TEMPLATES["gain.journal_broken"] + rest
+        out.update(status="cannot_answer", text=text, gain=gain)
     return out
 
 

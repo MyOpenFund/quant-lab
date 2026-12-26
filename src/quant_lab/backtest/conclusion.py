@@ -179,9 +179,7 @@ def leg_of(body: Mapping[str, Any]) -> Leg | None:
     elif kind == "net_leg" and (body.get("net_leg") or {}).get("judged"):
         against = ((inf.get("extra") or {}).get("against")) or (body.get("net_leg") or {}).get("against")
         reference = _NET_REFERENCE.get(str(against), "matched_book")
-    elif kind == "net_leg":  # the net leg could not judge (exposure clamped): no matched book ran
-        reference = _RETURN_REFERENCE.get(q, "cash")
-    else:
+    else:  # a net leg that could not judge (exposure clamped) ran no matched book: the registered reference
         reference = _RETURN_REFERENCE.get(q, "cash")
     mde = (body.get("mde") or {}).get(q) or {}
     used = max(_num(count) or 1.0, 1.0)
@@ -808,7 +806,9 @@ def integrity_reasons(body: Mapping[str, Any]) -> list[str]:
 
 def _market(body: Mapping[str, Any]) -> tuple[float | None, float | None, bool]:
     """``(beta, alpha p, unmeasured)``: the stored Dimson beta to the benchmark and the alpha comparison's
-    uncorrected p (both or neither), and whether the result says no benchmark was declared."""
+    uncorrected p (both or neither), and whether the result says no benchmark was declared. The comparison is
+    one-sided in the hypothesis' direction, ``greater`` for a two-sided one (``evaluate._comparison_direction``): a
+    two-sided hypothesis reads its two-sided p, ``2 min(p, 1 - p)``."""
     alpha = ((body.get("comparisons") or {}).get("alpha")) or {}
     if not isinstance(alpha, Mapping):
         return None, None, False
@@ -816,6 +816,8 @@ def _market(body: Mapping[str, Any]) -> tuple[float | None, float | None, bool]:
     p = _num(alpha.get("p_one_sided")) if alpha.get("reason") is None else None
     if beta is None or p is None:
         return None, None, alpha.get("reason") == "no_benchmark"
+    if ((body.get("hypothesis") or {}).get("direction")) == "two_sided":
+        p = min(1.0, 2.0 * min(p, 1.0 - p))
     return beta, p, False
 
 
@@ -934,7 +936,7 @@ def conclude(
         head = (TEMPLATES["gain.read_ahead"] if gain["read_ahead"] else "") + (
             TEMPLATES["gain.journal_broken"] if gain["journal_broken"] else ""
         )
-        gain["text"] = head + gain["text"]
+        gain["text"] = head + re.sub(r"^(Yes|No|Even|Not measured|No answer): ", "As booked: ", gain["text"])
     thing = gain["thing"]
     numbers["settle_word"] = (
         thing
@@ -953,6 +955,8 @@ def conclude(
     block["text"] = _status_text(block, leg, status, case)
     block["why"] = fill(WHY[_why_key(leg, status, case)], block)
     block["next"] = _next(status, case, reasons, leg is not None and leg.quantity == "signal_link")
+    if leg is not None and leg.quantity == "alpha":  # alpha already removes the market exposure
+        block["next"] = [a for a in block["next"] if a["field"] != "comparisons" or status != "significant"]
     return json_safe(block)
 
 
@@ -970,7 +974,9 @@ def conclusion_of(result: Any, *, sheet: Any = None) -> dict[str, Any]:
         stored, body = result.get("conclusion"), dict(result)
     else:
         stored, body = result.conclusion, None
-    if stored is not None:
+    gated = integrity_reasons(body if body is not None else result.model_dump(mode="json", by_alias=True))
+    stored_codes = {r.get("code") for r in ((stored or {}).get("reasons") or []) if isinstance(r, Mapping)}
+    if stored is not None and not (set(gated) - stored_codes):
         return stored
     if body is None:
         body = result.model_dump(mode="json", by_alias=True)

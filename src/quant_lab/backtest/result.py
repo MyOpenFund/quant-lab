@@ -1137,7 +1137,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     (notice ``ledger_unreadable``). ``[run_not_completed]`` for a directory whose status is not ``completed``;
     ``[bad_result]`` for an unreadable result."""
     from quant_lab.backtest.jobs import require_completed
-    from quant_lab.backtest.search import SearchLedger, SinceRun, orphan_series, since_run
+    from quant_lab.backtest.search import SearchLedger, SinceRun, since_run
 
     d = Path(run_dir)
     if not d.is_dir():
@@ -1189,7 +1189,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
                     path=book.path, min_common=trials.get("min_common"),
                     first_entry_at=None if first is None else datetime.fromisoformat(first),
                 )  # fmt: skip
-            gone = orphan_series(book.path, entries) if since.status in ("current", "runs_after") else []
+            gone = _removed_series(book, entries) if since.status in ("current", "runs_after") else []
             if gone:  # m2 of #15: a cut tail leaves the prefix whole; its series files remain
                 since = SinceRun("ledger_changed")
                 notices.append(Notice(code="ledger_entries_removed", message=(
@@ -1239,6 +1239,24 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
              else f"{head}; older technical line, kept for the audit: {result.plain.confidence}")  # fmt: skip
     plain = f"{_conclusion_line(block, now, since)} {plain}"
     return ReadResult(result, since, tuple(notices), plain, block, now)
+
+
+def _removed_series(book, entries) -> list[str]:
+    """The series files of ``book`` whose run has no start entry at all: the trace of entries removed (a cut tail),
+    not of a completion whose append failed (its start and failure entries are there). Read twice when one is
+    found, so a run recorded between the two reads is not taken for one removed."""
+    from quant_lab.backtest.search import orphan_series
+
+    def gone(es) -> list[str]:
+        started = {e.run_id for e in es if e.kind == "start"}
+        return [
+            f
+            for f in orphan_series(book.path, es)
+            if f.rsplit("/", 1)[-1].removesuffix(".parquet") not in started
+        ]
+
+    first = gone(entries)
+    return gone(book.entries()) if first else first
 
 
 def _then_vs_recorded(result: StrategyResult, since, leg: str, notices: list[Notice]) -> None:

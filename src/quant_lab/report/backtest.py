@@ -514,20 +514,26 @@ class _Sections:
         if ok is False:
             core.append("the journal fails its own check")
         bk = dec.get("bankrupt")
+        said_bk = isinstance(bk, Mapping) or (bk is not None and bk is not False)
         if isinstance(bk, Mapping):
             core.append(f"the book went bankrupt on {_s(bk.get('session'))}")
-        elif bk is not None and bk is not False:
+        elif said_bk:
             core.append("the book went bankrupt (its session not reported)")
-        for code in _codes(dec.get("degraded_reasons")):
-            if code == "bankrupt" and bk:
+        if not dec:
+            core.append(REASON_TEXT.get("evaluation_not_run", "the evaluation did not run"))
+        reasons = dec.get("degraded_reasons") if "degraded_reasons" in dec else dec.get("not_enough_data")
+        for code in _codes(reasons):
+            if code == "bankrupt" and said_bk:
                 continue
             text = REASON_TEXT.get(code, code.replace("_", " "))
             (shuffle if code in NULL_REASONS else core).append(text)
         if core:
             return "Status: cannot answer: " + "; ".join(core + shuffle) + "."
         looked = {"passed": "the look-ahead test passed", "vacuous": "the look-ahead test tested no decision",
-                  "not_run": "the look-ahead test was not run"}.get(look, "the look-ahead test: not reported")  # fmt: skip
-        journal = {True: "the journal check passed", None: "the journal check: not reported"}.get(ok, "")
+                  "not_run": "the look-ahead test was not run"}.get(look if isinstance(look, str) else "",
+                                                                    "the look-ahead test: not reported")  # fmt: skip
+        journal = ("the journal check passed" if ok is True
+                   else "the journal check: not reported" if ok is None or ok is not False else "")  # fmt: skip
         tail = "; ".join(x for x in (looked, journal) if x)
         if shuffle:
             tail += "; the shuffle test could not run fully: " + "; ".join(shuffle)
