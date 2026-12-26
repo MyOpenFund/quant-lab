@@ -809,7 +809,7 @@ def integrity_reasons(body: Mapping[str, Any]) -> list[str]:
     return out
 
 
-def _market(body: Mapping[str, Any]) -> tuple[float | None, float | None, bool]:
+def _market(body: Mapping[str, Any], leg: Leg | None = None) -> tuple[float | None, float | None, bool]:
     """``(beta, alpha p, unmeasured)``: the stored Dimson beta to the benchmark and the alpha comparison's
     uncorrected p (both or neither), and whether the result says no benchmark was declared. The comparison is
     one-sided in the hypothesis' direction, ``greater`` for a two-sided one (``evaluate._comparison_direction``): a
@@ -823,7 +823,8 @@ def _market(body: Mapping[str, Any]) -> tuple[float | None, float | None, bool]:
         return None, None, alpha.get("reason") == "no_benchmark"
     if ((body.get("hypothesis") or {}).get("direction")) == "two_sided":
         # on the side of the judged estimate: an alpha of the other sign does not carry the gain
-        est = _num((body.get("registered") or {}).get("estimate"))
+        # the judged leg's estimate (the net leg's when it judges), else the registered one
+        est = leg.estimate if leg is not None else _num((body.get("registered") or {}).get("estimate"))
         side = p if est is None or est >= 0.0 else 1.0 - p
         p = min(1.0, 2.0 * side)
     return beta, p, False
@@ -881,7 +882,7 @@ def conclude(
         "null_draws_proposed": PROPOSED_NULL_DRAWS,
         "corrected_p_restated_from": None if restated_from is None else dict(restated_from),
     }  # fmt: skip
-    numbers["beta"], numbers["alpha_p"], numbers["market_unmeasured"] = _market(body)
+    numbers["beta"], numbers["alpha_p"], numbers["market_unmeasured"] = _market(body, leg)
     for name in ("upper_annual", "lower_annual", "bar_annual", "detectable_annual", "detectable_sharpe",
                  "detectable_over_noise", "noise_annual", "years", "years_needed", "years_needed_over_cap",
                  "volatility_needed"):  # fmt: skip
@@ -986,7 +987,8 @@ def conclusion_of(result: Any, *, sheet: Any = None) -> dict[str, Any]:
         body = result.model_dump(mode="json", by_alias=True)
     if stored is not None:  # rule 4 reaches a block stored before it: recomputed when it ignores a gate
         reasons = stored.get("reasons") if isinstance(stored, Mapping) else None
-        codes = {r.get("code") for r in reasons or [] if isinstance(r, Mapping)}
+        reasons = reasons if isinstance(reasons, list) else []
+        codes = {r.get("code") for r in reasons if isinstance(r, Mapping) and isinstance(r.get("code"), str)}
         if not isinstance(stored, Mapping) or not (set(integrity_reasons(body)) - codes):
             return stored
         body = dict(body)

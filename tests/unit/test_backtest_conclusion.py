@@ -1059,3 +1059,20 @@ def test_a_gated_line_without_a_verdict_keeps_its_words():
     assert (
         "No answer: the run has no hypothesis" in c["gain"]["text"] and "As booked" not in c["gain"]["text"]
     )
+
+
+def test_a_two_sided_net_leg_reads_the_alpha_on_its_own_side():
+    """Third check of #18: when the net leg judges, the side is the judged estimate's, not the registered one's."""
+    b = _beta(body(direction="two_sided"), 1.2, 0.995)  # registered estimate positive
+    b["decision"]["analytic_leg"] = "net_leg"
+    judged = {**b["registered"], "estimate": -0.04 / DAY, "extra": {"against": "equal_weight"}}
+    b["net_leg"] = {"judged": judged, "against": "equal_weight", "gap": 1.0, "clamped": False}
+    c = concl(b)
+    assert c["numbers"]["alpha_p"] == pytest.approx(0.01) and "its alpha also clears zero" in c["text"]
+
+
+def test_conclusion_of_reads_damaged_stored_reasons():
+    b = body()
+    for bad in (3, [["code"]], [{"code": ["x"]}]):
+        b["conclusion"] = {"status": "significant", "reasons": bad}
+        assert cm.conclusion_of(b) is b["conclusion"]
