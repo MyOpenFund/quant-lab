@@ -5,6 +5,7 @@ The market is flat at 100, so the equity moves by the exits alone. The book is l
 
 from __future__ import annotations
 
+import hashlib
 from datetime import date, timedelta
 
 import numpy as np
@@ -19,6 +20,8 @@ from quant_lab.backtest.journal import check_journal
 from quant_lab.backtest.models import Prediction
 from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet
 from quant_lab.errors import QuantLabError
+
+JOURNAL_BEFORE = "14a0e21c28e7d4646e7e440bbc6ea4921fe01161fbce0ce1cb95e89841ff4589"
 
 
 def final(res) -> float:
@@ -150,7 +153,7 @@ def test_a_price_corrected_through_a_dividend_scales_a_measured_exit():
     for fix, shares in ((None, 1.05), (80.0, 1.0625)):
         s = {"schedule": {"monthly": "first"}}  # no rebalancing between the dividend and the exit
         res = run(dividend_world(fix), row(ret=0.1), **s)
-        assert res.exits[0].value == pytest.approx(0.5 * 1.05, rel=1e-12)
+        assert res.exits[0].value == pytest.approx(0.5 * shares, rel=1e-12)  # as corrected since
         assert final(res) == pytest.approx(0.5 + 0.5 * shares * 1.1, rel=1e-12)
 
 
@@ -256,6 +259,15 @@ def test_two_exits_with_swapped_returns_fail_the_check(tmp_path):
     assert [k for k, v in bad.checks.items() if not v.ok] == ["delistings_rederived"]
 
 
+def test_an_exit_written_twice_fails_the_check(tmp_path):
+    def twice(lines):
+        for x in lines:
+            x.exits = [*x.exits, *x.exits]
+
+    _, bad = checked(tmp_path, market(), [row()], twice)
+    assert not bad.checks["delistings_rederived"].ok
+
+
 def test_an_exit_left_out_of_the_journal_fails_the_check(tmp_path):
     def drop(lines):
         for x in lines:
@@ -271,4 +283,7 @@ def test_without_a_table_the_journal_says_nothing_of_exits():
     assert len(res.exits) == 1 and all(x.exits == [] for x in res.journal)
     from quant_lab.backtest.journal import _line_json
 
+    # the lines as 0b08185 wrote them, but for the hashes that chain them to the sheet
+    text = "\n".join(_line_json(x.model_copy(update={"prev_hash": ""}), with_hash=False) for x in res.journal)
+    assert hashlib.sha256(text.encode()).hexdigest() == JOURNAL_BEFORE
     assert all('"exits"' not in _line_json(x, with_hash=True) for x in res.journal)

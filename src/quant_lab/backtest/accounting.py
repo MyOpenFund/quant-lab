@@ -134,7 +134,7 @@ class PortfolioState:
 @dataclass
 class BookedExit:
     """An exit the ledger booked: what it books and why (an ``exits.ExitBooking``), the session of the close, the
-    position's value at its last price, and whether prices came back since (its reversal is booked)."""
+    position's value at its last price (as corrected since), and whether prices came back since (its reversal is booked)."""
 
     booking: Any
     session: date
@@ -279,7 +279,7 @@ class Ledger:
         self._fills: dict[str, dict[date, list[float]]] = defaultdict(dict)
         self._provisional: dict[str, tuple[float, float]] = {}
         # each delisting: [exit mark, delisting session, exit value, exit return, resume session, held value at
-        # the resume], the last two None while it is provisional; re-pricing scales them
+        # the resume, its ``BookedExit``], the resume's two None while it is provisional; re-pricing scales them
         self._exits: dict[str, list[list]] = defaultdict(list)
         self.exits: list[BookedExit] = []  # every exit booked, in booking order
         self._late_booked: set[str] = set()  # entities with a booked late entry
@@ -553,7 +553,7 @@ class Ledger:
             v_exit, xr = self._provisional.pop(e)
             rec = self._exits[e][-1]
             rec[4], rec[5] = s, v_exit * r
-            next(x for x in reversed(self.exits) if x.booking.entity == e).reversed = True
+            rec[6].reversed = True
             amount = v_exit * r - v_exit * (1.0 + xr)
             eq = self.equity
             self.reversed_share += amount / eq if eq > 0 else 0.0
@@ -590,7 +590,7 @@ class Ledger:
             amount = grown * (1.0 + xr)
             self._provisional[e] = (v_exit * ev.ratio, xr)
             rec = self._exits[e][-1]
-            rec[2] = v_exit * ev.ratio
+            rec[2] = rec[6].value = v_exit * ev.ratio
             self.cash += amount
             self._leg("delisting", amount)
             # a fill at the stale mark is re-priced as any (no phantom P&L): the exit scaling holds its value
@@ -689,6 +689,7 @@ class Ledger:
                 self.attribution[rec[1]] += share
                 self.attribution[rec[4]] -= share
                 rec[2] *= r
+                rec[6].value = rec[2]
         self._levels[row, i] *= r
         if va:
             self._v_after[row, i] = va * r
@@ -744,6 +745,7 @@ class Ledger:
                 att[rec[4]] -= rec[2] * (k - 1.0) * rec[3]
                 rec[5] *= k
             rec[2] *= k
+            rec[6].value = rec[2]
             if rec[4] is None:
                 self._provisional[e] = (rec[2], rec[3])
         later = days >= np.datetime64(n, "D")
@@ -938,14 +940,15 @@ class Ledger:
             return
         x = policy.exit_for(e, self.mark(e), v)
         xr = x.ret
-        self.exits.append(BookedExit(x, session, v))
+        booked = BookedExit(x, session, v)
+        self.exits.append(booked)
         if policy.table is not None:
             self._interval.exits.append(x)
         self.cash += v * (1.0 + xr)
         self._V[i] = 0.0
         self._into[i] = 0.0
         self._provisional[e] = (v, xr)
-        self._exits[e].append([self.mark(e), session, v, xr, None, None])
+        self._exits[e].append([self.mark(e), session, v, xr, None, None, booked])
         self._closes[e].append(self.mark(e))  # closed at its mark: the last session with a level
         self._op("d", i, v, v)
         self._leg("delisting", v * xr)

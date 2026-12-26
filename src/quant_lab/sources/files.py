@@ -16,6 +16,7 @@ data the source serves. ``fingerprint()`` first checks that the disk still holds
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
@@ -650,6 +651,8 @@ def _exit_row(row: dict[str, Any]) -> ExitRow:
     raw, ret = row["return"], None
     if not _blank(raw) and not (not isinstance(raw, str) and pd.isna(raw)):
         try:
+            if isinstance(raw, str) and "_" in raw:
+                raise ValueError(raw)
             ret = float(raw)
         except (TypeError, ValueError):
             raise bad(f"return must be a number, got {raw!r}") from None
@@ -686,19 +689,31 @@ class FileExits:
         data, self._sha = _read_hashed(self._path)
         if suffix == ".parquet":
             df = pd.read_parquet(io.BytesIO(data))
+            header, rows = list(df.columns), []
+            if set(EXIT_COLUMNS) <= set(header):  # a Parquet row is numbered as if under a header line
+                header = list(EXIT_COLUMNS)
+                columns = [df[c].astype(object).tolist() for c in header]
+                rows = list(enumerate(zip(*columns, strict=True), 2))
+            self._n = len(df)
         else:
-            df = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, skip_blank_lines=False)
-        self._n = len(df)
-        missing = [c for c in EXIT_COLUMNS if c not in df.columns]
+            reader = csv.reader(io.StringIO(_text(data).removeprefix("\ufeff"), newline=""))
+            header = [c.strip() for c in next(reader, [])]
+            rows = [(reader.line_num, v) for v in reader if v]
+            self._n = len(rows)
+        missing = [c for c in EXIT_COLUMNS if c not in header]
         if missing:
             e = QuantLabError("missing_column", f"no column {missing}")
             self._problems.append(_problem(e, self._path.name))
             return
         seen: dict[tuple[str, date], ExitRow] = {}
-        columns = [df[c].astype(object).tolist() for c in EXIT_COLUMNS]
-        for n, values in enumerate(zip(*columns, strict=True), 2):  # the header is line 1
+        for n, values in rows:
             try:
-                r = _exit_row(dict(zip(EXIT_COLUMNS, values, strict=True)))
+                if len(values) != len(header):
+                    raise QuantLabError(
+                        "bad_exit_row",
+                        f"{len(values)} field(s) under a header of {len(header)}: quote a comma",
+                    )
+                r = _exit_row(dict(zip(header, values, strict=True)))
                 if (r.entity, r.exit_day) in seen:
                     raise QuantLabError("duplicate_exit", f"{r.entity!r} leaves twice on {r.exit_day}")
             except QuantLabError as e:

@@ -556,8 +556,8 @@ The table changes the return of an exit, never its day, for a held share as for 
   share: it is closed at its last price (`exit_moved`), and prices that come back book the usual reversal.
 - **No decision reads the table.** It says today what became of each share and has no clock. The point-in-time view
   serves no such source, so a model, a measure or the universe cannot read it; the engine asks it only at the
-  close where it closes the position anyway. The look-ahead test cuts it at the decision's local date and changes
-  the later rows, so a model reaching behind the view fails. It is in the data fingerprint, and disclosed
+  close where it closes the position anyway. The look-ahead test cuts it at the last session closed by the decision,
+  that session's rows included, and changes them, so a model reaching behind the view fails. It is in the data fingerprint, and disclosed
   (`exit_table_used`). After the booking the proceeds are in the equity, as they were for a holder. A return
   measured long after the exit is still booked at the exit, as a published delisting return is.
 - **What the result says.** `exits`: the count of each case, how many rest on an assumption, each share with its

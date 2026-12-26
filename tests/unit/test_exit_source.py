@@ -73,6 +73,9 @@ def test_parquet_with_dates_and_missing_returns(tmp_path):
         ("A,2024-02-01,failure,nan,measured,x", "bad_exit_row", "finite"),
         ("A,2024-02-01,failure,inf,measured,x", "bad_exit_row", "finite"),
         ("A,2024-02-01,failure,abc,measured,x", "bad_exit_row", "number"),
+        ("A,2024-02-01,failure,-0_5,measured,x", "bad_exit_row", "number"),
+        ("A,2024-02-01,failure,-0.5,measured,x, and y", "bad_exit_row", "7 field(s)"),
+        ("A,2024-02-01,failure,-0.5", "bad_exit_row", "4 field(s)"),
         ("A,2024-02-01,move,0.1,measured,x", "bad_exit_row", "move"),
         ("A,2024-02-01,unknown,0.1,measured,x", "bad_exit_row", "unknown"),
         ("A,2024-02-01,failure,,assumed,x\nA,2024-02-01,takeover,,assumed,x", "duplicate_exit", "twice"),
@@ -84,6 +87,18 @@ def test_refused_rows_are_named_and_the_source_refuses(tmp_path, line, code, wor
     assert p.startswith(f"{code}: exits.csv line ") and word in p
     with pytest.raises(QuantLabError, match=code):
         src.exit_rows()
+
+
+def test_blank_lines_quotes_and_a_byte_order_mark(tmp_path):
+    p = tmp_path / "e.csv"
+    p.write_text(
+        "\ufeff" + HEADER + '\nA,2024-02-01,failure,-0.5,measured,"plan, page 3"\n\nB,,,,,\n',
+        encoding="utf-8",
+    )
+    assert FileExits(p).problems() == ["bad_exit_row: e.csv line 5: no exit_day"]
+    p.write_text("", encoding="utf-8")
+    with pytest.raises(QuantLabError, match="missing_column"):
+        FileExits(p).exit_rows()
 
 
 def test_missing_column(tmp_path):

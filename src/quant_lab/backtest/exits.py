@@ -79,9 +79,13 @@ class ExitTable:
         self.match_sessions = int(match_sessions)
         self._days = calendar.session_days().astype("datetime64[D]")
         self._by: dict[str, list[tuple[int, ExitRow]]] = {}
-        for r in rows:
-            if self._days[0] <= np.datetime64(r.exit_day, "D") <= self._days[-1]:
-                self._by.setdefault(r.entity, []).append((self.position(r.exit_day), r))
+        rows = list(rows)
+        days = np.array([r.exit_day for r in rows], dtype="datetime64[D]")
+        at = np.searchsorted(self._days, days, side="right") - 1
+        inside = (days >= self._days[0]) & (days <= self._days[-1])
+        for r, p, ok in zip(rows, at.tolist(), inside.tolist(), strict=True):
+            if ok:
+                self._by.setdefault(r.entity, []).append((p, r))
         for e, rs in self._by.items():
             rs.sort(key=lambda x: (x[0], x[1].exit_day))
             for (p, a), (q, b) in pairwise(rs):

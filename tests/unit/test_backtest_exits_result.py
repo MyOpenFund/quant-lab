@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 
+import numpy as np
 import pytest
 
 from exits_world import BOOKED, CAL, DAYS, LAST, catalog, market, row, run, sheet, write_sheet
@@ -15,6 +16,7 @@ from quant_lab.backtest.models import ModelInfo, Prediction, model
 from quant_lab.backtest.result import load_strategy_result
 from quant_lab.backtest.sheet import build_sheet_catalog, load_sheet
 from quant_lab.errors import QuantLabError
+from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.report import render_backtest_report
 
 NAMES = ("A", "B", "C", "D", "E", "F")
@@ -260,20 +262,24 @@ def test_an_honest_run_passes_at_every_decision_around_an_exit():
     assert rep.status == "passed", rep.box_text()
 
 
-def test_a_decision_after_midnight_utc_does_not_see_that_days_exit():
-    from zoneinfo import ZoneInfo
+@pytest.mark.parametrize(
+    ("calendar", "hours"),
+    [("XNYS", 0), ("XNYS", 4), ("XTKS", 0), ("XTKS", 9), ("24/7", 0), ("24/7", 5)],
+)
+def test_the_cut_hides_the_exits_of_the_last_closed_session(calendar, hours):
+    """At the close and later the same evening (after midnight UTC for New York), on calendars whose close falls on
+    another UTC date than the session."""
+    from quant_lab.backtest.lookahead import _exits_before, _variant_catalog
 
-    from quant_lab.backtest.lookahead import _variant_catalog
-
-    cat = catalog(market(), [row(day=DAYS[10])])
-    t = datetime.combine(DAYS[10] + timedelta(days=1), datetime.min.time(), UTC) + timedelta(
-        hours=1
-    )  # 20:00 NY
-    ny = _variant_catalog(cat, "truncated", t, None, 1, ZoneInfo("America/New_York"))
-    assert ny.get("exits").exit_rows() == ()
-    assert (
-        len(_variant_catalog(cat, "truncated", t + timedelta(days=1), None, 1).get("exits").exit_rows()) == 1
-    )
+    cal = TradingCalendar(calendar)
+    days = cal.sessions_in_range(date(2024, 1, 29), date(2024, 2, 2))
+    cat = catalog(market(), [row(entity=f"E{i}", day=d) for i, d in enumerate(days)])
+    t = cal.close_utc(days[2]) + timedelta(hours=hours)
+    assert _exits_before(cal, t) == days[2]
+    cut = _variant_catalog(cat, "truncated", t, None, 1, days[2]).get("exits").exit_rows()
+    assert [r.exit_day for r in cut] == days[:2]
+    fut = _variant_catalog(cat, "future", t, np.random.default_rng(0), 1, days[2]).get("exits").exit_rows()
+    assert [r.reason for r in fut] == ["takeover"] * 2 + ["failure"] * 3
 
 
 # --- before the run -------------------------------------------------------------------------------------------

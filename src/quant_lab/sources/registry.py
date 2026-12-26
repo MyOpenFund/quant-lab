@@ -556,7 +556,7 @@ class Catalog:
         Vector sources are returned unchanged: they are a lookup keyed by ``chunk_id``, and point-in-time
         filtering happens through the chunk ids the truncated text source serves; readers must look
         vectors up only by those served ids. A table of exits keeps the rows whose ``exit_day`` is before
-        ``exits_before`` (default: ``t``'s UTC date; a caller with a calendar gives ``t``'s local date).
+        ``exits_before`` (default: ``t``'s UTC date; a caller with a calendar gives the last session closed at ``t``).
         """
         t = ensure_utc(t, "t")
         day = exits_before if exits_before is not None else t.astimezone(UTC).date()

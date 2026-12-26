@@ -43,6 +43,7 @@ import bisect
 import hashlib
 import json
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -1330,13 +1331,13 @@ def _data_checks(lines: Sequence[JournalLine], catalog, sheet, root: datetime) -
             else:
                 if v != 0.0 and (c := _first_close(closes, cursor, hi, inclusive=True)) is not None:
                     dl.add(i, f"{e!r} is held when it goes stale at {c.isoformat()} and is not delisted")
-        said = sorted((z.entity, z.session, z.ret, z.case) for z in x.exits)
-        for got in [z for z in said if z not in left]:
+        said = Counter((z.entity, z.session, z.ret, z.case) for z in x.exits)
+        for got in sorted((said - Counter(left)).elements()):
             dl.add(
                 i,
                 f"the exit of {got[0]!r} after {got[1]} is booked at {got[2]!r} ({got[3]}), not the reference's",
             )
-        for want_x in [z for z in left if z not in said]:
+        for want_x in sorted((Counter(left) - said).elements()):
             dl.add(i, f"the reference books the exit of {want_x[0]!r} after {want_x[1]} at {want_x[2]!r} "
                       f"({want_x[3]}), the line does not")  # fmt: skip
         for e in sorted(provisional):

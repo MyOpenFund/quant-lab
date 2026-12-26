@@ -37,7 +37,7 @@ import dataclasses
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -260,16 +260,31 @@ class _VariantVectors:
         return [*source_inputs(self._inner, "read"), self._own()]
 
 
+def _exits_before(cal: TradingCalendar, t: datetime) -> date:
+    """The last session closed at ``t``. A share that traded on it is not known to have left: the rows from it on are
+    cut. A booking by ``t`` never needs them, as the last price it books from lies ``stale_sessions + 1`` sessions
+    back and a row at most ``match_sessions`` after that."""
+    # a close can fall on the UTC date before or after its session's
+    day = min(t.date() + timedelta(days=1), cal.last_session)
+    while not cal.is_session(day) or cal.close_utc(day) > t:
+        day -= timedelta(days=1)
+    return day
+
+
 def _variant_catalog(
-    catalog, variant: Variant, t: datetime, rng: np.random.Generator, n_inject: int, tz: Any = UTC
+    catalog,
+    variant: Variant,
+    t: datetime,
+    rng: np.random.Generator,
+    n_inject: int,
+    exits_before: date | None = None,
 ) -> Catalog:
     """``catalog`` truncated at ``t`` or with future rows injected after it, its vector sources wrapped. A table of
-    exits is cut at ``t``'s date in ``tz``, the calendar's time zone: the exits of that day are not known yet."""
-    day = t.astimezone(tz).date()
+    exits is cut before ``exits_before`` (``_exits_before``)."""
     if variant == "truncated":
-        out = catalog.truncated(t, exits_before=day)
+        out = catalog.truncated(t, exits_before=exits_before)
     else:
-        out = catalog.with_future_rows(t, rng, n_inject, exits_before=day)
+        out = catalog.with_future_rows(t, rng, n_inject, exits_before=exits_before)
     vectors = [n for n in catalog.names() if isinstance(catalog.get(n), VectorSource)]
     if not vectors:
         return out
@@ -428,7 +443,11 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
         rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
         opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(job.inputs), lookahead=False,
                           measure_cache=job.measure_cache, ledger=False, statistic=False)  # fmt: skip
-        r = rerun(variant, partial(_variant_catalog, catalog, variant, t, rng, n_inject, job.cal.tz), opts)
+        r = rerun(
+            variant,
+            partial(_variant_catalog, catalog, variant, t, rng, n_inject, _exits_before(job.cal, t)),
+            opts,
+        )
         if r is not None:
             record(variant, _compare(_cut_checks(real, r, j, t)))
         step()
@@ -440,7 +459,9 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
                       inputs=_fresh_inputs(job.inputs), lookahead=False, measure_cache=job.measure_cache,
                       ledger=False, statistic=False)  # fmt: skip
     r = rerun(
-        "truncated", partial(_variant_catalog, catalog, "truncated", u, None, n_inject, job.cal.tz), opts
+        "truncated",
+        partial(_variant_catalog, catalog, "truncated", u, None, n_inject, _exits_before(job.cal, u)),
+        opts,
     )
     if r is not None:
         record("truncated", _compare(_booking_checks(real, r, u)))
