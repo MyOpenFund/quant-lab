@@ -1838,7 +1838,9 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 0. a look-ahead test that failed (`lookahead_test.status` `failed`: `lookahead_failed`) or a journal that fails its
    own check (`journal.check.ok` false: `journal_check_failed`): `cannot_answer`, ahead of every other answer
    (`conclusion.INTEGRITY_REASONS`; rule 4 of the daily review of 2026-12-24); the gain line opens with why its
-   figures are not a gain, and `gain.gains` is null (`gain.read_ahead`, `gain.journal_broken`);
+   figures are not a gain, its verdict word replaced by "As booked:", and `gain.gains` is null (`gain.read_ahead`,
+   `gain.journal_broken`); a block stored before this rule that ignores such a gate is recomputed by
+   `conclusion_of` (`computed_later`);
 1. no evaluation (a cut run: `evaluation_not_run`), no hypothesis (`no_hypothesis`), a degraded run (its
    `degraded_reasons`, except those of the shuffle test, `NULL_REASONS`, which block only step 6), no corrected p
    (`analytic_leg_unavailable`), a judged series that does not vary (`nothing_to_judge`): `cannot_answer`, each
@@ -1859,7 +1861,8 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 A claim of a gain (`significant`, and the `cannot_answer` sentence that says the main test passes) says what it
 owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "Its beta to the benchmark is x;
 after that market exposure the gain is not told apart from zero (alpha p y)", or that its alpha also clears zero
-(uncorrected); "Its market exposure was not measured: no benchmark is declared" without a benchmark
+(uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged estimate, so an
+alpha of the other sign does not carry the gain); "Its market exposure was not measured: no benchmark is declared" without a benchmark
 (`numbers.beta`, `alpha_p`, `market_unmeasured`); nothing for an `alpha` hypothesis or a link. `significant` also
 offers "look at the benchmark comparison" in `next`. A result stored on another route than Šidák (the DSR's,
 before ruling 16 of 2026-12-23) and read later is restated by Šidák on its stored one-sided p and count, so its
@@ -1967,7 +1970,9 @@ since the run (...)" when nothing moved; "Šidák p on the whole ledger's count 
 another family; "Šidák p not available (<status>)" without one), then "older technical line, kept for the
 audit:" and the result's confidence line. Notices: `runs_recorded_after`, `variant_in_other_family`, `starts_without_variant_hash`,
 `ledger_unreadable`, `ledger_entries_removed` (series files of the ledger that no entry accounts for: entries
-recorded after the run were removed, a cut tail the prefix hash cannot see; the status is then `ledger_changed`),
+recorded after the run were removed, a cut tail the prefix hash cannot see; the status is then `ledger_changed`;
+only files whose run has no start entry count, so a completion whose append failed, which `check_ledger` still
+reports as an orphan, does not),
 `then_differs_from_recorded` (the count or the p recomputed on the prefix with today's route is
 not what the result recorded, as for a result of the DSR route) and `run_matched_by_content`: a result written
 before results carried `ledger` is matched to the earliest completed run whose start entry records its sheet hash

@@ -795,11 +795,16 @@ def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | Non
 
 def integrity_reasons(body: Mapping[str, Any]) -> list[str]:
     """The ``INTEGRITY_REASONS`` a result body carries: ``lookahead_failed`` when its ``lookahead_test.status`` is
-    ``failed``, ``journal_check_failed`` when its ``journal.check.ok`` is false (an absent block says nothing)."""
+    ``failed``, ``journal_check_failed`` when its ``journal.check.ok`` is false (an absent or damaged block says
+    nothing)."""
+
+    def block(v: Any) -> Mapping[str, Any]:
+        return v if isinstance(v, Mapping) else {}
+
     out = []
-    if ((body.get("lookahead_test") or {}).get("status")) == "failed":
+    if block(body.get("lookahead_test")).get("status") == "failed":
         out.append("lookahead_failed")
-    if (((body.get("journal") or {}).get("check") or {}).get("ok")) is False:
+    if block(block(body.get("journal")).get("check")).get("ok") is False:
         out.append("journal_check_failed")
     return out
 
@@ -817,7 +822,10 @@ def _market(body: Mapping[str, Any]) -> tuple[float | None, float | None, bool]:
     if beta is None or p is None:
         return None, None, alpha.get("reason") == "no_benchmark"
     if ((body.get("hypothesis") or {}).get("direction")) == "two_sided":
-        p = min(1.0, 2.0 * min(p, 1.0 - p))
+        # on the side of the judged estimate: an alpha of the other sign does not carry the gain
+        est = _num((body.get("registered") or {}).get("estimate"))
+        side = p if est is None or est >= 0.0 else 1.0 - p
+        p = min(1.0, 2.0 * side)
     return beta, p, False
 
 
@@ -936,7 +944,7 @@ def conclude(
         head = (TEMPLATES["gain.read_ahead"] if gain["read_ahead"] else "") + (
             TEMPLATES["gain.journal_broken"] if gain["journal_broken"] else ""
         )
-        gain["text"] = head + re.sub(r"^(Yes|No|Even|Not measured|No answer): ", "As booked: ", gain["text"])
+        gain["text"] = head + re.sub(r"^(Yes|No|Even): ", "As booked: ", gain["text"])
     thing = gain["thing"]
     numbers["settle_word"] = (
         thing
@@ -956,7 +964,7 @@ def conclude(
     block["why"] = fill(WHY[_why_key(leg, status, case)], block)
     block["next"] = _next(status, case, reasons, leg is not None and leg.quantity == "signal_link")
     if leg is not None and leg.quantity == "alpha":  # alpha already removes the market exposure
-        block["next"] = [a for a in block["next"] if a["field"] != "comparisons" or status != "significant"]
+        block["next"] = [a for a in block["next"] if a["field"] != "comparisons"]
     return json_safe(block)
 
 
@@ -974,12 +982,14 @@ def conclusion_of(result: Any, *, sheet: Any = None) -> dict[str, Any]:
         stored, body = result.get("conclusion"), dict(result)
     else:
         stored, body = result.conclusion, None
-    gated = integrity_reasons(body if body is not None else result.model_dump(mode="json", by_alias=True))
-    stored_codes = {r.get("code") for r in ((stored or {}).get("reasons") or []) if isinstance(r, Mapping)}
-    if stored is not None and not (set(gated) - stored_codes):
-        return stored
     if body is None:
         body = result.model_dump(mode="json", by_alias=True)
+    if stored is not None:  # rule 4 reaches a block stored before it: recomputed when it ignores a gate
+        reasons = stored.get("reasons") if isinstance(stored, Mapping) else None
+        codes = {r.get("code") for r in reasons or [] if isinstance(r, Mapping)}
+        if not isinstance(stored, Mapping) or not (set(integrity_reasons(body)) - codes):
+            return stored
+        body = dict(body)
     body.pop("conclusion", None)
     source: Literal["sheet", "default", "threshold"]
     if sheet is not None:
