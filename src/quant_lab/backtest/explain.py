@@ -621,6 +621,11 @@ def _portfolio(s: StrategySheet, d: _Defaults) -> list[str]:
         f"Volatility lookback {pf.vol_lookback} sessions" + d(pf, "vol_lookback", "portfolio.vol_lookback") +
         (" (read by inverse_vol weighting only)." if pf.weighting != "inverse_vol" else ".")
     )  # fmt: skip
+    out.append(
+        f"A name with fewer than {pf.min_vol_returns} returns in them gets no position"
+        + d(pf, "vol_min_returns", "portfolio.vol_min_returns") +
+        (" (read by inverse_vol weighting only)." if pf.weighting != "inverse_vol" else ".")
+    )  # fmt: skip
     short = has_short_leg(pf)
     net = pf.net if pf.net is not None else (0.0 if short else pf.gross)
     long_share, short_share = (pf.gross + net) / 2.0, (pf.gross - net) / 2.0
@@ -733,6 +738,11 @@ def _cash(s: StrategySheet, d: _Defaults, mean_said: str | None = None) -> list[
         out.append(
             f"Cash earns the annualised rate of series {r.series_id} of source {r.source}{ent}, quoted in {r.units}{units}, "
             "accrued actual/365 over calendar days at the rate known then."
+        )
+        out.append(
+            f"A value dated more than {r.max_age_days} days before a close is not used"
+            + d(r, "max_age_days", "cash.rate.max_age_days")
+            + ": cash earns nothing then, and the run discloses cash_rate_missing."
         )
         out.append(mean_said or CASH_MEAN_NOT_READ)
         rate = "that rate"

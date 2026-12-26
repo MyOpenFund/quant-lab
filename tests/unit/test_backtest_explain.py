@@ -39,6 +39,18 @@ from quant_lab.errors import QuantLabError
 # price-momentum, and again when the evaluation block gained useful_gain. A description or an example never
 # enters ``model_dump``, so it never changes a hash.
 GOLDEN_HASHES = {
+    "price": "436183f71eaeaf2ca65091071d8c46aa6e54496237362df99b9a9e5881f27ca2",
+    "text": "781bc6d63e76820e89ea6de18d4073b813d2e0fae76ba418ed8c1b96048ae101",
+    "alpha": "5d0e26a04fe280c4d472a968b5830f037ef153b28eddcb2a2e513ca80e7e2de4",
+    "less": "a6e666da75167295c1e8112c09fcc4a0fb44ba11abe03f001eb928c557154a3a",
+    "one_entity": "d27fdfa5a7bef46b3a5f81229deb73f251f75d61c43cfb45c866967a5878dfa6",
+    "active": "3f938605699a48e57dc3e26edb7a0be5ac2ced8ac0ee1a6218f59ac876fa750b",
+    "no_hypothesis": "c8ec3b320520f6c86d30b9623a480469543704a0180c0e187a343db4ea9187f6",
+}
+
+# The same fixtures' sheet hashes as quant-lab 0b08185 wrote them (sheet-hash revision 3, before
+# cash.rate.max_age_days and portfolio.vol_min_returns).
+REVISION_3_HASHES = {
     "price": "c53e5442ff89a8024390ad65164b1533f7f55c6954617369cbfc92bc63419003",
     "text": "2d1c797772d28d9cc853dcdbae1975e5dfa108d7ceddb4a9c1f92c3460ea980a",
     "alpha": "b5e80e5a7fae593143cb31e87f289afd6957d9d32b9dcb287bb46f858d1e2913",
@@ -393,6 +405,7 @@ def test_the_earlier_hashes_are_recognised(name):
     from quant_lab.backtest.sheet import earlier_sheet_hash
 
     assert earlier_sheet_hash(example_sheet(name), revision=2) == EARLIER_HASHES[name]
+    assert earlier_sheet_hash(example_sheet(name), revision=3) == REVISION_3_HASHES[name]
 
 
 def test_price_example_file_hash_unchanged():
@@ -508,6 +521,17 @@ def test_explain_states_gross_nulls_comparisons_and_costs():
     assert "Two signal_link variants" in t and "count as one trial" in t
     t = explain_sheet(example_sheet("one_entity")).text
     assert "compares the signal itself" in t
+
+
+def test_explain_states_the_rate_age_and_the_minimum_returns():
+    t = explain_sheet(example_sheet("price")).text
+    assert "A value dated more than 220 days before a close is not used (default)" in t
+    d = price_dict()
+    d["portfolio"] |= {"weighting": "inverse_vol", "vol_lookback": 42}
+    t = _text(d)
+    assert "A name with fewer than 20 returns in them gets no position (default)" in t
+    d["portfolio"]["vol_min_returns"] = 30
+    assert "A name with fewer than 30 returns in them gets no position." in _text(d)
 
 
 def test_explain_family_star_says_whole_ledger():

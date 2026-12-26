@@ -35,6 +35,7 @@ Weights are proportional to the raw scores: long the positive ones, short the ne
 Long only: no short leg is held.
 Inside a leg, names get equal weights (default).
 Volatility lookback 63 sessions (default) (read by inverse_vol weighting only).
+A name with fewer than 20 returns in them gets no position (default) (read by inverse_vol weighting only).
 Gross exposure 1 (default) and net 1 (none declared: the gross without a short leg): the long leg gets 1 of equity and the short leg 0; an empty leg leaves its share in cash.
 No cap per name.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import date, timedelta
 
 import numpy as np
@@ -11,6 +12,7 @@ from backtest_world import World, badprint_world, close_at, revised_world, truth
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.models import ModelInfo, Prediction, model
 from quant_lab.backtest.portfolio import Target
+from quant_lab.backtest.validate import validate_sheet
 from quant_lab.errors import LookAheadError, QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 
@@ -494,6 +496,114 @@ def test_no_cash_rate_declared_is_not_a_data_gap():
     gap = run_backtest(constant_sheet(w, cash={"rate": {"source": "mkt", "series_id": "rate"}}), w.catalog())
     c = codes(gap.disclosures)
     assert "cash_rate_missing" in c and "no_cash_rate" not in c and gap.counters["cash_rate_missing_days"] > 0
+
+
+RATE = {"source": "mkt", "series_id": "rate", "entity": "cash"}
+LONG_DAYS = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2024, 12, 31))
+
+
+def _rate_run(dates, days=LONG_DAYS, known=None, **rate):
+    """An all-cash book earning the rate dated ``dates``, 5 % a year."""
+    w = flat_world(("A",), days=days)
+    for d in dates:
+        w.rate(d, 5.0, known=known(d) if known else None)
+    flat = {"model": {"name": "constant", "version": "1", "params": {"value": 0.0}}}
+    s = constant_sheet(w, cash={"rate": {**RATE, **rate}}, signal=flat)
+    return run_backtest(s, w.catalog())
+
+
+def _message(res, code):
+    return next(x.message for x in res.disclosures if x.code == code)
+
+
+def test_a_stopped_cash_rate_is_not_carried_for_ever():
+    """The rate stops on 28 March: it is used until it is ``max_age_days`` old, then cash earns nothing and the
+    result says when the series stopped."""
+    stop = date(2024, 3, 28)
+    res = _rate_run([d for d in LONG_DAYS if d <= stop], max_age_days=30)
+    eq = res.equity.set_index("session")["cash_return"]
+    last_used = max(d for d in LONG_DAYS if (d - stop).days <= 30)
+    first_without = next(d for d in LONG_DAYS if d > last_used)
+    assert eq[last_used] > 0 and (eq[[d for d in eq.index if d > last_used]] == 0).all()
+    assert res.counters["cash_rate_missing_days"] == (LONG_DAYS[-1] - last_used).days
+    said = _message(res, "cash_rate_missing")
+    assert "2024-03-28" in said and first_without.isoformat() in said and "max_age_days (30)" in said
+
+
+def test_the_rate_age_limit_is_inclusive_and_the_series_can_resume():
+    d0, back = LONG_DAYS[0], date(2024, 6, 3)
+    res = _rate_run([d0, back], max_age_days=(LONG_DAYS[10] - d0).days)
+    eq = res.equity.set_index("session")["cash_return"]
+    assert eq[LONG_DAYS[10]] > 0 and eq[LONG_DAYS[11]] == 0
+    assert eq[back] > 0
+    said = _message(res, "cash_rate_missing")
+    assert d0.isoformat() in said and back.isoformat() in said  # both stops: June's value ends too
+
+
+@pytest.mark.parametrize("months, lag", [(1, 45), (3, 30)])
+def test_the_default_age_lets_a_monthly_and_a_quarterly_rate_through(months, lag):
+    """A value dated the first day of its month or quarter and published ``lag`` days after its end."""
+    days = TradingCalendar("XNYS").sessions_in_range(date(2024, 1, 2), date(2025, 6, 30))
+    dates = [date(y, m, 1) for y in (2023, 2024, 2025) for m in range(1, 13, months)]
+
+    def published(d):
+        m = d.month + months
+        return close_at(date(d.year + (m > 12), (m - 1) % 12 + 1, 1) + timedelta(days=lag))
+
+    res = _rate_run(dates, days=days, known=published)
+    assert "cash_rate_missing" not in codes(res.disclosures)
+    assert not res.counters.get("cash_rate_missing_days")
+
+
+def test_a_prepared_rerun_says_when_the_rate_stopped():
+    w = flat_world(("A",), days=LONG_DAYS)
+    w.rate(LONG_DAYS[0], 5.0)
+    s = constant_sheet(w, cash={"rate": {**RATE, "max_age_days": 30}})
+    full = run_backtest(s, w.catalog())
+    again = run_backtest(s, w.catalog(), options=RunOptions(prepared=full.prepared))
+    assert _message(again, "cash_rate_missing") == _message(full, "cash_rate_missing")
+    assert again.equity.equals(full.equity) and LONG_DAYS[0].isoformat() in _message(
+        full, "cash_rate_missing"
+    )
+
+
+def test_inverse_vol_counts_the_names_with_too_few_returns():
+    """B lists ten sessions before the end: every decision that picks it before 20 returns gives it no position."""
+    w = World(("A", "B"), start=LONG_DAYS[0], end=LONG_DAYS[59])
+    for i, d in enumerate(LONG_DAYS[:60]):
+        w.price("A", d, 100.0 * (1.01 if i % 2 else 1.0))
+        if i >= 30:
+            w.price("B", d, 100.0 * (1.0001 if i % 2 else 1.0))
+    s = constant_sheet(w, portfolio={"top_k": {"k": 2}, "weighting": "inverse_vol", "vol_lookback": 40},
+                       schedule={"daily": True})  # fmt: skip
+    res = run_backtest(s, w.catalog())
+    held = {d["session"] for i, d in enumerate(res.decision_lines) if "B" in res.targets[i].weights}
+    assert min(held) == LONG_DAYS[50].isoformat()  # its 21st print, the 20th return
+    # A is itself short of 20 returns at the first 20 decisions, B at the 20 from its listing
+    assert res.counters["vol_short_history"] == 40
+    d = next(x for x in res.disclosures if x.code == "vol_short_history")
+    assert d.count == 40 and "vol_min_returns" in d.message and "A, B" in d.message
+
+
+def test_a_model_that_needs_labels_is_refused_before_the_run(tmp_path):
+    from quant_lab.backtest.models import base
+    from quant_lab.backtest.models.builtin import Constant
+
+    class Needy(Constant):
+        info = dataclasses.replace(Constant.info, name="needs-labels-test", needs_labels=True)
+
+    base.model(Needy)
+    try:
+        w = flat_world()
+        s = constant_sheet(w, signal={"model": {"name": "needs-labels-test", "version": "1", "params": {}}})
+        with pytest.raises(QuantLabError, match=r"^\[labels_unavailable\]"):
+            run_backtest(s, w.catalog(), options=RunOptions(ledger=tmp_path / "ledger"))
+        assert not list((tmp_path / "ledger").rglob("*.json*"))  # no trial recorded
+        v = validate_sheet(s, catalog=w.catalog())
+        got = next(p for p in v.errors if p.code == "labels_unavailable")
+        assert got.path == "signal.model.name" and got.fix
+    finally:
+        del base._REGISTRY["needs-labels-test"]
 
 
 def test_attribution_lands_on_its_own_session_row():

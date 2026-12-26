@@ -48,6 +48,7 @@ from quant_lab.backtest.conclusion import bar_needed, fill, sharpe_needed
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN, declared_net, fmt_number, main_null
 from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.backtest.models import build_model
+from quant_lab.backtest.models.base import refuse_labels
 from quant_lab.backtest.nulls import (
     NULL_PLAIN_TEXT,
     RANDOM_TEXT_INPUTS,
@@ -557,12 +558,15 @@ def _p(path: str, code: str, message: str, fix: str | None = None) -> SheetProbl
 def _model_info(s: StrategySheet, errors: list[SheetProblem]):
     m = s.signal.model
     try:
-        return build_model(m.name, m.version, m.params).info
+        info = build_model(m.name, m.version, m.params).info
+        refuse_labels(info)
+        return info
     except QuantLabError as e:
         where = {"model_version_mismatch": "signal.model.version", "bad_model_params": "signal.model.params"}
         fixes = {
             "unknown_model": "use a model that list_models() shows, or install its plugin",
             "model_version_mismatch": "pin one of the versions the message lists",
+            "labels_unavailable": "use a model that does not declare needs_labels",
             "bad_model_params": "fix the parameter the message names (unknown parameters are refused)",
         }
         msg = e.message
@@ -1189,11 +1193,13 @@ def cash_rate_series(s: StrategySheet, catalog) -> pd.Series:
 class CashAccrual:
     """How the run accrues cash over the period: ``mean`` the annual rate (a decimal) averaged over the calendar
     days accrued at a known rate (``None`` when none is), ``days`` those days, ``days_without`` the days accrued
-    with no known rate (cash earns nothing on them)."""
+    with no known rate (cash earns nothing on them); ``stopped`` the date of the last value found older than
+    ``cash.rate.max_age_days`` (``None``: none was)."""
 
     mean: float | None
     days: int
     days_without: int
+    stopped: date | None = None
 
 
 def cash_accrual(s: StrategySheet, catalog) -> CashAccrual:
@@ -1208,19 +1214,20 @@ def cash_accrual(s: StrategySheet, catalog) -> CashAccrual:
     read = _rate_reader(s, PointInTimeView(catalog, s.period.as_of))
     units = s.cash.rate.units if s.cash.rate is not None else "percent"
     total = days = without = 0
-    prev = None
+    prev = stopped = None
     for session in cal.sessions_in_range(s.period.start, s.period.end):
         n = (session - prev).days if prev is not None else 0
         prev = session
         if not n:
             continue
-        r = read(cal.close_utc(session), session)
-        if r is None:  # the reader drops NaN values
+        r, too_old = read(cal.close_utc(session), session)
+        if r is None:  # the reader drops NaN values, and a value older than max_age_days
+            stopped = too_old or stopped
             without += n
             continue
         total += (r / 100.0 if units == "percent" else r) * n
         days += n
-    return CashAccrual(total / days if days else None, days, without)
+    return CashAccrual(total / days if days else None, days, without, stopped)
 
 
 def mean_cash_rate_text(s: StrategySheet, catalog) -> str:
@@ -1230,17 +1237,21 @@ def mean_cash_rate_text(s: StrategySheet, catalog) -> str:
     if s.cash.rate is None:
         return CASH_RATE_NONE
     a = cash_accrual(s, catalog)
+    old = "" if a.stopped is None else (
+        f" (the last value, dated {a.stopped}, is not used beyond cash.rate.max_age_days "
+        f"({s.cash.rate.max_age_days}))"
+    )  # fmt: skip
     if a.mean is None:
         if not a.days_without:
             return f"no cash accrues over the period ({start} to {end}): it holds one session or none"
-        return f"no cash rate known over the period ({start} to {end}): cash earns nothing"
+        return f"no cash rate known over the period ({start} to {end}): cash earns nothing{old}"
     text = f"cash earns {100.0 * a.mean:.2f} % a year on average over the period ({start} to {end}"
     if not a.days_without:
         return text + ")"
     return (
         text
         + f"), over its {a.days} day(s) accrued at a known rate; on its other {a.days_without} day(s) no rate "
-        "is known and cash earns nothing"
+        f"is known and cash earns nothing{old}"
     )
 
 

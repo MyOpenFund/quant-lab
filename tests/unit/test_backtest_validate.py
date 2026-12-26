@@ -1201,6 +1201,20 @@ def test_mean_cash_rate_says_the_days_without_a_rate():
     assert "no cash rate known over the period" in got
 
 
+def test_mean_cash_rate_says_when_the_series_stopped():
+    w = rate_world((date(2024, 1, 2), 2.0))
+    d = rate_sheet(w)
+    d["cash"]["rate"]["max_age_days"] = 30
+    got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
+    assert "2.00 % a year" in got and "30 day(s)" in got and "334 day(s)" in got
+    assert "2024-01-02" in got and "max_age_days (30)" in got
+    d["cash"]["rate"]["max_age_days"] = 1  # the only value is already too old at the first close that accrues
+    w = rate_world((date(2023, 6, 1), 2.0))
+    d = {**rate_sheet(w), "cash": d["cash"]}
+    got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
+    assert "no cash rate known over the period" in got and "2023-06-01" in got
+
+
 def test_mean_cash_rate_on_a_nan_rate():
     w = rate_world((date(2024, 1, 2), float("nan")))
     v = validate_sheet(rate_sheet(w), catalog=w.catalog())

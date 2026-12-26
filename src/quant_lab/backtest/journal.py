@@ -1022,6 +1022,7 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
 _REVISION_WORDS = {
     1: "variant revision 1",
     2: "sheet-hash revision 2, before evaluation.useful_gain",
+    3: "sheet-hash revision 3, before cash.rate.max_age_days and portfolio.vol_min_returns",
 }
 
 
@@ -1084,7 +1085,8 @@ def check_journal(
     With data, ``sheet_path`` is required (``[sheet_required]``), its hash must be the run's
     (``[sheet_mismatch]``), and the catalog it builds must have the run's data fingerprint
     (``[data_mismatch]``). A run of an earlier sheet-hash revision is recognised by ``sheet.earlier_sheet_hash``:
-    revision 2 (before ``evaluation.useful_gain``, which the booking does not read) is re-derived by this
+    revisions 2 (before ``evaluation.useful_gain``) and 3 (before ``cash.rate.max_age_days`` and
+    ``portfolio.vol_min_returns``), whose missing fields the re-derivation does not read, are re-derived by this
     version's rules; revision 1 is ``[earlier_version]``. Relative data paths resolve against ``data_dir``, by
     default the sheet's folder. A directory whose ``status.json`` is not ``completed`` is ``[run_not_completed]``."""
     require_completed(run_dir)
@@ -1109,7 +1111,9 @@ def check_journal(
         sheet = load_sheet(sheet_path)
         got = verified_sheet_hash(sheet)
         earlier = None if got == run.sheet_hash else _earlier_revision(sheet, run.sheet_hash)
-        if earlier == 1:  # a revision-2 run re-derives by today's rules: useful_gain changes no booking
+        if (
+            earlier == 1
+        ):  # a run of revision 2 or 3 re-derives by today's rules: no check reads their new fields
             raise QuantLabError(
                 "earlier_version",
                 "this run was written by an earlier version of quant-lab (variant revision 1: decisions at 16:00, "
