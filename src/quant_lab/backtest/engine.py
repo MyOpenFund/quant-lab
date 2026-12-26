@@ -44,7 +44,7 @@ import pandas as pd
 from quant_lab.backtest.accounting import REPRICING_LARGE_SHARE, CashTerms, IntervalRecord, Ledger
 from quant_lab.backtest.cache import MeasureCache
 from quant_lab.backtest.execution import Order, check_orders_can_fill, get_executor, replaced_decisions
-from quant_lab.backtest.exits import exit_table
+from quant_lab.backtest.exits import exit_disclosures, exit_table, gain_of, rows_not_met
 from quant_lab.backtest.instruments import (
     Disclosure,
     FirstMark,
@@ -261,7 +261,10 @@ class BacktestResult:
     counters: dict[str, int] = field(default_factory=dict)
     exits: list = field(
         default_factory=list
-    )  # every exit booked (``accounting.BookedExit``), in booking order
+    )  # the exits booked (``accounting.BookedExit``), in booking order
+    # the gain (``exits.gain_of``) with the same predictions and every exit at ``delisting_return``: a complete
+    # top-level run whose table of exits changed a booked return
+    exits_at_single_value: dict[str, Any] | None = None
     disclosures: list[Disclosure] = field(default_factory=list)
     ex_post_metadata: list[str] = field(default_factory=list)
     cache_stats: dict[str, Any] = field(default_factory=dict)
@@ -708,6 +711,10 @@ def _run(
     live_prev: list[np.ndarray | None] = [None]  # by code: live at the previous period close (prices_stop)
     flagged: list[tuple[str, date, date, float]] = []  # growths beyond implausible_growth, split or not
     bound = sheet.universe.delisting.implausible_growth
+    stopped: dict[
+        str, list[date]
+    ] = {}  # under a table of exits, each share's last price days once gone stale
+    stopped_at = np.zeros(0, dtype="datetime64[D]")  # by code: the last of them
     stop_window = StopWindow(policy.stale_sessions)
     end_session = cal.sessions_in_range(sheet.period.start, sheet.period.end)[-1]
 
@@ -740,6 +747,15 @@ def _run(
         days = np.array([session], dtype="datetime64[D]")
         if keep(codes, days, v)[0]:
             mark_values.append((days, codes, v))
+
+    def note_stopped(marks: np.ndarray, stale: np.ndarray) -> None:
+        nonlocal stopped_at
+        if len(stopped_at) < len(marks):
+            new = np.full(len(marks) - len(stopped_at), np.datetime64("NaT", "D"))
+            stopped_at = np.concatenate([stopped_at, new])
+        for i in np.flatnonzero(stale & (marks != stopped_at)).tolist():
+            stopped_at[i] = marks[i]
+            stopped.setdefault(ledger.entities[i], []).append(marks[i].astype(date))
 
     def book_stream(items) -> None:
         for it in items:
@@ -792,6 +808,8 @@ def _run(
                 if err is not None:
                     raise err
                 live_prev[0] = live & ~stale
+                if policy.table is not None:
+                    note_stopped(marks, stale)
                 if stale.any():
                     names = ledger.entities
                     for i in np.flatnonzero(stale & (ledger.values() != 0.0)).tolist():
@@ -1063,7 +1081,20 @@ def _run(
                                "known yet, or the name did not trade; execution.unfilled: cancel)",
                                n_closed))  # fmt: skip
     implausible = _unexplained(flagged, book, catalog, root_at)
-    if counters.get("delistings"):
+    if policy.table is not None:
+        known = ledger.entities
+        last_close = last_accrued[0]
+        not_met, waiting = [], []
+        if last_close is not None:
+            not_met = rows_not_met(
+                policy.table, stopped, known, sheet.period.start, last_close, policy.stale_sessions
+            )
+            for i in np.flatnonzero(ledger.values()).tolist():
+                m = ledger.mark(known[i])
+                if m < last_close and policy.table.match(known[i], m) is not None:
+                    waiting.append(known[i])
+        disc.extend(Disclosure(*x) for x in exit_disclosures(policy, ledger.exits, known, not_met, waiting))
+    elif counters.get("delistings"):
         disc.append(Disclosure("delisting_return_used", f"{counters['delistings']} delisting(s) closed at the "
                                f"declared exit return (long {policy.return_long}, short {policy.return_short})",
                                counters["delistings"]))  # fmt: skip
@@ -1200,6 +1231,15 @@ def _run(
             res.disclosures.extend(d for d in res.benchmark.disclosures if d.code.startswith("benchmark_"))
         res.statistic = statistic_series(sheet, res, benchmark=res.benchmark)
         res.disclosures.extend(series_disclosures(res.statistic))
+        if policy.table is not None and any(
+            x.booking.ret != policy.exit_return(x.value) for x in ledger.exits
+        ):
+            skipped_at = {dl["decision"] for dl in res.decision_lines if dl["skipped"]}
+            replay = {k: None if k in skipped_at else p for k, p in res.predictions.items()}
+            single = RunOptions(replay=replay, prepared=res.prepared, inputs=opts.inputs, lookahead=False,
+                                measure_cache=opts.measure_cache, ledger=False, statistic=False,
+                                exit_table=False)  # fmt: skip
+            res.exits_at_single_value = gain_of(_run(sheet, catalog, single))
     return res
 
 

@@ -1098,8 +1098,12 @@ def statistic_series(
         meta.update(beta0=float(b[1]), beta1=float(b[2]))
         return StatisticSeries(quantity, "session", _closes(cal, p.sessions[1:]), u, bname, dropped, meta)
     if len(_universe_entities(real)) == 1:
-        return _one_entity_series(real, _one_entity_xy(real, cal))
-    return _ic_series(sheet, real, cal)
+        out = _one_entity_series(real, _one_entity_xy(real, cal))
+    else:
+        out = _ic_series(sheet, real, cal)
+    if _exit_policy(real).table is not None:
+        out.meta["exit_table"] = True
+    return out
 
 
 def _one_entity_series(real: BacktestResult, xy) -> StatisticSeries:
@@ -1131,10 +1135,13 @@ def series_disclosures(series: StatisticSeries) -> tuple[Disclosure, ...]:
     n = int(series.meta.get("ic_delisted_names", 0) or 0)
     if not n:
         return out
+    what = "the delisting policy's long return"
+    if series.meta.get("exit_table"):
+        what = "the return of a long's exit, the table's or the sheet's assumption for it"
     return out + (
         Disclosure(
             "ic_delisting_return",
-            f"{n} scored name-period(s) of the signal link end in the delisting policy's long return (the name "
+            f"{n} scored name-period(s) of the signal link end in {what} (the name "
             "stopped printing and was delisted): the return is that exit, compounded with what was booked before",
             n,
         ),

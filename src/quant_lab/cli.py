@@ -714,6 +714,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
             },
             "answer": result.plain.answer,
             "conclusion": _conclusion_summary(result.conclusion),
+            **({"exits": result.plain.exits_text} if result.exits is not None else {}),
             "curves": {
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),

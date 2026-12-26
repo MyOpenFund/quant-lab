@@ -549,6 +549,7 @@ class _Sections:
             ("mde_text", "smallest detectable effect"),
             ("n_variants", None),
             ("costs_text", "costs"),
+            ("exits_text", "exits"),
             ("lookahead", None),
         ):
             v = p.get(key)
@@ -872,6 +873,21 @@ class _Sections:
             self.add(Para(f"Ruin level reached on {_s(ruin.get('session'))}: drawdown {fmt_pct(ruin.get('drawdown'))} "
                           f"(level {fmt_pct(ruin.get('level'))})."))  # fmt: skip
 
+    def exits(self) -> None:
+        names = _list(_get(self.r, "exits.names"))
+        if not names:  # no table of exits, or no share left: the plain box says it
+            return
+        rows = [
+            [_s(x.get("entity")), _s(x.get("side")), _s(x.get("last_price")), _s(x.get("booked")),
+             str(x.get("case", NA)).replace("_", " "), fmt_pct(x.get("return")), _s(x.get("source")),
+             "prices came back" if x.get("reversed") else ""]
+            for x in names if isinstance(x, Mapping)
+        ]  # fmt: skip
+        self.add(Heading(2, "Shares that left the market"),
+                 Para("Each exit booked under the sheet's table of exits. Measured returns are the table's; assumed, "
+                      "unknown and no row are the sheet's assumption, a guess."),
+                 Table(["share", "side", "last price", "booked", "case", "return", "source", ""], rows))  # fmt: skip
+
     # 10
     def disclosures(self) -> None:
         r = self.r
@@ -905,7 +921,7 @@ class _Sections:
 def _build_report(rd: _RunDir) -> tuple[list[Any], dict[str, str]]:
     """The report's blocks and ``missing`` (code → reason: what the run directory could not fill)."""
     s = _Sections(rd)
-    for section in (s.header, s.answer, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.bankruptcy,
+    for section in (s.header, s.answer, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.exits, s.bankruptcy,
                     s.disclosures, s.facts):  # fmt: skip
         section()
     return s.blocks, s.missing
