@@ -38,6 +38,8 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
   costs, and against its reference) then `plain.conclusion_text` (can we conclude). The same two are
   `conclusion.gain.text` and `conclusion.text` in `result.json`, and `conclusion.gain` and `conclusion.text` in
   the summary `quant-lab backtest run` prints.
+- When the sheet names a table of exits, `plain.exits_text`: how many shares left while held, how many of those
+  returns are assumptions, and the gain with every exit at the single value. Say that an assumption is a guess.
 - Then `conclusion.why` when the person asks why: a plain explanation of the status, with the run's numbers.
 - `conclusion.status` is one of `significant`, `cannot_conclude`, `no_useful_gain`, `cannot_answer`. Every run
   of this version is labelled `exploratory` (`conclusion.label`): even `significant` is to be confirmed once on

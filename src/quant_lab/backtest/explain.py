@@ -420,6 +420,18 @@ def _universe(s: StrategySheet, d: _Defaults) -> list[str]:
         + (dd or d(dl, "delisting_return", "universe.delisting.delisting_return"))
         + f"; prices that resume within {dl.reuse_after_sessions} sessions book the reversal."
     )
+    if dl.exits is not None:
+        x, tr = dl.exits, dl.exits.takeover_return
+        out.append(
+            f"The table of exits in source {x.source} says why each share left: a takeover or a failure books its "
+            "measured return when that return starts from the last price, whatever the side; another takeover books "
+            f"{fmt_number(tr.long)} on a long and {fmt_number(tr.short)} on a short"
+            + d(x, "takeover_return", "universe.delisting.exits.takeover_return")
+            + "; a move to another market books nothing; the rest keeps the return above. A row counts within "
+            f"{x.match_sessions} sessions of the last price"
+            + d(x, "match_sessions", "universe.delisting.exits.match_sessions")
+            + ". No decision can read the table."
+        )
     if dl.prices_stop_share is None:
         stop = "prices that stop on one close for many names of a class are booked as delistings"
     else:

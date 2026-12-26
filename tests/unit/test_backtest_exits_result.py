@@ -274,3 +274,68 @@ def test_a_decision_after_midnight_utc_does_not_see_that_days_exit():
     assert (
         len(_variant_catalog(cat, "truncated", t + timedelta(days=1), None, 1).get("exits").exit_rows()) == 1
     )
+
+
+# --- before the run -------------------------------------------------------------------------------------------
+
+
+def _validated(tmp_path, rows, w=None, **exits):
+    from quant_lab.backtest.validate import validate_sheet
+
+    path = write_sheet(w or market(), rows, tmp_path, exits=exits)
+    return path, validate_sheet(path, ledger=False)
+
+
+def test_validate_reads_the_table_as_the_run_does(tmp_path):
+    at = "universe.delisting.exits.source"
+    _, v = _validated(tmp_path / "ok", [row()])
+    assert not [p for p in (*v.errors, *v.warnings) if "exits" in p.path]
+    _, v = _validated(tmp_path / "close", [row(), row(day=DAYS[25])])
+    assert [(p.path, p.code) for p in v.errors] == [(at, "exit_rows_too_close")]
+    _, v = _validated(tmp_path / "ids", [row(entity="BBB")])
+    assert [p.path for p in v.warnings if p.code == "exits_name_no_entity"] == [at]
+    path, _ = _validated(tmp_path / "bad", [row()])
+    f = path.parent / "exits.csv"
+    f.write_text(f.read_text(encoding="utf-8").replace("0.02", "-30"), encoding="utf-8")
+    from quant_lab.backtest.validate import validate_sheet
+
+    v = validate_sheet(path, ledger=False)
+    assert [(p.path, p.code) for p in v.errors] == [(at, "bad_exit_row")] and "decimal" in v.errors[0].message
+    with pytest.raises(QuantLabError, match="bad_exit_row"):
+        s = load_sheet(path)
+        run_backtest(s, build_sheet_catalog(s, path.parent), options=TOP)
+
+
+def test_a_kind_assumption_for_takeovers_warns(tmp_path):
+    _, v = _validated(tmp_path, [row()], takeover_return={"long": 0.05, "short": -0.05})
+    got = [p.path for p in v.warnings if p.code == "delisting_return_favourable"]
+    assert got == [f"universe.delisting.exits.takeover_return.{x}" for x in ("long", "short")]
+
+
+def test_explain_says_what_is_booked():
+    from quant_lab.backtest.explain import explain_sheet
+
+    w = market()
+    on = explain_sheet(sheet(w, exits={"match_sessions": 2, "takeover_return": {"long": -0.01}})).text
+    assert (
+        "why each share left" in on and "within 2 sessions" in on and "No decision can read the table" in on
+    )
+    assert "why each share left" not in explain_sheet(sheet(w, table=False)).text
+
+
+def test_sources_check_lists_the_table(tmp_path, monkeypatch, capsys):
+    import argparse
+    import json
+    from types import SimpleNamespace
+
+    from quant_lab import cli
+
+    path = write_sheet(market(), [row()], tmp_path)
+    s = load_sheet(path)
+    loaded = SimpleNamespace(
+        catalog=lambda: build_sheet_catalog(s, tmp_path), spec=SimpleNamespace(as_of=s.period.as_of)
+    )
+    monkeypatch.setattr(cli, "_load", lambda _: loaded)
+    assert cli._sources_check(argparse.Namespace(study="x")) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["exits"]["kind"] == "exits" and out["exits"]["rows"] == 1

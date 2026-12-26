@@ -63,6 +63,11 @@ def sheet(w: World, table: bool = True, exits: dict | None = None, **over):
         **over,
     }
     s = w.sheet(**d).model_dump(mode="json", by_alias=True, exclude_unset=True)
+    printed = {r["series_id"] for r in w.rows}
+    for c in s["instruments"].values():  # only the series the world has
+        for k in ("dividends", "splits"):
+            if c.get(k) not in printed:
+                c.pop(k, None)
     if table:
         s["sources"]["exits"] = {"kind": "files", "name": "exits", "config": {}}
         s["universe"].setdefault("delisting", {})["exits"] = {"source": "exits", **(exits or {})}

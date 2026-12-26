@@ -658,6 +658,20 @@ def _sheet_warnings(s: StrategySheet, reads_text: bool | None, confirmatory: boo
                 "remove random_text_draws",
             )
         )
+    ex = s.universe.delisting.exits
+    if ex is not None:
+        t, at = ex.takeover_return, "universe.delisting.exits.takeover_return"
+        for side, r, kind in (("long", t.long, t.long > 0), ("short", t.short, t.short < 0)):
+            if kind:
+                out.append(
+                    _p(
+                        f"{at}.{side}",
+                        "delisting_return_favourable",
+                        f"a {side} gains {abs(r):.0%} on every takeover whose return was not measured: the assumption "
+                        "pays the strategy",
+                        "use 0, or give the measured returns in the table",
+                    )
+                )
     dr = s.universe.delisting.delisting_return
     if dr.long > 0:
         out.append(
@@ -837,6 +851,39 @@ def _input_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
             fix = "extend the data, end the period earlier, or set universe.delisting.prices_stop_share: null"
         out.append(_p(path, err.code, err.message, getattr(err, "fix", None) or fix))
     return out
+
+
+def _exits_errors(s: StrategySheet, catalog) -> list[SheetProblem]:
+    """The declared table of exits, read as the run reads it: a refusal is an error at its source."""
+    from quant_lab.backtest.exits import exit_table
+
+    try:
+        exit_table(s, catalog)
+    except QuantLabError as e:
+        return [_p("universe.delisting.exits.source", e.code, e.message)]
+    return []
+
+
+def _exits_warnings(s: StrategySheet, catalog, printed: dict[str, set[str]]) -> list[SheetProblem]:
+    """``exits_name_no_entity``: the table names none of the shares that have prices."""
+    from quant_lab.backtest.exits import exit_table
+
+    try:
+        table = exit_table(s, catalog)
+    except QuantLabError:  # an error already
+        return []
+    if table is None or not printed or table.entities & set().union(*printed.values()):
+        return []
+    shown = ", ".join(sorted(table.entities)[:3]) or "no row inside the calendar"
+    return [
+        _p(
+            "universe.delisting.exits.source",
+            "exits_name_no_entity",
+            f"the table of exits names no share of the sheet's prices ({shown}): every exit would be booked at the "
+            "single value",
+            "write the prices' entity ids in the table (a ticker is not an id)",
+        )
+    ]
 
 
 # --- catalog checks -----------------------------------------------------------------------------------------
@@ -1990,6 +2037,7 @@ def validate_sheet(
             errors += found
             if not found:  # the run's own checks, on data whose series exist
                 errors += _input_errors(sheet, catalog)
+            errors += _exits_errors(sheet, catalog)
             absent = _benchmark_absent(sheet, printed)
             if absent is not None:
                 path, b, candidates = absent
@@ -2004,6 +2052,7 @@ def validate_sheet(
                         )
                     )
             warnings += _turnover_warnings(sheet, data, printed)
+            warnings += _exits_warnings(sheet, catalog, printed)
             warnings += _own_close_warnings(sheet, data, printed)
             reach = (printed, _universe_names(sheet, data))
             if sheet.cash.rate is not None and not any(p.path.startswith("cash.rate") for p in found):
