@@ -11,6 +11,16 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   corrected p and its route, the null p on gross with the net beside, the degraded reasons), the side by side
   comparisons and baselines, costs, exposure and the net leg, bankruptcy; it reads the run's fields defensively and
   adds no statistic.
+- **Exits by reason** (`universe.delisting.exits`, source `files.exits`, `quant_lab.backtest.exits`): a sheet may
+  name a table saying why each share left the market (takeover, move, failure, unknown). A return measured from the
+  last price is booked as it is, for a long and a short alike; everything else stays an assumption of the sheet
+  (`takeover_return`, `delisting_return`), counted as a guess. The ledger, the signal link and the journal check
+  book the same return; the point-in-time view
+  does not serve the table; the result's `exits` block shows the gain with every exit
+  at the single value beside. A sheet without a table keeps its hashes, numbers and journal. Journal lines gain an
+  optional `exits` field: an earlier version refuses a journal that carries it. *Migration:* a sheet that wrote
+  failures into its prices as one more session (with `delisting_return` at 0) can drop those rows, put the
+  failures in the table and set `delisting_return` back.
 - **What the data can conclude on, before a run.** `validate_sheet(..., ledger=None)` returns `can_conclude`
   (`CanConclude`: `years`, `tries`, `tries_source`, `recorded`, `level`, `corrected_level`, `sharpe_needed`,
   `bar_needed`, `text`, `note`): the annual Sharpe ratio a result will have to clear and the one from which a true

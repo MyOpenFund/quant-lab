@@ -43,6 +43,8 @@ and the plain box answers "indication, not a test". Fields:
   (``evaluation_not_run``);
 - ``ledger``: the run's search-ledger identity, ``{run_id, prefix_hash}`` (``None`` for a run recorded in no
   ledger, and in results written before it), read by ``read_result``;
+- ``exits``: under a table of exits (``exits.exits_block``), the exits booked by case, each share's, and the gain
+  beside the one with the same predictions and every exit at ``delisting_return``; ``None`` without a table;
 - ``conclusion``: does it gain, can we conclude (``conclusion.conclude`` on the result body as written, with the
   effective useful gain ``sheet.effective_useful_gain`` and ``Evaluation.gain_inputs``; a cut run's cannot answer);
   ``None`` in results written before it;
@@ -75,6 +77,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from quant_lab.backtest.conclusion import conclude, conclusion_of
+from quant_lab.backtest.exits import exits_block
 from quant_lab.backtest.jobs import scrub_paths
 from quant_lab.backtest.journal import check_journal_lines, journal_genesis
 from quant_lab.backtest.metrics import excess_returns, performance_metrics
@@ -237,6 +240,7 @@ class PlainBox(_M):
     mde_text: str | None = None
     confidence: str | None = None
     costs_text: str | None = None
+    exits_text: str | None = None
     null_text: str | None = None
     what_it_does_not_show: list[str]
 
@@ -279,6 +283,7 @@ class StrategyResult(_M):
     costs: dict[str, Any] | None = None
     ledger: dict[str, str] | None = None
     conclusion: dict[str, Any] | None = None
+    exits: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -563,6 +568,7 @@ def build_strategy_result(res) -> StrategyResult:
     from quant_lab.backtest.models import model_code_version
 
     sessions = list(eq["session"]) if len(eq) else []
+    exits = exits_block(res)
     body = {
         "run_id": uuid.uuid4().hex,
         "created_at": datetime.now(UTC).isoformat(),
@@ -634,11 +640,13 @@ def build_strategy_result(res) -> StrategyResult:
         "licences": _licences(catalog),
         **_evaluation_blocks(ev, sheet),
         "ledger": _ledger_record(res),
+        "exits": exits,
         "plain": {
             "question": sheet.question,
             "answer": EXPLORATORY_ANSWER,
             "lookahead": res.lookahead.box_text(),
             **_plain_evaluation(ev, sheet),
+            "exits_text": None if exits is None else exits["text"],
             "what_it_does_not_show": does_not_show,
         },
     }

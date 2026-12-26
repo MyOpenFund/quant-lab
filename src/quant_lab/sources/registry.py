@@ -9,6 +9,8 @@ pass through untouched.
 Vector sources also pass through both views unchanged. Vectors are a lookup keyed by ``chunk_id``, not
 observations with a clock: point-in-time filtering happens through the chunk ids that the truncated text
 source serves, so a point-in-time reader must look vectors up only by chunk ids it was served.
+
+A table of exits has no clock: it is cut by its ``exit_day``, at a date the caller may give (``exits_before``).
 """
 
 from __future__ import annotations
@@ -16,7 +18,8 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from importlib.metadata import entry_points
 from typing import Any
 
@@ -30,6 +33,8 @@ from quant_lab.pit.knownat import ensure_utc
 from quant_lab.sources.base import (
     EVENT_KNOWN_AT_ATTR,
     EventSource,
+    ExitRow,
+    ExitSource,
     MarketSource,
     SnapshotInput,
     TableRole,
@@ -38,7 +43,14 @@ from quant_lab.sources.base import (
     event_known_at,
     source_inputs,
 )
-from quant_lab.sources.files import FileDocuments, FileEvents, FileSeries, FileVectors, chunk_document
+from quant_lab.sources.files import (
+    FileDocuments,
+    FileEvents,
+    FileExits,
+    FileSeries,
+    FileVectors,
+    chunk_document,
+)
 
 __all__ = ["ENTRY_POINT_GROUP", "Catalog", "get_source", "register_source"]
 
@@ -80,6 +92,7 @@ register_source("files", "documents", FileDocuments)
 register_source("files", "series", FileSeries)
 register_source("files", "events", FileEvents)
 register_source("files", "vectors", FileVectors)
+register_source("files", "exits", FileExits)
 
 
 # --- views ------------------------------------------------------------------------------------
@@ -463,13 +476,57 @@ class _FutureEvents(_View):
         return [view]
 
 
-def _wrap(name: str, src: Any, text: Callable, market: Callable, events: Callable) -> Any:
+class _TruncatedExits(_View):
+    """The rows whose exit day is before ``day``."""
+
+    def __init__(self, inner: ExitSource, t: datetime, day: date) -> None:
+        super().__init__(inner)
+        self._t, self._day = t, day
+
+    def exit_rows(self) -> tuple[ExitRow, ...]:
+        return tuple(r for r in self._inner.exit_rows() if r.exit_day < self._day)
+
+    def _own_inputs(self) -> list[SnapshotInput]:
+        rows = self.exit_rows()
+        return [_view_input("truncated", self._t, len(rows), None, self._day.isoformat())]
+
+
+class _FutureExits(_View):
+    """The rows whose exit day is on or after ``day`` get another reason and an extreme measured return. None is
+    added: an added row could sit too close to a real one and refuse an honest run."""
+
+    def __init__(self, inner: ExitSource, t: datetime, day: date, rng: np.random.Generator) -> None:
+        super().__init__(inner)
+        self._t = t
+        self._rows = tuple(
+            r
+            if r.exit_day < day
+            else replace(
+                r,
+                reason="failure" if r.reason == "takeover" else "takeover",
+                ret=float(rng.choice([-1.0, 1.0]) * rng.uniform(0.6, 0.95)),
+                basis="measured",
+                source=FUTURE_BASIS,
+            )
+            for r in inner.exit_rows()
+        )
+
+    def exit_rows(self) -> tuple[ExitRow, ...]:
+        return self._rows
+
+    def _own_inputs(self) -> list[SnapshotInput]:
+        return [_view_input("future_rows", self._t, len(self._rows), None, _future_digest(self._rows))]
+
+
+def _wrap(name: str, src: Any, text: Callable, market: Callable, events: Callable, exits: Callable) -> Any:
     if isinstance(src, TextSource):
         return text(src)
     if isinstance(src, MarketSource):
         return market(src)
     if isinstance(src, EventSource):
         return events(src)
+    if isinstance(src, ExitSource):
+        return exits(src)
     if isinstance(src, VectorSource):
         # A lookup keyed by chunk_id: point-in-time filtering happens through the chunk ids served by
         # the truncated text source, so the vectors themselves pass through unchanged.
@@ -493,14 +550,16 @@ class Catalog:
             raise QuantLabError("unknown_source", f"catalog has no source {name!r}")
         return self._sources[name]
 
-    def truncated(self, t: datetime) -> Catalog:
+    def truncated(self, t: datetime, *, exits_before: date | None = None) -> Catalog:
         """View known at ``t``: observations with ``known_at`` after ``t`` removed (events: ``event_known_at``).
 
         Vector sources are returned unchanged: they are a lookup keyed by ``chunk_id``, and point-in-time
         filtering happens through the chunk ids the truncated text source serves; readers must look
-        vectors up only by those served ids.
+        vectors up only by those served ids. A table of exits keeps the rows whose ``exit_day`` is before
+        ``exits_before`` (default: ``t``'s UTC date; a caller with a calendar gives the last session closed at ``t``).
         """
         t = ensure_utc(t, "t")
+        day = exits_before if exits_before is not None else t.astimezone(UTC).date()
         return Catalog(
             {
                 n: _wrap(
@@ -509,12 +568,20 @@ class Catalog:
                     lambda x: _TruncatedText(x, t),
                     lambda x: _TruncatedMarket(x, t),
                     lambda x: _TruncatedEvents(x, t),
+                    lambda x: _TruncatedExits(x, t, day),
                 )
                 for n, s in self._sources.items()
             }
         )
 
-    def with_future_rows(self, t: datetime, rng: np.random.Generator | int, n: int = 20) -> Catalog:
+    def with_future_rows(
+        self,
+        t: datetime,
+        rng: np.random.Generator | int,
+        n: int = 20,
+        *,
+        exits_before: date | None = None,
+    ) -> Catalog:
         """View with ``n`` adversarial rows per observation table, each known strictly after ``t``.
 
         Each text source gets ``n`` new documents. Each observation table gets ``n`` rows with extreme
@@ -526,9 +593,11 @@ class Catalog:
         ``FUTURE_BACKFILL_DAYS`` before it, known within ``FUTURE_ANCHOR_SECONDS`` after ``t``. Each event type
         gets ``n`` new events, the first with ``event_time = t`` but ``attrs["known_at"]`` after ``t``.
         System-knowledge tables and vector sources (a lookup keyed by ``chunk_id``, filtered through the
-        chunk ids the text sources serve) are untouched.
+        chunk ids the text sources serve) are untouched. In a table of exits, the rows from ``exits_before`` on
+        (as in ``truncated``) get another reason and an extreme return; none is added.
         """
         t = ensure_utc(t, "t")
+        day = exits_before if exits_before is not None else t.astimezone(UTC).date()
         if n < 1:
             raise QuantLabError("bad_config", f"n must be at least 1, got {n}")
         gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
@@ -540,6 +609,7 @@ class Catalog:
                     lambda x: _FutureText(x, t, gen, n),
                     lambda x: _FutureMarket(x, t, gen, n),
                     lambda x: _FutureEvents(x, t, gen, n),
+                    lambda x: _FutureExits(x, t, day, gen),
                 )
                 for name, s in self._sources.items()
             }

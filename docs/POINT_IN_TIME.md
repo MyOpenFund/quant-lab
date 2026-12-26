@@ -45,6 +45,10 @@ example a static reference list, declared as such with the reason it may be read
 an encoder whose effective cutoff is on or after the date of `as_of` (refused instead with
 `strict_encoder=True`). Every call is recorded in `access_log`.
 
+A table of exits (source `files.exits`: why each share left the market) is outcome data without a clock. The view
+serves no such source: any read of it is refused. The backtest reads it only to book an exit
+(see [exits by reason](BACKTEST.md#exits-by-reason)).
+
 `view.at(t)` gives a view of the same catalog at an earlier instant `t` (a later one is refused with
 `[after_as_of]`); its disclosures are added to the parent view's. `view.at(t, track=True)` also keeps a
 `tree_access_log`: its own records and those of every view derived from it, so a decision's reads through

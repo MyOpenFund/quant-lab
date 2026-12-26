@@ -108,7 +108,7 @@ from quant_lab.graph.build import compare_rules
 from quant_lab.graph.rule import GraphRule
 from quant_lab.pit.view import PointInTimeView
 from quant_lab.report import lint_markdown, lint_narrative, write_report
-from quant_lab.sources.base import EventSource, MarketSource, TextSource, VectorSource
+from quant_lab.sources.base import EventSource, ExitSource, MarketSource, TextSource, VectorSource
 from quant_lab.stats import n_required, power_at
 from quant_lab.study.catalog import build_catalog
 from quant_lab.study.confirm import run_confirmatory
@@ -224,6 +224,8 @@ def _sources_check(args: argparse.Namespace) -> int:
                 )
             elif isinstance(src, EventSource):
                 entry.update(kind="events", events=sum(len(view.events(name, t)) for t in src.event_types()))
+            elif isinstance(src, ExitSource):
+                entry.update(kind="exits", rows=len(src.exit_rows()))
         except QuantLabError as e:
             if not problems:
                 problems.append(f"{e.code}: {e.message}")
@@ -712,6 +714,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
             },
             "answer": result.plain.answer,
             "conclusion": _conclusion_summary(result.conclusion),
+            **({"exits": result.plain.exits_text} if result.exits is not None else {}),
             "curves": {
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),
