@@ -34,7 +34,13 @@ from quant_lab.backtest.nulls import (
 )
 from quant_lab.backtest.portfolio import effective_net, has_short_leg
 from quant_lab.backtest.search import effective_family
-from quant_lab.backtest.sheet import EW_EXPOSURE_MAX, STRATEGY_SCHEMA, EncoderFreeBaseline, StrategySheet
+from quant_lab.backtest.sheet import (
+    EW_EXPOSURE_MAX,
+    STRATEGY_SCHEMA,
+    EncoderFreeBaseline,
+    StrategySheet,
+    effective_useful_gain,
+)
 
 __all__ = [
     "BLOCKS",
@@ -73,7 +79,9 @@ EXPLAIN_SILENT = ("schema", "sources.*.kind")
 """The canonical fields ``explain`` does not state, by design: the schema id (one value in v1) and a source's
 connector kind (its connector ``name`` is stated). Patterns over dotted paths (``fnmatch``)."""
 
-EXPLORATORY_SENTENCE = "Every run is exploratory until pre-registration exists: no yes or no."
+EXPLORATORY_SENTENCE = (
+    "Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside."
+)
 
 RELABEL_MEDIAN_MIN = 10
 """``nulls.kind: auto`` relabels when the median universe has at least this many names, else shifts in time
@@ -764,13 +772,40 @@ def hypothesis_sentence(s: StrategySheet) -> str:
     return HYPOTHESIS_TEMPLATES[key].format(cmp=_CMP[h.direction], threshold=t, benchmark=bench)
 
 
+def _percent(x: float) -> str:
+    """A share as a percent, ``0.01`` -> ``1 %`` (rounded at 10 decimals, so binary noise is never written)."""
+    return f"{fmt_number(round(float(x) * 100.0, 10))} %"
+
+
+def _useful_gain(s: StrategySheet, d: _Defaults) -> str:
+    """The useful gain: what a return quantity's gain must reach to count (stated as unused otherwise)."""
+    ev, h = s.evaluation, s.hypothesis
+    mark = d(ev, "useful_gain", "evaluation.useful_gain")
+    if h is None or h.quantity == "signal_link":
+        why = "no hypothesis" if h is None else "signal_link is not a return"
+        return f"The useful gain, {fmt_number(ev.useful_gain)}{mark}, is not used: {why}."
+    eff = effective_useful_gain(s)
+    raised = eff > float(ev.useful_gain)
+    size = f"{_percent(eff)} a year{'' if raised else mark}"
+    if h.direction == "less":
+        head = f"A shortfall smaller than {size} below the reference"
+    elif h.direction == "two_sided":
+        head = f"A difference within {size} either way of the reference"
+    else:
+        head = f"A gain below {size} above the reference"
+    if raised:
+        return (f"{head} counts as no useful gain: the hypothesis threshold a year, above the useful gain of "
+                f"{_percent(ev.useful_gain)}{mark}.")  # fmt: skip
+    return f"{head} counts as no useful gain."
+
+
 def _hypothesis(s: StrategySheet, d: _Defaults) -> list[str]:
     h = s.hypothesis
     sentence = hypothesis_sentence(s)
     if h is None:
         d.paths.append("hypothesis")
-        return [sentence]
-    out = [sentence]
+        return [sentence, _useful_gain(s, d)]
+    out = [sentence, _useful_gain(s, d)]
     if "threshold" not in h.model_fields_set:
         d.paths.append("hypothesis.threshold")
     if h.quantity == "signal_link" and _one_entity(s):

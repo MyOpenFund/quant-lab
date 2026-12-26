@@ -1806,3 +1806,96 @@ def test_a_rename_alone_gives_the_whole_ledger_count(tmp_path):
     c = _codes(e)
     assert "variant_in_other_family" in c and "family_small_ledger_large" not in c
     assert e.search.ledger_wide is not None and e.search.ledger_wide["n_eff"] >= e.search.n_eff
+
+
+# --- the inputs of the conclusion the result does not store elsewhere ---------------------------------------------
+
+
+def test_gain_inputs_on_the_registered_leg(s, cat, real):
+    from quant_lab.backtest.inference import metrics_cut
+
+    e = evaluate(s, cat, real)
+    assert e.decision["analytic_leg"] == "registered"
+    v = np.asarray(real.statistic.values, dtype=float)
+    v = v[np.isfinite(v)]
+    assert e.gain_inputs["volatility_annual"] == pytest.approx(np.std(v, ddof=1) * math.sqrt(252), rel=1e-12)
+    eq, _ = metrics_cut(real)
+    r = eq["attribution_return"].to_numpy(dtype=float)
+    assert e.gain_inputs["net_mean_annual"] == pytest.approx(np.mean(r[np.isfinite(r)]) * 252, rel=1e-12)
+    c = eq["cash_return"].to_numpy(dtype=float)
+    assert e.gain_inputs["reference_compounded"] == pytest.approx(_compounded(c), abs=1e-15)  # cash
+    assert "gain_inputs" not in e.to_dict()
+
+
+def _compounded(r) -> float:
+    r = np.asarray(r, dtype=float)
+    r = r[np.isfinite(r)]
+    return float(np.prod(1.0 + r) ** (252 / r.size) - 1.0)
+
+
+def test_gain_inputs_on_the_net_leg():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=2, drift_annual=0.08, selection_annual=0.05, n_names=6,
+                         idio_annual=0.1)  # fmt: skip
+    s = w.sheet()
+    real = w.real(s, ledger=None)
+    e = evaluate(s, w.catalog(), real)
+    assert e.decision["analytic_leg"] == "net_leg"
+    nl = e.net_leg
+    ew = evaluate_mod.equal_weight_run(s, w.catalog(), real, nl.exposure)
+    js = evaluate_mod.judged_series(s, real, against="equal_weight", exposure=nl.exposure, ew_matched=ew)
+    assert nl.judged_sd == pytest.approx(np.std(js.values, ddof=1), rel=1e-12)
+    assert e.gain_inputs["volatility_annual"] == pytest.approx(nl.judged_sd * math.sqrt(252), rel=1e-12)
+    from quant_lab.backtest.inference import metrics_cut
+
+    eq, _ = metrics_cut(real)
+    b = ew.equity.set_index("session")["attribution_return"]
+    ref = b.reindex(list(eq["session"])).to_numpy(dtype=float)
+    assert e.gain_inputs["reference_compounded"] == pytest.approx(
+        _compounded(ref), rel=1e-12
+    )  # the matched book
+    assert e.gain_inputs["reference_compounded"] != 0.0
+    assert "judged_sd" not in nl.to_dict()
+
+
+def test_gain_inputs_without_a_return_series():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=1, drift_annual=0.08, selection_annual=0.05, n_names=6,
+                         idio_annual=0.1)  # fmt: skip
+    s = w.sheet(hypothesis={"quantity": "signal_link", "direction": "greater"})
+    e = evaluate(s, w.catalog(), w.real(s, ledger=None))
+    assert e.gain_inputs["volatility_annual"] is None  # a rank correlation moves no money
+    assert e.gain_inputs["net_mean_annual"] is not None
+
+
+@pytest.mark.parametrize("net_alpha", [False, True])
+def test_alpha_has_no_compounded_reference(tmp_path, net_alpha):
+    """The benchmark at a beta of one is not alpha's reference: the gain line follows the tested alpha."""
+    from backtest_world import index_book_world
+    from conclusion_world import run
+
+    bench = {"instrument": "idx", "entity": "SPX"}
+    w = index_book_world(gross=0.5 if net_alpha else 0.3, years=3, drift_annual=0.15, selection_annual=0.04,
+                         n_names=6, idio_annual=0.03, vol_annual=0.10, seed=1, n_long=3)  # fmt: skip
+    if net_alpha:
+        s = w.sheet(hypothesis={"quantity": "excess_return", "direction": "greater", "benchmark": bench},
+                    evaluation={"net_leg": {"against": "alpha"}})  # fmt: skip
+    else:
+        s = w.sheet(hypothesis={"quantity": "alpha", "benchmark": bench, "direction": "greater"})
+    r = run(w, s, ledger=tmp_path / "l").result
+    g = r.conclusion["gain"]
+    assert g["reference_compounded"] is None and g["vs_reference_compounded"] is None
+    assert g["vs_reference_annual"] > 0 and g["gains"] == "yes" and "swing" not in g["text"]
+
+
+def test_compounded_reference_needs_every_session():
+    import importlib
+
+    ev_mod = importlib.import_module("quant_lab.backtest.evaluate")
+    full = np.full(504, 0.0005)
+    holed = full.copy()
+    holed[:252] = np.nan
+    assert ev_mod._compounded(full) is not None
+    assert ev_mod._compounded(holed, expected=504) is None

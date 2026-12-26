@@ -52,6 +52,7 @@ The run starts with equity 1 (default).
 
 Hypothesis
 Judged on whether its score predicts the next period's return (a slope corrected for the score's persistence) different from 0.
+The useful gain, 0.01 (default), is not used: signal_link is not a return.
 The test uses the Amihud-Hurvich reduced-bias slope and its t; the decision rule asks for a p value below 0.05 after the Šidák correction for the variants tried, and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 Both legs are required: the Amihud-Hurvich slope and the time shift.
 
@@ -76,4 +77,4 @@ A long-biased book's net leg (default) is judged against equal weight when its n
 Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book; the active return and the alpha need a benchmark, which this sheet does not name.
 The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series; a ledger with at least 5 times the family's variants is disclosed with its whole-ledger correction.
 Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
-Every run is exploratory until pre-registration exists: no yes or no.
+Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside.

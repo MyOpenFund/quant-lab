@@ -53,7 +53,13 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 from quant_lab.backtest.accounting import LEGS
 from quant_lab.backtest.jobs import require_completed
 from quant_lab.backtest.portfolio import WEIGHTS_TOL
-from quant_lab.backtest.sheet import UTCDatetime, earlier_sheet_hash, load_sheet, verified_sheet_hash
+from quant_lab.backtest.sheet import (
+    EARLIER_SHEET_REVISIONS,
+    UTCDatetime,
+    earlier_sheet_hash,
+    load_sheet,
+    verified_sheet_hash,
+)
 from quant_lab.backtest.universe import members_hash
 from quant_lab.errors import QuantLabError
 
@@ -1013,6 +1019,20 @@ def _read_run_dir(run_dir: str | Path) -> _RunFiles:
     return files
 
 
+_REVISION_WORDS = {
+    1: "variant revision 1",
+    2: "sheet-hash revision 2, before evaluation.useful_gain",
+}
+
+
+def _earlier_revision(sheet, recorded: str) -> int | None:
+    """The earlier sheet-hash revision (``sheet.EARLIER_SHEET_REVISIONS``) under which ``sheet`` hashes to
+    ``recorded``, else None."""
+    return next(
+        (r for r in EARLIER_SHEET_REVISIONS if earlier_sheet_hash(sheet, revision=r) == recorded), None
+    )
+
+
 def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
     """``sheet_bound``: ``sheet.yaml`` hashes to the result's sheet hash; ``equity_bound`` (when the result
     binds one): ``equity.parquet`` has the sha256 the result binds. A directory mixing two runs' files fails."""
@@ -1032,11 +1052,13 @@ def _file_checks(d: Path, run: _RunFiles) -> dict[str, CheckItem]:
         else:
             ok = got == run.sheet_hash
             earlier = (
-                not ok and earlier_sheet_hash(loaded) == run.sheet_hash
-            )  # a run of revision 1: its own sheet
-            out["sheet_bound"] = CheckItem(ok=ok or earlier, detail="" if ok else (
-                f"{RUN_SHEET} hashes to {run.sheet_hash[:12]} as written by an earlier version (variant revision 1)"
-                if earlier else f"{RUN_SHEET} hashes to {got[:12]}, {RUN_RESULT} binds {run.sheet_hash[:12]}"))  # fmt: skip
+                None if ok else _earlier_revision(loaded, run.sheet_hash)
+            )  # a run of an earlier revision
+            out["sheet_bound"] = CheckItem(ok=ok or earlier is not None, detail="" if ok else (
+                f"{RUN_SHEET} hashes to {run.sheet_hash[:12]} as written by an earlier version "
+                f"({_REVISION_WORDS[earlier]})"
+                if earlier is not None
+                else f"{RUN_SHEET} hashes to {got[:12]}, {RUN_RESULT} binds {run.sheet_hash[:12]}"))  # fmt: skip
     if run.equity_sha256 is not None:
         eq = d / RUN_EQUITY
         got = hashlib.sha256(eq.read_bytes()).hexdigest() if eq.is_file() else None
@@ -1061,8 +1083,10 @@ def check_journal(
 
     With data, ``sheet_path`` is required (``[sheet_required]``), its hash must be the run's
     (``[sheet_mismatch]``), and the catalog it builds must have the run's data fingerprint
-    (``[data_mismatch]``). Relative data paths resolve against ``data_dir``, by default the sheet's folder. A
-    directory whose ``status.json`` is not ``completed`` is ``[run_not_completed]``."""
+    (``[data_mismatch]``). A run of an earlier sheet-hash revision is recognised by ``sheet.earlier_sheet_hash``:
+    revision 2 (before ``evaluation.useful_gain``, which the booking does not read) is re-derived by this
+    version's rules; revision 1 is ``[earlier_version]``. Relative data paths resolve against ``data_dir``, by
+    default the sheet's folder. A directory whose ``status.json`` is not ``completed`` is ``[run_not_completed]``."""
     require_completed(run_dir)
     run = _read_run_dir(run_dir)
     genesis = journal_genesis(run.sheet_hash, run.data_fingerprint)
@@ -1084,7 +1108,8 @@ def check_journal(
 
         sheet = load_sheet(sheet_path)
         got = verified_sheet_hash(sheet)
-        if got != run.sheet_hash and earlier_sheet_hash(sheet) == run.sheet_hash:
+        earlier = None if got == run.sheet_hash else _earlier_revision(sheet, run.sheet_hash)
+        if earlier == 1:  # a revision-2 run re-derives by today's rules: useful_gain changes no booking
             raise QuantLabError(
                 "earlier_version",
                 "this run was written by an earlier version of quant-lab (variant revision 1: decisions at 16:00, "
@@ -1092,7 +1117,7 @@ def check_journal(
                 "without data holds, but the re-derivation with data follows this version's rules; check it with "
                 "that version",
             )
-        if got != run.sheet_hash:
+        if got != run.sheet_hash and earlier is None:
             raise QuantLabError(
                 "sheet_mismatch",
                 f"the sheet's hash {got[:12]} is not the run's {run.sheet_hash[:12]}: give the run's sheet",

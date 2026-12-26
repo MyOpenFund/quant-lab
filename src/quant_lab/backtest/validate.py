@@ -40,11 +40,13 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
+from quant_lab.backtest.conclusion import bar_needed, fill, sharpe_needed
 from quant_lab.backtest.explain import RELABEL_MEDIAN_MIN, declared_net, fmt_number, main_null
+from quant_lab.backtest.metrics import PERIODS_PER_YEAR
 from quant_lab.backtest.models import build_model
 from quant_lab.backtest.nulls import (
     NULL_PLAIN_TEXT,
@@ -54,6 +56,7 @@ from quant_lab.backtest.nulls import (
     time_shift_plan,
 )
 from quant_lab.backtest.portfolio import has_short_leg
+from quant_lab.backtest.search import SearchLedger, search_counts
 from quant_lab.backtest.sheet import (
     FAMILY_WHOLE_LEDGER,
     MARGIN_MAX_MINUTES,
@@ -65,13 +68,17 @@ from quant_lab.backtest.sheet import (
     build_sheet_catalog,
     collect_sheet,
     load_sheet_raw,
+    variant_hash,
 )
 from quant_lab.backtest.universe import DelistingPolicy
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.stats.hac import ewc_nu
 from quant_lab.study.validate import MIN_CONFIRMATORY_NULL_DRAWS
 
 __all__ = [
+    "CAN_CONCLUDE_TEXT",
+    "CAN_CONCLUDE_WARN_SHARPE",
     "CASH_RATE_WARN_ABOVE",
     "COST_TIERS",
     "DECIMAL_RATE_WARN_ABOVE",
@@ -80,6 +87,7 @@ __all__ = [
     "PROPOSED_NULL_DRAWS",
     "QUESTIONS",
     "UNIVERSE_TURNOVER_MIN_YEARS",
+    "CanConclude",
     "CashAccrual",
     "Option",
     "Question",
@@ -175,10 +183,37 @@ def _problem_dict(p: SheetProblem) -> dict:
 
 
 @dataclass(frozen=True)
+class CanConclude:
+    """What the sheet's data can conclude on, before the run. ``years``: the schedule calendar's sessions over
+    the period over ``PERIODS_PER_YEAR``; ``tries``: the family's recorded variants plus one unless this
+    variant is already recorded (``recorded``), one without a ledger (``tries_source`` ``"no_ledger"``) or with one
+    that cannot be read (``"ledger_unreadable"``, warned as ``ledger_unreadable``);
+    ``level`` the decision level and ``corrected_level`` its Sidak level over ``tries``; ``sharpe_needed``
+    ``conclusion.sharpe_needed`` (None for ``signal_link``); ``text`` the sentence; ``note`` what the count
+    leaves out (None when nothing)."""
+
+    years: float
+    tries: int
+    tries_source: Literal["ledger", "no_ledger", "ledger_unreadable"]
+    recorded: bool
+    level: float
+    corrected_level: float
+    sharpe_needed: float | None
+    bar_needed: float | None
+    text: str
+    note: str | None
+
+    def to_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
 class Validation:
     """What ``validate_sheet`` found. ``ok`` is true when there is no error; warnings and questions do not stop
     a run. ``checked_catalog`` says whether the data checks ran; ``checked`` states what they read, in plain
-    words: ``cash_rate``, the period's mean annual cash rate (always given: "not read" without the data)."""
+    words: ``cash_rate``, the period's mean annual cash rate (always given: "not read" without the data).
+    ``can_conclude`` says what the data can conclude on (None when the sheet does not parse or its calendar is
+    unknown, or the period holds no session)."""
 
     errors: tuple[SheetProblem, ...]
     warnings: tuple[SheetProblem, ...]
@@ -186,6 +221,7 @@ class Validation:
     checked_catalog: bool
     confirmatory: bool = False
     checked: Mapping[str, str] = dataclasses.field(default_factory=dict, hash=False)
+    can_conclude: CanConclude | None = None
 
     @property
     def ok(self) -> bool:
@@ -200,6 +236,7 @@ class Validation:
             "errors": [_problem_dict(p) for p in self.errors],
             "warnings": [_problem_dict(p) for p in self.warnings],
             "questions": [q.to_dict() for q in self.questions],
+            "can_conclude": None if self.can_conclude is None else self.can_conclude.to_dict(),
         }
 
 
@@ -1761,6 +1798,101 @@ def _exposure_warnings(s: StrategySheet) -> list[SheetProblem]:
 # --- entry point --------------------------------------------------------------------------------------------
 
 
+# --- what the data can conclude on ----------------------------------------------------------------------------
+
+CAN_CONCLUDE_WARN_SHARPE = 1.0
+"""Above this annual Sharpe ratio needed, ``hard_to_conclude`` asks whether a longer period exists [OURS: few
+strategies show more]."""
+
+NO_LEDGER_NOTE = "no ledger read: counted as one try"
+RAW_TRIES_NOTE = (
+    "each variant tried counts as a whole try here, while the run counts similar variants as fewer tries, so the "
+    "run's own figures may differ a little"
+)
+LEDGER_UNREAD_NOTE = "the ledger could not be read ({code}): counted as one try"
+
+CAN_CONCLUDE_TEXT: dict[str, str] = {
+    "period": "With a period of {{ years | num }} {{ year_word }} and {{ tries | num }} {{ try_word }} counted",
+    "period.under_year": "With a period under a year and {{ tries | num }} {{ try_word }} counted",
+    "return": ", a result will have to clear a Sharpe ratio of about {{ bar_needed | num }} to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about {{ sharpe_needed | num }} (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "return.less": ", a shortfall will have to reach a Sharpe ratio below zero by more than about {{ bar_needed | num }} to be told apart from luck, and a true shortfall is caught most of the time only from about {{ sharpe_needed | num }} below zero (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "return.two_sided": ", a result will have to be further than about {{ bar_needed | num }} from zero, either way, to be told apart from luck, and a true effect is caught most of the time only from about {{ sharpe_needed | num }} either way (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "return.no_hypothesis": ", once a hypothesis is declared (a run without one cannot conclude), a result will have to clear a Sharpe ratio of about {{ bar_needed | num }} to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about {{ sharpe_needed | num }} (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "signal_link": ", the test is on a rank correlation between the scores and the next returns, not on a gain "
+                   "a year: no Sharpe ratio can be stated before the run.",
+    "hard": ", a true Sharpe ratio is caught most of the time only from about {{ sharpe_needed | num }}, and few strategies show that much.",
+    "hard.less": ", a true shortfall is caught most of the time only from a Sharpe ratio of about {{ sharpe_needed | num }} below zero, and few strategies show that much.",
+    "hard.two_sided": ", a true effect is caught most of the time only from a Sharpe ratio of about {{ sharpe_needed | num }} either way, and few strategies show that much.",
+    "hard.fix": "is a longer period available? An earlier period.start lowers the Sharpe ratio needed",
+    "unreadable": "the search ledger could not be read ({{ code }}): the run's own count will be used, and this "
+                  "figure counts one try, so it may be too hopeful",
+    "unreadable.fix": "repair or move the ledger, or pass --ledger off to validate without it",
+}  # fmt: skip
+"""The words of ``can_conclude`` and of ``hard_to_conclude``; every number is a placeholder on a field."""
+
+
+def _tries(sheet: StrategySheet, ledger) -> tuple[int, str, bool, str | None]:
+    """(tries, tries_source, recorded, note) from the ledger (see ``CanConclude``)."""
+    if ledger is None or ledger is False:
+        return 1, "no_ledger", False, NO_LEDGER_NOTE
+    try:
+        entries = SearchLedger(ledger).entries()
+    except (
+        QuantLabError,
+        OSError,
+        UnicodeDecodeError,
+    ) as e:  # a ledger that cannot be read is said, never a crash
+        code = f"[{e.code}]" if isinstance(e, QuantLabError) else type(e).__name__
+        return 1, "ledger_unreadable", False, LEDGER_UNREAD_NOTE.format(code=code)
+    vh = variant_hash(sheet)
+    variants = search_counts(entries, sheet).family_variants
+    recorded = search_counts([e for e in entries if e.variant_hash == vh], sheet).family_runs > 0
+    tries = variants if recorded else variants + 1
+    return tries, "ledger", recorded, RAW_TRIES_NOTE if tries > 1 else None
+
+
+def _can_conclude(sheet: StrategySheet, ledger) -> tuple[CanConclude | None, list[SheetProblem]]:
+    """``can_conclude`` and its ``hard_to_conclude`` warning (None when the period has no session)."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+    from quant_lab.stats.multiple import sidak_level
+
+    try:
+        n = len(
+            TradingCalendar(sheet.schedule.calendar).sessions_in_range(sheet.period.start, sheet.period.end)
+        )
+    except QuantLabError:
+        return None, []
+    if n == 0:
+        return None, []
+    years = n / PERIODS_PER_YEAR
+    tries, source, recorded, note = _tries(sheet, ledger)
+    h = sheet.hypothesis
+    link = h is not None and h.quantity == "signal_link"
+    direction = "greater" if h is None else h.direction
+    variant = ".no_hypothesis" if h is None else "" if direction == "greater" else f".{direction}"
+    nu = ewc_nu(n)  # the run's EWC degrees of freedom on these sessions
+    needed = None if link else sharpe_needed(years, tries, direction, nu=nu)
+    bar = None if link else bar_needed(years, tries, direction, nu=nu)
+    shown = fill("{{ years | num }}", {"years": years})  # the word follows the number shown
+    one_year = shown in ("1", "1.0")
+    words = {"years": years, "tries": tries, "sharpe_needed": needed, "bar_needed": bar,
+             "year_word": "year" if one_year else "years", "try_word": "try" if tries == 1 else "tries"}  # fmt: skip
+    period = fill(CAN_CONCLUDE_TEXT["period" if years >= 1.0 else "period.under_year"], words)
+    text = period + fill(CAN_CONCLUDE_TEXT["signal_link" if link else "return" + variant], words)
+    cc = CanConclude(years, tries, source, recorded, DECISION_LEVEL, sidak_level(DECISION_LEVEL, float(tries)),
+                     needed, bar, text, note)  # fmt: skip
+    warn = []
+    if needed is not None and needed > CAN_CONCLUDE_WARN_SHARPE:
+        hard = "hard" + (variant if variant in (".less", ".two_sided") else "")
+        msg = period[0].lower() + period[1:] + fill(CAN_CONCLUDE_TEXT[hard], words)
+        warn.append(_p("period.start", "hard_to_conclude", msg.rstrip("."), CAN_CONCLUDE_TEXT["hard.fix"]))
+    if source == "ledger_unreadable":
+        code = note[note.index("(") + 1 : note.index(")")] if note and "(" in note else "unknown"
+        warn.append(_p("family", "ledger_unreadable", fill(CAN_CONCLUDE_TEXT["unreadable"], {"code": code}),
+                       CAN_CONCLUDE_TEXT["unreadable.fix"]))  # fmt: skip
+    return cc, warn
+
+
 def _key(p: SheetProblem) -> tuple:
     return (p.path, p.code, p.message)
 
@@ -1775,11 +1907,13 @@ def validate_sheet(
     catalog=None,
     base_dir: Path | str | None = None,
     confirmatory: bool = False,
+    ledger: str | Path | Literal[False] | None = None,
 ) -> Validation:
     """Every error, warning and open question of a sheet given as a YAML path, a raw mapping or a parsed
     ``StrategySheet``. ``catalog`` (else one built from the sheet's sources against ``base_dir``, by default
     the sheet file's folder) enables the data checks; ``confirmatory`` adds what a confirmatory run
-    requires. Never raises on a bad sheet: its problems are the errors."""
+    requires. ``ledger`` (a search ledger directory; None or False reads none and counts one try) gives the
+    tries of ``can_conclude``. Never raises on a bad sheet: its problems are the errors."""
     errors: list[SheetProblem] = []
     warnings: list[SheetProblem] = []
     if isinstance(source, StrategySheet):
@@ -1820,6 +1954,8 @@ def validate_sheet(
             _p("sources", "catalog_not_checked", "the calendar is unknown: the data was not checked")
         )
         return _done(errors, warnings, [], False, confirmatory, {"cash_rate": _cash_rate_unread(sheet)})
+    can_conclude, hard = _can_conclude(sheet, ledger)
+    warnings += hard
 
     checked = False
     benchmark_q = None
@@ -1884,14 +2020,14 @@ def validate_sheet(
     # a confirmatory run needs its data checked: sources that cannot be built or read are an error there
     (errors if confirmatory else warnings).extend(unchecked)
     questions = _questions(sheet, info, benchmark_q, reach if checked else None)
-    return _done(errors, warnings, questions, checked, confirmatory, said)
+    return _done(errors, warnings, questions, checked, confirmatory, said, can_conclude)
 
 
 def _cash_rate_unread(s: StrategySheet) -> str:
     return CASH_RATE_NONE if s.cash.rate is None else CASH_RATE_NOT_READ
 
 
-def _done(errors, warnings, questions, checked, confirmatory, said) -> Validation:
+def _done(errors, warnings, questions, checked, confirmatory, said, can_conclude=None) -> Validation:
     return Validation(
         tuple(sorted(set(errors), key=_key)),
         tuple(sorted(set(warnings), key=_key)),
@@ -1899,4 +2035,5 @@ def _done(errors, warnings, questions, checked, confirmatory, said) -> Validatio
         checked,
         confirmatory,
         dict(said),
+        can_conclude,
     )

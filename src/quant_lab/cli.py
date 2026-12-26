@@ -47,8 +47,10 @@ Subcommands (``quant-lab <command> --help`` for the options):
   ``schema`` prints every one;
 - ``backtest run|status|show|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy
   backtests" in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
-  later (``read_result``: the plain line prefixed "Šidák p on today's count X (on the count then Y; at the run: recorded
-  Z by <route>)", the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+  later (``read_result``: the plain line prefixed with the conclusion at the run and today, then "Šidák p on today's
+  count X (on the count then Y; at the run: recorded Z by <route>)", the conclusion at the run and on today's count,
+  the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+- ``guide``: prints the guide for language-model clients (package data ``quant_lab/guides/for_llm_clients.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -82,6 +84,7 @@ from quant_lab.backtest import (
     load_sheet,
     read_result,
     read_status,
+    resolve_ledger,
     run_backtest,
     sheet_hash_status,
     strategy_schemas,
@@ -708,6 +711,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
                 "failed": sorted(k for k, v in check.checks.items() if not v.ok),
             },
             "answer": result.plain.answer,
+            "conclusion": _conclusion_summary(result.conclusion),
             "curves": {
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),
@@ -747,6 +751,34 @@ def _backtest_run(args: argparse.Namespace) -> int:
                         degraded_ok=args.degraded_ok) == EXIT_DEGRADED:  # fmt: skip
         code = EXIT_DEGRADED
     return code
+
+
+def _conclusion_summary(block: dict | None) -> dict:
+    """The run summary's two answers: ``label``, ``status``, ``gain`` (the gain line, ``plain.gain_text``) and
+    ``text`` (the conclusion sentence, ``plain.conclusion_text``); the rest is in ``result.json``."""
+    block = block or {}
+    return {
+        "label": block.get("label"),
+        "status": block.get("status"),
+        "gain": (block.get("gain") or {}).get("text"),
+        "text": block.get("text"),
+    }
+
+
+GUIDE = ("guides", "for_llm_clients.md")
+"""The guide for language-model clients, package data under ``quant_lab``."""
+
+
+def guide_text() -> str:
+    """The guide for language-model clients that drive the commands for a user (``quant-lab guide``)."""
+    from importlib.resources import files
+
+    return files("quant_lab").joinpath(*GUIDE).read_text(encoding="utf-8")
+
+
+def _guide(args: argparse.Namespace) -> int:
+    sys.stdout.write(guide_text())
+    return EXIT_OK
 
 
 def _search_summary(search: dict | None) -> dict:
@@ -816,7 +848,8 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
 
 def _backtest_validate(args: argparse.Namespace) -> int:
     """``validate_sheet`` as JSON on stdout (paths scrubbed); with errors, then ``[sheet_invalid]``."""
-    v = validate_sheet(args.sheet, confirmatory=args.confirmatory)
+    ledger = args.ledger if args.ledger is False else resolve_ledger(args.ledger)  # a missing ledger is empty
+    v = validate_sheet(args.sheet, confirmatory=args.confirmatory, ledger=ledger)
     print(scrub_paths(json.dumps(v.to_dict(), indent=2, sort_keys=True, allow_nan=False, default=str)))
     if not v.ok:
         codes = sorted({p.code for p in v.errors})
@@ -1045,6 +1078,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", type=int, default=0)
     sp.set_defaults(fn=_compare)
 
+    sp = sub.add_parser("guide", help="the guide for language-model clients (how to ask, show and offer)")
+    sp.set_defaults(fn=_guide)
+
     bt = sub.add_parser(
         "backtest",
         help="strategy backtests: run, status, show, journal check, validate, explain, dryrun, report",
@@ -1118,6 +1154,14 @@ def _parser() -> argparse.ArgumentParser:
     sp = bt.add_parser("validate", help="a sheet's errors, warnings and open questions; exit 1 on errors")
     sp.add_argument("sheet", type=Path)
     sp.add_argument("--confirmatory", action="store_true", help="add what a confirmatory run will require")
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger whose variants count as tries in can_conclude, or 'off' to read none (one try; "
+        "default: QUANT_LAB_LEDGER, else ~/.quant-lab/ledger/)",
+    )
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_validate, unexpected="validate_failed"))
     sp = bt.add_parser("explain", help="a sheet restated in plain language")

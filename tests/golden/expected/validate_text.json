@@ -158,5 +158,17 @@
       },
       "default_consequence": "the family is the sheet id text-novelty: only the variants with this id count, the whole ledger's count is printed beside it (disclosed family_defaulted); a renamed id is a new family"
     }
-  ]
+  ],
+  "can_conclude": {
+    "years": 1.992063492063492,
+    "tries": 1,
+    "tries_source": "no_ledger",
+    "recorded": false,
+    "level": 0.05,
+    "corrected_level": 0.05,
+    "sharpe_needed": null,
+    "bar_needed": null,
+    "text": "With a period of 2 years and 1 try counted, the test is on a rank correlation between the scores and the next returns, not on a gain a year: no Sharpe ratio can be stated before the run.",
+    "note": "no ledger read: counted as one try"
+  }
 }

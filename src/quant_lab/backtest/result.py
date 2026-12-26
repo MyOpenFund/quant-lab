@@ -43,15 +43,20 @@ and the plain box answers "indication, not a test". Fields:
   (``evaluation_not_run``);
 - ``ledger``: the run's search-ledger identity, ``{run_id, prefix_hash}`` (``None`` for a run recorded in no
   ledger, and in results written before it), read by ``read_result``;
-- ``plain``: the question, the answer, the look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
+- ``conclusion``: does it gain, can we conclude (``conclusion.conclude`` on the result body as written, with the
+  effective useful gain ``sheet.effective_useful_gain`` and ``Evaluation.gain_inputs``; a cut run's cannot answer);
+  ``None`` in results written before it;
+- ``plain``: the question, the conclusion's two sentences (``gain_text``, ``conclusion_text``), the answer, the
+  look-ahead box, ``n_variants``, ``mde_text``, ``confidence`` (each
   number a field of the result; the net leg's line when it judges the analytic leg) and what the run does not
   show.
 
 ``read_result(run_dir, *, ledger=None)`` reads a completed run directory later: the result as written and the runs
 recorded after it in the ledger as it stands (``ReadResult``: ``result``, ``since`` (``search.SinceRun``),
-``notices``, ``plain``). It reads ``status.json`` and ``result.json`` only: the run's ledger run id, prefix hash,
-p and leg from the result, its sheet hash, variant and family from its start entry; ``sheet.yaml`` is never read
-or hashed.
+``notices``, ``conclusion``, ``conclusion_now``, ``plain``). It reads ``status.json`` and ``result.json``: the run's
+ledger run id, prefix hash, p and leg from the result, its sheet hash, variant and family from its start entry;
+``sheet.yaml`` only for the useful gain of a result written before results concluded, when it hashes to the
+result's sheet hash.
 """
 
 from __future__ import annotations
@@ -69,9 +74,11 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from quant_lab.backtest.conclusion import conclude, conclusion_of
 from quant_lab.backtest.jobs import scrub_paths
 from quant_lab.backtest.journal import check_journal_lines, journal_genesis
 from quant_lab.backtest.metrics import excess_returns, performance_metrics
+from quant_lab.backtest.sheet import effective_useful_gain
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
 from quant_lab.stats.hac import hac_mean
@@ -222,6 +229,8 @@ class Notice(_M):
 
 class PlainBox(_M):
     question: str
+    gain_text: str | None = None
+    conclusion_text: str | None = None
     answer: Literal["indication, not a test"]
     lookahead: str
     n_variants: str | None = None
@@ -269,6 +278,7 @@ class StrategyResult(_M):
     comparisons: dict[str, dict[str, Any]] | None = None
     costs: dict[str, Any] | None = None
     ledger: dict[str, str] | None = None
+    conclusion: dict[str, Any] | None = None
 
 
 def load_strategy_result(path: str | Path) -> StrategyResult:
@@ -632,7 +642,18 @@ def build_strategy_result(res) -> StrategyResult:
             "what_it_does_not_show": does_not_show,
         },
     }
-    return StrategyResult.model_validate(_safe(body))
+    first = StrategyResult.model_validate(_safe(body))
+    written = first.model_dump(mode="json", by_alias=True)  # the body as result.json holds it
+    inputs = ev.gain_inputs if ev is not None else {}
+    block = conclude(
+        written, useful_gain=effective_useful_gain(sheet),
+        useful_gain_source="sheet" if effective_useful_gain(sheet) == float(sheet.evaluation.useful_gain) else "threshold",
+        volatility_annual=inputs.get("volatility_annual"), net_mean_annual=inputs.get("net_mean_annual"),
+        reference_compounded=inputs.get("reference_compounded"),
+    )  # fmt: skip
+    written["conclusion"] = block
+    written["plain"].update(gain_text=block["gain"]["text"], conclusion_text=block["text"])
+    return StrategyResult.model_validate(written)
 
 
 def _ledger_record(res) -> dict[str, str] | None:
@@ -874,19 +895,25 @@ class ReadResult:
     """A run directory's result read later (``read_result``): the ``result`` as written, ``since`` (the runs
     recorded after it, ``search.SinceRun``, with what the result recorded), ``notices`` (``runs_recorded_after``,
     ``variant_in_other_family``, ``starts_without_variant_hash``, ``run_matched_by_content``,
-    ``then_differs_from_recorded``, ``ledger_unreadable``) and ``plain``: the result's plain confidence line
-    prefixed with the Šidák p on today's count, on the count then and as recorded ("Šidák p on today's count 0.486
-    (on the count then 0.053; at the run: recorded 0.053 by Šidák); ...")."""
+    ``then_differs_from_recorded``, ``ledger_unreadable``), ``conclusion`` (the result's block at the run,
+    ``conclusion.conclusion_of``), ``conclusion_now`` (the same block restated on today's count, ``_conclusion_now``;
+    None without one) and ``plain``: the conclusion at the run and today ("At the run: significant after 1 try;
+    today: cannot conclude after 31 tries."), then the result's plain confidence line prefixed with the Šidák p on
+    today's count, on the count then and as recorded ("Šidák p on today's count 0.486 (on the count then 0.053; at
+    the run: recorded 0.053 by Šidák); ...")."""
 
     result: StrategyResult
     since: Any
     notices: tuple[Notice, ...]
     plain: str
+    conclusion: dict[str, Any] | None = None
+    conclusion_now: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _safe({
             "run_id": self.result.run_id, "sheet": self.result.sheet.model_dump(mode="json", by_alias=True),
-            "plain": self.plain, "decision": self.result.decision, "since": self.since.to_dict(),
+            "plain": self.plain, "conclusion": self.conclusion, "conclusion_now": self.conclusion_now,
+            "decision": self.result.decision, "since": self.since.to_dict(),
             "notices": [n.model_dump(mode="json") for n in self.notices],
         })  # fmt: skip
 
@@ -895,19 +922,13 @@ def _leg_of(result: StrategyResult) -> tuple[str, float | None, float | None]:
     """``(leg, registered p, net leg p)`` from the result's recorded blocks: ``net_leg`` when the net leg judged the
     analytic leg, ``full_n`` for a long-biased book's plain leg (beyond ``evaluate.FULL_N_GAP``, the net leg not
     judging nor clamped), else ``registered``."""
-    reg = result.registered or {}
-    p = reg.get("p_one_sided")
-    nl = result.net_leg or {}
-    d = result.decision or {}
-    judged = nl.get("judged") or {}
-    if d.get("analytic_leg") == "net_leg":
-        return "net_leg", p, judged.get("p_one_sided")
-    from quant_lab.backtest.evaluate import FULL_N_GAP
+    from quant_lab.backtest.conclusion import leg_kind
 
-    gap = nl.get("gap")
-    if gap is not None and abs(float(gap)) > FULL_N_GAP and not nl.get("clamped"):
-        return "full_n", p, None
-    return "registered", p, None
+    p = (result.registered or {}).get("p_one_sided")
+    kind = leg_kind({"decision": result.decision, "net_leg": result.net_leg})
+    if kind == "net_leg":
+        return kind, p, ((result.net_leg or {}).get("judged") or {}).get("p_one_sided")
+    return kind, p, None
 
 
 def _recorded_count(result: StrategyResult, leg: str) -> float | None:
@@ -971,6 +992,7 @@ SEARCH_NOTICE_CODES = (
     "seed_twin_in_other_family",
     "test_variants",
     "seed_variants",
+    "useful_gain_changed",
 )
 """The run's search disclosures that ``read_result`` carries into its notices."""
 
@@ -1007,11 +1029,109 @@ def _headline(result: StrategyResult, since) -> str:
     return f"{what} on today's count {_num(now)} (on the count then {_num(then)}{ledger}; {rec})"
 
 
+_STATUS_WORDS = {
+    "significant": "significant",
+    "cannot_conclude": "cannot conclude",
+    "no_useful_gain": "no useful gain",
+    "cannot_answer": "cannot answer",
+}
+
+_SINCE_WORDS = {
+    "not_checked": "no ledger read",
+    "not_recorded": "the run was recorded in no ledger",
+    "run_not_in_ledger": "the run is not in this ledger",
+    "ledger_changed": "the ledger changed",
+}
+
+
+def _run_sheet(d: Path, result: StrategyResult):
+    """The run's own sheet: ``sheet.yaml`` in the run directory when it loads and hashes to the result's sheet hash,
+    today's or an earlier revision's (``sheet.earlier_sheet_hash``); else None (a sheet missing, refused, its model
+    not installed, or edited)."""
+    from quant_lab.backtest.sheet import (
+        EARLIER_SHEET_REVISIONS,
+        earlier_sheet_hash,
+        load_sheet,
+        verified_sheet_hash,
+    )
+
+    f = d / "sheet.yaml"
+    if not f.is_file():
+        return None
+    want = result.sheet.sheet_hash
+    try:
+        sheet = load_sheet(f)
+        ok = verified_sheet_hash(sheet) == want or any(
+            earlier_sheet_hash(sheet, revision=r) == want for r in EARLIER_SHEET_REVISIONS
+        )
+    except (QuantLabError, ValueError, OSError):
+        return None
+    return sheet if ok else None
+
+
+def _finite_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _conclusion_now(result: StrategyResult, block: Mapping[str, Any], since) -> dict[str, Any] | None:
+    """``block`` (the conclusion at the run) restated on today's count: ``conclude`` with ``count`` the count now
+    (``since.n_eff_now``; the whole ledger's, ``ledger_wide_n_eff_now``, when the run's variant is also in another
+    family), its Šidák p, and ``tries`` the count itself on a variants leg, else the tries at the run plus the new
+    variants since (``variants_after``; on the whole ledger, its variants at the run plus ``ledger_variants_after``).
+    The useful gain, the volatility, the mean net return and the reference's return are the block's. None when the
+    count or the p now is not a finite number (``conclude`` would silently keep the run's)."""
+    wide = since.renamed is not None
+    count = since.ledger_wide_n_eff_now if wide else since.n_eff_now
+    p = since.ledger_wide_corrected_p_now if wide else since.corrected_p_now
+    if not (_finite_number(count) and _finite_number(p)) or float(count) < 1.0:
+        return None
+    nb, gain = block.get("numbers") or {}, block.get("gain") or {}
+    tries: int | None
+    if since.counts == "variants":
+        tries = round(float(count))
+    else:
+        base = ((result.search or {}).get("counts") or {}).get("ledger_variants") if wide else nb.get("tries")
+        after = since.ledger_variants_after if wide else since.variants_after
+        tries = int(base) + int(after) if _finite_number(base) and _finite_number(after) else None
+    body = result.model_dump(mode="json", by_alias=True)
+    body.pop("conclusion", None)
+    return conclude(
+        body, useful_gain=float(nb["useful_gain"]), useful_gain_source=nb.get("useful_gain_source") or "sheet",
+        volatility_annual=nb.get("volatility_annual"), net_mean_annual=gain.get("net_annual"),
+        reference_compounded=gain.get("reference_compounded"), count=float(count), tries=tries,
+        corrected_p=float(p), computed_later=True,
+    )  # fmt: skip
+
+
+def _conclusion_line(then: Mapping[str, Any], now: Mapping[str, Any] | None, since) -> str:
+    """The plain line's first sentence: the status at the run and today, with their tries."""
+
+    def said(c: Mapping[str, Any]) -> str:
+        tries = (c.get("numbers") or {}).get("tries_text")
+        return _STATUS_WORDS.get(c["status"], c["status"]) + (f" after {tries}" if tries else "")
+
+    at_run = said(then)
+    if now is None and since.status in ("current", "runs_after") and then.get("status") == "cannot_answer":
+        line = (
+            f"{at_run}, at the run and today (its reasons do not depend on the count)"  # nothing to restate
+        )
+    elif now is None:
+        why = _SINCE_WORDS.get(since.status, since.status.replace("_", " "))
+        line = f"at the run: {at_run}; today: not known ({why})"
+    elif said(now) == at_run:
+        line = f"{at_run}, at the run and today"
+    else:
+        line = f"at the run: {at_run}; today: {said(now)}"
+    return line[0].upper() + line[1:] + "."
+
+
 def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> ReadResult:
     """Read a completed run directory's ``result.json`` and the runs recorded after it in ``ledger`` (default
     ``search.resolve_ledger``: ``QUANT_LAB_LEDGER``, else ``~/.quant-lab/ledger/``; ``"off"`` reads none). The
     run's ledger run id and prefix hash, its p and its leg come from the result; its sheet hash, variant and family
-    from its start entry in the ledger (``search.since_run``): ``sheet.yaml`` is never read or hashed. A result
+    from its start entry in the ledger (``search.since_run``); ``sheet.yaml`` only for the useful gain of a result
+    without a conclusion (``_run_sheet``). The conclusion at the run is ``conclusion.conclusion_of``, today's
+    ``_conclusion_now``; ``plain`` starts with both (``_conclusion_line``). A result
     written before results carried their ledger run id (``ledger`` absent) is matched by content
     (``_match_by_content``, notice ``run_matched_by_content``). An unreadable ledger is ``ledger_changed``
     (notice ``ledger_unreadable``). ``[run_not_completed]`` for a directory whose status is not ``completed``;
@@ -1103,9 +1223,14 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
             "no variant hash (written before it): the renamed-variant check cannot see them"),
             count=since.unhashed_starts))  # fmt: skip
     _then_vs_recorded(result, since, leg, notices)
+    block = conclusion_of(
+        result, sheet=None if result.conclusion is not None else _run_sheet(Path(run_dir), result)
+    )
+    now = _conclusion_now(result, block, since)
     head = _headline(result, since)
     plain = head if result.plain.confidence is None else f"{head}; at the run: {result.plain.confidence}"
-    return ReadResult(result, since, tuple(notices), plain)
+    plain = f"{_conclusion_line(block, now, since)} {plain}"
+    return ReadResult(result, since, tuple(notices), plain, block, now)
 
 
 def _then_vs_recorded(result: StrategyResult, since, leg: str, notices: list[Notice]) -> None:

@@ -32,6 +32,12 @@
       "fix": "set cost_bp on each class (one way, bp of the traded value)"
     },
     {
+      "path": "period.start",
+      "code": "hard_to_conclude",
+      "message": "with a period of 1 year and 1 try counted, a true Sharpe ratio is caught most of the time only from about 2.61, and few strategies show that much",
+      "fix": "is a longer period available? An earlier period.start lowers the Sharpe ratio needed"
+    },
+    {
       "path": "sources",
       "code": "catalog_not_checked",
       "message": "no catalog or base directory given: the data was not checked",
@@ -314,5 +320,17 @@
       },
       "default_consequence": "auto: the time shift, which cannot run here (time_shift_unreachable: the time shift needs 22.2 years of decisions for 20 independent shifts (a gap of 56 decisions); the period gives 1.0 years)"
     }
-  ]
+  ],
+  "can_conclude": {
+    "years": 1.003968253968254,
+    "tries": 1,
+    "tries_source": "no_ledger",
+    "recorded": false,
+    "level": 0.05,
+    "corrected_level": 0.05,
+    "sharpe_needed": 2.6053863788961817,
+    "bar_needed": 1.7424298970753205,
+    "text": "With a period of 1 year and 1 try counted, once a hypothesis is declared (a run without one cannot conclude), a result will have to clear a Sharpe ratio of about 1.74 to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about 2.61 (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "note": "no ledger read: counted as one try"
+  }
 }

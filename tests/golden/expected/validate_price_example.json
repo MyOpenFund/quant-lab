@@ -14,5 +14,17 @@
       "fix": "check the table records exits (0), or use one with point-in-time members"
     }
   ],
-  "questions": []
+  "questions": [],
+  "can_conclude": {
+    "years": 9.984126984126984,
+    "tries": 1,
+    "tries_source": "no_ledger",
+    "recorded": false,
+    "level": 0.05,
+    "corrected_level": 0.05,
+    "sharpe_needed": 0.7951754415588658,
+    "bar_needed": 0.5272528848916367,
+    "text": "With a period of 10 years and 1 try counted, a result will have to clear a Sharpe ratio of about 0.53 to be told apart from luck, and a true Sharpe ratio is caught most of the time only from about 0.80 (a Sharpe ratio is the gain a year divided by how much the returns move in a year).",
+    "note": "no ledger read: counted as one try"
+  }
 }

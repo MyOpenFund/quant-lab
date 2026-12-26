@@ -641,7 +641,9 @@ def text_example(tmp_path_factory) -> Path:
 
 
 def test_validate_prints_the_validation_and_exits_0_without_errors(price_example):
-    code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--json"])
+    code, stdout, stderr = cli(
+        ["backtest", "validate", price_example / "strategy.yaml", "--ledger", "off", "--json"]
+    )
     assert code == EXIT_OK and stderr == ""
     body = assert_clean_json(stdout, price_example)
     assert body == json.loads((GOLDEN / "validate_price_example.json").read_text(encoding="utf-8"))
@@ -665,7 +667,27 @@ def test_validate_the_text_example(text_example):
         "errors",
         "warnings",
         "questions",
+        "can_conclude",
     }
+
+
+def test_validate_cli_ledger_off(price_example, tmp_path, monkeypatch):
+    sheet = price_example / "strategy.yaml"
+    code, stdout, stderr = cli(["backtest", "validate", sheet, "--ledger", "off", "--json"])
+    assert code == EXIT_OK, stderr
+    cc = json.loads(stdout)["can_conclude"]
+    assert cc["tries"] == 1 and cc["tries_source"] == "no_ledger"
+    led = tmp_path / "led"
+    for seed in (101, 102):
+        SearchLedger(led).start(load_sheet(sheet).model_copy(update={"seed": seed}), data_fingerprint="fp",
+                                model_code_version={})  # fmt: skip
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(led))
+    cc = json.loads(cli(["backtest", "validate", sheet])[1])[
+        "can_conclude"
+    ]  # the default reads the environment
+    assert cc["tries"] == 3 and cc["tries_source"] == "ledger"
+    cc = json.loads(cli(["backtest", "validate", sheet, "--ledger", tmp_path / "other"])[1])["can_conclude"]
+    assert cc["tries"] == 1 and cc["tries_source"] == "ledger"
 
 
 def test_validate_with_errors_prints_the_json_then_exits_1(price_example):
@@ -1212,7 +1234,10 @@ def test_cli_show(tmp_path):
     assert code == EXIT_OK, stderr
     out = assert_clean_json(stdout, tmp_path)
     assert out["since"]["runs_after"] == 19 and out["since"]["status"] == "runs_after"
-    assert out["plain"].startswith("Šidák p on today's count") and out["decision"]["correction"] == "sidak"
+    assert (
+        out["plain"].split(". ", 1)[1].startswith("Šidák p on today's count")
+        and out["decision"]["correction"] == "sidak"
+    )
     assert (
         "runs_recorded_after" in {n["code"] for n in out["notices"]}
         and out["run_id"] == g.first.result.run_id
@@ -1280,3 +1305,29 @@ def test_validate_with_errors_lists_them_in_the_stderr_object(price_example):
     _, _, stderr = cli(["backtest", "validate", bad])
     body = assert_clean_json(stderr.split("\n", 1)[1], price_example)
     assert body["problems"] and "unknown_model" in {p["code"] for p in body["problems"]}
+
+
+def test_cli_show_json(tmp_path):
+    from ledger_game import LedgerGame
+
+    g = LedgerGame(tmp_path, between=1)
+    code, stdout, stderr = cli(["backtest", "show", g.dirs[0], "--ledger", g.ledger, "--json"])
+    assert code == EXIT_OK, stderr
+    out = assert_clean_json(stdout, tmp_path)
+    assert out["conclusion"]["status"] == g.first.result.conclusion["status"]
+    assert out["conclusion_now"]["numbers"]["tries"] == 3  # the run, the noise variant and the last run
+    code, stdout, _ = cli(["backtest", "show", g.dirs[0], "--ledger", "off", "--json"])
+    assert code == EXIT_OK and json.loads(stdout)["conclusion_now"] is None
+
+
+def test_cli_run_summary_conclusion(ran):
+    from quant_lab.backtest import CONCLUSION_STATUSES
+
+    _code, stdout, _stderr, out = ran
+    body = json.loads(stdout)
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    c = body["conclusion"]
+    assert set(c) == {"label", "status", "gain", "text"}
+    assert c["status"] in CONCLUSION_STATUSES and c["label"] == "exploratory"
+    assert c["gain"] == result["plain"]["gain_text"] and c["text"] == result["plain"]["conclusion_text"]
+    assert c["status"] == result["conclusion"]["status"]

@@ -11,6 +11,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   corrected p and its route, the null p on gross with the net beside, the degraded reasons), the side by side
   comparisons and baselines, costs, exposure and the net leg, bankruptcy; it reads the run's fields defensively and
   adds no statistic.
+- **What the data can conclude on, before a run.** `validate_sheet(..., ledger=None)` returns `can_conclude`
+  (`CanConclude`: `years`, `tries`, `tries_source`, `recorded`, `level`, `corrected_level`, `sharpe_needed`,
+  `bar_needed`, `text`, `note`): the annual Sharpe ratio a result will have to clear and the one from which a true
+  effect is caught most of the time, for the period and the family's recorded tries, in one plain sentence; the warning `hard_to_conclude` when it is above `CAN_CONCLUDE_WARN_SHARPE` (1.0).
+  `quant-lab backtest validate --ledger PATH|off` (default: the search ledger of `run`).
 - **Point-in-time view.** Fast, vectorised `series`, and new incremental `series_since` and `panel` reads
   shared by a view family; `at(t, track=True)` with a `tree_access_log` of every derived view's reads.
 - **Strategy sheet** `quant-lab/strategy/v1` (`quant_lab.backtest`): strict validation with one problem per
@@ -510,6 +515,30 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   booked back for a held name, from `FirstMark.across`), `late_after_reuse` and `implausible_growth`
   (`universe.delisting.implausible_growth`, 5). `MarkTracker(book, reuse_after_sessions=)`,
   `InstrumentBook(..., reuse_after_sessions=)`.
+- **Useful gain.** `evaluation.useful_gain` (default 0.01, a return a year above the reference; at least 0; for a
+  return quantity, a value moved from the default below `abs(hypothesis.threshold)` × 252 is refused,
+  `[useful_gain_below_threshold]`) says what gain is worth having; `explain` states it. It leaves the variant hash
+  and enters the sheet hash; ledger start entries record it (`search.useful_gain_changed`).
+- **Every result concludes.** `result.json` gains `conclusion` (does it gain, can we conclude: status, sentences,
+  numbers, why, next actions) and `plain.gain_text`, `plain.conclusion_text`; the conclusion's useful gain is
+  `evaluation.useful_gain` raised to the hypothesis threshold a year (`sheet.effective_useful_gain`), which `explain`
+  now states (shortfall and either-way wordings for `less` and `two_sided`). A run whose family recorded another
+  useful gain discloses `useful_gain_changed`. `Evaluation.gain_inputs` holds the judged series' volatility, the
+  arithmetic mean net return and the reference's compounded return.
+- **`backtest show` concludes.** `ReadResult.conclusion` (`conclusion_of`: the stored block, or one computed from an
+  older result's stored fields and its own sheet's useful gain, `computed_later: true`) and
+  `ReadResult.conclusion_now` (the same block on today's count and tries, `None` without a count now); `backtest
+  show` prints both, and its `plain` line starts with the status at the run and today ("At the run: significant
+  after 1 try; today: cannot conclude after 31 tries.").
+- **The answer first.** The backtest report opens with "The answer" (the gain line, the conclusion sentence,
+  `why` and the `next` actions); for a result written before results carried a `conclusion` it computes the block
+  from the stored fields (`computed_later`, the default useful gain) and says so, and a `conclusion` that is not a
+  block joins `missing`. Its plain box lists `gain_text` and `conclusion_text` first. The `backtest run` summary
+  gains `conclusion` (`label`, `status`, `gain`, `text`).
+- **A guide for language-model clients.** `quant-lab guide` prints a one-page guide shipped in the package
+  (`quant_lab/guides/for_llm_clients.md`): what to ask before a run (`validate`'s questions and `can_conclude`),
+  what to show after it (the two sentences first, `why` on request), what to offer (`next` only), and three rules
+  with their reason. "For MCP clients" in `docs/BACKTEST.md` points to it first and stays the field reference.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -558,6 +587,27 @@ written against the development tree:
   `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
+- **`evaluation.useful_gain` moves every sheet hash once.** The sheet hash this version writes is revision 3
+  (revision 1: the hash of quant-lab `7beb545`; revision 2: the hash of quant-lab `8063f1a`, the canonical sheet
+  without `useful_gain`); variant, inference, rename and seedless hashes do not move. A run directory written by
+  `8063f1a` still checks, with and without data: `earlier_sheet_hash(sheet, revision=2)` recognises its sheet
+  (`earlier_sheet_hash` takes `revision`, default 1), and so does `effective_trials` for a ledger start written then;
+  such a start ran at the default useful gain (0.01) and `useful_gain_changed` counts it as such. A null checkpoint
+  written before it is bound to the old sheet hash: a run directory's own checkpoint (`nulls/<kind>.jsonl`) is moved aside on resume
+  (`null_checkpoint_discarded`) and the leg reruns; a checkpoint given explicitly (`run_null(checkpoint=...)`) is
+  refused (`[bad_checkpoint]`). Older code refuses
+  a sheet that writes `useful_gain` and a ledger whose start entries record it (entries forbid unknown fields): do
+  not share a ledger between versions.
+- **New result fields** `conclusion`, `plain.gain_text` and `plain.conclusion_text`: code before this version
+  refuses a result that carries them (records forbid unknown fields); a result written before loads with them
+  absent (`None`). `conclusion.gain.gains` is `yes`, `no`, `even` (a tie at the precision shown) or
+  `not_a_return`; a bankrupt book always reads `no`. Exit codes are unchanged: `3` still means a degraded run, and
+  its `conclusion.status` may still be `cannot_conclude` when the main test settles it alone.
+- `validate`'s `can_conclude` gives two figures, `bar_needed` (the Sharpe ratio a result will have to clear) and
+  `sharpe_needed` (the one from which a true effect is caught most of the time), both on Student's t with the
+  run's EWC degrees of freedom, so `sharpe_needed` moves up slightly from the normal figure. `explain` ends with
+  "Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside."; the
+  `explain_*` and `validate_*` goldens change with it.
 - `--ledger off` runs (and runs of the library with `RunOptions(ledger=False)`) are degraded (`not_recorded`)
   and exit 3.
 - Annual figures read 252 sessions as a year on every calendar (`metrics.PERIODS_PER_YEAR`): on a `24/7` calendar
@@ -650,6 +700,8 @@ written against the development tree:
   `[action_session_collision]`, `[dividend_crosses_split]`, `[source_changed]`, `[reuse_not_after_stale]`,
   `[bad_model_params]`, `[model_not_installed]`, `[earlier_version]`. The data and schedule refusals come before the search ledger's
   start entry, so a refused run records no trial.
+- `Validation.to_dict()` adds `can_conclude`, and `validate` may warn `hard_to_conclude`; the CLI's `validate`
+  now reads the search ledger by default (`--ledger off` reads none). The golden `validate_*.json` outputs change.
 
 ## 0.1.0 (unreleased)
 

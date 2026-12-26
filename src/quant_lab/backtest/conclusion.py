@@ -1,0 +1,980 @@
+"""The conclusion of a backtest result: does it gain, and can we conclude. Every figure here is a function of the
+fields a result stores, so a fresh result and an older one read later get the same numbers.
+
+The figures (``figures``) come from the analytic leg the evaluation used (``leg_of``): the registered inference, or
+the net leg's judged inference, at the Sidak level over the count that leg's correction used (N_eff, or the
+family's full variant count for the net leg and a long-biased book's plain leg).
+
+- ``bar``: what the observed gain had to clear to be told apart from luck, the critical value times the standard
+  error of the mean, beyond the threshold.
+- ``upper`` / ``lower``: the bound of the effect at the same level, in the registered direction (both two-sided).
+- ``detectable``: the true gain the test would catch with power ``evaluate.MDE_POWER`` (``stats.mde_t``), the same
+  figure as the result's ``mde``.
+- ``noise``: the standard error of the mean, a year (the HAC standard error, so it matches the tests).
+- ``years_needed``: the years at this noise for the target gain ``max(observed, useful gain)`` to be detectable,
+  ``years x (detectable / target)^2`` (the detectable gain falls as one over the square root of the years at a fixed
+  noise) [OURS: a planning figure]. None when it would not exceed the years already used, or when the observed gain
+  already clears the bar; beyond ``YEARS_NEEDED_CAP`` it is None and ``years_needed_over_cap`` is true.
+
+``sharpe_needed`` is the planning figure before a run: the annual Sharpe ratio from which a true effect is caught
+most of the time with its years and tries, ``(q(1 - a*) + q(power)) / sqrt(years)``, and ``bar_needed`` the one a
+result will have to clear, ``q(1 - a*) / sqrt(years)``; ``q`` is Student's t with the run's EWC degrees of freedom
+when given, else the normal [OURS: the independent-returns approximation; the run's own figures use N_eff].
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+from scipy.stats import norm
+from scipy.stats import t as student_t
+
+from quant_lab.backtest.metrics import PERIODS_PER_YEAR
+from quant_lab.errors import QuantLabError
+from quant_lab.stats._common import json_safe
+from quant_lab.stats.multiple import sidak_level
+from quant_lab.stats.power import mde_t
+
+__all__ = [
+    "CONCLUSION_STATUSES",
+    "NEXT",
+    "NULL_REASONS",
+    "PROPOSED_NULL_DRAWS",
+    "REASONS",
+    "SENTENCE_PCT_DECIMALS",
+    "SENTENCE_SHARPE_DECIMALS",
+    "SIGNED_PATHS",
+    "TEMPLATES",
+    "WHY",
+    "YEARS_NEEDED_CAP",
+    "Figures",
+    "Leg",
+    "bar_needed",
+    "conclude",
+    "conclusion_of",
+    "figures",
+    "fill",
+    "leg_kind",
+    "leg_of",
+    "sharpe_needed",
+    "status_of",
+]
+
+YEARS_NEEDED_CAP = 100
+"""Years beyond which a sentence says these data cannot settle the question, instead of a number [OURS]."""
+
+SENTENCE_PCT_DECIMALS = 1
+"""Decimals of a return a year in a sentence ("+4.1 % a year"); the ``numbers`` keep full precision [OURS]."""
+
+SENTENCE_SHARPE_DECIMALS = 2
+"""Decimals of a Sharpe ratio in a sentence ("Sharpe 0.93") [OURS]."""
+
+_RETURN_REFERENCE = {"excess_return": "cash", "alpha": "alpha", "active_return": "benchmark"}
+_NET_REFERENCE = {"equal_weight": "matched_book", "scaled_benchmark": "scaled_benchmark", "alpha": "alpha"}
+
+
+@dataclass(frozen=True)
+class Leg:
+    """The analytic leg a result's decision used, from its stored fields."""
+
+    kind: Literal["registered", "net_leg", "full_n"]
+    quantity: str
+    direction: Literal["greater", "less", "two_sided"]
+    threshold: float
+    estimate: float | None
+    se: float | None
+    nu: int | None
+    n: int
+    corrected_p: float | None
+    count: float
+    count_kind: Literal["n_eff", "variants"]
+    tries: int
+    reference: Literal["cash", "benchmark", "alpha", "matched_book", "scaled_benchmark", "not_a_return"]
+    units: str
+    years: float | None = None
+
+
+@dataclass(frozen=True)
+class Figures:
+    level: float
+    corrected_level: float
+    crit: float
+    bar_annual: float | None
+    lower_annual: float | None
+    upper_annual: float | None
+    detectable: float | None
+    detectable_annual: float | None
+    detectable_sharpe: float | None
+    detectable_over_noise: float | None
+    noise_annual: float | None
+    sharpe_annual: float | None
+    years: float
+    target_annual: float | None
+    years_needed: float | None
+    years_needed_over_cap: bool
+    volatility_needed: float | None
+    beyond_annual: float | None = None
+
+
+def leg_kind(body: Mapping[str, Any]) -> Literal["registered", "net_leg", "full_n"]:
+    """``net_leg`` when the net leg judged the analytic leg, ``full_n`` for a long-biased book's plain leg (beyond
+    ``evaluate.FULL_N_GAP``, the net leg neither judging nor clamped), else ``registered``."""
+    from quant_lab.backtest.evaluate import FULL_N_GAP
+
+    if ((body.get("decision") or {}).get("analytic_leg")) == "net_leg":
+        return "net_leg"
+    nl = body.get("net_leg") or {}
+    gap = nl.get("gap")
+    if gap is not None and abs(float(gap)) > FULL_N_GAP and not nl.get("clamped"):
+        return "full_n"
+    return "registered"
+
+
+def _num(v: Any) -> float | None:
+    if v is None:
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _nu(v: Any) -> int | None:
+    """Degrees of freedom, or None (the normal) when absent or not a positive number."""
+    f = _num(v)
+    return int(f) if f is not None and f >= 1 else None
+
+
+def _period_years(body: Mapping[str, Any]) -> float | None:
+    """The period's years from the sessions the metrics read (a quantity counted in decisions has fewer)."""
+    n = _num((body.get("metrics") or {}).get("sessions"))
+    return None if n is None or n <= 0 else n / PERIODS_PER_YEAR
+
+
+def leg_of(body: Mapping[str, Any]) -> Leg | None:
+    """The leg of a result body (``StrategyResult`` dumped by alias); None without a hypothesis or a registered
+    block."""
+    if body.get("hypothesis") is None or body.get("registered") is None:
+        return None
+    kind = leg_kind(body)
+    reg = body["registered"]
+    inf = reg
+    if kind == "net_leg":
+        inf = (body.get("net_leg") or {}).get("judged") or reg
+    q = str(inf.get("quantity") or reg.get("quantity"))
+    search = body.get("search") or {}
+    trials = search.get("trials") or {}
+    counts = search.get("counts") or {}
+    if kind == "registered":
+        count, count_kind = trials.get("n_eff"), "n_eff"
+    else:
+        count, count_kind = trials.get("n"), "variants"
+    if q == "signal_link":
+        reference = "not_a_return"
+    elif kind == "net_leg":
+        against = ((inf.get("extra") or {}).get("against")) or (body.get("net_leg") or {}).get("against")
+        reference = _NET_REFERENCE.get(str(against), "matched_book")
+    else:
+        reference = _RETURN_REFERENCE.get(q, "cash")
+    mde = (body.get("mde") or {}).get(q) or {}
+    used = max(_num(count) or 1.0, 1.0)
+    # the tries a sentence names: the family's variants on the Sidak route, the count the level used otherwise
+    family = _num(counts.get("family_variants"))
+    tries = round(used) if count_kind == "variants" else max(round(family), 1) if family is not None else 1
+    return Leg(
+        kind=kind, quantity=q, direction=inf.get("direction") or reg.get("direction") or "greater",
+        threshold=float(inf.get("threshold") or 0.0), estimate=_num(inf.get("estimate")), se=_num(inf.get("se")),
+        nu=_nu(inf.get("nu")), n=int(inf.get("n") or 0),
+        corrected_p=_num((body.get("decision") or {}).get("analytic_p_corrected")),
+        count=used, count_kind=count_kind, tries=tries, reference=reference, units=str(mde.get("units") or ""),
+        years=_period_years(body) if q == "signal_link" else None,
+    )  # fmt: skip
+
+
+def _quantile(p: float, nu: int | None) -> float:
+    return float(norm.ppf(p) if nu is None else student_t.ppf(p, nu))
+
+
+def figures(leg: Leg, *, useful_gain: float, volatility_annual: float | None,
+            count: float | None = None) -> Figures:  # fmt: skip
+    """The figures of ``leg`` (``count`` overrides ``leg.count``: today's count for a result read later). Non-finite
+    inputs read as missing."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL, MDE_POWER
+
+    c = max(_num(leg.count if count is None else count) or 1.0, 1.0)
+    a = sidak_level(DECISION_LEVEL, c)
+    two = leg.direction == "two_sided"
+    nu = _nu(leg.nu)
+    crit = _quantile(1.0 - (a / 2.0 if two else a), nu)
+    years = leg.years if leg.years is not None else leg.n / PERIODS_PER_YEAR
+    is_return = leg.quantity != "signal_link"
+    est, se = _num(leg.estimate), _num(leg.se)
+    vol = _num(volatility_annual)
+    if est is None or se is None or not se > 0.0:
+        return Figures(DECISION_LEVEL, a, crit, None, None, None, None, None, None, None, None, None, years,
+                       None, None, False, None)  # fmt: skip
+    k = PERIODS_PER_YEAR
+
+    def yr(v: float | None) -> float | None:
+        return None if v is None or not is_return else v * k
+
+    sign = -1.0 if leg.direction == "less" else 1.0
+    bar = leg.threshold + sign * crit * se
+    upper = est + crit * se if leg.direction in ("greater", "two_sided") else None
+    lower = est - crit * se if leg.direction in ("less", "two_sided") else None
+    try:
+        detectable = _num(mde_t(se, nu, a, power=MDE_POWER, sided="two" if two else "one"))
+    except QuantLabError:
+        detectable = None
+    root_n = se * math.sqrt(leg.n) if leg.n > 0 else math.nan
+    per_year = math.sqrt(k)
+    sharpe = est / root_n * per_year if is_return and root_n > 0 else None
+    det_sharpe = (
+        detectable / root_n * per_year if is_return and detectable is not None and root_n > 0 else None
+    )
+    target = years_needed = vol_needed = beyond = None
+    over = False
+    det_a = yr(detectable)
+    if is_return:
+        # the detectable gain is a distance beyond the threshold: so is the gain to settle
+        if two:
+            target = max(abs(est) * k, float(useful_gain))
+            beyond = max(abs(est - leg.threshold) * k, float(useful_gain) - abs(leg.threshold) * k)
+        else:
+            target = max(sign * est * k, float(useful_gain))
+            beyond = target - sign * leg.threshold * k
+        cleared = abs(est - leg.threshold) > crit * se if two else sign * (est - bar) > 0.0
+        # two-sided with a threshold: the effect to catch has no single frame; no planning figure [OURS]
+        plan = not (two and leg.threshold != 0.0)
+        if plan and det_a is not None and beyond > 0.0 and not cleared:
+            yn = years * (det_a / beyond) ** 2
+            if yn > YEARS_NEEDED_CAP:
+                over = True
+            elif math.ceil(yn) > math.ceil(years - 1e-9):  # more than the years a sentence shows
+                years_needed = yn
+                if vol is not None:
+                    vol_needed = vol * beyond / det_a
+    return Figures(
+        level=DECISION_LEVEL, corrected_level=a, crit=crit, bar_annual=yr(bar), lower_annual=yr(lower),
+        upper_annual=yr(upper), detectable=detectable, detectable_annual=det_a, detectable_sharpe=det_sharpe,
+        detectable_over_noise=None if detectable is None else detectable / se, noise_annual=yr(se),
+        sharpe_annual=sharpe, years=years, target_annual=target, years_needed=years_needed,
+        years_needed_over_cap=over, volatility_needed=vol_needed, beyond_annual=beyond if is_return else None,
+    )  # fmt: skip
+
+
+def _planning_level(years: float, tries: int, direction: str) -> float:
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+
+    if not years > 0.0:
+        raise QuantLabError("invalid_parameter", f"years must be positive, got {years!r}")
+    if not tries >= 1:
+        raise QuantLabError("invalid_parameter", f"tries must be at least 1, got {tries!r}")
+    if direction not in ("greater", "less", "two_sided"):
+        raise QuantLabError(
+            "invalid_parameter", f"direction must be greater, less or two_sided, got {direction!r}"
+        )
+    a = sidak_level(DECISION_LEVEL, float(tries))
+    return a / 2.0 if direction == "two_sided" else a
+
+
+def sharpe_needed(years: float, tries: int, direction: str, *, nu: int | None = None) -> float:
+    """The annual Sharpe ratio a true effect needs to be caught most of the time (power ``MDE_POWER``) with these
+    years and tries, before a run: ``(q(1 - a*) + q(power)) / sqrt(years)``, ``q`` Student's t with ``nu`` degrees
+    of freedom (the run's EWC ``nu``) or the normal without (see the module docstring)."""
+    from quant_lab.backtest.evaluate import MDE_POWER
+
+    a = _planning_level(years, tries, direction)
+    return float((_quantile(1.0 - a, _nu(nu)) + _quantile(MDE_POWER, _nu(nu))) / math.sqrt(years))
+
+
+def bar_needed(years: float, tries: int, direction: str, *, nu: int | None = None) -> float:
+    """The annual Sharpe ratio a result will have to clear to be told apart from luck, before a run:
+    ``q(1 - a*) / sqrt(years)`` (lower than ``sharpe_needed``: a result can clear the bar without power)."""
+    a = _planning_level(years, tries, direction)
+    return float(_quantile(1.0 - a, _nu(nu)) / math.sqrt(years))
+
+
+# --- the status and its words ----------------------------------------------------------------------------------
+
+CONCLUSION_STATUSES = ("significant", "cannot_conclude", "no_useful_gain", "cannot_answer")
+"""The answers to "can we conclude?", in the order of the documentation."""
+
+PROPOSED_NULL_DRAWS = 200
+"""The null draws a fix proposes when the shuffle test did not run (the confirmatory minimum) [OURS]."""
+
+SIGNED_PATHS = (
+    "gain.",
+    "numbers.observed_annual",
+    "numbers.best_annual",
+    "numbers.bar_annual",
+    "numbers.lower_annual",
+    "numbers.upper_annual",
+    "numbers.threshold_annual",
+)
+"""Placeholders whose percentage carries its sign ("+4.1 %"); every other percentage is a size ("5.2 %")."""
+
+NULL_REASONS = frozenset(
+    {
+        "independent_shifts_below_min",
+        "finite_shifts_below_min",
+        "null_draws_below_20",
+        "null_p_floor_above_level",
+    }
+)
+"""Degraded reasons that come from the shuffle test: they block only "significant", never an answer the main test
+gives alone (cannot conclude on noise, no useful gain) [OURS]."""
+
+REASONS: dict[str, tuple[str, str | None, str]] = {
+    "too_few_observations": ("there are too few observations", "period.start", "use a longer period"),
+    "rho_c_ge_1": ("the score is too persistent to correct", "signal", "use a score that changes more often"),
+    "zero_variance": ("the judged series does not vary", "signal", "check the signal and the universe"),
+    "series_hole": ("the statistic series has a hole", "period", "check the data over the period"),
+    "independent_shifts_below_min": ("too few independent time shifts for the shuffle test",
+                                     "evaluation.nulls.kind", "use relabelling or a longer period"),
+    "finite_shifts_below_min": ("too few time shifts could be tested", "evaluation.nulls.kind",
+                                "use relabelling or a longer period"),
+    "null_draws_below_20": ("too few shuffles were usable", "evaluation.nulls.draws",
+                            "set more draws in evaluation.nulls.draws"),
+    "null_p_floor_above_level": ("the shuffle test cannot reach a small enough chance with this universe",
+                                 "evaluation.nulls.kind", "use the time shift or a larger universe"),
+    "bankrupt": ("the book went bankrupt", "portfolio.gross", "lower the leverage or check the strategy"),
+    "net_leg_reference_bankrupt": ("the matched book went bankrupt first", "evaluation.net_leg",
+                                   "judge the book against cash or lower its exposure"),
+    "net_leg_exposure_clamped": ("the exposure is beyond what the matched book can hold", "portfolio.gross",
+                                 "lower the exposure"),
+    "not_recorded": ("the run was not recorded in the search ledger, so its tries cannot be counted", None,
+                     "run again without --ledger off, so the ledger counts every try"),
+    "no_hypothesis": ("no hypothesis was declared", "hypothesis", "declare a hypothesis in the sheet"),
+    "nulls_not_run": ("the shuffle test did not run", "evaluation.nulls.draws",
+                      "set evaluation.nulls.draws and run again"),
+    "null_refused": ("the shuffle test was refused", "evaluation.nulls.kind",
+                     "read the run's disclosures for the reason"),
+    "analytic_leg_unavailable": ("the main test could not be computed", None,
+                                 "read the run's disclosures for the reason"),
+    "nothing_to_judge": ("the judged series cannot be measured (it does not vary, or its spread is missing)", None,
+                         "judge the book against another reference or change the book"),
+    "not_attainable": ("a part of the decision rule could not be computed", None,
+                       "read the run's disclosures for the reason"),
+    "evaluation_not_run": ("the evaluation did not run (the run was cut short)", "period",
+                           "run the whole period"),
+}  # fmt: skip
+"""Each reason a run cannot answer: ``(sentence, field to change or None, fix)``."""
+
+_REFERENCE_WORDS = {
+    "cash": "cash",
+    "benchmark": "the benchmark",
+    "alpha": "the benchmark, after its market exposure",
+    "matched_book": "the matched book (the same exposure spread over every name)",
+    "scaled_benchmark": "the benchmark held at the same exposure",
+    "not_a_return": "the next returns",
+}
+
+TEMPLATES: dict[str, str] = {
+    "gain.yes": "Yes: {{ gain.compounded | pct }} a year compounded after costs, "
+                "{{ gain.vs_reference_compounded | pct }} a year against {{ gain.reference_words }} (compounded).",
+    "gain.no": "No: {{ gain.compounded | pct }} a year compounded after costs, "
+               "{{ gain.vs_reference_compounded | pct }} a year against {{ gain.reference_words }} (compounded).",
+    "gain.yes.nocomp": "Yes: {{ gain.compounded | pct }} a year compounded after costs, above "
+                       "{{ gain.reference_words }}.",
+    "gain.no.nocomp": "No: {{ gain.compounded | pct }} a year compounded after costs, below {{ gain.reference_words }}.",
+    "gain.yes.short": "Yes: it gains against {{ gain.reference_words }} after costs.",
+    "gain.no.short": "No: it loses against {{ gain.reference_words }} after costs.",
+    "gain.yes.less": "Yes: it underperforms {{ gain.reference_words }} ({{ gain.vs_reference_compounded | pct }} a "
+                     "year, compounded), as hypothesised.",
+    "gain.no.less": "No: it does not underperform {{ gain.reference_words }} "
+                    "({{ gain.vs_reference_compounded | pct }} a year, compounded), against the hypothesis.",
+    "gain.yes.less.short": "Yes: it underperforms {{ gain.reference_words }}, as hypothesised.",
+    "gain.no.less.short": "No: it does not underperform {{ gain.reference_words }}, against the hypothesis.",
+    "gain.costs": " Before costs it gains: the costs turn it into a loss.",
+    "gain.swings": " Its returns swing enough to turn a gain in the tests below into a compounded shortfall.",
+    "gain.swings.up": " Compounding turns a shortfall in the tests below into a compounded gain.",
+    "gain.bankrupt": "No: the book went bankrupt on {{ gain.bankrupt_session }}.",
+    "gain.slope": "The signal's slope on the next returns is {{ gain.vs_reference | num }} per unit of score; a slope is not a gain in money.",
+    "gain.lost_money": " (although it lost money, it lost less than {{ gain.reference_words }})",
+    "gain.useful_changed": " The useful gain was changed after earlier runs of this family (see the disclosure useful_gain_changed).",
+    "gain.not_a_return": "The signal's average rank correlation with the next returns is {{ gain.vs_reference | num }}; a correlation is not a gain in money.",
+    "gain.unmeasured": "Not measured: the gain against {{ gain.reference_words }} could not be measured.",
+    "gain.unmeasured.net": "Not measured: the gain against {{ gain.reference_words }} could not be measured; "
+                           "{{ gain.compounded | pct }} a year compounded after costs.",
+    "gain.unmeasured.ic": "Not measured: the link with the next returns could not be computed.",
+    "gain.cut": "Not measured: the run was cut short before the gain could be measured.",
+    "gain.even": "Even: after costs it matches {{ gain.reference_words }}.",
+    "gain.none": "No answer: the run has no hypothesis to measure a gain on.",
+    "status.significant": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} "
+                          "is unlikely to be luck (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the "
+                          "bar of {{ numbers.bar_sharpe | num }} and the shuffle test). To confirm on a period kept "
+                          "aside.",
+    "status.significant.ic": "Significant in exploration: after {{ numbers.tries_text }} counted, this link is "
+                             "unlikely to be luck. To confirm on a period kept aside.",
+    "status.significant.less": "Significant in exploration: after {{ numbers.tries_text }} counted, this "
+                               "{{ gain.thing }} is unlikely to be luck (its Sharpe ratio, "
+                               "{{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }} and it "
+                               "passed the shuffle test). To confirm on a period kept aside.",
+    "status.significant.two_sided": "Significant in exploration: after {{ numbers.tries_text }} counted, this "
+                                    "{{ gain.thing }} is unlikely to be luck (its Sharpe ratio, "
+                                    "{{ numbers.observed_sharpe | num }}, was further than "
+                                    "{{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }} and it "
+                                    "passed the shuffle test). To confirm on a period kept aside.",
+    "status.significant.two_sided.thr": "Significant in exploration: after {{ numbers.tries_text }} counted, this {{ gain.thing }} is unlikely to be luck (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, was further than {{ numbers.bar_distance_sharpe | num }} from the threshold of {{ numbers.threshold_sharpe | num }} and it passed the shuffle test). To confirm on a period kept aside.",
+    "status.cannot_conclude.noise": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is "
+                                    "{{ numbers.observed_sharpe | num }}; to be told apart from luck it had to exceed "
+                                    "{{ numbers.bar_sharpe | num }} here, over {{ numbers.years_text }} with "
+                                    "{{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.less": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is "
+                                         "{{ numbers.observed_sharpe | num }}; to be told apart from luck it had to "
+                                         "fall below {{ numbers.bar_sharpe | num }} here, over "
+                                         "{{ numbers.years_text }} with {{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.two_sided": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe "
+                                              "ratio is {{ numbers.observed_sharpe | num }}; to be told apart from "
+                                              "luck it had to be further than {{ numbers.bar_distance_sharpe | num }} "
+                                              "from {{ numbers.threshold_words }} here, over "
+                                              "{{ numbers.years_text }} with {{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.two_sided.thr": "Cannot conclude: this {{ gain.thing }} could be luck. Its Sharpe ratio is {{ numbers.observed_sharpe | num }}; to be told apart from luck it had to be further than {{ numbers.bar_distance_sharpe | num }} from the threshold of {{ numbers.threshold_sharpe | num }} here, over {{ numbers.years_text }} with {{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.noise.ic": "Cannot conclude: this link could be luck; the data are too noisy, with "
+                                       "{{ numbers.tries_text }} counted.",
+    "status.cannot_conclude.shuffle": "Cannot conclude: the {{ gain.thing }} clears the noise bar, but books that keep "
+                                      "the exposure without the signal's information do as well too often (the "
+                                      "shuffle test gives a {{ numbers.null_p | pct }} chance): it may come from the "
+                                      "market or the universe, not the signal.",
+    "status.cannot_conclude.shuffle.ic": "Cannot conclude: the link clears the noise bar, but books without the "
+                                         "signal's information show links as strong too often (the shuffle test "
+                                         "gives a {{ numbers.null_p | pct }} chance).",
+    "status.no_useful_gain.plain": "No useful gain: even its best plausible case stays below the "
+                                   "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.significant_small": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but even "
+                                               "its best plausible case stays below the "
+                                               "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.plain.less": "No useful gain: even its largest plausible shortfall stays smaller than the "
+                                        "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.significant_small.less": "No useful gain: the {{ gain.thing }} is unlikely to be luck, but "
+                                                    "even its largest plausible shortfall stays smaller than the "
+                                                    "{{ numbers.useful_gain | pct }} a year set as useful.",
+    "status.no_useful_gain.plain.two_sided": "No useful gain: its plausible range stays within "
+                                             "{{ numbers.useful_gain | pct }} a year either way, the size set as "
+                                             "useful.",
+    "status.no_useful_gain.significant_small.two_sided": "No useful gain: the {{ gain.thing }} is unlikely to be "
+                                                         "luck, but its plausible range stays within "
+                                                         "{{ numbers.useful_gain | pct }} a year either way, the size "
+                                                         "set as useful.",
+    "status.cannot_answer.pending": "Cannot answer yet: the main test passes (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the bar of {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
+    "status.cannot_answer.pending.two_sided": "Cannot answer yet: the main test passes (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, was further than {{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
+    "status.cannot_answer.pending.less": "Cannot answer yet: the main test passes (its Sharpe ratio, {{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
+    "status.cannot_answer": "Cannot answer: {{ reasons_text }}.",
+    "part.counted_as": " ({{ numbers.count | num }} independent)",
+    "part.years_needed": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time: about {{ numbers.years_needed | num }} years of data.",
+    "part.years_needed.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time: about {{ numbers.years_needed | num }} years of data.",
+    "part.over_cap.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
+    "part.over_cap": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
+    "part.no_third_answer": " The third answer, no useful gain, needs a gain in money and is not available for a "
+                            "link measured as a correlation or a slope.",
+}  # fmt: skip
+"""The sentences of the block; every number is a placeholder on a field of the block."""
+
+WHY: dict[str, str] = {
+    "significant.one": "With one try the bar is the plain one; an exploration still needs one period it has never "
+                       "seen to be confirmed.",
+    "significant": "With {{ numbers.tries_text }} counted the bar rises, so a lucky variant rarely clears it. An "
+                   "exploration still needs one period it has never seen to be confirmed.",
+    "cannot_conclude.noise": "A Sharpe ratio (the gain a year divided by how much the returns move in a year) is "
+                             "measured with noise: over {{ numbers.years_text }} it is known to about "
+                             "{{ numbers.noise_sharpe | num }} either way. To be caught most of the time, a true "
+                             "Sharpe ratio must stand clear of that noise by about "
+                             "{{ numbers.detectable_over_noise | num }} times it: "
+                             "{{ numbers.detectable_sharpe | num }} here. A smaller true effect may exist; these data "
+                             "cannot show it.",
+    "cannot_conclude.noise.threshold": "A Sharpe ratio (the gain a year divided by how much the returns move in a "
+                                       "year) is measured with noise: over {{ numbers.years_text }} it is "
+                                       "known to about {{ numbers.noise_sharpe | num }} either way. To be caught "
+                                       "most of the time, a true effect must stand clear of the threshold by about "
+                                       "{{ numbers.detectable_over_noise | num }} times that noise: a Sharpe ratio "
+                                       "of {{ numbers.detectable_sharpe | num }} beyond the threshold here. A smaller "
+                                       "true effect may exist; these data cannot show it.",
+    "cannot_conclude.noise.ic": "A link is measured with noise. Over {{ numbers.years_text }}, with "
+                                "{{ numbers.tries_text }} counted, this one cannot be told apart from luck. A weaker "
+                                "true link may exist; these data cannot show it.",
+    "cannot_conclude.shuffle": "The shuffle test builds books that keep the exposure but lose the signal's "
+                               "information (names relabelled, dates shifted or texts drawn at random). When such "
+                               "books do as well, the result does not come from the signal.",
+    "no_useful_gain": "Even at the edge of the range these data allow, the result stays short of what was set as "
+                      "worth having. More data would narrow the range, not lift it.",
+    "cannot_answer": "A part of the test could not run, so no conclusion is drawn. Each reason comes with its fix.",
+}  # fmt: skip
+"""The plain explanation of each status (``why``), filled with the run's numbers."""
+
+_NEW_TRY = "this counts as a new try"
+NEXT: dict[str, list[dict[str, Any]]] = {
+    "significant": [
+        {"action": "confirm once on a period kept aside", "field": "period.end", "new_try": True,
+         "why": f"an exploration is confirmed on data it has not seen; {_NEW_TRY}"},
+    ],
+    "cannot_conclude.noise": [
+        {"action": "use a longer period", "field": "period.start", "new_try": True,
+         "why": f"more years shrink the noise; {_NEW_TRY}"},
+        {"action": "a calmer version of the strategy, decided before looking at its result", "field": None,
+         "new_try": True, "why": f"less noise lowers the bar; {_NEW_TRY}"},
+        {"action": "accept that these data cannot conclude", "field": None, "new_try": False,
+         "why": "cannot conclude is an answer, not a failure"},
+    ],
+    "cannot_conclude.shuffle": [
+        {"action": "look at the book's exposure", "field": "exposure", "new_try": False,
+         "why": "holding the market alone can earn this much"},
+        {"action": "look at the benchmark comparison", "field": "comparisons", "new_try": False,
+         "why": "the gain may come from the market rather than the signal"},
+        {"action": "a different universe, decided before looking at its result", "field": "universe",
+         "new_try": True, "why": f"the names may carry the gain; {_NEW_TRY}"},
+    ],
+    "cannot_conclude.shuffle.ic": [
+        {"action": "a different signal or universe, decided before looking at its result", "field": None,
+         "new_try": True, "why": f"books without the signal's information show links as strong; {_NEW_TRY}"},
+        {"action": "accept that these data cannot conclude", "field": None, "new_try": False,
+         "why": "cannot conclude is an answer, not a failure"},
+    ],
+    "no_useful_gain": [
+        {"action": "stop here", "field": None, "new_try": False, "why": "the gain is too small to be worth having"},
+        {"action": "a different hypothesis", "field": "hypothesis", "new_try": True,
+         "why": f"another idea, not a tuned version of this one; {_NEW_TRY}"},
+    ],
+}  # fmt: skip
+"""The next actions a client may offer, by status (and case). None tunes a strategy until it passes."""
+
+_FILL = re.compile(r"\{\{ *([A-Za-z_][A-Za-z0-9_.\-]*) *(?:\| *(num|pct) *)?\}\}")
+
+
+def _lookup(block: Mapping[str, Any], path: str) -> Any:
+    cur: Any = block
+    for part in path.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _plain(v: float) -> str:
+    """Two significant digits below 10 (never scientific notation), whole numbers above."""
+    if abs(v) >= 10.0:
+        return f"{v:.0f}"
+    return np.format_float_positional(v, precision=2, unique=False, fractional=False, trim="-")
+
+
+def _fmt_num(path: str, v: float) -> str:
+    leaf = path.rsplit(".", 1)[-1]
+    if "sharpe" in leaf.split("_") or leaf == "bar_needed":
+        return f"{v:.{SENTENCE_SHARPE_DECIMALS}f}"
+    if leaf == "years_needed":
+        return str(math.ceil(v))
+    if leaf.startswith("years"):
+        if v >= 2.0 or round(v, 1).is_integer():
+            return str(round(v))
+        return f"{v:.1f}"
+    if float(v).is_integer():
+        return str(int(v))
+    return _plain(v)
+
+
+def fill(template: str, block: Mapping[str, Any]) -> str:
+    """``template`` with each ``{{ path }}``, ``{{ path | num }}`` and ``{{ path | pct }}`` replaced from
+    ``block``: ``pct`` a percentage with ``SENTENCE_PCT_DECIMALS`` (signed on ``SIGNED_PATHS``), ``num`` a number
+    (Sharpe ratios with ``SENTENCE_SHARPE_DECIMALS``, years whole from 2 (years needed rounded up), whole numbers
+    bare, else two significant digits, never in scientific notation); a missing or non-finite field reads "not
+    available"."""
+
+    def one(m: re.Match) -> str:
+        path, flt = m.group(1), m.group(2)
+        v = _lookup(block, path)
+        if flt is None:
+            return "not available" if v is None else str(v)
+        x = _num(v) if isinstance(v, (int, float)) else None
+        if x is None:
+            return "not available"
+        if flt == "pct":
+            signed = any(path == s or (s.endswith(".") and path.startswith(s)) for s in SIGNED_PATHS)
+            x *= 100.0
+            if round(x, SENTENCE_PCT_DECIMALS) == 0.0:
+                return f"{0.0:.{SENTENCE_PCT_DECIMALS}f} %"
+            return f"{x:+.{SENTENCE_PCT_DECIMALS}f} %" if signed else f"{abs(x):.{SENTENCE_PCT_DECIMALS}f} %"
+        return _fmt_num(path, x)
+
+    return _FILL.sub(one, template)
+
+
+def _finite(v: Any) -> bool:
+    return isinstance(v, (int, float)) and math.isfinite(float(v))
+
+
+def _best(leg: Leg, fig: Figures) -> float | None:
+    """The most favourable bound of the effect in the registered direction, a year (negative for a loss)."""
+    if leg.direction == "greater":
+        return fig.upper_annual
+    if leg.direction == "less":
+        return None if fig.lower_annual is None else -fig.lower_annual
+    if fig.upper_annual is None or fig.lower_annual is None:
+        return None
+    return max(abs(fig.upper_annual), abs(fig.lower_annual))
+
+
+def status_of(leg: Leg | None, fig: Figures | None, decision: Mapping[str, Any] | None,
+              useful_gain: float, corrected_p: float | None = None) -> tuple[str, str, list[str]]:  # fmt: skip
+    """``(status, case, reason codes)`` by precedence: no evaluation or hypothesis, a degraded run (its reasons but
+    those of the shuffle test, ``NULL_REASONS``), no corrected p, a judged series that does not vary (cannot
+    answer); the best bound below the useful gain (no useful gain, case ``significant_small`` when the rule would
+    pass); the corrected p at or above the level (cannot conclude, ``noise``); the shuffle test not done or
+    degraded (cannot answer); its p at or above the level (cannot conclude, ``shuffle``); a decision the
+    evaluation found not attainable (cannot answer); else significant."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+
+    if decision is None:
+        return "cannot_answer", "evaluation_not_run", ["evaluation_not_run"]
+    if leg is None:
+        return "cannot_answer", "no_hypothesis", ["no_hypothesis"]
+    if "degraded_reasons" in decision:
+        degraded = list(decision.get("degraded_reasons") or [])
+    else:  # a decision written before degraded_reasons: its not_enough_data, then a bankruptcy
+        degraded = list(decision.get("not_enough_data") or []) + (
+            ["bankrupt"] if decision.get("bankrupt") else []
+        )
+    core = [r for r in degraded if r not in NULL_REASONS]
+    if core:
+        return "cannot_answer", "degraded", core
+    p = decision.get("analytic_p_corrected") if corrected_p is None else corrected_p
+    notes = set(decision.get("disclosures") or [])
+    if not _finite(p) or "analytic_leg_unavailable" in notes:
+        return "cannot_answer", "analytic_leg_unavailable", ["analytic_leg_unavailable"]
+    if leg.n <= 0:
+        return "cannot_answer", "degraded", ["too_few_observations"]
+    if fig is None or fig.detectable is None:
+        return "cannot_answer", "nothing_to_judge", ["nothing_to_judge"]
+    null_p = decision.get("null_p")
+    null_codes = [r for r in degraded if r in NULL_REASONS]
+    null_missing = (
+        "nulls_not_run" in notes or "null_refused" in notes or not _finite(null_p) or bool(null_codes)
+    )
+    attainable = bool(decision.get("attainable", False))
+    would_pass = (
+        float(p) < DECISION_LEVEL and not null_missing and float(null_p) < DECISION_LEVEL and attainable
+    )
+    best = None if leg.quantity == "signal_link" else _best(leg, fig)
+    if best is not None and best < float(useful_gain):
+        return "no_useful_gain", "significant_small" if would_pass else "plain", []
+    if float(p) >= DECISION_LEVEL:
+        return "cannot_conclude", "noise", []
+    if null_missing:
+        if null_codes:
+            return "cannot_answer", "degraded", null_codes
+        code = "null_refused" if "null_refused" in notes else "nulls_not_run"
+        return "cannot_answer", code, [code]
+    if float(null_p) >= DECISION_LEVEL:
+        return "cannot_conclude", "shuffle", []
+    if not attainable:
+        return "cannot_answer", "not_attainable", ["not_attainable"]
+    return "significant", "plain", []
+
+
+def _thing(leg: Leg) -> str:
+    """What the result is called in a sentence: a gain, a loss, or a shortfall (a ``less`` hypothesis)."""
+    est = (leg.estimate or 0.0) * PERIODS_PER_YEAR
+    if round(est * 100.0, SENTENCE_PCT_DECIMALS) == 0.0:
+        return "result"
+    if leg.direction == "less":
+        return "shortfall" if est < 0.0 else "gain"
+    return "gain" if est > 0.0 else "loss"
+
+
+def _gain(body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | None,
+          reference_compounded: float | None = None) -> dict[str, Any]:  # fmt: skip
+    metrics = body.get("metrics") or {}
+    costs = body.get("costs") or {}
+    gross = _num(costs.get("mean_gross"))
+    out: dict[str, Any] = {
+        "gains": None, "net_annual": net_mean_annual, "compounded": _num(metrics.get("cagr")),
+        "gross_annual": None if gross is None else gross * PERIODS_PER_YEAR,
+        "reference": None if leg is None else leg.reference,
+        "reference_words": None if leg is None else _REFERENCE_WORDS[leg.reference],
+        "vs_reference": None if leg is None else leg.estimate, "vs_reference_annual": None,
+        "reference_compounded": reference_compounded, "vs_reference_compounded": None,
+        "thing": "gain" if leg is None else _thing(leg), "bankrupt_session": None, "text": "",
+    }  # fmt: skip
+    if leg is None:
+        out["text"] = TEMPLATES["gain.cut" if body.get("hypothesis") is not None else "gain.none"]
+        return out
+    if leg.estimate is None:
+        key = "gain.unmeasured.net" if out["compounded"] is not None else "gain.unmeasured"
+        if leg.quantity == "signal_link":
+            key = "gain.unmeasured.ic"
+        out["text"] = fill(TEMPLATES[key], {"gain": out})
+        return out
+    bk = (body.get("decision") or {}).get("bankrupt")
+    if bk:  # a bankrupt book lost, whatever its mean before the fall
+        out["gains"] = "no"
+        out["bankrupt_session"] = (
+            str(bk.get("session") or "a session of the run") if isinstance(bk, Mapping) else None
+        )
+        out["text"] = fill(TEMPLATES["gain.bankrupt"], {"gain": out})
+        return out
+    if leg.quantity == "signal_link":
+        out["gains"] = "not_a_return"
+        key = "gain.slope" if "slope" in leg.units else "gain.not_a_return"
+        out["text"] = fill(TEMPLATES[key], {"gain": out})
+        return out
+    vs = leg.estimate * PERIODS_PER_YEAR
+    out["vs_reference_annual"] = vs
+    comp = out["compounded"]
+    if comp is not None and reference_compounded is not None and reference_compounded > -1.0:
+        out["vs_reference_compounded"] = (1.0 + comp) / (1.0 + reference_compounded) - 1.0
+    # "does it gain" is the compounded comparison when there is one (what an investor gets), else the mean
+    vs_comp = out["vs_reference_compounded"]
+    side = vs_comp if vs_comp is not None else vs
+    gains = side < 0.0 if leg.direction == "less" else side > 0.0
+    out["gains"] = "yes" if gains else "no"
+    if round(side * 100.0, SENTENCE_PCT_DECIMALS) == 0.0:  # a tie at the precision shown: neither yes nor no
+        out["gains"] = "even"
+        out["text"] = fill(TEMPLATES["gain.even"], {"gain": out})
+        return out
+    key = f"gain.{out['gains']}"
+    if leg.direction == "less":
+        key += ".less" + ("" if vs_comp is not None else ".short")
+    elif vs_comp is None:
+        key += ".nocomp" if comp is not None else ".short"
+    out["text"] = fill(TEMPLATES[key], {"gain": out})
+    if out["gains"] == "yes" and comp is not None and comp < 0.0 and leg.direction != "less":
+        out["text"] = out["text"][:-1] + fill(TEMPLATES["gain.lost_money"], {"gain": out}) + "."
+    gross = out["gross_annual"]
+    cost = _num(costs.get("mean_cost"))
+    # against the reference: after costs it loses, and the costs are more than the loss
+    eaten = cost is not None and vs + cost * PERIODS_PER_YEAR > 0.0 >= vs
+    if out["gains"] == "no" and leg.direction != "less" and eaten:  # the costs, not the market, turned it
+        out["text"] += TEMPLATES["gain.costs"]
+    if vs_comp is not None and (vs_comp > 0.0) != (vs > 0.0) and vs != 0.0:
+        out["text"] += TEMPLATES["gain.swings" if vs > 0.0 else "gain.swings.up"]
+    return out
+
+
+def _tries_text(tries: Any) -> str | None:
+    if not _finite(tries):
+        return None
+    n = int(tries)
+    return "1 try" if n == 1 else f"{n} tries"
+
+
+def conclude(
+    body: Mapping[str, Any], *, useful_gain: float, volatility_annual: float | None, net_mean_annual: float | None,
+    useful_gain_source: Literal["sheet", "default", "threshold"] = "sheet", count: float | None = None, tries: int | None = None,
+    corrected_p: float | None = None, computed_later: bool = False, reference_compounded: float | None = None,
+) -> dict[str, Any]:  # fmt: skip
+    """The ``conclusion`` block of a result body (see docs/BACKTEST.md, The conclusion). ``count``, ``tries`` and
+    ``corrected_p`` restate it on another count (today's, for a result read later). Non-finite inputs read as
+    missing."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+
+    volatility_annual, net_mean_annual = _num(volatility_annual), _num(net_mean_annual)
+    reference_compounded = _num(reference_compounded)
+    count, corrected_p = _num(count), _num(corrected_p)
+    decision = body.get("decision")
+    leg = leg_of(body)
+    fig = None if leg is None else figures(leg, useful_gain=useful_gain, volatility_annual=volatility_annual,
+                                           count=count)  # fmt: skip
+    status, case, codes = status_of(leg, fig, decision, useful_gain, corrected_p)
+    search = body.get("search") or {}
+    n_eff = _num((search.get("trials") or {}).get("n_eff"))
+    is_return = leg is not None and leg.quantity != "signal_link"
+    observed = None
+    if leg is not None and leg.estimate is not None and is_return:
+        observed = leg.estimate * PERIODS_PER_YEAR
+    used_count = None if leg is None else (leg.count if count is None else max(count, 1.0))
+    n_tries = None if leg is None else (leg.tries if tries is None else int(tries))
+    numbers: dict[str, Any] = {
+        "level": DECISION_LEVEL, "corrected_level": None if fig is None else fig.corrected_level,
+        "tries": n_tries, "tries_text": _tries_text(n_tries),
+        "count": used_count, "count_kind": None if leg is None else leg.count_kind, "n_eff": n_eff,
+        "corrected_p": _num((decision or {}).get("analytic_p_corrected")) if corrected_p is None else corrected_p,
+        "null_p": _num((decision or {}).get("null_p")), "observed_annual": observed,
+        "best_annual": None if fig is None or not is_return else _best(leg, fig),
+        "threshold_annual": None if leg is None or not is_return else leg.threshold * PERIODS_PER_YEAR,
+        "useful_gain": float(useful_gain), "useful_gain_source": useful_gain_source,
+        "volatility_annual": volatility_annual, "years_needed_cap": YEARS_NEEDED_CAP,
+        "null_draws_proposed": PROPOSED_NULL_DRAWS,
+    }  # fmt: skip
+    for name in ("upper_annual", "lower_annual", "bar_annual", "detectable_annual", "detectable_sharpe",
+                 "detectable_over_noise", "noise_annual", "years", "years_needed", "years_needed_over_cap",
+                 "volatility_needed"):  # fmt: skip
+        numbers[name] = None if fig is None else getattr(fig, name)
+    numbers["years_needed_over_cap"] = bool(numbers["years_needed_over_cap"])
+    shown = None if numbers["years"] is None else _fmt_num("numbers.years", float(numbers["years"]))
+    numbers["years_text"] = None if shown is None else ("1 year" if shown == "1" else f"{shown} years")
+    numbers["gain_to_settle_annual"] = None if fig is None else fig.target_annual
+    numbers["bar_distance_annual"] = (
+        None if fig is None or fig.noise_annual is None else fig.crit * fig.noise_annual
+    )
+    # every tested figure as an annual Sharpe ratio: the mean over its noise, sigma = se sqrt(n) a year
+    sigma = None
+    if leg is not None and _finite(leg.se) and leg.se > 0.0 and leg.n > 0 and leg.quantity != "signal_link":
+        sigma = leg.se * math.sqrt(leg.n) * math.sqrt(PERIODS_PER_YEAR)
+
+    def sh(v: float | None) -> float | None:
+        return None if v is None or sigma is None else v / sigma
+
+    numbers["observed_sharpe"] = None if fig is None else fig.sharpe_annual
+    numbers["bar_sharpe"] = sh(numbers["bar_annual"])
+    numbers["bar_distance_sharpe"] = sh(numbers["bar_distance_annual"])
+    numbers["noise_sharpe"] = None if sigma is None else math.sqrt(PERIODS_PER_YEAR / leg.n)
+    # the Sharpe ratio to catch, in the frame of "its Sharpe ratio is": the target gain, signed as the hypothesis reads
+    frame = 1.0
+    if (
+        leg is not None
+        and leg.direction == "less"
+        or leg is not None
+        and leg.direction == "two_sided"
+        and (leg.estimate or 0.0) < 0.0
+    ):
+        frame = -1.0
+    target = None if fig is None else fig.target_annual
+    numbers["sharpe_to_settle"] = None if target is None else sh(frame * target)
+    observed_side = None
+    if observed is not None and leg is not None:
+        observed_side = (
+            abs(observed)
+            if leg.direction == "two_sided"
+            else -observed
+            if leg.direction == "less"
+            else observed
+        )
+    numbers["settle_from_useful"] = bool(
+        target is not None
+        and observed_side is not None
+        and observed_side < float(useful_gain)
+        and target == float(useful_gain)
+    )
+    numbers["threshold_sharpe"] = sh(numbers["threshold_annual"])
+    codes_disclosed = {d.get("code") for d in (body.get("disclosures") or []) if isinstance(d, Mapping)}
+    numbers["useful_gain_changed"] = "useful_gain_changed" in codes_disclosed
+    numbers["threshold_words"] = "zero" if leg is None or leg.threshold == 0.0 else "the threshold"
+    gain = _gain(body, leg, net_mean_annual, reference_compounded)
+    thing = gain["thing"]
+    numbers["settle_word"] = (
+        thing
+        if thing != "result"
+        else ("shortfall" if leg is not None and leg.direction == "less" else "gain")
+    )
+    reasons = []
+    for code in codes:
+        sentence, field, fix = REASONS.get(code, (code.replace("_", " "), None, "read the run's disclosures"))
+        reasons.append({"code": code, "text": sentence, "field": field, "fix": fix})
+    block: dict[str, Any] = {
+        "label": "exploratory", "status": status, "case": case, "gain": gain, "numbers": numbers,
+        "reasons": reasons, "reasons_text": "; ".join(f"{r['text']} ({r['fix']})" for r in reasons),
+        "computed_later": bool(computed_later),
+    }  # fmt: skip
+    block["text"] = _status_text(block, leg, status, case)
+    block["why"] = fill(WHY[_why_key(leg, status, case)], block)
+    block["next"] = _next(status, case, reasons, leg is not None and leg.quantity == "signal_link")
+    return json_safe(block)
+
+
+def conclusion_of(result: Any, *, sheet: Any = None) -> dict[str, Any]:
+    """The ``conclusion`` block of a result (a ``StrategyResult``, or its body as ``result.json`` holds it): the
+    stored one (the same object), else, for a result written before results concluded, ``conclude`` on its body with
+    ``computed_later`` true. Its useful gain is the run's own sheet's when ``sheet`` is given
+    (``sheet.effective_useful_gain``; ``useful_gain_source`` ``sheet``, or ``threshold`` when the threshold raised it,
+    as for a new result), else ``sheet.USEFUL_GAIN_DEFAULT`` raised by the stored hypothesis
+    (``sheet.raised_useful_gain``; ``default``). The volatility, the arithmetic mean net return and the reference's
+    compounded return were not stored then, so are None."""
+    from quant_lab.backtest.sheet import USEFUL_GAIN_DEFAULT, effective_useful_gain, raised_useful_gain
+
+    if isinstance(result, Mapping):
+        stored, body = result.get("conclusion"), dict(result)
+    else:
+        stored, body = result.conclusion, None
+    if stored is not None:
+        return stored
+    if body is None:
+        body = result.model_dump(mode="json", by_alias=True)
+    body.pop("conclusion", None)
+    source: Literal["sheet", "default", "threshold"]
+    if sheet is not None:
+        useful_gain = effective_useful_gain(sheet)
+        source = "sheet" if useful_gain == float(sheet.evaluation.useful_gain) else "threshold"
+    else:
+        useful_gain, source = raised_useful_gain(USEFUL_GAIN_DEFAULT, body.get("hypothesis")), "default"
+    return conclude(body, useful_gain=useful_gain, useful_gain_source=source, volatility_annual=None,
+                    net_mean_annual=None, reference_compounded=None, computed_later=True)  # fmt: skip
+
+
+def _why_key(leg: Leg | None, status: str, case: str) -> str:
+    if status == "significant" and leg is not None and leg.tries == 1:
+        return "significant.one"
+    if status in ("significant", "no_useful_gain", "cannot_answer"):
+        return status
+    key = f"{status}.{case}"
+    if leg is not None and status == "cannot_conclude" and case == "noise":
+        if leg.quantity == "signal_link":
+            return key + ".ic"
+        if leg.threshold != 0.0:
+            return key + ".threshold"
+    return key
+
+
+def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str) -> str:
+    ic = leg is not None and leg.quantity == "signal_link"
+    less = leg is not None and leg.direction == "less" and not ic
+    two = leg is not None and leg.direction == "two_sided" and not ic
+    nb = block["numbers"]
+    thr = leg is not None and leg.threshold != 0.0
+    if status == "cannot_answer":
+        p, bar = nb["corrected_p"], nb["bar_sharpe"]
+        pending = (
+            case == "nulls_not_run" and _finite(p) and float(p) < nb["level"] and bar is not None and not ic
+        )
+        key = "status.cannot_answer"
+        if pending:
+            key += ".pending" + (".two_sided" if two else ".less" if less else "")
+        text = fill(TEMPLATES[key], block)
+        return text + (TEMPLATES["gain.useful_changed"] if nb["useful_gain_changed"] else "")
+    if status == "significant":
+        key = "status.significant" + (".ic" if ic else ".less" if less else ".two_sided" if two else "")
+        key += ".thr" if two and thr else ""
+        text = fill(TEMPLATES[key], block)
+    elif status == "no_useful_gain":
+        key = f"status.no_useful_gain.{case}" + (".less" if less else ".two_sided" if two else "")
+        text = fill(TEMPLATES[key], block)
+    elif case == "shuffle":
+        text = fill(
+            TEMPLATES["status.cannot_conclude.shuffle.ic" if ic else "status.cannot_conclude.shuffle"], block
+        )
+    else:
+        key = "status.cannot_conclude.noise"
+        key += ".ic" if ic else ".less" if less else ".two_sided" if two else ""
+        key += ".thr" if two and thr else ""
+        text = fill(TEMPLATES[key], block)
+        useful = ".useful" if nb["settle_from_useful"] else ""
+        if not ic and nb["years_needed"] is not None:
+            text += fill(TEMPLATES["part.years_needed" + useful], block)
+        elif not ic and nb["years_needed_over_cap"]:
+            text += fill(TEMPLATES["part.over_cap" + useful], block)
+    counted = nb["count_kind"] == "n_eff" and _finite(nb["count"]) and _finite(nb["tries"])
+    anchor = f"{nb['tries_text']} counted"
+    same = _fmt_num("numbers.count", float(nb["count"])) == str(nb["tries"]) if counted else True
+    if counted and not same and anchor in text:
+        text = text.replace(anchor, anchor + fill(TEMPLATES["part.counted_as"], block), 1)
+    if ic:
+        text += TEMPLATES["part.no_third_answer"]
+    if nb["useful_gain_changed"]:
+        text += TEMPLATES["gain.useful_changed"]
+    return text
+
+
+def _next(status: str, case: str, reasons: list[dict[str, Any]], ic: bool = False) -> list[dict[str, Any]]:
+    if status == "cannot_answer":
+        out = []
+        for r in reasons:  # a fix that changes the sheet makes a new variant; more null draws do not
+            field = r["field"]
+            new = field is not None and not field.startswith("evaluation.nulls")
+            out.append({"action": r["fix"], "field": field, "new_try": new,
+                        "why": f"{r['text']}; {_NEW_TRY}" if new else r["text"]})  # fmt: skip
+        return out
+    key = status if status in NEXT else f"{status}.{case}"
+    if ic and f"{key}.ic" in NEXT:
+        key = f"{key}.ic"
+    return [dict(a) for a in NEXT[key]]

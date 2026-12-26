@@ -1,7 +1,8 @@
 """The report of one backtest run, from its run directory alone (see "The report" in ``docs/BACKTEST.md``).
 
 It reads ``result.json``, ``equity.parquet``, ``journal.jsonl``, ``sheet.yaml`` and ``status.json`` as written,
-and prints their fields: it adds no statistic. The one derived series is the **gross** curve, the net
+and prints their fields: it adds no statistic (a result written before results carried a ``conclusion`` gets one
+from the engine's own conclusion code, on its stored fields, and says so). The one derived series is the **gross** curve, the net
 (attribution) path with each session's trading costs added back, the series ``nulls.gross_returns`` defines and
 the null legs and the costs block compare on, compounded; with the cash curve it is drawn beside the net curve.
 
@@ -390,6 +391,11 @@ METRIC_COLUMNS = (
     ("gross_exposure", "gross exposure", "num"),
     ("net_exposure", "net exposure", "num"),
 )
+COMPUTED_LATER_TEXT = (
+    "This result was written before results carried their conclusion: the answer was computed later from the "
+    "stored fields, with the default useful gain; the run stored fewer inputs than a new run does, so a few "
+    "figures are left out."
+)
 STORED_CAVEAT = (
     "These p values are as stored at the run; runs recorded in the search ledger since may change the corrected "
     "p (`quant-lab backtest show` reads it against the ledger now)."
@@ -482,6 +488,52 @@ class _Sections:
         )  # fmt: skip
 
     # 2
+    def _conclusion(self) -> tuple[Mapping | None, str | None]:
+        """The result's ``conclusion`` block, or one computed from the stored fields for a result written before
+        it (``computed_later``); ``(None, reason)`` when neither works. A ``conclusion`` that is stored
+        but not a mapping is not recomputed: the result claims one, and another would not be the run's."""
+        stored = self.r.get("conclusion")
+        if isinstance(stored, Mapping):
+            return stored, None
+        if stored is not None:
+            return None, f"stored as {type(stored).__name__}, not a block"
+        try:
+            from quant_lab.backtest import conclusion_of
+
+            return conclusion_of(self.r), None
+        except Exception as e:  # noqa: BLE001 - a result the conclusion cannot read drops the section, not the report
+            return None, f"cannot be computed from the stored fields: {type(e).__name__}"
+
+    def answer(self) -> None:
+        c, why_not = self._conclusion()
+        if c is None:
+            self.missing.setdefault("conclusion", why_not or NOT_REPORTED)
+            self.add(Heading(2, "The answer"), Para(f"The answer: {NOT_REPORTED}."))
+            return
+        self.add(Heading(2, "The answer"))
+        gain, text = _get(c, "gain.text"), c.get("text")
+        if not isinstance(gain, str) or not isinstance(text, str):
+            self.missing.setdefault("conclusion", "the block has no gain line or no conclusion sentence")
+        self.add(Para(gain if isinstance(gain, str) else f"Does it gain: {NOT_REPORTED}."),
+                 Para(text if isinstance(text, str) else f"Can we conclude: {NOT_REPORTED}."))  # fmt: skip
+        why = c.get("why")
+        if isinstance(why, str):
+            self.add(Para(f"Why: {why}"))
+        items = []
+        for a in _list(c.get("next")):
+            action = _get(a, "action")
+            if not isinstance(action, str):
+                continue
+            field_ = _get(a, "field")
+            reason = _get(a, "why")
+            items.append(action + (f" (`{field_}`)" if isinstance(field_, str) else "")
+                         + (f": {reason}" if isinstance(reason, str) else ""))  # fmt: skip
+        if items:
+            self.add(Para("What a next step could be:"), Bullets(items))
+        if c.get("computed_later") is True:
+            self.add(Para(COMPUTED_LATER_TEXT))
+
+    # 3
     def plain(self) -> None:
         p = _get(self.r, "plain")
         if not isinstance(p, Mapping):
@@ -489,6 +541,8 @@ class _Sections:
         self.add(Heading(2, "In plain words"), Para("The run's own plain-language box, as written."))
         items = []
         for key, label in (
+            ("gain_text", "gain"),
+            ("conclusion_text", "conclusion"),
             ("answer", "answer"),
             ("confidence", "confidence"),
             ("null_text", "null test"),
@@ -506,7 +560,7 @@ class _Sections:
         if dont:
             self.add(Para("What this run does not show:"), Bullets(dont))
 
-    # 3
+    # 4
     def _route(self) -> str:
         r = self.r
         corr = _get(r, "decision.correction")
@@ -613,7 +667,7 @@ class _Sections:
             items.append(text)
         self.add(Para("Null legs:"), Bullets(items or ["none"]))
 
-    # 4
+    # 5
     def curves(self) -> None:
         self.add(Heading(2, "Equity curves"))
         c = _curves(self.rd)
@@ -662,7 +716,7 @@ class _Sections:
                       [[s, fmt_num(n), fmt_num(g), fmt_num(k)] for s, n, g, k in pts]),
             )  # fmt: skip
 
-    # 5
+    # 6
     def side_by_side(self) -> None:
         r = self.r
         self.add(Heading(2, "Side by side"))
@@ -706,7 +760,7 @@ class _Sections:
         self.add(Para("The benchmark's and the matched book's curves are not in the run directory: they are "
                       "compared in these tables only."))  # fmt: skip
 
-    # 6
+    # 7
     def costs(self) -> None:
         c = _get(self.r, "costs")
         if not isinstance(c, Mapping):
@@ -756,7 +810,7 @@ class _Sections:
                       [[fmt_pct(m.get(k)) for k in ("costs", "financing", "borrow", "interest")]]),
             )  # fmt: skip
 
-    # 7
+    # 8
     def exposure(self) -> None:
         r = self.r
         e, nl = _get(r, "exposure"), _get(r, "net_leg")
@@ -800,7 +854,7 @@ class _Sections:
                 )
             )
 
-    # 8
+    # 9
     def bankruptcy(self) -> None:
         dec = _get(self.r, "decision")
         self.add(Heading(2, "Bankruptcy and ruin"))
@@ -818,7 +872,7 @@ class _Sections:
             self.add(Para(f"Ruin level reached on {_s(ruin.get('session'))}: drawdown {fmt_pct(ruin.get('drawdown'))} "
                           f"(level {fmt_pct(ruin.get('level'))})."))  # fmt: skip
 
-    # 9
+    # 10
     def disclosures(self) -> None:
         r = self.r
         self.add(Heading(2, "Disclosures and warnings"))
@@ -832,7 +886,7 @@ class _Sections:
             items.append(f"warning: {w if isinstance(w, str) else json.dumps(w, default=str)}")
         self.add(Bullets(items) if items else Para("None."))
 
-    # 10
+    # 11
     def facts(self) -> None:
         r = self.r
         pk = _get(r, "environment.packages")
@@ -851,7 +905,7 @@ class _Sections:
 def _build_report(rd: _RunDir) -> tuple[list[Any], dict[str, str]]:
     """The report's blocks and ``missing`` (code → reason: what the run directory could not fill)."""
     s = _Sections(rd)
-    for section in (s.header, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.bankruptcy,
+    for section in (s.header, s.answer, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.bankruptcy,
                     s.disclosures, s.facts):  # fmt: skip
         section()
     return s.blocks, s.missing

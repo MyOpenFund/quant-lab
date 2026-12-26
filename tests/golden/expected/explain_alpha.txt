@@ -61,6 +61,7 @@ The run starts with equity 100.
 
 Hypothesis
 Judged on whether its return above cash, after removing its exposure to spx in class idx (same-day and one-day-lagged), is greater than 0.
+A gain below 1 % a year (default) above the reference counts as no useful gain.
 The test uses the intercept of a regression on the benchmark's return above cash (same day and one day before), with an EWC t; the decision rule asks for a p value below 0.05 after the Šidák correction over the family's effective trials (the deflated Sharpe ratio is shown as an indication), and a null p below 0.05 (the larger of the two when a random-text leg also runs). It is computed and shown, never turned into a verdict.
 
 Evaluation
@@ -83,4 +84,4 @@ A long-biased book's net leg (default) is judged against equal weight when its n
 Beside the registered test, the result shows as uncorrected indications the excess return over cash and over the matched equal-weight book, the active return and the alpha on the benchmark.
 The search ledger's correlations (default) need 252 common sessions for a pair of per-session series or 60 common decisions for a pair of per-decision series; a ledger with at least 5 times the family's variants is disclosed with its whole-ledger correction.
 Two signal_link variants of the same test whose stored statistic series are identical (same dates, same values, read and hash-checked) count as one trial.
-Every run is exploratory until pre-registration exists: no yes or no.
+Every run of this version is exploratory: its conclusion is to be confirmed once on a period kept aside.

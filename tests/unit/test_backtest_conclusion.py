@@ -1,0 +1,844 @@
+"""The conclusion of a backtest result: the figures behind its sentences (bars, bounds, the detectable gain, the
+years a smaller gain would need) and the Sharpe a sheet needs before it runs."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from quant_lab.backtest import conclusion as cm
+from quant_lab.backtest.conclusion import Leg, figures, leg_of, sharpe_needed
+from quant_lab.stats import sidak_level
+
+Z95 = 1.6448536269514722
+Z80 = 0.8416212335729143
+
+
+def leg(**over) -> Leg:
+    base = {
+        "kind": "registered",
+        "quantity": "excess_return",
+        "direction": "greater",
+        "threshold": 0.0,
+        "estimate": 2e-4,
+        "se": 1e-4,
+        "nu": None,
+        "n": 2520,
+        "corrected_p": 0.02,
+        "count": 1.0,
+        "count_kind": "n_eff",
+        "tries": 1,
+        "reference": "cash",
+        "units": "return per session",
+    }
+    base.update(over)
+    return Leg(**base)
+
+
+def test_figures_normal_closed_form():
+    f = figures(leg(), useful_gain=0.01, volatility_annual=None)
+    assert f.corrected_level == pytest.approx(0.05)
+    assert f.crit == pytest.approx(1.644854, abs=1e-6)
+    assert f.detectable == pytest.approx((Z95 + Z80) * 1e-4)
+    assert f.noise_annual == pytest.approx(0.0252)
+    assert f.years == 10.0
+    assert f.detectable_over_noise == pytest.approx(2.486475, abs=1e-6)
+    assert f.bar_annual == pytest.approx(Z95 * 1e-4 * 252)
+    assert f.upper_annual == pytest.approx((2e-4 + Z95 * 1e-4) * 252)
+    assert f.lower_annual is None
+    assert f.sharpe_annual == pytest.approx(2e-4 / (1e-4 * math.sqrt(2520)) * math.sqrt(252))
+    assert f.detectable_sharpe == pytest.approx(f.detectable / (1e-4 * math.sqrt(2520)) * math.sqrt(252))
+
+
+def test_sidak_count_raises_level():
+    one = figures(leg(), useful_gain=0.01, volatility_annual=None)
+    f = figures(leg(count=12.0), useful_gain=0.01, volatility_annual=None)
+    assert f.corrected_level == pytest.approx(sidak_level(0.05, 12))
+    assert f.crit > one.crit and f.detectable > one.detectable
+    over = figures(leg(count=12.0), useful_gain=0.01, volatility_annual=None, count=1.0)
+    assert over.corrected_level == pytest.approx(0.05)
+
+
+def _leg_for(detectable_annual: float, observed_annual: float, years: float = 10.0) -> Leg:
+    """A normal-case leg whose 80 %-power detectable gain is ``detectable_annual`` over ``years``."""
+    n = round(years * 252)
+    se = detectable_annual / 252 / (Z95 + Z80)
+    return leg(estimate=observed_annual / 252, se=se, n=n)
+
+
+def test_years_needed_scaling():
+    f = figures(
+        _leg_for(0.06, 0.03), useful_gain=0.01, volatility_annual=0.08
+    )  # 0.03 is below the bar (0.040)
+    assert f.detectable_annual == pytest.approx(0.06)
+    assert f.bar_annual == pytest.approx(0.06 * Z95 / (Z95 + Z80))
+    assert f.target_annual == pytest.approx(0.03)
+    assert f.years_needed == pytest.approx(40.0)
+    assert f.volatility_needed == pytest.approx(0.08 * 0.03 / 0.06)
+    assert not f.years_needed_over_cap
+    assert figures(_leg_for(0.06, 0.03), useful_gain=0.01, volatility_annual=None).volatility_needed is None
+    small = figures(_leg_for(0.06, 0.005), useful_gain=0.01, volatility_annual=0.08)
+    assert small.target_annual == pytest.approx(0.01)
+    assert small.years_needed is None and small.years_needed_over_cap  # 360 years, beyond the cap
+    assert small.volatility_needed is None
+    cleared = figures(_leg_for(0.06, 0.07), useful_gain=0.01, volatility_annual=0.08)
+    assert cleared.years_needed is None and not cleared.years_needed_over_cap
+
+
+def test_years_needed_never_at_or_below_the_years_used():
+    f = figures(_leg_for(0.06, 0.059), useful_gain=0.01, volatility_annual=0.08)  # clears the bar
+    assert f.years_needed is None
+    g = figures(
+        _leg_for(0.06, 0.03, years=10.0), useful_gain=0.065, volatility_annual=None
+    )  # target above detectable
+    assert g.years_needed is None and not g.years_needed_over_cap
+
+
+def test_bounds_by_direction():
+    less = figures(leg(direction="less", estimate=-2e-4), useful_gain=0.01, volatility_annual=None)
+    assert less.upper_annual is None
+    assert less.lower_annual == pytest.approx((-2e-4 - Z95 * 1e-4) * 252)
+    assert less.bar_annual == pytest.approx(-Z95 * 1e-4 * 252)
+    two = figures(leg(direction="two_sided"), useful_gain=0.01, volatility_annual=None)
+    z975 = 1.959963984540054
+    assert two.crit == pytest.approx(z975, abs=1e-9)
+    assert two.upper_annual == pytest.approx((2e-4 + z975 * 1e-4) * 252)
+    assert two.lower_annual == pytest.approx((2e-4 - z975 * 1e-4) * 252)
+    shifted = figures(leg(threshold=1e-4), useful_gain=0.01, volatility_annual=None)
+    base = figures(leg(), useful_gain=0.01, volatility_annual=None)
+    assert shifted.bar_annual - base.bar_annual == pytest.approx(0.0252)
+    assert shifted.upper_annual == pytest.approx(base.upper_annual)
+
+
+def test_signal_link_has_no_year():
+    f = figures(leg(quantity="signal_link", reference="not_a_return", units="rank correlation"),
+                useful_gain=0.01, volatility_annual=0.08)  # fmt: skip
+    for name in ("bar_annual", "upper_annual", "lower_annual", "detectable_annual", "noise_annual",
+                 "target_annual", "years_needed", "volatility_needed", "detectable_sharpe", "sharpe_annual"):  # fmt: skip
+        assert getattr(f, name) is None, name
+    assert f.detectable == pytest.approx((Z95 + Z80) * 1e-4)
+    assert not f.years_needed_over_cap
+
+
+def test_no_figures_without_a_finite_se():
+    f = figures(leg(se=0.0, estimate=0.0), useful_gain=0.01, volatility_annual=None)
+    assert f.detectable is None and f.bar_annual is None and f.years_needed is None
+    assert f.corrected_level == pytest.approx(0.05) and f.years == 10.0
+
+
+def test_sharpe_needed_values():
+    assert sharpe_needed(14, 12, "greater") == pytest.approx(0.92791, abs=1e-3)
+    assert sharpe_needed(10, 1, "greater") == pytest.approx((Z95 + Z80) / math.sqrt(10), abs=1e-9)
+    assert sharpe_needed(10, 1, "greater") == pytest.approx(0.78629, abs=1e-4)
+    assert sharpe_needed(10, 20, "greater") == pytest.approx(1.15133, abs=1e-3)
+    assert sharpe_needed(10, 1, "two_sided") > sharpe_needed(10, 1, "greater")
+    assert sharpe_needed(10, 12, "greater") > sharpe_needed(10, 1, "greater")
+
+
+def test_sentence_formatting_constants():
+    assert cm.SENTENCE_PCT_DECIMALS == 1 and cm.SENTENCE_SHARPE_DECIMALS == 2
+    assert cm.YEARS_NEEDED_CAP == 100
+
+
+# --- the leg of a stored result -------------------------------------------------------------------------------
+
+
+def _body(w, s):
+    return w.real(s, ledger=None).result.model_dump(by_alias=True, mode="json")
+
+
+@pytest.fixture(scope="module")
+def three_bodies():
+    from backtest_world import index_book_world
+
+    w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
+                         idio_annual=0.05)  # fmt: skip
+    neutral = _body(w, w.sheet(portfolio={"threshold": {"long_above": 0.5, "short_below": 0.5}}))
+    full_n = _body(w, w.sheet(seed=2, evaluation={"net_leg": {"against": "cash"}}))
+    net = _body(w, w.sheet(seed=3))
+    return {"registered": neutral, "full_n": full_n, "net_leg": net}
+
+
+def test_figures_match_stored_mde_on_each_leg(three_bodies):
+    for kind, b in three_bodies.items():
+        lg = leg_of(b)
+        assert lg is not None and lg.kind == kind, kind
+        q = b["hypothesis"]["quantity"]
+        trials = b["search"]["trials"]
+        assert lg.count == (trials["n"] if kind != "registered" else trials["n_eff"]), kind
+        assert lg.count_kind == ("variants" if kind != "registered" else "n_eff")
+        assert lg.tries == b["search"]["counts"]["family_variants"]
+        f = figures(lg, useful_gain=0.01, volatility_annual=None)
+        stored = b["mde"][q]
+        assert f.corrected_level == pytest.approx(stored["level"], rel=1e-12), kind
+        if stored["value"] is None:
+            assert f.detectable is None, kind
+        else:
+            assert f.detectable == pytest.approx(stored["value"], rel=1e-12), kind
+    q = "excess_return"
+    assert all(
+        b["mde"][q]["value"] is not None for b in three_bodies.values()
+    )  # the comparison is not vacuous
+    assert leg_of(three_bodies["net_leg"]).reference == "matched_book"
+    assert leg_of(three_bodies["full_n"]).reference == "cash"
+
+
+def test_leg_of_none_without_hypothesis(three_bodies):
+    b = dict(three_bodies["registered"], hypothesis=None)
+    assert leg_of(b) is None
+    assert leg_of(dict(three_bodies["registered"], registered=None)) is None
+
+
+def test_result_leg_of_delegates(three_bodies):
+    from quant_lab.backtest.result import StrategyResult, _leg_of
+
+    for kind, b in three_bodies.items():
+        assert _leg_of(StrategyResult.model_validate(b))[0] == kind == cm.leg_kind(b)
+
+
+# --- the status, its sentences, explanations and next actions --------------------------------------------------
+
+DAY = 252
+
+
+def body(*, estimate=0.04 / DAY, se=0.01 / DAY, n=2520, corrected_p=0.01, null="pass", degraded=(),
+         quantity="excess_return", direction="greater", threshold=0.0, hypothesis=True, tries=3, n_eff=2.5,
+         cagr=0.05, mean_gross=0.05 / DAY):  # fmt: skip
+    """A stored result body with the fields the conclusion reads; ``null``: pass, fail, not_run or refused."""
+    null_p = {"pass": 0.01, "fail": 0.3, "not_run": None, "refused": None}[null]
+    notes = {"not_run": ["nulls_not_run"], "refused": ["null_refused"]}.get(null, [])
+    legs = [] if null == "not_run" else [{"kind": "relabel", "status": "refused" if null == "refused" else "done",
+                                          "p": null_p, "n_used": 200}]  # fmt: skip
+    attainable = null in ("pass", "fail") and not degraded and corrected_p is not None
+    reg = {"quantity": quantity, "direction": direction, "threshold": threshold, "estimate": estimate, "se": se,
+           "t": 0.0, "nu": None, "p_one_sided": 0.01, "p_two_sided": 0.02, "n": n, "method": "ewc_mean",
+           "reason": None, "extra": {}, "disclosures": []}  # fmt: skip
+    units = "rank correlation" if quantity == "signal_link" else "return per session"
+    return {
+        "hypothesis": {"quantity": quantity, "direction": direction, "threshold": threshold}
+        if hypothesis
+        else None,
+        "registered": reg,
+        "net_leg": None,
+        "decision": {
+            "rule": "",
+            "correction": "sidak",
+            "analytic_p_corrected": corrected_p,
+            "null_p": null_p,
+            "null_legs": legs,
+            "attainable": attainable,
+            "not_enough_data": [],
+            "degraded_reasons": list(degraded),
+            "disclosures": notes,
+            "verdict": None,
+            "analytic_leg": "registered",
+        },
+        "search": {"trials": {"n": tries, "n_eff": n_eff}, "counts": {"family_variants": tries}},
+        "mde": {quantity: {"units": units}},
+        "metrics": {"cagr": cagr},
+        "costs": {"mean_gross": mean_gross},
+    }
+
+
+def concl(b, **kw):
+    kw.setdefault("useful_gain", 0.01)
+    kw.setdefault("volatility_annual", 0.10)
+    kw.setdefault("net_mean_annual", 0.045)
+    return cm.conclude(b, **kw)
+
+
+@pytest.mark.parametrize(
+    ("analytic", "null", "degraded", "expected"),
+    [
+        ("pass", "pass", (), ("significant", "plain")),
+        ("pass", "fail", (), ("cannot_conclude", "shuffle")),
+        ("pass", "not_run", (), ("cannot_answer", "nulls_not_run")),
+        ("pass", "refused", (), ("cannot_answer", "null_refused")),
+        ("fail", "pass", (), ("cannot_conclude", "noise")),
+        ("fail", "fail", (), ("cannot_conclude", "noise")),
+        ("fail", "not_run", (), ("cannot_conclude", "noise")),
+        ("fail", "refused", (), ("cannot_conclude", "noise")),
+        ("pass", "pass", ("bankrupt",), ("cannot_answer", "degraded")),
+        ("fail", "not_run", ("bankrupt",), ("cannot_answer", "degraded")),
+    ],
+)
+def test_precedence_grid(analytic, null, degraded, expected):
+    b = body(corrected_p=0.01 if analytic == "pass" else 0.3, null=null, degraded=degraded)
+    c = concl(b)
+    assert (c["status"], c["case"]) == expected
+    assert c["status"] != "significant" or b["decision"]["attainable"]
+    assert c["label"] == "exploratory"
+
+
+def test_no_hypothesis_and_cut_run_cannot_answer():
+    c = concl(body(hypothesis=False))
+    assert c["status"] == "cannot_answer" and [r["code"] for r in c["reasons"]] == ["no_hypothesis"]
+    assert c["reasons"][0]["field"] == "hypothesis"
+    cut = concl(dict(body(), decision=None))
+    assert cut["status"] == "cannot_answer" and [r["code"] for r in cut["reasons"]] == ["evaluation_not_run"]
+    gone = concl(body(corrected_p=None))
+    assert gone["status"] == "cannot_answer" and gone["reasons"][0]["code"] == "analytic_leg_unavailable"
+
+
+def test_bankrupt_still_answers_gain():
+    c = concl(body(estimate=-0.2 / DAY, degraded=("bankrupt",), cagr=None), net_mean_annual=-0.25)
+    assert c["gain"]["gains"] == "no" and c["gain"]["vs_reference_annual"] < 0
+    assert c["status"] == "cannot_answer"
+    assert c["reasons"][0]["code"] == "bankrupt" and c["reasons"][0]["fix"]
+    assert c["text"].startswith("Cannot answer")
+
+
+def test_every_reason_has_a_fix():
+    from quant_lab.backtest.result import REASON_WORDS
+
+    extra = {
+        "no_hypothesis",
+        "nulls_not_run",
+        "null_refused",
+        "analytic_leg_unavailable",
+        "evaluation_not_run",
+    }
+    assert set(REASON_WORDS) | extra <= set(cm.REASONS)
+    for sentence, _field, fix in cm.REASONS.values():
+        assert sentence and fix
+    c = concl(body(degraded=("a_new_reason",)))
+    assert "a new reason" in c["reasons"][0]["text"]
+
+
+def test_significant_small():
+    # unlikely to be luck (both tests pass) yet even the upper bound stays below the useful gain
+    b = body(estimate=0.004 / DAY, se=0.001 / DAY, corrected_p=0.001, null="pass")
+    c = concl(b, useful_gain=0.01)
+    assert c["numbers"]["best_annual"] < 0.01
+    assert (c["status"], c["case"]) == ("no_useful_gain", "significant_small")
+    assert "unlikely to be luck" in c["text"] and "+1.0 %" not in c["text"] and "1.0 %" in c["text"]
+
+
+def test_clear_loss_is_no_useful_gain():
+    c = concl(body(estimate=-0.05 / DAY, se=0.01 / DAY, corrected_p=0.99), net_mean_annual=-0.055)
+    assert c["gain"]["gains"] == "no" and c["gain"]["text"].startswith("No:")
+    assert (c["status"], c["case"]) == ("no_useful_gain", "plain")
+
+
+def test_signal_link_sentences():
+    b = body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.3)
+    c = concl(b, net_mean_annual=None)
+    assert "a year" not in c["gain"]["text"]
+    assert c["gain"]["gains"] == "not_a_return"
+    assert "no useful gain" in c["text"].lower() and "not available" in c["text"]
+    small = concl(
+        body(quantity="signal_link", estimate=0.0001, se=0.01, corrected_p=0.9), net_mean_annual=None
+    )
+    assert small["status"] != "no_useful_gain"
+
+
+def test_less_reads_as_hypothesised():
+    c = concl(body(direction="less", estimate=-0.03 / DAY, corrected_p=0.01))
+    assert c["gain"]["gains"] == "yes"
+    assert "underperforms" in c["gain"]["text"] and "as hypothesised" in c["gain"]["text"]
+    assert "went below -" in c["text"] and "Sharpe ratio" in c["text"] and "exceed" not in c["text"]
+    noisy = concl(body(direction="less", estimate=-0.01 / DAY, corrected_p=0.4))
+    assert "fall below -" in noisy["text"] and "% a year" not in noisy["text"]
+
+
+def test_threshold_names_its_cause():
+    c = concl(body(corrected_p=0.3))
+    nb = c["numbers"]
+    assert c["status"] == "cannot_conclude"
+    text = c["text"]
+    assert f"Its Sharpe ratio is {nb['observed_sharpe']:.2f}" in text
+    assert f"it had to exceed {nb['bar_sharpe']:.2f}" in text
+    assert f"{round(nb['years'])} years" in text and f"{nb['tries']} tries" in text
+    assert f"about {nb['noise_sharpe']:.2f} either way" in c["why"]
+    assert "3 tries counted (2.5 independent)" in text  # 3 tries, N_eff 2.5
+    same = concl(body(corrected_p=0.3, n_eff=3.0))
+    assert "independent" not in same["text"]
+
+
+def _pct(v: float) -> str:
+    return f"{abs(v) * 100:.1f} %"
+
+
+def test_years_needed_sentence():
+    proposed = concl(
+        body(estimate=0.02 / DAY, se=0.012 / DAY, corrected_p=0.3, null="fail"), useful_gain=0.01
+    )
+    assert proposed["case"] == "noise"
+    assert proposed["numbers"]["years_needed"] is not None and "about" in proposed["text"]
+    tiny = concl(body(estimate=0.001 / DAY, se=0.03 / DAY, corrected_p=0.6), useful_gain=0.0)
+    assert tiny["numbers"]["years_needed_over_cap"] and "more than 100 years" in tiny["text"]
+    shuffle = concl(body(corrected_p=0.01, null="fail"))
+    assert shuffle["case"] == "shuffle" and shuffle["numbers"]["years_needed"] is None
+    assert "years of data" not in shuffle["text"]
+
+
+def test_next_actions():
+    by = {
+        "cannot_conclude": concl(body(corrected_p=0.3)),
+        "significant": concl(body()),
+        "no_useful_gain": concl(body(estimate=-0.05 / DAY, corrected_p=0.99)),
+        "cannot_answer": concl(body(null="not_run")),
+    }
+    fields = {s: [a["field"] for a in c["next"]] for s, c in by.items()}
+    assert "period.start" in fields["cannot_conclude"]
+    assert "period.end" in fields["significant"]
+    assert "hypothesis" in fields["no_useful_gain"]
+    assert "evaluation.nulls.draws" in fields["cannot_answer"]
+    for c in by.values():
+        for a in c["next"]:
+            assert "until it passes" not in a["action"] + a["why"]
+            if a.get("new_try"):
+                assert "this counts as a new try" in a["why"]
+    assert any(a.get("new_try") for a in by["cannot_conclude"]["next"])
+
+
+def _texts():
+    yield from cm.TEMPLATES.values()
+    yield from cm.WHY.values()
+    for actions in cm.NEXT.values():
+        for a in actions:
+            yield a["action"]
+            yield a["why"]
+    for sentence, _field, fix in cm.REASONS.values():
+        yield sentence
+        yield fix
+
+
+def test_templates_lint():
+    from quant_lab.report.lint import PLACEHOLDER, lint_narrative
+
+    blocks = [concl(body()), concl(body(corrected_p=0.3)), concl(body(null="fail")),
+              concl(body(quantity="signal_link", estimate=0.02, se=0.01)), concl(body(direction="less"))]  # fmt: skip
+    for t in _texts():
+        assert lint_narrative(t, plain_section=True) == [], t
+        low = t.lower()
+        for banned in ("must make", "target", "analytic p", "null p"):
+            assert banned not in low, (banned, t)
+        for m in PLACEHOLDER.finditer(t):
+            path = m.group("path").split(".")
+            assert any(_has(b, path) for b in blocks), (m.group(0), t)
+
+
+def _has(block, path) -> bool:
+    cur = block
+    for p in path:
+        if not isinstance(cur, dict) or p not in cur:
+            return False
+        cur = cur[p]
+    return True
+
+
+def test_fill_formats():
+    block = {"gain": {"net_annual": 0.041, "vs_reference_annual": -0.008}, "numbers": {"tries": 12.0,
+             "detectable_sharpe": 0.92791, "years_needed": 38.6, "null_p": 0.2034, "bar_annual": 0.052,
+             "noise_annual": None}}  # fmt: skip
+    assert cm.fill("{{ gain.net_annual | pct }}", block) == "+4.1 %"
+    assert cm.fill("{{ gain.vs_reference_annual | pct }}", block) == "-0.8 %"
+    assert cm.fill("{{ numbers.bar_annual | pct }}", block) == "+5.2 %"  # a bar is a level: signed
+    assert cm.fill("{{ numbers.noise_annual_x | pct }}", {"numbers": {"noise_annual_x": 0.012}}) == "1.2 %"
+    assert cm.fill("{{ numbers.tries | num }}", block) == "12"
+    assert cm.fill("{{ numbers.detectable_sharpe | num }}", block) == "0.93"
+    assert cm.fill("{{ numbers.years_needed | num }}", block) == "39"
+    assert cm.fill("{{ numbers.null_p | pct }}", block) == "20.3 %"
+    assert cm.fill("{{ numbers.noise_annual | pct }}", block) == "not available"
+
+
+def test_conclude_is_deterministic():
+    import json
+
+    a, b = concl(body()), concl(body())
+    assert a == b
+    json.dumps(a, allow_nan=False)
+    assert a["computed_later"] is False and concl(body(), computed_later=True)["computed_later"] is True
+
+
+def test_today_count_overrides():
+    c = concl(body(corrected_p=0.01), count=40.0, tries=40, corrected_p=0.3)
+    assert c["status"] == "cannot_conclude" and c["numbers"]["tries"] == 40
+    assert c["numbers"]["corrected_level"] == pytest.approx(sidak_level(0.05, 40))
+
+
+# --- inputs a sentence must survive ------------------------------------------------------------------------------
+
+
+def test_clear_loss_prints_its_best_case_signed():
+    c = concl(body(estimate=-0.05 / DAY, se=0.01 / DAY, corrected_p=0.999), net_mean_annual=-0.055)
+    assert c["numbers"]["best_annual"] < 0
+    assert "best plausible case stays below the 1.0 % a year" in c["text"] and "3.0 %" not in c["text"]
+
+
+def test_a_loss_is_never_called_a_gain():
+    sig = concl(body(direction="two_sided", estimate=-0.04 / DAY, corrected_p=0.01))
+    assert sig["status"] == "significant" and "this loss is unlikely to be luck" in sig["text"]
+    noisy = concl(body(estimate=-0.01 / DAY, se=0.012 / DAY, corrected_p=0.8), useful_gain=-1.0)
+    assert noisy["case"] == "noise" and "this gain" not in noisy["text"] and "this loss" in noisy["text"]
+    less_up = concl(
+        body(direction="less", estimate=0.01 / DAY, se=0.012 / DAY, corrected_p=0.8), useful_gain=-1.0
+    )
+    assert "shortfall could be luck" not in less_up["text"]
+
+
+def test_years_needed_counts_from_the_threshold():
+    # threshold 2 % a year: a 3 % gain is 1 % beyond it; detectable is a distance beyond the threshold
+    b = body(threshold=0.02 / DAY, estimate=0.03 / DAY, se=0.012 / DAY, corrected_p=0.3)
+    c = concl(b, useful_gain=0.03)
+    nb = c["numbers"]
+    assert nb["years_needed"] is None and nb["years_needed_over_cap"]  # 10 x (3.5/1)^2 = 122 years
+    assert "beyond the threshold" in c["why"]
+
+
+def test_null_reasons_do_not_block_an_answer_the_main_test_gives():
+    c = concl(body(corrected_p=0.6, degraded=("independent_shifts_below_min",)))
+    assert (c["status"], c["case"]) == ("cannot_conclude", "noise")
+    sig = concl(body(corrected_p=0.01, degraded=("null_draws_below_20",)))
+    assert sig["status"] == "cannot_answer" and sig["reasons"][0]["code"] == "null_draws_below_20"
+    bk = concl(body(corrected_p=0.6, degraded=("bankrupt", "null_draws_below_20")))
+    assert bk["status"] == "cannot_answer" and [r["code"] for r in bk["reasons"]] == ["bankrupt"]
+
+
+def test_signal_link_never_prints_a_missing_number():
+    for b in (body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.01, null="fail"),
+              body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.4)):  # fmt: skip
+        c = concl(b, net_mean_annual=None)
+        for t in (c["text"], c["why"], c["gain"]["text"]):
+            assert "not available a year" not in t and "a year" not in t, t
+            assert "not available" not in t.replace("is not available for a link", ""), t
+
+
+def test_a_missing_estimate_is_not_a_missing_hypothesis():
+    c = concl(body(estimate=None, corrected_p=None))
+    assert "no hypothesis" not in c["gain"]["text"] and "could not be measured" in c["gain"]["text"]
+    assert "+5.0 % a year compounded" in c["gain"]["text"]
+    cut = concl(dict(body(), decision=None))
+    assert "no hypothesis" not in cut["gain"]["text"] and cut["gain"]["gains"] == "yes"
+
+
+def test_a_book_identical_to_its_reference_has_nothing_to_judge():
+    c = concl(body(estimate=0.0, se=0.0, corrected_p=1.0))
+    assert c["status"] == "cannot_answer" and c["reasons"][0]["code"] == "nothing_to_judge"
+    assert "not available" not in c["text"]
+
+
+def test_no_scientific_notation_in_sentences():
+    block = {"numbers": {"count": 123.4, "small": 1.2e-5, "n": 2.53}}
+    assert cm.fill("{{ numbers.count | num }}", block) == "123"
+    assert cm.fill("{{ numbers.small | num }}", block) == "0.000012"
+    assert cm.fill("{{ numbers.n | num }}", block) == "2.5"
+
+
+def test_non_finite_inputs_never_reach_a_sentence():
+    b = body(corrected_p=0.3)
+    b["search"]["trials"]["n_eff"] = float("nan")
+    c = concl(b, net_mean_annual=float("nan"), volatility_annual=float("nan"))
+    for t in (c["text"], c["why"], c["gain"]["text"]):
+        assert "nan" not in t.lower(), t
+    assert c["numbers"]["volatility_annual"] is None
+    zero_nu = body()
+    zero_nu["registered"]["nu"] = 0
+    assert "nan" not in concl(zero_nu)["text"].lower()
+
+
+def test_attainable_guards_significant_on_every_path():
+    b = body()
+    b["decision"]["attainable"] = False
+    assert concl(b)["status"] == "cannot_answer"
+    assert concl(b, corrected_p=0.01)["status"] == "cannot_answer"
+    small = body(estimate=0.004 / DAY, se=0.001 / DAY, corrected_p=0.001)
+    small["decision"]["attainable"] = False
+    assert concl(small)["case"] == "plain"
+
+
+def test_counts_read_as_words():
+    one = concl(body(corrected_p=0.3, tries=1, n_eff=1.0))
+    assert "1 try counted" in one["text"] and "1 tries" not in one["text"]
+    short = concl(body(corrected_p=0.3, n=100))
+    assert "over 0 years" not in short["text"] and "0.4 years" in short["text"]
+
+
+def test_sharpe_needed_refuses_bad_inputs():
+    from quant_lab.errors import QuantLabError
+
+    with pytest.raises(QuantLabError):
+        sharpe_needed(10, 1, "sideways")
+    with pytest.raises(QuantLabError):
+        sharpe_needed(10, 0, "greater")
+
+
+# --- less, two-sided and thresholds ------------------------------------------------------------------------------
+
+
+def _signed(v: float) -> str:
+    return f"{v * 100:+.1f} %"
+
+
+def test_best_case_is_in_the_frame_of_the_gain_line():
+    two = concl(body(direction="two_sided", estimate=-0.004 / DAY, se=0.001 / DAY, corrected_p=0.001))
+    assert two["status"] == "no_useful_gain" and "the loss is unlikely to be luck" in two["text"]
+    assert (
+        "plausible range stays within 1.0 % a year either way" in two["text"] and "0.6 %" not in two["text"]
+    )
+    less = concl(body(direction="less", estimate=-0.004 / DAY, se=0.001 / DAY, corrected_p=0.001))
+    assert "the shortfall is unlikely to be luck" in less["text"] and "0.6 %" not in less["text"]
+    up = concl(body(direction="less", estimate=0.02 / DAY, se=0.002 / DAY, corrected_p=0.99))
+    assert up["status"] == "no_useful_gain" and "1.6 %" not in up["text"]
+
+
+def test_years_needed_names_what_is_settled():
+    less = concl(body(direction="less", estimate=-0.03 / DAY, se=0.03 / DAY, corrected_p=0.4))
+    assert "To catch a true Sharpe ratio of" in less["text"] and "a gain of" not in less["text"]
+    two = concl(body(direction="two_sided", estimate=-0.03 / DAY, se=0.03 / DAY, corrected_p=0.4))
+    assert "To catch a true Sharpe ratio of" in two["text"]
+    for c in (less, two):
+        assert "A gain is measured" not in c["why"] and "true gain" not in c["why"]
+
+
+def test_thresholds_keep_their_sign():
+    c = concl(
+        body(threshold=-0.05 / DAY, estimate=-0.04 / DAY, se=0.01 / DAY, corrected_p=0.3), useful_gain=-0.045
+    )
+    assert c["numbers"]["bar_sharpe"] < 0 and f"exceed {c['numbers']['bar_sharpe']:.2f}" in c["text"]
+    assert "beyond the threshold" in c["why"]
+    two = concl(body(direction="two_sided", threshold=0.02 / DAY, estimate=-0.03 / DAY, se=0.04 / DAY,
+                     corrected_p=0.4))  # fmt: skip
+    assert two["numbers"]["years_needed"] is None and not two["numbers"]["years_needed_over_cap"]  # no frame
+
+
+def test_rounding_and_redundancy():
+    zero = concl(body(estimate=0.0, se=0.03 / DAY, corrected_p=0.6))
+    assert "this loss" not in zero["text"] and "+0.0 %" not in zero["text"] and "-0.0 %" not in zero["text"]
+    near = concl(body(corrected_p=0.3, tries=7, n_eff=6.96))
+    assert "(7 independent)" not in near["text"]
+    ic = concl(body(quantity="signal_link", estimate=None, se=None, corrected_p=None), net_mean_annual=None)
+    assert "gain against the next returns" not in ic["gain"]["text"]
+
+
+def test_a_body_without_observations_cannot_answer():
+    b = body(corrected_p=0.3)
+    b["registered"]["n"] = 0
+    c = concl(b)
+    assert c["status"] == "cannot_answer" and "not available" not in c["why"] + c["text"]
+
+
+def test_older_decision_without_degraded_reasons_reads_not_enough_data():
+    b = body(corrected_p=0.6)
+    d = b["decision"]
+    del d["degraded_reasons"]
+    d["not_enough_data"] = ["too_few_observations"]
+    assert concl(b)["status"] == "cannot_answer"
+
+
+def test_whole_years_under_two_read_without_a_decimal():
+    assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 1.0}}) == "1"
+    assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 0.996}}) == "1"
+    assert cm.fill("{{ numbers.years | num }}", {"numbers": {"years": 1.4}}) == "1.4"
+
+
+def test_gain_line_leads_with_the_compounded_return():
+    c = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045, reference_compounded=0.019)
+    g = c["gain"]["text"]
+    assert g == "Yes: +4.0 % a year compounded after costs, +2.1 % a year against cash (compounded)."
+    assert c["gain"]["vs_reference_compounded"] == pytest.approx(1.04 / 1.019 - 1)
+    without = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045)
+    assert without["gain"]["text"] == "Yes: +4.0 % a year compounded after costs, above cash."
+    eaten = concl(body(cagr=0.01, estimate=0.001 / DAY, corrected_p=0.9), reference_compounded=0.02)
+    assert eaten["gain"]["gains"] == "no" and eaten["gain"]["text"].startswith("No: +1.0 % a year compounded")
+    bankrupt = concl(body(estimate=-0.2 / DAY, degraded=("bankrupt",), cagr=None), net_mean_annual=-0.25)
+    assert bankrupt["gain"]["text"] == "No: it loses against cash after costs."
+
+
+def test_sentences_speak_only_of_compounded_returns_and_sharpe_ratios():
+    from quant_lab.report.lint import PLACEHOLDER
+
+    allowed = {"gain.compounded", "gain.vs_reference_compounded", "numbers.useful_gain", "numbers.null_p"}
+    texts = list(cm.TEMPLATES.values()) + list(cm.WHY.values())
+    for t in texts:
+        assert "on average" not in t, t
+        for m in PLACEHOLDER.finditer(t):
+            if m.group("filter") == "pct":
+                assert m.group("path") in allowed, (m.group(0), t)
+
+
+def test_a_compounded_loss_with_a_positive_mean_is_explained():
+    # mean excess +2 % a year, but the swings turn it into a compounded shortfall against cash
+    c = concl(body(cagr=0.01, estimate=0.02 / DAY, corrected_p=0.3), reference_compounded=0.02)
+    assert c["gain"]["gains"] == "no" and "swing enough" in c["gain"]["text"]
+    plain = concl(body(cagr=0.05, estimate=0.03 / DAY, corrected_p=0.3), reference_compounded=0.02)
+    assert "swing" not in plain["gain"]["text"]
+
+
+def test_costs_sentence_only_when_the_costs_turn_it():
+    b = body(cagr=-0.01, estimate=-0.01 / DAY, corrected_p=0.9, mean_gross=0.02 / DAY)
+    b["costs"]["mean_cost"] = 0.03 / DAY
+    assert "Before costs it gains" in concl(b, reference_compounded=0.0)["gain"]["text"]
+    b["costs"]["mean_cost"] = 0.005 / DAY  # gross minus costs still positive: the costs did not turn it
+    assert "Before costs" not in concl(b, reference_compounded=0.0)["gain"]["text"]
+
+
+def test_costs_sentence_is_against_the_reference():
+    b = body(cagr=-0.01, estimate=-0.01 / DAY, corrected_p=0.9, mean_gross=0.10 / DAY)
+    b["costs"]["mean_cost"] = (
+        0.005 / DAY
+    )  # gross over cash +10 %, but against the reference -1 % + 0.5 % costs
+    assert "Before costs" not in concl(b, reference_compounded=0.0)["gain"]["text"]
+    b["costs"]["mean_cost"] = 0.03 / DAY  # -1 % after 3 % of costs: +2 % before them
+    assert "Before costs it gains" in concl(b, reference_compounded=0.0)["gain"]["text"]
+
+
+def test_a_cut_run_with_a_hypothesis_is_not_a_missing_hypothesis():
+    b = dict(body(), decision=None, registered=None)
+    c = concl(b)
+    assert "no hypothesis" not in c["gain"]["text"] and "cut short" in c["gain"]["text"]
+
+
+def test_a_tie_is_neither_yes_nor_no():
+    c = concl(body(estimate=0.0, se=0.0, corrected_p=1.0, cagr=None))
+    assert c["gain"]["gains"] == "even" and c["gain"]["text"].startswith("Even:")
+
+
+def test_one_year_reads_singular():
+    c = concl(body(corrected_p=0.3, n=252))
+    assert "over 1 year " in c["text"] or "over 1 year," in c["text"] and "1 years" not in c["text"]
+    assert "1 years" not in c["why"]
+
+
+# --- the answers as a person reads them -------------------------------------------------------------------------
+
+
+def test_a_bankrupt_book_never_gains():
+    b = body(estimate=0.02 / DAY, corrected_p=0.3, cagr=None)
+    b["decision"]["bankrupt"] = {"session": "2010-09-20", "mode": "stop", "raw_final_attribution": 0.0}
+    b["decision"]["degraded_reasons"] = ["bankrupt"]
+    g = concl(b)["gain"]
+    assert g["gains"] == "no" and g["text"] == "No: the book went bankrupt on 2010-09-20."
+
+
+def test_signal_link_years_come_from_the_period():
+    b = body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.4, n=52)
+    b["metrics"]["sessions"] = 252.0
+    c = concl(b, net_mean_annual=None)
+    assert c["numbers"]["years"] == pytest.approx(1.0) and "0.2 years" not in c["why"]
+
+
+def test_a_one_entity_slope_is_not_called_a_correlation():
+    b = body(quantity="signal_link", estimate=0.0002, se=0.001, corrected_p=0.4)
+    b["mde"]["signal_link"]["units"] = "slope per unit of score"
+    t = concl(b, net_mean_annual=None)["gain"]["text"]
+    assert "correlation" not in t and "slope" in t
+
+
+def test_sharpe_to_settle_is_in_the_frame_of_the_bar():
+    less = concl(body(direction="less", estimate=-0.01 / DAY, se=0.012 / DAY, corrected_p=0.4))
+    assert less["numbers"]["sharpe_to_settle"] < 0 and "catch a true Sharpe ratio of -" in less["text"]
+    thr = concl(body(threshold=0.02 / DAY, estimate=0.03 / DAY, se=0.03 / DAY, corrected_p=0.4, n=2520 * 4),
+                useful_gain=0.0)  # fmt: skip
+    nb = thr["numbers"]
+    assert (
+        nb["sharpe_to_settle"] == pytest.approx(nb["observed_sharpe"], rel=1e-9) or nb["years_needed"] is None
+    )
+    two = concl(body(direction="two_sided", threshold=0.02 / DAY, estimate=0.06 / DAY, se=0.03 / DAY,
+                     corrected_p=0.4))  # fmt: skip
+    assert "from the threshold of" in two["text"]
+
+
+def test_years_needed_must_exceed_the_years_shown():
+    b = body(estimate=0.01 / DAY, se=0.02 / DAY, corrected_p=0.4, n=2011)  # 7.98 years, shown as 8
+    c = concl(b, useful_gain=0.2)
+    yn = c["numbers"]["years_needed"]
+    assert yn is None or math.ceil(yn) > 8
+
+
+def test_period_changes_count_as_new_tries():
+    for b in (body(corrected_p=0.3), body()):
+        for a in concl(b)["next"]:
+            if a["field"] in ("period.start", "period.end"):
+                assert a["new_try"] and "this counts as a new try" in a["why"]
+
+
+def test_a_main_test_that_passes_while_the_shuffle_test_waits_says_so():
+    c = concl(body(corrected_p=0.01, null="not_run"))
+    assert c["status"] == "cannot_answer"
+    assert "the main test passes" in c["text"] and "200 draws" in c["text"]
+
+
+def test_useful_gain_changed_reaches_the_sentence():
+    b = body(corrected_p=0.3)
+    b["disclosures"] = [{"code": "useful_gain_changed", "message": "earlier: 0.01", "count": 1}]
+    assert "useful gain was changed" in concl(b)["text"]
+
+
+def test_why_with_one_try_does_not_say_the_bar_rises():
+    c = concl(body(tries=1, n_eff=1.0))
+    assert c["status"] == "significant" and "bar rises" not in c["why"]
+
+
+def test_settle_from_the_useful_gain_says_so():
+    c = concl(body(estimate=0.001 / DAY, se=0.01 / DAY, corrected_p=0.8), useful_gain=0.02)
+    assert c["numbers"]["settle_from_useful"] and "the useful gain" in c["text"]
+
+
+def test_even_and_a_negative_yes_read_well():
+    even = concl(body(estimate=0.0, se=0.01 / DAY, corrected_p=1.0, cagr=None))
+    assert even["gain"]["text"] == "Even: after costs it matches cash."
+    neg = concl(body(cagr=-0.05, estimate=0.01 / DAY, corrected_p=0.4), reference_compounded=-0.08)
+    assert neg["gain"]["gains"] == "yes" and "although it lost money" in neg["gain"]["text"]
+
+
+def test_sharpe_needed_uses_the_runs_t_and_bar_needed_is_lower():
+    from scipy.stats import t as student_t
+
+    from quant_lab.backtest.conclusion import bar_needed
+
+    nu = 15
+    a = sidak_level(0.05, 4)
+    expect = (student_t.ppf(1 - a, nu) + student_t.ppf(0.8, nu)) / math.sqrt(1.0)
+    assert sharpe_needed(1.0, 4, "greater", nu=nu) == pytest.approx(expect, rel=1e-12)
+    assert sharpe_needed(1.0, 4, "greater", nu=nu) > sharpe_needed(1.0, 4, "greater")
+    assert bar_needed(1.0, 4, "greater", nu=nu) == pytest.approx(student_t.ppf(1 - a, nu), rel=1e-12)
+    assert bar_needed(10.0, 1, "greater") < sharpe_needed(10.0, 1, "greater")
+
+
+def test_a_failed_shuffle_on_a_correlation_offers_no_benchmark():
+    c = concl(
+        body(quantity="signal_link", estimate=0.02, se=0.01, corrected_p=0.01, null="fail"),
+        net_mean_annual=None,
+    )
+    assert c["case"] == "shuffle"
+    assert all(a["field"] not in ("comparisons", "exposure") for a in c["next"])
+
+
+def test_two_sided_with_a_threshold_proposes_no_years():
+    c = concl(body(direction="two_sided", threshold=0.05 / DAY, estimate=0.06 / DAY, se=0.03 / DAY,
+                   corrected_p=0.4), useful_gain=0.06)  # fmt: skip
+    assert c["numbers"]["years_needed"] is None and not c["numbers"]["years_needed_over_cap"]
+    assert "To catch" not in c["text"]
+
+
+def test_cannot_answer_actions_that_change_the_sheet_are_new_tries():
+    c = concl(body(degraded=("bankrupt", "too_few_observations")))
+    by = {a["field"]: a for a in c["next"]}
+    assert by["portfolio.gross"]["new_try"] and "this counts as a new try" in by["portfolio.gross"]["why"]
+    assert by["period.start"]["new_try"]
+    pending = concl(body(corrected_p=0.01, null="not_run"))
+    assert all(not a["new_try"] for a in pending["next"])  # more draws do not make a new variant
+
+
+def test_pending_sentence_reads_each_direction():
+    c = concl(body(direction="two_sided", estimate=-0.05 / DAY, corrected_p=0.01, null="not_run"))
+    assert "further than" in c["text"] and "cleared the bar of" not in c["text"]
+
+
+def test_less_on_the_wrong_side_names_the_useful_gain():
+    c = concl(body(direction="less", estimate=0.02 / DAY, se=0.04 / DAY, corrected_p=0.9), useful_gain=0.05)
+    if c["numbers"]["years_needed"] is not None or c["numbers"]["years_needed_over_cap"]:
+        assert "the useful gain" in c["text"]
+
+
+def test_a_slope_is_not_called_a_rank_correlation_anywhere():
+    b = body(quantity="signal_link", estimate=0.0002, se=0.001, corrected_p=0.4)
+    b["mde"]["signal_link"]["units"] = "slope per unit of score"
+    assert "rank correlation" not in concl(b, net_mean_annual=None)["text"]
+
+
+def test_bar_needed_prints_two_decimals():
+    assert cm.fill("{{ bar_needed | num }}", {"bar_needed": 1.7512}) == "1.75"

@@ -68,9 +68,11 @@ __all__ = [
     "build_sheet_catalog",
     "canonical_sheet",
     "collect_sheet",
+    "effective_useful_gain",
     "load_sheet",
     "load_sheet_raw",
     "parse_sheet",
+    "raised_useful_gain",
     "sheet_hash",
     "sheet_hash_status",
     "variant_fields",
@@ -789,6 +791,39 @@ class SearchSpec(_Strict):
     )  # fmt: skip
 
 
+USEFUL_GAIN_DEFAULT = 0.01
+"""``evaluation.useful_gain``'s default: one percent a year above the reference [OURS]. A sheet at this value is
+never refused for a threshold above it (``[useful_gain_below_threshold]`` reads a value moved from it)."""
+
+
+def effective_useful_gain(sheet: StrategySheet) -> float:
+    """The useful gain a conclusion uses: ``evaluation.useful_gain``, raised to the hypothesis threshold a year
+    when the threshold lies on the hypothesis' side of zero (``greater`` above it, ``less`` below it, either for
+    ``two_sided``), so no useful gain is never claimed inside the threshold [OURS]; the sheet's value for
+    ``signal_link``, without a hypothesis, and for a threshold on the other side (a non-inferiority margin)."""
+
+    h = sheet.hypothesis
+    return raised_useful_gain(
+        float(sheet.evaluation.useful_gain),
+        None if h is None else h.model_dump(mode="json"),
+    )
+
+
+def raised_useful_gain(useful_gain: float, hypothesis: Mapping[str, Any] | None) -> float:
+    """``effective_useful_gain`` on a useful gain and a hypothesis as stored (``quantity``, ``direction``,
+    ``threshold``): a result read later applies the same rule to its stored hypothesis."""
+    from quant_lab.backtest.metrics import PERIODS_PER_YEAR
+
+    ug = float(useful_gain)
+    h = hypothesis or {}
+    if not h or h.get("quantity") == "signal_link":
+        return ug
+    t = float(h.get("threshold") or 0.0)
+    d = h.get("direction") or "greater"
+    side = abs(t) if d == "two_sided" else t if d == "greater" else -t
+    return max(ug, side * PERIODS_PER_YEAR) if side > 0.0 else ug
+
+
 class EvaluationSpec(_Strict):
     """What a run reports beside its metrics. ``predictive_se`` is the SE(beta) part of the one-entity
     Amihud-Hurvich slope (``ols``, the paper's; or ``ewc``); ``benchmark`` is for runs without a hypothesis
@@ -830,6 +865,11 @@ class EvaluationSpec(_Strict):
     search: SearchSpec = Field(
         default_factory=SearchSpec, description="The common dates the search ledger's correlations need."
     )
+    useful_gain: Number = Field(
+        default=USEFUL_GAIN_DEFAULT, ge=0.0, description="The smallest gain worth having, a return a year above "
+        "the reference (0.01: one percent a year); a gain shown to lie below it is no useful gain. Not used by "
+        "signal_link.",
+    )  # fmt: skip
 
 
 SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
@@ -1094,6 +1134,10 @@ def _benchmark_checks(s: StrategySheet) -> list[SheetProblem]:
     return out
 
 
+_RETURN_QUANTITIES = ("excess_return", "alpha", "active_return")
+"""The hypothesis quantities that are returns: the useful gain applies to them, not to signal_link."""
+
+
 def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
     out = []
     n = s.evaluation.nulls
@@ -1122,6 +1166,25 @@ def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
                 "against: equal_weight",
             )
         )
+    h = s.hypothesis
+    # [OURS] refused only away from its default: a sheet at the default keeps loading whatever its threshold,
+    # written out in full or not (a run directory's sheet.yaml writes every default; the significance test
+    # already asks for more than the threshold)
+    if h is not None and h.quantity in _RETURN_QUANTITIES and float(ev.useful_gain) != USEFUL_GAIN_DEFAULT:
+        from quant_lab.backtest.metrics import PERIODS_PER_YEAR
+
+        floor = abs(float(h.threshold)) * PERIODS_PER_YEAR
+        if float(ev.useful_gain) < floor:
+            out.append(
+                _problem(
+                    "evaluation.useful_gain",
+                    "useful_gain_below_threshold",
+                    f"useful_gain {ev.useful_gain:g} a year is below the hypothesis threshold, {abs(h.threshold):g} "
+                    f"a session or {floor:g} a year ({PERIODS_PER_YEAR} sessions): a gain the test cannot tell from "
+                    "the threshold would count as useful",
+                    f"raise evaluation.useful_gain to at least {floor:g}, or lower hypothesis.threshold",
+                )
+            )
     seen = []
     for i, b in enumerate(s.evaluation.baselines):
         if b in seen:
@@ -1409,36 +1472,62 @@ _CHANGED_SINCE_REVISION_1 = {("schedule", "time"): ("close", "16:00"),
                              ("execution", "availability", "cutoff_local"): ("close", "16:00")}  # fmt: skip
 
 
-def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
-    """The hash quant-lab wrote for this sheet before variant revision 2 (its params as written, without the
-    fields added since, ``time`` and ``cutoff_local`` left out read at their former default "16:00"), or None
-    when the sheet writes a field of this version (even at its default) or a value that version did not have
-    (``close``). A check of a run
-    directory written then recognises its sheet by it (``journal.check_journal``)."""
-    d = _canonical(sheet, params=False)
+_ADDED_SINCE_REVISION_2 = {("evaluation", "useful_gain"): USEFUL_GAIN_DEFAULT}
+"""The fields added to the hashed sheet since sheet-hash revision 2 (quant-lab 8063f1a), at their defaults."""
 
-    def written(obj, path: tuple) -> bool:  # the field is in the sheet as written (not filled by its default)
-        for k in path[:-1]:
-            obj = getattr(obj, k, None)
-            if obj is None:
-                return False
-        return path[-1] in getattr(obj, "model_fields_set", set())
+EARLIER_SHEET_REVISIONS = (1, 2)
+"""The earlier sheet-hash revisions ``earlier_sheet_hash`` recognises: 1, the hash of variant revision 1
+(quant-lab 7beb545); 2, the hash of variant revision 2 before ``evaluation.useful_gain`` (quant-lab 8063f1a)."""
 
-    def pop(path: tuple, default) -> bool:
-        node = d
-        for k in path[:-1]:
-            node = node.get(k) if isinstance(node, dict) else None
-            if node is None:
-                return True
-        if not isinstance(node, dict) or path[-1] not in node:
-            return True
-        if node[path[-1]] != default:
+
+def _written(obj, path: tuple) -> bool:
+    """The field is in the sheet as written (not filled by its default)."""
+    for k in path[:-1]:
+        obj = getattr(obj, k, None)
+        if obj is None:
             return False
-        del node[path[-1]]
-        return True
+    return path[-1] in getattr(obj, "model_fields_set", set())
 
+
+def _pop_default(d: dict, path: tuple, default) -> bool:
+    """Remove ``path`` from the canonical mapping ``d`` when it holds ``default``; False when it holds another
+    value (a sheet that earlier version could not have written)."""
+    node = d
+    for k in path[:-1]:
+        node = node.get(k) if isinstance(node, dict) else None
+        if node is None:
+            return True
+    if not isinstance(node, dict) or path[-1] not in node:
+        return True
+    if node[path[-1]] != default:
+        return False
+    del node[path[-1]]
+    return True
+
+
+def earlier_sheet_hash(sheet: StrategySheet, revision: int = 1) -> str | None:
+    """The hash an earlier version of quant-lab wrote for this sheet (``EARLIER_SHEET_REVISIONS``), or None when
+    the sheet writes a field added since (even at its default) or a value that version did not have. A check of
+    a run directory written then recognises its sheet by it (``journal.check_journal``).
+
+    ``revision=2`` (quant-lab 8063f1a): the canonical sheet without ``evaluation.useful_gain``.
+    ``revision=1`` (variant revision 1, quant-lab 7beb545): besides, its params as written, without the fields
+    added in revision 2, ``time`` and ``cutoff_local`` left out read at their former default "16:00".
+    Another revision is ``[bad_option]``."""
+    if revision not in EARLIER_SHEET_REVISIONS:
+        raise QuantLabError(
+            "bad_option", f"revision must be one of {list(EARLIER_SHEET_REVISIONS)}, got {revision!r}"
+        )
+    d = _canonical(sheet, params=revision != 1)
+    for path, default in _ADDED_SINCE_REVISION_2.items():
+        if _written(sheet, path) or not _pop_default(d, path, default):
+            return None
+    if revision == 2:
+        return _sha(d)
     for path, default in _ADDED_SINCE_REVISION_1.items():
-        if written(sheet, path) or not pop(path, default):  # written at all: a field of this version
+        if _written(sheet, path) or not _pop_default(
+            d, path, default
+        ):  # written at all: a field of this version
             return None
     for name, cls in d.get("instruments", {}).items():
         spec = sheet.instruments[name]
@@ -1452,7 +1541,7 @@ def earlier_sheet_hash(sheet: StrategySheet) -> str | None:
         for k in path[:-1]:
             node = node[k]
         if node[path[-1]] == now:
-            if written(sheet, path):  # ``close`` written: a value that version did not have
+            if _written(sheet, path):  # ``close`` written: a value that version did not have
                 return None
             node[path[-1]] = then  # left out: that version's default
     return _sha(d)
@@ -1518,12 +1607,13 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "evaluation.ruin_level",
     "evaluation.metrics",
     "evaluation.search.ledger_family_ratio",
+    "evaluation.useful_gain",
 )
 """The fields that leave the variant hash (each with its subtree): the question's wording, the family (the counts
 are scoped by family when the ledger is read, so declaring the default family, or moving a sheet between
 families, is not another trial), and what changes a result's precision (draws, offsets, cuts) or what is shown
 beside it (baselines, the equal-weight baseline's exposure, the target-realised gap disclosure, the ruin flag,
-metrics, the ledger ratio of the whole-ledger disclosure), not the test, its
+metrics, the ledger ratio of the whole-ledger disclosure, the useful gain the conclusion reads), not the test, its
 correction or the degraded status. Every other field
 stays: ``hypothesis``, ``nulls.kind``, the benchmark, ``predictive_se``, ``on_bankrupt``, ``net_leg``,
 ``search``, ``lookahead_check``, ``equal_weight.cash_below`` (the net leg's matched book can be cash),

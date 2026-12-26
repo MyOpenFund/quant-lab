@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from quant_lab.backtest.accounting import PortfolioState
 from quant_lab.backtest.cache import MeasureCache, MeasureKey
+from quant_lab.backtest.conclusion import CONCLUSION_STATUSES, YEARS_NEEDED_CAP, conclude, conclusion_of
 from quant_lab.backtest.dryrun import (
     DEFAULT_CRITERIA,
     DRYRUN_SCHEMA,
@@ -160,9 +161,18 @@ from quant_lab.backtest.sheet import (
     variant_fields,
     variant_hash,
 )
-from quant_lab.backtest.validate import Option, Question, Validation, validate_sheet
+from quant_lab.backtest.validate import (
+    CAN_CONCLUDE_WARN_SHARPE,
+    CanConclude,
+    Option,
+    Question,
+    Validation,
+    validate_sheet,
+)
 
 __all__ = [
+    "CAN_CONCLUDE_WARN_SHARPE",
+    "CONCLUSION_STATUSES",
     "DEFAULT_CRITERIA",
     "DRYRUN_SCHEMA",
     "EW_EXPOSURE_MAX",
@@ -194,11 +204,13 @@ __all__ = [
     "TIME_SHIFT_MIN_INDEPENDENT",
     "VARIANT_HASH_EXCLUDED",
     "VARIANT_REVISION",
+    "YEARS_NEEDED_CAP",
     "BacktestDryRun",
     "BacktestResult",
     "Bankruptcy",
     "BaselineResult",
     "BenchmarkSessions",
+    "CanConclude",
     "CheckItem",
     "DecisionContext",
     "EqualWeightSpec",
@@ -260,6 +272,8 @@ __all__ = [
     "check_ledger",
     "check_model",
     "combined_null_p",
+    "conclude",
+    "conclusion_of",
     "dry_run_sheet",
     "dry_run_verdict",
     "effective_family",
