@@ -38,6 +38,7 @@ The names are sorted into 5 buckets by score; long the top bucket, short the bot
 Short legs are held as the rule says (default).
 Inside a leg, names get equal weights (default).
 Volatility lookback 63 sessions (default) (read by inverse_vol weighting only).
+A name with fewer than 20 returns in them gets no position (default) (read by inverse_vol weighting only).
 Gross exposure 1 (default) and net 0 (none declared: 0 with a short leg): the long leg gets 0.5 of equity and the short leg 0.5; an empty leg leaves its share in cash.
 No cap per name.
 
@@ -49,6 +50,7 @@ A fill at a print corrected later is re-priced at the corrected print, at consta
 Cash and costs
 Trades in class stock cost 5 bp of the traded value.
 Cash earns the annualised rate of series rate of source mkt, entity cash, quoted in percent, accrued actual/365 over calendar days at the rate known then.
+A value dated more than 220 days before a close is not used (default): cash earns nothing then, and the run discloses cash_rate_missing.
 The period's mean cash rate is not read here: explain was given no data (validate states it).
 Negative cash pays that rate plus 50 bp a year (default); short positions pay 25 bp a year on their value.
 The result reports the break-even cost (the one-way cost per traded value that takes the mean gross excess return to 0) and, with declared costs, the net excess return at 2 and 5 times the declared trading costs (first order: the sizing does not follow the scaled costs; borrow and financing are not scaled).

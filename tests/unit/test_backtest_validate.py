@@ -1080,10 +1080,12 @@ def rate_world(*rates, as_of_rows=()) -> World:
     return w
 
 
-def rate_sheet(w: World, units: str | None = None, **over) -> dict:
+def rate_sheet(w: World, units: str | None = None, max_age_days: int | None = None, **over) -> dict:
     rate = {"source": "mkt", "series_id": "rate", "entity": "cash"}
     if units is not None:
         rate["units"] = units
+    if max_age_days is not None:
+        rate["max_age_days"] = max_age_days
     return world_sheet(w, cash={"rate": rate}, **over)
 
 
@@ -1169,7 +1171,7 @@ def test_mean_cash_rate_reads_the_rate_known_at_each_close():
     # 3 % dated 1 July but published 1 October: the run earns 1 % until the 1 October close
     w = rate_world((date(2024, 1, 2), 1.0))
     w.rate(date(2024, 7, 1), 3.0, known=close_at(date(2024, 10, 1)))
-    d = rate_sheet(w)
+    d = rate_sheet(w, max_age_days=400)  # one value held for nine months or more
     got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
     assert f"{(272 * 1.0 + 92 * 3.0) / 364:.2f} % a year" in got
     assert f"{engine_mean_pct(d, w):.2f} % a year" in got
@@ -1179,7 +1181,7 @@ def test_mean_cash_rate_without_an_entity_follows_the_run():
     # no cash.rate.entity: the run reads the first entity visible at each close ("aaa" from 2 September)
     w = rate_world((date(2024, 1, 2), 2.0))
     w._add("rate", "aaa", date(2024, 9, 2), 40.0)
-    d = rate_sheet(w)
+    d = rate_sheet(w, max_age_days=400)  # one value held for nine months or more
     del d["cash"]["rate"]["entity"]
     v = validate_sheet(d, catalog=w.catalog())
     assert f"{engine_mean_pct(d, w):.2f} % a year" in v.checked["cash_rate"]
@@ -1188,7 +1190,7 @@ def test_mean_cash_rate_without_an_entity_follows_the_run():
 
 def test_mean_cash_rate_starts_at_the_last_value_before_the_period():
     w = rate_world((date(2023, 6, 1), 4.0), (date(2024, 7, 1), 2.0))  # 4 % holds into the period
-    got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
+    got = validate_sheet(rate_sheet(w, max_age_days=400), catalog=w.catalog()).checked["cash_rate"]
     assert f"{(178 * 4.0 + 186 * 2.0) / 364:.2f} % a year" in got
 
 
@@ -1199,6 +1201,20 @@ def test_mean_cash_rate_says_the_days_without_a_rate():
     w = rate_world((date(2025, 3, 3), 2.0))  # after the period only
     got = validate_sheet(rate_sheet(w), catalog=w.catalog()).checked["cash_rate"]
     assert "no cash rate known over the period" in got
+
+
+def test_mean_cash_rate_says_when_the_series_stopped():
+    w = rate_world((date(2024, 1, 2), 2.0))
+    d = rate_sheet(w)
+    d["cash"]["rate"]["max_age_days"] = 30
+    got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
+    assert "2.00 % a year" in got and "30 day(s)" in got and "334 day(s)" in got
+    assert "2024-01-02" in got and "max_age_days (30)" in got
+    d["cash"]["rate"]["max_age_days"] = 1  # the only value is already too old at the first close that accrues
+    w = rate_world((date(2023, 6, 1), 2.0))
+    d = {**rate_sheet(w), "cash": d["cash"]}
+    got = validate_sheet(d, catalog=w.catalog()).checked["cash_rate"]
+    assert "no cash rate known over the period" in got and "2023-06-01" in got
 
 
 def test_mean_cash_rate_on_a_nan_rate():

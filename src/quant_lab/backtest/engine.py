@@ -64,6 +64,7 @@ from quant_lab.backtest.models import (
     model_code_version,
     validate_prediction,
 )
+from quant_lab.backtest.models.base import refuse_labels
 from quant_lab.backtest.portfolio import Target, build_constructor
 from quant_lab.backtest.ruin import Bankruptcy, Ruin, bankruptcy_of, floor_equity, ruin_of
 from quant_lab.backtest.schedule import availability_rule, decision_schedule
@@ -150,11 +151,13 @@ def one_blas_thread():
 @dataclass(frozen=True)
 class CloseInstant:
     """A session close inside a booking interval (accrual, stale check and curve sample happen there), with
-    the cash rate known then (read once, so a prepared rerun reuses it)."""
+    the cash rate known then (read once, so a prepared rerun reuses it). ``rate_stopped``: the date of the last
+    value when ``rate`` is ``None`` because that value is older than ``cash.rate.max_age_days``."""
 
     session: date
     at: datetime
     rate: float | None = None
+    rate_stopped: date | None = None
 
 
 @dataclass(frozen=True)
@@ -359,20 +362,27 @@ def _unexplained(flagged, book, catalog, root_at) -> list[tuple[str, date, date,
     return out
 
 
-def _rate_reader(sheet, root):
+def _rate_reader(sheet, root) -> Callable[[datetime, date], tuple[float | None, date | None]]:
+    """``read(at, session)``: the cash rate known then and ``None``; ``(None, its date)`` when the last value is
+    dated more than ``cash.rate.max_age_days`` before the session; ``(None, None)`` when none is known."""
     spec = sheet.cash.rate
     if spec is None:
-        return lambda at, session: None
+        return lambda at, session: (None, None)
 
-    def read(at: datetime, session: date) -> float | None:
+    def read(at: datetime, session: date) -> tuple[float | None, date | None]:
         p = root.at(at).panel(spec.source, spec.series_id, end=session)
         if p.empty:
-            return None
+            return None, None
         col = spec.entity if spec.entity is not None else p.columns[0]
         if col not in p.columns:
-            return None
+            return None, None
         s = p[col].dropna()
-        return float(s.iloc[-1]) if len(s) else None
+        if not len(s):
+            return None, None
+        dated = s.index[-1]
+        if (session - dated).days > spec.max_age_days:
+            return None, dated
+        return float(s.iloc[-1]), None
 
     return read
 
@@ -385,7 +395,7 @@ def _stream(
     hi: datetime,
     start: date,
     end: date,
-    rate: Callable[[datetime, date], float | None],
+    rate: Callable[[datetime, date], tuple[float | None, date | None]],
 ) -> tuple:
     """The data events known in ``(lo, hi]`` and the session closes in it (from ``start``), in instant order.
     Consecutive marks known at one instant form a ``MarkBatch`` (a new batch starts when an entity repeats)."""
@@ -399,7 +409,7 @@ def _stream(
     for s in first:
         c = cal.close_utc(s)
         if (lo is None or c > lo) and c <= hi:
-            closes.append(CloseInstant(s, c, rate(c, s)))
+            closes.append(CloseInstant(s, c, *rate(c, s)))
     items: list[tuple[datetime, int, Any]] = [(c.at, 0, c) for c in closes]
     items += [(c.at, 2, CloseEnd(c.session, c.at)) for c in closes]
     items += [(ev.known_at, 1, ev) for ev in events]
@@ -552,6 +562,18 @@ def _recorded_run(
     return res
 
 
+def _rate_stops_text(sheet, stops: Mapping[date, list]) -> str:
+    """When the cash rate's series stopped (its last value too old at a close), for ``cash_rate_missing``."""
+    if not stops:
+        return ""
+    each = [
+        f"last value dated {d}, not used from {first} ({n} day(s))" for d, (first, n) in sorted(stops.items())
+    ]
+    more = f"; and {len(each) - NEVER_PRICED_SHOWN} more" if len(each) > NEVER_PRICED_SHOWN else ""
+    return (f"; the series stopped for longer than cash.rate.max_age_days ({sheet.cash.rate.max_age_days}): "
+            + "; ".join(each[:NEVER_PRICED_SHOWN]) + more)  # fmt: skip
+
+
 def _cost_and_rate_disclosures(sheet, catalog, intervals, book) -> list[Disclosure]:
     """``traded_without_cost`` (the classes that traded with no ``cost_bp`` declared, beside ``no_costs`` when some
     class declares one; its count the trades) and the cash rate's ``decimal_rate_above_one`` and ``cash_rate_high``
@@ -670,12 +692,15 @@ def _run(
     )
     policy = DelistingPolicy.from_sheet(sheet)
     mdl = build_model(sheet.signal.model.name, sheet.signal.model.version, sheet.signal.model.params)
+    refuse_labels(mdl.info)  # before the search ledger's start entry
     constructor = build_constructor(sheet.portfolio)
     inputs = _run_inputs(opts, fingerprint)
     cache = inputs.cache
     cache_start = cache.stats if cache is not None else None
     rate = _rate_reader(sheet, root)
     counters: Counter = Counter()
+    rate_stops: dict[date, list] = {}  # by the last value's date: [the first close without a rate, its days]
+    short_names: set[str] = set()  # names left out by portfolio.vol_min_returns
     member_slots = 0  # member-decisions, the denominator of never_priced
     unpriced: set[str] = set()  # members seen without any price known yet
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
@@ -761,6 +786,8 @@ def _run(
                 r = it.rate
                 accrual_cash.append(ledger.cash)
                 ledger.accrue(it.session, it.at, days, r)
+                if it.rate_stopped is not None and days > 0:
+                    rate_stops.setdefault(it.rate_stopped, [it.session, 0])[1] += days
                 last_accrued[0] = it.session
                 per_year = 0.0 if r is None else (r / 100.0 if ledger.terms.units == "percent" else r)
                 cash_returns.append(per_year * days / 365.0)
@@ -944,6 +971,9 @@ def _run(
                 replayed = True
             pred = validate_prediction(pred, universe)
             target = constructor.construct(ctx, pred)
+            if target.short_history:
+                counters["vol_short_history"] += len(target.short_history)
+                short_names.update(target.short_history)
         res.predictions[d.index] = pred
         fs = avail.first_tradable_session(d.at)
         orders: list[Order] = []
@@ -1105,7 +1135,17 @@ def _run(
                                "negative cash paid the financing spread only", days))  # fmt: skip
     elif counters.get("cash_rate_missing_days"):
         disc.append(Disclosure("cash_rate_missing", f"{counters['cash_rate_missing_days']} day(s) without a known "
-                               "cash rate earned nothing", counters["cash_rate_missing_days"]))  # fmt: skip
+                               "cash rate earned nothing" + _rate_stops_text(sheet, rate_stops),
+                               counters["cash_rate_missing_days"]))  # fmt: skip
+    if counters.get("vol_short_history"):
+        pf = sheet.portfolio
+        shown = ", ".join(sorted(short_names)[:NEVER_PRICED_SHOWN]) + (
+            ", ..." if len(short_names) > NEVER_PRICED_SHOWN else ""
+        )
+        disc.append(Disclosure("vol_short_history", f"{counters['vol_short_history']} name-decision(s) the rule "
+                               f"chose had fewer than {pf.min_vol_returns} returns in the last {pf.vol_lookback} "
+                               "sessions (portfolio.vol_min_returns) and got no inverse_vol position; "
+                               f"{len(short_names)} name(s) ({shown})", counters["vol_short_history"]))  # fmt: skip
     if counters.get("skipped_equity_depleted"):
         disc.append(Disclosure("equity_depleted", f"{counters['skipped_equity_depleted']} decision(s) skipped with "
                                "equity at or below zero: the book was sent to cash", counters["skipped_equity_depleted"]))  # fmt: skip

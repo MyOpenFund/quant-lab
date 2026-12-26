@@ -274,6 +274,15 @@ class ReturnClass(_ClassCommon):
 InstrumentClass = Annotated[PriceClass | IndexClass | ReturnClass, Field(discriminator="kind")]
 
 
+RATE_MAX_AGE_DAYS = 220
+"""The default of ``cash.rate.max_age_days`` [OURS]: a quarterly value dated the first day of its quarter is
+replaced when the next quarter's is published, two quarters later (184 days at most) plus about five weeks."""
+
+VOL_MIN_RETURNS = 20
+"""The default fewest returns behind an ``inverse_vol`` weight [OURS]: a volatility on 20 returns has a standard
+error of about 16 % (``1 / sqrt(2 (n - 1))``), on 2 returns about 70 %."""
+
+
 class RateSpec(_Strict):
     """The annualised cash rate series."""
 
@@ -284,6 +293,12 @@ class RateSpec(_Strict):
     units: Literal["percent", "decimal"] = Field(
         default="percent",
         description="How the annualised rate is quoted: percent (5 = 5 %) or decimal (0.05).",
+    )
+    max_age_days: int = Field(
+        default=RATE_MAX_AGE_DAYS,
+        ge=1,
+        description="A rate dated more than this many calendar days before a close is not used there: cash earns "
+        "nothing (disclosed). The default lets a quarterly series through.",
     )
 
 
@@ -497,6 +512,13 @@ class PortfolioSpec(_Strict):
     vol_lookback: int = Field(
         default=63, ge=2, description="Sessions of returns behind inverse_vol weighting."
     )
+    vol_min_returns: int | None = Field(
+        default=None,
+        ge=2,
+        description="The fewest returns inside vol_lookback that give a name an inverse_vol weight; a name with "
+        "fewer gets no position (disclosed). Default: 20, or half of vol_lookback when that is less.",
+        examples=[20],
+    )
     max_weight: float | None = Field(
         default=None,
         gt=0.0,
@@ -518,6 +540,14 @@ class PortfolioSpec(_Strict):
     @property
     def rule(self) -> str:
         return next(r for r in RULES if getattr(self, r) is not None)
+
+    @property
+    def min_vol_returns(self) -> int:
+        """``vol_min_returns``, or its default: ``VOL_MIN_RETURNS``, or half of ``vol_lookback`` (rounded up, at
+        least 2) when that is less."""
+        if self.vol_min_returns is not None:
+            return self.vol_min_returns
+        return max(2, min(VOL_MIN_RETURNS, (self.vol_lookback + 1) // 2))
 
 
 class AvailabilityBlock(_Strict):
@@ -1268,6 +1298,16 @@ def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
                 "remove net, or add a short leg to the rule",
             )
         )
+    if pf.vol_min_returns is not None and pf.vol_min_returns > pf.vol_lookback:
+        out.append(
+            _problem(
+                "portfolio.vol_min_returns",
+                "vol_min_returns_above_lookback",
+                f"vol_min_returns ({pf.vol_min_returns}) is above vol_lookback ({pf.vol_lookback}): no name could "
+                "get a position",
+                f"set vol_min_returns to {pf.vol_lookback} or less, or raise vol_lookback",
+            )
+        )
     try:
         json.dumps(s.signal.model.params, allow_nan=False)
     except ValueError:
@@ -1475,9 +1515,16 @@ _CHANGED_SINCE_REVISION_1 = {("schedule", "time"): ("close", "16:00"),
 _ADDED_SINCE_REVISION_2 = {("evaluation", "useful_gain"): USEFUL_GAIN_DEFAULT}
 """The fields added to the hashed sheet since sheet-hash revision 2 (quant-lab 8063f1a), at their defaults."""
 
-EARLIER_SHEET_REVISIONS = (1, 2)
+_ADDED_SINCE_REVISION_3 = {
+    ("cash", "rate", "max_age_days"): RATE_MAX_AGE_DAYS,
+    ("portfolio", "vol_min_returns"): None,
+}
+"""The fields added to the hashed sheet since sheet-hash revision 3 (quant-lab 0b08185), at their defaults."""
+
+EARLIER_SHEET_REVISIONS = (1, 2, 3)
 """The earlier sheet-hash revisions ``earlier_sheet_hash`` recognises: 1, the hash of variant revision 1
-(quant-lab 7beb545); 2, the hash of variant revision 2 before ``evaluation.useful_gain`` (quant-lab 8063f1a)."""
+(quant-lab 7beb545); 2, the hash of variant revision 2 before ``evaluation.useful_gain`` (quant-lab 8063f1a); 3,
+the hash before ``cash.rate.max_age_days`` and ``portfolio.vol_min_returns`` (quant-lab 0b08185)."""
 
 
 def _written(obj, path: tuple) -> bool:
@@ -1510,7 +1557,9 @@ def earlier_sheet_hash(sheet: StrategySheet, revision: int = 1) -> str | None:
     the sheet writes a field added since (even at its default) or a value that version did not have. A check of
     a run directory written then recognises its sheet by it (``journal.check_journal``).
 
-    ``revision=2`` (quant-lab 8063f1a): the canonical sheet without ``evaluation.useful_gain``.
+    ``revision=3`` (quant-lab 0b08185): the canonical sheet without ``cash.rate.max_age_days`` and
+    ``portfolio.vol_min_returns``. ``revision=2`` (quant-lab 8063f1a): besides, without
+    ``evaluation.useful_gain``.
     ``revision=1`` (variant revision 1, quant-lab 7beb545): besides, its params as written, without the fields
     added in revision 2, ``time`` and ``cutoff_local`` left out read at their former default "16:00".
     Another revision is ``[bad_option]``."""
@@ -1519,10 +1568,11 @@ def earlier_sheet_hash(sheet: StrategySheet, revision: int = 1) -> str | None:
             "bad_option", f"revision must be one of {list(EARLIER_SHEET_REVISIONS)}, got {revision!r}"
         )
     d = _canonical(sheet, params=revision != 1)
-    for path, default in _ADDED_SINCE_REVISION_2.items():
+    added = _ADDED_SINCE_REVISION_3 | (_ADDED_SINCE_REVISION_2 if revision < 3 else {})
+    for path, default in added.items():
         if _written(sheet, path) or not _pop_default(d, path, default):
             return None
-    if revision == 2:
+    if revision >= 2:
         return _sha(d)
     for path, default in _ADDED_SINCE_REVISION_1.items():
         if _written(sheet, path) or not _pop_default(

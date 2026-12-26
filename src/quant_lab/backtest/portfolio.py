@@ -6,7 +6,8 @@ the ranks themselves when long only), ``top_k`` / ``short_k`` (largest and small
 boundary enter together or not at all), ``threshold`` (long above ``long_above``, short below
 ``short_below``) and ``score`` (raw scores split by sign, weights proportional to them). Inside a leg,
 ``weighting`` is ``equal``, ``score`` (proportional to the absolute score) or ``inverse_vol`` (1 / sigma of the
-returns over ``vol_lookback`` sessions; a NaN sigma means no position).
+returns over ``vol_lookback`` sessions; a NaN sigma, or fewer than ``min_vol_returns`` returns, means no
+position, and the target names the short histories in ``short_history``).
 
 The long leg gets ``(gross + net) / 2`` and the short leg ``(gross - net) / 2``; ``net`` defaults to ``gross``
 for a rule without a short leg and to 0 otherwise. An empty leg leaves its total in cash. ``max_weight`` caps
@@ -44,6 +45,8 @@ CAP_EPS = 1e-15
 class Target:
     weights: dict[str, float] = field(default_factory=dict)
     cash: float = 1.0
+    # names the rule chose that got no position for want of returns (inverse_vol); not part of the target's identity
+    short_history: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         total = sum(self.weights.values()) + self.cash
@@ -184,7 +187,9 @@ class RuleConstructor:
         short = {n: float(-v) for n, v in zip(names, scores, strict=True) if v < 0} if self.short else {}
         return long, short
 
-    def _weigh(self, leg: dict[str, float], score_of: dict[str, float], ctx) -> dict[str, float]:
+    def _weigh(
+        self, leg: dict[str, float], score_of: dict[str, float], ctx, short_history: list[str]
+    ) -> dict[str, float]:
         sp = self.spec
         if not leg:
             return {}
@@ -194,9 +199,12 @@ class RuleConstructor:
             return dict.fromkeys(leg, 1.0)
         if sp.weighting == "score":
             return {k: abs(score_of[k]) for k in leg}
-        rets = ctx.market.returns(list(leg), sp.vol_lookback)
+        rets, counts = ctx.market.counted_returns(list(leg), sp.vol_lookback)
         out = {}
         for k in leg:
+            if counts.get(k, 0) < sp.min_vol_returns:
+                short_history.append(k)
+                continue
             sd = float(rets[k].std(ddof=1)) if k in rets.columns else math.nan
             if math.isfinite(sd) and sd > 0:
                 out[k] = 1.0 / sd
@@ -213,14 +221,15 @@ class RuleConstructor:
         score_of = dict(items)
         long, short = self._legs(names, scores)
         sp = self.spec
-        lw = _cap(self._weigh(long, score_of, ctx), (sp.gross + self.net) / 2.0, sp.max_weight)
-        sw = _cap(self._weigh(short, score_of, ctx), (sp.gross - self.net) / 2.0, sp.max_weight)
+        few: list[str] = []
+        lw = _cap(self._weigh(long, score_of, ctx, few), (sp.gross + self.net) / 2.0, sp.max_weight)
+        sw = _cap(self._weigh(short, score_of, ctx, few), (sp.gross - self.net) / 2.0, sp.max_weight)
         weights = {k: v for k, v in lw.items() if v}
         for k, v in sw.items():
             if v:
                 weights[k] = weights.get(k, 0.0) - v
         weights = {k: v for k, v in weights.items() if v}
-        return Target(weights, 1.0 - sum(weights.values()))
+        return Target(weights, 1.0 - sum(weights.values()), tuple(sorted(few)))
 
 
 def build_constructor(spec) -> Constructor:

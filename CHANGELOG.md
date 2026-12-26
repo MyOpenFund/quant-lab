@@ -539,6 +539,11 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   (`quant_lab/guides/for_llm_clients.md`): what to ask before a run (`validate`'s questions and `can_conclude`),
   what to show after it (the two sentences first, `why` on request), what to offer (`next` only), and three rules
   with their reason. "For MCP clients" in `docs/BACKTEST.md` points to it first and stays the field reference.
+- **Three silent errors.** A cash rate whose series stopped is no longer carried for ever: past
+  `cash.rate.max_age_days` (220) a day counts as one without a known rate, and `cash_rate_missing` says when the
+  series stopped. `inverse_vol` needs `portfolio.vol_min_returns` returns inside `vol_lookback` (20, or half of the
+  lookback when that is less): a name below gets no position, counted in `vol_short_history`. A model that declares
+  `needs_labels` is refused before the run (`[labels_unavailable]`) instead of being trained on an empty set.
 
 **Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
 written against the development tree:
@@ -587,7 +592,7 @@ written against the development tree:
   `mde.se_sharpe` and the DSR form's `value` and `level` move under `mde[q].dsr_form`. `mde_t` values change
   slightly (exact power: smaller on few degrees of freedom); a `mde_t` call with a power not above the level is
   refused. A result written before still loads (`correction: dsr` stays valid).
-- **`evaluation.useful_gain` moves every sheet hash once.** The sheet hash this version writes is revision 3
+- **`evaluation.useful_gain` moves every sheet hash once.** It made the sheet hash revision 3
   (revision 1: the hash of quant-lab `7beb545`; revision 2: the hash of quant-lab `8063f1a`, the canonical sheet
   without `useful_gain`); variant, inference, rename and seedless hashes do not move. A run directory written by
   `8063f1a` still checks, with and without data: `earlier_sheet_hash(sheet, revision=2)` recognises its sheet
@@ -598,6 +603,12 @@ written against the development tree:
   refused (`[bad_checkpoint]`). Older code refuses
   a sheet that writes `useful_gain` and a ledger whose start entries record it (entries forbid unknown fields): do
   not share a ledger between versions.
+- **`cash.rate.max_age_days` and `portfolio.vol_min_returns` move every sheet hash once more**: this version writes
+  revision 4 (revision 3: the hash of quant-lab `0b08185`, the canonical sheet without both). Variant hashes do
+  not move at the defaults, so a rerun is not another trial, but its result can: a run whose cash rate had
+  stopped, or whose `inverse_vol` book held names with fewer than 20 returns, differs from the one recorded.
+  Run directories and ledger starts of revision 3 are still recognised (`earlier_sheet_hash(sheet, revision=3)`);
+  null checkpoints written before are discarded on resume, as above.
 - **New result fields** `conclusion`, `plain.gain_text` and `plain.conclusion_text`: code before this version
   refuses a result that carries them (records forbid unknown fields); a result written before loads with them
   absent (`None`). `conclusion.gain.gains` is `yes`, `no`, `even` (a tie at the precision shown) or
