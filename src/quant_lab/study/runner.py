@@ -162,8 +162,6 @@ PACKAGES = (
     "scipy",
     "pandas",
     "pyarrow",
-    "statsmodels",
-    "scikit-learn",
     "pydantic",
     "threadpoolctl",
     "exchange_calendars",

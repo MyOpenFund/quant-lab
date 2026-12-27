@@ -22,6 +22,10 @@ The first version on PyPI. Three parts: from an idea to an answer, the backtest 
 
 ### From an idea to an answer
 
+- **Two packages fewer to install.** `statsmodels` and `scikit-learn` are no longer required: quant-lab does not import
+  them (the tests still check the inference against statsmodels). quant-lab now installs beside any version of either. New
+  results and reports no longer list their versions in `environment.packages`; results already written keep them. No figure
+  changes.
 - **Plainer first words after a run.** Each step of `conclusion.next` has `plain`, a sentence without a field name that says
   whether it counts as a new try; the short answer and the report use it, and the conclusion says "run the shuffle test with
   200 draws". `new_try` is now what the search ledger counts: another kind of shuffle test is a new try, and it said it was

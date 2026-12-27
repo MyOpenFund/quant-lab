@@ -59,6 +59,18 @@ def test_every_third_party_import_is_a_declared_dependency():
     assert names - declared == optional
 
 
+def test_every_declared_dependency_is_imported():
+    """A package nobody imports only costs users: its size, and its version range beside their other packages."""
+    modules = {v.replace("_", "-"): k for k, v in DISTRIBUTIONS.items() if v != "pydantic"}
+    source = "\n".join(p.read_text(encoding="utf-8") for p in sorted(SRC.rglob("*.py")))
+    unused = []
+    for name in map(_name, PROJECT["project"]["dependencies"]):
+        module = modules.get(name, name).replace("-", "_")
+        if not re.search(rf"^\s*(?:import|from) {module}\b", source, re.MULTILINE):
+            unused.append(name)
+    assert unused == []
+
+
 def test_the_wheel_takes_every_file_of_the_examples():
     """The build hook picks the files by suffix: a new kind of file must be added there."""
     source = (ROOT / "hatch_build.py").read_text(encoding="utf-8")
