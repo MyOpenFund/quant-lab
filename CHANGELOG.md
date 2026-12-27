@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-27)
+
+The first version on PyPI. It holds everything below, 0.1.0 included.
 
 - **Plainer first words after a run.** Each step of `conclusion.next` has `plain`, a sentence without a field name that says
   whether it counts as a new try; the short answer and the report use it, and the conclusion says "run the shuffle test with
@@ -47,9 +49,9 @@
 - `MarketReader.total_return_printed`: the total returns and which sessions hold a price.
 - `examples/rules`: six sheets, one per family of ideas.
 
-## 0.1.0 (2026-12-27)
+## 0.1.0 (never published)
 
-The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.
+The version of the development tree before 0.2.0. Two parts: the backtest engine, then the generic core it is built on.
 
 ### The backtest engine
 
