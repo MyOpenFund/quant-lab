@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -55,7 +56,9 @@ def test_the_short_answer_is_the_engine_s(world):
         for x in (*a["asked"], a["worst_fall"]):
             assert x["value"] == r["metrics"][x["metric"]]
         assert a["gain"] == r["plain"]["gain_text"] and a["conclusion"] == r["plain"]["conclusion_text"]
-        assert a["next"] == r["conclusion"]["next"]
+        assert [(x["action"], x["field"], x["why"]) for x in a["next"]] == [
+            (x["action"], x["field"], x["why"]) for x in r["conclusion"]["next"]
+        ]
         assert a["try_number"] == k + 1 == recaps[k].try_number
         assert a["never_traded"] is False and a["sentence"] is None
     assert [x["metric"] for x in short_answer(d / "one")["asked"]] == ["sortino", "hit_rate"]
@@ -341,3 +344,101 @@ def test_notes_about_other_data_are_left_out(world, tmp_path):
     body["files"]["prices.parquet"]["sha256"] = "0" * 64
     (other / "freeze.json").write_text(json.dumps(body), encoding="utf-8")
     assert "About the data" not in rb.render_backtest_report(other)
+
+
+def test_a_run_with_a_brief_ends_with_its_hashes_and_shows_its_questions(world):
+    d, _, _ = world
+    text = rb.render_backtest_report(d / "one")
+    sha = hashlib.sha256((d / "one" / "result.json").read_bytes()).hexdigest()
+    headings = [x for x in text.splitlines() if x.startswith("## ")]
+    assert headings[0] == "## What was tested" and headings[-1] == "## How to find this run again"
+    assert text.splitlines()[2].startswith("Status: ")
+    assert text.count(sha) == 1 and text.index(headings[-1]) < text.index(sha)
+    r = result(d / "one")
+    answer = text[text.index("## The answer") :]
+    order = [
+        answer.index(x)
+        for x in ("### Does it gain?", r["conclusion"]["gain"]["text"], "### Can we conclude?")
+    ]
+    assert order == sorted(order)
+
+
+# --- the next steps in plain words
+
+
+def test_the_answer_shows_the_two_questions(world):
+    a = short_answer(world[0] / "one")
+    text = answer_markdown(a)
+    order = [text.index(x) for x in ("**Does it gain?**", a["gain"], "**Can we conclude?**", a["conclusion"])]
+    assert order == sorted(order)
+    for step in a["next"]:
+        assert f"- {step['plain'][0].upper()}{step['plain'][1:]}." in text
+
+
+def test_the_shuffle_test_is_offered_in_plain_words(world, tmp_path, monkeypatch):
+    out = pending(world[0] / "one", tmp_path / "pending", monkeypatch)
+    before = result(out)["conclusion"]
+    (step,) = short_answer(out)["next"]
+    assert step["field"] == "evaluation.nulls.draws" and step["new_try"] is False
+    assert step["action"] == before["next"][0]["action"]  # the engine's own, kept
+    assert step["plain"].startswith(
+        "run the shuffle test: the same positions moved in time, to see whether luck does as well; it is not a new try"
+    )
+    assert "a longer period is one" in step["plain"]  # five months are too few for it
+    assert "evaluation." not in answer_markdown(short_answer(out)).split("What could come next:")[1]
+    assert result(out)["conclusion"] == before
+
+
+def pending(run_dir, out, monkeypatch):
+    """A run whose main test passed and whose shuffle test did not run."""
+    import types
+
+    from quant_lab import brief
+    from quant_lab.backtest.conclusion import REASONS
+
+    sentence, field, fix = REASONS["nulls_not_run"]
+    block = {"status": "cannot_answer", "reasons": [{"code": "nulls_not_run", "text": sentence, "field": field, "fix": fix}],
+             "next": [{"action": fix, "field": field, "new_try": False, "why": sentence}]}  # fmt: skip
+    monkeypatch.setattr(brief, "check_journal", lambda d: types.SimpleNamespace(ok=True, checks={}))
+    return edited(run_dir, out, conclusion=block)
+
+
+def test_every_step_the_engine_can_offer_has_plain_words():
+    from quant_lab.backtest.conclusion import NEXT, REASONS
+    from quant_lab.brief import plain_step
+
+    steps = [(None, a) for actions in NEXT.values() for a in actions]
+    steps += [
+        (code, {"action": fix, "field": field, "new_try": False, "why": text})
+        for code, (text, field, fix) in REASONS.items()
+    ]
+    for code, step in steps:
+        said = plain_step(step, code)
+        assert set(said) == {*step, "plain"}
+        assert (
+            said["plain"].count("it counts as a new try" if said["new_try"] else "it is not a new try") == 1
+        ), code
+        assert not re.search(r"evaluation|--|_|`|hypothesis|null|disclos|\bdraws?\b", said["plain"]), said[
+            "plain"
+        ]
+    unknown = plain_step({"action": "do this", "field": None, "new_try": True, "why": "x"}, "not_a_code")
+    assert unknown["plain"] == "do this; it counts as a new try"
+
+
+def test_what_counts_as_a_try_is_what_the_ledger_counts(four):
+    """The shuffle test switched on is the same version; another kind of shuffle is not."""
+    from quant_lab.backtest.conclusion import REASONS
+    from quant_lab.backtest.sheet import variant_hash
+    from quant_lab.brief import plain_step
+
+    _, frozen = four
+    draft = rule(long_when=C20) | {"period": SHORT}
+    base = variant_hash(complete(draft, frozen, idea_id="i"))
+    for nulls, code in (
+        ({"draws": 200}, "nulls_not_run"),
+        ({"kind": "relabel"}, "independent_shifts_below_min"),
+    ):
+        other = variant_hash(complete(draft | {"evaluation": {"nulls": nulls}}, frozen, idea_id="i"))
+        text, field, fix = REASONS[code]
+        step = plain_step({"action": fix, "field": field, "new_try": False, "why": text}, code)
+        assert step["new_try"] is (other != base), code

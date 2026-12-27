@@ -334,11 +334,13 @@ unknown.
 
 `short_answer(run_dir)` is the first thing to say of a completed run: a `warning` when the look-ahead test failed, the book
 went bankrupt, or the run cannot be judged or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
-engine's two sentences, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
+engine's two sentences, the try number and the steps of `conclusion.next`, each with `plain`, a sentence
+that says whether it counts as a new try (`new_try` there is what the ledger will count); and `never_traded` when no order was ever
 filled. A run whose journal fails its check gives no answer (`[journal_check_failed]`).
 
 The report of a run whose sheet has a `brief` opens with the same table, under "What was tested",
 and with the notes on its data, read from the `freeze.json` that `backtest run` copies into the run directory.
+Its ids and hashes come last, under "How to find this run again", and the two questions stand above the two answers.
 
 ## Clocks
 

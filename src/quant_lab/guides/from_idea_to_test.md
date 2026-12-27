@@ -256,4 +256,4 @@ would hide the earlier tries. Fresh data is their choice, and counts as a try.
 
 `backtest answer` gives everything to say. In this order: its `warning`, if there is one, before any figure; what they
 asked to see; the worst fall; `gain` and `conclusion` word for word; the try number. If the rule never traded, say that
-instead. Offer only what `next` offers.
+instead. Offer only the steps in `next`, in their `plain` words.

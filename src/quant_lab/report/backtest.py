@@ -20,6 +20,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -478,6 +479,16 @@ class _Sections:
         self.missing.setdefault(code, NOT_REPORTED)
         self.add(Heading(2, heading), Para(f"{heading}: {NOT_REPORTED}."))
 
+    @cached_property
+    def brief(self) -> tuple[str, list[list[str]], list[str]] | str | None:
+        """What the recap said of the run, a reason it cannot be restated, or None for a sheet without a ``brief``."""
+        from quant_lab.brief import report_section
+
+        try:
+            return report_section(self.rd.path)
+        except Exception as e:  # noqa: BLE001 - a sheet or a result it cannot read drops the section, not the report
+            return f"the sheet cannot be restated: {type(e).__name__}"
+
     # 1
     def header(self) -> None:
         r = self.r
@@ -485,6 +496,14 @@ class _Sections:
         q = _get(r, "sheet.question")
         if isinstance(q, str):
             self.add(Para(f"Question: {q}"))
+        if self.brief is None:
+            self.identity()
+
+    def identity(self) -> None:
+        """What names this run: after the title, or, for a person who came with an idea (a ``brief``), at the end."""
+        r = self.r
+        if self.brief is not None:
+            self.add(Heading(2, "How to find this run again"))
         self.add(
             Table(
                 ["", ""],
@@ -543,12 +562,7 @@ class _Sections:
     # 1 bis
     def asked(self) -> None:
         """What was tested, as the recap says it; only for a sheet with a ``brief``."""
-        from quant_lab.brief import report_section
-
-        try:
-            said = report_section(self.rd.path)
-        except Exception as e:  # noqa: BLE001 - a sheet or a result it cannot read drops the section, not the report
-            said = f"the sheet cannot be restated: {type(e).__name__}"
+        said = self.brief
         if said is None:
             return
         self.add(Heading(2, "What was tested"))
@@ -591,8 +605,10 @@ class _Sections:
         gain, text = _get(c, "gain.text"), c.get("text")
         if not isinstance(gain, str) or not isinstance(text, str):
             self.missing.setdefault("conclusion", "the block has no gain line or no conclusion sentence")
-        self.add(Para(gain if isinstance(gain, str) else f"Does it gain: {NOT_REPORTED}."),
-                 Para(text if isinstance(text, str) else f"Can we conclude: {NOT_REPORTED}."))  # fmt: skip
+        for question, reply in (("Does it gain", gain), ("Can we conclude", text)):
+            if self.brief is not None:
+                self.add(Heading(3, f"{question}?"))
+            self.add(Para(reply if isinstance(reply, str) else f"{question}: {NOT_REPORTED}."))
         why = c.get("why")
         if isinstance(why, str):
             self.add(Para(f"Why: {why}"))
@@ -1011,6 +1027,8 @@ def _build_report(rd: _RunDir) -> tuple[list[Any], dict[str, str]]:
     for section in (s.header, s.asked, s.answer, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.exits, s.bankruptcy,
                     s.disclosures, s.facts):  # fmt: skip
         section()
+    if s.brief is not None:
+        s.identity()
     return s.blocks, s.missing
 
 

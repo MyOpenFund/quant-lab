@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Plainer first words after a run.** Each next step of the short answer has `plain`, a sentence without a field name that
+  says whether it counts as a new try. The short answer, and the report of a run with a `brief`, show the two questions
+  above the two answers; that report ends with its ids and hashes instead of opening with them.
 - **Prices frozen before a run** (`quant_lab.connect`; `quant-lab data freeze`): a person's own CSV or Parquet file
   (`freeze_file`), or a store or a live provider through market-data (`freeze_market`, new extra `[market]`),
   written once in the format the engine reads, with what was asked, found and left out. `load_frozen` refuses a
