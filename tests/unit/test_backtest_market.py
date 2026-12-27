@@ -260,3 +260,20 @@ def test_a_withdrawn_crossing_split_reads_as_the_tracker_books_it():
         assert tracker[MON] == pytest.approx(
             (110.0 + 1.0) / 109.0 if t.day == 28 else (2 * 110.0 + 1.0) / 109.0
         )
+
+
+def test_total_return_printed_marks_the_sessions_with_a_price():
+    w = World(("A", "B"))
+    for i, d in enumerate(DAYS[:10]):
+        if i != 6:
+            w.price("A", d, 100.0 + i)
+        if i >= 7:
+            w.price("B", d, 50.0)
+    r, _, _ = reader(w, close_at(DAYS[9]))
+    level, printed = r.total_return_printed(["B", "A", "Z"], 5)
+    assert level.equals(r.total_return(["B", "A", "Z"], 5))
+    assert printed.dtype == bool and printed.shape == level.shape
+    assert printed[:, 0].tolist() == [False, False, True, True, True]
+    assert printed[:, 1].tolist() == [True, False, True, True, True]
+    assert not printed[:, 2].any()
+    assert level["A"].iloc[1] == level["A"].iloc[0]  # carried, which the mask tells from a price
