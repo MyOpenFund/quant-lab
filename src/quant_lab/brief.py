@@ -35,7 +35,13 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from quant_lab.backtest.conclusion import REASONS, SENTENCE_PCT_DECIMALS, conclusion_of, fill
+from quant_lab.backtest.conclusion import (
+    REASONS,
+    SENTENCE_PCT_DECIMALS,
+    SHUFFLE_WORDS,
+    conclusion_of,
+    fill,
+)
 from quant_lab.backtest.explain import explain_sheet, fmt_number, main_null, rule_sentences
 from quant_lab.backtest.journal import check_journal
 from quant_lab.backtest.models.base import Prediction, build_model, model_code_version
@@ -78,7 +84,6 @@ __all__ = [
     "answer_markdown",
     "complete",
     "expected_minutes",
-    "plain_step",
     "positions",
     "positions_words",
     "recap",
@@ -1136,12 +1141,6 @@ def _time_words(sheet: StrategySheet) -> str:
     return f"{said}, and longer for {' and '.join(longer)}" if longer else said
 
 
-_SHUFFLES = {
-    "time_shift": "the same positions moved in time, to see whether luck does as well",
-    "relabel": "the same scores given to other instruments, to see whether luck does as well",
-}
-
-
 def _shuffle_line(sheet: StrategySheet, by: str) -> str:
     draws, null = sheet.evaluation.nulls.draws, main_null(sheet)
     said = "not run" if draws is None else f"asked, {draws} draws"
@@ -1149,7 +1148,7 @@ def _shuffle_line(sheet: StrategySheet, by: str) -> str:
         said += " (your choice)"
     if null == "time_shift" and not (plan := time_shift_plan(sheet, nominal=True)).reachable:
         said += f"; it needs about {_plural(math.ceil(plan.years_needed), 'year')} here, so lucky timing cannot be ruled out"
-    return f"Shuffle test ({_SHUFFLES[null]}): {said}."
+    return f"Shuffle test ({SHUFFLE_WORDS[null]}): {said}."
 
 
 def _plural(n: int, noun: str) -> str:
@@ -1551,79 +1550,9 @@ def _late_words(sheet: StrategySheet, closes: pd.DataFrame, sight: _Sight) -> st
 # --- the short answer ---------------------------------------------------------------------------------------
 
 
-_SHUFFLE = "run the shuffle test: {shuffle}"
-_PLAIN_STEPS: Mapping[str, tuple[str, bool | None]] = MappingProxyType(
-    {
-        # by reason, when a run cannot answer
-        "too_few_observations": ("test more years", None),
-        "rho_c_ge_1": ("use a signal that changes more often", None),
-        "zero_variance": ("check the signal and the instruments: the result never moves", None),
-        "series_hole": ("check the prices over the period: some days are missing", None),
-        "independent_shifts_below_min": ("test more years: these are too few for the shuffle test", True),
-        "finite_shifts_below_min": ("test more years: these are too few for the shuffle test", True),
-        "null_draws_below_20": ("run the shuffle test again with more shuffles", False),
-        "null_p_floor_above_level": ("use more instruments: these are too few for the shuffle test", True),
-        "seed_twin_draws_missing": ("run the earlier copies of this test again, then this one", False),
-        "bankrupt": ("use less borrowed money, or check the strategy: it lost everything", None),
-        "net_leg_reference_bankrupt": ("use less borrowed money, or compare with cash alone", None),
-        "net_leg_exposure_clamped": ("use less borrowed money", None),
-        "not_recorded": ("run it again with the tries counted", True),
-        "no_hypothesis": ("say what the test must show, for example that it beats cash", None),
-        "nulls_not_run": (_SHUFFLE, False),
-        "null_refused": ("read in the report why the shuffle test was refused", False),
-        "analytic_leg_unavailable": ("read in the report why the main test could not be computed", False),
-        "nothing_to_judge": ("compare with something else, or change what is held", True),
-        "not_attainable": ("read in the report which part could not be computed", False),
-        "evaluation_not_run": ("run the whole period: this run was cut short", False),
-        "lookahead_failed": ("make the signal read only what is known at each decision", None),
-        "journal_check_failed": ("run it again, and report it if this comes back", False),
-        # by action, when it can
-        "confirm once on a period kept aside": ("confirm it once, on years kept aside until now", None),
-        "look at the benchmark comparison": ("see in the report whether the gain comes from the market itself", None),
-        "use a longer period": ("test more years, to see through the noise", None),
-        "a calmer version of the strategy, decided before looking at its result": (
-            "try a calmer version, chosen before seeing its result", None),
-        "accept that these data cannot conclude": ("stop here: these data cannot settle it, and that is an answer", None),
-        "look at the book's exposure": ("see in the report how much of the gain comes from simply being in the market", None),
-        "a different universe, decided before looking at its result": (
-            "try other instruments, chosen before seeing the result", None),
-        "a different signal or universe, decided before looking at its result": (
-            "try another signal or other instruments, chosen before seeing the result", None),
-        "stop here": ("stop here: the gain is too small to be worth having", None),
-        "a different hypothesis": ("try another idea, not a tuned version of this one", None),
-    }
-)  # fmt: skip
-"""Each next step in plain words, and whether it counts as a new try when the engine's ``new_try`` does not say it as the
-ledger will count it (another kind of shuffle or other instruments make another variant; more shuffles do not)."""
-
-
-def plain_step(
-    step: Mapping[str, Any], code: str | None = None, sheet: StrategySheet | None = None
-) -> dict[str, Any]:
-    """A step of ``conclusion.next`` with ``plain``, one sentence to read out that says whether it counts as a new try.
-    ``code``: the reason it answers, for a run that cannot answer. ``sheet`` tells which shuffle test it would be, and
-    whether the period is long enough for it."""
-    words, counts = _PLAIN_STEPS.get(code or "") or _PLAIN_STEPS.get(step["action"]) or (step["action"], None)
-    new = bool(step["new_try"]) if counts is None else counts
-    tail = "it counts as a new try" if new else "it is not a new try"
-    if words is _SHUFFLE:
-        null = "time_shift" if sheet is None else main_null(sheet)
-        words = words.format(shuffle=_SHUFFLES[null])
-        if sheet is not None and null == "time_shift":
-            plan = time_shift_plan(sheet, nominal=True)
-            if not plan.reachable:
-                years = _plural(math.ceil(plan.years_needed), "year")
-                tail += f", but it needs about {years} here, and a longer period is one"
-    return {**step, "new_try": new, "plain": f"{words}; {tail}"}
-
-
-def _plain_next(block: Mapping[str, Any], sheet: StrategySheet | None) -> list[dict[str, Any]]:
-    steps = list(block.get("next") or [])
-    codes = (
-        [r.get("code") for r in block.get("reasons") or []] if block.get("status") == "cannot_answer" else []
-    )
-    codes += [None] * (len(steps) - len(codes))
-    return [plain_step(a, code, sheet) for a, code in zip(steps, codes, strict=False)]
+def _with_plain(step: Mapping[str, Any]) -> dict[str, Any]:
+    """A step as the engine wrote it; one written before steps had ``plain`` reads out its action and its reason."""
+    return {"plain": f"{step['action']}: {step['why']}", **step}
 
 
 def short_answer(run_dir: str | Path) -> dict[str, Any]:
@@ -1632,8 +1561,8 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     ``warning`` (one sentence to say before any figure: a look-ahead test that failed, a bankruptcy, a run that cannot
     be judged or was not recorded; else None), ``asked`` (the metrics of ``brief.asked_for``: ``metric``, ``label``, ``value``, and ``text`` to read out),
     ``worst_fall``, ``gain`` and ``conclusion`` (the engine's two sentences), ``try_number`` (the tries of the idea
-    counted at the run, None when it was not recorded), ``next`` (``conclusion.next``, each step with ``plain``, a
-    sentence to read out, and ``new_try`` as the ledger will count it), ``never_traded`` with its
+    counted at the run, None when it was not recorded), ``next`` (``conclusion.next``, ``plain`` being the
+    sentence to read out), ``never_traded`` with its
     ``sentence``. ``[run_not_completed]`` for a run that is not finished; ``[journal_check_failed]`` when its
     journal fails the check, for no figure can then be given."""
     from quant_lab.backtest.jobs import require_completed
@@ -1661,7 +1590,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
         "conclusion": result.plain.conclusion_text or block.get("text"),
         "try_number": counts.get("family_variants"),
-        "next": _plain_next(block, sheet),
+        "next": [_with_plain(a) for a in block.get("next") or []],
         "never_traded": never,
         "sentence": NEVER_TRADED if never else None,
     }

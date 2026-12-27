@@ -56,9 +56,7 @@ def test_the_short_answer_is_the_engine_s(world):
         for x in (*a["asked"], a["worst_fall"]):
             assert x["value"] == r["metrics"][x["metric"]]
         assert a["gain"] == r["plain"]["gain_text"] and a["conclusion"] == r["plain"]["conclusion_text"]
-        assert [(x["action"], x["field"], x["why"]) for x in a["next"]] == [
-            (x["action"], x["field"], x["why"]) for x in r["conclusion"]["next"]
-        ]
+        assert a["next"] == r["conclusion"]["next"] and all(x["plain"] for x in a["next"])
         assert a["try_number"] == k + 1 == recaps[k].try_number
         assert a["never_traded"] is False and a["sentence"] is None
     assert [x["metric"] for x in short_answer(d / "one")["asked"]] == ["sortino", "hit_rate"]
@@ -375,70 +373,30 @@ def test_the_answer_shows_the_two_questions(world):
         assert f"- {step['plain'][0].upper()}{step['plain'][1:]}." in text
 
 
-def test_the_shuffle_test_is_offered_in_plain_words(world, tmp_path, monkeypatch):
-    out = pending(world[0] / "one", tmp_path / "pending", monkeypatch)
-    before = result(out)["conclusion"]
-    (step,) = short_answer(out)["next"]
-    assert step["field"] == "evaluation.nulls.draws" and step["new_try"] is False
-    assert step["action"] == before["next"][0]["action"]  # the engine's own, kept
-    assert step["plain"].startswith(
-        "run the shuffle test: the same positions moved in time, to see whether luck does as well; it is not a new try"
-    )
-    assert "a longer period is one" in step["plain"]  # five months are too few for it
-    assert "evaluation." not in answer_markdown(short_answer(out)).split("What could come next:")[1]
-    assert result(out)["conclusion"] == before
-
-
-def pending(run_dir, out, monkeypatch):
-    """A run whose main test passed and whose shuffle test did not run."""
+def test_steps_written_before_they_had_plain_words(world, tmp_path, monkeypatch):
+    """An older result keeps its own sentence, and nothing is claimed for it."""
     import types
 
     from quant_lab import brief
-    from quant_lab.backtest.conclusion import REASONS
 
-    sentence, field, fix = REASONS["nulls_not_run"]
-    block = {"status": "cannot_answer", "reasons": [{"code": "nulls_not_run", "text": sentence, "field": field, "fix": fix}],
-             "next": [{"action": fix, "field": field, "new_try": False, "why": sentence}]}  # fmt: skip
+    old = {
+        "action": "use a longer period",
+        "field": "period.start",
+        "new_try": True,
+        "why": "more years shrink the noise",
+    }
+    out = edited(world[0] / "one", tmp_path / "old", conclusion={"next": [old]})
     monkeypatch.setattr(brief, "check_journal", lambda d: types.SimpleNamespace(ok=True, checks={}))
-    return edited(run_dir, out, conclusion=block)
+    a = short_answer(out)
+    assert a["next"] == [old | {"plain": "use a longer period: more years shrink the noise"}]
+    assert "- use a longer period (`period.start`): more years shrink the noise" in rb.render_backtest_report(
+        out
+    )
 
 
-def test_every_step_the_engine_can_offer_has_plain_words():
-    from quant_lab.backtest.conclusion import NEXT, REASONS
-    from quant_lab.brief import plain_step
-
-    steps = [(None, a) for actions in NEXT.values() for a in actions]
-    steps += [
-        (code, {"action": fix, "field": field, "new_try": False, "why": text})
-        for code, (text, field, fix) in REASONS.items()
-    ]
-    for code, step in steps:
-        said = plain_step(step, code)
-        assert set(said) == {*step, "plain"}
-        assert (
-            said["plain"].count("it counts as a new try" if said["new_try"] else "it is not a new try") == 1
-        ), code
-        assert not re.search(r"evaluation|--|_|`|hypothesis|null|disclos|\bdraws?\b", said["plain"]), said[
-            "plain"
-        ]
-    unknown = plain_step({"action": "do this", "field": None, "new_try": True, "why": "x"}, "not_a_code")
-    assert unknown["plain"] == "do this; it counts as a new try"
-
-
-def test_what_counts_as_a_try_is_what_the_ledger_counts(four):
-    """The shuffle test switched on is the same version; another kind of shuffle is not."""
-    from quant_lab.backtest.conclusion import REASONS
-    from quant_lab.backtest.sheet import variant_hash
-    from quant_lab.brief import plain_step
-
-    _, frozen = four
-    draft = rule(long_when=C20) | {"period": SHORT}
-    base = variant_hash(complete(draft, frozen, idea_id="i"))
-    for nulls, code in (
-        ({"draws": 200}, "nulls_not_run"),
-        ({"kind": "relabel"}, "independent_shifts_below_min"),
-    ):
-        other = variant_hash(complete(draft | {"evaluation": {"nulls": nulls}}, frozen, idea_id="i"))
-        text, field, fix = REASONS[code]
-        step = plain_step({"action": fix, "field": field, "new_try": False, "why": text}, code)
-        assert step["new_try"] is (other != base), code
+def test_a_run_too_short_for_the_shuffle_test_records_it(world):
+    r = result(world[0] / "one")
+    assert r["conclusion"]["numbers"]["shuffle"] == {"kind": "time_shift", "years_needed": 14}
+    text = rb.render_backtest_report(world[0] / "one")
+    for step in r["conclusion"]["next"]:
+        assert f"- {step['plain']}" in text

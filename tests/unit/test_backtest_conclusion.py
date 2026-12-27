@@ -4,6 +4,7 @@ years a smaller gain would need) and the Sharpe a sheet needs before it runs."""
 from __future__ import annotations
 
 import math
+import re
 
 import pytest
 
@@ -1076,3 +1077,81 @@ def test_conclusion_of_reads_damaged_stored_reasons():
     for bad in (3, [["code"]], [{"code": ["x"]}]):
         b["conclusion"] = {"status": "significant", "reasons": bad}
         assert cm.conclusion_of(b) is b["conclusion"]
+
+
+# --- the next steps
+
+
+def _every_step():
+    """Each step the engine can offer, as ``_next`` gives it."""
+    for actions in cm.NEXT.values():
+        yield from actions
+    for code, (text, field, fix) in cm.REASONS.items():
+        yield from cm._next("cannot_answer", code, [{"code": code, "text": text, "field": field, "fix": fix}])
+
+
+ANOTHER_VALUE = {
+    "period": {"start": "2011-01-03", "end": "2018-12-31", "as_of": "2020-01-31T00:00:00Z"},
+    "period.start": "2008-01-02",
+    "period.end": "2018-12-31",
+    "signal": {"model": {"name": "momentum", "version": "1", "params": {"lookback": 63, "skip": 21}}},
+    "universe": {"static": {"entities": ["A", "B"]}},
+    "hypothesis": {"quantity": "excess_return", "direction": "two_sided"},
+    "portfolio.gross": 0.5,
+    "evaluation.net_leg": {"against": "cash"},
+    "evaluation.nulls.kind": "relabel",
+    "evaluation.nulls.draws": 400,
+}
+"""Another value of each field a step can name: only the change, never whether it counts."""
+
+
+def test_new_try_is_what_the_ledger_counts():
+    """Every step is applied to a sheet, and the ledger's own key says whether the result is another version."""
+    import copy
+
+    from quant_lab.backtest.sheet import SHEET_EXAMPLES, StrategySheet, parse_sheet, variant_hash
+
+    base = variant_hash(parse_sheet(SHEET_EXAMPLES[0]))
+    steps = list(_every_step())
+    for step in steps:
+        raw = copy.deepcopy(dict(SHEET_EXAMPLES[0]))
+        if step["field"] is not None and step["field"].split(".")[0] in StrategySheet.model_fields:
+            *parents, last = step["field"].split(".")
+            node = raw
+            for k in parents:
+                node = node[k] if k in node else node.setdefault(k, {})
+            node[last] = ANOTHER_VALUE[step["field"]]
+        assert step["new_try"] is (variant_hash(parse_sheet(raw)) != base), step
+    assert {s["new_try"] for s in steps} == {True, False}
+
+
+def test_a_step_reads_without_knowing_the_sheet():
+    for step in _every_step():
+        said = step["plain"]
+        assert said.startswith(step["action"])
+        assert said.count("it counts as a new try") + said.count("it is not a new try") == 1
+        assert ("it counts as a new try" in said) is step["new_try"]
+        assert ("this counts as a new try" in step["why"]) is step["new_try"]
+        assert not re.search(r"evaluation|_|`|hypothesis|\bnull|disclos", said), said
+    for text in cm.TEMPLATES.values():
+        assert "evaluation." not in text
+
+
+def test_the_shuffle_step_says_what_it_is_and_when_it_needs_more_years():
+    waiting = body(corrected_p=0.01, null="not_run")
+    c = concl(waiting)
+    assert c["text"].endswith("the shuffle test must confirm it: run the shuffle test with 200 draws.")
+    (step,) = c["next"]
+    assert (
+        step["field"] == "evaluation.nulls.draws" and step["action"] == "run the shuffle test with 200 draws"
+    )
+    c = concl(waiting, shuffle={"kind": "time_shift", "years_needed": 14})
+    assert c["next"][0]["plain"] == (
+        "run the shuffle test with 200 draws (the same positions moved in time, to see whether luck does as well); it is "
+        "not a new try, but it needs about 14 years here, and a longer period is one"
+    )
+    assert c["numbers"]["shuffle"] == {"kind": "time_shift", "years_needed": 14}
+    c = concl(waiting, shuffle={"kind": "relabel", "years_needed": None})
+    assert c["next"][0]["plain"].endswith(
+        "given to other instruments, to see whether luck does as well); it is not a new try"
+    )

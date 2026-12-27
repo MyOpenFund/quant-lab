@@ -617,7 +617,10 @@ class _Sections:
             action = _get(a, "action")
             if not isinstance(action, str):
                 continue
-            field_ = _get(a, "field")
+            if isinstance(plain := _get(a, "plain"), str):
+                items.append(plain)
+                continue
+            field_ = _get(a, "field")  # written before steps had their plain sentence
             reason = _get(a, "why")
             items.append(action + (f" (`{field_}`)" if isinstance(field_, str) else "")
                          + (f": {reason}" if isinstance(reason, str) else ""))  # fmt: skip

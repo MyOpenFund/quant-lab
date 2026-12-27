@@ -334,8 +334,7 @@ unknown.
 
 `short_answer(run_dir)` is the first thing to say of a completed run: a `warning` when the look-ahead test failed, the book
 went bankrupt, or the run cannot be judged or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
-engine's two sentences, the try number and the steps of `conclusion.next`, each with `plain`, a sentence
-that says whether it counts as a new try (`new_try` there is what the ledger will count); and `never_traded` when no order was ever
+engine's two sentences, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
 filled. A run whose journal fails its check gives no answer (`[journal_check_failed]`).
 
 The report of a run whose sheet has a `brief` opens with the same table, under "What was tested",
@@ -2177,7 +2176,7 @@ catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful g
 (`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
 sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
 line reads "No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
-sheet, the period included, has `new_try: true`. A run whose useful gain changed after earlier runs of its family
+sheet, the period included, has `new_try: true`; more shuffle draws alone do not. A run whose useful gain changed after earlier runs of its family
 says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
 
 **Calibration.** On search families with a known truth, a lucky best of 20 variants is `significant` at about
@@ -2185,7 +2184,9 @@ the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in a
 [INFERENCE.md](INFERENCE.md#search-and-multiplicity) (The conclusion, measured).
 
 `conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
-(`{action, field, new_try, why}`; an action that makes a new variant says it counts as a new try).
+(`{action, field, new_try, why, plain}`). `plain` is the step in one sentence to read out, without a field name; `field` is
+where the sheet changes. `new_try` is what the search ledger counts: true when another value of `field` makes another
+variant (`sheet.counts_as_try`), so more shuffle draws are not a new try and another kind of shuffle test is.
 `conclusion.computed_later` marks a block built for a result that had none.
 
 **What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`

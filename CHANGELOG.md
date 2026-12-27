@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- **Plainer first words after a run.** Each next step of the short answer has `plain`, a sentence without a field name that
-  says whether it counts as a new try. The short answer, and the report of a run with a `brief`, show the two questions
-  above the two answers; that report ends with its ids and hashes instead of opening with them.
+- **Plainer first words after a run.** Each step of `conclusion.next` has `plain`, a sentence without a field name that says
+  whether it counts as a new try; the short answer and the report use it, and the conclusion says "run the shuffle test with
+  200 draws". `new_try` is now what the search ledger counts: another kind of shuffle test is a new try, and it said it was
+  not. Results already written keep the sentence and the steps they were written with. The short answer, and the report of
+  a run with a `brief`, show the two questions above the two answers; that report ends with its ids and hashes.
 - **Prices frozen before a run** (`quant_lab.connect`; `quant-lab data freeze`): a person's own CSV or Parquet file
   (`freeze_file`), or a store or a live provider through market-data (`freeze_market`, new extra `[market]`),
   written once in the format the engine reads, with what was asked, found and left out. `load_frozen` refuses a

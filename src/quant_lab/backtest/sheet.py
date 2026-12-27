@@ -69,6 +69,7 @@ __all__ = [
     "build_sheet_catalog",
     "canonical_sheet",
     "collect_sheet",
+    "counts_as_try",
     "effective_useful_gain",
     "load_sheet",
     "load_sheet_raw",
@@ -1939,6 +1940,13 @@ def _variant_leaves(model: BaseModel, canonical: dict, prefix: str = "") -> dict
 
 def _excluded(path: str) -> bool:
     return any(path == p or path.startswith(p + ".") for p in VARIANT_HASH_EXCLUDED)
+
+
+def counts_as_try(field: str | None) -> bool:
+    """Whether another value of ``field`` (a dotted sheet path) makes another variant, which the search ledger counts as
+    a try. False for None and for a name that is not a sheet field: nothing of the sheet changes."""
+    named = field is not None and field.split(".")[0] in StrategySheet.model_fields
+    return named and not _excluded(field)
 
 
 def non_default_leaves(sheet: StrategySheet) -> dict[str, Any]:

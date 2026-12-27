@@ -57,12 +57,12 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
 
 ## What to offer next
 
-- Offer only the actions in `conclusion.next` (each `{action, field, new_try, why}`), in their words. When
-  `new_try` is true, say that it counts as a new try.
+- Offer only the actions in `conclusion.next` (each `{action, field, new_try, why, plain}`), as `plain` says
+  them: it also says whether the step counts as a new try.
 - The engine's actions are: for `cannot_conclude` on noise, a longer period, a calmer version decided before
   looking at its result, or accepting that these data cannot conclude; when the shuffle test failed, looking at
   the exposure and the benchmark comparison, or a different universe decided before looking. For
-  `no_useful_gain`: stop, or a different hypothesis. For `significant`: confirm once on a period kept aside.
+  `no_useful_gain`: stop, or a different idea. For `significant`: confirm once on a period kept aside.
   Changing the period is a new variant too: those actions say it counts as a new try.
 - Do not invent other changes (another look-back, another universe, other costs) to try because a result
   disappointed. If the person asks for one, run it, and say before running that it counts as a new try.
