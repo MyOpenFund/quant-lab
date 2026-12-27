@@ -4,6 +4,7 @@ years a smaller gain would need) and the Sharpe a sheet needs before it runs."""
 from __future__ import annotations
 
 import math
+import re
 
 import pytest
 
@@ -1076,3 +1077,184 @@ def test_conclusion_of_reads_damaged_stored_reasons():
     for bad in (3, [["code"]], [{"code": ["x"]}]):
         b["conclusion"] = {"status": "significant", "reasons": bad}
         assert cm.conclusion_of(b) is b["conclusion"]
+
+
+# --- the next steps
+
+
+SHORT = {"kind": "time_shift", "years_needed": 14, "names": 1}
+
+
+def _every_step():
+    """Each step the engine can offer, as a conclusion gives it."""
+    for actions in cm.NEXT.values():
+        yield from actions
+    for shuffle in (
+        None,
+        SHORT,
+        SHORT | {"names": 12},
+        SHORT | {"years_needed": None},
+        {"kind": "relabel", "years_needed": None, "names": 12},
+    ):
+        for code in cm.REASONS:
+            yield from cm._next("cannot_answer", code, [cm._reason(code, {}, shuffle)], False, shuffle)
+        for null in (REFUSED_ONE, REFUSED_FEW, REFUSED_TEXT):
+            yield from cm._next(
+                "cannot_answer",
+                "null_refused",
+                [cm._reason("null_refused", {"nulls": null}, shuffle)],
+                False,
+                shuffle,
+            )
+
+
+def _refusal(leg, message):
+    return {
+        leg: {"status": "refused", "disclosures": [{"code": "null_identity", "message": message, "count": 0}]}
+    }
+
+
+REFUSED_ONE = _refusal("main", "one entity: the relabelling null is the identity (use time_shift) (refused)")
+REFUSED_FEW = _refusal(
+    "main", "every decision has fewer than 2 scored names: the relabelling is the identity (refused)"
+)
+REFUSED_TEXT = _refusal(
+    "random_text", "a random-text draw gave the real run's predictions at every decision (refused)"
+)
+
+
+ANOTHER_VALUE = {
+    "period": {"start": "2011-01-03", "end": "2018-12-31", "as_of": "2020-01-31T00:00:00Z"},
+    "period.start": "2008-01-02",
+    "period.end": "2018-12-31",
+    "signal": {"model": {"name": "momentum", "version": "1", "params": {"lookback": 63, "skip": 21}}},
+    "universe": {"static": {"entities": ["A", "B"]}},
+    "hypothesis": {"quantity": "excess_return", "direction": "two_sided"},
+    "portfolio.gross": 0.5,
+    "evaluation.net_leg": {"against": "cash"},
+    "evaluation.nulls.kind": "relabel",
+    "evaluation.nulls.draws": 400,
+}
+"""Another value of each field a step can name: only the change, never whether it counts."""
+
+
+def test_new_try_is_what_the_ledger_counts():
+    """Every step is applied to a sheet, and the ledger's own key says whether the result is another version."""
+    import copy
+
+    from quant_lab.backtest.sheet import SHEET_EXAMPLES, StrategySheet, parse_sheet, variant_hash
+
+    base = variant_hash(parse_sheet(SHEET_EXAMPLES[0]))
+    steps = list(_every_step())
+    for step in steps:
+        raw = copy.deepcopy(dict(SHEET_EXAMPLES[0]))
+        if step["field"] is not None and step["field"].split(".")[0] in StrategySheet.model_fields:
+            *parents, last = step["field"].split(".")
+            node = raw
+            for k in parents:
+                node = node[k] if k in node else node.setdefault(k, {})
+            node[last] = ANOTHER_VALUE[step["field"]]
+        assert step["new_try"] is (variant_hash(parse_sheet(raw)) != base), step
+    assert {s["new_try"] for s in steps} == {True, False}
+
+
+def test_a_step_reads_without_knowing_the_sheet():
+    for step in _every_step():
+        said = step["plain"]
+        assert said.startswith(step["action"])
+        tails = [
+            x
+            for x in ("it counts as a new try", "(a new try)", "it is not a new try", "it is the same test")
+            if x in said
+        ]
+        nothing_runs = re.match(r"look|stop|accept|report", step["action"])
+        own_words = "different idea" in said  # says that its count starts again
+        assert len(tails) == (0 if nothing_runs or own_words else 1), said
+        if tails:
+            assert (tails[0] in ("it counts as a new try", "(a new try)")) is step["new_try"], said
+        assert not (nothing_runs and step["new_try"])
+        assert ("this counts as a new try" in step["why"]) is step["new_try"]
+        assert not re.search(r"evaluation|_|`|hypothesis|\bnull|disclos|in the report", said), said
+        assert not re.search(r"\bbar\b", said), said  # no step tells how to get through it
+    for text in cm.TEMPLATES.values():
+        assert "evaluation." not in text
+
+
+def test_what_three_steps_say():
+    said = {s["action"]: s["plain"] for actions in cm.NEXT.values() for s in actions}
+    calmer = next(v for k, v in said.items() if "calmer" in k)
+    assert "(a steadier result is easier to tell from luck)" in calmer
+    assert "it needs prices from after this test" in said["confirm once on a period kept aside"]
+    assert said["try a different idea"].endswith("its count of tries starts again")
+
+
+def test_a_run_off_the_ledger_is_the_same_test():
+    (step,) = concl(body(degraded=("not_recorded",)))["next"]
+    assert step["plain"] == (
+        "run it again without --ledger off: it is the same test, and the count goes up by one because this run was not counted"
+    )
+    assert step["new_try"] is False
+
+
+LONGER = "the shuffle test needs about 14 years here: use a longer period (a new try)"
+
+
+def test_a_period_too_short_for_the_shuffle_test_is_never_offered_the_draws():
+    for direction in ("greater", "less", "two_sided"):
+        gain = -0.04 / DAY if direction == "less" else 0.04 / DAY
+        waiting = body(estimate=gain, corrected_p=0.01, null="not_run", direction=direction)
+        c = concl(waiting, shuffle=SHORT)
+        assert "the main test passes" in c["text"] and LONGER in c["text"], c["text"]
+        (step,) = c["next"]
+        assert step["plain"] == LONGER and step["field"] == "period.start" and step["new_try"]
+        assert "draws" not in c["text"] + step["plain"]
+    for code in ("independent_shifts_below_min", "finite_shifts_below_min"):
+        c = concl(body(corrected_p=0.01, degraded=(code,)), shuffle=SHORT)
+        assert c["text"] == f"Cannot answer: {LONGER}." and [x["plain"] for x in c["next"]] == [LONGER]
+    one = concl(body(corrected_p=0.01, null="not_run"), shuffle=SHORT | {"years_needed": 1})
+    assert "about 1 year here" in one["text"] and "about 1 year here" in one["next"][0]["plain"]
+
+
+def test_the_draws_are_offered_when_the_period_is_long_enough():
+    waiting = body(corrected_p=0.01, null="not_run")
+    for shuffle, words in ((None, None), (SHORT | {"years_needed": None}, "moved in time"),
+                           ({"kind": "relabel", "years_needed": None, "names": 12}, "given to other instruments")):  # fmt: skip
+        c = concl(waiting, shuffle=shuffle)
+        assert "the shuffle test must confirm it: run the shuffle test with 200 draws." in c["text"]
+        (step,) = c["next"]
+        assert step["field"] == "evaluation.nulls.draws" and step["plain"].endswith("; it is not a new try")
+        assert words is None or words in step["plain"]
+
+
+@pytest.mark.parametrize(("names", "offered"), [(None, False), (1, False), (2, False), (12, True)])
+def test_the_other_shuffle_needs_enough_instruments(names, offered):
+    """With one instrument there is nothing to exchange, and with two or three no exchange is rare enough."""
+    for b in (
+        body(corrected_p=0.01, null="not_run"),
+        body(corrected_p=0.01, degraded=("independent_shifts_below_min",)),
+    ):
+        steps = concl(b, shuffle=SHORT | {"names": names})["next"]
+        other = [x for x in steps if x["field"] == "evaluation.nulls.kind"]
+        assert bool(other) is offered and steps[0]["plain"] == LONGER
+        assert all(x["new_try"] and "to other instruments" in x["plain"] for x in other)
+
+
+def test_a_refused_shuffle_test_says_why():
+    refused = body(corrected_p=0.01, null="refused")
+    ready = SHORT | {"kind": "relabel", "years_needed": None}
+    c = concl(refused | {"nulls": REFUSED_ONE}, shuffle=ready)
+    assert "there is only one instrument, so no other can take its scores" in c["text"]
+    assert (
+        c["next"][0]["field"] == "evaluation.nulls.kind"
+        and "moves positions in time" in c["next"][0]["plain"]
+    )
+    c = concl(refused | {"nulls": REFUSED_ONE}, shuffle=SHORT | {"kind": "relabel"})
+    assert (
+        LONGER.split(":")[0].replace("the shuffle test", "that one") in c["text"]
+    )  # the way out has its own limit
+    c = concl(refused | {"nulls": REFUSED_FEW}, shuffle=ready)
+    assert "no decision had two instruments with a score" in c["text"]
+    c = concl(refused | {"nulls": REFUSED_TEXT}, shuffle=ready)
+    assert "random words gave the same result" in c["text"] and c["next"][0]["field"] == "signal"
+    for null in (REFUSED_ONE, REFUSED_FEW, REFUSED_TEXT, {}):
+        assert "in the report" not in concl(refused | {"nulls": null}, shuffle=ready)["text"]

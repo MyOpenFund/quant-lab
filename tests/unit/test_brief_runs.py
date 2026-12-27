@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -55,7 +56,7 @@ def test_the_short_answer_is_the_engine_s(world):
         for x in (*a["asked"], a["worst_fall"]):
             assert x["value"] == r["metrics"][x["metric"]]
         assert a["gain"] == r["plain"]["gain_text"] and a["conclusion"] == r["plain"]["conclusion_text"]
-        assert a["next"] == r["conclusion"]["next"]
+        assert a["next"] == r["conclusion"]["next"] and all(x["plain"] for x in a["next"])
         assert a["try_number"] == k + 1 == recaps[k].try_number
         assert a["never_traded"] is False and a["sentence"] is None
     assert [x["metric"] for x in short_answer(d / "one")["asked"]] == ["sortino", "hit_rate"]
@@ -341,3 +342,61 @@ def test_notes_about_other_data_are_left_out(world, tmp_path):
     body["files"]["prices.parquet"]["sha256"] = "0" * 64
     (other / "freeze.json").write_text(json.dumps(body), encoding="utf-8")
     assert "About the data" not in rb.render_backtest_report(other)
+
+
+def test_a_run_with_a_brief_ends_with_its_hashes_and_shows_its_questions(world):
+    d, _, _ = world
+    text = rb.render_backtest_report(d / "one")
+    sha = hashlib.sha256((d / "one" / "result.json").read_bytes()).hexdigest()
+    headings = [x for x in text.splitlines() if x.startswith("## ")]
+    assert headings[0] == "## What was tested" and headings[-1] == "## How to find this run again"
+    assert text.splitlines()[2].startswith("Status: ")
+    assert text.count(sha) == 1 and text.index(headings[-1]) < text.index(sha)
+    r = result(d / "one")
+    answer = text[text.index("## The answer") :]
+    order = [
+        answer.index(x)
+        for x in ("### Does it gain?", r["conclusion"]["gain"]["text"], "### Can we conclude?")
+    ]
+    assert order == sorted(order)
+
+
+# --- the next steps in plain words
+
+
+def test_the_answer_shows_the_two_questions(world):
+    a = short_answer(world[0] / "one")
+    text = answer_markdown(a)
+    order = [text.index(x) for x in ("**Does it gain?**", a["gain"], "**Can we conclude?**", a["conclusion"])]
+    assert order == sorted(order)
+    for step in a["next"]:
+        assert f"- {step['plain'][0].upper()}{step['plain'][1:]}." in text
+
+
+def test_steps_written_before_they_had_plain_words(world, tmp_path, monkeypatch):
+    """An older result keeps its own sentence, and nothing is claimed for it."""
+    import types
+
+    from quant_lab import brief
+
+    old = {
+        "action": "use a longer period",
+        "field": "period.start",
+        "new_try": True,
+        "why": "more years shrink the noise",
+    }
+    out = edited(world[0] / "one", tmp_path / "old", conclusion={"next": [old]})
+    monkeypatch.setattr(brief, "check_journal", lambda d: types.SimpleNamespace(ok=True, checks={}))
+    a = short_answer(out)
+    assert a["next"] == [old | {"plain": "use a longer period: more years shrink the noise"}]
+    assert "- use a longer period (`period.start`): more years shrink the noise" in rb.render_backtest_report(
+        out
+    )
+
+
+def test_a_run_too_short_for_the_shuffle_test_records_it(world):
+    r = result(world[0] / "one")
+    assert r["conclusion"]["numbers"]["shuffle"] == {"kind": "time_shift", "years_needed": 14, "names": 1}
+    text = rb.render_backtest_report(world[0] / "one")
+    for step in r["conclusion"]["next"]:
+        assert f"- {step['plain']}" in text

@@ -35,7 +35,13 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from quant_lab.backtest.conclusion import REASONS, SENTENCE_PCT_DECIMALS, conclusion_of, fill
+from quant_lab.backtest.conclusion import (
+    REASONS,
+    SENTENCE_PCT_DECIMALS,
+    SHUFFLE_WORDS,
+    conclusion_of,
+    fill,
+)
 from quant_lab.backtest.explain import explain_sheet, fmt_number, main_null, rule_sentences
 from quant_lab.backtest.journal import check_journal
 from quant_lab.backtest.models.base import Prediction, build_model, model_code_version
@@ -149,6 +155,10 @@ METRIC_WORDS = {
     "costs": "trading costs, as a share of the starting money",
 }
 PERCENT_METRICS = ("cagr", "volatility", "max_drawdown", "hit_rate", "costs")
+
+GAIN_QUESTION = "Does it gain?"
+CONCLUDE_QUESTION = "Can we conclude?"
+"""The two questions the engine's two sentences answer, shown above them."""
 
 NEVER_TRADED = "The rule never bought or sold over this period."
 
@@ -1131,12 +1141,6 @@ def _time_words(sheet: StrategySheet) -> str:
     return f"{said}, and longer for {' and '.join(longer)}" if longer else said
 
 
-_SHUFFLES = {
-    "time_shift": "the same positions moved in time, to see whether luck does as well",
-    "relabel": "the same scores given to other instruments, to see whether luck does as well",
-}
-
-
 def _shuffle_line(sheet: StrategySheet, by: str) -> str:
     draws, null = sheet.evaluation.nulls.draws, main_null(sheet)
     said = "not run" if draws is None else f"asked, {draws} draws"
@@ -1144,7 +1148,7 @@ def _shuffle_line(sheet: StrategySheet, by: str) -> str:
         said += " (your choice)"
     if null == "time_shift" and not (plan := time_shift_plan(sheet, nominal=True)).reachable:
         said += f"; it needs about {_plural(math.ceil(plan.years_needed), 'year')} here, so lucky timing cannot be ruled out"
-    return f"Shuffle test ({_SHUFFLES[null]}): {said}."
+    return f"Shuffle test ({SHUFFLE_WORDS[null]}): {said}."
 
 
 def _plural(n: int, noun: str) -> str:
@@ -1546,13 +1550,19 @@ def _late_words(sheet: StrategySheet, closes: pd.DataFrame, sight: _Sight) -> st
 # --- the short answer ---------------------------------------------------------------------------------------
 
 
+def _with_plain(step: Mapping[str, Any]) -> dict[str, Any]:
+    """A step as the engine wrote it; one written before steps had ``plain`` reads out its action and its reason."""
+    return {"plain": f"{step['action']}: {step['why']}", **step}
+
+
 def short_answer(run_dir: str | Path) -> dict[str, Any]:
     """What to say first of a completed run, every figure as the engine stored it.
 
     ``warning`` (one sentence to say before any figure: a look-ahead test that failed, a bankruptcy, a run that cannot
     be judged or was not recorded; else None), ``asked`` (the metrics of ``brief.asked_for``: ``metric``, ``label``, ``value``, and ``text`` to read out),
     ``worst_fall``, ``gain`` and ``conclusion`` (the engine's two sentences), ``try_number`` (the tries of the idea
-    counted at the run, None when it was not recorded), ``next`` (``conclusion.next``), ``never_traded`` with its
+    counted at the run, None when it was not recorded), ``next`` (``conclusion.next``, ``plain`` being the
+    sentence to read out), ``never_traded`` with its
     ``sentence``. ``[run_not_completed]`` for a run that is not finished; ``[journal_check_failed]`` when its
     journal fails the check, for no figure can then be given."""
     from quant_lab.backtest.jobs import require_completed
@@ -1566,8 +1576,9 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     if not check.ok:
         bad = sorted(k for k, v in check.checks.items() if not v.ok)
         raise _refuse("journal_check_failed", f"the run's journal fails {bad}: its figures cannot be given")
-    sheet = _brief_of(d)
-    asked = DEFAULTS["brief.asked_for"] if sheet is None else sheet.asked_for
+    sheet = _sheet_of(d)
+    brief = None if sheet is None else sheet.brief
+    asked = DEFAULTS["brief.asked_for"] if brief is None else brief.asked_for
     block = conclusion_of(result)
     counts = (result.search or {}).get("counts") or {}
     with (d / "journal.jsonl").open(encoding="utf-8") as fh:
@@ -1579,7 +1590,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
         "conclusion": result.plain.conclusion_text or block.get("text"),
         "try_number": counts.get("family_variants"),
-        "next": list(block.get("next") or []),
+        "next": [_with_plain(a) for a in block.get("next") or []],
         "never_traded": never,
         "sentence": NEVER_TRADED if never else None,
     }
@@ -1614,23 +1625,22 @@ def answer_markdown(answer: Mapping[str, Any]) -> str:
     lines = [f"**Warning: {answer['warning']}**"] if answer["warning"] else []
     lines += [answer["sentence"]] if answer["never_traded"] else []
     said = ", ".join(f"{f['label']} {f['text']}" for f in figures)
-    lines += [f"{said[0].upper()}{said[1:]}.", *(x for x in (answer["gain"], answer["conclusion"]) if x)]
+    lines.append(f"{said[0].upper()}{said[1:]}.")
+    for question, reply in ((GAIN_QUESTION, answer["gain"]), (CONCLUDE_QUESTION, answer["conclusion"])):
+        lines += [f"**{question}**", reply] if reply else []
     if (n := answer["try_number"]) is not None and n > 1:
         lines.append(f"{n} tries of this idea so far.")
     if answer["next"]:
-        lines.append(
-            "\n".join(
-                ["What could come next:", "", *(f"- {a['action']}: {a['why']}" for a in answer["next"])]
-            )
-        )
+        steps = [f"- {a['plain'][0].upper()}{a['plain'][1:]}." for a in answer["next"]]
+        lines.append("\n".join(["What could come next:", "", *steps]))
     return "\n\n".join(lines) + "\n"
 
 
-def _brief_of(run_dir: Path):
+def _sheet_of(run_dir: Path) -> StrategySheet | None:
     from quant_lab.backtest.sheet import load_sheet
 
     try:
-        return load_sheet(run_dir / "sheet.yaml").brief
+        return load_sheet(run_dir / "sheet.yaml")
     except QuantLabError:
         return None
 

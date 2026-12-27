@@ -35,6 +35,7 @@ from scipy.stats import norm
 from scipy.stats import t as student_t
 
 from quant_lab.backtest.metrics import PERIODS_PER_YEAR
+from quant_lab.backtest.sheet import counts_as_try
 from quant_lab.errors import QuantLabError
 from quant_lab.stats._common import json_safe
 from quant_lab.stats.multiple import sidak, sidak_level
@@ -331,49 +332,122 @@ NULL_REASONS = frozenset(
 """Degraded reasons that come from the shuffle test: they block only "significant", never an answer the main test
 gives alone (cannot conclude on noise, no useful gain) [OURS]."""
 
+MOVED_SHUFFLE = "use the shuffle test that moves positions in time"
+LONGER = "use a longer period"
+REPORT_IT = "report it with the run directory"
+SHUFFLE_WORDS = {
+    "time_shift": "the same positions moved in time, to see whether luck does as well",
+    "relabel": "the same scores given to other instruments, to see whether luck does as well",
+}
+"""What the shuffle test does, by its kind (``explain.main_null``)."""
+
 REASONS: dict[str, tuple[str, str | None, str]] = {
     "too_few_observations": ("there are too few observations", "period.start", "use a longer period"),
     "rho_c_ge_1": ("the score is too persistent to correct", "signal", "use a score that changes more often"),
     "zero_variance": ("the judged series does not vary", "signal", "check the signal and the universe"),
     "series_hole": ("the statistic series has a hole", "period", "check the data over the period"),
     "independent_shifts_below_min": ("too few independent time shifts for the shuffle test",
-                                     "evaluation.nulls.kind", "use relabelling or a longer period"),
-    "finite_shifts_below_min": ("too few time shifts could be tested", "evaluation.nulls.kind",
-                                "use relabelling or a longer period"),
+                                     "period.start", LONGER),
+    "finite_shifts_below_min": ("too few time shifts could be tested for the shuffle test", "period.start", LONGER),
     "null_draws_below_20": ("too few shuffles were usable", "evaluation.nulls.draws",
-                            "set more draws in evaluation.nulls.draws"),
+                            "run the shuffle test again with more draws"),
     "null_p_floor_above_level": ("the shuffle test cannot reach a small enough chance with this universe",
-                                 "evaluation.nulls.kind", "use the time shift or a larger universe"),
+                                 "evaluation.nulls.kind", f"{MOVED_SHUFFLE}, or more instruments"),
     "seed_twin_draws_missing": ("an earlier seed of this sheet has no stored shuffle draws to pool with this run's",
                                 None,
-                                ("evaluate the earlier seeds first (or run them again) so their draws are stored, "
-                                 "then this one")),
+                                "run the earlier seeds of this test again, so that their draws are stored, then this one"),
     "bankrupt": ("the book went bankrupt", "portfolio.gross", "lower the leverage or check the strategy"),
     "net_leg_reference_bankrupt": ("the matched book went bankrupt first", "evaluation.net_leg",
                                    "judge the book against cash or lower its exposure"),
     "net_leg_exposure_clamped": ("the exposure is beyond what the matched book can hold", "portfolio.gross",
                                  "lower the exposure"),
     "not_recorded": ("the run was not recorded in the search ledger, so its tries cannot be counted", None,
-                     "run again without --ledger off, so the ledger counts every try"),
-    "no_hypothesis": ("no hypothesis was declared", "hypothesis", "declare a hypothesis in the sheet"),
+                     "run it again without --ledger off"),
+    "no_hypothesis": ("no hypothesis was declared", "hypothesis", "say what the test must show, for example that it beats cash"),
     "nulls_not_run": ("the shuffle test did not run", "evaluation.nulls.draws",
-                      "set evaluation.nulls.draws and run again"),
+                      f"run the shuffle test with {PROPOSED_NULL_DRAWS} draws"),
     "null_refused": ("the shuffle test was refused", "evaluation.nulls.kind",
-                     "read the run's disclosures for the reason"),
-    "analytic_leg_unavailable": ("the main test could not be computed", None,
-                                 "read the run's disclosures for the reason"),
-    "nothing_to_judge": ("the judged series cannot be measured (it does not vary, or its spread is missing)", None,
+                     "use the other kind of shuffle test"),
+    "analytic_leg_unavailable": ("the main test could not be computed", "period.start", LONGER),
+    "nothing_to_judge": ("the judged series cannot be measured (it does not vary, or its spread is missing)", "evaluation.net_leg",
                          "judge the book against another reference or change the book"),
     "not_attainable": ("a part of the decision rule could not be computed", None,
-                       "read the run's disclosures for the reason"),
-    "evaluation_not_run": ("the evaluation did not run (the run was cut short)", "period",
+                       REPORT_IT),
+    "evaluation_not_run": ("the evaluation did not run (the run was cut short)", None,
                            "run the whole period"),
     "lookahead_failed": ("the model read data from after its decisions, as the look-ahead test found", "signal",
                          "make the model read only what is known at each decision, then run again"),
     "journal_check_failed": ("the run's journal fails its own check, so its booked figures cannot be trusted",
                              None, "run again; if the check fails again, report it with the run directory"),
 }  # fmt: skip
-"""Each reason a run cannot answer: ``(sentence, field to change or None, fix)``."""
+"""Each reason a run cannot answer: ``(sentence, field to change or None, fix)``. The fix is a sentence for the person; the field says where in the
+sheet, None when nothing of the sheet changes."""
+
+_A_NEW_TRY = " (a new try)"
+_NOT_COUNTED = "it is the same test, and the count goes up by one because this run was not counted"
+
+
+def _refused(body: Mapping[str, Any], shuffle: Mapping[str, Any]) -> tuple[str, str | None, str]:
+    """Why a shuffle test was refused, from the leg's own disclosure, and the way out."""
+    sentence, field, fix = REASONS["null_refused"]
+    nulls = body.get("nulls") or {}
+    for leg in ("main", "random_text"):
+        rep = nulls.get(leg) or {}
+        if rep.get("status") != "refused":
+            continue
+        if leg == "random_text":
+            why = "random words gave the same result, so the signal does not depend on the text"
+            return (
+                f"{sentence}: {why}",
+                "signal",
+                "make the model read its text at each decision, then run again",
+            )
+        said = " ".join(
+            str(d.get("message")) for d in rep.get("disclosures") or [] if d.get("code") == "null_identity"
+        )
+        why = ("there is only one instrument, so no other can take its scores" if said.startswith("one entity")
+               else "no decision had two instruments with a score, so there was nothing to exchange")  # fmt: skip
+        years = shuffle.get("years_needed")
+        more = (
+            "" if years is None else f", on a longer period: that one needs about {_years_words(years)} here"
+        )
+        return f"{sentence}: {why}", field, f"{MOVED_SHUFFLE}{more}"
+    return sentence, field, fix
+
+
+def _years_words(years: int) -> str:
+    return f"{years} year{'' if years == 1 else 's'}"
+
+
+def _reason(code: str, body: Mapping[str, Any], shuffle: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``REASONS[code]`` with what the run and its sheet add: the years the time shift needs when the period is too
+    short for it, why a leg was refused, why the main test is missing."""
+    sentence, field, fix = REASONS.get(code, (code.replace("_", " "), None, REPORT_IT))
+    shuffle = shuffle or {}
+    years = shuffle.get("years_needed")
+    waits = code == "nulls_not_run" and shuffle.get("kind") == "time_shift"
+    if years is not None and (waits or code in ("independent_shifts_below_min", "finite_shifts_below_min")):
+        sentence, field = f"the shuffle test needs about {_years_words(years)} here", "period.start"
+        fix = LONGER + _A_NEW_TRY
+    elif years is not None and code == "null_p_floor_above_level":
+        field, fix = "universe", "use more instruments"
+    elif code == "null_refused":
+        sentence, field, fix = _refused(body, shuffle)
+    elif code == "analytic_leg_unavailable":
+        cause = (body.get("registered") or {}).get("reason")
+        cause = "too_few_observations" if cause == "not_enough_data" else cause
+        if cause in REASONS:
+            why, field, fix = REASONS[cause]
+            sentence = f"{sentence}: {why}"
+    return {"code": code, "text": sentence, "field": field, "fix": fix}
+
+
+def _reasons_text(reasons: list[dict[str, Any]]) -> str:
+    return "; ".join(
+        f"{r['text']}: {r['fix']}" if r["fix"].endswith(_A_NEW_TRY) else f"{r['text']} ({r['fix']})"
+        for r in reasons
+    )
+
 
 INTEGRITY_REASONS = ("lookahead_failed", "journal_check_failed")
 """Reasons that come before every other answer (rule 4 of the daily review of 2026-12-24): a look-ahead test that
@@ -485,10 +559,12 @@ TEMPLATES: dict[str, str] = {
                                                          "luck, but its plausible range stays within "
                                                          "{{ numbers.useful_gain | pct }} a year either way, the size "
                                                          "set as useful.",
-    "status.cannot_answer.pending": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the bar of {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
-    "status.cannot_answer.pending.two_sided": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, was further than {{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
-    "status.cannot_answer.pending.less": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it: set evaluation.nulls.draws to {{ numbers.null_draws_proposed | num }} draws and run again.",
+    "status.cannot_answer.pending": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, cleared the bar of {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it",
+    "status.cannot_answer.pending.two_sided": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, was further than {{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }}), and the shuffle test must confirm it",
+    "status.cannot_answer.pending.less": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it",
     "status.cannot_answer": "Cannot answer: {{ reasons_text }}.",
+    "part.shuffle.run": ": run the shuffle test with {{ numbers.null_draws_proposed | num }} draws.",
+    "part.shuffle.years": ", but {{ reasons_text }}.",
     "part.counted_as": " ({{ numbers.count | num }} independent)",
     "part.years_needed": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time: about {{ numbers.years_needed | num }} years of data.",
     "part.years_needed.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time: about {{ numbers.years_needed | num }} years of data.",
@@ -541,44 +617,62 @@ WHY: dict[str, str] = {
 """The plain explanation of each status (``why``), filled with the run's numbers."""
 
 _NEW_TRY = "this counts as a new try"
+
+
+_COUNTS = {True: "it counts as a new try", False: "it is not a new try"}
+
+
+def _step(
+    action: str, field: str | None, why: str, *, about: str | None = None, tail: str | None = ""
+) -> dict[str, Any]:
+    """One step: the ``action`` in words, the sheet ``field`` it changes (None: none), ``new_try`` as the search ledger
+    counts it (``sheet.counts_as_try``), ``why``, and ``plain``, the whole in one sentence to read out. ``tail`` ends
+    it (default: whether it is a new try; None: nothing, for a step that runs nothing)."""
+    new = counts_as_try(field)
+    detail = "" if about is None else f" ({about})"
+    end = "" if tail is None else tail or f"; {_COUNTS[new]}"
+    return {"action": action, "field": field, "new_try": new, "why": f"{why}; {_NEW_TRY}" if new else why,
+            "plain": f"{action}{detail}{end}"}  # fmt: skip
+
+
+def _offer(
+    action: str, field: str | None, why: str, *, about: str | None = None, tail: str | None = ""
+) -> dict[str, Any]:
+    return _step(action, field, why, about=about or why, tail=tail)
+
+
 NEXT: dict[str, list[dict[str, Any]]] = {
     "significant": [
-        {"action": "confirm once on a period kept aside", "field": "period.end", "new_try": True,
-         "why": f"an exploration is confirmed on data it has not seen; {_NEW_TRY}"},
-        {"action": "look at the benchmark comparison", "field": "comparisons", "new_try": False,
-         "why": "a book whose gain is its market exposure passes in a rising market, and passes again on a period "
-                "kept aside"},
+        _offer("confirm once on a period kept aside", "period.end", "an exploration is confirmed on data it has not seen",
+               about="it needs prices from after this test"),
+        _offer("look at the benchmark comparison", "comparisons", "a book whose gain is its market exposure passes in a "
+               "rising market, and passes again on a period kept aside", tail=None),
     ],
     "significant.ic": [
-        {"action": "confirm once on a period kept aside", "field": "period.end", "new_try": True,
-         "why": f"an exploration is confirmed on data it has not seen; {_NEW_TRY}"},
+        _offer("confirm once on a period kept aside", "period.end", "an exploration is confirmed on data it has not seen",
+               about="it needs prices from after this test"),
     ],
     "cannot_conclude.noise": [
-        {"action": "use a longer period", "field": "period.start", "new_try": True,
-         "why": f"more years shrink the noise; {_NEW_TRY}"},
-        {"action": "a calmer version of the strategy, decided before looking at its result", "field": None,
-         "new_try": True, "why": f"less noise lowers the bar; {_NEW_TRY}"},
-        {"action": "accept that these data cannot conclude", "field": None, "new_try": False,
-         "why": "cannot conclude is an answer, not a failure"},
+        _offer("use a longer period", "period.start", "more years shrink the noise"),
+        _offer("try a calmer version of the strategy, decided before looking at its result", "signal",
+               "a steadier result is easier to tell from luck"),
+        _offer("accept that these data cannot conclude", None, "cannot conclude is an answer, not a failure", tail=None),
     ],
     "cannot_conclude.shuffle": [
-        {"action": "look at the book's exposure", "field": "exposure", "new_try": False,
-         "why": "holding the market alone can earn this much"},
-        {"action": "look at the benchmark comparison", "field": "comparisons", "new_try": False,
-         "why": "the gain may come from the market rather than the signal"},
-        {"action": "a different universe, decided before looking at its result", "field": "universe",
-         "new_try": True, "why": f"the names may carry the gain; {_NEW_TRY}"},
+        _offer("look at the book's exposure", "exposure", "holding the market alone can earn this much", tail=None),
+        _offer("look at the benchmark comparison", "comparisons", "the gain may come from the market rather than the signal",
+               tail=None),
+        _offer("try other instruments, decided before looking at the result", "universe", "the names may carry the gain"),
     ],
     "cannot_conclude.shuffle.ic": [
-        {"action": "a different signal or universe, decided before looking at its result", "field": None,
-         "new_try": True, "why": f"books without the signal's information show links as strong; {_NEW_TRY}"},
-        {"action": "accept that these data cannot conclude", "field": None, "new_try": False,
-         "why": "cannot conclude is an answer, not a failure"},
+        _offer("try a different signal or other instruments, decided before looking at the result", "signal",
+               "books without the signal's information show links as strong"),
+        _offer("accept that these data cannot conclude", None, "cannot conclude is an answer, not a failure", tail=None),
     ],
     "no_useful_gain": [
-        {"action": "stop here", "field": None, "new_try": False, "why": "the gain is too small to be worth having"},
-        {"action": "a different hypothesis", "field": "hypothesis", "new_try": True,
-         "why": f"another idea, not a tuned version of this one; {_NEW_TRY}"},
+        _offer("stop here", None, "the gain is too small to be worth having", tail=None),
+        _offer("try a different idea", "hypothesis", "another idea, not a tuned version of this one",
+               about="not a tuned version of this one", tail="; its count of tries starts again"),
     ],
 }  # fmt: skip
 """The next actions a client may offer, by status (and case). None tunes a strategy until it passes."""
@@ -846,11 +940,13 @@ def conclude(
     body: Mapping[str, Any], *, useful_gain: float, volatility_annual: float | None, net_mean_annual: float | None,
     useful_gain_source: Literal["sheet", "default", "threshold"] = "sheet", count: float | None = None, tries: int | None = None,
     corrected_p: float | None = None, computed_later: bool = False, reference_compounded: float | None = None,
-    restated_from: Mapping[str, Any] | None = None,
+    restated_from: Mapping[str, Any] | None = None, shuffle: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The ``conclusion`` block of a result body (see docs/BACKTEST.md, The conclusion). ``count``, ``tries`` and
     ``corrected_p`` restate it on another count (today's, for a result read later); ``restated_from`` names the
-    stored route a restated ``corrected_p`` replaces (``{correction, stored_p}``, ``conclusion_of``). Non-finite
+    stored route a restated ``corrected_p`` replaces (``{correction, stored_p}``, ``conclusion_of``). ``shuffle``
+    describes the sheet's shuffle test for the steps about it: ``{kind, years_needed, names}``, the years the time shift
+    needs when the period is too short for it (else None), and the number of instruments (None when it varies). Non-finite
     inputs read as missing. A result whose look-ahead test failed or whose journal fails its check cannot answer,
     ahead of every other answer (``INTEGRITY_REASONS``)."""
     from quant_lab.backtest.evaluate import DECISION_LEVEL
@@ -884,7 +980,7 @@ def conclude(
         "threshold_annual": None if leg is None or not is_return else leg.threshold * PERIODS_PER_YEAR,
         "useful_gain": float(useful_gain), "useful_gain_source": useful_gain_source,
         "volatility_annual": volatility_annual, "years_needed_cap": YEARS_NEEDED_CAP,
-        "null_draws_proposed": PROPOSED_NULL_DRAWS,
+        "null_draws_proposed": PROPOSED_NULL_DRAWS, "shuffle": None if shuffle is None else dict(shuffle),
         "corrected_p_restated_from": None if restated_from is None else dict(restated_from),
     }  # fmt: skip
     numbers["beta"], numbers["alpha_p"], numbers["market_unmeasured"] = _market(body, leg)
@@ -959,16 +1055,15 @@ def conclude(
     )
     reasons = []
     for code in codes:
-        sentence, field, fix = REASONS.get(code, (code.replace("_", " "), None, "read the run's disclosures"))
-        reasons.append({"code": code, "text": sentence, "field": field, "fix": fix})
+        reasons.append(_reason(code, body, shuffle))
     block: dict[str, Any] = {
         "label": "exploratory", "status": status, "case": case, "gain": gain, "numbers": numbers,
-        "reasons": reasons, "reasons_text": "; ".join(f"{r['text']} ({r['fix']})" for r in reasons),
+        "reasons": reasons, "reasons_text": _reasons_text(reasons),
         "computed_later": bool(computed_later),
     }  # fmt: skip
     block["text"] = _status_text(block, leg, status, case)
     block["why"] = fill(WHY[_why_key(leg, status, case)], block)
-    block["next"] = _next(status, case, reasons, leg is not None and leg.quantity == "signal_link")
+    block["next"] = _next(status, case, reasons, leg is not None and leg.quantity == "signal_link", shuffle)
     if leg is not None and leg.quantity == "alpha":  # alpha already removes the market exposure
         block["next"] = [a for a in block["next"] if a["field"] != "comparisons"]
     return json_safe(block)
@@ -1063,6 +1158,8 @@ def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str)
             key += ".pending" + (".two_sided" if two else ".less" if less else "")
         text = fill(TEMPLATES[key], block)
         if pending:
+            short = block["reasons"][0]["field"] == "period.start"
+            text += fill(TEMPLATES["part.shuffle.years" if short else "part.shuffle.run"], block)
             text += _market_part(block, leg)
         return text + (TEMPLATES["gain.useful_changed"] if nb["useful_gain_changed"] else "")
     if status == "significant":
@@ -1115,16 +1212,42 @@ def _market_part(block: dict[str, Any], leg: Leg | None) -> str:
     return TEMPLATES["part.beta.unmeasured"] if nb["market_unmeasured"] else ""
 
 
-def _next(status: str, case: str, reasons: list[dict[str, Any]], ic: bool = False) -> list[dict[str, Any]]:
-    if status == "cannot_answer":
-        out = []
-        for r in reasons:  # a fix that changes the sheet makes a new variant; more null draws do not
-            field = r["field"]
-            new = field is not None and not field.startswith("evaluation.nulls")
-            out.append({"action": r["fix"], "field": field, "new_try": new,
-                        "why": f"{r['text']}; {_NEW_TRY}" if new else r["text"]})  # fmt: skip
-        return out
-    key = status if status in NEXT else f"{status}.{case}"
-    if ic and f"{key}.ic" in NEXT:
-        key = f"{key}.ic"
-    return [dict(a) for a in NEXT[key]]
+def _next(
+    status: str, case: str, reasons: list[dict[str, Any]], ic: bool = False, shuffle: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:  # fmt: skip
+    if status != "cannot_answer":
+        key = status if status in NEXT else f"{status}.{case}"
+        if ic and f"{key}.ic" in NEXT:
+            key = f"{key}.ic"
+        return [dict(a) for a in NEXT[key]]
+    out = []
+    for r in reasons:
+        code, text, field, fix = r["code"], r["text"], r["field"], r["fix"]
+        if fix.endswith(_A_NEW_TRY):  # the period is too short for the time shift
+            out.append(_step(f"{text}: {fix.removesuffix(_A_NEW_TRY)}", field, text, tail=_A_NEW_TRY))
+        elif code == "nulls_not_run":
+            out.append(
+                _step(fix, field, text, about=None if shuffle is None else SHUFFLE_WORDS[shuffle["kind"]])
+            )
+        elif code == "not_recorded":
+            out.append(_step(fix, field, text, tail=f": {_NOT_COUNTED}"))
+        else:
+            out.append(_step(fix, field, text, tail=None if fix == REPORT_IT else ""))
+        if field == "period.start" and "shuffle test" in text and _can_exchange(shuffle):
+            out.append(
+                _step(
+                    "use the shuffle test that gives the scores to other instruments",
+                    "evaluation.nulls.kind",
+                    text,
+                )
+            )
+    return out
+
+
+def _can_exchange(shuffle: Mapping[str, Any] | None) -> bool:
+    """Whether the instruments are enough for a relabelling to reach a p below the level."""
+    from quant_lab.backtest.evaluate import DECISION_LEVEL
+    from quant_lab.backtest.nulls import null_p_floor
+
+    names = (shuffle or {}).get("names")
+    return names is not None and names > 1 and null_p_floor(int(names), PROPOSED_NULL_DRAWS) < DECISION_LEVEL

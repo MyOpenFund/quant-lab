@@ -272,7 +272,7 @@ def test_block_recomputes_from_stored_body(name, request):
     n = stored["numbers"]
     again = conclude(body, useful_gain=n["useful_gain"], volatility_annual=n["volatility_annual"],
                      net_mean_annual=stored["gain"]["net_annual"],
-                     reference_compounded=stored["gain"]["reference_compounded"])  # fmt: skip
+                     reference_compounded=stored["gain"]["reference_compounded"], shuffle=n["shuffle"])  # fmt: skip
     assert again == stored
 
 

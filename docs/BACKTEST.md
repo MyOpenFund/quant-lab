@@ -339,6 +339,7 @@ filled. A run whose journal fails its check gives no answer (`[journal_check_fai
 
 The report of a run whose sheet has a `brief` opens with the same table, under "What was tested",
 and with the notes on its data, read from the `freeze.json` that `backtest run` copies into the run directory.
+Its ids and hashes come last, under "How to find this run again", and the two questions stand above the two answers.
 
 ## Clocks
 
@@ -2175,7 +2176,7 @@ catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful g
 (`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
 sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
 line reads "No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
-sheet, the period included, has `new_try: true`. A run whose useful gain changed after earlier runs of its family
+sheet, the period included, has `new_try: true`; more shuffle draws alone do not. A run whose useful gain changed after earlier runs of its family
 says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
 
 **Calibration.** On search families with a known truth, a lucky best of 20 variants is `significant` at about
@@ -2183,7 +2184,12 @@ the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in a
 [INFERENCE.md](INFERENCE.md#search-and-multiplicity) (The conclusion, measured).
 
 `conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
-(`{action, field, new_try, why}`; an action that makes a new variant says it counts as a new try).
+(`{action, field, new_try, why, plain}`). `plain` is the step in one sentence to read out, without a field name; `field` is
+where the sheet changes. `new_try` is what the search ledger counts: true when another value of `field` makes another
+variant (`sheet.counts_as_try`), so more shuffle draws are not a new try and another kind of shuffle test is. A step that
+runs nothing says nothing of tries. `numbers.shuffle` (`{kind, years_needed, names}`) is what the steps about the shuffle test
+read: a period too short for it is offered a longer one, and the scores are given to other instruments only when there are
+enough of them for a small p.
 `conclusion.computed_later` marks a block built for a result that had none.
 
 **What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`
