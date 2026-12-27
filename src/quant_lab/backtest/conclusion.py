@@ -507,6 +507,8 @@ TEMPLATES: dict[str, str] = {
     "swings.down": " Its average day is ahead, which is what the test reads; its swings cost more than that once "
                    "compounded.",
     "swings.up": " Its average day is behind, which is what the test reads; compounding turns that around.",
+    "beats.other": " The test below reads another comparison: {{ gain.reference_words }}",
+    "beats.other.alpha": " The test below reads another comparison: {{ gain.reference_words }}.",
     "link.slope": "The signal's slope on the next returns is {{ gain.vs_reference | num }} per unit of score; a slope is not a gain in money.",
     "link.correlation": "The signal's average rank correlation with the next returns is {{ gain.vs_reference | num }}; a correlation is not a gain in money.",
     "link.unmeasured": "Not measured: the link with the next returns could not be computed.",
@@ -972,6 +974,14 @@ def _gain(
         and (vs_comp > 0.0) != (vs > 0.0)
     ):
         tail += say("swings.down" if vs > 0.0 else "swings.up")
+    if relative and ref_words != words:  # the benchmark was asked about, the test judges something beside it
+        if reference_compounded is None:
+            tail += say("beats.other.alpha")
+        else:
+            sizes["reference_size"] = abs(reference_compounded)
+            moved = {"yes": "gained", "no": "lost", "even": "level"}[_side(_shown(reference_compounded))]
+            tail += say("beats.other", f"beats.{moved}")
+            sizes["reference_size"] = abs(ref)
     if alone:  # cash that earns nothing: the two questions are one
         ask("money", MONEY_QUESTION, money, money_text + tail)
         return done()

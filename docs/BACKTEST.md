@@ -302,8 +302,10 @@ and from a store, to 1e-9. It runs only where the installed market-data has `pri
   `brief.DEFAULTS` and recorded as `default` in `brief.decided`; what the draft gives is recorded as `person`, unless its
   own `brief.decided` says `default` (a choice the client made). After it, `validate_sheet` has no open question.
   `hypothesis: {benchmark: SPY}` asks whether the idea beats SPY: a frozen name alone is enough, the quantity becomes
-  `active_return`, and SPY is compared with, not traded, unless the draft lists it among its instruments or it is the only
-  one frozen. The period stays inside its prices too. A name without a frozen price is `[draft_other_data]`.
+  `active_return`, and SPY is compared with, not traded (the recap says "SPY: only to compare"), unless the draft lists it among its instruments or it is the only
+  one frozen. The test judges the lead over SPY itself, as asked: `evaluation.net_leg.against` is `cash`
+  (the plain leg), so a lead that comes from holding more than the money, or a shortfall from holding less, is part of the
+  answer; a draft that sets `equal_weight` is judged against SPY held at the rule's average position. The period stays inside SPY's prices too. A name without a frozen price is `[draft_other_data]`.
   A start before the first day the signal can be computed is moved to that day. When prices are known some minutes after
   the close, `schedule.close_margin` waits for them (`sheet.MARGIN_MAX_MINUTES` at most). A short side nobody asked for is
   closed in the sheet itself (`quantile.short: none`, `top_k.short_k: 0`, else `long_only`). A block of the wrong kind is
@@ -2112,7 +2114,7 @@ test: a book can lose money and beat its benchmark, or the reverse, and neither 
   lost 3.0 % a year)". The question names the reference in plain words: cash, the benchmark by its name, "the same
   instrument held all the time at the same average position" (`matched_book`; "the same instruments held in equal parts
   …" for several). For an `active_return` or `alpha` hypothesis it is the benchmark the person named, held in full
-  (`gain.benchmark_compounded`), also when the test judges the net leg. Without a compounded figure on both sides it says
+  (`gain.benchmark_compounded`), also when the test judges the net leg; the answer then names the other comparison and its figure. Without a compounded figure on both sides it says
   which average day does better. `answer` is about beating, whatever the hypothesis says; for `less` a sentence adds
   whether the hypothesis holds.
 - `link`: alone for a `signal_link` hypothesis, which is no return.

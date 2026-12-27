@@ -440,9 +440,9 @@ def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
     said = cli_run(draft, frozen, d / name, d / "led", idea=name)
     rows = {x.what: x for x in said.rows}
     assert rows["The question"].choice == "does it beat SPY?" and rows["The question"].by == "you"
-    assert rows["Compared with"].choice.startswith(
-        "SPY held all the time; or, when the rule holds on average 20 %"
-    )
+    assert rows["Compared with"].choice.startswith("SPY held all the time; a gain under 1 %")
+    only = {"others": "AAA, BBB (SPY: only to compare)", "one": "AAA (SPY: only to compare)", "itself": "SPY"}
+    assert rows["Instruments"].choice == only[name]
     assert len(said.rows) <= 12 and not any("SPY is in the data and is not part" in n for n in said.notes)
     a, r = short_answer(d / name), result(d / name)
     first, second = a["questions"]
@@ -460,7 +460,11 @@ def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
     )
     report = rb.render_backtest_report(d / name)
     assert report.index("### Does it beat SPY?") < report.index("### Does it make money?")
-    assert "SPY" in a["conclusion"] or "result" in a["conclusion"] or "Cannot answer" in a["conclusion"]
+    # the conclusion is about what was asked, SPY itself, and never about SPY at another position
+    assert g["reference"] == "benchmark" and r["decision"]["analytic_leg"] == "registered"
+    assert "average position" not in g["text"] + a["conclusion"]
+    if first["answer"] == "no":
+        assert "this lead over" not in a["conclusion"] or "average day is ahead" in first["text"]
 
 
 def test_a_benchmark_without_prices_is_refused(versus):

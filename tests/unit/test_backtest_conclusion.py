@@ -1387,6 +1387,10 @@ def test_a_relative_question_comes_first_and_is_about_the_benchmark(quantity):
     c = concl(b, reference_compounded=0.04, benchmark_compounded=0.08)
     assert c["gain"]["questions"][0]["question"] == "Does it beat SPY?"  # what was asked, not what is judged
     assert "this lead over SPY held at the same average position could be luck" in c["text"]
+    # the two comparisons are named when the test judges another one than the question's
+    assert c["gain"]["questions"][0]["text"].endswith(
+        "The test below reads another comparison: SPY held at the same average position (it gained 4.0 % a year)."
+    )
     assert c["gain"]["gains"] == "yes"  # as before: the judged reference
 
 

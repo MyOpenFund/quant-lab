@@ -312,6 +312,7 @@ def complete(draft: Mapping[str, Any], frozen: Frozen, *, idea_id: str) -> Strat
 
     ``hypothesis.benchmark`` may be a frozen name alone (``SPY``): the question is then whether the rule beats it
     (``active_return`` unless the draft says otherwise), and it is not traded unless the draft lists it.
+    The test then judges the lead over the benchmark itself (``evaluation.net_leg.against: cash``, the plain leg).
 
     A start before the first day the signal can be computed is moved to it, an end after the last price to that day.
     ``[draft_incomplete]`` for what no default can settle or a block of the wrong kind; ``[history_too_short]`` when the
@@ -411,6 +412,10 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
         decided["hypothesis.quantity"] = chosen_by("hypothesis.benchmark")
     fill("hypothesis.quantity", DEFAULTS["hypothesis.quantity"])
     fill("hypothesis.direction", DEFAULTS["hypothesis.direction"])
+    if versus is not None and raw["hypothesis"]["quantity"] == "active_return":
+        # asked "does it beat SPY", the test judges the lead over SPY itself, not over SPY held at the rule's average
+        path = "evaluation.net_leg.against"
+        fill(path, "cash")
     for path in ("schedule.time", "execution.availability.cutoff_local", "cash.rate", "cash.short_borrow_bp",
                  "evaluation.useful_gain", "evaluation.nulls.draws", "evaluation.nulls.kind"):  # fmt: skip
         fill(path, DEFAULTS[path])
@@ -1047,7 +1052,9 @@ def sheet_details(
         ):
             r.add(what, value if isinstance(value, str) else _percent(value), f"portfolio.{field}")
     st = sheet.universe.static
-    r.add("Instruments", ", ".join(st.entities) if st else _named(sheet),
+    versus = _benchmark(sheet)
+    beside = f" ({versus}: only to compare)" if st and versus and versus not in st.entities else ""
+    r.add("Instruments", f"{', '.join(st.entities)}{beside}" if st else _named(sheet),
           "universe.static.entities" if st else "universe.members")  # fmt: skip
     r.add("From", sheet.period.start.isoformat(), "period.start")
     r.add("To", f"{sheet.period.end.isoformat()} ({_years(sheet)})", "period.end")
@@ -1088,7 +1095,12 @@ def sheet_details(
     asked = [f"hypothesis.{f}" for f in ("quantity", *(("benchmark",) if _benchmark(sheet) else ()),
              *(("direction",) if h is not None and h.direction != "greater" else ()))]  # fmt: skip
     r.add("The question", _the_question(sheet), *asked, also=("hypothesis",))
-    r.add("Judged against", _judged(sheet), *asked, also=("evaluation.net_leg.exposure_threshold",))
+    r.add(
+        "Judged against",
+        _judged(sheet),
+        *asked,
+        also=("evaluation.net_leg.exposure_threshold", "evaluation.net_leg.against"),
+    )
     r.add("Useful from", f"{_percent(effective_useful_gain(sheet))} a year", "evaluation.useful_gain")
     r.add("Shown beside", _beside(sheet), "evaluation.baselines", also=("evaluation.equal_weight.exposure",))
     draws = sheet.evaluation.nulls.draws

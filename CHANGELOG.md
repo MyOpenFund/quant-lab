@@ -9,8 +9,8 @@
   fields: `conclusion.gain.questions`, `judged`, `reference_words`, `benchmark_compounded`, and `questions` in the short
   answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words.
 - **Beat a benchmark from a draft.** `hypothesis: {benchmark: SPY}` is enough: the question becomes whether the idea beats SPY,
-  which is compared with and not traded. The recap has a row that says which question the test answers. The guide from an
-  idea to a test asks "make money, or beat something?" when the person's words leave it open.
+  which is compared with and not traded ("SPY: only to compare"). The test judges the lead over SPY
+  itself. The recap has a row that says which question the test answers. The guide from an idea to a test asks "make money, or beat something?" when the person's words leave it open.
 - **The sentence on costs** ("the costs turn it into a loss") was decided on average days and shown beside compounded figures:
   it appeared when the costs were too small to explain the gap shown. It now uses the figures shown, and gives the costs.
 - "The matched book" is now said in plain words: the same instrument held all the time at the same average position.

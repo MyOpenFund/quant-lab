@@ -58,6 +58,7 @@ The recap says who decided each thing, you or a default, and ends with a questio
 On FUND. Buy when the price is above its 200-day average, and the 5-day RSI of the price is below 30. On a day when the buy condition is not true, leave the position when the price is above its 10-day average. Keep the position until then, 126 sessions at most after the last signal.
 
 | Signal | long_when: `close > average(close, 200) and rsi(5) < 30`; exit_when: `close > average(close, 10)` | you (126 sessions: default) |
+| Instruments | FUND (INDEX: only to compare) | you |
 | Period | 2015-10-16 to 2024-12-31 (9.2 years) | default |
 | Trades | every session, decided at the close (16:00 New York on a regular day), done at the next session's close | default |
 | Costs and cash | 0.05 % of each trade; cash earns nothing | default |
@@ -66,7 +67,7 @@ On FUND. Buy when the price is above its 200-day average, and the 5-day RSI of t
 Does this look right? Shall I run it? (yes / no)
 ```
 
-The answer, on these made-up prices:
+The answer, on these made-up prices (what could come next follows it):
 
 ```text
 Return a year -5.6 %, volatility 7.0 %, worst fall -42.4 %.
@@ -81,15 +82,11 @@ No: -5.6 % a year after costs.
 
 **Can we conclude?**
 
-No useful gain over INDEX held at the same average position: even its best plausible case stays below the 1.0 % a year set as useful.
-
-What could come next:
-
-- Stop here (even the best plausible case is too small to be worth having).
-- Try a different idea (not a tuned version of this one); its count of tries starts again.
+Cannot conclude: this shortfall against INDEX could be luck. Its tested Sharpe ratio is -0.42; to be told apart from luck it had to exceed 0.55 here, over 9 years with 1 try counted. To catch a true Sharpe ratio of 0.05, the useful gain, most of the time would take more than 100 years of data: these data cannot settle it.
 ```
 
-Two "no": that is a result too, and it took a minute. With real prices, replace the second and third commands by one, such as
+Two "no", and luck not ruled out: that is a result too, and it took a minute. With real prices, replace the second
+and third commands by one, such as
 `quant-lab data freeze --instruments QQQ,SPY --start 2005-01-03 --end 2024-12-31 --out frozen` (extra `[market]`, and a
 provider's key in the environment).
 
