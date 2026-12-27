@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -37,6 +38,19 @@ def _load(name: str) -> xcals.ExchangeCalendar:
 
 
 _CLOSES: dict[str, dict[date, datetime]] = {}  # session closes already computed, per calendar name
+_DATES: dict[
+    str, tuple[list[date], frozenset[date]]
+] = {}  # the sessions as dates, sorted and as a set, per name
+
+
+def _dates(name: str) -> tuple[list[date], frozenset[date]]:
+    """The sessions of calendar ``name`` as plain dates: a run asks for them several times at each decision, and
+    a look-up here costs far less than one in a pandas index."""
+    out = _DATES.get(name)
+    if out is None:
+        days = [ts.date() for ts in _load(name).sessions]
+        out = _DATES[name] = (days, frozenset(days))
+    return out
 
 
 class TradingCalendar:
@@ -71,10 +85,16 @@ class TradingCalendar:
         return ts
 
     def is_session(self, d: date) -> bool:
+        if type(d) is date and d in _dates(self.name)[1]:
+            return True
         return bool(self._cal.is_session(self._check(d)))
 
     def next_session(self, d: date) -> date:
         """The first session strictly after ``d`` (``d`` need not be a session)."""
+        if type(d) is date:
+            days = _dates(self.name)[0]
+            if days[0] <= d < days[-1]:
+                return days[bisect_right(days, d)]
         ts = self._check(d)
         sessions = self._cal.sessions
         pos = sessions.searchsorted(ts, side="right")
@@ -102,6 +122,10 @@ class TradingCalendar:
 
     def sessions_in_range(self, start: date, end: date) -> list[date]:
         """The sessions from ``start`` to ``end`` inclusive, in order (both inside the calendar range)."""
+        if type(start) is date and type(end) is date:
+            days = _dates(self.name)[0]
+            if days[0] <= start and end <= days[-1] and start <= end:
+                return days[bisect_left(days, start) : bisect_right(days, end)]
         lo, hi = self._check(start), self._check(end)
         if hi < lo:
             return []
