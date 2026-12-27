@@ -780,3 +780,68 @@ def test_a_run_refuses_a_folder_that_changed(tmp_path, capsys):
         fh.write(b"x")
     assert main(["backtest", "run", str(path), "--ledger", str(tmp_path / "l")]) == 1
     assert "frozen_changed" in capsys.readouterr().err and not (tmp_path / "l").exists()
+
+
+def _reads(frozen, sheet_folder, path):
+    """A sheet kept in ``sheet_folder`` that reads the frozen folder's prices at ``path``."""
+    s = complete(IDEAS["trend"] | {"period": SHORT}, frozen, idea_id="i")
+    raw = s.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    raw["sources"]["prices"]["config"]["path"] = path
+    sheet_folder.mkdir(exist_ok=True)
+    out = sheet_folder / "s.yaml"
+    out.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return out
+
+
+def _run_command(sheet, tmp_path):
+    from quant_lab.cli import main
+
+    argv = ["backtest", "run", str(sheet), "--out", str(tmp_path / "r"), "--ledger", str(tmp_path / "l"),
+            "--no-lookahead", "--degraded-ok"]  # fmt: skip
+    return main(argv)
+
+
+@pytest.mark.parametrize("where", ["inside", "outside", "absolute", "linked"])
+@pytest.mark.parametrize(
+    ("replaced", "aside", "code"),
+    [(True, False, "frozen_changed"), (True, True, "not_frozen"), (False, True, "not_frozen")],
+)
+def test_a_run_checks_the_frozen_folder_wherever_the_sheet_is(where, replaced, aside, code, tmp_path, capsys):
+    from quant_lab.connect.freeze import set_earlier_aside
+
+    frozen = freeze(tmp_path)
+    other = freeze(tmp_path / "other", seed=8)
+    folder, path = {
+        "inside": (frozen.folder, PRICES_FILE),
+        "outside": (tmp_path, f"data/{PRICES_FILE}"),
+        "absolute": (tmp_path / "far", str(frozen.folder / PRICES_FILE)),
+        "linked": (tmp_path / "far", PRICES_FILE),
+    }[where]
+    sheet = _reads(frozen, folder, path)
+    if where == "linked":
+        (folder / PRICES_FILE).symlink_to(frozen.folder / PRICES_FILE)
+    if replaced:
+        (frozen.folder / PRICES_FILE).write_bytes((other.folder / PRICES_FILE).read_bytes())
+    if aside:
+        set_earlier_aside(frozen.folder)
+    assert _run_command(sheet, tmp_path) == 1
+    assert code in capsys.readouterr().err and not (tmp_path / "l").exists()
+
+
+def test_a_sheet_outside_an_intact_folder_keeps_its_notes(tmp_path):
+    from quant_lab.connect.freeze import FREEZE_FILE
+
+    frozen = freeze(tmp_path)
+    assert _run_command(_reads(frozen, tmp_path, f"data/{PRICES_FILE}"), tmp_path) == 0
+    assert (tmp_path / "r" / FREEZE_FILE).read_bytes() == (frozen.folder / FREEZE_FILE).read_bytes()
+
+
+def test_a_plain_prices_file_is_not_checked(tmp_path):
+    from quant_lab.connect.freeze import FREEZE_FILE
+
+    frozen = freeze(tmp_path)
+    plain = tmp_path / "plain"
+    sheet = _reads(frozen, plain, PRICES_FILE)
+    (plain / PRICES_FILE).write_bytes((frozen.folder / PRICES_FILE).read_bytes())
+    assert _run_command(sheet, tmp_path) == 0
+    assert not (tmp_path / "r" / FREEZE_FILE).exists()

@@ -112,7 +112,7 @@ from quant_lab.backtest.jobs import (
 from quant_lab.backtest.sheet import load_sheet_raw
 from quant_lab.brief import answer_markdown, complete, recap, short_answer, write_sheet
 from quant_lab.connect import freeze_file, freeze_market, live_estimate, load_frozen
-from quant_lab.connect.freeze import FREEZE_FILE, PRICES_FILE
+from quant_lab.connect.freeze import EARLIER_FILE, FREEZE_FILE, PRICES_FILE
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -676,10 +676,22 @@ def _refuse_sheet_inside(sheet_path: Path, out: Path) -> None:
 
 
 def _frozen_beside(sheet, base: Path):
-    """The frozen folder ``base`` when the sheet reads its prices (``[frozen_changed]`` when it moved since its recap
-    could be shown), else None."""
-    reads = any(s.config.get("path") == PRICES_FILE for s in sheet.sources.values())
-    return load_frozen(base) if reads and (base / FREEZE_FILE).exists() else None
+    """The frozen folder the sheet reads its prices from, wherever the sheet lies, else None. ``[frozen_changed]`` when
+    it moved since its recap could be shown, ``[not_frozen]`` when a new freeze stopped there and left the earlier
+    prices. A ``prices.parquet`` in a folder no freeze wrote is a plain file."""
+    found = None
+    for source in sheet.sources.values():
+        path = source.config.get("path")
+        if not isinstance(path, str) or Path(path).name != PRICES_FILE:
+            continue
+        given = base / path
+        for folder in dict.fromkeys(
+            (given.parent, given.resolve().parent)
+        ):  # a link beside or into the folder
+            if (folder / FREEZE_FILE).exists() or (folder / EARLIER_FILE).exists():
+                frozen = load_frozen(folder)
+                found = frozen if found is None else found
+    return found
 
 
 def _backtest_run(args: argparse.Namespace) -> int:

@@ -251,7 +251,8 @@ The folder holds `prices.parquet` (the `SeriesFrame` columns; series `close`, `d
 `freeze.json` (the sheet's `sources` and `instruments` blocks, the entities, the coverage, the notes and the
 hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of either moved. A new
 freeze refused before it saves anything leaves the earlier one whole; a market read that stops midway sets the earlier
-`freeze.json` aside, so `load_frozen` refuses the folder instead of giving the earlier data. The path in the
+`freeze.json` aside, so `load_frozen` refuses the folder (`[not_frozen]`) instead of giving the earlier data. `backtest run` makes
+the same check on the folder of any `prices.parquet` the sheet reads, wherever the sheet lies; a folder no freeze wrote is not checked. The path in the
 `sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
 path of the machine and no reading time is written, so the same data gives the same `sha256`.
 
