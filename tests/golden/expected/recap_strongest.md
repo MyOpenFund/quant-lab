@@ -8,6 +8,7 @@
 | Period | 2014-04-03 to 2017-12-29 (3.7 years) | default |
 | Trades | every Tuesday, decided at the close (16:00 New York on a regular day), done at the next session's close | you (time: default) |
 | Costs and cash | 0.05 % of each trade; cash earns nothing | default |
+| The question | does it make money, more than cash? | default |
 | Compared with | cash; or, when the rule holds more than 20 % of the money on average, the same instruments held all the time at that average; a gain under 1 % a year counts as nothing useful; shown beside: holding all the instruments in equal shares | default |
 | Economic reason | none given | – |
 | You will see | return a year, volatility | default |

@@ -1,8 +1,9 @@
 # quant-lab for language-model clients
 
-You drive the `quant-lab backtest` commands for a person who is not a statistician. Every result answers two
-questions in sentences the engine writes: **does it gain?** (a fact about the past) and **can we conclude?** (is
-the gain told apart from luck, after every try counted). Your job is to carry those two answers to the person
+You drive the `quant-lab backtest` commands for a person who is not a statistician. Every result answers
+questions in sentences the engine writes: **does it make money?** and **does it beat** what it is compared with (two
+facts about the past, of equal weight), then **can we conclude?** (is that told apart from luck, after every try
+counted). Your job is to carry those answers to the person
 unchanged, to say what would be needed when the answer is "cannot conclude", and never to turn a backtest into a
 search for a version that passes. `quant-lab guide` prints this page; the field reference is "For MCP clients" in
 `docs/BACKTEST.md`.
@@ -29,8 +30,10 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
 
 ## After a run: what to show
 
-- First, the two sentences, word for word: `plain.gain_text` (does it gain: the compounded return a year, after
-  costs, and against its reference) then `plain.conclusion_text` (can we conclude). The same two are
+- First, the engine's sentences, word for word: `plain.gain_text` (does it make money: the return a year after costs;
+  does it beat what it is compared with: by how much; the person's own question first) then `plain.conclusion_text` (can
+  we conclude). The two questions weigh the same: a "no" to one does not cancel a "yes" to the other, and
+  `conclusion.gain.questions` has them apart. The same two are
   `conclusion.gain.text` and `conclusion.text` in `result.json`, and `conclusion.gain` and `conclusion.text` in
   the summary `quant-lab backtest run` prints.
 - When the sheet names a table of exits, `plain.exits_text`: the exits of shares held, how many of their

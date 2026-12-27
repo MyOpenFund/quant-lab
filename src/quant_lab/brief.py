@@ -36,11 +36,13 @@ import pandas as pd
 import yaml
 
 from quant_lab.backtest.conclusion import (
+    LINK_QUESTION,
     REASONS,
     SENTENCE_PCT_DECIMALS,
     SHUFFLE_WORDS,
     conclusion_of,
     fill,
+    gain_questions,
 )
 from quant_lab.backtest.explain import explain_sheet, fmt_number, main_null, rule_sentences
 from quant_lab.backtest.journal import check_journal
@@ -156,9 +158,8 @@ METRIC_WORDS = {
 }
 PERCENT_METRICS = ("cagr", "volatility", "max_drawdown", "hit_rate", "costs")
 
-GAIN_QUESTION = "Does it gain?"
 CONCLUDE_QUESTION = "Can we conclude?"
-"""The two questions the engine's two sentences answer, shown above them."""
+"""The question after those of the gain block (``conclusion.gain.questions``)."""
 
 NEVER_TRADED = "The rule never bought or sold over this period."
 
@@ -309,6 +310,9 @@ def complete(draft: Mapping[str, Any], frozen: Frozen, *, idea_id: str) -> Strat
     filled here is ``default``. The data blocks come from ``frozen``; a draft may set an instrument class's
     other fields (``cost_bp``) and pick among the frozen names, nothing else (``[draft_other_data]``).
 
+    ``hypothesis.benchmark`` may be a frozen name alone (``SPY``): the question is then whether the rule beats it
+    (``active_return`` unless the draft says otherwise), and it is not traded unless the draft lists it.
+
     A start before the first day the signal can be computed is moved to it, an end after the last price to that day.
     ``[draft_incomplete]`` for what no default can settle or a block of the wrong kind; ``[history_too_short]`` when the
     signal can be computed on no day, ``[prices_too_late]`` when no decision knows the price it needs, with what to
@@ -370,11 +374,12 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
     decided = {p: v for p, v in decided.items() if not _frozen_path(p, frozen)}
     raw.setdefault("schedule", {})["calendar"] = calendar
     decided.pop("schedule.calendar", None)
+    versus = _draft_benchmark(raw, frozen)
     universe = raw.setdefault("universe", {}).setdefault("static", {})
     if "entities" not in universe:
         if not frozen.entities:
             raise _refuse("draft_incomplete", "no instrument was found: there is nothing to test")
-        universe["entities"] = list(frozen.entities)
+        universe["entities"] = [e for e in frozen.entities if e != versus] or list(frozen.entities)
         path = "universe.static.entities"
         decided[path] = chosen_by(path)  # the instruments the data were asked for
     fill("universe.static.selected_at", DEFAULTS["universe.static.selected_at"])
@@ -400,6 +405,10 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
         fill("schedule.daily", DEFAULTS["schedule.daily"])
     for name in raw["instruments"]:
         fill(f"instruments.{name}.cost_bp", DEFAULTS["cost_bp"])
+    if versus is not None and "quantity" not in raw["hypothesis"]:
+        raw["hypothesis"]["quantity"] = "active_return"
+        # naming a benchmark asks whether it is beaten
+        decided["hypothesis.quantity"] = chosen_by("hypothesis.benchmark")
     fill("hypothesis.quantity", DEFAULTS["hypothesis.quantity"])
     fill("hypothesis.direction", DEFAULTS["hypothesis.direction"])
     for path in ("schedule.time", "execution.availability.cutoff_local", "cash.rate", "cash.short_borrow_bp",
@@ -409,14 +418,15 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
         fill("evaluation.baselines", list(DEFAULTS["evaluation.baselines"]))
         fill("evaluation.equal_weight.exposure", DEFAULTS["evaluation.equal_weight.exposure"])
 
-    closes = _closes(frozen)
+    prices = _closes(frozen)
     names = [str(e) for e in universe["entities"]]
-    closes = closes[closes["entity"].isin(names)]
+    closes = prices[prices["entity"].isin(names)]
     if closes.empty:
         raise _refuse("draft_other_data", "none of the instruments of the draft is in the frozen data")
     need = _sessions_needed(model["name"], str(model["version"]), params)
     own = _own_price(raw["schedule"]["time"], calendar, min(closes["valid_date"]), max(closes["valid_date"]))
-    _fill_period(raw, decided, closes, calendar, need if own else need + 1)
+    against = prices[prices["entity"] == versus]
+    _fill_period(raw, decided, closes, calendar, need if own else need + 1, against)
     if raw["schedule"]["time"] == "close" and "close_margin" not in raw["schedule"]:
         coverable = _delays(closes, calendar)
         coverable = coverable[coverable <= MARGIN_MAX_MINUTES]
@@ -492,9 +502,35 @@ def _asks_short(params: Mapping[str, Any], portfolio: Mapping[str, Any]) -> bool
     )
 
 
-def _fill_period(raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, need: int) -> None:
+def _draft_benchmark(raw: dict, frozen: Frozen) -> str | None:
+    """The benchmark a draft names, written as the sheet names it, and refused when no price was frozen for it."""
+    given = raw.get("hypothesis", {}).get("benchmark")
+    if given is None:
+        return None
+    if isinstance(given, str):
+        given = {"entity": given}
+    given = raw["hypothesis"]["benchmark"] = {"instrument": next(iter(frozen.instruments)), **given}
+    entity = given.get("entity")
+    if entity not in frozen.entities:
+        raise _refuse(
+            "draft_other_data",
+            f"no price was frozen for {entity}, which the rule must beat: freeze it with the others",
+        )
+    return entity
+
+
+def _benchmark(sheet: StrategySheet) -> str | None:
+    """The benchmark of a question such as "does it beat SPY"."""
+    h = sheet.hypothesis
+    return None if h is None or h.benchmark is None else h.benchmark.entity
+
+
+def _fill_period(
+    raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, need: int, against: pd.DataFrame
+) -> None:
+    """The period, inside what the instruments' prices and the benchmark's (``against``) allow."""
     period = raw.setdefault("period", {})
-    last = max(closes["valid_date"])
+    last = min(max(x["valid_date"]) for x in (closes, against) if len(x))
     if "end" not in period or _day(period["end"], "period.end") > last:
         period["end"], decided["period.end"] = last, "default"
     end = _day(period["end"], "period.end")
@@ -505,6 +541,8 @@ def _fill_period(raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, 
             "history_too_short",
             f"the signal needs {need} days of prices and there are {have} up to {end}: use a shorter window or more years",
         )
+    if len(against):
+        usable = max(usable, min(against["valid_date"]))
     if "start" not in period or _day(period["start"], "period.start") < usable:
         period["start"], decided["period.start"] = usable, "default"
     start = _day(period["start"], "period.start")
@@ -512,7 +550,10 @@ def _fill_period(raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, 
         raise _refuse("bad_period", f"the test would start on {start}, after its last day of prices, {end}")
     period["start"], period["end"] = start.isoformat(), end.isoformat()
     if "as_of" not in period:
-        period["as_of"], decided["period.as_of"] = _as_of(closes, end, calendar).isoformat(), "default"
+        period["as_of"], decided["period.as_of"] = (
+            _as_of(pd.concat([closes, against]), end, calendar).isoformat(),
+            "default",
+        )
 
 
 def write_sheet(sheet: StrategySheet, frozen: Frozen) -> Path:
@@ -904,23 +945,47 @@ def _useful(sheet: StrategySheet) -> str:
     return f"; {_USEFUL[h.direction]} under {_percent(effective_useful_gain(sheet))} a year counts as nothing useful"
 
 
+def _the_question(sheet: StrategySheet) -> str:
+    """The question the test judges, in the words of the answer."""
+    h = sheet.hypothesis
+    if h is None:
+        return "none, so the engine cannot conclude"
+    if h.quantity == "signal_link":
+        return LINK_QUESTION[0].lower() + LINK_QUESTION[1:]
+    other = _benchmark(sheet) if h.quantity in ("active_return", "alpha") else "cash"
+    if h.direction == "less":
+        return f"does it do worse than {other}?"
+    if h.direction == "two_sided":
+        return f"does it differ from {other}?"
+    return "does it make money, more than cash?" if other == "cash" else f"does it beat {other}?"
+
+
 def _judged(sheet: StrategySheet) -> str:
     h = sheet.hypothesis
     if h is None:
         return "nothing: without a question put to it, the engine cannot conclude"
-    if (h.quantity, h.direction, h.threshold) != ("excess_return", "greater", 0.0):
-        return explain_sheet(sheet).hypothesis_sentence.rstrip(".") + _useful(sheet)
-    leg = sheet.evaluation.net_leg
-    if leg.against != "equal_weight":
-        return f"cash{_useful(sheet)}"
+    leg, name = sheet.evaluation.net_leg, _benchmark(sheet)
+    margin = f" plus {fmt_number(h.threshold)} a session" if h.threshold else ""
+    if h.quantity == "signal_link":
+        return explain_sheet(sheet).hypothesis_sentence.rstrip(".")
+    if h.quantity == "alpha":
+        return f"{name}, once the rule's market exposure is taken out{margin}{_useful(sheet)}"
     long, short = _sides(sheet)
+    if h.quantity == "active_return":
+        said = f"{name} held all the time{margin}"
+        if leg.against == "equal_weight":
+            said += (f"; or, when the rule holds on average {_percent(leg.exposure_threshold)} of the money more or less than "
+                     f"all of it, {name} held at that average")  # fmt: skip
+        return said + _useful(sheet)
+    if leg.against != "equal_weight":
+        return f"cash{margin}{_useful(sheet)}"
     over = f"more than {_percent(leg.exposure_threshold)} of the money on average"
     when = (f"what the rule buys less what it sells short is {over}" if long and short
             else f"the rule sells short {over}" if short else f"the rule holds {over}")  # fmt: skip
     same = (
         f"the same instrument{'' if _alone(sheet) else 's'} {'sold short' if short and not long else 'held'}"
     )
-    return f"cash; or, when {when}, {same} all the time at that average{_useful(sheet)}"
+    return f"cash{margin}; or, when {when}, {same} all the time at that average{_useful(sheet)}"
 
 
 def _alone(sheet: StrategySheet) -> bool:
@@ -1019,7 +1084,11 @@ def sheet_details(
               "cash.financing_spread_bp")  # fmt: skip
     rate = sheet.cash.rate
     r.add("Cash earns", "nothing" if rate is None else f"the rate in series {rate.series_id}", "cash.rate")
-    r.add("Judged against", _judged(sheet), "hypothesis", also=("evaluation.net_leg.exposure_threshold",))
+    h = sheet.hypothesis
+    asked = [f"hypothesis.{f}" for f in ("quantity", *(("benchmark",) if _benchmark(sheet) else ()),
+             *(("direction",) if h is not None and h.direction != "greater" else ()))]  # fmt: skip
+    r.add("The question", _the_question(sheet), *asked, also=("hypothesis",))
+    r.add("Judged against", _judged(sheet), *asked, also=("evaluation.net_leg.exposure_threshold",))
     r.add("Useful from", f"{_percent(effective_useful_gain(sheet))} a year", "evaluation.useful_gain")
     r.add("Shown beside", _beside(sheet), "evaluation.baselines", also=("evaluation.equal_weight.exposure",))
     draws = sheet.evaluation.nulls.draws
@@ -1118,6 +1187,7 @@ def _short_rows(sheet: StrategySheet, r: _Rows) -> Iterator[RecapRow]:
         parts.append(("borrowing", loan.by))
     said.append(f"cash earns {full['Cash earns'].choice}")
     yield RecapRow("Costs and cash", "; ".join(said), _by_parts(*parts, ("cash", full["Cash earns"].by)))
+    yield full["The question"]
     yield RecapRow("Compared with", f"{full['Judged against'].choice}; shown beside: {full['Shown beside'].choice}",
                    by(judgement="Judged against", useful_gain="Useful from", shown_beside="Shown beside"))  # fmt: skip
     yield from (x for x in r.rows if x.what.startswith("Also set"))
@@ -1249,9 +1319,10 @@ def recap(
         err = _refuse("sheet_invalid", f"this test cannot run: {what}")
         err.problems = tuple(v.errors)
         raise err
-    closes = _closes(frozen)
-    closes = closes[closes["entity"].isin(sheet.universe.static.entities)]
-    as_of = _as_of(closes, sheet.period.end, sheet.schedule.calendar)
+    prices = _closes(frozen)
+    closes = prices[prices["entity"].isin(sheet.universe.static.entities)]
+    read = prices[prices["entity"].isin([*sheet.universe.static.entities, _benchmark(sheet)])]
+    as_of = _as_of(read, sheet.period.end, sheet.schedule.calendar)
     silent = ["sources", *(f"instruments.{n}.{k}" for n, block in frozen.instruments.items() for k in block)]
     if sheet.period.as_of == as_of:
         silent.append("period.as_of")
@@ -1317,7 +1388,7 @@ def _same_data(sheet: StrategySheet, frozen: Frozen) -> None:
     if sheet.schedule.calendar != _calendar(frozen):
         raise refuse("the sheet's calendar is not the frozen data's")
     st = sheet.universe.static
-    if st is None or not set(st.entities) <= set(frozen.entities):
+    if st is None or not {*st.entities, _benchmark(sheet) or st.entities[0]} <= set(frozen.entities):
         raise refuse("the sheet's instruments are not all in the frozen folder")
 
 
@@ -1364,7 +1435,7 @@ def _ordinal(n: int) -> str:
 
 
 def _coverage(sheet: StrategySheet, frozen: Frozen) -> Iterator[dict[str, Any]]:
-    used = set(sheet.universe.static.entities)
+    used = {*sheet.universe.static.entities, _benchmark(sheet)}
     for c in frozen.coverage:
         if c.found and c.entity not in used:
             continue
@@ -1402,6 +1473,13 @@ def _data_notes(sheet: StrategySheet, frozen: Frozen, closes: pd.DataFrame) -> I
                f"it needs {need} of them.{last}")  # fmt: skip
     elif last:
         yield last.strip()
+    versus = _benchmark(sheet)
+    reach = {c.entity: (c.first, c.last) for c in frozen.coverage if c.found}.get(versus)
+    if reach is not None and versus not in used:
+        if start == reach[0] and usable is not None and usable < start:
+            yield f"The test starts on {start}, the first day of prices of {versus}, which it is compared with."
+        if end == reach[1] and end < max(closes["valid_date"]):
+            yield f"The test ends on {end}, the last day of prices of {versus}, which it is compared with."
     if usable is None or usable > start:
         yield f"The signal cannot be computed before {usable or 'the end'}: the test holds cash until then."
     stale = sheet.universe.delisting
@@ -1410,7 +1488,7 @@ def _data_notes(sheet: StrategySheet, frozen: Frozen, closes: pd.DataFrame) -> I
         if not c.found:
             yield f"{c.asked} was not found, and the test runs without it: {c.note or 'no reason given'}."
             continue
-        if c.entity not in used:
+        if c.entity not in used and c.entity != versus:
             yield f"{c.entity} is in the data and is not part of this test."
             continue
         if c.missing_sessions:
@@ -1418,6 +1496,8 @@ def _data_notes(sheet: StrategySheet, frozen: Frozen, closes: pd.DataFrame) -> I
             yield f"{c.entity}: {days} no price between {c.first} and {c.last}."
         if c.note:
             yield f"{c.entity}: {c.note}"
+        if c.entity not in used:
+            continue  # the benchmark: held, not traded by the rule
         own = _first_usable(closes, [c.entity], need)
         if len(used) > 1 and (own is None or own > start):
             yield (
@@ -1560,7 +1640,9 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
 
     ``warning`` (one sentence to say before any figure: a look-ahead test that failed, a bankruptcy, a run that cannot
     be judged or was not recorded; else None), ``asked`` (the metrics of ``brief.asked_for``: ``metric``, ``label``, ``value``, and ``text`` to read out),
-    ``worst_fall``, ``gain`` and ``conclusion`` (the engine's two sentences), ``try_number`` (the tries of the idea
+    ``worst_fall``, ``questions`` (does it make money, does it beat what it is compared with: each
+    ``{id, question, answer, text}``, in the order to say them), ``gain`` (the same in one line) and ``conclusion`` (the
+    engine's sentences), ``try_number`` (the tries of the idea
     counted at the run, None when it was not recorded), ``next`` (``conclusion.next``, ``plain`` being the
     sentence to read out), ``never_traded`` with its
     ``sentence``. ``[run_not_completed]`` for a run that is not finished; ``[journal_check_failed]`` when its
@@ -1588,6 +1670,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
         "asked": [_figure(m, result.metrics.get(m)) for m in asked],
         "worst_fall": _figure("max_drawdown", result.metrics.get("max_drawdown")),
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
+        "questions": gain_questions(block),
         "conclusion": result.plain.conclusion_text or block.get("text"),
         "try_number": counts.get("family_variants"),
         "next": [_with_plain(a) for a in block.get("next") or []],
@@ -1626,8 +1709,8 @@ def answer_markdown(answer: Mapping[str, Any]) -> str:
     lines += [answer["sentence"]] if answer["never_traded"] else []
     said = ", ".join(f"{f['label']} {f['text']}" for f in figures)
     lines.append(f"{said[0].upper()}{said[1:]}.")
-    for question, reply in ((GAIN_QUESTION, answer["gain"]), (CONCLUDE_QUESTION, answer["conclusion"])):
-        lines += [f"**{question}**", reply] if reply else []
+    for x in [*answer["questions"], {"question": CONCLUDE_QUESTION, "text": answer["conclusion"]}]:
+        lines += [f"**{x['question']}**", x["text"]] if x["text"] else []
     if (n := answer["try_number"]) is not None and n > 1:
         lines.append(f"{n} tries of this idea so far.")
     if answer["next"]:

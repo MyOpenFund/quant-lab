@@ -2209,7 +2209,8 @@ def gain_inputs(sheet: StrategySheet, real: BacktestResult, values: np.ndarray, 
     benchmark run for the active return, and when the net leg judged the matched book (``matched``) or the
     benchmark held at the net leg's exposure over cash; None for ``alpha`` (registered or the net leg's: its
     reference is the benchmark at the book's own beta, which does not compound as a run), for ``signal_link``, and
-    for a reference without a return on every one of those sessions."""
+    for a reference without a return on every one of those sessions; ``benchmark_compounded`` the same figure for the
+    benchmark a relative hypothesis (``active_return``, ``alpha``) names."""
     h = sheet.hypothesis
     quantity = h.quantity if h is not None else "excess_return"
     on_net = decision.get("analytic_leg") == "net_leg" and nl is not None
@@ -2242,7 +2243,9 @@ def gain_inputs(sheet: StrategySheet, real: BacktestResult, values: np.ndarray, 
         ref = on_sessions(benchmark)
     else:
         ref = cash
+    bench = on_sessions(benchmark) if quantity in ("active_return", "alpha") else None
     return {
+        "benchmark_compounded": None if bench is None else _compounded(bench, expected=len(sessions)),
         "volatility_annual": None if sd is None else _f(sd * math.sqrt(PERIODS_PER_YEAR)),
         "net_mean_annual": _f(float(r.mean()) * PERIODS_PER_YEAR) if r.size else None,
         "reference_compounded": None if ref is None else _compounded(ref, expected=len(sessions)),

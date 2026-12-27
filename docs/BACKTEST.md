@@ -301,6 +301,9 @@ and from a store, to 1e-9. It runs only where the installed market-data has `pri
   `family` are both `idea_id`, so every version of an idea is counted together. What the draft leaves out is filled from
   `brief.DEFAULTS` and recorded as `default` in `brief.decided`; what the draft gives is recorded as `person`, unless its
   own `brief.decided` says `default` (a choice the client made). After it, `validate_sheet` has no open question.
+  `hypothesis: {benchmark: SPY}` asks whether the idea beats SPY: a frozen name alone is enough, the quantity becomes
+  `active_return`, and SPY is compared with, not traded, unless the draft lists it among its instruments or it is the only
+  one frozen. The period stays inside its prices too. A name without a frozen price is `[draft_other_data]`.
   A start before the first day the signal can be computed is moved to that day. When prices are known some minutes after
   the close, `schedule.close_margin` waits for them (`sheet.MARGIN_MAX_MINUTES` at most). A short side nobody asked for is
   closed in the sheet itself (`quantile.short: none`, `top_k.short_k: 0`, else `long_only`). A block of the wrong kind is
@@ -334,12 +337,12 @@ unknown.
 
 `short_answer(run_dir)` is the first thing to say of a completed run: a `warning` when the look-ahead test failed, the book
 went bankrupt, or the run cannot be judged or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
-engine's two sentences, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
+engine's `questions` and its conclusion, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
 filled. A run whose journal fails its check gives no answer (`[journal_check_failed]`).
 
 The report of a run whose sheet has a `brief` opens with the same table, under "What was tested",
 and with the notes on its data, read from the `freeze.json` that `backtest run` copies into the run directory.
-Its ids and hashes come last, under "How to find this run again", and the two questions stand above the two answers.
+Its ids and hashes come last, under "How to find this run again", and each question stands above its answer.
 
 ## Clocks
 
@@ -1934,7 +1937,7 @@ same schema id: `compared_on` says which. The null run-time estimate is never wr
 `conclusion` ([The conclusion](#the-conclusion)), computed from the result body as written (a cut run's reads
 `cannot_answer`, `evaluation_not_run`); results written before it have none.
 
-The plain box (`plain`): `question`, `gain_text` and `conclusion_text` (the conclusion's two sentences, first),
+The plain box (`plain`): `question`, `gain_text` and `conclusion_text` (the answers of the conclusion, first),
 `answer`, `lookahead`, `n_variants` (the ledger's and the family's counts,
 "(the sheet id: no family declared)" when the family is the default, the identical series merged), `mde_text`
 (with its annualised figure), `confidence` (the leg that judged: the corrected analytic p or the net leg's
@@ -2094,12 +2097,33 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
 
 ## The conclusion
 
-Every result answers two questions in sentences the engine writes, so every client (the command line, the report,
+Every result answers questions in sentences the engine writes, so every client (the command line, the report,
 an MCP tool, a language model reading the result) shows the same words. The block is `conclusion` in `result.json`
 (`backtest.conclusion.conclude`, a function of stored fields only); `plain.gain_text` and `plain.conclusion_text`
-carry its two sentences.
+carry its sentences.
 
-**Does it gain?** (`conclusion.gain`) A fact about the past, no test: `net_annual` (the arithmetic mean net return,
+**Does it make money? Does it beat …?** (`conclusion.gain.questions`) Two facts about the past, of equal weight and no
+test: a book can lose money and beat its benchmark, or the reverse, and neither answer hides the other. Each entry is
+`{id, question, answer, text}`, in the order to say them:
+
+- `money`: the compounded return a year after costs. `answer` is its side of zero: `yes`, `no`, or `even` at the
+  precision shown.
+- `beats`: that return less the reference's, both as shown, so that a reader can check the figure: "Yes: by 0.9 % a year (it
+  lost 3.0 % a year)". The question names the reference in plain words: cash, the benchmark by its name, "the same
+  instrument held all the time at the same average position" (`matched_book`; "the same instruments held in equal parts
+  …" for several). For an `active_return` or `alpha` hypothesis it is the benchmark the person named, held in full
+  (`gain.benchmark_compounded`), also when the test judges the net leg. Without a compounded figure on both sides it says
+  which average day does better. `answer` is about beating, whatever the hypothesis says; for `less` a sentence adds
+  whether the hypothesis holds.
+- `link`: alone for a `signal_link` hypothesis, which is no return.
+
+The benchmark question comes first for an `active_return` or `alpha` hypothesis, the money first otherwise. Against cash that
+earned nothing the two are one, and `money` stands alone. A bankrupt book, a cut run and a run without a hypothesis have
+`money` alone. `answer` is null when there is nothing to say yes or no to. `gain.text` is all of it in one paragraph. A
+sentence adds "its trading costs, x % a year, put it behind" only when adding them back to the compounded return shown puts
+it ahead of the reference shown (`costs.mean_cost`: trading costs, without borrowing or financing).
+
+The other fields of `conclusion.gain` keep their meaning: `net_annual` (the arithmetic mean net return,
 a year), `compounded` (`metrics.cagr`), `gross_annual` (on the basis of `net_annual`: the net return with the
 booked costs added back, `net_annual + costs.mean_cost × 252`; None without both), `gross_excess_annual` (the gross
 return over cash, `costs.mean_gross × 252`), `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
@@ -2114,7 +2138,7 @@ the plain Sharpe ratio of `metrics` (`sharpe_naive`) when returns follow each ot
 `why` says so. A net leg that could not judge (`net_leg_exposure_clamped`) names the registered reference, cash
 for an excess return. Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
 `gains` follows the compounded comparison when there is one, else the mean; when the two disagree (large swings),
-the gain line says so. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
+the gain line says so. `gains` compares with the reference the test judges, and is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
 the precision shown) or `not_a_return`; a bankrupt book reads `no` whatever the hypothesis' direction. A
 two-sided hypothesis with a non-zero threshold gets no years-needed figure: the effect to catch has no single
 frame there [OURS].
@@ -2126,7 +2150,7 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 0. a look-ahead test that failed (`lookahead_test.status` `failed`: `lookahead_failed`) or a journal that fails its
    own check (`journal.check.ok` false: `journal_check_failed`): `cannot_answer`, ahead of every other answer
    (`conclusion.INTEGRITY_REASONS`; rule 4 of the daily review of 2026-12-24); the gain line opens with why its
-   figures are not a gain, its verdict word replaced by "As booked:", and `gain.gains` is null (`gain.read_ahead`,
+   figures are not a gain, each verdict word replaced by "As booked:", and `gain.gains` and each `answer` are null (`gain.read_ahead`,
    `gain.journal_broken`); a block stored before this rule that ignores such a gate is recomputed by
    `conclusion_of` (`computed_later`);
 1. no evaluation (a cut run: `evaluation_not_run`), no hypothesis (`no_hypothesis`), a degraded run (its
@@ -2148,7 +2172,7 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 
 A claim of a gain (`significant`, and the `cannot_answer` sentence that says the main test passes) says what it
 owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "Its beta to the benchmark is x;
-after that market exposure the gain is not told apart from zero (alpha p y)", or that its alpha also clears zero
+after that market exposure the gain (or the lead) is not told apart from zero (alpha p y)", or that its alpha also clears zero
 (uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged estimate, so an
 alpha of the other sign does not carry the gain); "Its market exposure was not measured: no benchmark is declared" without a benchmark
 (`numbers.beta`, `alpha_p`, `market_unmeasured`); nothing for an `alpha` hypothesis or a link. `significant` also
@@ -2156,8 +2180,9 @@ offers "look at the benchmark comparison" in `next`. A result stored on another 
 before ruling 16 of 2026-12-23) and read later is restated by Šidák on its stored one-sided p and count, so its
 status, bar and bound read one route (`numbers.corrected_p_restated_from`: `{correction, stored_p}`).
 
-A sentence calls the result a gain, a loss, a shortfall for a `less` hypothesis, or a result when it rounds to zero
-(`gain.thing`), never a loss a gain; bars, bounds and thresholds are printed with their sign, in the frame of the gain
+"Can we conclude?" names what it judges (`gain.judged`): "this gain over cash" (or "loss against cash") when the money
+says the same, else "this lead over …" or "this shortfall against …" with the reference of the test, and "result" when it
+rounds to zero. It never calls a gain what the lines above call a loss (`gain.thing` keeps the older single word); bars, bounds and thresholds are printed with their sign, in the frame of the gain
 line (against the reference); `less` and `two_sided` hypotheses state the plausible range, not a mirrored best case. With a non-zero threshold, the detectable gain and the gain to settle are distances beyond it.
 
 **Two thresholds, two names.** After a run, a sentence compares the observed gain with the **bar it had to clear**
@@ -2175,7 +2200,7 @@ catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful g
 `settle_from_useful`); beyond `YEARS_NEEDED_CAP` (100) it says these data cannot settle it
 (`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
 sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
-line reads "No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
+line reads "Does it make money? No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
 sheet, the period included, has `new_try: true`; more shuffle draws alone do not. A run whose useful gain changed after earlier runs of its family
 says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
 
@@ -2764,6 +2789,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 - `examples/price_momentum`: 30 entities on XNYS from 2010 to 2019 (data from 2009-06-01), raw closes with
   dividends and splits, an
   entrant, a name that stops printing, a late print, a correction and a cash rate; a weekly momentum sheet.
+- `examples/first_idea`: the README's first example, from a person's own CSV to an answer: a draft (`idea.yaml`), not a
+  sheet, and made-up prices of a fund and of the index it must beat.
 - `examples/rules`: six sheets of the [`rule` model](#signals-written-as-formulas), from July 2023 to March 2024:
   `trend` (two moving averages), `reversal` (Bollinger bands), `dips` (in an up-trend, with an exit rule), `highs`
   (one-year highs), `rsi` (turning points), each on one fund in one slot, daily, and `strongest` (the three best of

@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-27)
+
+- **Making money and beating the reference are two questions.** A result said "Does it gain? Yes" of a strategy that lost
+  money but less than what it was compared with. It now answers "Does it make money?" and "Does it beat …?", each with its own
+  yes or no, then "Can we conclude?", which names what it judges ("this lead over SPY", not "this gain"). The benchmark question
+  comes first when the hypothesis is about one; against cash that earns nothing the money question stands alone. New
+  fields: `conclusion.gain.questions`, `judged`, `reference_words`, `benchmark_compounded`, and `questions` in the short
+  answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words.
+- **Beat a benchmark from a draft.** `hypothesis: {benchmark: SPY}` is enough: the question becomes whether the idea beats SPY,
+  which is compared with and not traded. The recap has a row that says which question the test answers. The guide from an
+  idea to a test asks "make money, or beat something?" when the person's words leave it open.
+- **The sentence on costs** ("the costs turn it into a loss") was decided on average days and shown beside compounded figures:
+  it appeared when the costs were too small to explain the gap shown. It now uses the figures shown, and gives the costs.
+- "The matched book" is now said in plain words: the same instrument held all the time at the same average position.
+- The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
+
+## 0.1.0 (2026-12-27)
+
+The first version on PyPI. Three parts: from an idea to an answer, the backtest engine, then the generic core it is built on.
+
+### From an idea to an answer
 
 - **Plainer first words after a run.** Each step of `conclusion.next` has `plain`, a sentence without a field name that says
   whether it counts as a new try; the short answer and the report use it, and the conclusion says "run the shuffle test with
@@ -46,10 +66,6 @@
   their three hashes.
 - `MarketReader.total_return_printed`: the total returns and which sessions hold a price.
 - `examples/rules`: six sheets, one per family of ideas.
-
-## 0.1.0 (2026-12-27)
-
-The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.
 
 ### The backtest engine
 

@@ -6,11 +6,14 @@ import hashlib
 import json
 import re
 import shutil
+from datetime import date
 
 import pytest
 import yaml
 
 from brief_world import IDEAS, freeze, rule
+from quant_lab.backtest import validate_sheet
+from quant_lab.backtest.sheet import build_sheet_catalog
 from quant_lab.brief import NEVER_TRADED, answer_markdown, complete, recap, short_answer, write_sheet
 from quant_lab.cli import main
 from quant_lab.errors import QuantLabError
@@ -356,7 +359,10 @@ def test_a_run_with_a_brief_ends_with_its_hashes_and_shows_its_questions(world):
     answer = text[text.index("## The answer") :]
     order = [
         answer.index(x)
-        for x in ("### Does it gain?", r["conclusion"]["gain"]["text"], "### Can we conclude?")
+        for x in (
+            *(y for x in r["conclusion"]["gain"]["questions"] for y in (f"### {x['question']}", x["text"])),
+            "### Can we conclude?",
+        )
     ]
     assert order == sorted(order)
 
@@ -367,7 +373,9 @@ def test_a_run_with_a_brief_ends_with_its_hashes_and_shows_its_questions(world):
 def test_the_answer_shows_the_two_questions(world):
     a = short_answer(world[0] / "one")
     text = answer_markdown(a)
-    order = [text.index(x) for x in ("**Does it gain?**", a["gain"], "**Can we conclude?**", a["conclusion"])]
+    said = [y for x in a["questions"] for y in (f"**{x['question']}**", x["text"])]
+    assert said[0] == "**Does it make money?**" and len(said) in (2, 4)
+    order = [text.index(x) for x in (*said, "**Can we conclude?**", a["conclusion"])]
     assert order == sorted(order)
     for step in a["next"]:
         assert f"- {step['plain'][0].upper()}{step['plain'][1:]}." in text
@@ -400,3 +408,71 @@ def test_a_run_too_short_for_the_shuffle_test_records_it(world):
     text = rb.render_backtest_report(world[0] / "one")
     for step in r["conclusion"]["next"]:
         assert f"- {step['plain']}" in text
+
+
+# --- a rule that must beat a benchmark
+
+
+@pytest.fixture(scope="module")
+def versus(tmp_path_factory):
+    d = tmp_path_factory.mktemp("versus")
+    return d, freeze(d, ("AAA", "BBB", "SPY"), last={"SPY": date(2017, 5, 31)})
+
+
+@pytest.mark.parametrize(
+    ("traded", "name"),
+    [(None, "others"), (["AAA"], "one"), (["SPY"], "itself")],
+    ids=["others", "one", "itself"],
+)
+def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
+    d, frozen = versus
+    draft = rule(long_when=C20) | {"period": {"start": "2017-01-03"}, "hypothesis": {"benchmark": "SPY"}}
+    if traded:
+        draft["universe"] = {"static": {"entities": traded}}
+    sheet = complete(draft, frozen, idea_id=name)
+    h = sheet.hypothesis
+    assert (h.quantity, h.direction, h.benchmark.entity) == ("active_return", "greater", "SPY")
+    assert sheet.brief.decided["hypothesis.quantity"] == "person"  # naming the benchmark asks the question
+    assert sheet.universe.static.entities == (traded or ["AAA", "BBB"])  # compared with, not traded
+    assert sheet.period.end == date(2017, 5, 31)
+    v = validate_sheet(sheet, catalog=build_sheet_catalog(sheet, frozen.folder))
+    assert v.ok and v.questions == ()
+    said = cli_run(draft, frozen, d / name, d / "led", idea=name)
+    rows = {x.what: x for x in said.rows}
+    assert rows["The question"].choice == "does it beat SPY?" and rows["The question"].by == "you"
+    assert rows["Compared with"].choice.startswith(
+        "SPY held all the time; or, when the rule holds on average 20 %"
+    )
+    assert len(said.rows) <= 12 and not any("SPY is in the data and is not part" in n for n in said.notes)
+    a, r = short_answer(d / name), result(d / name)
+    first, second = a["questions"]
+    assert (first["question"], second["question"]) == ("Does it beat SPY?", "Does it make money?")
+    assert first["answer"] in ("yes", "no", "even") and "a year (it " in first["text"]
+    g = r["conclusion"]["gain"]
+    lead = round(100 * g["compounded"], 1) - round(100 * g["benchmark_compounded"], 1)
+    assert (first["answer"] == "yes") is (lead > 0.05)
+    assert f"by {abs(lead):.1f} % a year" in first["text"]
+    text = answer_markdown(a)
+    assert (
+        text.index("**Does it beat SPY?**")
+        < text.index("**Does it make money?**")
+        < text.index("**Can we conclude?**")
+    )
+    report = rb.render_backtest_report(d / name)
+    assert report.index("### Does it beat SPY?") < report.index("### Does it make money?")
+    assert "SPY" in a["conclusion"] or "result" in a["conclusion"] or "Cannot answer" in a["conclusion"]
+
+
+def test_a_benchmark_without_prices_is_refused(versus):
+    _, frozen = versus
+    draft = rule(long_when=C20) | {"hypothesis": {"benchmark": "QQQ"}}
+    with pytest.raises(QuantLabError, match="no price was frozen for QQQ, which the rule must beat"):
+        complete(draft, frozen, idea_id="i")
+
+
+def test_a_younger_benchmark_moves_the_start_and_the_recap_says_so(tmp_path):
+    frozen = freeze(tmp_path, ("AAA", "SPY"), first={"SPY": date(2016, 3, 1)})
+    sheet = complete(rule(long_when=C20) | {"hypothesis": {"benchmark": "SPY"}}, frozen, idea_id="i")
+    assert sheet.period.start == date(2016, 3, 1)
+    notes = recap(sheet, frozen, ledger=False).notes
+    assert any("the first day of prices of SPY, which it is compared with" in n for n in notes)

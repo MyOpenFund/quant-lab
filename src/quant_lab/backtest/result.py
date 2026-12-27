@@ -659,6 +659,7 @@ def build_strategy_result(res) -> StrategyResult:
         useful_gain_source="sheet" if effective_useful_gain(sheet) == float(sheet.evaluation.useful_gain) else "threshold",
         volatility_annual=inputs.get("volatility_annual"), net_mean_annual=inputs.get("net_mean_annual"),
         reference_compounded=inputs.get("reference_compounded"), shuffle=_shuffle_test(sheet),
+        benchmark_compounded=inputs.get("benchmark_compounded"),
     )  # fmt: skip
     written["conclusion"] = block
     written["plain"].update(gain_text=block["gain"]["text"], conclusion_text=block["text"])
@@ -1129,6 +1130,7 @@ def _conclusion_now(result: StrategyResult, block: Mapping[str, Any], since) -> 
         volatility_annual=nb.get("volatility_annual"), net_mean_annual=gain.get("net_annual"),
         reference_compounded=gain.get("reference_compounded"), count=float(count), tries=tries,
         corrected_p=float(p), computed_later=True, shuffle=nb.get("shuffle"),
+        benchmark_compounded=gain.get("benchmark_compounded"),
     )  # fmt: skip
 
 

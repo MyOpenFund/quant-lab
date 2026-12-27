@@ -156,12 +156,13 @@ def test_gain_eaten_by_costs(eaten_by_costs):
     g = eaten_by_costs.conclusion["gain"]
     assert g["gains"] == "no" and g["vs_reference_compounded"] < 0.0 and g["vs_reference_annual"] < 0.0
     assert g["compounded"] < 0.0 < g["gross_annual"]
-    assert f"{g['vs_reference_compounded'] * 100:+.1f} % a year against" in g["text"]
+    behind = round(100 * g["reference_compounded"], 1) - round(100 * g["compounded"], 1)
+    assert f"No: behind by {behind:.1f} % a year" in g["text"]
 
 
 def test_gain_eaten_by_costs_says_the_costs_did_it(eaten_by_costs):
     g = eaten_by_costs.conclusion["gain"]
-    assert "Before costs it gains: the costs turn it into a loss." in g["text"]
+    assert "% a year, put it behind: before them it was ahead." in g["text"]
 
 
 def test_clear_loss(clear_loss):
@@ -342,7 +343,7 @@ def test_a_long_book_whose_gain_is_its_beta_says_so(tmp_path):
     assert r.risk["beta_dimson"] == pytest.approx(1.79, abs=0.01)
     assert r.comparisons["alpha"]["p_one_sided"] > 0.05
     assert (
-        "Its beta to the benchmark is 1.8; after that market exposure the gain is not told apart from zero"
+        "Its beta to the benchmark is 1.8; after that market exposure the lead is not told apart from zero"
         in c["text"]
     )
     assert "excess_return_carries_beta" not in [

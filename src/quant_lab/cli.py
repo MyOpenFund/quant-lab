@@ -74,7 +74,6 @@ import dataclasses
 import json
 import math
 import os
-import re
 import shutil
 import sys
 from datetime import date
@@ -786,7 +785,7 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
     ``text`` (the conclusion sentence, ``plain.conclusion_text``); the rest is in ``result.json``. A written journal
     that fails the check made after the result was written (``journal_ok`` false) cannot answer, whatever the result
     says (rule 4 of the daily review of 2026-12-24: the result was bound before the journal went wrong)."""
-    from quant_lab.backtest.conclusion import REASONS, TEMPLATES
+    from quant_lab.backtest.conclusion import REASONS, TEMPLATES, as_booked
 
     block = block or {}
     out = {
@@ -808,7 +807,7 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
         if isinstance(gain, str):
             ahead = TEMPLATES["gain.read_ahead"]
             rest = gain.removeprefix(ahead)
-            rest = re.sub(r"^(Yes|No|Even): ", "As booked: ", rest)
+            rest = as_booked(rest)
             gain = (ahead if gain.startswith(ahead) else "") + TEMPLATES["gain.journal_broken"] + rest
         out.update(status="cannot_answer", text=text, gain=gain)
     return out
