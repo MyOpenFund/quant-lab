@@ -22,6 +22,9 @@
 - **A count of tries that may be too low says so.** The recap gives the whole ledger's count beside the idea's ("1st of this
   idea; 11 tests in all recorded here") and says when the ledger is empty or not the usual one; the short answer has it in
   `count_note`.
+- **After "cannot conclude", no step invites another version.** Accepting comes first; "try a calmer version" and "try other
+  instruments" are gone. A longer period is offered with the years it takes, and only when there are more prices and they
+  could settle it.
 - The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
 
 ## 0.1.0 (2026-12-27)

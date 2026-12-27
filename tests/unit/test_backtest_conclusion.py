@@ -1211,8 +1211,6 @@ def test_a_step_reads_without_knowing_the_sheet():
 
 def test_what_three_steps_say():
     said = {s["action"]: s["plain"] for actions in cm.NEXT.values() for s in actions}
-    calmer = next(v for k, v in said.items() if "calmer" in k)
-    assert "(a steadier result is easier to tell from luck)" in calmer
     assert "it needs prices from after this test" in said["confirm once on a period kept aside"]
     assert said["try a different idea"].endswith("its count of tries starts again")
 
@@ -1402,3 +1400,33 @@ def test_a_stored_gain_block_reads_the_same():
     b = body()
     b["conclusion"] = {"status": "cannot_conclude", "gain": old, "text": "as written", "reasons": []}
     assert cm.conclusion_of(b) is b["conclusion"]
+
+
+# --- after "cannot conclude": accept first, never another version
+
+
+def test_cannot_conclude_offers_no_other_version():
+    for key, steps in cm.NEXT.items():
+        if key.startswith("cannot_conclude"):
+            assert steps[0]["action"] == "accept that these data cannot conclude"
+            assert {a["field"] for a in steps if a["new_try"]} <= {"period.start"}
+
+
+def test_a_longer_period_is_offered_only_when_it_can_settle_it():
+    def longer(c):
+        assert c["status"] == "cannot_conclude" and c["next"][0]["action"].startswith("accept")
+        return [a["plain"] for a in c["next"] if a["action"] == "use a longer period"]
+
+    near = body(estimate=0.04 / DAY, se=0.02 / DAY, corrected_p=0.2)
+    c = concl(near)
+    assert c["numbers"]["years_needed"] is not None
+    years = cm.fill("{{ numbers.years_needed | num }}", c)
+    assert longer(c) == [
+        f"use a longer period (about {years} years in all, {c['numbers']['years_text']} here); it counts as a new try"
+    ]
+    assert longer(concl(near, longest_period=True)) == []  # every price is already in the test
+    assert len(longer(concl(near, longest_period=False))) == 1
+    far = concl(body(estimate=-0.02 / DAY, se=0.03 / DAY, corrected_p=0.9))
+    assert (
+        far["numbers"]["years_needed_over_cap"] and longer(far) == []
+    )  # beside "these data cannot settle it"

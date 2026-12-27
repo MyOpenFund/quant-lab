@@ -463,6 +463,7 @@ def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
     # the conclusion is about what was asked, SPY itself, and never about SPY at another position
     assert g["reference"] == "benchmark" and r["decision"]["analytic_leg"] == "registered"
     assert "average position" not in g["text"] + a["conclusion"]
+    assert r["conclusion"]["numbers"]["longest_period"] is False  # the person chose the start
     if first["answer"] == "no":
         assert "this lead over" not in a["conclusion"] or "average day is ahead" in first["text"]
 

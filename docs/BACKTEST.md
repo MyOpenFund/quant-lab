@@ -2219,6 +2219,9 @@ variant (`sheet.counts_as_try`), so more shuffle draws are not a new try and ano
 runs nothing says nothing of tries. `numbers.shuffle` (`{kind, years_needed, names}`) is what the steps about the shuffle test
 read: a period too short for it is offered a longer one, and the scores are given to other instruments only when there are
 enough of them for a small p.
+After `cannot_conclude`, accepting comes first and no step proposes another version. A longer period is offered with the
+years it takes (`numbers.years_needed`), and not when that is over the cap or when the period already takes every price
+(`numbers.longest_period`: `brief.complete` set both of its ends; null for a sheet that does not say).
 `conclusion.computed_later` marks a block built for a result that had none.
 
 **What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`

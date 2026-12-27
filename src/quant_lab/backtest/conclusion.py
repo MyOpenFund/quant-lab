@@ -654,6 +654,10 @@ def _offer(
     return _step(action, field, why, about=about or why, tail=tail)
 
 
+ACCEPT = _offer(
+    "accept that these data cannot conclude", None, "cannot conclude is an answer, not a failure", tail=None
+)
+
 NEXT: dict[str, list[dict[str, Any]]] = {
     "significant": [
         _offer("confirm once on a period kept aside", "period.end", "an exploration is confirmed on data it has not seen",
@@ -666,29 +670,24 @@ NEXT: dict[str, list[dict[str, Any]]] = {
                about="it needs prices from after this test"),
     ],
     "cannot_conclude.noise": [
-        _offer("use a longer period", "period.start", "more years shrink the noise"),
-        _offer("try a calmer version of the strategy, decided before looking at its result", "signal",
-               "a steadier result is easier to tell from luck"),
-        _offer("accept that these data cannot conclude", None, "cannot conclude is an answer, not a failure", tail=None),
+        ACCEPT,
+        _offer(LONGER, "period.start", "more years shrink the noise"),
     ],
     "cannot_conclude.shuffle": [
+        ACCEPT,
         _offer("look at the book's exposure", "exposure", "holding the market alone can earn this much", tail=None),
         _offer("look at the benchmark comparison", "comparisons", "the gain may come from the market rather than the signal",
                tail=None),
-        _offer("try other instruments, decided before looking at the result", "universe", "the names may carry the gain"),
     ],
-    "cannot_conclude.shuffle.ic": [
-        _offer("try a different signal or other instruments, decided before looking at the result", "signal",
-               "books without the signal's information show links as strong"),
-        _offer("accept that these data cannot conclude", None, "cannot conclude is an answer, not a failure", tail=None),
-    ],
+    "cannot_conclude.shuffle.ic": [ACCEPT],
     "no_useful_gain": [
         _offer("stop here", None, "even the best plausible case is too small to be worth having", tail=None),
         _offer("try a different idea", "hypothesis", "another idea, not a tuned version of this one",
                about="not a tuned version of this one", tail="; its count of tries starts again"),
     ],
 }  # fmt: skip
-"""The next actions a client may offer, by status (and case). None tunes a strategy until it passes."""
+"""The next actions a client may offer, by status (and case). None tunes a strategy until it passes: after "cannot
+conclude", accepting comes first and no step proposes another version."""
 
 _FILL = re.compile(r"\{\{ *([A-Za-z_][A-Za-z0-9_.\-]*) *(?:\| *(num|pct) *)?\}\}")
 
@@ -1060,14 +1059,15 @@ def conclude(
     useful_gain_source: Literal["sheet", "default", "threshold"] = "sheet", count: float | None = None, tries: int | None = None,
     corrected_p: float | None = None, computed_later: bool = False, reference_compounded: float | None = None,
     restated_from: Mapping[str, Any] | None = None, shuffle: Mapping[str, Any] | None = None,
-    benchmark_compounded: float | None = None,
+    benchmark_compounded: float | None = None, longest_period: bool | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The ``conclusion`` block of a result body (see docs/BACKTEST.md, The conclusion). ``count``, ``tries`` and
     ``corrected_p`` restate it on another count (today's, for a result read later); ``restated_from`` names the
     stored route a restated ``corrected_p`` replaces (``{correction, stored_p}``, ``conclusion_of``). ``shuffle``
     describes the sheet's shuffle test for the steps about it: ``{kind, years_needed, names}``, the years the time shift
     needs when the period is too short for it (else None), and the number of instruments (None when it varies).
-    ``benchmark_compounded``: the compounded return of the benchmark a relative hypothesis names. Non-finite
+    ``benchmark_compounded``: the compounded return of the benchmark a relative hypothesis names. ``longest_period``:
+    the period already takes every price there is, so no longer one is offered (None: not known). Non-finite
     inputs read as missing. A result whose look-ahead test failed or whose journal fails its check cannot answer,
     ahead of every other answer (``INTEGRITY_REASONS``)."""
     from quant_lab.backtest.evaluate import DECISION_LEVEL
@@ -1102,6 +1102,7 @@ def conclude(
         "useful_gain": float(useful_gain), "useful_gain_source": useful_gain_source,
         "volatility_annual": volatility_annual, "years_needed_cap": YEARS_NEEDED_CAP,
         "null_draws_proposed": PROPOSED_NULL_DRAWS, "shuffle": None if shuffle is None else dict(shuffle),
+        "longest_period": longest_period,
         "corrected_p_restated_from": None if restated_from is None else dict(restated_from),
     }  # fmt: skip
     numbers["beta"], numbers["alpha_p"], numbers["market_unmeasured"] = _market(body, leg)
@@ -1186,7 +1187,9 @@ def conclude(
     }  # fmt: skip
     block["text"] = _status_text(block, leg, status, case)
     block["why"] = fill(WHY[_why_key(leg, status, case)], block)
-    block["next"] = _next(status, case, reasons, leg is not None and leg.quantity == "signal_link", shuffle)
+    block["next"] = _next(
+        status, case, reasons, leg is not None and leg.quantity == "signal_link", shuffle, numbers
+    )
     if leg is not None and leg.quantity == "alpha":  # alpha already removes the market exposure
         block["next"] = [a for a in block["next"] if a["field"] != "comparisons"]
     return json_safe(block)
@@ -1336,13 +1339,24 @@ def _market_part(block: dict[str, Any], leg: Leg | None) -> str:
 
 
 def _next(
-    status: str, case: str, reasons: list[dict[str, Any]], ic: bool = False, shuffle: Mapping[str, Any] | None = None
+    status: str, case: str, reasons: list[dict[str, Any]], ic: bool = False, shuffle: Mapping[str, Any] | None = None,
+    numbers: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:  # fmt: skip
     if status != "cannot_answer":
         key = status if status in NEXT else f"{status}.{case}"
         if ic and f"{key}.ic" in NEXT:
             key = f"{key}.ic"
-        return [dict(a) for a in NEXT[key]]
+        steps = [dict(a) for a in NEXT[key]]
+        nb = numbers or {}
+        if nb.get("years_needed_over_cap") or nb.get(
+            "longest_period"
+        ):  # no amount settles it, or there is no more
+            steps = [a for a in steps if a["action"] != LONGER]
+        elif nb.get("years_needed") is not None:
+            about = f"about {_fmt_num('numbers.years_needed', nb['years_needed'])} years in all, {nb['years_text']} here"
+            steps = [_offer(LONGER, a["field"], "more years shrink the noise", about=about) if a["action"] == LONGER else a
+                     for a in steps]  # fmt: skip
+        return steps
     out = []
     for r in reasons:
         code, text, field, fix = r["code"], r["text"], r["field"], r["fix"]
