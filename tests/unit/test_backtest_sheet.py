@@ -13,6 +13,7 @@ from quant_lab.backtest import (
     canonical_sheet,
     parse_sheet,
     sheet_hash,
+    variant_fields,
     variant_hash,
 )
 from quant_lab.errors import QuantLabError
@@ -1116,3 +1117,217 @@ def test_effective_useful_gain_raises_only_on_the_hypothesis_side():
     assert eff("less", -2e-4) == pytest.approx(2e-4 * 252)
     assert eff("less", 2e-4) == pytest.approx(0.01)
     assert eff("two_sided", -2e-4) == pytest.approx(2e-4 * 252)
+
+
+# --- the slots rule and the brief ---------------------------------------------------------------------------
+
+# sheet, booking and variant hashes of the example sheets before slots and brief existed (quant-lab a248abd)
+EXAMPLE_HASHES = {
+    "price_momentum/strategy.yaml": (
+        "436183f71eaeaf2ca65091071d8c46aa6e54496237362df99b9a9e5881f27ca2",
+        "ba7a478bb896d9ff44cc309f5bb214c235607107926a66597798f1769d25225f",
+        "428f2b62b5c0f096dc754ce037e09b1c9b1d84e18d08a94cc7c138fb2ebe49f8",
+    ),
+    "price_momentum/strategy_costly.yaml": (
+        "94b6fe4fd3fa6f504ba259525b0aef293dab42b20ad0de79f67c38c61e41a1b8",
+        "f6ea86b8c24652e9307885f8df988420d4464eba0e31e9f533e1560374178369",
+        "2251d90ffdc89b428084ba2f484d79d0b53111fd8b1e1d80e1d3c625054d65ec",
+    ),
+    "text_novelty/strategy.yaml": (
+        "781bc6d63e76820e89ea6de18d4073b813d2e0fae76ba418ed8c1b96048ae101",
+        "320b5bdbb21e748c9816f532ba87c5d0249dbce486e88c45214efd2e4df1313a",
+        "84ff7e0fbab251cc002ec1c70f40f790dd6a8920f4c6ac3a66b58c211138d53b",
+    ),
+    "text_novelty/strategy_embedding.yaml": (
+        "265a23210e3f8eb1c55a644cceb9a1e4f76c9367ebe9bae45eb8317e44a6f00a",
+        "f54e15edbbdf000be7f7863bb4b1b34b8c9f7bf6588003b094900fbe09ecd1b8",
+        "03a34f711002f4998f7576dc0c09714cb54ef8f0736f95b05ad7e4833de9b625",
+    ),
+}  # fmt: skip
+BRIEF = {
+    "reason": "Falls are overdone.",
+    "asked_for": ["max_drawdown", "cagr"],
+    "decided": {
+        "period.start": "person",
+        "instruments.stock.cost_bp": "default",
+        "signal.model.params.lookback": "person",
+        "signal.model.params.skip": "default",  # left out of the sheet: the model's own default
+        "portfolio.quantile": "person",
+        "cash.rate": "default",  # not declared
+        "hypothesis": "default",
+        "brief.asked_for": "person",
+        "schema": "default",
+    },
+}
+
+
+def three_hashes(sheet) -> tuple[str, str, str]:
+    return sheet_hash(sheet), booking_hash(sheet), variant_hash(sheet)
+
+
+@pytest.mark.parametrize("name", EXAMPLE_HASHES)
+def test_the_example_sheets_keep_their_three_hashes(name):
+    import yaml
+
+    from explain_sheets import ROOT
+
+    raw = yaml.safe_load((ROOT / "examples" / name).read_text(encoding="utf-8"))
+    assert three_hashes(parse_sheet(raw)) == EXAMPLE_HASHES[name]
+    raw["brief"] = {"reason": "Because."}
+    raw["portfolio"]["slots"] = None
+    assert three_hashes(parse_sheet(raw)) == EXAMPLE_HASHES[name]
+
+
+def test_a_brief_is_in_no_hash_and_in_the_run_directory():
+    from quant_lab.backtest.jobs import sheet_document
+
+    plain, briefed = parse_sheet(sheet_dict()), parse_sheet(sheet_dict(brief=BRIEF))
+    assert three_hashes(plain) == three_hashes(briefed)
+    assert briefed.brief.asked_for == ("max_drawdown", "cagr")
+    doc = sheet_document(briefed)
+    assert doc["brief"] == BRIEF and "brief" not in sheet_document(plain)
+    assert "slots" not in sheet_document(plain)["portfolio"]
+
+
+def test_brief_defaults_and_metric_names():
+    from typing import get_args
+
+    from quant_lab.backtest.metrics import METRIC_KEYS
+    from quant_lab.backtest.sheet import Metric
+
+    b = parse_sheet(sheet_dict(brief={})).brief
+    assert (b.reason, b.asked_for, b.decided) == (None, ("cagr", "volatility"), {})
+    assert parse_sheet(sheet_dict()).brief is None
+    assert set(get_args(Metric)) <= set(METRIC_KEYS)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["portfolio.slot", "period.start.day", "instruments.bond", "signal.model.params.window", "cash.rate.source",
+     "", "period.", ".period", "_strict", "signal.model.model_fields", "sources.mkt.config.path.x"],
+)  # fmt: skip
+def test_a_brief_names_fields_of_the_sheet(path):
+    e = raises_sheet(sheet_dict(brief={"decided": {path: "person"}}))
+    assert problem(e, "unknown_path").path == "brief.decided"
+
+
+@pytest.mark.parametrize(
+    "brief",
+    [
+        {"asked_for": ["profit"]},
+        {"asked_for": []},
+        {"reason": " "},
+        {"decided": {"seed": "assistant"}},
+        {"x": 1},
+    ],
+)
+def test_bad_briefs_refused(brief):
+    assert all(p.path.startswith("brief") for p in raises_sheet(sheet_dict(brief=brief)).problems)
+
+
+def test_slots_is_a_variant_of_its_own():
+    s = parse_sheet(sheet_dict(portfolio={"slots": {}}))
+    assert s.portfolio.rule == "slots" and variant_fields(s)["portfolio.slots"] == {}
+    same = parse_sheet(sheet_dict(portfolio={"slots": {}, "weighting": "equal", "net": None}))
+    assert three_hashes(s) == three_hashes(same)
+    assert variant_hash(s) != variant_hash(parse_sheet(sheet_dict(portfolio={"score": {}})))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"weighting": "inverse_vol"}, {"weighting": "score"}, {"net": 0.0}, {"max_weight": 0.5}, {"vol_lookback": 20},
+     {"vol_min_returns": 5}, {"rank": {}}],
+)  # fmt: skip
+def test_slots_refuse_what_they_do_not_read(extra):
+    e = raises_sheet(sheet_dict(portfolio={"slots": {}, **extra}))
+    assert next(iter(extra)) in str(e)
+
+
+# --- the rule model and the portfolio that holds what it says -----------------------------------------------
+
+BUY, SELL = {"long_when": "close > average(close, 5)"}, {"short_when": "close < average(close, 5)"}
+
+
+def rule_sheet(params: dict, **portfolio) -> dict:
+    return sheet_dict(
+        signal={"model": {"name": "rule", "version": "1", "params": params}}, portfolio=portfolio
+    )
+
+
+@pytest.mark.parametrize(
+    "portfolio",
+    [
+        {"rank": {}},
+        {"rank": {}, "long_only": True},
+        {"quantile": {"n": 2}},
+        {"top_k": {"k": 1}},
+        {"threshold": {"long_above": -0.5, "short_below": -0.7}},  # a score of 0 would be bought
+        {"threshold": {"long_above": 1.0}},  # a buy would never pass
+        {"threshold": {"short_below": -0.5}},  # nothing is ever bought
+        {"threshold": {"long_above": 0.5, "short_below": 0.5}},  # a score of 0 would be sold
+        {"threshold": {"long_above": 0.5, "short_below": -1.0}},
+    ],
+)
+def test_a_position_rule_needs_a_portfolio_that_holds_it(portfolio):
+    p = problem(raises_sheet(rule_sheet({**BUY, **SELL}, **portfolio)), "rule_not_held")
+    assert p.path == "portfolio" and "slots" in p.fix and "score" in p.fix
+
+
+@pytest.mark.parametrize(
+    "portfolio",
+    [
+        {"slots": {}},
+        {"score": {}},
+        {"score": {}, "long_only": True},
+        {"threshold": {"long_above": 0.0, "short_below": 0.0}},
+        {"threshold": {"long_above": 0.5, "short_below": -0.5}},
+        {"threshold": {"long_above": 0.5}},
+        {"threshold": {"long_above": 0.5, "short_below": 0.5}, "long_only": True},
+    ],
+)
+def test_portfolios_that_hold_a_position_rule(portfolio):
+    from quant_lab.backtest.explain import rule_sentences
+    from quant_lab.backtest.portfolio import has_short_leg
+
+    s = parse_sheet(rule_sheet({**BUY, **SELL}, **portfolio))
+    assert rule_sentences(s)[1].startswith("Sell short" if has_short_leg(s.portfolio) else "Go to cash")
+
+
+def test_a_ranking_rule_takes_the_ranking_portfolios():
+    for portfolio in ({"rank": {}}, {"quantile": {"n": 2}}, {"top_k": {"k": 1}}):
+        parse_sheet(rule_sheet({"score": "change(close, 5)"}, **portfolio))
+
+
+@pytest.mark.parametrize("portfolio", [{"slots": {}, "long_only": True}, {"score": {}, "long_only": True},
+                                       {"threshold": {"long_above": 0.5}}])  # fmt: skip
+def test_a_sheet_that_can_never_trade_is_refused(portfolio):
+    p = problem(raises_sheet(rule_sheet(SELL, **portfolio)), "never_trades")
+    assert "long_when" in p.fix
+    parse_sheet(rule_sheet(SELL, slots={}))
+    parse_sheet(rule_sheet(SELL, threshold={"short_below": -0.5}))
+
+
+def test_brief_bounds_and_a_model_not_installed():
+    from quant_lab.backtest import sheet as sheet_mod
+
+    assert "BriefSpec" in sheet_mod.__all__
+    e = raises_sheet(sheet_dict(brief={"asked_for": ["cagr", "cagr"]}))
+    assert "cagr" in str(e) and e.problems[0].path.startswith("brief.asked_for")
+    parse_sheet(sheet_dict(brief={"reason": "x" * 1000}))
+    assert raises_sheet(sheet_dict(brief={"reason": "x" * 1001})).problems[0].path == "brief.reason"
+    d = sheet_dict(brief={"decided": {"signal.model.params.window": "person"}},
+                   signal={"model": {"name": "not_here", "version": "1", "params": {}}})  # fmt: skip
+    assert parse_sheet(d).brief.decided
+
+
+@pytest.mark.parametrize("rule", [{"score": {}}, {"threshold": {"long_above": 0.5, "short_below": -0.5}}])
+@pytest.mark.parametrize("gross", [1.0, 2.0])
+def test_a_net_that_empties_a_side_the_signal_uses_is_refused(rule, gross):
+    for net, word in ((gross, "sell"), (-gross, "buy"), (gross + 0.5, "sell"), (-gross - 0.5, "buy")):
+        p = problem(raises_sheet(rule_sheet({**BUY, **SELL}, **rule, gross=gross, net=net)), "rule_not_held")
+        assert word in p.message and "net" in p.fix and "slots" in p.fix
+    parse_sheet(rule_sheet({**BUY, **SELL}, **rule, gross=gross, net=0.5 * gross))
+    # the side left empty is one the signal never uses
+    parse_sheet(rule_sheet(BUY, **rule, gross=gross, net=gross))
+    parse_sheet(rule_sheet(SELL, **rule, gross=gross, net=-gross))
+    parse_sheet(rule_sheet({**BUY, **SELL}, **rule, gross=gross, net=gross, long_only=True))

@@ -21,11 +21,13 @@ from quant_lab.backtest.inference import registered_inference
 from quant_lab.backtest.nulls import (
     RELABEL_MIN_SCORED,
     NullReport,
+    _timing_disclosure,
     gross_returns,
     relabel_predictions,
     relabel_step,
     run_null,
 )
+from quant_lab.backtest.sheet import PortfolioSpec
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
 from quant_lab.stats._common import mc_se, monte_carlo_p
@@ -632,6 +634,13 @@ def test_timing_rule_disclosed():
     w = no_effect_world(8, 1, seed=15, portfolio={"score": {}}, hypothesis=EXCESS)
     rep = run_null(w.sheet, w.catalog, w.real(), kind="relabel", draws=2)
     assert "timing_not_tested" in {x.code for x in rep.disclosures}
+
+
+def test_slots_rule_is_disclosed_as_timing():
+    w = no_effect_world(8, 1, seed=15, portfolio={"rank": {}}, hypothesis=EXCESS)
+    sheet = w.sheet.model_copy(update={"portfolio": PortfolioSpec(slots={})})
+    assert "slots" in _timing_disclosure(sheet, None).message
+    assert _timing_disclosure(w.sheet, None) is None
 
 
 def test_bad_options(ic_world):

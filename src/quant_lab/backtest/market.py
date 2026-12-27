@@ -186,11 +186,11 @@ class MarketReader:
         return np.where(ok, g, 1.0), has
 
     def total_return(self, entities, n_sessions: int) -> pd.DataFrame:
-        return self._total_return(entities, n_sessions)[0]
+        return self.total_return_printed(entities, n_sessions)[0]
 
-    def _total_return(self, entities, n_sessions: int) -> tuple[pd.DataFrame, np.ndarray]:
+    def total_return_printed(self, entities, n_sessions: int) -> tuple[pd.DataFrame, np.ndarray]:
         """``total_return`` and, cell by cell, whether the session holds a print of the entity (a session without
-        one carries the level)."""
+        one carries the level): what a model needs to tell a price from a carried one."""
         entities = list(entities)
         n = max(int(n_sessions), 1)
         read = self._sessions(n + 1 + BASE_MARGIN_SESSIONS)
@@ -296,7 +296,7 @@ class MarketReader:
     def counted_returns(self, entities, n_sessions: int) -> tuple[pd.DataFrame, dict[str, int]]:
         """``returns`` and each entity's number of returns in them: the sessions with a print and an earlier one in
         the window. A session without a print shows a return of 0 (the level is carried) and is not counted."""
-        tr, printed = self._total_return(entities, n_sessions + 1)
+        tr, printed = self.total_return_printed(entities, n_sessions + 1)
         rets = (tr / tr.shift(1) - 1.0).iloc[1:]
         n = (printed[1:] & rets.notna().to_numpy()).sum(axis=0)
         return rets, dict(zip(rets.columns, n.tolist(), strict=True))

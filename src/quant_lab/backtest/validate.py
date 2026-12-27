@@ -631,6 +631,17 @@ def _sheet_warnings(s: StrategySheet, reads_text: bool | None, confirmatory: boo
                 "set cost_bp on each class (one way, bp of the traded value)",
             )
         )
+    m = s.signal.model
+    if s.portfolio.rule == "slots" and m.name == "rule" and m.params.get("score") is not None:
+        out.append(
+            _p(
+                "portfolio.slots",
+                "score_in_slots",
+                "slots holds a name at its score times its slot: a score beyond 1 or -1 stops the run, and a small "
+                "one holds almost nothing",
+                "rank the names (top_k, quantile or rank), or write long_when and short_when",
+            )
+        )
     ev = s.evaluation
     if ev.nulls.draws is None and not confirmatory:
         out.append(
