@@ -393,7 +393,8 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
             raise _refuse("draft_incomplete", "no instrument was found: there is nothing to test")
         universe["entities"] = [e for e in frozen.entities if e != versus] or list(frozen.entities)
         path = "universe.static.entities"
-        decided[path] = chosen_by(path)  # the instruments the data were asked for
+        # the instruments the data were asked for; without the benchmark, the choice is ours and the recap says it
+        decided[path] = chosen_by(path) if len(universe["entities"]) == len(frozen.entities) else "default"
     fill("universe.static.selected_at", DEFAULTS["universe.static.selected_at"])
 
     # the signal, then what it needs
@@ -1068,7 +1069,11 @@ def sheet_details(
             r.add(what, value if isinstance(value, str) else _percent(value), f"portfolio.{field}")
     st = sheet.universe.static
     versus = _benchmark(sheet)
-    beside = f" ({versus}: only to compare)" if st and versus and versus not in st.entities else ""
+    beside = ""
+    if st and versus and versus not in st.entities:
+        ours = r.by("universe.static.entities") == "default"  # the draft did not say whether it is bought too
+        more = ", not bought; to buy it too, list it among the instruments" if ours else ""
+        beside = f" ({versus}: only to compare{more})"
     r.add("Instruments", f"{', '.join(st.entities)}{beside}" if st else _named(sheet),
           "universe.static.entities" if st else "universe.members")  # fmt: skip
     r.add("From", sheet.period.start.isoformat(), "period.start")
@@ -1328,9 +1333,14 @@ class Recap:
 
 
 def recap(
-    sheet: StrategySheet, frozen: Frozen, *, ledger: str | Path | Literal[False] | None = None
+    sheet: StrategySheet,
+    frozen: Frozen,
+    *,
+    ledger: str | Path | Literal[False] | None = None,
+    usual_ledger: bool = False,
 ) -> Recap:
-    """The recap of ``sheet`` on ``frozen``. ``ledger`` as for a run: a directory, ``None`` for the default one,
+    """The recap of ``sheet`` on ``frozen``. ``usual_ledger``: the ledger read is the caller's usual one (a server that keeps
+    its own), so nothing is said of the home directory's. ``ledger`` as for a run: a directory, ``None`` for the default one,
     ``False`` for none (the try number is then unknown). It writes nothing.
 
     ``[recap_other_data]`` for a sheet that does not read the frozen folder, ``[sheet_invalid]`` with its
@@ -1355,7 +1365,7 @@ def recap(
     if sheet.period.as_of == as_of:
         silent.append("period.as_of")
     details, rows = sheet_details(sheet, silent=tuple(silent))
-    number, new, words, more = _try(sheet, catalog, ledger)
+    number, new, words, more = _try(sheet, catalog, ledger, usual_ledger)
     tried = RecapRow("Try", words, "–")
     shuffle = next(x.by for x in details if x.what == "Shuffle test")
     concluded = v.can_conclude if number is None else can_conclude_after(sheet, number, not new)
@@ -1438,7 +1448,7 @@ def _tried_in_the_usual_ledger(family: str | None) -> bool:
         return False
 
 
-def _count_note(result) -> str | None:
+def _count_note(result, usual_ledger: bool = False) -> str | None:
     """Why the count of tries a run stored may be too low, or None: more tests in its ledger than in its idea, tries of
     the idea in the usual ledger when the run used another (``ledger_not_default``), or a ledger that held nothing before."""
     counts = (result.search or {}).get("counts")
@@ -1449,7 +1459,7 @@ def _count_note(result) -> str | None:
         said.append(f"{whole} tests in all were recorded in this ledger at the run: a try of this idea under another name "
                     "is not in its count.")  # fmt: skip
     apart = any(d.code == "ledger_not_default" for d in result.disclosures)
-    if apart and _tried_in_the_usual_ledger(counts.get("family")):
+    if apart and not usual_ledger and _tried_in_the_usual_ledger(counts.get("family")):
         said.append(OTHER_LEDGER)
     elif counts["ledger_runs"] == 1:
         said.append("It was the first test in this ledger: if tries were made elsewhere, or in a session whose files are "
@@ -1457,7 +1467,9 @@ def _count_note(result) -> str | None:
     return " ".join(said) or None
 
 
-def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None, str, list[str]]:
+def _try(
+    sheet: StrategySheet, catalog, ledger, usual_ledger: bool = False
+) -> tuple[int | None, bool | None, str, list[str]]:
     """``(number, new, words, notes)`` from the ledger, keyed as the run will be (``search.variant_key``)."""
     if ledger is False:
         return None, None, "not counted: no ledger is read", []
@@ -1490,7 +1502,7 @@ def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None
                      and e.data_fingerprint == data and (e.family or e.sheet_id) != family})  # fmt: skip
     notes = [f"This same test was already run under another name ({others[0]}): its tries are not in this count."
              ] if others and family is not None else []  # fmt: skip
-    if not is_home_ledger(ledger or None) and _tried_in_the_usual_ledger(family):
+    if not usual_ledger and not is_home_ledger(ledger or None) and _tried_in_the_usual_ledger(family):
         notes.append(OTHER_LEDGER)
     elif not any(e.kind == "start" for e in entries):
         notes.append(EMPTY_LEDGER)
@@ -1706,7 +1718,7 @@ def _with_plain(step: Mapping[str, Any]) -> dict[str, Any]:
     return {"plain": f"{step['action']}: {step['why']}", **step}
 
 
-def short_answer(run_dir: str | Path) -> dict[str, Any]:
+def short_answer(run_dir: str | Path, *, usual_ledger: bool = False) -> dict[str, Any]:
     """What to say first of a completed run, every figure as the engine stored it.
 
     ``warning`` (one sentence to say before any figure: a look-ahead test that failed, a bankruptcy, a run that cannot
@@ -1716,15 +1728,19 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     from its stored figures, else None), ``gain`` (the line as stored) and ``conclusion`` (the
     engine's sentences), ``try_number`` (the tries of the idea
     counted at the run, None when it was not recorded), ``count_note`` (why that count may be too low, to say with it;
-    else None), ``next`` (``conclusion.next``, ``plain`` being the
+    else None; ``usual_ledger`` as for ``recap``), ``next`` (``conclusion.next``, ``plain`` being the
     sentence to read out), ``never_traded`` with its
     ``sentence``. ``[run_not_completed]`` for a run that is not finished; ``[journal_check_failed]`` when its
     journal fails the check, for no figure can then be given."""
-    from quant_lab.backtest.jobs import require_completed
+    from quant_lab.backtest.jobs import INTERRUPTED, STATUS_FILE, observed_status, require_completed
 
     d = Path(run_dir)
     if not d.is_dir():
         raise _refuse("bad_result", f"no run directory {d.name!r}")
+    if (d / STATUS_FILE).is_file() and observed_status(d).get("error") == INTERRUPTED:
+        raise _refuse(
+            "run_not_completed", f"the run in {d.name!r} was stopped before its end: run the sheet again"
+        )
     require_completed(d)
     result = load_strategy_result(d / "result.json")
     check = check_journal(d)
@@ -1748,7 +1764,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
         "rebuilt": rebuilt,
         "conclusion": result.plain.conclusion_text or block.get("text"),
         "try_number": counts.get("family_variants"),
-        "count_note": _count_note(result),
+        "count_note": _count_note(result, usual_ledger),
         "next": [_with_plain(a) for a in block.get("next") or []],
         "never_traded": never,
         "sentence": NEVER_TRADED if never else None,

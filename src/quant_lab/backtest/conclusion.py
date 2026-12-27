@@ -1035,15 +1035,16 @@ def _gain(
 def gain_questions(block: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The questions of a ``conclusion`` block and their answers, in the order to say them; a block written before they
     were apart gives its one gain line, as written, under the question it had."""
-    gain = block.get("gain") or {}
+    gain = block.get("gain")
+    if not isinstance(gain, Mapping):
+        return []
     if isinstance(gain.get("questions"), list):
-        return [dict(x) for x in gain["questions"]]
+        asked = [dict(x) for x in gain["questions"] if isinstance(x, Mapping)]
+        return [x for x in asked if isinstance(x.get("question"), str) and isinstance(x.get("text"), str)]
     text = gain.get("text")
-    return (
-        [{"id": "gain", "question": "Does it gain?", "answer": None, "text": text}]
-        if isinstance(text, str)
-        else []
-    )
+    if not isinstance(text, str):
+        return []
+    return [{"id": "gain", "question": "Does it gain?", "answer": None, "text": text}]
 
 
 def gain_questions_of(
@@ -1054,13 +1055,16 @@ def gain_questions_of(
     figure missing, a link, or a result whose figures cannot be trusted). ``block``: its ``conclusion`` when read apart."""
     block = body.get("conclusion") if block is None else block
     block = block if isinstance(block, Mapping) else {}
-    gain = block.get("gain") or {}
+    gain = block.get("gain")
     as_written = gain_questions(block)
     if not as_written or isinstance(gain.get("questions"), list) or integrity_reasons(body):
         return as_written, None
-    leg, ref = leg_of(body), _num(gain.get("reference_compounded"))
-    shuffle = (block.get("numbers") or {}).get("shuffle")
-    again, _ = _gain(body, leg, _num(gain.get("net_annual")), ref, None, shuffle)
+    try:
+        leg, ref = leg_of(body), _num(gain.get("reference_compounded"))
+        shuffle = (block.get("numbers") or {}).get("shuffle")
+        again, _ = _gain(body, leg, _num(gain.get("net_annual")), ref, None, shuffle)
+    except (AttributeError, KeyError, TypeError, ValueError):  # a damaged result keeps its line
+        return as_written, None
     whole = again["compounded"] is not None and all(
         x["answer"] is not None and (x["id"] == "money" or ref is not None) for x in again["questions"]
     )

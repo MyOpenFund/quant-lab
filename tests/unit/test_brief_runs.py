@@ -273,6 +273,17 @@ def test_a_conclusion_that_cannot_answer_is_a_warning(world, tmp_path):
     assert text in a["warning"] and "not recorded" in a["warning"] and "off the ledger" not in a["warning"]
 
 
+def test_a_killed_run_is_not_said_to_be_running(world, tmp_path):
+    from quant_lab.backtest.jobs import STATUS_FILE
+
+    d = edited(world[0] / "one", tmp_path / "killed")
+    status = json.loads((d / STATUS_FILE).read_text(encoding="utf-8")) | {"state": "running"}
+    (d / STATUS_FILE).write_text(json.dumps(status), encoding="utf-8")
+    with pytest.raises(QuantLabError, match="was stopped before its end") as e:
+        short_answer(d)
+    assert e.value.code == "run_not_completed"
+
+
 def test_the_tries_are_those_of_the_run(world):
     d = world[0]
     assert "2 tries of this idea counted at this run." in answer_markdown(short_answer(d / "two"))
@@ -485,8 +496,13 @@ def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
     rows = {x.what: x for x in said.rows}
     assert rows["The question"].choice == "does it beat SPY?" and rows["The question"].by == "you"
     assert rows["Compared with"].choice.startswith("SPY held all the time; a gain under 1 %")
-    only = {"others": "AAA, BBB (SPY: only to compare)", "one": "AAA (SPY: only to compare)", "itself": "SPY"}
+    only = {
+        "others": "AAA, BBB (SPY: only to compare, not bought; to buy it too, list it among the instruments)",
+        "one": "AAA (SPY: only to compare)",
+        "itself": "SPY",
+    }
     assert rows["Instruments"].choice == only[name]
+    assert rows["Instruments"].by == ("you" if traded else "default")
     assert len(said.rows) <= 12 and not any("SPY is in the data and is not part" in n for n in said.notes)
     a, r = short_answer(d / name), result(d / name)
     first, second = a["questions"]
@@ -510,6 +526,16 @@ def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
     assert r["conclusion"]["numbers"]["longest_period"] is False  # the person chose the start
     if first["answer"] == "no":
         assert "this lead over" not in a["conclusion"] or "average day is ahead" in first["text"]
+
+
+def test_a_listed_benchmark_stays_bought(versus):
+    _, frozen = versus
+    draft = rule(long_when=C20) | {"hypothesis": {"benchmark": "SPY"},
+                                   "universe": {"static": {"entities": ["AAA", "BBB", "SPY"]}}}  # fmt: skip
+    r = recap(complete(draft, frozen, idea_id="i"), frozen, ledger=False)
+    rows = {x.what: x for x in r.rows}
+    assert (rows["Instruments"].choice, rows["Instruments"].by) == ("AAA, BBB, SPY", "you")
+    assert rows["The question"].choice == "does it beat SPY?"
 
 
 def test_a_benchmark_without_prices_is_refused(versus):

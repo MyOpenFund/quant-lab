@@ -204,9 +204,9 @@ Prices found once, then frozen into a folder a sheet reads without the network (
 |---|---|
 | `complete(draft, frozen, *, idea_id) -> StrategySheet` | The sheet of a draft: `DEFAULTS` where it is silent, the frozen folder's data, who chose each value in `brief.decided`. |
 | `write_sheet(sheet, frozen) -> Path` | Writes the sheet in the frozen folder, named by its content. |
-| `recap(sheet, frozen, *, ledger=None) -> Recap` | What a run would do: `.sentence`, `.warning`, `.rows` (short), `.details` (every setting), `.lines`, `.data`, `.notes`, `.can_conclude`, `.try_number`, `.new_try`, `.minutes`, `.to_markdown()`, `.to_dict()`. |
+| `recap(sheet, frozen, *, ledger=None, usual_ledger=False) -> Recap` | What a run would do: `.sentence`, `.warning`, `.rows` (short), `.details` (every setting), `.lines`, `.data`, `.notes`, `.can_conclude`, `.try_number`, `.new_try`, `.minutes`, `.to_markdown()`, `.to_dict()`. |
 | `positions(sheet) -> Positions` | The most a run can hold on each side: `long`, `short` (shares of the money), `long_names`, `short_names`. |
-| `short_answer(run_dir) -> dict` | `warning`, `asked`, `worst_fall`, `questions` (each `{id, question, answer, text}`), `rebuilt`, `gain`, `conclusion`, `try_number`, `count_note` (why the count may be too low, or None), `next`, `never_traded`, `sentence`. |
+| `short_answer(run_dir, *, usual_ledger=False) -> dict` | `warning`, `asked`, `worst_fall`, `questions` (each `{id, question, answer, text}`), `rebuilt`, `gain`, `conclusion`, `try_number`, `count_note` (why the count may be too low, or None), `next`, `never_traded`, `sentence`. |
 | `answer_markdown(answer) -> str` | The short answer as lines to read out, the warning first. |
 | `expected_minutes(sheet) -> float` | The minutes a run should take for one instrument, by its decisions. |
 
@@ -263,7 +263,8 @@ strategy backtest schemas, each with its schema id as `$id` (`quant-lab/study/v1
 directory (`runs/backtest/<sheet id>/` by default) holds `status.json`, `journal.jsonl`, `result.json`,
 `equity.parquet`, `sheet.yaml` and, when null legs ran, `nulls/`; see
 [BACKTEST.md](BACKTEST.md#the-result-and-the-run-directory). The search ledger (`~/.quant-lab/ledger/` unless
-`QUANT_LAB_LEDGER` or `RunOptions.ledger` names another) holds `entries.jsonl`, `series/` and `ledger.lock`; see
+`QUANT_LAB_LEDGER` or `RunOptions.ledger` names another; `QUANT_LAB_LEDGER_IS_HOME=1` tells `backtest recap` and `backtest answer` that this
+other one is the usual one) holds `entries.jsonl`, `series/` and `ledger.lock`; see
 [BACKTEST.md](BACKTEST.md#the-search-ledger).
 
 Source configs in a study take host paths through `${ENV}` placeholders or paths relative to the study

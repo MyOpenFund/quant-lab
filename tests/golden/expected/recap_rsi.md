@@ -26,7 +26,7 @@ To be told apart from luck, over 3.8 years and 1 try: a Sharpe ratio of about 0.
 - Dividends are not in the file: returns leave them out unless the prices are already adjusted.
 - Splits are not in the file: a split reads as a fall unless the prices are already adjusted.
 - The test starts on 2014-02-25, the first day the signal can be computed: prices start on 2014-01-02 and it needs 37 of them. It ends on 2017-12-29, the last day of prices.
-- The tries are counted in another ledger than the usual one: tries recorded elsewhere are not in the count.
+- The ledger of tries is empty: if tries were made elsewhere, or in a session whose files are gone, they are not counted.
 
 Ask for the details to see every setting.
 

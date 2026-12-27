@@ -699,6 +699,13 @@ def _frozen_beside(sheet, base: Path):
             if (folder / FREEZE_FILE).exists() or (folder / EARLIER_FILE).exists():
                 frozen = load_frozen(folder)
                 found = frozen if found is None else found
+        if (
+            found is None and sheet.brief is not None
+        ):  # a sheet a recap wrote, and nothing to check its prices with
+            _warn(
+                "frozen_not_checked",
+                f"no {FREEZE_FILE} beside {PRICES_FILE}: the prices may not be those of the recap",
+            )
     return found
 
 
@@ -714,6 +721,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
             _failed_before_run(out, e)
         raise
     if out is None:
+        if sheet.id == ".." or Path(sheet.id).name != sheet.id or not sheet.id.isprintable():
+            raise QuantLabError("bad_option", "the sheet's id cannot name a folder: change it, or give --out")
         out = base / "runs" / "backtest" / sheet.id
         _refuse_sheet_inside(args.sheet, out)
     try:
@@ -1016,6 +1025,11 @@ def _backtest_explain(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _usual_ledger() -> bool:
+    """``QUANT_LAB_LEDGER_IS_HOME=1``: the ledger this machine is told to use is its usual one."""
+    return os.environ.get("QUANT_LAB_LEDGER_IS_HOME") == "1"
+
+
 def _backtest_recap(args: argparse.Namespace) -> int:
     """The recap of a sheet beside its frozen data, or (``--data``) of a draft: completed, written in that folder and
     named on stderr (Markdown) or in ``sheet_file`` (JSON). It runs nothing."""
@@ -1028,7 +1042,7 @@ def _backtest_recap(args: argparse.Namespace) -> int:
                 "draft_incomplete", "give the idea a name: id is missing (keep it for its versions)"
             )
         sheet = complete(draft, frozen, idea_id=draft["id"])
-    said = recap(sheet, frozen, ledger=args.ledger)
+    said = recap(sheet, frozen, ledger=args.ledger, usual_ledger=_usual_ledger())
     if args.data is not None:
         name = write_sheet(sheet, frozen).name
     if args.format == "json":
@@ -1040,7 +1054,7 @@ def _backtest_recap(args: argparse.Namespace) -> int:
 
 
 def _backtest_answer(args: argparse.Namespace) -> int:
-    said = short_answer(args.dir)
+    said = short_answer(args.dir, usual_ledger=_usual_ledger())
     if args.format == "md":
         sys.stdout.write(answer_markdown(said))
     else:

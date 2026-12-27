@@ -779,6 +779,9 @@ def test_a_count_that_may_be_too_low_says_so(tmp_path, monkeypatch):
     other = recap(version(22, "a"), frozen, ledger=tmp_path / "other")
     assert row(other, "Try").choice == "1st of this idea"
     assert any("The usual ledger holds earlier tries of this idea" in n for n in other.notes)
+    # the caller says that this ledger is its usual one
+    kept = recap(version(22, "a"), frozen, ledger=tmp_path / "other", usual_ledger=True)
+    assert not any("usual ledger" in n for n in kept.notes)
     # a server with a ledger of its own hears it once, while that ledger is empty
     server, fresh = tmp_path / "server", version(23, "c")
     assert [n for n in recap(fresh, frozen, ledger=server).notes if "ledger" in n] == [
@@ -804,7 +807,20 @@ def test_the_answer_says_why_its_count_may_be_too_low(monkeypatch):
         monkeypatch.setattr("quant_lab.brief._tried_in_the_usual_ledger", lambda _, tried=tried: tried)
         said = note(3, 3, codes=("ledger_not_default",))
         assert ("The usual ledger holds earlier tries" in said) if tried else said is None
+        counts = {"family": "a", "family_variants": 3, "ledger_variants": 3, "ledger_runs": 9}
+        result = N(search={"counts": counts}, disclosures=[N(code="ledger_not_default")])
+        assert _count_note(result, usual_ledger=True) is None
     assert "the first test in this ledger" in note(1, 1, runs=1)
+
+
+def test_the_command_line_takes_the_usual_ledger_from_the_environment(monkeypatch):
+    from quant_lab.cli import _usual_ledger
+
+    for value, usual in (("1", True), ("0", False), ("", False)):
+        monkeypatch.setenv("QUANT_LAB_LEDGER_IS_HOME", value)
+        assert _usual_ledger() is usual
+    monkeypatch.delenv("QUANT_LAB_LEDGER_IS_HOME")
+    assert _usual_ledger() is False
 
 
 def test_an_unknown_count_is_not_a_first_try(one, tmp_path):
@@ -928,3 +944,27 @@ def test_a_plain_prices_file_is_not_checked(tmp_path):
     (plain / PRICES_FILE).write_bytes((frozen.folder / PRICES_FILE).read_bytes())
     assert _run_command(sheet, tmp_path) == 0
     assert not (tmp_path / "r" / FREEZE_FILE).exists()
+
+
+def test_a_recap_s_sheet_whose_folder_lost_its_freeze_says_it_was_not_checked(tmp_path, capsys):
+    from quant_lab.connect.freeze import FREEZE_FILE
+
+    frozen = freeze(tmp_path)
+    sheet = _reads(frozen, frozen.folder, PRICES_FILE)
+    assert _run_command(sheet, tmp_path) == 0 and "frozen_not_checked" not in capsys.readouterr().err
+    (frozen.folder / FREEZE_FILE).unlink()
+    assert _run_command(sheet, tmp_path) == 0
+    assert "[frozen_not_checked]" in capsys.readouterr().err
+
+
+def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(tmp_path, capsys):
+    from quant_lab.cli import main
+
+    frozen = freeze(tmp_path / "in" / "deep")
+    sheet = _reads(frozen, frozen.folder, PRICES_FILE)
+    raw = yaml.safe_load(sheet.read_text(encoding="utf-8"))
+    for idea in ("../../../../x", "/x", "..", "a\nb"):
+        sheet.write_text(yaml.safe_dump(raw | {"id": idea, "family": "f"}), encoding="utf-8")
+        before = sorted(tmp_path.rglob("*"))
+        assert main(["backtest", "run", str(sheet), "--ledger", "off", "--no-lookahead"]) == 1
+        assert "[bad_option]" in capsys.readouterr().err and sorted(tmp_path.rglob("*")) == before

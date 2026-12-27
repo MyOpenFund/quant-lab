@@ -1556,3 +1556,19 @@ def test_an_older_gain_line_is_rebuilt_when_its_figures_allow():
     # a new block needs nothing
     b["conclusion"] = concl(b, reference_compounded=-0.03, shuffle=ONE)
     assert cm.gain_questions_of(b) == (b["conclusion"]["gain"]["questions"], None)
+
+
+def test_a_damaged_result_keeps_its_line():
+    b = body()
+    old = _older(concl(b, reference_compounded=0.01))
+    for change in (
+        {"metrics": "x"},
+        {"net_leg": "x"},
+        {"hypothesis": "x"},
+        {"registered": 3},
+        {"exposure": [1]},
+    ):
+        questions, said = cm.gain_questions_of(b | {"conclusion": old} | change)
+        assert said is None and questions[0]["text"] == old["gain"]["text"], change
+    for gain in ("x", None, 3, {"questions": ["x", {}]}):
+        assert cm.gain_questions_of(b | {"conclusion": old | {"gain": gain}}) == ([], None)

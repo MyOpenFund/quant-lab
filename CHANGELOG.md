@@ -28,6 +28,13 @@
 - **After "cannot conclude", no step invites another version.** Accepting comes first; "try a calmer version" and "try other
   instruments" are gone. A longer period is offered with the years it takes, and only when there are more prices and they
   could settle it.
+- **From a review of 0.1.0.** An idea's `id` that cannot name a file is refused before anything is written. `backtest run`
+  checks the frozen prices wherever the sheet lies, and prints a `run_dir` the next command can take. A delay is said once
+  and is the person's when they set it. The short answer warns before every "cannot answer", except a run that only waits for
+  its shuffle test, and tells a killed run from one still running. No step points to a benchmark comparison without a
+  benchmark. The guide's commands work as written.
+- **A server's own ledger.** `recap` and `short_answer` take `usual_ledger=True` (`QUANT_LAB_LEDGER_IS_HOME=1` for the command
+  line): nothing is then said of the home directory's.
 - The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
 - **An upgrade is no longer a try.** With an installed package, running an unchanged sheet again after an upgrade of
   quant-lab counted as one more variant in the search ledger, disclosed as "another seed or another sheet id", and could

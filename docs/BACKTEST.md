@@ -252,7 +252,8 @@ The folder holds `prices.parquet` (the `SeriesFrame` columns; series `close`, `d
 hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of either moved. A new
 freeze refused before it saves anything leaves the earlier one whole; a market read that stops midway sets the earlier
 `freeze.json` aside, so `load_frozen` refuses the folder (`[not_frozen]`) instead of giving the earlier data. `backtest run` makes
-the same check on the folder of any `prices.parquet` the sheet reads, wherever the sheet lies; a folder no freeze wrote is not checked. The path in the
+the same check on the folder of any `prices.parquet` the sheet reads, wherever the sheet lies. A folder without a `freeze.json` is not checked, and a sheet written by
+a recap then says so (warning `frozen_not_checked`). The path in the
 `sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
 path of the machine and no reading time is written, so the same data gives the same `sha256`.
 
@@ -304,7 +305,8 @@ and from a store, to 1e-9. It runs only where the installed market-data has `pri
   `brief.DEFAULTS` and recorded as `default` in `brief.decided`; what the draft gives is recorded as `person`, unless its
   own `brief.decided` says `default` (a choice the client made). After it, `validate_sheet` has no open question.
   `hypothesis: {benchmark: SPY}` asks whether the idea beats SPY: a frozen name alone is enough, the quantity becomes
-  `active_return`, and SPY is compared with, not traded (the recap says "SPY: only to compare"), unless the draft lists it among its instruments or it is the only
+  `active_return`, and SPY is compared with, not traded (the recap says "SPY: only to compare"; and, when the draft lists no instrument, that
+  it can be listed to be bought too), unless the draft lists it among its instruments or it is the only
   one frozen. The test judges the lead over SPY itself, as asked: `evaluation.net_leg.against` is `cash`
   (the plain leg), so a lead that comes from holding more than the money, or a shortfall from holding less, is part of the
   answer; a draft that sets `equal_weight` is judged against SPY held at the rule's average position. The period stays inside SPY's prices too. A name without a frozen price is `[draft_other_data]`.
@@ -332,7 +334,9 @@ The try number is the one the run will count: the variant hash, the data and the
 first run is 1, a new version adds one, a version already started adds none (a run that was stopped counts). Without a readable ledger, or with one whose chain is
 broken, it is unknown, never 1. The count is per idea, so the page says what may make it too low: "1st of this idea; 11 tests in
 all recorded here" when the ledger holds more, a note when the ledger holds nothing yet, or when it is not
-`~/.quant-lab/ledger` and that one holds earlier tries of the same idea. The
+`~/.quant-lab/ledger` and that one holds earlier tries of the same idea. A server whose own ledger is the usual
+one says so: `recap(..., usual_ledger=True)` and `short_answer(..., usual_ledger=True)`, or `QUANT_LAB_LEDGER_IS_HOME=1` for
+the command line. The run's own disclosure `ledger_not_default` does not change. The
 short answer says the same of the run (`count_note`).
 
 The row of positions states the most a run can hold, on each side, in money and in instruments. The figures are read off the

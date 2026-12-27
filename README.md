@@ -58,7 +58,7 @@ The recap says who decided each thing, you or a default, and ends with a questio
 On FUND. Buy when the price is above its 200-day average, and the 5-day RSI of the price is below 30. On a day when the buy condition is not true, leave the position when the price is above its 10-day average. Keep the position until then, 126 sessions at most after the last signal.
 
 | Signal | long_when: `close > average(close, 200) and rsi(5) < 30`; exit_when: `close > average(close, 10)` | you (126 sessions: default) |
-| Instruments | FUND (INDEX: only to compare) | you |
+| Instruments | FUND (INDEX: only to compare, not bought; to buy it too, list it among the instruments) | default |
 | Period | 2015-10-16 to 2024-12-31 (9.2 years) | default |
 | Trades | every session, decided at the close (16:00 New York on a regular day), done at the next session's close | default |
 | Costs and cash | 0.05 % of each trade; cash earns nothing | default |
