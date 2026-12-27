@@ -179,3 +179,50 @@ def test_nan_scores_get_no_position():
 def test_bad_target_refused():
     with pytest.raises(QuantLabError, match="bad_target"):
         Target({"A": 0.7}, 0.5)
+
+
+def slots(scores: dict, **over) -> Target:
+    return target({"slots": {}, **over}, scores)
+
+
+def test_slots_hold_one_name_whole():
+    assert slots({"A": -1.0}) == Target({"A": -1.0}, 2.0)
+    assert slots({"A": 1.0}) == Target({"A": 1.0}, 0.0)
+    assert slots({"A": 0.0}) == slots({"A": float("nan")}) == Target.all_cash()
+    assert slots({"A": -1.0}, gross=0.5) == Target({"A": -0.5}, 1.5)
+    # the rule it replaces gives half the capital to each side
+    assert target({"threshold": {"long_above": 0.5, "short_below": -0.5}}, {"A": -1.0}).weights == {"A": -0.5}
+
+
+def test_slots_of_many_names():
+    t = slots({"A": 1.0, "B": 0.0, "C": -1.0, "D": float("nan")})
+    assert t.weights == {"A": 0.25, "C": -0.25} and t.cash == 1.0
+    assert slots({"A": 1.0, "B": 0.5}, gross=2.0) == Target({"A": 1.0, "B": 0.5}, -0.5)
+
+
+def test_slots_count_the_names_the_model_left_out():
+    spec = parse_sheet(sheet_dict(portfolio={"slots": {}})).portfolio
+    t = build_constructor(spec).construct(ctx(["A", "B", "C", "D"]), Prediction({"A": 1.0}))
+    assert t == Target({"A": 0.25}, 0.75)
+
+
+def test_slots_long_only_drops_the_negative_scores():
+    assert slots({"A": 1.0, "B": -1.0}, long_only=True) == Target({"A": 0.5}, 0.5)
+
+
+@pytest.mark.parametrize("score", [1.0000001, -2.0])
+def test_slots_refuse_a_score_beyond_one(score):
+    with pytest.raises(QuantLabError, match="slots_score") as e:
+        slots({"A": 0.5, "B": score})
+    assert "'B'" in str(e.value) and DAYS[-1].isoformat() in str(e.value)
+
+
+def test_slots_exposure_and_legs():
+    from quant_lab.backtest.portfolio import effective_net, has_short_leg
+
+    both, long_ = (
+        parse_sheet(sheet_dict(portfolio={"slots": {}, "gross": 2.0, "long_only": x})).portfolio
+        for x in (False, True)
+    )
+    assert (has_short_leg(both), effective_net(both)) == (True, 0.0)
+    assert (has_short_leg(long_), effective_net(long_)) == (False, 2.0)

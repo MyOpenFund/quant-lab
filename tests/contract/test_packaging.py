@@ -63,7 +63,7 @@ def test_the_wheel_takes_every_file_of_the_examples():
     source = (ROOT / "hatch_build.py").read_text(encoding="utf-8")
     suffixes = ast.literal_eval(re.search(r"^SUFFIXES = (.+)$", source, re.MULTILINE).group(1))
     files = [p for p in (ROOT / "examples").glob("*/*") if p.is_file()]
-    assert len({p.parent for p in files}) == 4
+    assert len({p.parent for p in files}) == 5
     assert {p.suffix for p in files} == suffixes
 
 

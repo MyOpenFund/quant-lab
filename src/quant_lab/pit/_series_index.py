@@ -5,6 +5,7 @@ with ``at``. It answers three questions without a per-row Python loop:
 
 - ``visible(as_of)``: the source-order rows with ``known_at <= as_of`` (``series``);
 - ``since(after, as_of)``: rows with ``after < known_at <= as_of`` sorted by (known_at, valid_date, entity);
+  ``rows(...)`` gives the same rows as tuples, read from the arrays without a table;
 - ``panel(as_of)``: the latest version of each (entity, valid_date) known at ``as_of``, kept incrementally:
   instants usually increase from one call to the next, so only the newly known rows are applied; an earlier
   instant resets the state.
@@ -13,7 +14,7 @@ with ``at``. It answers three questions without a per-row Python loop:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import numpy as np
 import pandas as pd
@@ -23,11 +24,15 @@ from quant_lab.errors import LookAheadError
 __all__ = ["SeriesIndex", "to_ns"]
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _NS_MIN, _NS_MAX = np.iinfo("int64").min + 1, np.iinfo("int64").max
 
 
 def to_ns(t: datetime) -> int:
     """Nanoseconds since the epoch, clamped to the int64 range (an instant in year 1500 or 9000 is valid)."""
+    if type(t) is datetime and t.tzinfo is not None and 1700 <= t.year <= 2200:  # exact, without a Timestamp
+        d = t - _EPOCH
+        return (d.days * 86_400_000_000 + d.seconds * 1_000_000 + d.microseconds) * 1000
     try:
         return int(pd.Timestamp(t).as_unit("ns").value)
     except (OverflowError, pd.errors.OutOfBoundsDatetime):
@@ -36,6 +41,11 @@ def to_ns(t: datetime) -> int:
 
 def _ns(col: pd.Series) -> np.ndarray:
     return col.dt.as_unit("ns").to_numpy(dtype="datetime64[ns]").view("int64")
+
+
+def _datetimes(ns: np.ndarray) -> list[datetime]:
+    """Aware UTC datetimes of an int64 nanosecond array, cut to the microsecond (as ``Timestamp.to_pydatetime``)."""
+    return [t.replace(tzinfo=UTC) for t in (ns // 1000).view("datetime64[us]").tolist()]
 
 
 @dataclass
@@ -67,6 +77,8 @@ class SeriesIndex:
         self.ent_code = ent_code.astype("int64")
         self.date_code = np.fromiter((date_pos[d] for d in dates), dtype="int64", count=len(dates))
         self.values = self.df["value"].to_numpy(dtype=float)
+        # what ``rows`` alone reads, filled by its first call: observed_at (ns), and each row's name as a code
+        self._row_columns: tuple[np.ndarray, np.ndarray, list[str]] | None = None
         if len(self.known_src) and int(self.known_src.min()) == np.iinfo("int64").min:
             raise LookAheadError("series index: a row has no known_at (NaT)")
         self._state = self._fresh()
@@ -87,14 +99,42 @@ class SeriesIndex:
     def visible(self, as_of_ns: int) -> pd.DataFrame:
         return self.df.loc[self.known_src <= as_of_ns].reset_index(drop=True)
 
-    def since(self, after_ns: int | None, as_of_ns: int) -> pd.DataFrame:
+    def _window(self, after_ns: int | None, as_of_ns: int) -> np.ndarray:
+        """The positions of the rows known in ``(after, as_of]``, by (known_at, valid_date, entity)."""
         lo = 0 if after_ns is None else int(np.searchsorted(self.known_sorted, after_ns, side="right"))
         hi = int(np.searchsorted(self.known_sorted, as_of_ns, side="right"))
         idx = self.order[lo:hi]
-        if idx.size:
+        if idx.size > 1:
             keys = np.lexsort((self.ent_code[idx], self.date_code[idx], self.known_src[idx]))
             idx = idx[keys]
-        return self.df.iloc[idx].reset_index(drop=True)
+        return idx
+
+    def since(self, after_ns: int | None, as_of_ns: int) -> pd.DataFrame:
+        return self.df.iloc[self._window(after_ns, as_of_ns)].reset_index(drop=True)
+
+    def rows(
+        self, after_ns: int | None, as_of_ns: int
+    ) -> tuple[list[tuple[str, date, float, datetime, datetime]], int | None]:
+        """The rows of ``since`` as (entity, valid_date, value, known_at, observed_at) tuples, and the largest
+        ``known_at`` (ns) among them (``None`` without a row)."""
+        idx = self._window(after_ns, as_of_ns)
+        if not idx.size:
+            return [], None
+        if self._row_columns is None:
+            # the column's own strings: numpy's fixed-width ones (``entities``) drop a trailing NUL
+            name_code, names = pd.factorize(self.df["entity"])
+            self._row_columns = _ns(self.df["observed_at"]), name_code, names.tolist()
+        observed, name_code, names = self._row_columns
+        known = self.known_src[idx]
+        rows = zip(
+            [names[c] for c in name_code[idx].tolist()],
+            [self.dates[c] for c in self.date_code[idx].tolist()],
+            self.values[idx].tolist(),
+            _datetimes(known),
+            _datetimes(observed[idx]),
+            strict=True,
+        )
+        return list(rows), int(known.max())
 
     # --- panel ------------------------------------------------------------------------------------
 
@@ -110,10 +150,10 @@ class SeriesIndex:
         if st.pos and int(st.known.max()) > as_of_ns:
             raise LookAheadError("panel: a cell known after as_of survived the incremental update")
         dmask = st.seen_dates.copy()
-        if start is not None:
-            dmask &= np.array([x >= start for x in self.dates], dtype=bool)
+        if start is not None:  # the dates are sorted
+            dmask[: int(np.searchsorted(self.dates, start, side="left"))] = False
         if end is not None:
-            dmask &= np.array([x <= end for x in self.dates], dtype=bool)
+            dmask[int(np.searchsorted(self.dates, end, side="right")) :] = False
         emask = st.seen_entities.copy()
         if entities is not None:
             emask &= np.isin(self.entities, np.asarray(list(entities), dtype=str))

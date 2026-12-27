@@ -21,8 +21,8 @@ field (dotted path, code, message, fix), and a feature of a later version is ref
 | `cash` | `rate` (`source`, `series_id`, `entity`, `units` `percent` or `decimal`, `max_age_days` 220; none), `short_borrow_bp` (25), `financing_spread_bp` (50), `initial_equity` (1.0) |
 | `universe` | exactly one of `static` (`entities`, `selected_at`) and `members` (`source`, `series_id`); `min_size` (1); `delisting` (`stale_sessions` 5, `delisting_return` long -0.30, short 0.0, `prices_stop_share` 0.9 (in (0, 1]; none: off), `reuse_after_sessions` 60 (at least `stale_sessions + 2`, else `[reuse_not_after_stale]`), `implausible_growth` 5.0, `names_stopped_together` 3, `sparse_share` 0.9, `exits` (none; `source`, `match_sessions` 5, `takeover_return` 0 and 0, `unexplained_stops` `refuse`: [exits by reason](#exits-by-reason))) |
 | `schedule` | `calendar` (`XNYS`), exactly one of `daily: true`, `weekly: mon..fri`, `monthly: first\|last`; `roll` (`next`), `time` (`close`, or a local `"HH:MM"`), `close_margin` (0 minutes, at most 720; with `time: close` only, else `[margin_without_close]`) |
-| `signal` | `model` (`name`, `version`, `params`), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
-| `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`; `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63 and `vol_min_returns`: 20, or half of `vol_lookback` when that is less; at most `vol_lookback`, else `[vol_min_returns_above_lookback]`), `max_weight`, `gross` (1.0), `net`, `long_only` |
+| `signal` | `model` (`name`, `version`, `params`; [`rule`](#signals-written-as-formulas) writes a signal as formulas), `inputs`, `refit` (`never`, or `{every: n}` decisions) |
+| `portfolio` | exactly one rule of `rank`, `quantile` (`n`, `long`, `short`), `top_k` (`k`, `short_k`), `threshold` (`long_above`, `short_below`), `score`, `slots` (one equal slot per name: [formulas](#signals-written-as-formulas)); `weighting` (`equal`, `score`, `inverse_vol` with `vol_lookback` 63 and `vol_min_returns`: 20, or half of `vol_lookback` when that is less; at most `vol_lookback`, else `[vol_min_returns_above_lookback]`), `max_weight`, `gross` (1.0), `net`, `long_only` |
 | `execution` | `availability` (`cutoff_local` `close`, or a local `"HH:MM"`; `lag_sessions` 0), `fill` (`next_close`), `executor` (`default`), `unfilled` (`carry_closed`, or `cancel`) |
 | `hypothesis` | `quantity` (`excess_return`, `alpha`, `active_return`, `signal_link`; `metric` is a later version), `benchmark` (`instrument`, `entity`: required by `alpha` and `active_return`, refused on `signal_link` with `[benchmark_unused]`), `direction` (`greater`, `less`, `two_sided`), `threshold` (0) (recorded; an exploratory run judges nothing) |
 | `evaluation` | `metrics`, `baselines` (none; `equal_weight` and `{encoder_free: {measure, measure_params}}`, each once), `nulls` (`draws` none, at least 20 when set; `kind` `auto`, `relabel` or `time_shift`; `random_text` `auto` or `off`; `random_text_draws`, default `draws`, at least 20; `time_shift`: `min_independent` 20, `margin_sessions` 20, `max_offsets` 500, at least `min_independent`), `predictive_se` (`ols`, or `ewc`), `benchmark` (none; for runs without a hypothesis, refused beside one with `[benchmark_misplaced]`), `lookahead_check` (`on`), `lookahead_cuts` (3), `on_bankrupt` (`stop`, or `continue`), `ruin_level` (0: off; in [0, 1)), `equal_weight` (`exposure` `target_mean`, `realised_mean`, `declared` or a number within ±10; `cash_below` 0.05; `realised`; `target_gap` 0.05), `net_leg` (`against` `equal_weight`, `alpha` (needs a benchmark: `[benchmark_missing]`) or `cash`; `exposure_threshold` 0.2, at most 1), `search` (`common_dates_session` 252, `common_dates_decision` 60, `ledger_family_ratio` 5, at least 1), `useful_gain` (0.01: the smallest gain worth having, a return a year above the reference; at least 0; for a return quantity, a value moved from 0.01 below `abs(hypothesis.threshold)` × 252 is refused, `[useful_gain_below_threshold]`; not used by `signal_link`) |
@@ -117,7 +117,7 @@ baseline is never declared (the evaluation adds it).
 
 **Warnings** are accepted and disclosed: `no_costs` (every `cost_bp` none or 0), `nulls_off`,
 `decimal_rate_above_one` and `cash_rate_high` (path `cash.rate`, with the data: see below),
-`baseline_missing` and `lookahead_off` (exploratory), `random_text_without_text` (`random_text_draws` on a
+`baseline_missing` and `lookahead_off` (exploratory), `score_in_slots` (a `score` formula held in `portfolio.slots`), `random_text_without_text` (`random_text_draws` on a
 model that reads no text: neither documents nor vectors, `nulls.RANDOM_TEXT_INPUTS`, as the evaluation decides), `delisting_return_favourable` (a long return above 0 or a short return below 0),
 `static_never_leaves` and `members_never_leave` (with the catalog, over a period longer than
 `UNIVERSE_TURNOVER_MIN_YEARS` years: no static entity's last print is stale against the latest one, by the
@@ -641,6 +641,95 @@ A known limit, with or without a table: a last price published after its exit wa
 share, no longer held, is not closed a second time. With a table the run is refused, unless a row matches the stop too.
 
 A sheet without `exits` keeps its hashes, its numbers and its journal.
+
+## Signals written as formulas
+
+The built-in model `rule` reads its signal as formulas on daily prices, so an idea needs no code. A formula is
+never run as code: it is read into a tree of the bricks below, and anything else is refused (`[bad_rule]`) with
+its place, the word and what to write instead. `examples/rules` holds six sheets, one per family of ideas.
+
+```yaml
+signal:
+  model:
+    name: rule
+    version: "1"
+    params:
+      define:
+        middle: average(close, 20)
+        width: 2 * stdev(close, 20)
+      long_when: close < middle - width
+      short_when: close > middle + width
+      hold: until_opposite
+portfolio:
+  slots: {}
+```
+
+`explain` says it in plain words, made from the formulas: "Buy when the price is below its 20-day average minus 2
+times its 20-day standard deviation. Sell short when the price is above its 20-day average plus 2 times its 20-day
+standard deviation. Keep the position until the opposite signal, 126 sessions at most after the last signal."
+
+**The bricks**
+
+| Brick | Value on a day |
+|---|---|
+| `close` | the total-return level, splits and dividends counted |
+| `average(x, n)`, `stdev(x, n)`, `highest(x, n)`, `lowest(x, n)` | over the last `n` sessions, that day included (`stdev` with ddof 1) |
+| `change(x, n)` | `x` over its value `n` sessions ago, minus 1 |
+| `volatility(n)` | the standard deviation of the last `n` daily returns, times √252 |
+| `rsi(n)` | Wilder's index over the last `5 n` changes: 100 without a fall, 50 without a move |
+| `previous(x, n)` | `x`, a condition too, as it was `n` sessions ago |
+| `crosses_above(a, b)`, `crosses_below(a, b)` | true on the day of the crossing only |
+| `+ - * /`, `< <= > >=`, `and or not`, `abs(x)`, `min(a, b)`, `max(a, b)`, numbers, brackets | as written |
+
+- **`close` is a level, not a price in dollars.** It is rebased in every window, so `close < 400` means nothing and
+  is refused, as is any sum or comparison of a level with a plain number, the literal 0 in a comparison aside.
+  Compare it with another level, or divide it by one: `close / average(close, 200) - 1`.
+- **Only the past.** No brick reads a later session, and a value reads its own look-back alone, whatever history
+  the run holds.
+- **What cannot be computed is unknown, never false.** A session without a price, or not known yet at the decision,
+  makes every window that holds it unknown, and so does too short a history; `and` and `or` with an unknown side
+  are unknown.
+- **Equal prices are equal**: two levels closer than 1e-9 of their size do not cross and are not above one another.
+
+**Positions** (`long_when`, `short_when`, at least one). The score is 1, -1 or 0. Each day the first line that
+applies speaks: both sides true, flat; `long_when`, long; `short_when`, short; `exit_when`, flat; otherwise nothing.
+
+So `exit_when` acts only on a day when neither side is true: a buy on the same day wins over it.
+
+- `hold: none` (the default) reads the decision's day alone: in position while the condition is true. A day when
+  neither side is true and one cannot be computed gives **no position**, so one missing price closes what was held.
+- `hold: until_opposite` **keeps the position held** through days that say nothing or cannot be computed, until the
+  other side, `exit_when`, or `hold_max` sessions (126) after the last signal. A model has no memory between
+  decisions, so the days are replayed at each decision, one by one whatever the schedule, starting flat
+  `hold_max` sessions back: a weekly sheet sees a signal of mid-week. The look-back is the longest window plus
+  `hold_max`, and the time-shift null needs about 20 times that much history, so a longer `hold_max` asks for more
+  years.
+
+The result says what was not a plain answer: `rule_unknown` counts the name-decisions with a condition or a score
+that could not be computed, `rule_both_sides` those with both sides true. Both read the decision's own day; days
+between two decisions are not counted. A model of one's own that lists names under `both_sides` and `unknown` in its
+prediction's `meta` gets the same two disclosures.
+
+A position rule needs a portfolio that holds what it says: `slots`, `score`, or a `threshold` between the signals
+(`long_above` from 0 to below 1, `short_below` from above -1 to 0). `rank`, `quantile` and `top_k` would hold names
+the formulas say to sell, and are refused (`[rule_not_held]`), as is a `net` of plus or minus `gross` or beyond,
+which leaves nothing for a side the signal uses; so is a signal that only sells in a portfolio without
+short positions (`[never_trades]`).
+
+**Ranking** (`score`, alone): a number per name, for `rank`, `quantile` or `top_k`, as `change(close, 126)`. In
+`slots`, `validate` warns (`score_in_slots`).
+
+**One idea, one text.** The sheet is hashed with the formulas in one form: names of `define` written out, single
+spaces, the fewest brackets, the shortest numbers. Another spelling is the same variant in the search ledger;
+another window is not. Algebra is left alone: `a < b` and `b > a` count as two tries.
+
+**`portfolio.slots`** gives each name of the universe an equal slot, `gross` over their number, held at the score
+(between -1 and 1, else `[slots_score]`); unused slots stay in cash. One name at -1 is held at -100 %, where a rule
+with a long and a short leg gives each leg half the capital. `long_only` drops the negative scores: a short signal
+then only ends the long position. `weighting`, `net`, `max_weight` and the volatility fields are refused.
+
+**`brief`** (optional) records what the person asked for: `reason` (at most 1,000 characters), `asked_for` (the figures shown first) and
+`decided` (who chose each field, by its path). It is in the run directory's `sheet.yaml` and in no hash.
 
 ## Input services
 
@@ -1194,7 +1283,7 @@ scores as a set, so it tests the assignment, not the timing. In an evaluation th
 the net exposure: the standard deviation of the targets' net weights (`exposure_of(...)["sd_decision"]`, each
 weighted by the sessions it is held) above `nulls.NET_EXPOSURE_VARIES_SD` (0.1), whatever the rule, so a 500-name
 threshold rule whose legs never empty is not flagged; a direct `run_null` without `exposure_sd` falls back on the
-rule name (`threshold`, `score`).
+rule name (`threshold`, `score`, `slots`).
 
 **A non-zero threshold.** The two legs test different things: the null leg tests that a signal exists (its draws
 carry no effect at all, so its null is an effect of 0), and the analytic leg tests the threshold. Nothing is
@@ -2469,8 +2558,9 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
   the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--null-estimate` adds `null_estimate` to the
   summary (the evaluation's run-time estimate of the null legs for a sheet without `nulls.draws`; never written
   to the run directory). `--workers N` (at least 1, `[usage]`
-  otherwise) is `RunOptions.workers`, the processes of the null draws; the command's default is
-  `min(4, os.cpu_count())` (`cli.default_workers`), the library's stays 1. The draws do not depend on it.
+  otherwise) is `RunOptions.workers`, the processes of the look-ahead reruns and of the null draws; the command's
+  default is `min(4, os.cpu_count())` (`cli.default_workers`), the library's stays 1. The result does not depend on
+  it.
   A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
   the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
   earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
@@ -2615,6 +2705,11 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 - `examples/price_momentum`: 30 entities on XNYS from 2010 to 2019 (data from 2009-06-01), raw closes with
   dividends and splits, an
   entrant, a name that stops printing, a late print, a correction and a cash rate; a weekly momentum sheet.
+- `examples/rules`: six sheets of the [`rule` model](#signals-written-as-formulas), from July 2023 to March 2024:
+  `trend` (two moving averages), `reversal` (Bollinger bands), `dips` (in an up-trend, with an exit rule), `highs`
+  (one-year highs), `rsi` (turning points), each on one fund in one slot, daily, and `strongest` (the three best of
+  ten, weekly). The one fund swings regularly and the ten share one drift: a gain there says nothing of a rule. `tests/unit/test_backtest_rule_runs.py` works every position out again from the
+  raw prices. A run takes about 8 s with the look-ahead test.
 - `examples/text_novelty`: the phase 1 panel example's ten entities, monthly filings and `tr` indexes
   (`examples/panel_synthetic/generate.py`, run as is: its `DRIFT` is the planted effect, a filing's novelty
   moves the next month's return), from 2023 to 2024, with a monthly cash rate, three filings known nine days
@@ -2698,6 +2793,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | effective useful gain | `max(evaluation.useful_gain, threshold × 252)` when the threshold lies on the hypothesis' side of zero, for a return quantity, in the conclusion and `explain` | `sheet.effective_useful_gain` | [OURS] |
 | useful gain below the threshold | refused only when moved from its default (a sheet at 0.01 loads whatever its threshold, as a run directory's `sheet.yaml`, which writes every default, must) | `sheet._evaluation_checks` | [OURS] |
 | cash rate age | a rate dated more than 220 calendar days before a close is not used there | `RateSpec.max_age_days`, `sheet.RATE_MAX_AGE_DAYS` | [OURS]: two quarters plus about five weeks |
+| slots | weight = score times `gross` over the names of the universe at the decision; the rest in cash; a score beyond 1 in size refused (`[slots_score]`); `weighting`, `net`, `max_weight` and the volatility fields refused, since nothing reads them | `PortfolioSpec.slots` | [OURS] |
+| brief | what the person asked for, in no hash; `reason` at most 1,000 characters (`sheet.REASON_MAX`); `decided` names fields of the sheet, another path refused (`unknown_path`) | `BriefSpec` | [OURS] |
 | volatility minimum | an `inverse_vol` weight needs 20 returns, or half of `vol_lookback` when that is less (at least 2) | `PortfolioSpec.vol_min_returns`, `sheet.VOL_MIN_RETURNS` | [OURS]: a standard error of the volatility of about 16 % at 20 returns |
 | earlier sheet hashes | revision 1 (7beb545), revision 2 (8063f1a, before `useful_gain`) and revision 3 (0b08185, before `max_age_days` and `vol_min_returns`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |
@@ -2710,6 +2807,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | a class closing earlier | from 0.9 of a series' rows known before their session's close on the sheet's calendar, `value_rows_known_before_close` reads as a class closing earlier (one plain line) | `instruments.EARLY_CLASS_SHARE` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
+| performance target, one instrument | < 60 s for 20 y x 1 instrument x daily decisions, look-ahead test, evaluation and files included, stated at 4 workers | `tests/perf/test_engine_speed.py` | [OURS] |
+| look-ahead workers | library default 1; the reruns of all cuts in one process pool (`nulls.NULL_START_METHOD`); a rerun no process can run, or that fails in a process that was not forked, is run in the calling one, whose answer counts; the fork copies a process with native threads, as the null workers' does ("Workers", above), and has no time limit | `RunOptions.workers`, `lookahead_test(workers=)` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |
 | failed look-ahead test | the run directory is written, then exit 1 with `[lookahead_failed]` (a refusal) | `cli` | [OURS] |
 | vacuous look-ahead test | exit 0 with a `[lookahead_vacuous]` warning on stderr; the result discloses `lookahead_vacuous` | `cli.VACUOUS_LOOKAHEAD_EXIT` | [OURS] |
@@ -2756,6 +2855,16 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | market reader calendar span | `k * 1.6 + 10` calendar days to find the last `k` sessions | `market.CALENDAR_DAYS_PER_SESSION`, `market.CALENDAR_MARGIN_DAYS` | [OURS] |
 | `momentum` defaults | `lookback` 252, `skip` 21 sessions | `models.builtin.MomentumParams` | [OURS] |
 | `moving_average` defaults | `fast` 50, `slow` 200 sessions | `models.builtin.MAParams` | [OURS] |
+| formula limits | 2,000 characters, 200 pieces (names written out), windows of 1 to 1,260 sessions (2 at least for `stdev` and `volatility`, which one value does not define) | `rules.MAX_CHARS`, `rules.MAX_NODES`, `rules.MAX_WINDOW` | spec; the minimum of 2 [OURS] |
+| formula brackets | at most 50 inside one another (Python's own limit changes with its version) | `rules.MAX_BRACKETS` | [OURS] |
+| formula refusals | the refused word cut to 40 characters in the message | `rules.WORD_SHOWN` | [OURS] |
+| formula names | at most 50 in `define` | `rules.MAX_DEFINITIONS` | [OURS] |
+| `rule` defaults | `hold` none, `hold_max` 126 sessions (1 to 1,260), read only with `hold: until_opposite` | `models.rule.RuleParams` | [OURS] |
+| `rsi` memory | Wilder's smoothing over exactly the last `5 * n` changes, seeded by the mean of the first `n`, so the value does not depend on how much history was read; with the look-back bound, `n` stops at 503 | `rules.RSI_WARMUP` | [OURS] |
+| formula ties | two values closer than `1e-9` of their size are equal (levels: at least the highest level of the look-back), and two numbers closer than `1e-12`; a standard deviation or a computed divisor that small is 0, a typed divisor is meant | `rules.TIE_TOL`, `rules.TIE_FLOOR` | [OURS] |
+| formula look-back | at most 2,520 sessions, windows inside windows added up | `rules.MAX_LOOKBACK` | [OURS] |
+| one formula, one text | spaces, idle brackets, names and number formats make no other variant; `a < b` and `b > a`, or `2 * x` and `x * 2`, count as two tries | `rules.canonical` | [OURS] |
+| unknown parts of a formula | a NaN on one side of `and` or `or` makes the whole condition NaN, whatever the other side | `rules.evaluate` | [OURS] |
 | seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2, relabelling 3 (then the draw), dry run 4 (then the leg) | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM`, `RELABEL_STREAM`, `DRYRUN_STREAM` | [OURS] |
 | null draws | none by default (`nulls: not_run`); at least 20 when set (`[null_draws_too_few]`: p < 0.05 needs 1/(1 + B) < 0.05) | `NullsSpec.draws`, `sheet.NULL_DRAWS_MIN` | the minimum from the empirical p; off by default [OURS] |
 | null kind | `auto` (relabelling, or the time shift on small universes), or forced `relabel` / `time_shift` | `NullsSpec.kind` | [OURS] |

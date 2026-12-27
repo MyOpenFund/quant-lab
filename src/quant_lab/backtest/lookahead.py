@@ -33,6 +33,7 @@ state only through ``fit``, and ``predict`` is a function of the context and the
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
@@ -57,8 +58,9 @@ from quant_lab.sources.registry import Catalog
 __all__ = ["BOOKING_CUT_SESSIONS", "DETAIL_MAX", "JUNK_VECTOR_SCALE", "RERUNS_PER_CUT", "STATE_HINT", "LookaheadFailure",
            "LookaheadReport", "lookahead_test", "stratified_cuts"]  # fmt: skip
 
-# Reruns per tested decision: truncated, with future rows injected, and the booking cut (progress steps).
-RERUNS_PER_CUT = 3
+# The reruns of a tested decision, in the order their failures are reported, and how many (progress steps).
+_RERUNS = ("truncated", "future", "booking")
+RERUNS_PER_CUT = len(_RERUNS)
 # A failure's detail is cut to this many characters, before the hint [OURS: a report line, not a dump].
 DETAIL_MAX = 200
 # The booking cut ends at the close of this session counted from the decision's first tradable session (1: the
@@ -417,9 +419,9 @@ class _CutJob:
 _G: dict[str, Any] = {}
 
 
-def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None) -> list[LookaheadFailure]:
-    """The failures of tested decision ``j``: the truncated and injected reruns up to ``j``, then the booking
-    cut; ``step()`` after each rerun (a booking cut that does not apply counts as one)."""
+def _cut_failures(job: _CutJob, j: int, which: str) -> list[LookaheadFailure]:
+    """The failures of one rerun (``which`` of ``_RERUNS``) of tested decision ``j``: none for a booking cut that
+    does not apply. Each rerun stands alone, so they run in any order and in any process."""
     from quant_lab.backtest.engine import INJECTION_STREAM, RunOptions, run_backtest
 
     sheet, catalog, real, n_inject = job.sheet, job.catalog, job.real, job.n_inject
@@ -438,22 +440,21 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
             failures.append(LookaheadFailure(j, variant, f, _cut(d) + hint))
 
     t = real.decisions[j].at
-    replay = {**{i: real.predictions[i] for i in range(j)}, j: None}  # None: recompute decision j
-    for variant in ("truncated", "future"):
+    if which != "booking":
+        replay = {**{i: real.predictions[i] for i in range(j)}, j: None}  # None: recompute decision j
         rng = np.random.default_rng([sheet.seed, INJECTION_STREAM, j])
         opts = RunOptions(replay=replay, stop_after=j, inputs=_fresh_inputs(job.inputs), lookahead=False,
                           measure_cache=job.measure_cache, ledger=False, statistic=False)  # fmt: skip
         r = rerun(
-            variant,
-            partial(_variant_catalog, catalog, variant, t, rng, n_inject, _exits_before(job.cal, t)),
+            which,
+            partial(_variant_catalog, catalog, which, t, rng, n_inject, _exits_before(job.cal, t)),
             opts,
         )
         if r is not None:
-            record(variant, _compare(_cut_checks(real, r, j, t)))
-        step()
+            record(which, _compare(_cut_checks(real, r, j, t)))
+        return failures
     u = _booking_cut(real, j, job.cal, job.avail)
     if u is None:
-        step()
         return failures
     opts = RunOptions(replay={i: real.predictions[i] for i in range(j + 1)}, stop_at=u,
                       inputs=_fresh_inputs(job.inputs), lookahead=False, measure_cache=job.measure_cache,
@@ -465,7 +466,6 @@ def _cut_failures(job: _CutJob, j: int, step: Callable[[], None] = lambda: None)
     )
     if r is not None:
         record("truncated", _compare(_booking_checks(real, r, u)))
-    step()
     return failures
 
 
@@ -475,10 +475,66 @@ def _init(job: _CutJob) -> None:
     _G["job"] = job
     _G["limits"] = one_blas_thread()  # one BLAS thread per worker, held for its life
     _G["limits"].__enter__()
+    atexit.register(
+        _G["limits"].__exit__, None, None, None
+    )  # before a started process takes its modules down
 
 
-def _worker_cut(j: int) -> list[LookaheadFailure]:
-    return _cut_failures(_G["job"], j)
+def _worker_cut(j: int, which: str) -> list[LookaheadFailure]:
+    return _cut_failures(_G["job"], j, which)
+
+
+def _worker_model() -> str:
+    """The class the sheet's model name gives in this process."""
+    from quant_lab.backtest.models import build_model
+
+    m = _G["job"].sheet.signal.model
+    return _class_name(build_model(m.name, m.version, m.params))
+
+
+def _class_name(model) -> str:
+    return f"{type(model).__module__}.{type(model).__qualname__}"
+
+
+def _pool_failures(
+    job: _CutJob, reruns: Sequence[tuple[int, str]], used: int, step: Callable[[], None]
+) -> dict[tuple[int, str], list[LookaheadFailure]]:
+    """The failures of each rerun (decision, which) run in ``used`` processes. Reruns are missing when processes
+    cannot serve: what the test reads cannot be sent to one, a started process does not know the run's model
+    (one registered at run time), or one died. A failure found in a started process is not kept either: such a
+    process lacks what the caller set up at run time (a measure registered in ``main()`` or a notebook), which
+    fails a clean run. The caller runs the missing ones itself. A pass is kept: that process reproduced the run."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures.process import BrokenProcessPool
+
+    from quant_lab.backtest.nulls import NULL_START_METHOD
+
+    out: dict[tuple[int, str], list[LookaheadFailure]] = {}
+    ctx = mp.get_context(NULL_START_METHOD)
+    with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(job,)) as ex:
+        forked = NULL_START_METHOD == "fork"
+        if not forked:  # a forked process holds everything already
+            try:
+                known = ex.submit(_worker_model).result()
+            except Exception:  # noqa: BLE001 - whatever stops a process from starting, this one can run the test
+                return out
+            if known != _class_name(job.real.result_inputs["model"]):
+                return out
+        try:
+            # the latest decisions first: their reruns are the longest, so the processes end together
+            futures = {ex.submit(_worker_cut, *x): x for x in sorted(reruns, key=lambda x: -x[0])}
+            for f in as_completed(futures):
+                found = f.result()
+                if forked or not found:
+                    out[futures[f]] = found
+                    step()
+        except BrokenProcessPool:
+            pass
+        except BaseException:
+            ex.shutdown(cancel_futures=True)
+            raise
+    return out
 
 
 def lookahead_test(
@@ -501,10 +557,15 @@ def lookahead_test(
     without their cache, and so a cold one); ``measure_cache`` is the run's option, passed to every rerun so
     a run valid with the cache off is rerun the same way. ``progress(done, total)`` is called before the
     first rerun and after each, ``total`` being ``RERUNS_PER_CUT`` per tested decision (a booking cut that
-    does not apply counts as done). ``workers > 1`` tests the decisions in a process pool (the null runner's
+    does not apply counts as done). ``workers > 1`` runs the reruns in a process pool (the null runner's
     start method, ``nulls.NULL_START_METHOD``; one BLAS thread per worker; under spawn the sheet, catalog, run
-    and ``inputs`` are pickled once per worker), and ``progress`` then advances by ``RERUNS_PER_CUT`` as each
-    decision finishes; the report does not depend on ``workers``. The test holds one BLAS thread
+    and ``inputs`` are pickled once per worker). What a process cannot run (a model or an input that cannot be
+    sent to one, a process that died) is run in this one, and so is a rerun that fails in a process that was not
+    forked, which lacks what was set up at run time: this process's answer counts. The report then does not depend
+    on ``workers``, with one exception: a model that keeps state outside the run (module or class attributes)
+    carries it from one rerun to the next, and that order changes with the processes. As in the null runner, a
+    fork copies a process that may hold native threads (BLAS, Arrow), whose locks a child could wait on for ever:
+    the workers take none those threads hold, and no time limit stops one that would. The test holds one BLAS thread
     (``engine.one_blas_thread``), serial or not, as the real run does, so the reruns compared exactly with it share
     its arithmetic."""
     from quant_lab.backtest.engine import one_blas_thread
@@ -544,23 +605,16 @@ def _lookahead_test(sheet, catalog, real, *, k, extra, n_inject, inputs, measure
         done[0] += 1
 
     step()
+    reruns = [(j, which) for j in tested for which in _RERUNS]
+    used = min(workers, len(reruns))
+    found = _pool_failures(job, reruns, used, step) if used > 1 else {}
     failures: list[LookaheadFailure] = []
-    used = min(workers, len(tested))
-    if used <= 1:
-        for j in tested:
-            failures.extend(_cut_failures(job, j, step))
-    else:
-        import multiprocessing as mp
-        from concurrent.futures import ProcessPoolExecutor
-
-        from quant_lab.backtest.nulls import NULL_START_METHOD
-
-        ctx = mp.get_context(NULL_START_METHOD)
-        with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(job,)) as ex:
-            for found in ex.map(_worker_cut, tested):  # in the order of ``tested``: the serial order
-                failures.extend(found)
-                for _ in range(RERUNS_PER_CUT):
-                    step()
+    for x in reruns:  # in this order, whatever ran them
+        if x in found:
+            failures.extend(found[x])
+            continue
+        failures.extend(_cut_failures(job, *x))
+        step()
     informative = sum(_informative(real, j) for j in tested)
     status = "failed" if failures else ("passed" if informative else "vacuous")
     return LookaheadReport(status, tested, n, tuple(failures), informative)

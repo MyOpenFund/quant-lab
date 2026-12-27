@@ -1687,3 +1687,15 @@ def test_an_unreadable_ledger_is_warned_and_never_crashes(tmp_path, content):
     assert cc.tries == 1 and cc.tries_source == "ledger_unreadable"
     (w,) = at(v.warnings, "ledger_unreadable")
     assert w.path == "family" and "one try" in w.message
+
+
+def test_a_score_formula_in_slots_is_warned_about():
+    def codes(params, **portfolio):
+        model = {"name": "rule", "version": "1", "params": params}
+        v = validate_sheet(sheet_dict(signal={"model": model}, portfolio=portfolio))
+        return {w.code: w for w in v.warnings}
+
+    w = codes({"score": "rsi(14)"}, slots={})["score_in_slots"]
+    assert w.path == "portfolio.slots" and "top_k" in w.fix
+    assert "score_in_slots" not in codes({"score": "rsi(14)"}, rank={})
+    assert "score_in_slots" not in codes({"long_when": "rsi(14) < 30"}, slots={})

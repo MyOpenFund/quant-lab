@@ -57,6 +57,7 @@ __all__ = [
     "STRATEGY_SCHEMA",
     "VARIANT_HASH_EXCLUDED",
     "VARIANT_REVISION",
+    "BriefSpec",
     "EqualWeightSpec",
     "NetLegSpec",
     "SearchSpec",
@@ -526,7 +527,7 @@ class ThresholdRule(_Strict):
     )
 
 
-RULES = ("rank", "quantile", "top_k", "threshold", "score")
+RULES = ("rank", "quantile", "top_k", "threshold", "score", "slots")
 
 
 class PortfolioSpec(_Strict):
@@ -538,6 +539,11 @@ class PortfolioSpec(_Strict):
     top_k: TopKRule | None = Field(default=None, description="The k largest and short_k smallest scores.")
     threshold: ThresholdRule | None = Field(default=None, description="Scores above and below levels.")
     score: _Empty | None = Field(default=None, description="Weights proportional to the raw scores: {}.")
+    slots: _Empty | None = Field(
+        default=None,
+        description="One equal slot per name of the universe: {}. A name's weight is its score (between -1 and 1) "
+        "times gross over the number of names; unused slots stay in cash.",
+    )
     weighting: Literal["equal", "score", "inverse_vol"] = Field(
         default="equal",
         description="Weights inside a leg: equal, by absolute score, or by inverse volatility.",
@@ -568,6 +574,13 @@ class PortfolioSpec(_Strict):
     def _one(self) -> PortfolioSpec:
         if sum(getattr(self, r) is not None for r in RULES) != 1:
             raise ValueError(f"declare exactly one rule among {', '.join(RULES)}")
+        if self.slots is not None:  # what a slot never reads would only make another variant of the same test
+            unread = ("weighting", "net", "max_weight", "vol_lookback", "vol_min_returns")
+            moved = [k for k in unread if getattr(self, k) != type(self).model_fields[k].default]
+            if moved:
+                raise ValueError(
+                    f"slots gives each name gross over the number of names, times its score: remove {', '.join(moved)}"
+                )
         return self
 
     @property
@@ -1005,6 +1018,51 @@ SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
 """The examples of the published schema (the price example's sheet first); each parses."""
 
 
+Metric = Literal[
+    "cagr",
+    "volatility",
+    "max_drawdown",
+    "sharpe_naive",
+    "sortino",
+    "calmar",
+    "hit_rate",
+    "turnover_annual",
+    "costs",
+]  # keys of ``metrics.performance_metrics``
+
+
+def _once_each(v: tuple) -> tuple:
+    twice = sorted({x for x in v if v.count(x) > 1})
+    if twice:
+        raise ValueError(f"name each figure once: {', '.join(twice)}")
+    return v
+
+
+REASON_MAX = 1000
+"""The longest ``brief.reason``, in characters [OURS: a few sentences, shown whole in the recap and the report]."""
+
+
+class BriefSpec(_Strict):
+    """What the person asked for, for the recap and the report. It describes the test and never changes it: no hash
+    reads it."""
+
+    reason: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=REASON_MAX)] | None
+    ) = Field(
+        default=None,
+        description="Why the idea should work, in the person's words; none: no reason was given.",
+    )
+    asked_for: Annotated[tuple[Metric, ...], AfterValidator(_once_each)] = Field(
+        default=("cagr", "volatility"), min_length=1, description="The figures shown first, in this order.",
+        examples=[["cagr", "max_drawdown"]],
+    )  # fmt: skip
+    decided: dict[str, Literal["person", "default"]] = Field(
+        default_factory=dict,
+        description="Who chose each value, by its dotted path in the sheet.",
+        examples=[{"period.start": "person", "portfolio.gross": "default"}],
+    )
+
+
 class StrategySheet(_Strict):
     """A strategy variant. Frozen; read it, never mutate it."""
 
@@ -1041,6 +1099,9 @@ class StrategySheet(_Strict):
     target: None = Field(default=None, description="A later version adds training targets; leave it unset.")
     evaluation: EvaluationSpec = Field(
         default_factory=EvaluationSpec, description="Baselines, nulls, benchmark and the look-ahead test."
+    )
+    brief: BriefSpec | None = Field(
+        default=None, description="What the person asked for; not part of any hash."
     )
 
 
@@ -1275,8 +1336,108 @@ def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
     return out
 
 
+def _has_path(node: Any, path: str) -> bool:
+    """Whether the dotted ``path`` leads to a field of ``node`` (at its default or not) or to a key of a mapping.
+    A user's name may hold a dot, so every key that starts the path is tried."""
+    if isinstance(node, BaseModel):
+        below = {info.alias or name: getattr(node, name) for name, info in type(node).model_fields.items()}
+    elif isinstance(node, Mapping):
+        below = node
+    else:
+        return False
+    return any(
+        path == k or (path.startswith(f"{k}.") and _has_path(v, path[len(k) + 1 :])) for k, v in below.items()
+    )
+
+
+def _brief_checks(s: StrategySheet) -> list[SheetProblem]:
+    if s.brief is None:
+        return []
+    params = "signal.model.params."
+    out = []
+    for path in s.brief.decided:
+        if _has_path(s, path):
+            continue
+        if path.startswith(params):  # a parameter the sheet leaves out, at the model's own default
+            m = s.signal.model
+            try:
+                dumped = _params_dump(m.name, m.version, m.params)
+            except QuantLabError:  # params the model refuses are reported where it is built
+                continue
+            if dumped is None or _has_path(
+                dumped, path[len(params) :]
+            ):  # None: the model is not installed here
+                continue
+        out.append(
+            _problem(
+                "brief.decided", "unknown_path", f"the sheet has no field {path!r}",
+                "name a field by its dotted path in the sheet, e.g. period.start",
+            )
+        )  # fmt: skip
+    return out
+
+
+def _rule_checks(s: StrategySheet) -> list[SheetProblem]:
+    """The position form of the ``rule`` model (+1, -1, 0) under a portfolio rule that would hold something else than
+    its words say, or nothing ever."""
+    m = s.signal.model
+    if (m.name, m.version) != ("rule", "1"):
+        return []
+    try:
+        p = _params_dump(m.name, m.version, m.params)
+    except QuantLabError:  # refused params are reported where the model is built
+        return []
+    if p["score"] is not None:
+        return []
+    from quant_lab.backtest.portfolio import has_short_leg
+
+    pf, short = s.portfolio, has_short_leg(s.portfolio)
+    buys, sells = p["long_when"] is not None, p["short_when"] is not None
+    why = None
+    if pf.rule in ("rank", "quantile", "top_k"):
+        why = f"{pf.rule} ranks names against one another, so it can hold one the formulas say to sell or to leave"
+    elif pf.rule == "threshold":
+        above, below = pf.threshold.long_above, pf.threshold.short_below
+        if buys and above is None:
+            why = "without long_above, a buy is never held"
+        elif above is not None and (above < 0 or (buys and above >= 1)):
+            why = f"long_above {above:g} buys a name without a signal (0), or never buys one with a buy (1)"
+        elif short and (below > 0 or (sells and below <= -1)):
+            why = f"short_below {below:g} sells a name without a signal (0), or never sells one with a sell (-1)"
+    if (
+        why is None and short and pf.net is not None
+    ):  # the two sides get (gross + net) / 2 and (gross - net) / 2
+        if sells and pf.net >= pf.gross:
+            why = f"net {pf.net:g} at gross {pf.gross:g} leaves nothing for short positions, so a sell is never held"
+        elif buys and pf.net <= -pf.gross:
+            why = f"net {pf.net:g} at gross {pf.gross:g} leaves nothing for long positions, so a buy is never held"
+        if why is not None:
+            return [
+                _problem(
+                    "portfolio.net", "rule_not_held", f"long_when and short_when score a name 1, -1 or 0; {why}",
+                    "remove net or bring it strictly between -gross and gross, or use slots: {} (without net)",
+                )
+            ]  # fmt: skip
+    if why is not None:
+        return [
+            _problem(
+                "portfolio", "rule_not_held", f"long_when and short_when score a name 1, -1 or 0; {why}",
+                "use slots: {} (each name held as its signal says), or give the rule model a score to rank by",
+            )
+        ]  # fmt: skip
+    if not buys and not short:
+        return [
+            _problem(
+                "portfolio", "never_trades", "the signal only sells (no long_when) and the portfolio holds no short "
+                "position, so the sheet can never trade",
+                "add a long_when, or allow short positions (long_only: false, and short_below for threshold)",
+            )
+        ]  # fmt: skip
+    return []
+
+
 def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
-    out = _benchmark_checks(s) + _evaluation_checks(s)
+    out = _benchmark_checks(s) + _evaluation_checks(s) + _brief_checks(s) + _rule_checks(s)
     if s.id == FAMILY_WHOLE_LEDGER:
         out.append(
             _problem(
@@ -1507,9 +1668,12 @@ def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
     d = sheet.model_dump(mode="json", by_alias=True)
     d.pop("label", None)
     d.pop("description", None)
+    d.pop("brief", None)
     d["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "config"} for k, v in d["sources"].items()}
     if sheet.universe.delisting.exits is None:  # added later: a sheet without it keeps the hash it had
         d["universe"]["delisting"].pop("exits", None)
+    if sheet.portfolio.slots is None:  # the same
+        d["portfolio"].pop("slots", None)
     if params:
         m = sheet.signal.model
         dumped = _params_dump(m.name, m.version, m.params)
@@ -1519,8 +1683,9 @@ def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
 
 
 def canonical_sheet(sheet: StrategySheet) -> dict:
-    """The hashed content: defaults filled, without label, description, source configs and a table of exits that is
-    not declared (``universe.delisting.exits: null``, so the sheets written before it keep their hash); the model's params
+    """The hashed content: defaults filled, without label, description, brief, source configs, and a table of exits or
+    a ``slots`` rule that is not declared (``universe.delisting.exits`` and ``portfolio.slots`` null, so the sheets
+    written before them keep their hash); the model's params
     as the model validates them (``models.base.params_dump``: defaults filled, values coerced; a plugin is read
     only for a model and version the registry lacks; an unknown model or version keeps its params as written,
     and the hash is provisional (``sheet_hash_status``); refused params raise ``[bad_model_params]``)."""

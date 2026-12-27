@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from quant_lab.backtest.models import builtin  # noqa: F401  (registers the built-ins)
+from quant_lab.backtest.models import builtin, rule  # noqa: F401  (register the built-ins)
 from quant_lab.backtest.models.base import (
     DecisionContext,
     InputServices,
