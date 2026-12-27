@@ -368,8 +368,8 @@ class ExitsSpec(_Strict):
     )
     unexplained_stops: Literal["refuse", "disclose"] = Field(
         default="refuse",
-        description="Prices that stop without a matching row while a later price or row shows that the share had not "
-        "left (missing prices, a suspension): the run is refused, or books delisting_return and names the shares.",
+        description="Prices that stop without a matching row while a row dates the last trade later (missing prices): "
+        "the run is refused, or books delisting_return and names the shares. Prices that come back are only named.",
     )
 
 

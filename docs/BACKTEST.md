@@ -555,18 +555,17 @@ The table changes the return of an exit, never its day, for a held share as for 
   `match_sessions` is at most `stale_sessions` (`match_beyond_stale`), so a row is always dated before the close
   that books it; two rows of one entity that one exit could both match are refused (`[exit_rows_too_close]`).
   Each life of a reused id has its own row.
-- **A stop of the prices is not always an exit.** With a table, a stop that no row explains while the data show the
-  share later is an outage of the data or a suspension: a price comes back, or a row dates its last trade after the
-  stop. Booking it shows a loss that never happened, for good or until the prices come back. A complete run is then
-  refused before it starts and before its search-ledger entry (`[false_exit]`, with the shares and days; `validate`
-  says it too). The stale rule is replayed on the prices known at each close, so a price published or repaired late
-  counts as missing until it came. A stop counts for a share that was a member at one of the `MEMBER_DECISIONS`
-  decisions before its last price, or at one before the exit's close. For true suspensions,
-  `unexplained_stops: disclose` books `delisting_return`, and its reversal when the prices come back in time, and
-  names the shares (`false_exit`). The check does not know the book: it can refuse a stop at which the share was not
-  held. A run cut short, as the look-ahead reruns are, does not ask. Two cases stay: an
-  outage of the whole file is refused without a table too (`[prices_stop]`), and a share that stops alone and that
-  nothing shows later cannot be told from an exit: it is booked at `delisting_return` and counted in `no_row`.
+- **A stop of the prices is not always an exit.** With a table, a stop that no row explains may be an outage of the data.
+  When a row dates the share's last trade after the stop, a complete run is refused before it starts and before its
+  search-ledger entry (`[false_exit]`, with the shares and days; `validate` says it too), unless
+  `unexplained_stops: disclose`. When only the prices come back, the share may have been suspended: the run goes on,
+  books `delisting_return`, and its reversal when they come back in time, and names the share (`false_exit`): a loss
+  then shows on the curve until the prices are back. The stale rule is replayed on the prices known at each close, so
+  a price published or repaired late counts as missing until it came. A stop counts for a share that was a member at
+  one of the `MEMBER_DECISIONS` decisions before its last price, or at one before the exit's close. The check does not
+  know the book: it can name a stop at which the share was not held. A run cut short, as the look-ahead reruns are,
+  does not ask. An outage of the whole file is refused without a table too (`[prices_stop]`), and a share that stops
+  alone and that nothing shows later cannot be told from an exit: it is counted in `no_row`.
 - **A move is not an exit.** While prices go on under the id nothing is booked. When they stop, the data lost the
   share: it is closed at its last price (`exit_moved`), and prices that come back book the usual reversal.
 - **The table is not for decisions.** It says today what became of each share and has no clock. The point-in-time view
@@ -586,7 +585,7 @@ The table changes the return of an exit, never its day, for a held share as for 
   check with data re-derives each through its own reading of the table.
 
 A known limit, with or without a table: a last price published after its exit was booked undoes the exit, and the
-share, no longer held, is not closed a second time. With a table the run is refused, unless a row matches the stop too.
+share, no longer held, is not closed a second time. With a table the share is named, unless a row matches the stop too.
 
 A sheet without `exits` keeps its hashes, its numbers and its journal.
 
@@ -2617,7 +2616,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
 | table of exits, distance of a row | its reason is used within 5 sessions of the last price, at most `stale_sessions`; its measured return on the exact session only | `ExitsSpec.match_sessions` | [OURS] |
 | takeover without a usable measured return | 0 for a long and a short: paid at the last price | `ExitsSpec.takeover_return` | [OURS] |
-| stop of the prices that is not an exit | refuses the run (`[false_exit]`), or `disclose` | `ExitsSpec.unexplained_stops` | [OURS]: an outage of the data must not read as a loss |
+| stop of the prices that is not an exit | refuses the run when a row dates the last trade later (`[false_exit]`), or `disclose`; named when only the prices come back | `ExitsSpec.unexplained_stops` | [OURS]: an outage of the data must not read as a loss |
 | possibly held at a stop | a member at one of the 3 decisions before the last price, or at one before the exit's close | `exits.MEMBER_DECISIONS` | [OURS]: a leaver stays held until a later decision sells it |
 | large takeover return | a measured one beyond ±50 % is disclosed (`exit_return_large`) | `exits.EXIT_RETURN_LARGE` | [OURS] |
 | stale sessions before delisting | 5 | `DelistingSpec.stale_sessions` | [OURS] |

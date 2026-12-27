@@ -17,8 +17,9 @@ are refused, so a match is never ambiguous. The cases (``EXIT_CASES``):
 - ``move``: 0. The share went on trading elsewhere and the data lost it.
 
 A stop of the prices that no row explains, while a later price or a later row shows that the share had not left, is a
-hole in the data or a suspension, not an exit. A complete run is refused before it starts (``stops_check``), since
-booking it would show a loss that never happened, unless ``unexplained_stops`` is ``disclose``.
+hole in the data or a suspension, not an exit. When a row dates the last trade after the stop, a complete run is refused
+before it starts (``stops_check``), unless ``unexplained_stops`` is ``disclose``; when only the prices come back, it may be a
+suspension, and the run names the share.
 """
 
 from __future__ import annotations
@@ -166,8 +167,14 @@ class FalseExit:
     again: date | None
     row_day: date | None
 
+    @property
+    def came_back(self) -> bool:
+        """Only the prices that come back show the share: no row dates its last trade before that. It may have been
+        suspended, so the run names it and goes on."""
+        return self.again is not None and (self.row_day is None or self.row_day >= self.again)
+
     def __str__(self) -> str:
-        if self.again is not None:
+        if self.again is not None and self.came_back:
             return f"{self.entity} (no price after {self.last_price}, prices again from {self.again})"
         return f"{self.entity} (no price after {self.last_price}, last traded {self.row_day} by the table)"
 
@@ -250,25 +257,34 @@ def stops_check(view, book, sheet, table: ExitTable) -> tuple[QuantLabError | No
     """Before a complete run: the refusal ``[false_exit]`` when it would book a false exit, or its disclosure under
     ``unexplained_stops: disclose``. A run cut short does not ask: what comes after its cut is unknown to it."""
     found = false_exits(view, book, sheet, table)
-    if not found:
-        return None, []
-    n = len({x.entity for x in found})
-    shown = "; ".join(str(x) for x in found[:EXIT_NAMES_SHOWN])
-    if len(found) > EXIT_NAMES_SHOWN:
-        shown += f"; and {len(found) - EXIT_NAMES_SHOWN} more"
-    if sheet.universe.delisting.exits.unexplained_stops == "disclose":
-        return None, [Disclosure(
-            "false_exit", f"{n} share(s) had not left when their prices stopped, and no row explains the stop: "
-            f"{shown}. A position held then is closed at delisting_return, undone only if the prices come back in time "
-            "(unexplained_stops: disclose)", len(found),
-        )]  # fmt: skip
+    accept = sheet.universe.delisting.exits.unexplained_stops == "disclose"
+    named = [x for x in found if accept or x.came_back]
+    refused = [x for x in found if not (accept or x.came_back)]
+
+    def shown(items: list[FalseExit]) -> tuple[int, str]:
+        text = "; ".join(str(x) for x in items[:EXIT_NAMES_SHOWN])
+        if len(items) > EXIT_NAMES_SHOWN:
+            text += f"; and {len(items) - EXIT_NAMES_SHOWN} more"
+        return len({x.entity for x in items}), text
+
+    notes = []
+    if named:
+        n, text = shown(named)
+        notes.append(Disclosure(
+            "false_exit", f"{n} share(s) had not left when their prices stopped, and no row explains the stop: {text}. A "
+            "position held then is closed at delisting_return, undone only if the prices come back in time: missing "
+            "prices, or a suspension?", len(named),
+        ))  # fmt: skip
+    if not refused:
+        return None, notes
+    n, text = shown(refused)
     return QuantLabError(
         "false_exit",
-        f"{n} share(s) would be booked as gone although they had not left: {shown}. Either prices are missing, or a "
-        "row's exit_day is not the last session traded (the legal delisting date comes later), or an id used again "
-        "has no row for its first life. Correct the prices or the table; if a share was truly suspended, "
-        "universe.delisting.exits.unexplained_stops: disclose books delisting_return and names it",
-    ), []
+        f"{n} share(s) would be booked as gone although they had not left: {text}. Either prices are missing, or the "
+        "row's exit_day is not the last session traded (the legal delisting date comes later). Correct the prices or "
+        "the table, or accept them with universe.delisting.exits.unexplained_stops: disclose, which books "
+        "delisting_return and names them",
+    ), notes
 
 
 # --- what a run says of its exits ----------------------------------------------------------------------------

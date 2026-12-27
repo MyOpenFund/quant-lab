@@ -399,14 +399,27 @@ def test_within_the_tolerance_the_reason_is_booked_and_no_loss_invented():
 DISCLOSE = {"unexplained_stops": "disclose"}
 
 
+def named(w, *rows, **kw) -> str:
+    """The message naming the shares of a run that goes on."""
+    return codes(run(w, *rows, **kw))["false_exit"].message
+
+
+def test_a_row_inside_the_gap_refuses_although_the_prices_come_back():
+    """The table dates B's last trade in the hole: prices were missing before it, whoever prints afterwards."""
+    w = market(gone={"B": lambda i: 20 < i <= 41})
+    with pytest.raises(QuantLabError, match=HOLE) as e:
+        run(w, row(day=DAYS[33]))
+    assert f"last traded {DAYS[33]} by the table" in e.value.message
+
+
 @pytest.mark.parametrize("last_missing", [27, 41, 79, 80, 81])  # gaps of 7, 21, 59, 60 and 61 sessions
 @pytest.mark.parametrize("rows", [[], [row(day=LONG[110], ret=0.0)]])
-def test_one_share_whose_prices_come_back_is_refused(last_missing, rows):
+def test_one_share_whose_prices_come_back_is_named(last_missing, rows):
     """On either side of reuse_after_sessions (60), whether a row dates its true exit later or none names it."""
     w = market(gone={"B": lambda i: 20 < i <= last_missing or (i > 110 and bool(rows))}, days=LONG)
-    with pytest.raises(QuantLabError, match=HOLE) as e:
-        run(w, *rows)
-    assert f"B (no price after {LONG[20]}, prices again from {LONG[last_missing + 1]})" in e.value.message
+    said = named(w, *rows)
+    assert "had not left" in said
+    assert f"B (no price after {LONG[20]}, prices again from {LONG[last_missing + 1]})" in said
     res = run(w, *rows, exits=DISCLOSE)
     assert codes(res)["false_exit"].count == 1 and res.exits[0].booking.case == "no_row"
     assert res.exits[0].reversed == (last_missing < 81 - 1)
@@ -417,8 +430,8 @@ def test_a_gap_the_stale_rule_lets_pass_is_not_a_stop():
     for last_missing, refused in ((25, False), (26, True)):  # 5 sessions missing, then 6
         w = market(gone={"B": lambda i, k=last_missing: 20 < i <= k})
         if refused:
-            with pytest.raises(QuantLabError, match=HOLE):
-                run(w)
+            said = named(w)
+            assert "had not left" in said
         else:
             assert run(w).exits == []
 
@@ -430,9 +443,9 @@ def test_prices_repaired_later_were_still_missing():
     for r in w.rows:
         if r["entity"] == "B" and DAYS[20] < r["valid_date"] <= DAYS[41]:
             r["known_at"] = close_at(DAYS[42]) - timedelta(hours=1)
-    with pytest.raises(QuantLabError, match=HOLE) as e:
-        run(w)
-    assert f"no price after {LAST}, prices again from {DAYS[21]}" in e.value.message
+    said = named(w)
+    assert "had not left" in said
+    assert f"no price after {LAST}, prices again from {DAYS[21]}" in said
     for r in w.rows:  # a routine lag of one day is not an outage
         r["known_at"] = close_at(r["valid_date"]) + timedelta(hours=20)
     assert run(w).exits == []
@@ -450,8 +463,8 @@ def test_every_kind_of_instrument_is_checked(kind):
     series = {"index": "level", "return": "ret"}[kind]
     series = next(r["series_id"] for r in w.rows if r["series_id"] != "close")
     kinds = {"x": {"kind": kind, "source": "mkt", "currency": "USD", key: series}}
-    with pytest.raises(QuantLabError, match=HOLE):
-        run(w, kinds=kinds)
+    said = named(w, kinds=kinds)
+    assert "had not left" in said
 
 
 def test_what_is_not_a_false_exit_is_not_refused():
@@ -464,8 +477,8 @@ def test_what_is_not_a_false_exit_is_not_refused():
     twice = market(gone={"B": lambda i: 20 < i < 100 or i > 120}, days=LONG)  # an id used again
     second = row(day=LONG[120])
     assert [x.booking.case for x in run(twice, row(), second).exits] == ["takeover_measured"] * 2
-    with pytest.raises(QuantLabError, match=HOLE):  # without a row for the first life
-        run(twice, second)
+    said = named(twice, second)  # without a row for the first life
+    assert "had not left" in said
 
 
 @pytest.mark.parametrize(("first", "refused"), [(20, True), (26, True), (27, False)])
@@ -476,8 +489,8 @@ def test_a_stop_at_the_start_of_the_period(first, refused):
     w.start = LONG[first]
     over = {"schedule": {"daily": True}}
     if refused:
-        with pytest.raises(QuantLabError, match=HOLE):
-            run(w, **over)
+        said = named(w, **over)
+        assert "had not left" in said
     else:
         assert run(w, **over).exits == []
 
@@ -494,8 +507,8 @@ def test_a_members_universe_asks_about_who_could_be_held():
 
     # a member then; one who left at the last decision before the stop, still held until it is sold
     for b in ([(DAYS[0], 1)], [(DAYS[0], 1), (DAYS[19], 0)]):
-        with pytest.raises(QuantLabError, match=HOLE):
-            run(world(*b), **over)
+        said = named(world(*b), **over)
+        assert "had not left" in said
     # never a member; a leaver sold long before; a share that joins after the hole
     for b in ([(DAYS[0], 0)], [(DAYS[0], 1), (DAYS[3], 0)], [(DAYS[0], 0), (DAYS[45], 1)]):
         assert run(world(*b), **over).exits == []
@@ -504,9 +517,9 @@ def test_a_members_universe_asks_about_who_could_be_held():
 def test_prices_after_the_period_show_the_share_too():
     w = market(gone={"B": lambda i: 20 < i <= 41})
     w.end = DAYS[30]
-    with pytest.raises(QuantLabError, match=HOLE) as e:
-        run(w)
-    assert f"prices again from {DAYS[42]}" in e.value.message
+    said = named(w)
+    assert "had not left" in said
+    assert f"prices again from {DAYS[42]}" in said
 
 
 def test_a_run_stopped_by_hand_does_not_ask():
@@ -584,7 +597,7 @@ def test_explain_says_what_is_booked():
     w = market()
     on = explain_sheet(sheet(w, exits={"match_sessions": 2, "takeover_return": {"long": -0.01}})).text
     assert "why each share left" in on and "within 2 sessions" in on and "does not serve the table" in on
-    assert "-0.01 on a long and 0 on a short" in on and "had not left refuse the run" in on
+    assert "-0.01 on a long and 0 on a short" in on and "dates its last trade later refuse the run" in on
     assert "are named" in explain_sheet(sheet(w, exits=DISCLOSE)).text
     assert "why each share left" not in explain_sheet(sheet(w, table=False)).text
 

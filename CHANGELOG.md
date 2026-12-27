@@ -37,8 +37,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   name a table saying why each share left the market (takeover, move, failure, unknown). A return measured from the
   last price is booked as it is, for a long and a short alike; everything else stays an assumption of the sheet
   (`takeover_return`, `delisting_return`), counted as a guess. With a table, prices
-  that stop while a later price or row shows that the share had not left refuse the run (`[false_exit]`), unless
-  `unexplained_stops: disclose`. The ledger, the signal link and the journal check
+  that stop while a row dates the last trade later refuse the run (`[false_exit]`), unless
+  `unexplained_stops: disclose`; prices that stop and come back are named. The ledger, the signal link and the journal check
   book the same return; the point-in-time view
   does not serve the table; the result's `exits` block shows the gain with every exit
   at the single value beside. A sheet without a table keeps its hashes, numbers and journal. Journal lines gain an
