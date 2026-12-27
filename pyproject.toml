@@ -67,7 +67,7 @@ packages = ["src/quant_lab"]
 [tool.hatch.build.targets.wheel.hooks.custom]
 path = "hatch_build.py"
 
-# An allow-list, so a stray file of a working folder never ships. The tests are kept: they need no store, no
+# An allow-list of top-level entries: build a release from a clean checkout, as the workflow does. The tests are kept: they need no store, no
 # network and no data but the made-up fixtures beside them. scripts/check_distributions.py checks both archives.
 [tool.hatch.build.targets.sdist]
 include = ["/.github/workflows", "/CHANGELOG.md", "/LICENSE", "/README.md", "/constraints.txt", "/docs", "/examples", "/hatch_build.py", "/pyproject.toml", "/scripts", "/src", "/tests", "/tools"]

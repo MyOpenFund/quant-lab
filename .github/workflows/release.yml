@@ -14,8 +14,8 @@ name: release
 # falls back to the job token. A tag pushed with that token starts this workflow
 # again (a job-token push would not): the `trigger` job reads the tag annotation
 # and skips every other job when a release run created the tag. PyPI uploads skip
-# files already there: published without a tag, dispatch again or re-run the failed
-# job; tag pushed without a Release, re-run the failed github-release job only.
+# files already there: published without a tag, re-run the failed job (dispatch again
+# only if main has not moved: the tag goes on the commit that run builds); tag pushed without a Release, re-run the failed github-release job only.
 # The guards of `build` stop a release whose metadata names a git dependency (PyPI refuses it), whose
 # distributions hold something they should not, or whose README quick start fails from a fresh install.
 on:
@@ -172,6 +172,14 @@ jobs:
           python -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/bin/pip" install "$(ls "$PWD"/dist/*.whl)"
           python scripts/readme_quick_start.py --python "$RUNNER_TEMP/smoke/bin/python"
+      - name: Changelog check (a dated heading for this version)
+        run: |
+          version="$("$RUNNER_TEMP/smoke/bin/python" -c "import importlib.metadata as m; print(m.version('myopenfund-quant-lab'))")"
+          dated="$(grep -E '^## [0-9.]+ \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$' CHANGELOG.md || true)"
+          if ! grep -qF "## $version (" <<< "$dated"; then
+            echo "CHANGELOG.md has no heading '## $version (YYYY-MM-DD)': this version was not prepared for a release (docs/RELEASING.md)"
+            exit 1
+          fi
       - name: Tag check (the wheel version must equal the tag version)
         if: github.event_name == 'push'
         run: |

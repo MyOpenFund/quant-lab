@@ -38,6 +38,9 @@ A test fails when an exported name is missing from the API page, so the page is 
 
 A run directory and a search ledger hold hashes of the sheet, the data and the code that made them. Reading them
 with a later version is meant to work, and the tests read run directories, a journal and ledgers kept from earlier
-development versions. Re-checking or continuing a run is stricter: a sheet hash may gain a revision, and the draws
-of a shuffle test are computed again when the model's code or the package version changed. To reproduce a run, use
+development versions. Re-checking or continuing a run is stricter: a sheet hash may gain a revision, and a backtest's
+shuffle draws are computed again when the model's code or the version of the package that holds it changed. For the
+same reason, running an unchanged sheet again after an upgrade counts as one more variant in its search ledger; it is
+recognised as a twin of the earlier one, so the number of independent tries does not grow, but figures that use the
+plain count, such as the deflated Sharpe ratio, can move. To reproduce a run, use
 the version its `result.json` names (`environment.packages`).
