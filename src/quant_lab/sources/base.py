@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from quant_lab.data.records import Chunk, Document, Event
@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 __all__ = [
     "EVENT_KNOWN_AT_ATTR",
     "EventSource",
+    "ExitRow",
+    "ExitSource",
     "MarketSource",
     "SnapshotInput",
     "Source",
@@ -128,3 +130,26 @@ class EventSource(Source, Protocol):
     def event_types(self) -> list[str]: ...
 
     def events(self, event_type: str) -> list[Event]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ExitRow:
+    """Why one share (never a company) left the market: ``exit_day`` is the last session it traded, ``reason``
+    ``takeover``, ``move`` (an exchange move: it went on trading), ``failure`` or ``unknown``; ``ret`` what a
+    holder got after that day's price, as a decimal (None when not known); ``basis`` ``measured`` or ``assumed``;
+    ``source`` where the row comes from."""
+
+    entity: str
+    exit_day: date
+    reason: str
+    ret: float | None
+    basis: str
+    source: str
+
+
+@runtime_checkable
+class ExitSource(Source, Protocol):
+    """A table of exits: outcome data without a clock. The point-in-time view never serves it; the backtest reads
+    it only to book an exit."""
+
+    def exit_rows(self) -> tuple[ExitRow, ...]: ...

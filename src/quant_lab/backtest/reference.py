@@ -40,6 +40,11 @@ The rules, as the reference applies them:
   ``resume_beyond_bound: reverse``).
 - **Staleness.** At a session's close, an entity is stale when at least ``universe.delisting.stale_sessions``
   sessions lie strictly between its mark (the newest mark known at that close) and the session.
+- **Exit return.** ``delisting_return`` by the side of the position. With a table of exits
+  (``universe.delisting.exits``), the row of the entity whose exit day (moved back to a session) is at most
+  ``match_sessions`` sessions from the last price gives the reason: a move books 0; a takeover or a failure books the
+  row's return when it was measured from the last price's own session; another takeover books ``takeover_return``,
+  anything else ``delisting_return``.
 """
 
 from __future__ import annotations
@@ -129,6 +134,8 @@ class ReferencePath:
         for cls in sheet.instruments.values():
             for role, sid in self._series(cls):
                 self._read(view, cls, role, sid)
+        spec = sheet.universe.delisting.exits
+        self.exit_rows = () if spec is None else catalog.get(spec.source).exit_rows()
         first = min([period.start, *(r[2] for e in self.entities.values() for r in e.rows)])
         end = period.end + timedelta(days=SESSION_MARGIN_DAYS + 2 * self.lag)
         last = self.calendar.session_days()[-1].astype(date)  # the calendar may end inside the margin
@@ -416,6 +423,32 @@ class ReferencePath:
             elif after != 1.0:
                 out.append((k, d, after))
         return out
+
+    def exit_return(self, entity: str, last: date, value: float) -> tuple[float, str]:
+        """The return and the case of an exit after the price of ``last`` on a position of signed ``value``."""
+        dl = self.sheet.universe.delisting
+        default = dl.delisting_return.long if value > 0 else dl.delisting_return.short
+        for r in self.exit_rows:
+            if r.entity != entity or abs((r.exit_day - last).days) > 366:
+                continue
+            day = r.exit_day
+            while not self._is_session(day):
+                day -= timedelta(days=1)
+            lo, hi = min(day, last), max(day, last)
+            apart = 0 if lo == hi else 1 + self.calendar.sessions_strictly_between(lo, hi)
+            if apart > dl.exits.match_sessions:
+                continue
+            if r.reason == "move":
+                return 0.0, "move"
+            if r.reason == "unknown":
+                return default, "unknown"
+            if r.basis == "measured" and apart == 0:
+                return float(r.ret), f"{r.reason}_measured"
+            if r.reason == "takeover":
+                t = dl.exits.takeover_return
+                return (t.long if value > 0 else t.short), "takeover_assumed"
+            return default, "failure_assumed"
+        return default, "no_row"
 
     def cost_bp(self, entity: str) -> float:
         """The trading cost of the entity's class in basis points of the traded value (0 when none)."""

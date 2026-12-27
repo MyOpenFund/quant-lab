@@ -1,5 +1,5 @@
-"""File sources: documents (JSONL), series (Parquet or CSV), events (JSONL or derived from documents)
-and vectors (an embedding-set directory).
+"""File sources: documents (JSONL), series (Parquet or CSV), events (JSONL or derived from documents),
+vectors (an embedding-set directory) and exits (Parquet or CSV: why each share left the market).
 
 Readers never drop a malformed row silently. Each row a reader refuses (naive time, ``released_at`` after
 ``known_at``, unknown ``date_precision``, missing field, duplicate id) is listed by ``problems()`` as
@@ -16,12 +16,14 @@ data the source serves. ``fingerprint()`` first checks that the disk still holds
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
+import math
 import re
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,13 +36,25 @@ from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.store import INDEX_FILE, META_FILE, VECTORS_FILE, EmbeddingSet, load_embedding_set
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.knownat import ensure_utc
-from quant_lab.sources.base import EVENT_KNOWN_AT_ATTR, SnapshotInput, TableRole
+from quant_lab.sources.base import EVENT_KNOWN_AT_ATTR, ExitRow, SnapshotInput, TableRole
 
-__all__ = ["DATE_PRECISIONS", "FileDocuments", "FileEvents", "FileSeries", "FileVectors"]
+__all__ = [
+    "DATE_PRECISIONS",
+    "EXIT_BASES",
+    "EXIT_REASONS",
+    "FileDocuments",
+    "FileEvents",
+    "FileExits",
+    "FileSeries",
+    "FileVectors",
+]
 
 DATE_PRECISIONS = ("day", "month", "year", "undated", "placeholder")
 DOC_FIELDS = ("doc_id", "entity", "doc_type", "released_at", "known_at", "known_at_kind", "known_at_basis")
 EVENT_FIELDS = ("event_type", "event_id", "entity", "event_time")
+EXIT_COLUMNS = ("entity", "exit_day", "reason", "return", "basis", "source")
+EXIT_REASONS = ("takeover", "move", "failure", "unknown")
+EXIT_BASES = ("measured", "assumed")
 DEFAULT_LICENCE = "unspecified"
 _PARAGRAPH = re.compile(r"\n\s*\n")
 
@@ -608,3 +622,125 @@ class FileVectors:
     def read_fingerprint(self) -> list[SnapshotInput]:
         """``fingerprint()`` without the disk check: the hashes of the bytes read."""
         return self._inputs(lambda _, loaded: loaded)
+
+
+def _blank(v: Any) -> bool:
+    return v is None or v is pd.NaT or (isinstance(v, str) and not v.strip())
+
+
+def _exit_row(row: dict[str, Any]) -> ExitRow:
+    def bad(message: str) -> QuantLabError:
+        return QuantLabError("bad_exit_row", message)
+
+    for c in ("entity", "exit_day", "reason", "basis", "source"):
+        if _blank(row[c]) or (isinstance(row[c], float) and math.isnan(row[c])):
+            raise bad(f"no {c}")
+    day = row["exit_day"]
+    if isinstance(day, datetime):
+        day = day.date()
+    if not isinstance(day, date):
+        try:
+            day = date.fromisoformat(str(day).strip())
+        except ValueError:
+            raise bad(f"exit_day must be an ISO date (the last session traded), got {day!r}") from None
+    reason, basis = str(row["reason"]).strip(), str(row["basis"]).strip()
+    if reason not in EXIT_REASONS:
+        raise bad(f"reason must be one of {EXIT_REASONS}, got {reason!r}")
+    if basis not in EXIT_BASES:
+        raise bad(f"basis must be one of {EXIT_BASES}, got {basis!r}")
+    raw, ret = row["return"], None
+    if not _blank(raw) and not (not isinstance(raw, str) and pd.isna(raw)):
+        try:
+            if isinstance(raw, str) and "_" in raw:
+                raise ValueError(raw)
+            ret = float(raw)
+        except (TypeError, ValueError):
+            raise bad(f"return must be a number, got {raw!r}") from None
+        if not math.isfinite(ret):
+            raise bad(f"return must be finite, got {raw!r}")
+        if ret < -1.0:
+            raise bad(f"return {ret:g} is below -1 (everything lost): write a decimal, not a percent")
+    if reason == "move" and ret not in (None, 0.0):
+        raise bad(f"a move is not an exit: its return is 0 or empty, got {ret:g}")
+    if reason == "unknown" and basis == "measured":
+        raise bad("unknown cannot be measured: a measured return has a reason, give it")
+    if basis == "measured" and ret is None:
+        raise bad("a measured row needs a return")
+    return ExitRow(str(row["entity"]).strip(), day, reason, ret, basis, str(row["source"]).strip())
+
+
+class FileExits:
+    """Why each share left the market, from a Parquet or CSV file with the columns ``EXIT_COLUMNS``, one row per
+    exit (``sources.base.ExitRow``). Refused rows are ``bad_exit_row`` and, for two rows of one entity on one day,
+    ``duplicate_exit``. The table is outcome data without a clock: the point-in-time view never serves it."""
+
+    def __init__(self, path: str | Path, *, name: str | None = None, licence: str = DEFAULT_LICENCE) -> None:
+        self._path = _existing(path)
+        self.name = name or self._path.stem
+        self.licence = licence
+        self._rows: tuple[ExitRow, ...] = ()
+        self._problems: list[str] = []
+        self._read()
+
+    def _read(self) -> None:
+        suffix = self._path.suffix.lower()
+        if suffix not in (".parquet", ".csv"):
+            raise QuantLabError("bad_format", f"{self._path.name}: expected .parquet or .csv")
+        data, self._sha = _read_hashed(self._path)
+        if suffix == ".parquet":
+            df = pd.read_parquet(io.BytesIO(data))
+            header, rows = list(df.columns), []
+            if set(EXIT_COLUMNS) <= set(header):  # a Parquet row is numbered as if under a header line
+                header = list(EXIT_COLUMNS)
+                columns = [df[c].astype(object).tolist() for c in header]
+                rows = list(enumerate(zip(*columns, strict=True), 2))
+            self._n = len(df)
+        else:
+            reader = csv.reader(io.StringIO(_text(data).removeprefix("\ufeff"), newline=""))
+            header = [c.strip() for c in next(reader, [])]
+            rows = [(reader.line_num, v) for v in reader if v]
+            self._n = len(rows)
+        missing = [c for c in EXIT_COLUMNS if c not in header]
+        if missing:
+            e = QuantLabError("missing_column", f"no column {missing}")
+            self._problems.append(_problem(e, self._path.name))
+            return
+        seen: dict[tuple[str, date], ExitRow] = {}
+        for n, values in rows:
+            try:
+                if len(values) != len(header):
+                    raise QuantLabError(
+                        "bad_exit_row",
+                        f"{len(values)} field(s) under a header of {len(header)}: quote a comma",
+                    )
+                r = _exit_row(dict(zip(header, values, strict=True)))
+                if (r.entity, r.exit_day) in seen:
+                    raise QuantLabError("duplicate_exit", f"{r.entity!r} leaves twice on {r.exit_day}")
+            except QuantLabError as e:
+                self._problems.append(_problem(e, f"{self._path.name} line {n}"))
+                continue
+            seen[(r.entity, r.exit_day)] = r
+        self._rows = tuple(seen[k] for k in sorted(seen))
+
+    def problems(self) -> list[str]:
+        return list(self._problems)
+
+    def exit_rows(self) -> tuple[ExitRow, ...]:
+        """The rows, by entity then day."""
+        _refuse(self._problems, self._path.name)
+        return self._rows
+
+    def _inputs(self, sha: str) -> list[SnapshotInput]:
+        return [SnapshotInput(self._path.name, sha, self._n, None)]
+
+    def fingerprint(self) -> list[SnapshotInput]:
+        """The hash of the bytes read; ``[source_changed]`` when the disk no longer holds them."""
+        return self._inputs(_check_disk(self._path, self._sha))
+
+    def disk_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` with the file hashed as it stands on disk."""
+        return self._inputs(_sha256(self._path))
+
+    def read_fingerprint(self) -> list[SnapshotInput]:
+        """``fingerprint()`` without the disk check: the hash of the bytes read."""
+        return self._inputs(self._sha)
