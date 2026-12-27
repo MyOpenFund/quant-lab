@@ -2701,6 +2701,12 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | market reader calendar span | `k * 1.6 + 10` calendar days to find the last `k` sessions | `market.CALENDAR_DAYS_PER_SESSION`, `market.CALENDAR_MARGIN_DAYS` | [OURS] |
 | `momentum` defaults | `lookback` 252, `skip` 21 sessions | `models.builtin.MomentumParams` | [OURS] |
 | `moving_average` defaults | `fast` 50, `slow` 200 sessions | `models.builtin.MAParams` | [OURS] |
+| formula limits | 2,000 characters, 200 pieces (names written out), windows of 1 to 1,260 sessions (2 at least for `stdev` and `volatility`, which one value does not define) | `rules.MAX_CHARS`, `rules.MAX_NODES`, `rules.MAX_WINDOW` | spec; the minimum of 2 [OURS] |
+| formula brackets | at most 50 inside one another (Python's own limit changes with its version) | `rules.MAX_BRACKETS` | [OURS] |
+| formula refusals | the refused word cut to 40 characters in the message | `rules.WORD_SHOWN` | [OURS] |
+| `rsi` memory | Wilder's smoothing over exactly the last `5 * n` changes, seeded by the mean of the first `n`, so the value does not depend on how much history was read | `rules.RSI_WARMUP` | [OURS] |
+| formula ties | two values closer than `1e-9` of their size are equal (levels: at least the highest level of the look-back; numbers: at least 1); a standard deviation or a computed divisor that small is 0 | `rules.TIE_TOL` | [OURS] |
+| unknown parts of a formula | a NaN on one side of `and` or `or` makes the whole condition NaN, whatever the other side | `rules.evaluate` | [OURS] |
 | seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2, relabelling 3 (then the draw), dry run 4 (then the leg) | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM`, `RELABEL_STREAM`, `DRYRUN_STREAM` | [OURS] |
 | null draws | none by default (`nulls: not_run`); at least 20 when set (`[null_draws_too_few]`: p < 0.05 needs 1/(1 + B) < 0.05) | `NullsSpec.draws`, `sheet.NULL_DRAWS_MIN` | the minimum from the empirical p; off by default [OURS] |
 | null kind | `auto` (relabelling, or the time shift on small universes), or forced `relabel` / `time_shift` | `NullsSpec.kind` | [OURS] |
