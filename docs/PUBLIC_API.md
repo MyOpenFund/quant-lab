@@ -1,7 +1,7 @@
 # Public API
 
-Everything listed here is a stable name of the 0.1 series. Anything else (modules and names starting
-with an underscore, internal helpers) may change without notice. Each object's docstring is its full
+Everything listed here is stable within a `0.Y` series; [STABILITY.md](STABILITY.md) says what that covers.
+Anything else (modules and names starting with an underscore, internal helpers) may change without notice. Each object's docstring is its full
 reference; this page says what exists and how the parts fit.
 
 Every error is a `QuantLabError` whose message starts with a bracketed code, for example

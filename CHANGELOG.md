@@ -5,6 +5,10 @@
 The backtest engine, its command line and a price example; its honesty layer (the registered quantity, the
 benchmark run, the search ledger, the nulls, the evaluation) and its surface.
 
+- **Packaging for PyPI.** A release workflow with its guards (docs/RELEASING.md); complete package metadata, the
+  version written once (`quant_lab.__version__`); the synthetic examples ship in the wheel as `quant_lab/examples/`,
+  and the README's quick start, which copies them from there, is run from a fresh install in CI on Python 3.11 to
+  3.13. New page docs/STABILITY.md: what is stable from one release to the next. No output, default or name changes.
 - **Daily reviews of 2026-12-23 and 24, lot D.** A run whose look-ahead test failed or whose journal fails its own
   check reads "cannot answer" ahead of every other answer, and its gain line says why the figures are not a gain
   (`conclusion.INTEGRITY_REASONS`). The report opens with a status line from stored fields (a failed look-ahead

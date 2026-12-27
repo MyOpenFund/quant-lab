@@ -70,10 +70,11 @@ PANEL = Path("panel_synthetic") / "generate.py"
 
 
 def panel_module() -> dict:
-    """The panel example's generator module (its globals), found beside this folder or in the repository."""
+    """The panel example's generator module (its globals), found beside this folder, in the package or in the repository."""
     for root in (
         Path(__file__).resolve().parents[1],
-        Path(quant_lab.__file__).resolve().parents[2] / "examples",
+        Path(quant_lab.__file__).resolve().parent / "examples",  # an installed package
+        Path(quant_lab.__file__).resolve().parents[2] / "examples",  # a source checkout
     ):
         if (root / PANEL).is_file():
             return runpy.run_path(str(root / PANEL), run_name="panel_generate")

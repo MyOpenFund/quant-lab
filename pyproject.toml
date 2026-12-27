@@ -1,14 +1,32 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "myopenfund-quant-lab"
-version = "0.1.0"
-description = "Point-in-time tests of whether dated text tells markets something new."
+dynamic = ["version"]
+description = "Point-in-time research tools: strategy backtests that say whether a gain can be told from luck, and tests of whether dated text tells markets something new."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "Marc Jeulin" }]
+maintainers = [{ name = "Marc Jeulin" }]
+keywords = ["myopenfund", "quantitative-finance", "backtesting", "point-in-time", "look-ahead-bias", "text-analysis", "multiple-testing", "research"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Office/Business :: Financial :: Investment",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+]
 dependencies = [
   "numpy",
   "scipy",
@@ -31,8 +49,29 @@ dev = ["pytest", "pytest-socket", "hypothesis", "jsonschema", "ruff", "build", "
 [project.scripts]
 quant-lab = "quant_lab.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/MyOpenFund/quant-lab"
+Documentation = "https://github.com/MyOpenFund/quant-lab/tree/main/docs"
+Source = "https://github.com/MyOpenFund/quant-lab"
+Issues = "https://github.com/MyOpenFund/quant-lab/issues"
+Changelog = "https://github.com/MyOpenFund/quant-lab/blob/main/CHANGELOG.md"
+Organization = "https://github.com/MyOpenFund"
+
+[tool.hatch.version]
+path = "src/quant_lab/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/quant_lab"]
+
+# The examples, as quant_lab/examples/ (the README's quick start copies them); not in an editable install.
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+# An allow-list of top-level entries: build a release from a clean checkout, as the workflow does. The tests are kept: they need no store, no
+# network and no data but the made-up fixtures beside them. scripts/check_distributions.py checks both archives.
+[tool.hatch.build.targets.sdist]
+include = ["/.github/workflows", "/CHANGELOG.md", "/LICENSE", "/README.md", "/constraints.txt", "/docs", "/examples", "/hatch_build.py", "/pyproject.toml", "/scripts", "/src", "/tests", "/tools"]
+exclude = ["/examples/*/*/"]
 
 [tool.pytest.ini_options]
 addopts = "--disable-socket -p no:cacheprovider"
