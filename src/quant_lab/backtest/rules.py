@@ -50,6 +50,7 @@ __all__ = [
     "BRICKS",
     "MAX_BRACKETS",
     "MAX_CHARS",
+    "MAX_DEFINITIONS",
     "MAX_NODES",
     "MAX_WINDOW",
     "RSI_WARMUP",
@@ -69,6 +70,8 @@ __all__ = [
     "evaluate",
     "lookback",
     "parse_rule",
+    "read_definitions",
+    "reads_price",
     "unit",
 ]
 
@@ -81,6 +84,8 @@ MAX_WINDOW = 1260
 # The deepest brackets [OURS: Python's grammar gives up between about 100 and 200 by version; a fixed bound far
 # below reads the same formulas everywhere].
 MAX_BRACKETS = 50
+# The most formulas named in one rule [OURS: far above any readable rule, so a hostile sheet stays cheap to refuse].
+MAX_DEFINITIONS = 50
 # ``rsi(n)`` smooths exactly the last RSI_WARMUP * n changes, the first n of them averaged as the seed [OURS:
 # Wilder's smoothing never forgets, so without a bound the value would depend on how much history was read; at 5
 # the seed weighs about 2 % of the value].
@@ -217,6 +222,7 @@ _TOKEN = re.compile(
     r"|(?P<sign>\*\*|//|==|!=|<>|<=|>=|:=|[-+*/<>=(),])"
 )
 _STUCK = re.compile(r"[A-Za-z0-9_]*")
+_USED = re.compile(r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_]*")  # the words of a text, not the e of 1e5
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NO_SIGN = {
     "**": "there is no power: multiply the value by itself",
@@ -437,6 +443,12 @@ class _Reader:
         return int(value)
 
 
+def _check_name(name: str) -> None:
+    ok = isinstance(name, str) and _NAME.fullmatch(name) and not keyword.iskeyword(name)
+    if not ok or name in BRICKS:
+        raise RuleError(0, str(name), "a name is letters, digits and _, and not a word formulas already use")
+
+
 def parse_rule(text: str, names: Mapping[str, Node] | None = None) -> Node:
     """The tree of one formula, or a ``RuleError``. ``names``: formulas already read, by the name that stands for
     them in ``text``; a name is letters, digits and ``_``, and no brick."""
@@ -444,11 +456,7 @@ def parse_rule(text: str, names: Mapping[str, Node] | None = None) -> Node:
     if not isinstance(text, str):
         raise RuleError(0, None, "a formula is a text, such as close > average(close, 20)")
     for name in names:
-        ok = isinstance(name, str) and _NAME.fullmatch(name) and not keyword.iskeyword(name)
-        if not ok or name in BRICKS:
-            raise RuleError(
-                0, str(name), "a name is letters, digits and _, and not a word formulas already use"
-            )
+        _check_name(name)
     if len(text) > MAX_CHARS:
         raise RuleError(MAX_CHARS, None, f"the formula is too long: at most {MAX_CHARS:,} characters")
     flat = text.translate(_SPACES)
@@ -486,6 +494,32 @@ def parse_rule(text: str, names: Mapping[str, Node] | None = None) -> Node:
     return node
 
 
+def read_definitions(texts: Mapping[str, str]) -> dict[str, Node]:
+    """Formulas that name one another, in any order: the ``names`` of ``parse_rule``. A name formulas already use, or
+    names that lead back to themselves, are refused; the message starts with the name."""
+    if len(texts) > MAX_DEFINITIONS:
+        raise ValueError(f"define: [bad_rule] at most {MAX_DEFINITIONS} names")
+    needs: dict[str, set[str]] = {}
+    for name, text in texts.items():
+        try:
+            _check_name(name)
+        except RuleError as e:
+            raise ValueError(f"define: {e}") from None
+        needs[name] = {w for w in _USED.findall(text) if w in texts}
+    read: dict[str, Node] = {}
+    while needs:
+        ready = [name for name, used in needs.items() if used <= read.keys()]
+        if not ready:
+            raise ValueError(f"define: [bad_rule] these names lead back to themselves: {', '.join(needs)}")
+        for name in ready:
+            del needs[name]
+            try:
+                read[name] = parse_rule(texts[name], read)
+            except RuleError as e:
+                raise ValueError(f"define.{name}: {e}") from None
+    return read
+
+
 # --- what a tree says of itself
 
 
@@ -507,6 +541,13 @@ def _size(node: Node) -> int:
 
 def _is_zero(node: Node) -> bool:
     return isinstance(node, Number) and node.value == 0.0
+
+
+def reads_price(node: Node) -> bool:
+    """Whether the formula depends on the price at all; ``1 > 0`` does not."""
+    if isinstance(node, Close) or (isinstance(node, Call) and not node.args):
+        return True
+    return any(reads_price(x) for x in _parts(node))
 
 
 def unit(node: Node) -> Unit:

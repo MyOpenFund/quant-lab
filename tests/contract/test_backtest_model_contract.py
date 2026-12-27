@@ -46,6 +46,12 @@ PARAMS = {
     "momentum": {"lookback": 20, "skip": 5},
     "moving_average": {"fast": 5, "slow": 20},
 }
+RULES = {
+    "position": {"define": {"mid": "average(close, 5)"}, "long_when": "close < mid", "short_when": "close > mid",
+                 "exit_when": "crosses_above(close, mid)", "hold": "until_opposite", "hold_max": 40},
+    "today": {"long_when": "close > average(close, 3)"},
+    "score": {"score": "change(close, 5) / volatility(5)"},
+}  # fmt: skip
 
 
 @pytest.fixture
@@ -69,6 +75,12 @@ def test_builtin_contract(name):
         view = PointInTimeView(w.catalog(), t)
         scores = m.predict(make_context(view, t, ("A", "B"), book, np.random.default_rng(0))).scores
         assert all(math.isfinite(v) for v in scores.values()), (name, t, scores)
+
+
+@pytest.mark.parametrize("form", sorted(RULES))
+def test_rule_contract(form):
+    """The world has gaps, and the rule is blind on them (NaN), so its scores are not all finite."""
+    _run("rule", RULES[form])
 
 
 def test_no_instants_refused():
