@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Prices frozen before a run** (`quant_lab.connect`; `quant-lab data freeze`): a person's own CSV or Parquet file
+  (`freeze_file`), or a store or a live provider through market-data (`freeze_market`, new extra `[market]`),
+  written once in the format the engine reads, with what was asked, found and left out. `load_frozen` refuses a
+  folder that changed; `live_estimate` says how long a live read takes on a free key.
 - **A run on one instrument takes about a third of the time** (20 years of daily decisions, look-ahead test
   included), with the same files byte for byte. Each decision's new rows are read from arrays
   (`PointInTimeView.rows_since`), the calendar answers from plain dates, and `RunOptions.workers` (`backtest run

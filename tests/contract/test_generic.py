@@ -142,7 +142,13 @@ def test_every_documented_name_is_exported(module, names):
 
 def test_public_api_doc_lists_every_exported_name():
     doc = (Path(__file__).resolve().parents[2] / "docs" / "PUBLIC_API.md").read_text(encoding="utf-8")
-    for module in ("quant_lab", "quant_lab.stats", "quant_lab.graph", "quant_lab.backtest"):
+    for module in (
+        "quant_lab",
+        "quant_lab.stats",
+        "quant_lab.graph",
+        "quant_lab.backtest",
+        "quant_lab.connect",
+    ):
         for name in importlib.import_module(module).__all__:
             if not name.startswith("_"):
                 assert f"`{name}`" in doc, f"{module}.{name}"

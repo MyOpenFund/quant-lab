@@ -23,7 +23,12 @@ SRC = ROOT / "src" / "quant_lab"
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 WORKFLOWS = ROOT / ".github" / "workflows"
-DISTRIBUTIONS = {"yaml": "pyyaml", "pydantic_core": "pydantic"}
+DISTRIBUTIONS = {
+    "yaml": "pyyaml",
+    "pydantic_core": "pydantic",
+    "market_data": "myopenfund-market-data",
+    "open_data_store": "myopenfund-open-data-store",
+}
 """Import name -> declared distribution, where they differ (pydantic brings pydantic_core, at its exact version)."""
 
 
@@ -39,7 +44,8 @@ def test_the_version_is_written_once():
 
 def test_every_third_party_import_is_a_declared_dependency():
     declared = {_name(d) for d in PROJECT["project"]["dependencies"]}
-    embed = {_name(d) for d in PROJECT["project"]["optional-dependencies"]["embed"]}
+    extras = PROJECT["project"]["optional-dependencies"]
+    optional = {_name(d) for extra in ("embed", "market") for d in extras[extra]}
     imported = set()
     for path in SRC.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -49,7 +55,7 @@ def test_every_third_party_import_is_a_declared_dependency():
                 imported.add(node.module.split(".")[0])
     third_party = imported - set(sys.stdlib_module_names) - {"quant_lab"}
     names = {DISTRIBUTIONS.get(n, n).lower().replace("_", "-") for n in third_party}
-    assert names - declared == embed
+    assert names - declared == optional
 
 
 def test_the_wheel_takes_every_file_of_the_examples():

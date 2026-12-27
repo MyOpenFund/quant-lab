@@ -44,6 +44,7 @@ dependencies = [
 
 [project.optional-dependencies]
 embed = ["sentence-transformers"]
+market = ["myopenfund-market-data>=0.4.0,<0.5", "myopenfund-open-data-store[reader]>=0.6.0,<0.7"]
 dev = ["pytest", "pytest-socket", "hypothesis", "jsonschema", "ruff", "build", "twine"]
 
 [project.scripts]
