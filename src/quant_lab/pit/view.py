@@ -394,6 +394,40 @@ class PointInTimeView:
         """Rows of an observation table with ``after < known_at <= as_of`` (all visible rows when ``after`` is
         None), sorted by (known_at, valid_date, entity): the rows that became known in that window. A
         system-knowledge table has no stream and is refused (``[system_knowledge_stream]``)."""
+        index, frame, args = self._stream_index(source, series_id, after)
+        if index is None:
+            self._push(AccessRecord("series_since", args, 0, None))
+            return _empty_series()
+        kept = index.since(None if after is None else to_ns(after), to_ns(self._as_of))
+        top = kept["known_at"].max() if len(kept) else None
+        if top is not None and not top <= self._as_of:
+            self._recheck([top], f"{source}: series_since {series_id!r}")
+        out = SeriesFrame._trusted(kept, meta=frame.meta) if len(kept) else _empty_series()
+        self._push(AccessRecord("series_since", args, len(kept), top))
+        return out
+
+    def rows_since(
+        self, source: str, series_id: str, after: datetime | None
+    ) -> list[tuple[str, date, float, datetime, datetime]]:
+        """The rows of ``series_since`` as (entity, valid_date, value, known_at, observed_at) tuples, in its order,
+        with its refusals and its access record: the engine reads a few rows at each decision, where building a
+        table costs far more than the rows. Clocks are cut to the microsecond."""
+        index, _, args = self._stream_index(source, series_id, after)
+        if index is None:
+            self._push(AccessRecord("series_since", args, 0, None))
+            return []
+        as_of = to_ns(self._as_of)
+        rows, top = index.rows(None if after is None else to_ns(after), as_of)
+        if top is not None and top > as_of:
+            self._recheck([pd.Timestamp(top, tz="UTC")], f"{source}: series_since {series_id!r}")
+        self._push(AccessRecord("series_since", args, len(rows), rows[-1][3] if rows else None))
+        return rows
+
+    def _stream_index(
+        self, source: str, series_id: str, after: datetime | None
+    ) -> tuple[SeriesIndex | None, SeriesFrame | None, tuple]:
+        """What a read of the rows known after ``after`` needs: the table's index and frame (``None`` for a series
+        the source does not know) and the arguments its access record holds."""
         src = self._source(source, MarketSource, "series_since")
         if src.table_roles().get(series_id) == "system_knowledge":
             raise QuantLabError(
@@ -407,17 +441,8 @@ class PointInTimeView:
         except QuantLabError as e:
             if e.code != "unknown_series":
                 raise
-            self._push(AccessRecord("series_since", args, 0, None))
-            return _empty_series()
-        kept = self._index(source, series_id, frame).since(
-            None if lo is None else to_ns(lo), to_ns(self._as_of)
-        )
-        top = kept["known_at"].max() if len(kept) else None
-        if top is not None and not top <= self._as_of:
-            self._recheck([top], f"{source}: series_since {series_id!r}")
-        out = SeriesFrame._trusted(kept, meta=frame.meta) if len(kept) else _empty_series()
-        self._push(AccessRecord("series_since", args, len(kept), top))
-        return out
+            return None, None, args
+        return self._index(source, series_id, frame), frame, args
 
     def panel(
         self,
