@@ -589,6 +589,30 @@ def _rate_stops_text(sheet, stops: Mapping[date, list]) -> str:
             + "; ".join(each[:NEVER_PRICED_SHOWN]) + more)  # fmt: skip
 
 
+def _names_in(listed) -> list[str]:
+    """The names of a ``meta`` list; a model of one's own may put anything there."""
+    return [e for e in listed if isinstance(e, str)] if isinstance(listed, list | tuple) else []
+
+
+def _rule_disclosures(counters, names: Mapping[str, set[str]], slots: int) -> list[Disclosure]:
+    """``rule_both_sides`` and ``rule_unknown``: what the rule model listed at the decisions, in name-decisions."""
+    what = {
+        "both_sides": "long_when and short_when both true on the decision's day: no position (days between "
+        "two decisions are not counted)",
+        "unknown": "a condition or score that could not be computed on the decision's day (a price missing, or not "
+        "known yet at the decision, or not enough history): that part gives no signal; one missing price blinds every "
+        "window that holds it",
+    }
+    out = []
+    for key, text in what.items():
+        if n := counters.get(f"rule_{key}"):
+            first = ", ".join(sorted(names[key])[:NEVER_PRICED_SHOWN])
+            more = ", ..." if len(names[key]) > NEVER_PRICED_SHOWN else ""
+            out.append(Disclosure(f"rule_{key}", f"{n} name-decision(s) ({100.0 * n / slots:.1f} % of {slots}) had "
+                                  f"{text}; {len(names[key])} name(s) ({first}{more})", n))  # fmt: skip
+    return out
+
+
 def _cost_and_rate_disclosures(sheet, catalog, intervals, book) -> list[Disclosure]:
     """``traded_without_cost`` (the classes that traded with no ``cost_bp`` declared, beside ``no_costs`` when some
     class declares one; its count the trades) and the cash rate's ``decimal_rate_above_one`` and ``cash_rate_high``
@@ -722,6 +746,8 @@ def _run(
     counters: Counter = Counter()
     rate_stops: dict[date, list] = {}  # by the last value's date: [the first close without a rate, its days]
     short_names: set[str] = set()  # names left out by portfolio.vol_min_returns
+    rule_names: dict[str, set[str]] = {"both_sides": set(), "unknown": set()}  # the rule model's meta lists
+    rule_slots = 0  # name-decisions predicted with those lists
     member_slots = 0  # member-decisions, the denominator of never_priced
     unpriced: set[str] = set()  # members seen without any price known yet
     res = BacktestResult(sheet_hash(sheet), fingerprint, decisions_run, root_at)
@@ -1008,6 +1034,14 @@ def _run(
             else:
                 replayed = True
             pred = validate_prediction(pred, universe)
+            if (
+                rule_names.keys() <= pred.meta.keys()
+            ):  # the lists of the rule model, or of one that keeps them too
+                rule_slots += len(universe)
+                for key, seen in rule_names.items():
+                    if listed := set(universe).intersection(_names_in(pred.meta[key])):
+                        counters[f"rule_{key}"] += len(listed)
+                        seen.update(listed)
             target = constructor.construct(ctx, pred)
             if target.short_history:
                 counters["vol_short_history"] += len(target.short_history)
@@ -1198,6 +1232,8 @@ def _run(
                                f"chose had fewer than {pf.min_vol_returns} returns in the last {pf.vol_lookback} "
                                "sessions (portfolio.vol_min_returns) and got no inverse_vol position; "
                                f"{len(short_names)} name(s) ({shown})", counters["vol_short_history"]))  # fmt: skip
+    if rule_slots:
+        disc.extend(_rule_disclosures(counters, rule_names, rule_slots))
     if counters.get("skipped_equity_depleted"):
         disc.append(Disclosure("equity_depleted", f"{counters['skipped_equity_depleted']} decision(s) skipped with "
                                "equity at or below zero: the book was sent to cash", counters["skipped_equity_depleted"]))  # fmt: skip
