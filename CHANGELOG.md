@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-27)
+
+The first version on PyPI.
 
 The backtest engine, its command line and a price example; its honesty layer (the registered quantity, the
 benchmark run, the search ledger, the nulls, the evaluation) and its surface.
@@ -752,7 +754,7 @@ written against the development tree:
 - `Validation.to_dict()` adds `can_conclude`, and `validate` may warn `hard_to_conclude`; the CLI's `validate`
   now reads the search ledger by default (`--ledger off` reads none). The golden `validate_*.json` outputs change.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (never released)
 
 The generic, point-in-time core, tested on synthetic data only.
 

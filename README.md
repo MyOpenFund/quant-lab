@@ -74,16 +74,18 @@ registration, cannot be faked.
 
 ## Install
 
-Until the first release, install from source:
+```bash
+pip install myopenfund-quant-lab             # the library and the quant-lab command
+pip install "myopenfund-quant-lab[embed]"    # optional: with sentence-transformers, to embed text
+```
+
+From source, to work on it:
 
 ```bash
 git clone https://github.com/MyOpenFund/quant-lab && cd quant-lab
-pip install -c constraints.txt -e ".[dev]"   # the library, the quant-lab command and the test tools
-pip install -e ".[embed]"                    # optional: sentence-transformers, to embed text
+pip install -c constraints.txt -e ".[dev]"   # with the test tools, at the versions the tests run with
 pytest -q -m "slow or not slow"              # the whole suite, about 12 minutes
 ```
-
-Once released: `pip install myopenfund-quant-lab` (and `myopenfund-quant-lab[embed]`).
 
 Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) `0.2.0`, an exact
 version, because the identity of every graph rule covers it.
