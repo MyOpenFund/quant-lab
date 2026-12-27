@@ -222,7 +222,7 @@ def edited(run_dir, out, **change):
 
 
 def test_a_sound_run_has_no_warning(world):
-    a = short_answer(world[0] / "one")
+    a = short_answer(world[0] / "two")
     assert a["warning"] is None and "Warning" not in answer_markdown(a)
 
 
@@ -247,6 +247,46 @@ def test_a_bankruptcy_and_a_run_off_the_ledger_come_first(four, capsys):
     assert main(["backtest", "answer", str(d / "broke"), "--format", "md"]) == 0
     text = capsys.readouterr().out
     assert text.startswith("**Warning: ") and text.index("Warning") < text.index(a["worst_fall"]["text"])
+
+
+def test_a_conclusion_that_cannot_answer_is_a_warning(world, tmp_path):
+    from quant_lab.backtest.conclusion import REASONS
+
+    text = REASONS["nothing_to_judge"][0]
+    reason = {"code": "nothing_to_judge", "text": text, "field": None, "fix": "-"}
+    block = {"status": "cannot_answer", "case": "nothing_to_judge"}
+    a = short_answer(world[0] / "one")  # nothing of its decision is degraded
+    assert a["warning"] == f"{text[0].upper()}{text[1:]}."
+    assert answer_markdown(a).startswith("**Warning: The judged series cannot be measured")
+    # beside another reason, each is said once
+    both = [reason, {"code": "not_recorded", "text": "off the ledger", "field": None, "fix": "-"}]
+    a = short_answer(
+        edited(world[0] / "one", tmp_path / "off", search=None, conclusion=block | {"reasons": both})
+    )
+    assert text in a["warning"] and "not recorded" in a["warning"] and "off the ledger" not in a["warning"]
+
+
+def test_the_tries_are_those_of_the_run(world):
+    d = world[0]
+    assert "2 tries of this idea counted at this run." in answer_markdown(short_answer(d / "two"))
+    assert "so far" not in answer_markdown(short_answer(d / "two"))
+
+
+def test_the_printed_run_directory_is_the_next_command_s(tmp_path, monkeypatch, capsys):
+    frozen = freeze(tmp_path)
+    sheet = write_sheet(complete(rule(long_when=C20) | {"period": SHORT}, frozen, idea_id="acme-dip"), frozen)
+    more = ["--ledger", str(tmp_path / "l"), "--no-lookahead", "--degraded-ok"]
+    (tmp_path / "beside").mkdir()
+    for cwd, given, shown in (
+        (tmp_path, f"data/{sheet.name}", "data/runs/backtest/acme-dip"),
+        (tmp_path, str(sheet), "data/runs/backtest/acme-dip"),
+        (tmp_path / "beside", f"../data/{sheet.name}", "../data/runs/backtest/acme-dip"),
+    ):
+        monkeypatch.chdir(cwd)
+        capsys.readouterr()
+        assert main(["backtest", "run", given, *more]) == 0
+        assert json.loads(capsys.readouterr().out)["run_dir"] == shown
+        assert main(["backtest", "answer", shown]) == 0
 
 
 def test_a_failed_look_ahead_test_comes_first(world, tmp_path, monkeypatch):

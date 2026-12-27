@@ -144,3 +144,13 @@ def test_the_guide_keeps_its_rules():
     assert "—" not in GUIDE and re.findall(r"\b(?:MUST|NEVER|ALWAYS|IMPORTANT|NOT)\b", GUIDE) == []
     private = r"spec §|\bplan\b|\btask[ -]\d|\blane\b|chantier|\bphase \d"
     assert re.findall(private, low) == []
+
+
+def test_the_commands_of_the_guide_are_those_of_the_command_line():
+    """The first example has the ``id`` a draft needs, and its freeze command reads a file such as example 4's."""
+    from quant_lab.cli import _parser
+
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", FRAGMENTS[0]["id"])
+    (command,) = [body for lang, body in FENCE.findall(GUIDE) if lang == "sh"]
+    args = _parser().parse_args(command.split()[1:])
+    assert args.instruments and dict(args.columns) == {"close": "Dernier"}

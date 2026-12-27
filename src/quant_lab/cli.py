@@ -647,6 +647,14 @@ def _shown(path: Path, base: Path) -> str:
         return Path(path).name
 
 
+def _run_dir_shown(out: Path, base: Path) -> str:
+    """The run directory as the next command can take it: relative to the current directory when inside it, else as
+    given when that is relative. Any other is ``_shown`` from the sheet's folder: no absolute path is printed."""
+    with contextlib.suppress(ValueError):
+        return out.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    return _shown(out, base) if out.is_absolute() else out.as_posix()
+
+
 def _codes(notices) -> list[str]:
     return sorted({n.code for n in notices})
 
@@ -730,7 +738,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
     degraded = _degraded_reasons(result.decision)
     _print_json(
         {
-            "run_dir": _shown(out, base),
+            "run_dir": _run_dir_shown(out, base),
             "files": list(RUN_FILES),
             "state": read_status(out)["state"],
             "run_id": result.run_id,
@@ -1309,7 +1317,10 @@ def _parser() -> argparse.ArgumentParser:
     sp = bt.add_parser("run", help="run a strategy sheet into a run directory")
     sp.add_argument("sheet", type=Path)
     sp.add_argument(
-        "--out", type=Path, default=None, help="run directory (default: runs/backtest/<sheet id>/)"
+        "--out",
+        type=Path,
+        default=None,
+        help="run directory (default: runs/backtest/<sheet id>/ beside the sheet)",
     )
     sp.add_argument("--no-lookahead", action="store_true", help="skip the look-ahead test")
     sp.add_argument(

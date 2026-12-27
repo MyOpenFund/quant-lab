@@ -975,6 +975,17 @@ def test_a_significant_gain_says_its_beta_and_whether_alpha_passes():
     assert "beta" not in alpha  # alpha already removes the market exposure
 
 
+@pytest.mark.parametrize("null", ["pass", "fail"])
+def test_no_benchmark_step_without_a_benchmark(null):
+    look = "look at the benchmark comparison"
+    status = "significant" if null == "pass" else "cannot_conclude"
+    without = concl(_beta(body(null=null), None, None, reason="no_benchmark"))
+    declared = concl(_beta(body(null=null), 1.79, 0.01))
+    assert without["status"] == declared["status"] == status
+    assert look in [a["action"] for a in declared["next"]]
+    assert without["next"] == [a for a in declared["next"] if a["action"] != look] != []
+
+
 def test_a_net_leg_that_cannot_judge_names_cash():
     """m1 of #16: exposure beyond the matched book's bound: no matched book ran."""
     b = body(corrected_p=None)

@@ -324,7 +324,7 @@ The recap says what runs. It is written from the sheet, never from a text about 
 last column means that nobody is on record for the choice.
 
 The try number is the one the run will count: the variant hash, the data and the model's code, in the family's ledger. A
-first run is 1, a new version adds one, a version already run adds none. Without a readable ledger, or with one whose chain is
+first run is 1, a new version adds one, a version already started adds none (a run that was stopped counts). Without a readable ledger, or with one whose chain is
 broken, it is unknown, never 1.
 
 The row of positions states the most a run can hold, on each side, in money and in instruments. The figures are read off the
@@ -335,7 +335,7 @@ formula reads counts (`rules.sessions_read`), not the last one alone: a day with
 unknown.
 
 `short_answer(run_dir)` is the first thing to say of a completed run: a `warning` when the look-ahead test failed, the book
-went bankrupt, or the run cannot be judged or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
+went bankrupt, or the run cannot be judged (any `cannot_answer`) or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
 engine's two sentences, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
 filled. A run whose journal fails its check gives no answer (`[journal_check_failed]`).
 
@@ -2154,7 +2154,7 @@ after that market exposure the gain is not told apart from zero (alpha p y)", or
 (uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged estimate, so an
 alpha of the other sign does not carry the gain); "Its market exposure was not measured: no benchmark is declared" without a benchmark
 (`numbers.beta`, `alpha_p`, `market_unmeasured`); nothing for an `alpha` hypothesis or a link. `significant` also
-offers "look at the benchmark comparison" in `next`. A result stored on another route than Šidák (the DSR's,
+offers "look at the benchmark comparison" in `next`, unless no benchmark is declared. A result stored on another route than Šidák (the DSR's,
 before ruling 16 of 2026-12-23) and read later is restated by Šidák on its stored one-sided p and count, so its
 status, bar and bound read one route (`numbers.corrected_p_restated_from`: `{correction, stored_p}`).
 
@@ -2589,8 +2589,9 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
 - `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]
   [--degraded-ok]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
-  sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
-  folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
+  sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the current
+  directory when inside it, else as given when relative; else relative to the sheet's folder when inside it, or the
+  folder's name: no absolute path is printed), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
   `sheet_hash`), `data_fingerprint`, `decisions`, `workers`, `not_enough_data` (the decision's list, empty
   when the data can answer), `degraded_reasons` (the decision's list: `not_enough_data`, then `bankrupt`),
   `lookahead` (the status), `lookahead_box`, `journal`
@@ -2598,7 +2599,7 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
   `text`: the conclusion sentence, the same as `plain.gain_text` and `plain.conclusion_text`), `curves`
   (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `environment` (`QUANT_LAB_LEDGER`), `home` (`~/.quant-lab/ledger/`), `off` or the given
-  directory as `run_dir` is shown; `recorded`; `run_id`, the run's id in the ledger, and `route` (`option`,
+  directory relative to the sheet's folder when inside it, else its name; `recorded`; `run_id`, the run's id in the ledger, and `route` (`option`,
   `environment`, `home`); `prefix_hash`, the hash of the run's completion entry). A run has two ids: `run_id`, the
   result's own (random), and `ledger.run_id`, its start entry's in the search ledger (`result.ledger.run_id`,
   what `backtest show` reads); `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole

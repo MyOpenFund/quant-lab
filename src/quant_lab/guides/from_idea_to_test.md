@@ -17,11 +17,11 @@ Speak the person's language. The recap stays in English; explain a row when they
 In a terminal, in this order:
 
 1. `quant-lab data freeze --out DIR` with `--file FILE`, or with `--instruments SPY --start DAY --end DAY`, reads the
-   prices once.
-2. `quant-lab backtest recap DRAFT --data DIR` shows the recap and writes the sheet in `DIR`. A draft is a YAML file with an
-   `id`, the idea's name, and a `signal`. Add `--format json` when they ask for the details.
+   prices once. A file without an `instrument` column also needs `--instruments NAME` (example 4).
+2. `quant-lab backtest recap DRAFT --data DIR` shows the recap and writes the sheet in `DIR`. A draft is a YAML file with
+   `id: NAME`, the idea's name, and a `signal`, as in example 1. Add `--format json` when they ask for the details.
 3. After the yes, `quant-lab backtest run SHEET`, then `quant-lab backtest answer RUN_DIR` and
-   `quant-lab backtest report RUN_DIR`.
+   `quant-lab backtest report RUN_DIR`. `RUN_DIR` is `DIR/runs/backtest/ID`.
 
 ## Rules, and why
 
@@ -108,6 +108,7 @@ No question. The 20 days are your choice: put them in `define` and mark them in 
 they chose them.
 
 ```yaml
+id: spy-bands
 signal:
   model:
     name: rule
@@ -189,6 +190,10 @@ brief:
 > can be March or April: please save them as 2024-04-03 first.
 > **Person:** Done.
 > **You:** The file has no dividends. Are these prices already adjusted for them?
+
+```sh
+quant-lab data freeze --out DIR --file FILE --instruments NAME --columns close=Dernier
+```
 
 ```yaml
 signal:
