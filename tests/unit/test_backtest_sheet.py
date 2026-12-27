@@ -1217,7 +1217,7 @@ def test_a_brief_names_fields_of_the_sheet(path):
         {"asked_for": ["profit"]},
         {"asked_for": []},
         {"reason": " "},
-        {"decided": {"seed": "claude"}},
+        {"decided": {"seed": "assistant"}},
         {"x": 1},
     ],
 )
