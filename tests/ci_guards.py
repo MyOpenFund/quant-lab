@@ -1,13 +1,14 @@
-"""CI guards that keep the ``docs`` and ``slow`` markers honest. Both are off unless CI turns them on.
+"""CI guards that keep the ``docs`` and ``slow`` markers honest. Off unless CI turns them on.
 
-- ``CI_CHECK_DOCS_MARKER=1``: a test that reads documentation (a file under ``docs/``, or Markdown outside
-  ``src/`` and ``tests/``) during its call or a function-scoped fixture, without the ``docs`` marker, fails.
-  CI runs only the ``docs`` tests on a docs-only change, so an unmarked reader would be skipped there.
-  Reads in a subprocess or in a session-, package-, module- or class-scoped fixture are not seen: those
-  tests are marked by hand.
-- ``CI_SLOW_REPORT=1``: at the end of the run, one GitHub warning per test without the ``slow`` marker that
-  took longer than ``CI_SLOW_THRESHOLD_S`` (default 2.0) × ``CI_SLOW_WARN_FACTOR`` (default 2.5) seconds,
-  setup and teardown included. A warning only: a slow unmarked test costs time on drafts, not correctness.
+- ``CI_CHECK_DOCS_MARKER=1``: a test that reads documentation (a file under ``docs/``, or
+  Markdown outside ``src/`` and ``tests/``) during its call or a function-scoped fixture, without
+  the ``docs`` marker, fails. CI runs only the ``docs`` tests on a docs-only change, so an
+  unmarked reader would be skipped there. Reads in a subprocess or in a session-, package-,
+  module- or class-scoped fixture are not seen: those tests are marked by hand.
+- ``CI_SLOW_REPORT=1``: at the end of the run, one GitHub warning per test without the ``slow``
+  marker that took longer than ``CI_SLOW_THRESHOLD_S`` (default 2.0) × ``CI_SLOW_WARN_FACTOR``
+  (default 2.5) seconds, setup and teardown included. A warning only: a slow unmarked test costs
+  time on drafts, not correctness.
 
 Works under pytest-xdist: the docs guard runs in each worker, the report on the controller.
 """

@@ -1,7 +1,7 @@
 """The CI guards plugin (tests/ci_guards.py): the docs-marker guard and the slow-test report.
 
-Each test runs pytest in a subprocess: the docs guard installs an audit hook, which cannot be removed
-from a process once added.
+Each test runs pytest in a subprocess: the docs guard installs an audit hook, which cannot be
+removed from a process once added.
 """
 
 import importlib.util
@@ -188,5 +188,13 @@ def test_same_docs_rule_as_the_plan_job():
         sys.path.remove(str(_TESTS))
     plan = importlib.util.module_from_spec(importlib.util.spec_from_file_location("p", _PLAN))
     plan.__spec__.loader.exec_module(plan)
-    paths = ["README.md", "docs/a.png", "src/x/README.md", "tests/f/a.md", "a/b/c.md", "setup.py", "x.mdx"]
+    paths = [
+        "README.md",
+        "docs/a.png",
+        "src/x/README.md",
+        "tests/f/a.md",
+        "a/b/c.md",
+        "setup.py",
+        "x.mdx",
+    ]
     assert [guards.is_docs_path(p) for p in paths] == [plan.is_docs_path(p) for p in paths]

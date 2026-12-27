@@ -19,7 +19,11 @@ def _load():
 ci_verdict = _load()
 verdict = ci_verdict.verdict
 
-REQ = {"docs": ["lint", "test"], "fast": ["lint", "test", "build"], "full": ["lint", "test", "build"]}
+REQ = {
+    "docs": ["lint", "test"],
+    "fast": ["lint", "test", "build"],
+    "full": ["lint", "test", "build"],
+}
 OK = {"plan": "success", "lint": "success", "test": "success", "build": "success"}
 
 

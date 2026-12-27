@@ -1,10 +1,10 @@
 """Judge a CI run for the fast-ok and ci-ok jobs.
 
-Both jobs need every other job and run always (a skipped required check counts as passed on GitHub,
-so they must never be skipped). A run fails when any job failed or was cancelled, when a job its mode
-requires did not succeed, or when the mode is unknown (the plan job failed). ci-ok (--gate) is also
-red in fast mode: a draft has not run the full suite, and a green ci-ok would open the merge button.
-Standard library only.
+Both jobs need every other job and run always: a skipped required check counts as passed on
+GitHub, so they must never be skipped. A run fails when any job failed or was cancelled, when a
+job its mode requires did not succeed, or when the mode is unknown (the plan job failed). ci-ok
+(--gate) is also red in fast mode: a draft has not run the full suite, and a green ci-ok would
+open the merge button. Standard library only.
 """
 
 import argparse

@@ -5,8 +5,8 @@
 - full: everything else (a ready pull request, a push to the default branch, a release, a schedule,
   any event this script does not know): every test on every supported Python.
 
-A workflow called from release.yml sees the caller's event (a tag push or a dispatch), so the caller
-passes the mode as an input (INPUT_MODE); when set, it wins. Standard library only.
+A workflow called from release.yml sees the caller's event (a tag push or a dispatch), so the
+caller passes the mode as an input (INPUT_MODE); when set, it wins. Standard library only.
 """
 
 import argparse
@@ -20,8 +20,8 @@ FAST_PYTHONS = ["3.13"]
 
 
 def is_docs_path(path: str) -> bool:
-    """Documentation: anything under docs/, and Markdown outside src/ (shipped in the package) and tests/
-    (test fixtures). Both count as code."""
+    """Documentation: anything under docs/, and Markdown outside src/ (shipped in the package)
+    and tests/ (test fixtures). Both count as code."""
     if path.startswith("docs/"):
         return True
     if path.startswith(("src/", "tests/")):
@@ -42,10 +42,13 @@ def resolve_mode(event: str, draft: bool | None, changed: list[str] | None, inpu
 
 
 def changed_files() -> list[str]:
-    """The pull request's whole diff against its base: the checkout is GitHub's merge commit, whose first
-    parent is the base branch (needs fetch-depth: 2)."""
+    """The pull request's whole diff against its base: the checkout is GitHub's merge commit,
+    whose first parent is the base branch (needs fetch-depth: 2)."""
     out = subprocess.run(
-        ["git", "diff", "--name-only", "HEAD^1", "HEAD"], check=True, capture_output=True, text=True
+        ["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout
     return [line for line in out.splitlines() if line]
 
@@ -76,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         f.write(f"mode={mode}\n")
         f.write(f"pythons={json.dumps(pythons)}\n")
     print(
-        f"mode {mode} on {', '.join(pythons)} (event {event}, draft {draft}, {len(changed or [])} files changed)"
+        f"mode {mode} on {', '.join(pythons)} (event {event}, draft {draft}, "
+        f"{len(changed or [])} files changed)"
     )
     return 0
 
