@@ -50,6 +50,9 @@ Subcommands (``quant-lab <command> --help`` for the options):
   later (``read_result``: the plain line prefixed with the conclusion at the run and today, then "Šidák p on today's
   count X (on the count then Y; at the run: recorded Z by <route>)", the conclusion at the run and on today's count,
   the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+- ``data freeze --out DIR (--file FILE [--columns NAME=COLUMN ...] [--instruments A,B] | --instruments A,B
+  [--mode auto|store|live]) [--start DAY] [--end DAY]``: finds prices, writes them once into ``DIR`` in the format
+  a sheet reads (``quant_lab.connect``) and prints the coverage as JSON; exit 3 when an instrument is missing;
 - ``guide``: prints the guide for language-model clients (package data ``quant_lab/guides/for_llm_clients.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
@@ -68,6 +71,7 @@ import math
 import os
 import re
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
@@ -100,6 +104,7 @@ from quant_lab.backtest.jobs import (
     scrub_paths,
     write_status,
 )
+from quant_lab.connect import freeze_file, freeze_market, live_estimate
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -794,6 +799,77 @@ GUIDE = ("guides", "for_llm_clients.md")
 """The guide for language-model clients, package data under ``quant_lab``."""
 
 
+def _day_arg(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a day: write 2024-01-31") from None
+
+
+def _names_arg(text: str) -> list[str]:
+    return [t.strip() for t in text.split(",") if t.strip()]
+
+
+def _column_arg(text: str) -> tuple[str, str]:
+    name, eq, column = text.partition("=")
+    if not (name and eq and column):
+        raise argparse.ArgumentTypeError(f"{text!r}: write name=column, for example close=Dernier")
+    return name, column
+
+
+def _data_freeze(args: argparse.Namespace) -> int:
+    """Freeze prices and print the coverage; exit 3 when an instrument is missing."""
+    if args.file is not None:
+        if args.mode is not None:
+            raise QuantLabError("usage", "--mode is for --instruments read without --file")
+        frozen = freeze_file(
+            args.file,
+            args.out,
+            start=args.start,
+            end=args.end,
+            columns=dict(args.columns or ()),
+            instruments=args.instruments,
+            currency=args.currency or "USD",
+            calendar=args.calendar or "XNYS",
+        )
+    else:
+        if args.instruments is None:
+            raise QuantLabError("usage", "give --file or --instruments")
+        if args.columns or args.currency or args.calendar:
+            raise QuantLabError("usage", "--columns, --currency and --calendar are for --file")
+        if args.start is None or args.end is None:
+            raise QuantLabError("usage", "--instruments needs --start and --end")
+        mode = args.mode or "auto"
+        n = len(args.instruments)
+        wait = live_estimate(n)
+        if mode == "live" and n > wait.fits_now:
+            beyond = f"; {wait.beyond_month} go beyond this month's allowance" if wait.beyond_month else ""
+            _warn(
+                "slow_live_read",
+                f"{wait.fits_now} of {n} instruments fit in the first hour on a free key, all of them in about "
+                f"{wait.minutes} minutes{beyond}",
+            )
+        frozen = freeze_market(
+            args.instruments,
+            args.start,
+            args.end,
+            args.out,
+            mode=mode,
+            progress=lambda done, total: print(f"{PROG}: {done}/{total} read", file=sys.stderr),
+        )
+    _print_json(
+        {
+            "sha256": frozen.sha256,
+            "sources": frozen.sources,
+            "instruments": frozen.instruments,
+            "entities": frozen.entities,
+            "coverage": [dataclasses.asdict(c) for c in frozen.coverage],
+            "notes": frozen.notes,
+        }
+    )
+    return EXIT_OK if all(c.found for c in frozen.coverage) and frozen.coverage else EXIT_DEGRADED
+
+
 def guide_text() -> str:
     """The guide for language-model clients that drive the commands for a user (``quant-lab guide``)."""
     from importlib.resources import files
@@ -1102,6 +1178,37 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--frac", type=float, default=0.8)
     sp.add_argument("--seed", type=int, default=0)
     sp.set_defaults(fn=_compare)
+
+    data = sub.add_parser("data", help="price data for a backtest").add_subparsers(
+        dest="action", required=True, parser_class=_Parser
+    )
+    sp = data.add_parser(
+        "freeze",
+        help="find prices, write them once into a folder a sheet can read, and print the coverage; exit 3 when an "
+        "instrument is missing",
+    )
+    sp.add_argument(
+        "--out", type=Path, required=True, help="the folder to write (prices.parquet, freeze.json)"
+    )
+    sp.add_argument("--file", type=Path, default=None, help="your own prices, .csv or .parquet")
+    sp.add_argument(
+        "--instruments",
+        type=_names_arg,
+        default=None,
+        help="comma-separated names (SPY,QQQ); with --file, the ones to keep, or the name of the file's only one",
+    )
+    sp.add_argument(
+        "--mode", choices=("auto", "store", "live"), default=None, help="where to read (default: auto)"
+    )
+    sp.add_argument("--start", type=_day_arg, default=None, help="first day; with --file, default: all")
+    sp.add_argument("--end", type=_day_arg, default=None, help="last day; with --file, default: all")
+    sp.add_argument(
+        "--columns", type=_column_arg, nargs="+", default=None, metavar="NAME=COLUMN",
+        help="with --file, the file's own column names (close=Dernier date=Date)",
+    )  # fmt: skip
+    sp.add_argument("--currency", default=None, help="with --file without a currency column (default: USD)")
+    sp.add_argument("--calendar", default=None, help="with --file, the trading calendar (default: XNYS)")
+    sp.set_defaults(fn=_json_errors(_data_freeze, unexpected="freeze_failed"))
 
     sp = sub.add_parser("guide", help="the guide for language-model clients (how to ask, show and offer)")
     sp.set_defaults(fn=_guide)
