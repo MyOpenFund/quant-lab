@@ -68,7 +68,7 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
   them: it also says whether the step counts as a new try.
 - The engine's actions are: for `cannot_conclude`, first accepting that these data cannot conclude; then, on noise, a longer
   period with the years it takes, only when there are more prices and they could settle it; when the shuffle test
-  failed, looking at the exposure and the benchmark comparison. No step proposes another version. For
+  failed, looking at the exposure and, when a benchmark is declared, the benchmark comparison. No step proposes another version. For
   `no_useful_gain`: stop, or a different idea. For `significant`: confirm once on a period kept aside.
   Changing the period is a new variant too: those actions say it counts as a new try.
 - Do not invent other changes (another look-back, another universe, other costs) to try because a result

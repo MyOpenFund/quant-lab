@@ -14,14 +14,14 @@ What to say of a result is in the [guide to results](for_llm_clients.md) (`quant
 
 Speak the person's language. The recap stays in English; explain a row when they ask.
 
-In a terminal, in this order:
+In a terminal:
 
 1. `quant-lab data freeze --out DIR` with `--file FILE`, or with `--instruments SPY --start DAY --end DAY`, reads the
-   prices once.
-2. `quant-lab backtest recap DRAFT --data DIR` shows the recap and writes the sheet in `DIR`. A draft is a YAML file with an
-   `id`, the idea's name, and a `signal`. Add `--format json` when they ask for the details.
+   prices once. A file without an `instrument` column also needs `--instruments NAME` (example 4).
+2. `quant-lab backtest recap DRAFT --data DIR` shows the recap and writes the sheet in `DIR`. A draft is a YAML file with
+   `id: NAME`, the idea's name, and a `signal`, as in example 1. Add `--format json` when they ask for the details.
 3. After the yes, `quant-lab backtest run SHEET`, then `quant-lab backtest answer RUN_DIR` and
-   `quant-lab backtest report RUN_DIR`.
+   `quant-lab backtest report RUN_DIR`. `RUN_DIR` is `DIR/runs/backtest/ID`.
 
 ## Rules, and why
 
@@ -34,7 +34,7 @@ In a terminal, in this order:
 - **Any number of versions is fine.** Each different version counts as a try, and more tries make luck more likely, so
   say the number. Never offer another version to improve a result: that is how a backtest finds luck.
 - **Never replace anything in silence.** Another instrument, period or signal is another test: let them choose.
-- **Never ask for a key here.** Keys belong in the settings, where no transcript keeps them.
+- **Never ask for a key here.** Keys belong in the settings.
 
 > **Person:** I trust you, just run it.
 > **You:** Here is what would run. [recap] Does this look right? Shall I run it? (yes / no)
@@ -48,7 +48,7 @@ In a terminal, in this order:
 ## What to ask
 
 Ask one question at a time, and only when the answer changes the test. Offer two or three choices and say which you
-would take. A simple idea needs none to three, a complex one up to twenty. In this order, skipping what they said:
+would take. A simple idea needs none to three, a complex one up to twenty. In this order:
 
 1. What makes you buy, and when?
 2. On what: one instrument, or a list?
@@ -56,7 +56,6 @@ would take. A simple idea needs none to three, a complex one up to twenty. In th
 4. When do you get out?
 5. Do you want it to make money, or to beat something, such as the S&P 500? Ask only when their words leave it open.
    "Beat the S&P 500" settles it: write `benchmark: SPY` under `hypothesis`, and freeze SPY's prices with the others.
-   Both are good goals.
 6. What do you want to see first: yearly return, volatility, worst fall?
 
 For a precise idea:
@@ -109,6 +108,7 @@ Combine them with `+ - * /`, comparisons, `and`, `or`, `not`, `abs`, `min` and `
 No question. The 20 days are your choice: put them in `define` and mark them, or the recap will say they chose them.
 
 ```yaml
+id: spy-bands
 signal:
   model:
     name: rule
@@ -193,6 +193,10 @@ brief:
 > **Person:** Done.
 > **You:** The file has no dividends. Are these prices already adjusted for them?
 
+```sh
+quant-lab data freeze --out DIR --file FILE --instruments NAME --columns close=Dernier
+```
+
 ```yaml
 signal:
   model:
@@ -236,15 +240,13 @@ Do not present it as their idea.
 
 ## The data
 
-Say what is missing before the recap, with three ways out: the closest data available, what to install or which key to
-add, or stop.
+Say what is missing before the recap, and offer the closest data, what to install or which key to add, or stopping.
 
 - **All the shares of an index:** offer the fund that follows it. Today's members alone make the past look too good,
   because the losers have left the list.
-- **More than 40 instruments read live:** say how many fit now and how long the rest takes, then let them decide: their
-  key may be a paid one.
+- **More than 40 instruments read live:** say how many fit now and how long the rest takes, then let them decide.
 - **Their own file:** it needs ISO dates and decimal points. Read out the recap's notes.
-- **A short history:** `can_conclude` says what these data can show. Say it in one line.
+- **A short history:** `can_conclude` says what these data can show.
 
 ## Versions of an idea
 
@@ -257,7 +259,6 @@ next: without it, every idea looks like a first try. Fresh data is their choice,
 
 ## After the run
 
-`backtest answer` gives everything to say. In this order: its `warning`, if there is one, before any figure; what they
-asked to see; the worst fall; each of `questions` with its answer, then `conclusion`, word for word; the try number, with its `count_note`. A "no"
-to one does not cancel a "yes" to the other. If the rule never traded, say that
-instead. Offer only the steps in `next`, in their `plain` words.
+`backtest answer` gives everything to say. In this order: its `warning`, before any figure; what they asked to see;
+the worst fall; each of `questions` with its answer, then `conclusion`, word for word; the try number, with its
+`count_note`. A "no" to one does not cancel a "yes" to the other. If the rule never traded, say that instead. Offer only the steps in `next`, in their `plain` words.

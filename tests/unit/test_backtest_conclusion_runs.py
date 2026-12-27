@@ -223,7 +223,8 @@ def test_buy_and_hold_null_fails(hold_null_fails):
     d = hold_null_fails.decision
     assert d["analytic_p_corrected"] < 0.05 and d["null_p"] >= 0.05
     assert (c["status"], c["case"]) == ("cannot_conclude", "shuffle")
-    assert "comparisons" in {x["field"] for x in c["next"]}
+    assert c["numbers"]["market_unmeasured"]  # no benchmark is declared: no comparison to look at
+    assert "comparisons" not in {x["field"] for x in c["next"]}
     assert c["numbers"]["years_needed"] is None and "years of data" not in c["text"]
 
 

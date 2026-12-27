@@ -1258,7 +1258,8 @@ def conclude(
     block["next"] = _next(
         status, case, reasons, leg is not None and leg.quantity == "signal_link", shuffle, numbers
     )
-    if leg is not None and leg.quantity == "alpha":  # alpha already removes the market exposure
+    # alpha already removes the market exposure; without a benchmark there is no comparison to look at
+    if numbers["market_unmeasured"] or (leg is not None and leg.quantity == "alpha"):
         block["next"] = [a for a in block["next"] if a["field"] != "comparisons"]
     return json_safe(block)
 

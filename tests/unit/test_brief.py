@@ -593,6 +593,39 @@ def test_a_decision_before_the_close(one):
     assert r.warning is None and not any("not known yet" in n for n in r.notes)
 
 
+@pytest.mark.parametrize(
+    ("set_", "by", "delay"),
+    [
+        ({"lag_sessions": 2}, "you", "every order waits 2 sessions, counted in the row above"),
+        ({"lag_sessions": 1}, "you", "every order waits 1 session, counted in the row above"),
+        ({"cutoff_local": "10:00"}, "you", "a decision from 10:00 on is done a session later"),
+    ],
+)
+def test_a_delay_is_said_once_and_is_whose_it_is(set_, by, delay, one):
+    draft = IDEAS["trend"] | {
+        "schedule": {"weekly": "wed", "time": "09:45"},
+        "execution": {"availability": set_},
+    }
+    r = recap(complete(draft, one, idea_id="i"), one, ledger=False)
+    trades = next(x for x in r.rows if x.what == "Trades")
+    assert trades.by == "you"
+    assert (row(r, "Delay").choice, row(r, "Delay").by) == (delay, by)
+    assert "waits" not in trades.choice and "more session" not in trades.choice
+    if lag := set_.get("lag_sessions"):
+        done = "the close 2 sessions later" if lag == 2 else "the next session's close"
+        assert trades.choice.endswith(f"done at {done}")
+    else:
+        assert trades.choice.endswith(f"; {delay}")
+
+
+def test_a_delay_marked_default_stays_default(one):
+    draft = IDEAS["trend"] | {"schedule": {"weekly": "wed", "time": "09:45"},
+                              "execution": {"availability": {"lag_sessions": 2}},
+                              "brief": {"decided": {"execution.availability.lag_sessions": "default"}}}  # fmt: skip
+    r = recap(complete(draft, one, idea_id="i"), one, ledger=False)
+    assert row(r, "Delay").by == "default" and row(r, "Trades").by == "you (delay: default)"
+
+
 def test_a_rule_that_reads_only_older_prices_is_not_blind(tmp_path):
     frozen = freeze(tmp_path, late=1200)
     s = complete(rule(long_when="previous(close, 1) > previous(close, 3)"), frozen, idea_id="i")
@@ -706,7 +739,7 @@ def test_tries_are_counted_as_the_engine_counts_them(tmp_path):
     _run(second, frozen, ledger)
     assert tries(first) == tries(second) == (2, False)
     r = recap(first, frozen, ledger=ledger)
-    assert row(r, "Try").choice == "already run: it adds none to the 2 tries of this idea"
+    assert row(r, "Try").choice == "already started: it adds none to the 2 tries of this idea"
     assert "2 tries counted" in r.can_conclude
     # the words around it are not another try, the data are
     assert tries(version(20, brief={"reason": "Because."}, evaluation={"useful_gain": 0.03})) == (2, False)

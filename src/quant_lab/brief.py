@@ -1025,6 +1025,10 @@ def _beside(sheet: StrategySheet) -> str:
     )
 
 
+def _cutoff_words(sheet: StrategySheet) -> str:
+    return f"a decision from {sheet.execution.availability.cutoff_local} on is done a session later"
+
+
 def _frequency(sheet: StrategySheet) -> tuple[str, str]:
     sc = sheet.schedule
     if sc.daily:
@@ -1075,14 +1079,14 @@ def sheet_details(
           also=("schedule.time", "execution.availability"))  # fmt: skip
     delay, a = "execution.availability", sheet.execution.availability
     if a != type(a)():
-        said = (
-            []
-            if a.cutoff_local == "close"
-            else [f"a decision from {a.cutoff_local} on is done a session later"]
-        )
-        if a.lag_sessions:
-            said.append(f"every order waits {_plural(a.lag_sessions, 'more session')}")
-        r.add("Delay", "; ".join(said), delay)
+        said, paths = [], []
+        if a.cutoff_local != "close":
+            said.append(_cutoff_words(sheet))
+            paths.append(f"{delay}.cutoff_local")
+        if a.lag_sessions:  # the day an order is done, in the row above, has it already
+            said.append(f"every order waits {_plural(a.lag_sessions, 'session')}, counted in the row above")
+            paths.append(f"{delay}.lag_sessions")
+        r.add("Delay", "; ".join(said), *paths)
     several = len(sheet.instruments) > 1
     for name, c in sheet.instruments.items():
         cost = (
@@ -1197,7 +1201,8 @@ def _short_rows(sheet: StrategySheet, r: _Rows) -> Iterator[RecapRow]:
     yield full["Instruments"]
     yield RecapRow("Period", f"{full['From'].choice} to {full['To'].choice}", by(start="From", end="To"))
     often, when = full["Decides"].choice, full["Trades"].choice
-    delay = f"; {full['Delay'].choice}" if "Delay" in full else ""
+    # the sessions an order waits are in ``when`` already
+    delay = f"; {_cutoff_words(sheet)}" if sheet.execution.availability.cutoff_local != "close" else ""
     yield RecapRow("Trades", f"{often}, {when}{delay}", by(frequency="Decides", time="Trades", delay="Delay"))
     costs = [x for x in r.rows if x.what.startswith("Costs")]
     said = [x.choice if len(costs) == 1 else f"{x.what[7:-1]}: {x.choice}" for x in costs]
@@ -1492,7 +1497,7 @@ def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None
     if new:
         return number, True, f"{_ordinal(number)} {of}{beside}", notes
     tries = "1 try" if number == 1 else f"{number} tries"
-    return number, False, f"already run: it adds none to the {tries} {of}{beside}", notes
+    return number, False, f"already started: it adds none to the {tries} {of}{beside}", notes
 
 
 def _ordinal(n: int) -> str:
@@ -1735,7 +1740,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     with (d / "journal.jsonl").open(encoding="utf-8") as fh:
         never = not any(json.loads(line).get("trades") for line in fh if line.strip())
     return {
-        "warning": _answer_warning(result),
+        "warning": _answer_warning(result, block),
         "asked": [_figure(m, result.metrics.get(m)) for m in asked],
         "worst_fall": _figure("max_drawdown", result.metrics.get("max_drawdown")),
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
@@ -1750,25 +1755,32 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     }
 
 
-def _answer_warning(result) -> str | None:
-    said = []
+def _answer_warning(result, block: Mapping[str, Any]) -> str | None:
+    """``block``: the run's conclusion; when it cannot answer, its reasons are said too."""
+    said: dict[str, str] = {}
     if (result.lookahead_test or {}).get("status") == "failed":
-        said.append(
+        said["lookahead_failed"] = (
             "the look-ahead test failed (the model read data from after its decisions), so these figures are not a gain"
         )
     decision = result.decision or {}
     broke = decision.get("bankrupt")
     if broke:
-        said.append(f"the book went bankrupt on {broke['session']}")
+        said["bankrupt"] = f"the book went bankrupt on {broke['session']}"
     if (result.search or {}).get("counts") is None:
-        said.append(REASONS["not_recorded"][0])
+        said["not_recorded"] = REASONS["not_recorded"][0]
     known = {"lookahead_failed", "bankrupt", "not_recorded"}
     for code in decision.get("degraded_reasons") or decision.get("not_enough_data") or []:
         if code not in known:
-            said.append(REASONS[code][0] if code in REASONS else str(code).replace("_", " "))
+            said[code] = REASONS[code][0] if code in REASONS else str(code).replace("_", " ")
     if not decision:
-        said.append(REASONS["evaluation_not_run"][0])
-    text = "; ".join(dict.fromkeys(said))
+        said["evaluation_not_run"] = REASONS["evaluation_not_run"][0]
+    if block.get("status") == "cannot_answer":
+        for r in block.get("reasons") or []:
+            if (
+                r["code"] != "nulls_not_run"
+            ):  # it only waits for its shuffle test: the conclusion and the next step say so
+                said.setdefault(r["code"], r["text"])
+    text = "; ".join(dict.fromkeys(said.values()))
     return f"{text[0].upper()}{text[1:]}." if text else None
 
 
@@ -1786,7 +1798,7 @@ def answer_markdown(answer: Mapping[str, Any]) -> str:
     for x in [{"question": CONCLUDE_QUESTION, "text": answer["conclusion"]}]:
         lines += [f"**{x['question']}**", x["text"]] if x["text"] else []
     if (n := answer["try_number"]) is not None and n > 1:
-        lines.append(f"{n} tries of this idea so far.")
+        lines.append(f"{n} tries of this idea counted at this run.")
     lines += [answer["count_note"]] if answer["count_note"] else []
     if answer["next"]:
         steps = [f"- {a['plain'][0].upper()}{a['plain'][1:]}." for a in answer["next"]]
