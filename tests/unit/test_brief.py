@@ -667,6 +667,50 @@ def test_tries_are_counted_as_the_engine_counts_them(tmp_path):
     # another name starts at 1 and is told on
     renamed = recap(version(20, idea="other"), frozen, ledger=ledger)
     assert renamed.try_number == 1 and any("another name (idea)" in n for n in renamed.notes)
+    assert row(renamed, "Try").choice.startswith("1st of this idea; ")
+    assert row(renamed, "Try").choice.endswith(" tests in all recorded here")
+
+
+def test_a_count_that_may_be_too_low_says_so(tmp_path, monkeypatch):
+    """Seen in a review: another name or another ledger, and the page said "1st of this idea" with no reserve."""
+    frozen, home = freeze(tmp_path), tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("QUANT_LAB_LEDGER", raising=False)
+
+    def version(days, idea):
+        return complete(
+            rule(long_when=f"close > average(close, {days})") | {"period": SHORT}, frozen, idea_id=idea
+        )
+
+    usual = home / ".quant-lab" / "ledger"
+    empty = recap(version(20, "a"), frozen)
+    assert row(empty, "Try").choice == "1st of this idea" and any(
+        "ledger of tries is empty" in n for n in empty.notes
+    )
+    assert not any("another ledger" in n for n in empty.notes)
+    for days in (20, 21):
+        _run(version(days, "a"), frozen, usual)
+    b = recap(version(22, "b"), frozen)
+    assert row(b, "Try").choice == "1st of this idea; 3 tests in all recorded here"
+    assert not any("ledger" in n for n in b.notes)
+    other = recap(version(22, "a"), frozen, ledger=tmp_path / "other")
+    assert row(other, "Try").choice == "1st of this idea"
+    assert any("another ledger than the usual one" in n for n in other.notes)
+
+
+def test_the_answer_says_why_its_count_may_be_too_low():
+    from types import SimpleNamespace as N
+
+    from quant_lab.brief import _count_note
+
+    def note(whole, mine, runs=9, codes=(), family="a"):
+        counts = {"family": family, "family_variants": mine, "ledger_variants": whole, "ledger_runs": runs}
+        return _count_note(N(search={"counts": counts}, disclosures=[N(code=c) for c in codes]))
+
+    assert note(3, 3) is None and _count_note(N(search=None, disclosures=[])) is None
+    assert "11 tests in all were recorded" in note(11, 1) and note(11, 11, family=None) is None
+    assert "another ledger than the usual one" in note(3, 3, codes=("ledger_not_default",))
+    assert "the first test in this ledger" in note(1, 1, runs=1)
 
 
 def test_an_unknown_count_is_not_a_first_try(one, tmp_path):

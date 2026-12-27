@@ -56,6 +56,7 @@ from quant_lab.backtest.search import (
     SearchLedger,
     effective_family,
     family_variant_keys,
+    is_home_ledger,
     ledger_chain_broken,
     rename_hash,
     variant_key,
@@ -1404,6 +1405,29 @@ def _same_data(sheet: StrategySheet, frozen: Frozen) -> None:
         raise refuse("the sheet's instruments are not all in the frozen folder")
 
 
+OTHER_LEDGER = "The tries are counted in another ledger than the usual one: tries recorded elsewhere are not in the count."
+EMPTY_LEDGER = "The ledger of tries is empty: if tries were made elsewhere, or in a session whose files are gone, they are not counted."
+"""What makes a count of tries too low, said where the count is shown."""
+
+
+def _count_note(result) -> str | None:
+    """Why the count of tries a run stored may be too low, or None: more tests in its ledger than in its idea, another
+    ledger than the usual one (``ledger_not_default``), or a ledger that held nothing before it."""
+    counts = (result.search or {}).get("counts")
+    if not counts:
+        return None
+    said, whole = [], counts["ledger_variants"]
+    if counts.get("family") is not None and whole > counts["family_variants"]:
+        said.append(f"{whole} tests in all were recorded in this ledger at the run: a try of this idea under another name "
+                    "is not in its count.")  # fmt: skip
+    if any(d.code == "ledger_not_default" for d in result.disclosures):
+        said.append(OTHER_LEDGER)
+    elif counts["ledger_runs"] == 1:
+        said.append("It was the first test in this ledger: if tries were made elsewhere, or in a session whose files are "
+                    "gone, they are not counted.")  # fmt: skip
+    return " ".join(said) or None
+
+
 def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None, str, list[str]]:
     """``(number, new, words, notes)`` from the ledger, keyed as the run will be (``search.variant_key``)."""
     if ledger is False:
@@ -1430,15 +1454,21 @@ def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None
     seen = family_variant_keys(entries, family)
     number, new = len(seen | {key}), key not in seen
     of = "in the whole ledger" if family is None else "of this idea"
+    whole = len(family_variant_keys(entries, None) | {key})
+    beside = f"; {whole} tests in all recorded here" if family is not None and whole > number else ""
     same = rename_hash(sheet)
     others = sorted({e.family or e.sheet_id for e in entries if e.kind == "start" and e.rename_hash == same
                      and e.data_fingerprint == data and (e.family or e.sheet_id) != family})  # fmt: skip
     notes = [f"This same test was already run under another name ({others[0]}): its tries are not in this count."
              ] if others and family is not None else []  # fmt: skip
+    if not is_home_ledger(ledger or None):
+        notes.append(OTHER_LEDGER)
+    elif not any(e.kind == "start" for e in entries):
+        notes.append(EMPTY_LEDGER)
     if new:
-        return number, True, f"{_ordinal(number)} {of}", notes
+        return number, True, f"{_ordinal(number)} {of}{beside}", notes
     tries = "1 try" if number == 1 else f"{number} tries"
-    return number, False, f"already run: it adds none to the {tries} {of}", notes
+    return number, False, f"already run: it adds none to the {tries} {of}{beside}", notes
 
 
 def _ordinal(n: int) -> str:
@@ -1655,7 +1685,8 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     ``worst_fall``, ``questions`` (does it make money, does it beat what it is compared with: each
     ``{id, question, answer, text}``, in the order to say them), ``gain`` (the same in one line) and ``conclusion`` (the
     engine's sentences), ``try_number`` (the tries of the idea
-    counted at the run, None when it was not recorded), ``next`` (``conclusion.next``, ``plain`` being the
+    counted at the run, None when it was not recorded), ``count_note`` (why that count may be too low, to say with it;
+    else None), ``next`` (``conclusion.next``, ``plain`` being the
     sentence to read out), ``never_traded`` with its
     ``sentence``. ``[run_not_completed]`` for a run that is not finished; ``[journal_check_failed]`` when its
     journal fails the check, for no figure can then be given."""
@@ -1685,6 +1716,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
         "questions": gain_questions(block),
         "conclusion": result.plain.conclusion_text or block.get("text"),
         "try_number": counts.get("family_variants"),
+        "count_note": _count_note(result),
         "next": [_with_plain(a) for a in block.get("next") or []],
         "never_traded": never,
         "sentence": NEVER_TRADED if never else None,
@@ -1725,6 +1757,7 @@ def answer_markdown(answer: Mapping[str, Any]) -> str:
         lines += [f"**{x['question']}**", x["text"]] if x["text"] else []
     if (n := answer["try_number"]) is not None and n > 1:
         lines.append(f"{n} tries of this idea so far.")
+    lines += [answer["count_note"]] if answer["count_note"] else []
     if answer["next"]:
         steps = [f"- {a['plain'][0].upper()}{a['plain'][1:]}." for a in answer["next"]]
         lines.append("\n".join(["What could come next:", "", *steps]))

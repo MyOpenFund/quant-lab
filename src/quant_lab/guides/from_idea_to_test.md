@@ -29,7 +29,7 @@ In a terminal, in this order:
   would run. Silence, a question or a change is not a yes.
 - **Show the recap as it is.** It is written from what will run. If you reword it, they approve something else.
 - **Warn once, then follow the person.** Say in two sentences what is weak and what would be better. After "test it
-  anyway", stop asking, use the defaults and show the recap. No second warning: it is their idea and their time.
+  anyway", stop asking, use the defaults and show the recap. No second warning.
 - **No economic reason is fine.** The recap says "none given"; do not lecture.
 - **Any number of versions is fine.** Each different version counts as a try, and more tries make luck more likely, so
   say the number. Never offer another version to improve a result: that is how a backtest finds luck.
@@ -230,7 +230,7 @@ portfolio:
 
 > **Person:** Read central bank speeches, forecast inflation, and trade bonds on it.
 > **You:** I cannot test that here: the bricks read prices, not speeches. The closest test is to hold a bond fund while
-> its own price trend is up. It says something about trends, not speeches. Shall I prepare it, or stop here?
+> its own price trend is up. Shall I prepare it, or stop here?
 
 Do not present it as their idea.
 
@@ -243,14 +243,14 @@ add, or stop.
   because the losers have left the list.
 - **More than 40 instruments read live:** say how many fit now and how long the rest takes, then let them decide: their
   key may be a paid one.
-- **Their own file:** it needs ISO dates and decimal points. Read out the recap's notes: they
-  say what was dropped or assumed.
-- **A short history:** `can_conclude` says what these data can show. Say it in one plain line; they may still run it.
+- **Their own file:** it needs ISO dates and decimal points. Read out the recap's notes.
+- **A short history:** `can_conclude` says what these data can show. Say it in one line.
 
 ## Versions of an idea
 
 A change of window, exit or cost is a new version of the same idea. Keep the idea's name, period and data: a new name
-would hide the earlier tries. Fresh data is their choice, and counts as a try.
+would hide the earlier tries. The ledger that counts them (`~/.quant-lab/ledger`) must last from one session to the
+next: without it, every idea looks like a first try. Fresh data is their choice, and counts as a try.
 
 > **Person:** Now with 50 days.
 > **You:** That will be try 3 of this idea. [new recap] Does this look right? Shall I run it? (yes / no)
@@ -258,6 +258,6 @@ would hide the earlier tries. Fresh data is their choice, and counts as a try.
 ## After the run
 
 `backtest answer` gives everything to say. In this order: its `warning`, if there is one, before any figure; what they
-asked to see; the worst fall; each of `questions` with its answer, then `conclusion`, word for word; the try number. A "no"
+asked to see; the worst fall; each of `questions` with its answer, then `conclusion`, word for word; the try number, with its `count_note`. A "no"
 to one does not cancel a "yes" to the other. If the rule never traded, say that
 instead. Offer only the steps in `next`, in their `plain` words.

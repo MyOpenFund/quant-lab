@@ -19,6 +19,9 @@
   them (the tests still check the inference against statsmodels). quant-lab now installs beside any version of either. New
   results and reports no longer list their versions in `environment.packages`; results already written keep them. No figure
   changes.
+- **A count of tries that may be too low says so.** The recap gives the whole ledger's count beside the idea's ("1st of this
+  idea; 11 tests in all recorded here") and says when the ledger is empty or not the usual one; the short answer has it in
+  `count_note`.
 - The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
 
 ## 0.1.0 (2026-12-27)

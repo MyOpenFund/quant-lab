@@ -328,7 +328,9 @@ last column means that nobody is on record for the choice.
 
 The try number is the one the run will count: the variant hash, the data and the model's code, in the family's ledger. A
 first run is 1, a new version adds one, a version already run adds none. Without a readable ledger, or with one whose chain is
-broken, it is unknown, never 1.
+broken, it is unknown, never 1. The count is per idea, so the page says what may make it too low: "1st of this idea; 11 tests in
+all recorded here" when the ledger holds more, a note when the ledger is not `~/.quant-lab/ledger` or holds nothing. The
+short answer says the same of the run (`count_note`).
 
 The row of positions states the most a run can hold, on each side, in money and in instruments. The figures are read off the
 run's own portfolio constructor (`positions`), caps and names that run out included.

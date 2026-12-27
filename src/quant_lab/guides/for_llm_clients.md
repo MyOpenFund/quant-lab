@@ -58,6 +58,9 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
 - A claim of a gain says the book's beta to the benchmark and whether its alpha also passes. When the alpha does
   not, say that the gain may be the market's, earned through the book's exposure.
 
+- With the number of tries, say why it may be too low when the short answer says so (`count_note`): other tests in the
+  same ledger, another ledger than the usual one, or a ledger that was empty.
+
 ## What to offer next
 
 - Offer only the actions in `conclusion.next` (each `{action, field, new_try, why, plain}`), as `plain` says
