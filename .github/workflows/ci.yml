@@ -11,27 +11,35 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -c constraints.txt -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest tests -q -m "slow or not slow"
-  build:
-    needs: test
+  package:
+    # What PyPI users get: the distributions' contents, then the README's quick start from a fresh install of the
+    # wheel, with the newest versions its dependency ranges allow (no constraints.txt), outside the checkout.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - run: pip install -c constraints.txt build twine
-      - run: python -m build
-      - run: twine check dist/*
-      - name: The wheel ships the guide for language-model clients
-        run: >-
-          python -c "import glob, zipfile;
-          names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist();
-          assert 'quant_lab/guides/for_llm_clients.md' in names, 'the guide is not in the wheel'"
+          python-version: ${{ matrix.python-version }}
+      - run: pip install build==1.6.1 twine==7.0.0
+      - run: bash scripts/check-no-direct-references.sh pyproject.toml
+      - run: python -m build . --outdir dist
+      - run: twine check --strict dist/*
+      - run: bash scripts/check-no-direct-references.sh --wheel "$(ls dist/*.whl)"
+      - run: python scripts/check_distributions.py dist
+      - name: The README quick start from a fresh install
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install "$(ls "$PWD"/dist/*.whl)"
+          python scripts/readme_quick_start.py --python "$RUNNER_TEMP/smoke/bin/python"

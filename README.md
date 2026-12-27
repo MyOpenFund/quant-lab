@@ -12,8 +12,11 @@ It turns text into maps of meaning, where each passage is a point and similar pa
 uses the shape of these maps to measure how new a piece of text is. It then checks whether that novelty
 lines up with what markets did afterwards.
 
-It is easy to find patterns in financial data by chance. So every test run with quant-lab follows five
-rules:
+It also replays an investment strategy on past data, written down in one file, whether it reads text or only
+prices. Each replay answers two questions in plain sentences: **does it gain?** and **can we conclude**, or could
+luck alone explain it?
+
+It is easy to find patterns in financial data by chance. So every test of a text follows five rules:
 
 1. **Write the hypothesis down before looking.** The question, the data and the decision rule are
    committed to a dated record (git) before any result exists, so they cannot be adjusted to fit the data.
@@ -43,22 +46,24 @@ investment advice.
 
 ## Status
 
-Version `0.1.0`, the generic core, not yet on PyPI. What works today, tested on synthetic data
-with the network disabled (about 1,100 tests on Python `3.11` to `3.13`):
+An early version (`0.x`), tested on made-up data with the network disabled, on Python `3.11` to `3.13`.
+[What is stable, and what is not](https://github.com/MyOpenFund/quant-lab/blob/main/docs/STABILITY.md). What works today:
 
-- point-in-time data: documents and series with two clocks (when a value was released, when it was
+- **point-in-time data**: documents and series with two clocks (when a value was released, when it was
   known), a view that only shows what was known at a given instant, and tests that inject future rows to
   prove it;
-- measures of novelty, from plain word counts to graph and sub-graph measures, each with its algebra and
+- **strategy backtests** from one sheet: raw closes with dividends, splits, corrections and delistings booked in one
+  cash ledger, costs, a look-ahead test, a journal that can be checked again from the data, shuffle tests, a ledger
+  that counts every variant tried, and a report. Every backtest is exploratory: an indication, not a test;
+- **measures of novelty** of a text, from plain word counts to graph and sub-graph measures, each with its algebra and
   its stability written down;
-- inference: random-text nulls, permutations that respect control variables, shifted-date placebos, a
+- **inference**: random-text nulls, permutations that respect control variables, shifted-date placebos, a
   declared decision rule and calibration tests;
-- studies, a rehearsal on random text, a pre-registration gate based on git, and generated reports.
+- **studies** of dated text: a rehearsal on random text, a pre-registration gate based on git, and generated
+  reports.
 
-Not yet there:
-
-- backtests and strategy tools (in progress, see below), pluggable models, and adapters to real data stores;
-- hooks for agents that read text and act on it without seeing the future.
+Not yet there: the pre-registration of a strategy backtest, several currencies in one sheet, and ready-made
+connections to data stores. You bring the data, as files or through a source you register.
 
 Strategies built with quant-lab, and anything that uses real data, live in a separate repository.
 
@@ -80,52 +85,68 @@ pytest -q -m "slow or not slow"              # the whole suite, about 12 minutes
 
 Once released: `pip install myopenfund-quant-lab` (and `myopenfund-quant-lab[embed]`).
 
-Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) under a fixed,
-hashed rule.
+Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) `0.2.0`, an exact
+version, because the identity of every graph rule covers it.
 
-## Try it on synthetic data
+## Quick start
 
-Each example generates its own made-up data with a planted effect, then runs the whole honest path.
-Copy one into a git repository of your own that has a remote (the gate checks that the registration was
-pushed; `--allow-unpushed` labels a run `confirmatory-local` instead):
+The package holds four examples on made-up data, each with a planted effect. Copy them out first (from a source
+checkout: `cp -r examples quant-lab-examples`):
 
 ```bash
-cp examples/event_synthetic/* my-study/ && cd my-study
+python -c "import quant_lab, shutil; shutil.copytree(quant_lab.__path__[0] + '/examples', 'quant-lab-examples')"
+```
+
+**A strategy backtest** (about two minutes): weekly momentum on 30 synthetic stocks over 2010-2019.
+
+```bash
+cd quant-lab-examples/price_momentum
+python generate.py                                         # data/ (seed 7)
+quant-lab backtest validate strategy.yaml                  # what is wrong, and what the data can conclude on
+quant-lab backtest run strategy.yaml                       # the run, its look-ahead test and its shuffle test
+quant-lab backtest show runs/backtest/price-momentum       # does it gain, can we conclude
+quant-lab backtest report runs/backtest/price-momentum     # a report to read (Markdown and HTML)
+```
+
+**A study of dated text** (under a minute): do the more novel notes of a made-up writer move a price more? The
+hypothesis is registered in git, and pushed, before the data is pinned. A folder beside the study stands for the
+remote here; use one that others can see for a real study.
+
+```bash
+cd quant-lab-examples/event_synthetic
 python generate.py                         # data/ (seed 7)
 quant-lab sources check study.yaml         # the sources and their point-in-time reads
 quant-lab dryrun prereg.yaml               # the rehearsal on random text: dryrun/dryrun.json
-git add study.yaml prereg.yaml dryrun/dryrun.json && git commit -m "Register" && git push
+git init -q --bare ../remote.git && git init -q . && git remote add origin ../remote.git
+git add study.yaml prereg.yaml dryrun/dryrun.json && git commit -q -m "Register" && git push -q -u origin HEAD
 quant-lab snapshot create prereg.yaml      # the data, pinned after the registration
 quant-lab run prereg.yaml --confirmatory   # the gate, then the run: runs/confirmatory/result.json
 quant-lab report runs/confirmatory/result.json --narrative narrative.md
 ```
 
-`examples/panel_synthetic` does the same for a cross-section of entities (forward abnormal returns,
-monthly rank regressions). Exit codes: 0 ok, 1 error or refusal, 3 degraded data (see
-[docs/PUBLIC_API.md](docs/PUBLIC_API.md)).
+Both start from the folder that holds `quant-lab-examples`. `panel_synthetic` is the same kind of study for a
+cross-section of entities (forward abnormal returns, monthly rank regressions), and `text_novelty` a weekly text
+strategy on its filings. Exit codes: 0 ok, 1 error or refusal, 3 degraded data
+(see [docs/PUBLIC_API.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/PUBLIC_API.md)).
 
-Backtests (in progress) start from one strategy sheet. `examples/price_momentum` holds a weekly
-momentum sheet on 30 synthetic stocks over 2010-2019: `python generate.py`, then `quant-lab backtest run strategy.yaml`
-books prices through marks and corrections in one cash ledger, fills each decision at the next close,
-reruns it on data cut at sampled decisions (the look-ahead test) and writes `runs/backtest/price-momentum/`
-(a hash-chained journal, the result, the equity curves, the status); `quant-lab backtest journal check
-runs/backtest/price-momentum --with-data --sheet strategy.yaml` re-derives every growth and fill from the data.
-`quant-lab backtest show runs/backtest/price-momentum` reads the result later, with the corrected p on the
-variants recorded since, and `quant-lab backtest report runs/backtest/price-momentum` writes a readable report
-(Markdown and HTML). On its planted drift the example finds the effect before and after costs (the figures
-are in [docs/BACKTEST.md](docs/BACKTEST.md#examples)); `strategy_costly.yaml`, the same sheet at a cost above
-its break-even, keeps it before costs and loses it after them.
-`examples/text_novelty` holds a weekly text sheet on the panel example's filings (`strategy.yaml`, scored
-by term novelty, and `strategy_embedding.yaml`, its twin on a synthetic encoder whose training cutoff falls
-inside the period), with late and amended filings and a cash rate.
+## What a backtest does
+
+`quant-lab backtest run` books prices through marks and corrections in one cash ledger, fills each decision at the
+next close, reruns it on data cut at sampled decisions (the look-ahead test) and writes
+`runs/backtest/price-momentum/`: a hash-chained journal, the result, the equity curves and the status.
+`quant-lab backtest journal check runs/backtest/price-momentum --with-data --sheet strategy.yaml` works out every
+growth and fill again from the data. On its planted drift the example finds the effect before and after costs (the
+figures are in [docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#examples)); `strategy_costly.yaml`, the same sheet at a cost above
+its break-even, keeps it before costs and loses it after them. Every run is recorded in a search ledger, in
+`~/.quant-lab/ledger/` unless `QUANT_LAB_LEDGER` names another folder.
+
 By default a decision is taken at each exchange's own close. An order whose session has closed before the
 next decision, its price not yet published, is carried and filled when the price arrives; a fill at a print
 corrected later is re-priced at the corrected price. Before a run, the data is fingerprinted (a file changed
 on disk is refused) and checked: prices that stop for a whole class, prints too sparse for the delisting rule,
 rows dated after they were known and actions on days without a session are refused or moved with a stated
 fix, and a ticker that reappears after a long gap is booked as a new company
-([docs/BACKTEST.md](docs/BACKTEST.md#the-ledger)).
-Every run is exploratory: an indication, not a test (see [docs/BACKTEST.md](docs/BACKTEST.md)).
+([docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#the-ledger)).
 
 Every backtest result answers two questions, in two sentences the engine writes into the result
 (`plain.gain_text` and `plain.conclusion_text`), which `quant-lab backtest run` prints in its summary and
@@ -140,7 +161,7 @@ answer, not a failure. Tested figures are given as an annual Sharpe ratio: the g
 the returns move in a year. Before a run, `quant-lab backtest validate strategy.yaml` says what the data can
 conclude on (`can_conclude`: the Sharpe ratio these years and this many tries can tell apart from luck). A
 language model that drives the commands for someone reads `quant-lab guide` first
-([docs/BACKTEST.md](docs/BACKTEST.md#the-conclusion)).
+([docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#the-conclusion)).
 
 A backtest is easy to flatter after the fact, so each sheet registers one quantity (excess return, alpha, active
 return, or the link between the score and the next returns) with its direction, and every run reports the
@@ -150,23 +171,25 @@ shown beside it as an indication. The benchmark is booked the
 way the strategy is. A null leg reruns the strategy with the scores' link to the returns broken (reassigned
 across names, shifted in time, or computed on random text). The result also says how large an effect would
 have had to be for this data to detect it. A run reports each part of the decision rule; it states no verdict
-until pre-registration exists (see [docs/BACKTEST.md](docs/BACKTEST.md#the-registered-quantity-and-its-checks)
-and [docs/INFERENCE.md](docs/INFERENCE.md)).
+until pre-registration exists (see [docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#the-registered-quantity-and-its-checks)
+and [docs/INFERENCE.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/INFERENCE.md)).
 
 ## Documentation
 
-- [docs/PUBLIC_API.md](docs/PUBLIC_API.md): the Python API, the study, pre-registration and result files,
+- [docs/PUBLIC_API.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/PUBLIC_API.md): the Python API, the study, pre-registration and result files,
   and the command line.
-- [docs/POINT_IN_TIME.md](docs/POINT_IN_TIME.md): how every read is limited to what was known, and how
+- [docs/POINT_IN_TIME.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/POINT_IN_TIME.md): how every read is limited to what was known, and how
   look-ahead is tested.
-- [docs/METHODS.md](docs/METHODS.md): each measure's algebra and stability, graph rules, stability and
+- [docs/METHODS.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/METHODS.md): each measure's algebra and stability, graph rules, stability and
   reference selectors.
-- [docs/BACKTEST.md](docs/BACKTEST.md): the backtest engine, its sheet, journal, look-ahead test and
+- [docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md): the backtest engine, its sheet, journal, look-ahead test and
   parameters.
-- [docs/INFERENCE.md](docs/INFERENCE.md): the decision rule, the random-text null, permutations, placebos,
+- [docs/INFERENCE.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/INFERENCE.md): the decision rule, the random-text null, permutations, placebos,
   the dry run and the pre-registration gate, with their limits.
-- [CHANGELOG.md](CHANGELOG.md).
+- [docs/STABILITY.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/STABILITY.md): what is stable from one release to the next, and what is not.
+- [docs/RELEASING.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/RELEASING.md): how a version is released (for the maintainer).
+- [CHANGELOG.md](https://github.com/MyOpenFund/quant-lab/blob/main/CHANGELOG.md).
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/MyOpenFund/quant-lab/blob/main/LICENSE).
