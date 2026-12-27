@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Prices frozen before a run** (`quant_lab.connect`; `quant-lab data freeze`): a person's own CSV or Parquet file
+  (`freeze_file`), or a store or a live provider through market-data (`freeze_market`, new extra `[market]`),
+  written once in the format the engine reads, with what was asked, found and left out. `load_frozen` refuses a
+  folder that changed; `live_estimate` says how long a live read takes on a free key.
+
 ## 0.1.0 (2026-12-27)
 
 The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.

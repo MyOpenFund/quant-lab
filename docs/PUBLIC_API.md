@@ -177,6 +177,20 @@ The backtest engine (see [BACKTEST.md](BACKTEST.md)); `quant_lab` does not re-ex
 | `check_model` | The public contract suite: at each instant, the whole prediction is truncation invariant (fresh model and input services per variant, never a `MeasureCache`) and valid; a model whose params have `evaluate_at` predicts the same with `document` and `decision`; a valid predict on random prices; no instant or a prediction with no finite score anywhere is refused. |
 | `MeasureCache`, `MeasureKey` | The per-run measure cache (see [BACKTEST.md](BACKTEST.md#measure_score-and-the-measure-cache)): `MeasureCache(data_fingerprint)` with `get_or_compute(key, fn, view=)` (with the view at the key's instant, a hit re-logs the reads that computed the value), `stats` (`hits`, `misses`), `keys()` and `poison(key, value)` for tests (a key it holds); a key on another fingerprint is `[cache_fingerprint_mismatch]`. `MeasureKey` is (measure, params hash, rule hash, card hash, data fingerprint, source, doc id, `eval_at`, variant, basis, `strict_encoder`). The built-in `measure_score` model uses it. |
 
+## `quant_lab.connect`
+
+Prices found once, then frozen into a folder a sheet reads without the network (see
+[BACKTEST.md](BACKTEST.md#prices-frozen-before-a-run)).
+
+| Name | What it is |
+|---|---|
+| `freeze_file` | `freeze_file(path, out, *, start, end, columns, instruments, currency="USD", calendar="XNYS") -> Frozen`: a person's own CSV or Parquet prices. A date or a number with two readings is `[bad_price_file]`, with the line. |
+| `freeze_market` | `freeze_market(instruments, start, end, out, *, mode="auto", store, api_key, adapter, progress) -> Frozen`: prices through market-data (extra `[market]`), from a store or live. |
+| `live_estimate`, `LiveEstimate` | How many of `n` instruments fit in the first hour on a free key (`fits_now`), the minutes until the last (`minutes`), and those beyond the month's allowance (`beyond_month`). |
+| `Frozen` | The folder, its `sha256`, the sheet's `sources` and `instruments` blocks, the `entities`, the `coverage` and the `notes` to show. |
+| `CoverageRow` | One instrument asked: `asked`, `found`, `entity`, `origin`, `first`, `last`, `sessions`, `missing_sessions`, `note`. |
+| `load_frozen` | Reads a frozen folder; `[frozen_changed]` when a byte moved, `[not_frozen]` when it is not one. |
+
 ## `quant_lab.graph`
 
 | Name | What it is |
@@ -262,6 +276,7 @@ folder (its `prereg.yaml`, else its `study.yaml`).
 | `backtest status DIR` | Prints the run directory's `status.json` (as observed: a killed run reads `failed`); exit 1 when the run failed, else 0. |
 | `backtest show DIR [--ledger PATH\|off]` | Prints a completed run's result read later (`read_result`): `run_id`, `sheet`, `plain` ("At the run: ...; today: .... Šidák p on today's count X (on the count then Y; at the run: recorded Z by <route>); ..."), `conclusion`, `conclusion_now`, `decision`, `since` and `notices`; the ledger defaults to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`, `off` reads none. Exit 1 on an error or a directory not `completed`. |
 | `backtest journal check DIR [--with-data --sheet SHEET]` | `check_journal` on the run directory; prints `ok`, `with_data`, `n_lines`, `last_hash`, `checks` and `failed`; exit 1 with `[journal_check_failed]` when a check fails (an unreadable line fails `readable`), with `[run_not_completed]` when the directory's status is not `completed`. |
+| `data freeze --out DIR (--file FILE \| --instruments A,B) [--start DAY] [--end DAY]` | Finds prices and freezes them into `DIR` (`quant_lab.connect`); prints `sha256`, `sources`, `instruments`, `entities`, `coverage` and `notes`. With `--file`: `--columns close=Dernier ...`, `--instruments` (the ones to keep, or the name of the file's only one), `--currency`, `--calendar`. Without it: `--mode auto\|store\|live`, both dates, the key from the environment only. Exit 0 when every instrument was found, 3 when one is missing, 1 on a refusal. |
 | `guide` | Prints the one-page guide for language-model clients (package data `quant_lab/guides/for_llm_clients.md`): what to ask before a run, what to show after it, what to offer, and three rules. |
 | `graph-rule compare VECTORS... --rule JSON ...` | `compare_rules` on each vector set (an embedding-set folder or a `.npy` array) and, per rule, the aggregation over the sets: median, minimum and maximum `edge_jaccard` (sets where it is undefined are counted in `jaccard_nan_sets`, not averaged), mean `giant_share`, `isolates_share` and `components_per_100`, and the number of sets whose rule fell back. |
 

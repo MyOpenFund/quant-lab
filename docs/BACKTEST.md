@@ -241,6 +241,43 @@ placeholder the user supplies. The wording lives in `validate.QUESTIONS`.
   `relabel` is asked, since `auto` would take the unreachable time shift. The rule name is not a condition; after
   the run, `timing_not_tested` covers a larger book whose realised exposure varies.
 
+## Prices frozen before a run
+
+`quant_lab.connect` finds the prices once and writes them into a folder; the run then needs no network, and a rerun
+reads the same bytes. `freeze_file` reads a person's own CSV or Parquet file, `freeze_market` a store or a live
+provider through market-data (extra `[market]`); `quant-lab data freeze` calls both.
+
+The folder holds `prices.parquet` (the `SeriesFrame` columns; series `close`, `dividends`, `splits`) and
+`freeze.json` (the sheet's `sources` and `instruments` blocks, the entities, the coverage, the notes and the
+hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of either moved. The path in the
+`sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
+path of the machine and no reading time is written, so the same data gives the same `sha256`.
+
+**What the rows mean**, whatever the origin:
+
+- A close is raw (as traded) and dated by its session. A row on a day without a session is dropped and counted.
+- A split is the number of new shares for one old share. A dividend is cash per share held on its ex-date, after
+  that day's split: `dividend_basis: post_split`.
+- An action dated on a day without a session takes effect at the next one. A dividend that crosses a split on the
+  way is divided by the split's factor; dividends of one session are summed and splits multiplied. So a frozen
+  folder never meets `[action_session_collision]` or `[dividend_crosses_split]`.
+- `observed_at` is the session's close, or `known_at` when earlier (an action announced before its ex-date).
+
+**A person's file.** Columns `date` and `close`, then optionally `instrument`, `dividend`, `split`, `currency` and
+`known_at`; `columns` maps other names. Dates are `2024-04-03`, decimals use a point, columns are separated by
+commas: anything else is `[bad_price_file]` with the line, the value and what to write. Also refused: two rows for
+one day and instrument, a close at or below 0, a `known_at` without a time zone, before the price's day or in the
+future, two currencies. Without `known_at`, a price is known at its session's close (basis `file_close_rule`).
+
+**From market-data.** `mode: store` or `live` reads that place only. `auto` takes the store when its first and last
+prices are within 5 sessions of the period's; else it reads live too, and takes whole the one with more sessions.
+A live series whose closes differ from the store's by more than 1 % (median over the common sessions) is another
+company under the same ticker: the store's is kept. An instrument is never stitched from two places. `known_at` is
+the instant market-data computes: the session's close, or the day a later correction was collected (counted in the
+coverage note). Live prices are today's version of the past, which a note says. An action market-data could not
+apply is named in the coverage note; a split among them leaves a false jump in the closes. Each instrument is saved
+in `parts/` as it arrives, so a read that stops resumes; the parts go once the folder is complete.
+
 ## Clocks
 
 - **Decisions.** Each decision is a session of the schedule; its instant `t_d` is, by default
@@ -2359,6 +2396,9 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
 `quant-lab schema strategy` prints `strategy_schemas()`
 (the bare `quant-lab schema` prints these with the study, pre-registration and result schemas).
 
+- `quant-lab data freeze --out DIR (--file FILE | --instruments SPY,QQQ [--mode auto|store|live]) [--start DAY]
+  [--end DAY]` writes a [frozen folder](#prices-frozen-before-a-run) and prints its blocks, coverage and notes; exit
+  `0` with every instrument found, `3` with one missing, `1` on a refusal. The key is read from the environment only.
 - `quant-lab backtest validate SHEET [--confirmatory] [--ledger PATH|off]` prints `validate_sheet(SHEET)` (the
   data checks on the catalog its sources build, relative paths from the sheet's folder; `--confirmatory` adds
   what a confirmatory run requires; `--ledger` the search ledger whose variants `can_conclude` counts, by default
@@ -2898,3 +2938,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | `explain` block order | header, period, universe (sources and classes), schedule, signal, portfolio, execution, cash and costs, hypothesis, evaluation | `explain.BLOCKS` | [OURS] |
 | `explain` relabelling threshold stated | `nulls.kind: auto` relabels when the median universe has at least 10 names | `explain.RELABEL_MEDIAN_MIN` | spec (10 entities); the median [OURS] |
 | one entity in `explain` | a static universe of exactly one entity | `explain` | [OURS] |
+| a store covers a period | its first and last prices are within 5 sessions of the period's | `connect.market.STORE_EDGE_SESSIONS` | [OURS] |
+| the store's and the live series are one instrument | the median ratio of their raw closes is within 1 % of 1 | `connect.market.SAME_SERIES_TOLERANCE` | [OURS] |
+| a free key's limits | 50 requests an hour, 1,000 a day, 500 symbols a month | `connect.market.FREE_REQUESTS_PER_HOUR`, `FREE_REQUESTS_PER_DAY`, `FREE_SYMBOLS_PER_MONTH` | as market-data publishes them; copied [OURS] |
+| a file's prices without `known_at` | known at their session's close | `connect.files.CLOSE_RULE` | spec |

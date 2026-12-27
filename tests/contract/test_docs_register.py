@@ -1,7 +1,7 @@
 """Register contract: every module constant an [OURS] comment names is in the parameters register.
 
 An off-spec choice is a sheet parameter or a module constant named in the register of ``docs/BACKTEST.md``.
-The scan covers ``backtest/`` and ``stats/``. A module-level constant is caught when its own comment (the
+The scan covers ``backtest/``, ``connect/`` and ``stats/``. A module-level constant is caught when its own comment (the
 comment lines just above it, or on its line) or its docstring carries ``[OURS]``, or when a comment block or a
 string marked ``[OURS]`` names it.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "quant_lab"
-PACKAGES = ("backtest", "stats")
+PACKAGES = ("backtest", "connect", "stats")
 DOC = ROOT / "docs" / "BACKTEST.md"
 MARK = "[OURS]"
 CONSTANT = re.compile(r"^_?[A-Z][A-Z0-9_]*$")
