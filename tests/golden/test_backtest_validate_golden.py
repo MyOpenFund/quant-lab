@@ -63,6 +63,7 @@ def render(out: dict) -> str:
     return json.dumps(out, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", list(CASES))
 def test_validate_golden(name):
     expected = (EXPECTED / f"validate_{name}.json").read_text(encoding="utf-8")

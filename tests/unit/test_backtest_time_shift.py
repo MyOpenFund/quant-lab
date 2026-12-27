@@ -341,6 +341,7 @@ def test_stationarity_disclosed(ic6, one):
     )
 
 
+@pytest.mark.slow
 def test_strategy_return_reruns_every_offset(excess5, spy_run):
     w, real = excess5
     rep = run_null(w.sheet, w.catalog, real, kind="time_shift")
@@ -383,6 +384,7 @@ def test_shifted_runs_are_internal(excess5, monkeypatch):
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("which", ["ic6", "excess5"])
 def test_workers_do_not_change_offsets(which, request, monkeypatch):
     w, real = request.getfixturevalue(which)
@@ -395,6 +397,7 @@ def test_workers_do_not_change_offsets(which, request, monkeypatch):
     assert a.draws_detail == b.draws_detail and (a.p, a.p_net) == (b.p, b.p_net) and b.workers == 2
 
 
+@pytest.mark.slow
 def test_checkpoint_keyed_by_offset(tmp_path, ic6):
     w, real = ic6
     ck = tmp_path / "shift.jsonl"

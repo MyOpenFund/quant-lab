@@ -302,6 +302,7 @@ def test_the_look_ahead_test_cuts_the_last_closed_session():
             assert {(f.decision, f.variant) for f in rep.failures} >= {(j, "truncated"), (j, "future")}
 
 
+@pytest.mark.slow
 def test_an_honest_run_passes_at_every_decision_around_an_exit():
     """Weekly decisions and their booking cuts before, inside and after the stale window, with other shares' rows
     just after the cuts."""

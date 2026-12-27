@@ -446,6 +446,7 @@ def test_null_runs_are_internal(monkeypatch, excess_world):
         assert o.measure_cache is True and o.prepared is real.prepared and o.replay is not None
 
 
+@pytest.mark.slow
 def test_null_runs_write_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     w = no_effect_world(8, 1, seed=13, hypothesis=EXCESS)
@@ -466,6 +467,7 @@ def test_null_runs_write_nothing(tmp_path, monkeypatch):
     assert rep.n_used == 3
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("which", ["ic", "excess"])
 def test_workers_do_not_change_draws(which, ic_world, excess_world):
     w, real = ic_world if which == "ic" else excess_world
@@ -481,6 +483,7 @@ def test_workers_do_not_change_draws(which, ic_world, excess_world):
         assert alone == [one.draws_detail[0], one.draws_detail[61]]
 
 
+@pytest.mark.slow
 def test_workers_spawn_payload(monkeypatch, ic_world, excess_world):
     """Under spawn the payload (sheet, catalog, PreparedRun, predictions) is pickled once per worker."""
     monkeypatch.setattr(nulls, "NULL_START_METHOD", "spawn")

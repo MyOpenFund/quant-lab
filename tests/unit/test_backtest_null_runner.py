@@ -130,6 +130,7 @@ def test_schema_does_not_collide_with_the_study_checkpoint():
     assert NULL_CHECKPOINT_SCHEMA not in json.dumps({k: str(v) for k, v in vars(random_null).items()})
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["time_shift", "random_text"])
 def test_malformed_draw_lines_refused_for_every_kind(tmp_path, kind, ic6, text):
     if kind == "time_shift":
@@ -154,6 +155,7 @@ class _Stop(Exception):
     pass
 
 
+@pytest.mark.slow
 def test_pool_checkpoints_each_finished_draw(tmp_path, excess8):
     """With workers=2, an interruption after k draws leaves k draw lines: a finished draw reaches the checkpoint
     when it finishes, not with its chunk."""
@@ -172,6 +174,7 @@ def test_pool_checkpoints_each_finished_draw(tmp_path, excess8):
     assert len(ck.read_text().splitlines()) == 1 + k
 
 
+@pytest.mark.slow
 def test_a_finished_draw_is_written_before_a_slower_earlier_one(tmp_path, monkeypatch, excess8):
     """Rerun kinds hand the pool one draw at a time and take them as they complete: a slow draw 0 does not hold
     back the lines of the draws that finish before it. The report is still ordered by draw."""
@@ -210,6 +213,7 @@ def test_out_dir_takes_the_run_lock(tmp_path, ic6):
 # --- a non-zero threshold -------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["relabel", "time_shift"])
 def test_non_zero_threshold_disclosed(kind):
     hyp = {**EXCESS, "threshold": 0.0001}
@@ -438,6 +442,8 @@ def _leg_world(kind: str, tmp_path_factory=None):
     return s, cat, run_backtest(s, cat, options=RunOptions(ledger=False)), {"draws": 3}
 
 
+@pytest.mark.docs
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["relabel", "time_shift", "random_text"])
 def test_every_leg_compares_on_gross(kind, tmp_path_factory):
     from quant_lab.stats._common import monte_carlo_p

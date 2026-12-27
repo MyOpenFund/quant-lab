@@ -83,6 +83,7 @@ def test_report_starts_with_plain_box_and_matches_golden(tmp_path):
     assert normalise(md, result) == normalise(expected, result)
 
 
+@pytest.mark.docs
 @pytest.mark.parametrize("example", EXAMPLES)
 def test_golden_reports_with_and_without_narrative(example, tmp_path):
     result = golden(example)
@@ -154,6 +155,7 @@ def test_lint_markdown_lints_plain_parts_for_jargon():
     assert len(issues) == 2 and any("line 3:" in i for i in issues) and any("line 10:" in i for i in issues)
 
 
+@pytest.mark.docs
 def test_readme_plain_section_passes_lint():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     plain = re.search(r"<!-- plain:start -->(.*?)<!-- plain:end -->", readme, re.DOTALL)
@@ -509,6 +511,7 @@ def test_reproducibility_names_commit_snapshot_and_command():
 # --- documentation ---------------------------------------------------------------------------------
 
 
+@pytest.mark.docs
 def test_methods_doc_is_in_sync_with_the_registry():
     doc = (ROOT / "docs" / "METHODS.md").read_text(encoding="utf-8")
     assert methods_markdown() in doc
@@ -516,6 +519,7 @@ def test_methods_doc_is_in_sync_with_the_registry():
         assert f"`{m.info.name}`" in doc and m.info.algebra in doc and m.info.stability in doc
 
 
+@pytest.mark.docs
 def test_docs_exist_and_name_no_private_document():
     for name in ("PUBLIC_API.md", "METHODS.md", "POINT_IN_TIME.md", "INFERENCE.md"):
         text = (ROOT / "docs" / name).read_text(encoding="utf-8")
@@ -586,6 +590,7 @@ def assert_same(a, b, path="result"):
         assert a == b, f"{path}: {a!r} != {b!r}"
 
 
+@pytest.mark.docs
 @pytest.mark.slow
 @pytest.mark.parametrize("example", EXAMPLES)
 def test_example_runs_end_to_end(example, tmp_git_repo):
@@ -610,6 +615,7 @@ def test_example_runs_end_to_end(example, tmp_git_repo):
     )
 
 
+@pytest.mark.docs
 @pytest.mark.slow
 def test_gate_refusal_exit_code_is_1(tmp_git_repo, capsys):
     folder = materialise("event_synthetic", tmp_git_repo.work / "event_synthetic")
@@ -627,6 +633,7 @@ def test_gate_refusal_exit_code_is_1(tmp_git_repo, capsys):
     assert not (folder / "runs" / "confirmatory" / "result.json").exists()
 
 
+@pytest.mark.docs
 def test_tmp_copy_helper_copies_only_the_example_files(tmp_path):
     folder = materialise("event_synthetic", tmp_path / "x")
     assert sorted(p.name for p in folder.iterdir()) == [

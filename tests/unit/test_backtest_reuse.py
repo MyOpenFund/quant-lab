@@ -384,6 +384,7 @@ def _disagreements(seed: int, basis: str, world=None) -> int | None:
     return bad
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", range(4))
 def test_tracker_and_reader_agree_on_random_worlds(seed):
     for basis in ("post_split", "pre_split"):

@@ -160,6 +160,7 @@ def three_bodies():
     return {"registered": neutral, "full_n": full_n, "net_leg": net}
 
 
+@pytest.mark.slow
 def test_figures_match_stored_mde_on_each_leg(three_bodies):
     for kind, b in three_bodies.items():
         lg = leg_of(b)
@@ -184,12 +185,14 @@ def test_figures_match_stored_mde_on_each_leg(three_bodies):
     assert leg_of(three_bodies["full_n"]).reference == "cash"
 
 
+@pytest.mark.slow
 def test_leg_of_none_without_hypothesis(three_bodies):
     b = dict(three_bodies["registered"], hypothesis=None)
     assert leg_of(b) is None
     assert leg_of(dict(three_bodies["registered"], registered=None)) is None
 
 
+@pytest.mark.slow
 def test_result_leg_of_delegates(three_bodies):
     from quant_lab.backtest.result import StrategyResult, _leg_of
 

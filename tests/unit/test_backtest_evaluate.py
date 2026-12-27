@@ -260,6 +260,7 @@ def test_declared_baselines_run_in_order(world, cat):
 # --- the search -------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_correction_choice(world, cat):
     def corr(h):
         sh = _sheet(world, hypothesis=h)
@@ -389,6 +390,7 @@ def test_unrecorded_is_degraded(s, cat):
     assert "not_recorded" not in e.decision["not_enough_data"] and e.degraded
 
 
+@pytest.mark.slow
 def test_unrecorded_with_nulls_is_never_attainable(world, cat):
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
     e = run_backtest(sh, cat, options=RunOptions(ledger=False)).evaluation
@@ -518,6 +520,7 @@ def test_unattainable_with_few_draws(world, cat):
     assert e.degraded
 
 
+@pytest.mark.slow
 def test_null_leg_draws_and_kinds(monkeypatch, world, cat):
     seen = []
     orig = evaluate_mod.run_null
@@ -639,6 +642,7 @@ def _run_dir_text(d) -> str:
                      if p.is_file() and p.suffix != ".parquet")  # fmt: skip
 
 
+@pytest.mark.slow
 def test_result_has_no_ledger_path(tmp_path, monkeypatch, world, cat):
     led = tmp_path / "private-ledger"
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(led))
@@ -662,6 +666,7 @@ def _strip(d: dict, *paths: str) -> dict:
     return d
 
 
+@pytest.mark.slow
 def test_double_run_results_differ_only_in_identity_and_counts(world, cat):
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}, "baselines": ["equal_weight"]})
     a = run_backtest(sh, cat).result.model_dump(mode="json", by_alias=True)
@@ -688,6 +693,7 @@ def _phases(monkeypatch):
     return seen
 
 
+@pytest.mark.slow
 def test_status_phases_cover_nulls(tmp_path, monkeypatch, world, cat):
     phases_seen = _phases(monkeypatch)
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}, "lookahead_check": "on", "lookahead_cuts": 1})
@@ -708,6 +714,7 @@ def test_status_phases_cover_random_text(tmp_path, monkeypatch, tcat):
     assert (tmp_path / "run" / "nulls" / "random_text.jsonl").is_file()
 
 
+@pytest.mark.slow
 def test_workers_option_reaches_the_null(monkeypatch, tmp_path, world, cat):
     seen = []
     orig = evaluate_mod.run_null
@@ -731,6 +738,7 @@ def _result_json(d) -> dict:
     return json.loads((d / "result.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.slow
 def test_stale_checkpoint_is_moved_aside_not_fatal(tmp_path, world, cat):
     out = tmp_path / "run"
     run_backtest(_sheet(world, evaluation={"nulls": {"draws": 20}}), cat, options=RunOptions(out_dir=out))
@@ -752,6 +760,7 @@ def test_stale_checkpoint_is_moved_aside_not_fatal(tmp_path, world, cat):
     assert "null_checkpoint_discarded" not in {d["code"] for d in _result_json(out)["disclosures"]}
 
 
+@pytest.mark.slow
 def test_explicit_checkpoint_mismatch_stays_hard(tmp_path, world, cat):
     from quant_lab.backtest.nulls import run_null
 
@@ -766,6 +775,7 @@ def test_explicit_checkpoint_mismatch_stays_hard(tmp_path, world, cat):
 KEYS = ("run_id", "created_at", "ledger", "search.counts", "search.trials", "plain.n_variants")
 
 
+@pytest.mark.slow
 def test_result_does_not_depend_on_workers(tmp_path, world, cat):
     sh = _sheet(world, evaluation={"nulls": {"draws": 20}})
     one = tmp_path / "one"
@@ -1210,6 +1220,7 @@ def test_a_missing_observed_t_from_zero_variance_has_its_own_reason():
     assert d["not_enough_data"] == ["too_few_observations"]
 
 
+@pytest.mark.slow
 def test_a_run_dir_checkpoint_with_another_observed_is_discarded_not_fatal(tmp_path, world, cat):
     """A head equal but for ``observed`` passes the stale check and fails the checkpoint's own: it is moved
     aside and the leg reruns, so the run completes."""
@@ -1612,6 +1623,7 @@ def test_estimate_scales_one_timed_draw(monkeypatch, s, cat, real):
     assert e["reason"] is None and e["random_text"] is None  # momentum reads no text
 
 
+@pytest.mark.slow
 def test_estimate_is_opt_in_and_skipped_with_draws(monkeypatch, s, cat, real):
     calls = []
     monkeypatch.setattr(nulls_mod, "time_one_draw", lambda *a, **k: calls.append(1) or 1.0)
@@ -1650,6 +1662,7 @@ def test_time_shift_estimate_counts_offsets(monkeypatch):
     assert e["seconds"] == pytest.approx(0.5 * plan.offsets_used)
 
 
+@pytest.mark.slow
 def test_estimate_never_in_the_result(s, cat):
     r = run_backtest(s, cat, options=RunOptions(null_estimate=True))
     assert r.evaluation.null_estimate is not None and r.evaluation.null_estimate["status"] == "timed"
@@ -1870,6 +1883,7 @@ def test_gain_inputs_without_a_return_series():
     assert e.gain_inputs["net_mean_annual"] is not None
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("net_alpha", [False, True])
 def test_alpha_has_no_compounded_reference(tmp_path, net_alpha):
     """The benchmark at a beta of one is not alpha's reference: the gain line follows the tested alpha."""

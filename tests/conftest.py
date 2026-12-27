@@ -2,6 +2,9 @@
 
 import pytest
 
+# CI guards for the docs and slow markers (tests/ci_guards.py); off unless CI sets their variables.
+pytest_plugins = ["ci_guards"]
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _session_search_ledger(tmp_path_factory):

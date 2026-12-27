@@ -85,6 +85,7 @@ def test_hidden_members_exclude_seeds_and_their_neighbours():
     assert set(hidden_members(path_graph(6), np.array([0, 1, 2]), np.array([0]))) == {2}
 
 
+@pytest.mark.slow
 def test_movement_score_near_zero_when_new_text_is_old_text():
     z = [
         movement_score(*resample(POOL, 30, s), SPEC, spectral_distance, rng=np.random.default_rng(s))

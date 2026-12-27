@@ -181,6 +181,7 @@ def disclosures(r):
     return {d.code: d for d in r.disclosures}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("shares", "refused"), [((30, 30, 30), True), ((45, 44), False), ((34, 33, 33), True)]
 )
@@ -363,6 +364,7 @@ def test_a_five_session_closure_passes_with_the_wider_window():
     assert run_quiet(w)
 
 
+@pytest.mark.slow
 def test_the_off_spec_bounds_are_sheet_fields():
     w = custom(30, lambda i, d: i < 2 and d > S)
     assert "names_stopped_together" not in disclosures(run_quiet(w))

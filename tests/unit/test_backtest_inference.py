@@ -433,6 +433,7 @@ def test_one_entity_signal_link_routes_to_ah():
     assert "ah_one_sided_oversized_near_unit_root" not in [d.code for d in inf.disclosures]
 
 
+@pytest.mark.slow
 def test_ah_disclosure_only_when_persistent():
     assert AH_PERSISTENT_RHO == 0.95
     s, res, _ = _one_entity_run(rho=1.0, end=date(2027, 6, 30))  # a random-walk score
@@ -478,6 +479,7 @@ def _excess_run(direction="greater", threshold=0.0, n_days=120, seed=8):
     return s, run_backtest(s, w.catalog())
 
 
+@pytest.mark.slow
 def test_one_sided_p_follows_direction():
     s_g, res_g = _excess_run("greater")
     s_l, res_l = _excess_run("less")

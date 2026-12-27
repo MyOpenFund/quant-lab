@@ -269,6 +269,7 @@ DRAWS = 30  # dry-run null draws in the dry-run tests (default 200); the gate's 
 # --- dry run -------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_dry_run_flags_planted_full_sample_tfidf(tmp_path):
     r = dry_run(study_with_full_sample_tfidf(), CAT, tmp_path, null_draws=DRAWS)
     assert r.verdict == "suspect"
@@ -297,6 +298,7 @@ def clean_dry(tmp_path_factory):
     return dry_run_prereg(prereg, CAT, out), out
 
 
+@pytest.mark.slow
 def test_dry_run_clean_writes_dryrun_json(clean_dry):
     r, out = clean_dry
     assert r.verdict == "clean" and r.failing == []
@@ -605,6 +607,7 @@ def suspect_dryrun(repo: Repo) -> None:
     repo.write_dryrun(verdict="suspect", failing=["t_tf: planted"])
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "setup, code",
     [
@@ -623,6 +626,7 @@ def test_gate_refusals(tmp_git_repo, setup, code):
         check_gate(*gate_args(tmp_git_repo), null_draws=200)
 
 
+@pytest.mark.slow
 def test_gate_refuses_small_null(tmp_git_repo):
     with pytest.raises(QuantLabError, match=r"^\[null_too_small\]"):
         check_gate(*ok_args(tmp_git_repo), null_draws=199)
@@ -866,6 +870,7 @@ def test_gate_dry_run_must_name_this_prereg(tmp_git_repo):
         check_gate(*gate_args(tmp_git_repo), null_draws=200)
 
 
+@pytest.mark.slow
 def test_leaky_dry_run_with_weakened_criteria_cannot_pass_the_gate(tmp_path):
     """The reviewer's case: a leaky study dry-run with a tiny placebo alpha (and look-ahead off) comes out
     clean, but the gate refuses it."""
@@ -1060,6 +1065,7 @@ def test_run_study_refuses_a_confirmatory_label_without_the_gate(tmp_path):
         assert not (tmp_path / label / "result.json").exists()
 
 
+@pytest.mark.slow
 def test_run_confirmatory_refuses_a_snapshot_other_than_the_gates(tmp_git_repo, tmp_path, monkeypatch):
     from quant_lab.study import confirm
 
@@ -1080,6 +1086,7 @@ def test_run_confirmatory_refuses_a_snapshot_other_than_the_gates(tmp_git_repo, 
     assert not (out / "result.json").exists()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("field", ["dryrun_hash", "prereg_hash"])
 def test_run_confirmatory_refuses_files_changed_after_the_gate(tmp_git_repo, tmp_path, monkeypatch, field):
     from quant_lab.study import confirm
@@ -1182,6 +1189,7 @@ def test_gate_records_the_dry_runs_snapshot(tmp_git_repo):
     assert g.dryrun_snapshot_id == "f" * 64 != g.snapshot_id
 
 
+@pytest.mark.slow
 def test_run_warns_when_the_dry_run_read_other_data(tmp_path):
     from quant_lab.study.runner import run_study
 

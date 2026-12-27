@@ -241,6 +241,7 @@ def test_embed_empty_input():
     assert out.vectors.shape == (0, DIM) and out.chunk_ids == [] and enc.seen == []
 
 
+@pytest.mark.slow
 def test_embed_module_does_not_import_sentence_transformers():
     code = "import sys, quant_lab.encode.embed; assert 'sentence_transformers' not in sys.modules"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
