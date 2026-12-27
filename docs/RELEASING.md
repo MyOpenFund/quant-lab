@@ -18,6 +18,8 @@ this way.
 1. A pull request changes `__version__` in `src/quant_lab/__init__.py` (the only place the version is written) and
    turns the changelog's `(unreleased)` heading into `## X.Y.Z (YYYY-MM-DD)`. Only a pull request meant to be
    released at once changes the version.
+   If `search.SIGNAL_CHANGED_IN` gained a version since the last release, it is this one: correct it if the number
+   changed on the way, or the ledger would not tell the two releases apart.
 2. After the merge: *Actions → release → Run workflow*, branch `main`, target `pypi`.
 3. `build` runs every guard: the reviewer and the token, no git dependency, `twine check --strict`, what the wheel
    and the source distribution hold, the README's quick start from a fresh install, a dated changelog heading for

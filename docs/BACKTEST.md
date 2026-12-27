@@ -2398,7 +2398,11 @@ change it (the ledger's tamper evidence covers its entries and series files, not
   under the lock and hashes the series files after releasing it.
 
 **Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: variant hash
-([the strategy sheet](#the-strategy-sheet)), data fingerprint, model code version and replay hash. A rerun of
+([the strategy sheet](#the-strategy-sheet)), data fingerprint, model code and replay hash. The model code is the
+source of the model's module, plus, for a model a plugin brings, its package version and, for a model quant-lab
+ships, the releases that changed what such a model computes (`search.SIGNAL_CHANGED_IN`, none yet): any other upgrade
+of quant-lab does not make another variant. "Ships" is told by the name of the distribution installed where the ledger
+is read; under another name (a fork) every version counts, as a plugin's. A rerun of
 the same sheet on the same data and code adds a run, not a variant; so does an edit of a field the variant hash
 leaves out (20 and then 200 null draws, a baseline added); the same sheet on other data, with changed model
 code, or replaying other predictions is another trial (a recorded replay also discloses
@@ -3140,7 +3144,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | common-dates floor | `evaluation.search` minimums at least 30 (correlation SE about 0.18) | `sheet.COMMON_DATES_FLOOR` | [OURS] |
 | quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
 | stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
-| a variant | a distinct sheet hash, data fingerprint, model code version and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
+| a variant | a distinct sheet hash, data fingerprint, model code (its source; for a plugin its package version too, for a shipped model `search.SIGNAL_CHANGED_IN`) and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
 | a variant's series | its latest completed uncut run; a cut run only when it has no uncut one | `search.effective_trials` | [OURS] |
 | N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
 | trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |

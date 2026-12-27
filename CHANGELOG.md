@@ -26,6 +26,13 @@
   instruments" are gone. A longer period is offered with the years it takes, and only when there are more prices and they
   could settle it.
 - The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
+- **An upgrade is no longer a try.** With an installed package, running an unchanged sheet again after an upgrade of
+  quant-lab counted as one more variant in the search ledger, disclosed as "another seed or another sheet id", and could
+  move the deflated Sharpe ratio. An upgrade now counts only when a release in between changed what
+  the shipped models compute (`search.SIGNAL_CHANGED_IN`, none yet; a test asks at every edit of their sources) or the
+  model's own source; a model of a plugin still counts again when its package version changes. Existing ledgers are read
+  with the new rule, nothing in them is rewritten: a sheet run under several versions may count fewer variants, also when
+  an earlier result is read again.
 
 ## 0.1.0 (2026-12-27)
 
