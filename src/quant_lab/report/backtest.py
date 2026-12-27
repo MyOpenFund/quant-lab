@@ -540,6 +540,30 @@ class _Sections:
             tail += "; the shuffle test could not run fully: " + "; ".join(shuffle)
         return f"Status: exploratory, no verdict; {tail}."
 
+    # 1 bis
+    def asked(self) -> None:
+        """What was tested, as the recap says it; only for a sheet with a ``brief``."""
+        from quant_lab.brief import report_section
+
+        try:
+            said = report_section(self.rd.path)
+        except Exception as e:  # noqa: BLE001 - a sheet or a result it cannot read drops the section, not the report
+            said = f"the sheet cannot be restated: {type(e).__name__}"
+        if said is None:
+            return
+        self.add(Heading(2, "What was tested"))
+        if isinstance(said, str):
+            self.missing.setdefault("brief", said)
+            self.add(Para(f"Not shown: {said}."))
+            return
+        sentence, rows, notes = said
+        self.add(Para(sentence))
+        if any(what == "Economic reason" and choice == "none given" for what, choice, _ in rows):
+            self.add(Para("Run without an economic reason."))
+        self.add(Table(["", "Choice", "Decided by"], rows))
+        if notes:
+            self.add(Para("About the data:"), Bullets(notes))
+
     # 2
     def _conclusion(self) -> tuple[Mapping | None, str | None]:
         """The result's ``conclusion`` block, or one computed from the stored fields for a result written before
@@ -984,7 +1008,7 @@ class _Sections:
 def _build_report(rd: _RunDir) -> tuple[list[Any], dict[str, str]]:
     """The report's blocks and ``missing`` (code → reason: what the run directory could not fill)."""
     s = _Sections(rd)
-    for section in (s.header, s.answer, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.exits, s.bankruptcy,
+    for section in (s.header, s.asked, s.answer, s.plain, s.decision, s.curves, s.side_by_side, s.costs, s.exposure, s.exits, s.bankruptcy,
                     s.disclosures, s.facts):  # fmt: skip
         section()
     return s.blocks, s.missing

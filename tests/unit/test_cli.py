@@ -306,16 +306,35 @@ def test_null_of_a_prereg_runs_the_registered_rule(example, capsys):
 # --- the guide for language-model clients -------------------------------------------------------------------
 
 
-def _guide_text() -> str:
+def _guide_text(name: str = "for_llm_clients.md") -> str:
     from importlib.resources import files
 
-    return files("quant_lab").joinpath("guides", "for_llm_clients.md").read_text(encoding="utf-8")
+    return files("quant_lab").joinpath("guides", name).read_text(encoding="utf-8")
 
 
 def test_cli_guide(capsys):
     code, out, err = run(["guide"], capsys)
     assert code == EXIT_OK and err == ""
     assert out == _guide_text()
+
+
+@pytest.mark.parametrize(
+    ("topic", "name"), [("idea", "from_idea_to_test.md"), ("results", "for_llm_clients.md")]
+)
+def test_cli_guide_topic(topic, name, capsys):
+    code, out, err = run(["guide", "--topic", topic], capsys)
+    assert code == EXIT_OK and err == ""
+    assert out == _guide_text(name)
+
+
+def test_cli_guide_unknown_topic(capsys):
+    code, out, err = run(["guide", "--topic", "ideas"], capsys)
+    assert code != EXIT_OK and out == "" and "idea" in err and "results" in err
+
+
+def test_results_guide_sends_to_the_idea_guide():
+    text = _guide_text()
+    assert "(from_idea_to_test.md)" in text and "quant-lab guide --topic idea" in text
 
 
 def test_guide_content():

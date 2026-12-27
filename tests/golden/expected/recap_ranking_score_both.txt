@@ -1,0 +1,3 @@
+On AAA, BBB, CCC, DDD. Each name's score is the 63-day change of the price. A name whose score cannot be computed at a decision gets no position. Buy the scores above 0, in proportion, and sell short the scores below 0, in proportion.
+with 50 % of the money, buys the scores above 0, in proportion; with 50 % of the money, sells short the scores below 0, in proportion
+you (share of the money: default)

@@ -293,6 +293,53 @@ again for a part from before another session closed, and for one settled without
 and from a store, to 1e-9. It runs only where the installed market-data has `price_history`, and is skipped elsewhere
 (the `[dev]` extra does not install it).
 
+## From a draft to a recap
+
+`quant_lab.brief` turns a short draft into a sheet, and the sheet into one page a person can say yes or no to.
+
+- `complete(draft, frozen, idea_id=...)` needs only `signal`. The data blocks come from the frozen folder; `id` and
+  `family` are both `idea_id`, so every version of an idea is counted together. What the draft leaves out is filled from
+  `brief.DEFAULTS` and recorded as `default` in `brief.decided`; what the draft gives is recorded as `person`, unless its
+  own `brief.decided` says `default` (a choice the client made). After it, `validate_sheet` has no open question.
+  A start before the first day the signal can be computed is moved to that day. When prices are known some minutes after
+  the close, `schedule.close_margin` waits for them (`sheet.MARGIN_MAX_MINUTES` at most). A short side nobody asked for is
+  closed in the sheet itself (`quantile.short: none`, `top_k.short_k: 0`, else `long_only`). A block of the wrong kind is
+  `[draft_incomplete]` with its field; a rule that can be computed at no decision is `[prices_too_late]` (or
+  `[prices_missing]`), with what makes it computable, tried on the data first. A ranking of one instrument is
+  `[ranking_needs_names]`, a portfolio that can hold nothing `[never_trades]`.
+- `write_sheet(sheet, frozen)` writes the sheet in the frozen folder, where its relative source path resolves. The file
+  name carries a hash of its content, so another version never replaces it.
+- `recap(sheet, frozen, ledger=...)` gives the sentences, a table (the choice, and whether `you` or a `default` decided it),
+  the prices found, notes, and what the data can conclude. The page is short: related settings share a row, which
+  names the parts another one chose (`you (cash: default)`), and `Recap.details` (in `--format json` too) has every setting
+  in a row of its own. It ends with "Does this look right? Shall I run it? (yes / no)".
+  It is a question: nothing records a yes, and `backtest run` asks for none.
+
+The recap says what runs. It is written from the sheet, never from a text about it: the words of a signal are those of
+`explain`, the exact formulas are beside them, and any value away from its default without a row of its own is listed as
+"Also set". A sheet that reads other data than the folder (`[recap_other_data]`), that the engine would refuse
+(`[sheet_invalid]`) or whose folder changed (`[frozen_changed]`, which `backtest run` checks too) has no recap. `–` in the
+last column means that nobody is on record for the choice.
+
+The try number is the one the run will count: the variant hash, the data and the model's code, in the family's ledger. A
+first run is 1, a new version adds one, a version already run adds none. Without a readable ledger, or with one whose chain is
+broken, it is unknown, never 1.
+
+The row of positions states the most a run can hold, on each side, in money and in instruments. The figures are read off the
+run's own portfolio constructor (`positions`), caps and names that run out included.
+
+`Recap.warning` comes before the table: a rule that cannot be computed at 20 % of the decisions or more. Every session a
+formula reads counts (`rules.sessions_read`), not the last one alone: a day without a price leaves every window over it
+unknown.
+
+`short_answer(run_dir)` is the first thing to say of a completed run: a `warning` when the look-ahead test failed, the book
+went bankrupt, or the run cannot be judged or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
+engine's two sentences, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
+filled. A run whose journal fails its check gives no answer (`[journal_check_failed]`).
+
+The report of a run whose sheet has a `brief` opens with the same table, under "What was tested",
+and with the notes on its data, read from the `freeze.json` that `backtest run` copies into the run directory.
+
 ## Clocks
 
 - **Decisions.** Each decision is a session of the schedule; its instant `t_d` is, by default
@@ -2496,7 +2543,8 @@ examples never enter `model_dump`, so they change no sheet hash.
 
 The backtest commands print JSON on stdout (`--json` is accepted and changes nothing; `explain --text` prints
 the plain text instead) and name no absolute path. `quant-lab guide` prints the
-[guide for language-model clients](../src/quant_lab/guides/for_llm_clients.md) (package data) and exits `0`.
+[guide for language-model clients](../src/quant_lab/guides/for_llm_clients.md) (package data) and exits `0`;
+`quant-lab guide --topic idea` prints the one [from an idea to a test](../src/quant_lab/guides/from_idea_to_test.md).
 `quant-lab schema strategy` prints `strategy_schemas()`
 (the bare `quant-lab schema` prints these with the study, pre-registration and result schemas).
 
@@ -2571,6 +2619,10 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
   same lock and rule; a bad sheet without `--out` writes nothing. `--out` on a file, or an input sheet that is
   one of the run directory's `RUN_FILES` (`run sheet.yaml --out .`, `run RUN/sheet.yaml --out RUN`), is
   `[bad_out_dir]` before anything is written.
+- `quant-lab backtest recap SHEET` prints the recap of a sheet beside its frozen data. With `--data DIR`, `SHEET` is a draft
+  (`id` and `signal` at least): it is completed, and the sheet to run is written in `DIR` and named on stderr (Markdown) or
+  in `sheet_file` (`--format json`). `--ledger PATH|off` as for `run`. It runs and records nothing.
+- `quant-lab backtest answer RUN_DIR` prints `short_answer` as JSON, or as a few lines to read out (`--format md`).
 - `quant-lab backtest status DIR` exits 1 when the observed state is `failed` (an interrupted run included), 0
   otherwise, the status printed either way. It prints `status.json` (`state` `running`, `completed` or `failed`; `phase`,
   `done`, `total`, `error`, `updated_at`) through `jobs.observed_status`: a `running` status whose run lock no
@@ -2624,10 +2676,11 @@ still exits `1`; with a vacuous look-ahead test as well, the code is `3` and bot
 
 ## For MCP clients
 
-Start with the one-page [guide for language-model clients](../src/quant_lab/guides/for_llm_clients.md)
-(`quant-lab guide` prints it; it ships in the package): what to ask before a run, what to show after it (the two
-sentences first), what to offer (`conclusion.next` only), and three rules with their reason. What follows is the
-field reference behind it.
+Start with the two guides that ship in the package. [From an idea to a test](../src/quant_lab/guides/from_idea_to_test.md)
+(`quant-lab guide --topic idea`): what to ask, how to turn words into a signal, the recap and the yes before a run. The
+[guide for language-model clients](../src/quant_lab/guides/for_llm_clients.md) (`quant-lab guide`): what to show after a
+run (the two sentences first), what to offer (`conclusion.next` only), and three rules with their reason. What follows is
+the field reference behind them.
 
 A client that drives the commands for a user (a brainstorm, then a run) reads these.
 
@@ -3062,6 +3115,12 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | `explain` block order | header, period, universe (sources and classes), schedule, signal, portfolio, execution, cash and costs, hypothesis, evaluation | `explain.BLOCKS` | [OURS] |
 | `explain` relabelling threshold stated | `nulls.kind: auto` relabels when the median universe has at least 10 names | `explain.RELABEL_MEDIAN_MIN` | spec (10 entities); the median [OURS] |
 | one entity in `explain` | a static universe of exactly one entity | `explain` | [OURS] |
+| defaults of a draft | daily, at the close; 5 bp a trade; cash earns nothing; equal slots; long only unless a short is asked; excess return above cash, useful gain 1 %; the equal-weight book beside, at full exposure; no shuffle test; return a year and volatility shown | `brief.DEFAULTS` | [OURS] |
+| start of a completed draft | the first day an instrument has the signal's longest window behind it, when the draft asks for none or an earlier one | `brief.complete` | [OURS] |
+| time to run | 10 ms a decision and 3 s to start, one instrument, 4 cores, rounded up to the minute; several instruments and the shuffle test are said to take longer | `brief.RUN_SECONDS_PER_DECISION`, `RUN_SECONDS_TO_START` | [OURS]: measured |
+| a rule often not computable | said before the recap's table from 20 % of the decisions | `brief.BLIND_SHARE_FIRST` | [OURS] |
+| risk of a large multiple | said when `portfolio.gross` is above 3: the move that loses everything | `brief.GROSS_RISK_FROM` | [OURS] |
+| names a recap lists | 5 in the sentence, 10 found in the data table (those missing are all listed) | `brief.NAMES_SHOWN`, `COVERAGE_SHOWN` | [OURS] |
 | a store covers a period | its first and last prices are within 5 sessions of the period's | `connect.market.STORE_EDGE_SESSIONS` | [OURS] |
 | a store holds the days between | at most 2 % of the period's sessions missing between its first and last prices | `connect.market.STORE_MISSING_SHARE` | [OURS] |
 | a file's split compared with its closes | factors outside 0.67 to 1.5, prices on adjacent sessions; refused when the move is within 10 % of none or of `f`, and not nearer `1 / f` (log scale) | `connect.files.SPLIT_CHECK_BAND`, `SPLIT_FIT_TOLERANCE` | [OURS] |

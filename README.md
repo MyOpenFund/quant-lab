@@ -163,7 +163,8 @@ or *cannot answer* (a part of the test could not run; each reason comes with its
 answer, not a failure. Tested figures are given as an annual Sharpe ratio: the gain a year divided by how much
 the returns move in a year. Before a run, `quant-lab backtest validate strategy.yaml` says what the data can
 conclude on (`can_conclude`: the Sharpe ratio these years and this many tries can tell apart from luck). A
-language model that drives the commands for someone reads `quant-lab guide` first
+language model that drives the commands for someone reads `quant-lab guide --topic idea` before a run and
+`quant-lab guide` after it
 ([docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#the-conclusion)).
 
 A backtest is easy to flatter after the fact, so each sheet registers one quantity (excess return, alpha, active

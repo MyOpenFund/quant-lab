@@ -100,6 +100,7 @@ __all__ = [
     "first_release_curve",
     "load_strategy_result",
     "read_result",
+    "run_sheet",
 ]
 
 STRATEGY_RESULT_SCHEMA = "quant-lab/backtest-result/v1"
@@ -1053,7 +1054,7 @@ _SINCE_WORDS = {
 }
 
 
-def _run_sheet(d: Path, result: StrategyResult):
+def run_sheet(d: Path, result: StrategyResult):
     """The run's own sheet: ``sheet.yaml`` in the run directory when it loads and hashes to the result's sheet hash,
     today's or an earlier revision's (``sheet.earlier_sheet_hash``); else None (a sheet missing, refused, its model
     not installed, or edited)."""
@@ -1139,7 +1140,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
     ``search.resolve_ledger``: ``QUANT_LAB_LEDGER``, else ``~/.quant-lab/ledger/``; ``"off"`` reads none). The
     run's ledger run id and prefix hash, its p and its leg come from the result; its sheet hash, variant and family
     from its start entry in the ledger (``search.since_run``); ``sheet.yaml`` only for the useful gain of a result
-    without a conclusion (``_run_sheet``). The conclusion at the run is ``conclusion.conclusion_of``, today's
+    without a conclusion (``run_sheet``). The conclusion at the run is ``conclusion.conclusion_of``, today's
     ``_conclusion_now``; ``plain`` starts with both (``_conclusion_line``). A result
     written before results carried their ledger run id (``ledger`` absent) is matched by content
     (``_match_by_content``, notice ``run_matched_by_content``). An unreadable ledger is ``ledger_changed``
@@ -1240,7 +1241,7 @@ def read_result(run_dir: str | Path, *, ledger: str | Path | None = None) -> Rea
             count=since.unhashed_starts))  # fmt: skip
     _then_vs_recorded(result, since, leg, notices)
     block = conclusion_of(
-        result, sheet=None if result.conclusion is not None else _run_sheet(Path(run_dir), result)
+        result, sheet=None if result.conclusion is not None else run_sheet(Path(run_dir), result)
     )
     now = _conclusion_now(result, block, since)
     head = _headline(result, since)

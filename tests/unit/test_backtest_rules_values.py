@@ -12,7 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from quant_lab.backtest import rules
-from quant_lab.backtest.rules import RSI_WARMUP, TIE_TOL, evaluate, lookback, parse_rule
+from quant_lab.backtest.rules import RSI_WARMUP, TIE_TOL, evaluate, lookback, parse_rule, sessions_read
 
 X = math.nan
 CLOSE = [10, 11, 12, 11, 10, 9, 10, 12, 14, 13, 12, 12]
@@ -395,3 +395,30 @@ def test_a_constant_on_the_levels_changes_no_ratio_and_no_condition(text, raw, c
     want = one * c if text in LEVELS else one
     assert np.array_equal(np.isnan(one), np.isnan(other))
     assert other[:, 0].tolist() == pytest.approx(want[:, 0].tolist(), rel=1e-9, abs=1e-9 * c, nan_ok=True)
+
+
+@pytest.mark.parametrize(
+    ("text", "read"),
+    [
+        ("close", {0}),
+        ("previous(close, 1) > previous(close, 3)", {1, 3}),
+        ("average(close, 4)", {0, 1, 2, 3}),
+        ("average(previous(close, 2), 3)", {2, 3, 4}),
+        ("change(close, 5)", {0, 5}),
+        ("volatility(3)", {0, 1, 2, 3}),
+        ("crosses_above(close, previous(close, 2))", {0, 1, 2, 3}),
+        ("rsi(2)", set(range(11))),
+        ("min(close, highest(close, 2)) > 0", {0, 1}),
+        ("2", set()),
+    ],
+)
+def test_the_sessions_a_value_reads(text, read):
+    """Exactly those: without a price on one of them the value is unknown, and no other day matters."""
+    node = parse_rule(text)
+    assert sessions_read(node) == read
+    n = lookback(node) + 3
+    level = 100.0 + np.cumsum(np.random.default_rng(5).normal(size=(n, 1)), axis=0)
+    for back in range(n):
+        printed = np.ones((n, 1), dtype=bool)
+        printed[n - 1 - back] = False
+        assert np.isnan(evaluate(node, level, printed)[-1, 0]) == (back in read), back

@@ -6,6 +6,20 @@
   (`freeze_file`), or a store or a live provider through market-data (`freeze_market`, new extra `[market]`),
   written once in the format the engine reads, with what was asked, found and left out. `load_frozen` refuses a
   folder that changed; `live_estimate` says how long a live read takes on a free key.
+- **A guide from an idea to a test** (`quant-lab guide --topic idea`, package data
+  `quant_lab/guides/from_idea_to_test.md`), for a language model that helps someone test a trading idea: what to ask and
+  what to leave to the defaults, how to turn words into a signal written as a formula, one recap and one yes before
+  anything runs, one warning and then the person decides, six worked examples. `quant-lab guide` still prints the guide
+  to results, whose part on what to do before a run now points to the new one.
+- **From a draft to a recap** (`quant_lab.brief`; `quant-lab backtest recap`): a draft with a signal becomes a sheet, the
+  defaults filled and marked, then one page that says what would run, on which prices, chosen by whom and as which try. It
+  ends with a question and runs nothing. `backtest run` refuses a frozen folder that changed.
+  A rule that could be computed at no decision is refused with what to change; one that often cannot be says so first.
+- **The short answer** (`brief.short_answer`; `quant-lab backtest answer`): the figures asked for, the worst fall, the
+  engine's two sentences, the try number and what to do next, as stored; it says when the rule never traded.
+  A failed look-ahead test, a bankruptcy or a run off the ledger is a `warning`, before any figure.
+- The report of a run whose sheet has a `brief` opens with what was tested, who chose what, and the notes on its data
+  (`backtest run` keeps the `freeze.json` of its data in the run directory). Without a `brief` it does not change.
 - **A run on one instrument takes about a third of the time** (20 years of daily decisions, look-ahead test
   included), with the same files byte for byte. Each decision's new rows are read from arrays
   (`PointInTimeView.rows_since`), the calendar answers from plain dates, and `RunOptions.workers` (`backtest run
