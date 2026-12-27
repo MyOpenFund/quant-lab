@@ -487,12 +487,11 @@ def _subject(reference: str, words: str, *, short: bool, one: bool) -> str:
     if reference in ("cash", "benchmark"):
         return words
     them = "it" if one else "them"
-    return f"selling {them} short that way" if short else f"holding {them} that way"
+    return f"{f'selling {them} short' if short else f'holding {them}'} at that average position"
 
 
-EXPOSURE_APART = 0.2
-"""How far from 100 % of the money the average position is when the answer about a benchmark says it [OURS: the net
-leg's default threshold]: beyond, part of a lead or a shortfall is the size of the position."""
+EXPOSURE_APART = 0.1
+"""How far from 100 % of the money the average position is when the answer about a benchmark says it [OURS]: beyond, part of a lead or a shortfall is the size of the position."""
 
 MONEY_QUESTION = "Does it make money?"
 BEAT_QUESTION = "Does it beat {words}?"
@@ -511,9 +510,13 @@ TEMPLATES: dict[str, str] = {
     "beats.yes": "Yes: by {{ numbers.lead_size | pct }} a year",
     "beats.no": "No: behind by {{ numbers.lead_size | pct }} a year",
     "beats.even": "Even: the same return a year",
-    "beats.gained": " ({{ gain.subject }} gained {{ numbers.reference_size | pct }} a year).",
-    "beats.lost": " ({{ gain.subject }} lost {{ numbers.reference_size | pct }} a year).",
-    "beats.level": " ({{ gain.subject }} neither gained nor lost).",
+    "beats.gained": " ({{ gain.subject }} gained {{ numbers.reference_size | pct }} a year",
+    "beats.lost": " ({{ gain.subject }} lost {{ numbers.reference_size | pct }} a year",
+    "beats.level": " ({{ gain.subject }} neither gained nor lost",
+    "beats.held.gained": "; {{ gain.holding_words }} gained {{ numbers.holding_size | pct }} a year",
+    "beats.held.lost": "; {{ gain.holding_words }} lost {{ numbers.holding_size | pct }} a year",
+    "beats.held.level": "; {{ gain.holding_words }} neither gained nor lost",
+    "beats.end": ").",
     "beats.yes.days": "Yes: its average day does better. No return a year can be given for this comparison.",
     "beats.no.days": "No: its average day does worse. No return a year can be given for this comparison.",
     "beats.even.days": "Even: its average day does the same.",
@@ -873,6 +876,15 @@ def _judged_words(leg: Leg, words: str, compounded: float | None) -> str:
     return f"lead over {words}" if est > 0.0 else f"shortfall against {words}"
 
 
+def _simply_held(body: Mapping[str, Any]) -> float | None:
+    """The compounded return a year of holding the instruments in equal parts with all of the money: the baseline a result
+    shows beside the rule. None without one, when it is held at another size, or when it went bankrupt."""
+    for b in body.get("baselines") or []:
+        if b.get("name") == "equal_weight" and _num(b.get("exposure")) == 1.0 and b.get("bankrupt") is None:
+            return _num((b.get("metrics") or {}).get("cagr"))
+    return None
+
+
 def _gain(
     body: Mapping[str, Any], leg: Leg | None, net_mean_annual: float | None, reference_compounded: float | None = None,
     benchmark_compounded: float | None = None, shuffle: Mapping[str, Any] | None = None,
@@ -914,10 +926,10 @@ def _gain(
         "thing": "gain" if leg is None else _thing(leg), "judged": "result" if leg is None else _judged_words(leg, words, comp),
         "judged_short": "result",
         "bankrupt_session": None, "read_ahead": False, "journal_broken": False,
-        "subject": None, "held_words": None, "questions": [], "text": "",
+        "holding_compounded": None, "holding_words": None, "subject": None, "held_words": None, "questions": [], "text": "",
     }  # fmt: skip
     out["judged_short"] = out["judged"].split()[0]
-    sizes: dict[str, Any] = {"lead_size": None, "reference_size": None,
+    sizes: dict[str, Any] = {"lead_size": None, "reference_size": None, "holding_size": None,
                              "costs_annual": None if cost is None else cost * PERIODS_PER_YEAR}  # fmt: skip
 
     def say(*keys: str) -> str:
@@ -973,6 +985,14 @@ def _gain(
     one = about["names"] == 1 or leg.reference == "scaled_benchmark"
     asked = "benchmark" if ref_words != words else leg.reference
     out["subject"] = _subject(asked, ref_words, short=short, one=one)
+    # the matched book sits at the rule's average position: people also expect the return of simply holding it
+    plain: list[str] = []
+    if leg.reference == "matched_book":
+        whole = out["holding_compounded"] = _simply_held(body)
+        if whole is not None and (at is None or round(abs(at - 1.0), 2) > 0.0):
+            out["holding_words"] = "simply holding it" if one else "simply holding them in equal parts"
+            sizes["holding_size"] = abs(whole)
+            plain = ["beats.held." + {"yes": "gained", "no": "lost", "even": "level"}[_side(_shown(whole))]]
     money_text = say(f"money.{money or 'unknown'}")
     alone = (
         leg.reference == "cash"
@@ -987,7 +1007,7 @@ def _gain(
         sizes["lead_size"], sizes["reference_size"] = abs(lead) / 100.0, abs(ref)
         beats = _side(lead)
         moved = {"yes": "gained", "no": "lost", "even": "level"}[_side(_shown(ref))]
-        beats_text = say(f"beats.{beats}", f"beats.{moved}")
+        beats_text = say(f"beats.{beats}", f"beats.{moved}", *plain, "beats.end")
         eaten = beats == "no" and before is not None and _shown(before) > _shown(ref)
     elif leg.estimate is None:
         beats, beats_text, eaten = None, say("beats.unmeasured"), False
@@ -1019,7 +1039,7 @@ def _gain(
             sizes["reference_size"] = abs(reference_compounded)
             out["subject"] = _subject(leg.reference, words, short=short, one=one)
             moved = {"yes": "gained", "no": "lost", "even": "level"}[_side(_shown(reference_compounded))]
-            tail += say("beats.other", f"beats.{moved}")
+            tail += say("beats.other", f"beats.{moved}", "beats.end")
             sizes["reference_size"] = abs(ref)
             out["subject"] = _subject(asked, ref_words, short=short, one=one)
     if alone:  # cash that earns nothing: the two questions are one
@@ -1055,23 +1075,42 @@ def gain_questions_of(
     figure missing, a link, or a result whose figures cannot be trusted). ``block``: its ``conclusion`` when read apart."""
     block = body.get("conclusion") if block is None else block
     block = block if isinstance(block, Mapping) else {}
+    again = _rebuilt(body, block)
+    if again is None:
+        return gain_questions(block), None
+    return again["questions"], f"{REBUILT} It said: \u201c{block['gain']['text']}\u201d"
+
+
+def conclusion_text_of(body: Mapping[str, Any], block: Mapping[str, Any] | None = None) -> str | None:
+    """The conclusion sentence to show with ``gain_questions_of``: as stored, but for a rebuilt result, whose "this gain"
+    names what it judged, as a new result does (a lead over what it was compared with is not a gain in money)."""
+    block = body.get("conclusion") if block is None else block
+    block = block if isinstance(block, Mapping) else {}
+    text = block.get("text")
+    again = _rebuilt(body, block)
+    if again is None or not isinstance(text, str):
+        return text if isinstance(text, str) else None
+    return re.sub(
+        r"\b(this|the) (?:gain|loss|shortfall|result)(?= could be luck| is unlikely| clears| is not told apart)",
+        lambda m: f"{m.group(1)} {again['judged']}", text,
+    )  # fmt: skip
+
+
+def _rebuilt(body: Mapping[str, Any], block: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The gain block of an older result worked out again, None when it needs nothing or its figures do not allow it."""
     gain = block.get("gain")
-    as_written = gain_questions(block)
-    if not as_written or isinstance(gain.get("questions"), list) or integrity_reasons(body):
-        return as_written, None
+    if not gain_questions(block) or isinstance(gain.get("questions"), list) or integrity_reasons(body):
+        return None
     try:
         leg, ref = leg_of(body), _num(gain.get("reference_compounded"))
         shuffle = (block.get("numbers") or {}).get("shuffle")
         again, _ = _gain(body, leg, _num(gain.get("net_annual")), ref, None, shuffle)
     except (AttributeError, KeyError, TypeError, ValueError):  # a damaged result keeps its line
-        return as_written, None
+        return None
     whole = again["compounded"] is not None and all(
         x["answer"] is not None and (x["id"] == "money" or ref is not None) for x in again["questions"]
     )
-    if not whole or gain.get("read_ahead") or gain.get("journal_broken"):
-        return as_written, None
-    said = f"{REBUILT} It said: \u201c{gain['text']}\u201d"
-    return again["questions"], said
+    return None if not whole or gain.get("read_ahead") or gain.get("journal_broken") else again
 
 
 REBUILT = "These answers are rebuilt from the figures this older result stored."

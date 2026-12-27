@@ -41,6 +41,7 @@ from quant_lab.backtest.conclusion import (
     SENTENCE_PCT_DECIMALS,
     SHUFFLE_WORDS,
     conclusion_of,
+    conclusion_text_of,
     fill,
     gain_questions_of,
 )
@@ -1751,7 +1752,7 @@ def short_answer(run_dir: str | Path, *, usual_ledger: bool = False) -> dict[str
     brief = None if sheet is None else sheet.brief
     asked = DEFAULTS["brief.asked_for"] if brief is None else brief.asked_for
     block = conclusion_of(result)
-    questions, rebuilt = gain_questions_of(result.model_dump(mode="json", by_alias=True), block)
+    questions, rebuilt = gain_questions_of(body := result.model_dump(mode="json", by_alias=True), block)
     counts = (result.search or {}).get("counts") or {}
     with (d / "journal.jsonl").open(encoding="utf-8") as fh:
         never = not any(json.loads(line).get("trades") for line in fh if line.strip())
@@ -1762,7 +1763,7 @@ def short_answer(run_dir: str | Path, *, usual_ledger: bool = False) -> dict[str
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
         "questions": questions,
         "rebuilt": rebuilt,
-        "conclusion": result.plain.conclusion_text or block.get("text"),
+        "conclusion": conclusion_text_of(body, block) or result.plain.conclusion_text,
         "try_number": counts.get("family_variants"),
         "count_note": _count_note(result, usual_ledger),
         "next": [_with_plain(a) for a in block.get("next") or []],

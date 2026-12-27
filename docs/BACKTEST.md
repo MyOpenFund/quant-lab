@@ -2120,12 +2120,14 @@ test: a book can lose money and beat its benchmark, or the reverse, and neither 
 - `money`: the compounded return a year after costs. `answer` is its side of zero: `yes`, `no`, or `even` at the
   precision shown.
 - `beats`: that return less the reference's, both as shown, so that a reader can check the figure: "Yes: by 0.9 % a year
-  (SPY lost 3.0 % a year)", the reference always by its name ("holding it that way" for the same instrument). The question names the reference in plain words: cash, the benchmark by its name, "the same
+  (SPY lost 3.0 % a year)", the reference always by its name ("holding it at that average position" for the same
+  instrument, followed by what simply holding it with all of the money made, `gain.holding_compounded`: the `equal_weight`
+  baseline shown beside, null when the result has none at an exposure of 1 or it went bankrupt). The question names the reference in plain words: cash, the benchmark by its name, "the same
   instrument held all the time at the same average position" (`matched_book`; "the same instruments held in equal parts
   …" for several; "sold short" for a book that is short on average). For an `active_return` or `alpha` hypothesis it is the benchmark the person named, held in full
   (`gain.benchmark_compounded`), also when the test judges the net leg; the answer then names the other comparison and its figure. Without a compounded figure on both sides it says
   which average day does better. `answer` is about beating, whatever the hypothesis says; for `less` a sentence adds
-  whether the hypothesis holds. Against a benchmark, when the average position (`exposure.target_mean`) is more than 20
+  whether the hypothesis holds. Against a benchmark, when the average position (`exposure.target_mean`) is more than 10
   points from 100 % (`conclusion.EXPOSURE_APART`), it says so: "On average it held 200 % of the money: part of the difference
   is how much it held, not what it chose".
 - `link`: alone for a `signal_link` hypothesis, which is no return.
@@ -2134,7 +2136,8 @@ The benchmark question comes first for an `active_return` or `alpha` hypothesis,
 earned nothing the two are one, and `money` stands alone. A bankrupt book, a cut run and a run without a hypothesis have
 `money` alone. `answer` is null when there is nothing to say yes or no to. `gain.text` is all of it in one paragraph.
 A result written by 0.1.0 keeps its one gain line. The short answer and the report answer the two questions from the
-figures it stored, and say that they did (`rebuilt`, with the old line); when a figure is missing they show the old line. A
+figures it stored, and say that they did (`rebuilt`, with the old line); the conclusion shown with
+them then says "this lead over …" where the older one said "this gain"; when a figure is missing they show the old line. A
 sentence adds "its trading costs, x % a year, put it behind" only when adding them back to the compounded return shown puts
 it ahead of the reference shown (`costs.mean_cost`: trading costs, without borrowing or financing).
 
@@ -3105,7 +3108,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
 | null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
 | shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
-| average position said beside a benchmark | more than 0.2 (20 points of the money) from 1, the net leg's default threshold | `conclusion.EXPOSURE_APART` | [OURS] |
+| average position said beside a benchmark | more than 0.1 (10 points of the money) from 1 | `conclusion.EXPOSURE_APART` | [OURS] |
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
 | hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |
 | tries before a run | the family's recorded variants, plus one unless this variant hash is recorded; one without a ledger | `validate.validate_sheet` (`ledger`) | [OURS] (raw variants: pessimistic against N_eff) |

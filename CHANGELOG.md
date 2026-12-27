@@ -10,7 +10,8 @@
   answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words, and the
   short answer and the report work the two questions out again from their stored figures, saying so.
 - **A lead that is only a bigger position says so.** Beside a benchmark, an average position far from 100 % is told ("On average
-  it held 200 % of the money"), and what the market explains is said without beta or alpha.
+  it held 200 % of the money"), a comparison at the rule's average position also gives what simply holding the instrument
+  made (`conclusion.gain.holding_compounded`), and what the market explains is said without beta or alpha.
 - **Beat a benchmark from a draft.** `hypothesis: {benchmark: SPY}` is enough: the question becomes whether the idea beats SPY,
   which is compared with and not traded ("SPY: only to compare"). The test judges the lead over SPY
   itself. The recap has a row that says which question the test answers. The guide from an idea to a test asks "make money, or

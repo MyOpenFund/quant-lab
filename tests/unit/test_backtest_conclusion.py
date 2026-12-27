@@ -667,7 +667,7 @@ def test_gain_line_leads_with_the_compounded_return():
 def test_sentences_speak_only_of_compounded_returns_and_sharpe_ratios():
     from quant_lab.report.lint import PLACEHOLDER
 
-    allowed = {"gain.compounded", "numbers.lead_size", "numbers.reference_size", "numbers.costs_annual",
+    allowed = {"gain.compounded", "numbers.lead_size", "numbers.reference_size", "numbers.costs_annual", "numbers.holding_size",
                "numbers.useful_gain", "numbers.null_p"}  # fmt: skip
     texts = list(cm.TEMPLATES.values()) + list(cm.WHY.values())
     for t in texts:
@@ -1335,18 +1335,18 @@ def matched(b):
 @pytest.mark.parametrize(
     ("made", "other", "money", "beats"),
     [
-        (0.08, 0.06, "Yes: +8.0 % a year after costs.", "Yes: by 2.0 % a year (holding it that way gained 6.0 % a year)."),
-        (0.08, -0.03, "Yes: +8.0 % a year after costs.", "Yes: by 11.0 % a year (holding it that way lost 3.0 % a year)."),
-        (0.014, 0.06, "Yes: +1.4 % a year after costs.", "No: behind by 4.6 % a year (holding it that way gained 6.0 % a year)."),
-        (0.06, 0.06, "Yes: +6.0 % a year after costs.", "Even: the same return a year (holding it that way gained 6.0 % a year)."),
-        (0.02, 0.0, "Yes: +2.0 % a year after costs.", "Yes: by 2.0 % a year (holding it that way neither gained nor lost)."),
-        (-0.021, -0.03, "No: -2.1 % a year after costs.", "Yes: by 0.9 % a year (holding it that way lost 3.0 % a year)."),
-        (-0.05, -0.03, "No: -5.0 % a year after costs.", "No: behind by 2.0 % a year (holding it that way lost 3.0 % a year)."),
-        (-0.021, 0.06, "No: -2.1 % a year after costs.", "No: behind by 8.1 % a year (holding it that way gained 6.0 % a year)."),
-        (-0.03, -0.03, "No: -3.0 % a year after costs.", "Even: the same return a year (holding it that way lost 3.0 % a year)."),
-        (0.0002, -0.03, "Even: it neither gained nor lost after costs.", "Yes: by 3.0 % a year (holding it that way lost 3.0 % a year)."),
-        (0.0, 0.03, "Even: it neither gained nor lost after costs.", "No: behind by 3.0 % a year (holding it that way gained 3.0 % a year)."),
-        (0.0, 0.0, "Even: it neither gained nor lost after costs.", "Even: the same return a year (holding it that way neither gained nor lost)."),
+        (0.08, 0.06, "Yes: +8.0 % a year after costs.", "Yes: by 2.0 % a year (holding it at that average position gained 6.0 % a year)."),
+        (0.08, -0.03, "Yes: +8.0 % a year after costs.", "Yes: by 11.0 % a year (holding it at that average position lost 3.0 % a year)."),
+        (0.014, 0.06, "Yes: +1.4 % a year after costs.", "No: behind by 4.6 % a year (holding it at that average position gained 6.0 % a year)."),
+        (0.06, 0.06, "Yes: +6.0 % a year after costs.", "Even: the same return a year (holding it at that average position gained 6.0 % a year)."),
+        (0.02, 0.0, "Yes: +2.0 % a year after costs.", "Yes: by 2.0 % a year (holding it at that average position neither gained nor lost)."),
+        (-0.021, -0.03, "No: -2.1 % a year after costs.", "Yes: by 0.9 % a year (holding it at that average position lost 3.0 % a year)."),
+        (-0.05, -0.03, "No: -5.0 % a year after costs.", "No: behind by 2.0 % a year (holding it at that average position lost 3.0 % a year)."),
+        (-0.021, 0.06, "No: -2.1 % a year after costs.", "No: behind by 8.1 % a year (holding it at that average position gained 6.0 % a year)."),
+        (-0.03, -0.03, "No: -3.0 % a year after costs.", "Even: the same return a year (holding it at that average position lost 3.0 % a year)."),
+        (0.0002, -0.03, "Even: it neither gained nor lost after costs.", "Yes: by 3.0 % a year (holding it at that average position lost 3.0 % a year)."),
+        (0.0, 0.03, "Even: it neither gained nor lost after costs.", "No: behind by 3.0 % a year (holding it at that average position gained 3.0 % a year)."),
+        (0.0, 0.0, "Even: it neither gained nor lost after costs.", "Even: the same return a year (holding it at that average position neither gained nor lost)."),
         (None, 0.03, "Not known: its return a year cannot be compounded.",
          "Yes: its average day does better. No return a year can be given for this comparison."),
         (0.05, None, "Yes: +5.0 % a year after costs.",
@@ -1387,7 +1387,7 @@ def test_what_is_compared_is_said_for_one_and_for_several():
         "the same instruments held in equal parts all the time at the same average position"
         in several["text"]
     )
-    assert "(holding them that way gained 2.0 % a year)" in several["text"]
+    assert "(holding them at that average position gained 2.0 % a year)" in several["text"]
     older = concl(b, reference_compounded=0.02)["gain"]["text"]  # the result does not say how many
     assert "the same holdings kept all the time at the same average position" in older
 
@@ -1419,7 +1419,7 @@ def test_a_relative_question_comes_first_and_is_about_the_benchmark(quantity):
     assert "this lead over SPY held at the same average position could be luck" in c["text"]
     # the two comparisons are named when the test judges another one than the question's
     assert c["gain"]["questions"][0]["text"].endswith(
-        "The test below reads another comparison: SPY held at the same average position (holding it that way gained 4.0 % a year)."
+        "The test below reads another comparison: SPY held at the same average position (holding it at that average position gained 4.0 % a year)."
     )
     assert c["gain"]["gains"] == "yes"  # as before: the judged reference
 
@@ -1483,8 +1483,10 @@ def _against(b, spy=True, exposure=None, target=None):
         (-1.0, ("On average it was short for 100 % of the money: part of the difference is how much it held, not what it "
                "chose.")),
         (0.0, "On average it held 0 % of the money"),
-        (1.2, None),
-        (0.8, None),
+        (1.2, "On average it held 120 % of the money"),
+        (0.85, "On average it held 85 % of the money"),
+        (1.1, None),
+        (0.9, None),
         (None, None),
     ],
 )  # fmt: skip
@@ -1503,14 +1505,14 @@ def test_a_short_book_is_compared_with_a_short():
     c = concl(b, reference_compounded=0.02, shuffle=ONE)
     short = "the same instrument sold short all the time at the same average position"
     assert (
-        f"Does it beat {short}? Yes: by 3.0 % a year (selling it short that way gained 2.0 % a year)."
+        f"Does it beat {short}? Yes: by 3.0 % a year (selling it short at that average position gained 2.0 % a year)."
         in c["gain"]["text"]
     )
     assert f"this lead over {short} could be luck" in c["text"]
     several = concl(b, reference_compounded=0.02, shuffle=ONE | {"names": 4})["gain"]["text"]
     assert (
         "the same instruments sold short in equal parts all the time" in several
-        and "selling them short that" in several
+        and "selling them short at that average position" in several
     )
 
 
@@ -1539,7 +1541,7 @@ def test_an_older_gain_line_is_rebuilt_when_its_figures_allow():
     kept = json.loads(json.dumps(old))
     questions, said = cm.gain_questions_of(b)
     assert [(x["id"], x["answer"]) for x in questions] == [("money", "no"), ("beats", "yes")]
-    assert "by 0.9 % a year (holding it that way lost 3.0 % a year)" in questions[1]["text"]
+    assert "by 0.9 % a year (holding it at that average position lost 3.0 % a year)" in questions[1]["text"]
     assert said == ("These answers are rebuilt from the figures this older result stored. It said: "
                     f"\u201c{old['gain']['text']}\u201d")  # fmt: skip
     assert b["conclusion"] == kept  # the block stays as written
@@ -1556,6 +1558,78 @@ def test_an_older_gain_line_is_rebuilt_when_its_figures_allow():
     # a new block needs nothing
     b["conclusion"] = concl(b, reference_compounded=-0.03, shuffle=ONE)
     assert cm.gain_questions_of(b) == (b["conclusion"]["gain"]["questions"], None)
+
+
+def _shown_beside(b, cagr, exposure=1.0, **more):
+    return b | {
+        "baselines": [
+            {"name": "equal_weight", "exposure": exposure, "metrics": {"cagr": cagr}, "bankrupt": None} | more
+        ]
+    }
+
+
+def test_the_plain_holding_is_told_beside_the_matched_one():
+    """Seen in conversations: "simply holding QQQ gained 4.5 % a year" of the return at the rule's average position."""
+    b = _shown_beside(
+        _against(matched(body(cagr=-0.009, estimate=0.01 / DAY, corrected_p=0.4)), spy=False, exposure=0.23),
+        -0.03,
+    )
+    g = concl(b, reference_compounded=-0.019, shuffle=ONE)["gain"]
+    assert g["holding_compounded"] == -0.03
+    assert g["questions"][1]["text"] == (
+        "Yes: by 1.0 % a year (holding it at that average position lost 1.9 % a year; simply holding it lost 3.0 % a year)."
+    )
+    several = concl(b, reference_compounded=-0.019, shuffle=ONE | {"names": 3})["gain"]["text"]
+    assert (
+        "holding them at that average position lost 1.9 % a year; simply holding them in equal parts lost 3.0 %"
+        in several
+    )
+    up, flat = (
+        concl(_shown_beside(b, x), reference_compounded=-0.019, shuffle=ONE)["gain"]["text"]
+        for x in (0.067, 0.0)
+    )
+    assert (
+        "; simply holding it gained 6.7 % a year)." in up
+        and "; simply holding it neither gained nor lost)." in flat
+    )
+    short = _against(b, spy=False, exposure=-0.5)
+    said = concl(short, reference_compounded=0.02, shuffle=ONE)["gain"]["text"]
+    assert (
+        "(selling it short at that average position gained 2.0 % a year; simply holding it lost 3.0 % a year)"
+        in said
+    )
+    # not measured, held at another size, gone bankrupt or cut: nothing is said
+    for other in (_shown_beside(b, None), _shown_beside(b, 0.05, exposure=0.5), b | {"baselines": []},
+                  _shown_beside(b, 0.05, bankrupt="2015-01-05"), {k: v for k, v in b.items() if k != "baselines"}):  # fmt: skip
+        g = concl(other, reference_compounded=-0.019, shuffle=ONE)["gain"]
+        assert g["holding_compounded"] is None and "simply holding" not in g["text"]
+    # the two are one when the rule held all of the money, and cash or a benchmark has no other figure
+    full = concl(_against(b, spy=False, exposure=1.0), reference_compounded=-0.03, shuffle=ONE)["gain"][
+        "text"
+    ]
+    assert "simply holding" not in full
+    assert (
+        "simply holding" not in concl(_shown_beside(body(), 0.05), reference_compounded=0.01)["gain"]["text"]
+    )
+
+
+def test_the_conclusion_of_a_rebuilt_result_says_no_gain_under_a_no():
+    b = matched(body(cagr=-0.021, estimate=0.01 / DAY, corrected_p=0.4))
+    c = concl(b, reference_compounded=-0.03, shuffle=ONE)
+    old = _older(c) | {"text": c["text"].replace(f"this lead over {HELD}", "this gain")}
+    assert "this gain could be luck" in old["text"]
+    b["conclusion"] = old
+    assert cm.conclusion_text_of(b) == c["text"]  # as a new result says it
+    b["conclusion"] = old | {"text": "No useful gain: the gain is unlikely to be luck, but even its best"}
+    assert (
+        cm.conclusion_text_of(b)
+        == f"No useful gain: the lead over {HELD} is unlikely to be luck, but even its best"
+    )
+    # nothing rebuilt: as written
+    b["conclusion"] = old | {"gain": old["gain"] | {"reference_compounded": None}}
+    assert cm.conclusion_text_of(b) == old["text"]
+    b["conclusion"] = c
+    assert cm.conclusion_text_of(b) == c["text"]
 
 
 def test_a_damaged_result_keeps_its_line():
