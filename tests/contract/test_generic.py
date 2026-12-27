@@ -222,11 +222,11 @@ def test_phase_detector_catches_a_label(tmp_path):
     assert len(hits) == 2 and hits[0].startswith("stats/x.py:1:")
 
 
-def test_backtest_is_imported_only_by_cli_and_report():
+def test_backtest_is_imported_only_by_cli_brief_and_report():
     import ast
 
     src = Path(__file__).resolve().parents[2] / "src" / "quant_lab"
-    allowed = {src / "cli.py"}
+    allowed = {src / "cli.py", src / "brief.py"}
     offenders = []
     for f in src.rglob("*.py"):
         if (src / "backtest") in f.parents or f in allowed or (src / "report") in f.parents:

@@ -1929,8 +1929,17 @@ def _tries(sheet: StrategySheet, ledger) -> tuple[int, str, bool, str | None]:
     return tries, "ledger", recorded, RAW_TRIES_NOTE if tries > 1 else None
 
 
-def _can_conclude(sheet: StrategySheet, ledger) -> tuple[CanConclude | None, list[SheetProblem]]:
-    """``can_conclude`` and its ``hard_to_conclude`` warning (None when the period has no session)."""
+def can_conclude_after(sheet: StrategySheet, tries: int, recorded: bool) -> CanConclude | None:
+    """``can_conclude`` on a count of tries the caller holds: the recap counts them on the data and the model code
+    too, as the run will, while ``validate_sheet`` compares the sheet alone."""
+    return _can_conclude(sheet, None, (tries, "ledger", recorded, RAW_TRIES_NOTE if tries > 1 else None))[0]
+
+
+def _can_conclude(
+    sheet: StrategySheet, ledger, counted=None
+) -> tuple[CanConclude | None, list[SheetProblem]]:
+    """``can_conclude`` and its ``hard_to_conclude`` warning (None when the period has no session); ``counted``
+    replaces ``_tries``."""
     from quant_lab.backtest.evaluate import DECISION_LEVEL
     from quant_lab.stats.multiple import sidak_level
 
@@ -1943,7 +1952,7 @@ def _can_conclude(sheet: StrategySheet, ledger) -> tuple[CanConclude | None, lis
     if n == 0:
         return None, []
     years = n / PERIODS_PER_YEAR
-    tries, source, recorded, note = _tries(sheet, ledger)
+    tries, source, recorded, note = _tries(sheet, ledger) if counted is None else counted
     h = sheet.hypothesis
     link = h is not None and h.quantity == "signal_link"
     direction = "greater" if h is None else h.direction

@@ -72,6 +72,7 @@ __all__ = [
     "effective_useful_gain",
     "load_sheet",
     "load_sheet_raw",
+    "non_default_leaves",
     "parse_sheet",
     "raised_useful_gain",
     "sheet_hash",
@@ -1938,6 +1939,12 @@ def _variant_leaves(model: BaseModel, canonical: dict, prefix: str = "") -> dict
 
 def _excluded(path: str) -> bool:
     return any(path == p or path.startswith(p + ".") for p in VARIANT_HASH_EXCLUDED)
+
+
+def non_default_leaves(sheet: StrategySheet) -> dict[str, Any]:
+    """Every value of the sheet away from its default, dotted path to value, the fields that leave the variant hash
+    included: what a restatement of the sheet must account for."""
+    return _variant_leaves(sheet, canonical_sheet(sheet))
 
 
 def variant_fields(sheet: StrategySheet) -> dict[str, Any]:

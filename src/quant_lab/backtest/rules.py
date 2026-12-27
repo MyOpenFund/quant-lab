@@ -79,6 +79,7 @@ __all__ = [
     "parse_rule",
     "read_definitions",
     "reads_price",
+    "sessions_read",
     "unit",
 ]
 
@@ -600,6 +601,31 @@ def lookback(node: Node) -> int:
     if node.name == "rsi":
         return RSI_WARMUP * node.n + 1
     return inner + (node.n if node.name in ("change", "previous") else node.n - 1)
+
+
+def sessions_read(node: Node) -> frozenset[int]:
+    """The sessions the value at a day reads a price of, as days back (0: that day). Without a price on one of them the
+    value is unknown (NaN); a price missing on any other day changes nothing."""
+    if isinstance(node, Close):
+        return frozenset({0})
+    inner = frozenset().union(*(sessions_read(x) for x in _parts(node)))
+    if not isinstance(node, Call):
+        return inner
+    if node.name in _CROSSES:
+        back = (0, 1)
+    elif node.n is None:
+        return inner
+    elif node.name == "volatility":
+        return frozenset(range(node.n + 1))
+    elif node.name == "rsi":
+        return frozenset(range(RSI_WARMUP * node.n + 1))
+    elif node.name == "previous":
+        back = (node.n,)
+    elif node.name == "change":
+        back = (0, node.n)
+    else:
+        back = range(node.n)
+    return frozenset(i + k for i in inner for k in back)
 
 
 def _figure(value: float) -> str:

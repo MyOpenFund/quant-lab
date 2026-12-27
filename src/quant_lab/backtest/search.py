@@ -93,8 +93,10 @@ __all__ = [
     "effective_family",
     "effective_trials",
     "entry_hash",
+    "family_variant_keys",
     "inference_hash",
     "is_home_ledger",
+    "ledger_chain_broken",
     "ledger_genesis",
     "ledger_prefix",
     "ledger_route",
@@ -974,6 +976,11 @@ def _chain_problems(entries: Sequence[LedgerEntry]) -> list[str]:
     return out
 
 
+def ledger_chain_broken(entries: Sequence[LedgerEntry]) -> bool:
+    """Whether an entry was edited, removed or moved: the counts of such a ledger mean nothing, and a run refuses it."""
+    return bool(_chain_problems(entries))
+
+
 def orphan_series(root: Path, entries: list[LedgerEntry]) -> list[str]:
     """The series files under ``root`` that no entry of ``entries`` accounts for (``series/<run_id>.parquet``
     whose run has no completion and no open start), sorted: the trace of entries removed, a cut tail included,
@@ -1097,6 +1104,12 @@ class SearchCounts:
 
 def _family_starts(entries: Sequence[LedgerEntry], family: str | None) -> list[LedgerEntry]:
     return [e for e in entries if e.kind == "start" and (family is None or _entry_family(e) == family)]
+
+
+def family_variant_keys(entries: Sequence[LedgerEntry], family: str | None) -> set[tuple]:
+    """The distinct ``variant_key`` of a family's runs (``None``: the whole ledger), as ``search_counts`` counts
+    them: a run about to start is a new try when its own key is not among them."""
+    return {variant_key(e) for e in _family_starts(entries, family)}
 
 
 def search_counts(entries: Sequence[LedgerEntry], sheet) -> SearchCounts:

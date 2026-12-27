@@ -45,15 +45,20 @@ Subcommands (``quant-lab <command> --help`` for the options):
 - ``schema [study|prereg|result|strategy]``: the JSON schemas, each with its name as ``$id``; ``strategy``
   prints the three of a strategy backtest (the sheet, the backtest result, the journal line), and the bare
   ``schema`` prints every one;
-- ``backtest run|status|show|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy
+- ``backtest recap|run|answer|status|show|journal check|validate|explain|dryrun|report``: strategy backtests (see "Strategy
   backtests" in ``docs/BACKTEST.md``); ``backtest show RUN_DIR [--ledger PATH|off]`` prints a completed run's result read
   later (``read_result``: the plain line prefixed with the conclusion at the run and today, then "Šidák p on today's
   count X (on the count then Y; at the run: recorded Z by <route>)", the conclusion at the run and on today's count,
   the decision, ``since`` and the notices), exit 1 on an error or a directory not ``completed``;
+- ``backtest recap SHEET [--data DIR] [--format md|json] [--ledger PATH|off]`` (``quant_lab.brief``): what a run would
+  do, in one page ending with a question; with ``--data``, ``SHEET`` is a draft completed with the defaults and written
+  in that frozen folder. ``backtest answer RUN_DIR``: the short answer of a completed run;
 - ``data freeze --out DIR (--file FILE [--columns NAME=COLUMN ...] [--instruments A,B] | --instruments A,B
   [--mode auto|store|live]) [--start DAY] [--end DAY]``: finds prices, writes them once into ``DIR`` in the format
   a sheet reads (``quant_lab.connect``) and prints the coverage as JSON; exit 3 when an instrument is missing;
-- ``guide``: prints the guide for language-model clients (package data ``quant_lab/guides/for_llm_clients.md``);
+- ``guide [--topic idea|results]``: prints a guide for language-model clients (package data ``quant_lab/guides``):
+  ``idea``, from an idea to a test (``from_idea_to_test.md``); ``results``, the default, what to say of a result
+  (``for_llm_clients.md``);
 - ``graph-rule compare VECTORS... --rule JSON ...``: ``compare_rules`` on each vector set (an embedding
   set directory or a ``.npy`` array) and, per rule, the aggregation over the sets: the median, minimum
   and maximum of ``edge_jaccard`` (sets where it is NaN are left out and counted in ``jaccard_nan_sets``)
@@ -70,6 +75,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 from datetime import date
 from pathlib import Path
@@ -104,7 +110,10 @@ from quant_lab.backtest.jobs import (
     scrub_paths,
     write_status,
 )
-from quant_lab.connect import freeze_file, freeze_market, live_estimate
+from quant_lab.backtest.sheet import load_sheet_raw
+from quant_lab.brief import answer_markdown, complete, recap, short_answer, write_sheet
+from quant_lab.connect import freeze_file, freeze_market, live_estimate, load_frozen
+from quant_lab.connect.freeze import FREEZE_FILE, PRICES_FILE
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -667,6 +676,13 @@ def _refuse_sheet_inside(sheet_path: Path, out: Path) -> None:
         )  # fmt: skip
 
 
+def _frozen_beside(sheet, base: Path):
+    """The frozen folder ``base`` when the sheet reads its prices (``[frozen_changed]`` when it moved since its recap
+    could be shown), else None."""
+    reads = any(s.config.get("path") == PRICES_FILE for s in sheet.sources.values())
+    return load_frozen(base) if reads and (base / FREEZE_FILE).exists() else None
+
+
 def _backtest_run(args: argparse.Namespace) -> int:
     base = args.sheet.parent
     out = args.out
@@ -682,6 +698,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
         out = base / "runs" / "backtest" / sheet.id
         _refuse_sheet_inside(args.sheet, out)
     try:
+        frozen = _frozen_beside(sheet, base)
         catalog = build_sheet_catalog(sheet, base)
     except BaseException as e:
         _failed_before_run(out, e)
@@ -692,6 +709,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
         null_estimate=args.null_estimate,
     )  # fmt: skip
     res = run_backtest(sheet, catalog, options=options)
+    if frozen is not None and out.resolve() != frozen.folder.resolve():  # what the report says of the data
+        shutil.copyfile(frozen.folder / FREEZE_FILE, out / FREEZE_FILE)
     result = res.result
     check = check_journal(out)  # the files as written: result.json binds journal.jsonl
     lookahead = res.lookahead
@@ -795,8 +814,8 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
     return out
 
 
-GUIDE = ("guides", "for_llm_clients.md")
-"""The guide for language-model clients, package data under ``quant_lab``."""
+GUIDES = {"idea": "from_idea_to_test.md", "results": "for_llm_clients.md"}
+"""The guides for language-model clients by topic, package data under ``quant_lab/guides``."""
 
 
 def _day_arg(text: str) -> date:
@@ -873,15 +892,15 @@ def _data_freeze(args: argparse.Namespace) -> int:
     return EXIT_OK if all(c.found for c in frozen.coverage) and frozen.coverage else EXIT_DEGRADED
 
 
-def guide_text() -> str:
-    """The guide for language-model clients that drive the commands for a user (``quant-lab guide``)."""
+def guide_text(topic: str = "results") -> str:
+    """A guide for language-model clients that drive the commands for a user (``quant-lab guide --topic``)."""
     from importlib.resources import files
 
-    return files("quant_lab").joinpath(*GUIDE).read_text(encoding="utf-8")
+    return files("quant_lab").joinpath("guides", GUIDES[topic]).read_text(encoding="utf-8")
 
 
 def _guide(args: argparse.Namespace) -> int:
-    sys.stdout.write(guide_text())
+    sys.stdout.write(guide_text(args.topic))
     return EXIT_OK
 
 
@@ -975,6 +994,38 @@ def _backtest_explain(args: argparse.Namespace) -> int:
         h, note = sheet_hash_status(sheet)
         head = {"id": sheet.id, "sheet_hash": h} | ({} if note is None else {"sheet_hash_note": note})
         _print_json({"sheet": head, **ex.to_dict()})
+    return EXIT_OK
+
+
+def _backtest_recap(args: argparse.Namespace) -> int:
+    """The recap of a sheet beside its frozen data, or (``--data``) of a draft: completed, written in that folder and
+    named on stderr (Markdown) or in ``sheet_file`` (JSON). It runs nothing."""
+    if args.data is None:
+        sheet, frozen, name = load_sheet(args.sheet), load_frozen(args.sheet.parent), args.sheet.name
+    else:
+        frozen, draft = load_frozen(args.data), load_sheet_raw(args.sheet)
+        if not isinstance(draft, dict) or not isinstance(draft.get("id"), str):
+            raise QuantLabError(
+                "draft_incomplete", "give the idea a name: id is missing (keep it for its versions)"
+            )
+        sheet = complete(draft, frozen, idea_id=draft["id"])
+    said = recap(sheet, frozen, ledger=args.ledger)
+    if args.data is not None:
+        name = write_sheet(sheet, frozen).name
+    if args.format == "json":
+        _print_json({"sheet_file": name, **said.to_dict()})
+    else:
+        sys.stdout.write(said.to_markdown())
+        print(f"{PROG}: sheet to run after a yes: {name}, in the data folder", file=sys.stderr)
+    return EXIT_OK
+
+
+def _backtest_answer(args: argparse.Namespace) -> int:
+    said = short_answer(args.dir)
+    if args.format == "md":
+        sys.stdout.write(answer_markdown(said))
+    else:
+        _print_json(said)
     return EXIT_OK
 
 
@@ -1218,12 +1269,18 @@ def _parser() -> argparse.ArgumentParser:
     )
     sp.set_defaults(fn=_json_errors(_data_freeze, unexpected="freeze_failed"))
 
-    sp = sub.add_parser("guide", help="the guide for language-model clients (how to ask, show and offer)")
+    sp = sub.add_parser("guide", help="the guides for language-model clients (how to ask, show and offer)")
+    sp.add_argument(
+        "--topic",
+        choices=sorted(GUIDES),
+        default="results",
+        help="idea: from an idea to a test; results: what to say of a result (default)",
+    )
     sp.set_defaults(fn=_guide)
 
     bt = sub.add_parser(
         "backtest",
-        help="strategy backtests: run, status, show, journal check, validate, explain, dryrun, report",
+        help="strategy backtests: recap, run, answer, status, show, journal check, validate, explain, dryrun, report",
     ).add_subparsers(dest="action", required=True, parser_class=_Parser)
 
     def json_flag(sp: argparse.ArgumentParser) -> None:
@@ -1268,6 +1325,29 @@ def _parser() -> argparse.ArgumentParser:
     degraded_ok_flag(sp)
     json_flag(sp)
     sp.set_defaults(fn=_json_errors(_backtest_run, unexpected="run_failed"))
+    sp = bt.add_parser(
+        "recap", help="what a sheet would run, in one page ending with a question; runs nothing"
+    )
+    sp.add_argument("sheet", type=Path, help="a sheet beside its frozen data, or a draft with --data")
+    sp.add_argument(
+        "--data", type=Path, default=None, metavar="DIR",
+        help="a folder written by data freeze: complete the draft with the defaults and write the sheet there",
+    )  # fmt: skip
+    sp.add_argument("--format", choices=("md", "json"), default="md", help="default: md")
+    sp.add_argument(
+        "--ledger",
+        type=_ledger_arg,
+        default=None,
+        metavar="PATH|off",
+        help="search ledger the try number is counted in, or 'off' (default: QUANT_LAB_LEDGER, else "
+        "~/.quant-lab/ledger/)",
+    )
+    sp.set_defaults(fn=_json_errors(_backtest_recap, unexpected="recap_failed"))
+    sp = bt.add_parser("answer", help="the short answer of a completed run")
+    sp.add_argument("dir", type=Path)
+    sp.add_argument("--format", choices=("md", "json"), default="json", help="default: json")
+    json_flag(sp)
+    sp.set_defaults(fn=_json_errors(_backtest_answer, unexpected="answer_failed"))
     sp = bt.add_parser("status", help="the status file of a run directory; exit 1 when the run failed")
     sp.add_argument("dir", type=Path)
     json_flag(sp)

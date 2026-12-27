@@ -19,18 +19,13 @@ search for a version that passes. `quant-lab guide` prints this page; the field 
    a gain of this size from luck; when more data would help, the result says how many years. Do
    not present it as a defect to fix by tuning.
 
-## Before a run: what to ask
+## Before a run
 
-- Run `quant-lab backtest validate SHEET` and ask its `questions`, in their order, each answer written to the
-  sheet field the question names. Show its `warnings`.
-- Read its `can_conclude` block to the person before running: `can_conclude.text` gives two figures, the
-  Sharpe ratio (the gain a year divided by how much the returns move in a year) a result will have to clear to
-  be told apart from luck, and the higher one from which a true effect is caught most of the time. Do not call
-  the second one a bar. With the warning `hard_to_conclude`, ask whether a longer period exists before running.
-- Ask for the useful gain (`evaluation.useful_gain`, a return a year above the reference; the default is one
-  percent) before the first run, not after a result: a useful gain changed after earlier runs of the family is
-  said at the end of `conclusion.text` and disclosed as `useful_gain_changed`.
-- Run `quant-lab backtest explain SHEET --text` and get the person's approval of the sheet as restated.
+Read [From an idea to a test](from_idea_to_test.md) (`quant-lab guide --topic idea`): what to ask, what to leave to
+the defaults, and the recap the person says yes to before anything runs.
+
+For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open `questions`, its `warnings` and
+`can_conclude` (what these data can show), and `quant-lab backtest explain SHEET --text` restates it in plain words.
 
 ## After a run: what to show
 
