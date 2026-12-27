@@ -59,6 +59,7 @@ import pandas as pd
 
 from quant_lab.errors import QuantLabError
 from quant_lab.pit.calendar import TradingCalendar
+from quant_lab.pit.view import PointInTimeView
 
 __all__ = [
     "DATED_AFTER_KNOWN_SLACK_SESSIONS",
@@ -639,6 +640,20 @@ class _State:
     life: date | None = None  # the first mark of the current life, after a restart (a reused id)
 
 
+def _known_since(view, s: _Series, after: datetime | None) -> list[tuple]:
+    """The rows of ``s`` known in ``(after, view.as_of]`` as (entity, valid_date, value, known_at, observed_at). A
+    plain view serves them as they are; one that wraps another is read through its own ``series_since``, so what
+    it changes reaches the tracker (the look-ahead test's leaks are caught through such views)."""
+    if type(view) is PointInTimeView:
+        return view.rows_since(s.source, s.series_id, after)
+    df = view.series_since(s.source, s.series_id, after).df
+    return [
+        (e, d, float(v), k.to_pydatetime(), o.to_pydatetime())
+        for e, d, v, k, o in zip(df["entity"], df["valid_date"], df["value"], df["known_at"], df["observed_at"],
+                                 strict=True)
+    ]  # fmt: skip
+
+
 class MarkTracker:
     """Turns newly known rows into data events (see the module docstring)."""
 
@@ -712,28 +727,8 @@ class MarkTracker:
                 "follow each other",
             )
         self._high = view.as_of
-        rows = []
-        for s in self.book.series:
-            df = view.series_since(s.source, s.series_id, after).df
-            if df.empty:
-                continue
-            spec = self.book.classes[s.cls]
-            if spec.entities is not None:
-                df = df[df["entity"].isin(spec.entities)]
-            # an action keeps its own date: for sessions m < s, m < d <= s exactly when m < action_session(d) <= s,
-            # so every growth sees it at its session, and two dates of one session add up (dividends) or multiply
-            # (splits) as two rows would; the cut at ``until`` (a session) is the same on either date
-            if until is not None and len(df):
-                df = df[(df["valid_date"] <= until).to_numpy(dtype=bool)]
-            if s.role not in _ACTION_ROLES and spec.non_session_rows == "drop" and len(df):
-                df = df[self.book._session_mask(df["valid_date"])]
-            rank = 0 if s.role in _ACTION_ROLES else 1
-            for e, d, v, k, o in zip(df["entity"], df["valid_date"], df["value"], df["known_at"], df["observed_at"],
-                                     strict=True):  # fmt: skip
-                rows.append((k.to_pydatetime(), rank, d, e, s, float(v), o.to_pydatetime()))
-        rows.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4].role))
         out: list = []
-        for k, rank, d, e, s, v, o in rows:
+        for k, rank, d, e, s, v, o in self._rows(view, after, until):
             self.book._assign(s.cls, e, k)
             st = self._st.get(e)
             if st is None:
@@ -743,6 +738,29 @@ class MarkTracker:
             else:
                 out.extend(self._on_value(st, e, d, v, k, o))
         return out
+
+    def _rows(self, view, after: datetime | None, until: date | None) -> list[tuple]:
+        """The rows ``advance`` books, in order: ``(known_at, rank, valid_date, entity, series, value, observed_at)``,
+        an instant's action rows (rank 0) before its price rows."""
+        rows = []
+        for s in self.book.series:
+            new = _known_since(view, s, after)
+            spec = self.book.classes[s.cls]
+            if spec.entities is not None:
+                named = frozenset(spec.entities)
+                new = [r for r in new if r[0] in named]
+            # an action keeps its own date: for sessions m < s, m < d <= s exactly when m < action_session(d) <= s,
+            # so every growth sees it at its session, and two dates of one session add up (dividends) or multiply
+            # (splits) as two rows would; the cut at ``until`` (a session) is the same on either date
+            if until is not None:
+                new = [r for r in new if r[1] <= until]
+            if s.role not in _ACTION_ROLES and spec.non_session_rows == "drop" and new:
+                ok = self.book._session_mask([r[1] for r in new])
+                new = [r for r, keep in zip(new, ok.tolist(), strict=True) if keep]
+            rank = 0 if s.role in _ACTION_ROLES else 1
+            rows.extend((k, rank, d, e, s, v, o) for e, d, v, k, o in new)
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4].role))
+        return rows
 
     def _segment_of(self, st: _State, x: date) -> list | None:
         for seg in st.segments:

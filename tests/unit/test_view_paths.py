@@ -62,6 +62,19 @@ def test_series_since_window_and_order():
     assert rec.method == "series_since" and rec.args == ("m", "x", None) and rec.n_items == 6
 
 
+def test_rows_since_keeps_each_name_as_the_table_has_it():
+    """numpy's fixed-width strings drop a trailing NUL: two names that differ by one stay two."""
+    names = ["A", "A\0", "B\0", "A"]
+    days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 3), date(2024, 1, 4)]
+    cat = Catalog(
+        {"m": MemSeries([row("x", e, d, i) for i, (e, d) in enumerate(zip(names, days, strict=True))])}
+    )
+    view = PointInTimeView(cat, LAST)
+    df = view.series_since("m", "x", None).df
+    got = view.rows_since("m", "x", None)
+    assert [r[0] for r in got] == list(df["entity"]) == names and all(type(r[0]) is str for r in got)
+
+
 def test_series_since_refuses_system_knowledge():
     view = PointInTimeView(_world(), LAST)
     with pytest.raises(QuantLabError, match="system_knowledge_stream"):

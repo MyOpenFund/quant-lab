@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A run on one instrument takes about a third of the time** (20 years of daily decisions, look-ahead test
+  included), with the same files byte for byte. Each decision's new rows are read from arrays
+  (`PointInTimeView.rows_since`), the calendar answers from plain dates, and `RunOptions.workers` (`backtest run
+  --workers`) now also runs the look-ahead reruns side by side.
 - **Signals written as formulas** (model `rule`, `quant_lab.backtest.rules`): `long_when`, `short_when`, `exit_when` or
   a `score`, from a small set of bricks on daily prices (averages, highs and lows, changes, volatility, RSI,
   crossings). A formula is read, never run; a refusal gives the place, the word and what to write. Two spellings of

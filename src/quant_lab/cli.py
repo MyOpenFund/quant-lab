@@ -1141,7 +1141,8 @@ def _parser() -> argparse.ArgumentParser:
         type=_workers_arg,
         default=None,
         metavar="N",
-        help=f"processes for the null draws (default: min({DEFAULT_MAX_WORKERS}, the CPU count))",
+        help=f"processes for the look-ahead reruns and the null draws (default: min({DEFAULT_MAX_WORKERS}, the "
+        "CPU count))",
     )
     sp.add_argument(
         "--null-estimate",

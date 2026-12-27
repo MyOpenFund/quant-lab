@@ -65,6 +65,9 @@ Python loop:
 - `series_since(source, id, after)` returns the rows that became known in `(after, as_of]`, sorted by
   (`known_at`, `valid_date`, `entity`): what a backtest books between two decisions. A system-knowledge table
   has no stream (`[system_knowledge_stream]`);
+- `rows_since(source, id, after)` returns the same rows in the same order as plain tuples (entity, valid date,
+  value, `known_at`, `observed_at`), with the same refusals and the same access record (`series_since`), clocks
+  cut to the microsecond: what the engine reads at each decision, without building a table;
 - `panel(source, id, entities=, start=, end=)` returns the latest known version of each (entity, valid date)
   as a date × entity table (NaN where there is no row), updated incrementally when successive instants
   increase;

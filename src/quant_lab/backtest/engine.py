@@ -208,9 +208,10 @@ class RunOptions:
     (``BacktestResult.statistic``, the series the ledger stores) and, when the sheet declares a benchmark, the
     benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
-    ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the evaluation's
-    null legs (``evaluate.evaluate``); the result does not depend on it. ``kind_of_run`` is the ledger entry's
-    ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded).
+    ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the look-ahead test
+    and of the evaluation's null legs (``evaluate.evaluate``); the result does not depend on it
+    (unless a model keeps state outside the run: see ``lookahead.lookahead_test``).
+    ``kind_of_run`` is the ledger entry's ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded).
     ``null_estimate`` (off by default) asks the evaluation for the null legs' run-time estimate
     (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result). ``exit_table=False``
     books every exit at ``delisting_return`` although the sheet declares a table of exits: the internal comparison
@@ -1297,8 +1298,9 @@ def _run(
 
         on_step = None if on_phase is None else partial(on_phase, "lookahead")
         res.lookahead = lookahead_test(
-            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache, progress=on_step
-        )
+            sheet, catalog, res, inputs=opts.inputs, measure_cache=opts.measure_cache, progress=on_step,
+            workers=opts.workers,
+        )  # fmt: skip
         if res.lookahead.status in ("failed", "vacuous"):
             res.disclosures.append(Disclosure(f"lookahead_{res.lookahead.status}", res.lookahead.box_text(),
                                               len(res.lookahead.tested)))  # fmt: skip
