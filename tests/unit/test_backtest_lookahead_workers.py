@@ -13,6 +13,8 @@ from quant_lab.backtest import nulls
 from quant_lab.backtest.engine import RunOptions, run_backtest
 from quant_lab.backtest.lookahead import RERUNS_PER_CUT, lookahead_test
 from quant_lab.backtest.models import InputServices, ModelInfo, Prediction, model
+from quant_lab.measures import base as measures_base
+from quant_lab.measures import get_measure
 
 
 class _NoParams(BaseModel):
@@ -34,6 +36,23 @@ class _LastClosePeek:
         df = ctx.view._catalog.get("mkt").series("close").df
         last = df.groupby("entity")["known_at"].max()
         return Prediction({e: float(last[e].value) if e in last else 0.0 for e in ctx.universe})
+
+
+@model
+class _UsesAMeasure:
+    """Known to a started process (registered on import), but not the measure it reads."""
+
+    info = ModelInfo("law_measure", "1", _NoParams, 0, 0, ())
+
+    def __init__(self, params):
+        pass
+
+    def fit(self, ctx, labels):
+        return "f"
+
+    def predict(self, ctx):
+        value = get_measure("law.runtime").compute(None)
+        return Prediction({e: value * i for i, e in enumerate(sorted(ctx.universe))})
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -111,6 +130,29 @@ def test_a_model_a_started_process_does_not_know_runs_here(monkeypatch, peeking,
     assert lookahead_test(s, cat, real, workers=2).to_dict() == want and want["status"] == "failed"
     assert not any(f["field"] == "error" for f in want["failures"])
     assert len(here) == RERUNS_PER_CUT * 3
+
+
+@pytest.mark.slow
+def test_a_failure_only_a_started_process_sees_is_not_kept(monkeypatch, here):
+    """A measure registered at run time (in ``main()`` or a notebook) is missing in a started process: its reruns
+    raise there and pass here, so the clean run must read ``passed``."""
+
+    class Runtime:
+        def compute(self, ctx):
+            return 1.0
+
+    monkeypatch.setitem(measures_base._REGISTRY, "law.runtime", Runtime())
+    monkeypatch.setattr(nulls, "NULL_START_METHOD", "spawn")
+    w = _full_world()
+    s = _sheet(w, "law_measure")
+    cat = w.catalog()
+    real = run_backtest(s, cat)
+    steps = []
+    rep = lookahead_test(s, cat, real, workers=2, progress=lambda d, n: steps.append(d))
+    assert rep.status == "passed", rep.failures
+    ran = [x[1:] for x in here]
+    assert {(j, which) for j in rep.tested for which in ("truncated", "future")} <= set(ran)
+    assert len(ran) == len(set(ran)) and steps == list(range(RERUNS_PER_CUT * 3 + 1))
 
 
 def test_an_input_that_cannot_be_sent_runs_here(monkeypatch, clean, here):

@@ -77,8 +77,8 @@ class SeriesIndex:
         self.ent_code = ent_code.astype("int64")
         self.date_code = np.fromiter((date_pos[d] for d in dates), dtype="int64", count=len(dates))
         self.values = self.df["value"].to_numpy(dtype=float)
-        self._names: list[str] = ent_values.tolist()
-        self._observed: np.ndarray | None = None  # filled by the first ``rows``
+        # what ``rows`` alone reads, filled by its first call: observed_at (ns), and each row's name as a code
+        self._row_columns: tuple[np.ndarray, np.ndarray, list[str]] | None = None
         if len(self.known_src) and int(self.known_src.min()) == np.iinfo("int64").min:
             raise LookAheadError("series index: a row has no known_at (NaT)")
         self._state = self._fresh()
@@ -120,15 +120,18 @@ class SeriesIndex:
         idx = self._window(after_ns, as_of_ns)
         if not idx.size:
             return [], None
-        if self._observed is None:
-            self._observed = _ns(self.df["observed_at"])
+        if self._row_columns is None:
+            # the column's own strings: numpy's fixed-width ones (``entities``) drop a trailing NUL
+            name_code, names = pd.factorize(self.df["entity"])
+            self._row_columns = _ns(self.df["observed_at"]), name_code, names.tolist()
+        observed, name_code, names = self._row_columns
         known = self.known_src[idx]
         rows = zip(
-            [self._names[c] for c in self.ent_code[idx].tolist()],
+            [names[c] for c in name_code[idx].tolist()],
             [self.dates[c] for c in self.date_code[idx].tolist()],
             self.values[idx].tolist(),
             _datetimes(known),
-            _datetimes(self._observed[idx]),
+            _datetimes(observed[idx]),
             strict=True,
         )
         return list(rows), int(known.max())

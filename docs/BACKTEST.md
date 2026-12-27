@@ -2657,7 +2657,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
 | performance target, one instrument | < 60 s for 20 y x 1 instrument x daily decisions, look-ahead test, evaluation and files included, stated at 4 workers | `tests/perf/test_engine_speed.py` | [OURS] |
-| look-ahead workers | library default 1; the reruns of all cuts in one process pool (`nulls.NULL_START_METHOD`); a rerun no process can run is run in the calling one | `RunOptions.workers`, `lookahead_test(workers=)` | [OURS] |
+| look-ahead workers | library default 1; the reruns of all cuts in one process pool (`nulls.NULL_START_METHOD`); a rerun no process can run, or that fails in a process that was not forked, is run in the calling one, whose answer counts; the fork copies a process with native threads, as the null workers' does ("Workers", above), and has no time limit | `RunOptions.workers`, `lookahead_test(workers=)` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |
 | failed look-ahead test | the run directory is written, then exit 1 with `[lookahead_failed]` (a refusal) | `cli` | [OURS] |
 | vacuous look-ahead test | exit 0 with a `[lookahead_vacuous]` warning on stderr; the result discloses `lookahead_vacuous` | `cli.VACUOUS_LOOKAHEAD_EXIT` | [OURS] |

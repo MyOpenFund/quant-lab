@@ -501,7 +501,9 @@ def _pool_failures(
 ) -> dict[tuple[int, str], list[LookaheadFailure]]:
     """The failures of each rerun (decision, which) run in ``used`` processes. Reruns are missing when processes
     cannot serve: what the test reads cannot be sent to one, a started process does not know the run's model
-    (one registered at run time), or one died. The caller runs those itself."""
+    (one registered at run time), or one died. A failure found in a started process is not kept either: such a
+    process lacks what the caller set up at run time (a measure registered in ``main()`` or a notebook), which
+    fails a clean run. The caller runs the missing ones itself. A pass is kept: that process reproduced the run."""
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
     from concurrent.futures.process import BrokenProcessPool
@@ -511,7 +513,8 @@ def _pool_failures(
     out: dict[tuple[int, str], list[LookaheadFailure]] = {}
     ctx = mp.get_context(NULL_START_METHOD)
     with ProcessPoolExecutor(used, mp_context=ctx, initializer=_init, initargs=(job,)) as ex:
-        if NULL_START_METHOD != "fork":  # a forked process holds everything already
+        forked = NULL_START_METHOD == "fork"
+        if not forked:  # a forked process holds everything already
             try:
                 known = ex.submit(_worker_model).result()
             except Exception:  # noqa: BLE001 - whatever stops a process from starting, this one can run the test
@@ -522,8 +525,10 @@ def _pool_failures(
             # the latest decisions first: their reruns are the longest, so the processes end together
             futures = {ex.submit(_worker_cut, *x): x for x in sorted(reruns, key=lambda x: -x[0])}
             for f in as_completed(futures):
-                out[futures[f]] = f.result()
-                step()
+                found = f.result()
+                if forked or not found:
+                    out[futures[f]] = found
+                    step()
         except BrokenProcessPool:
             pass
         except BaseException:
@@ -554,8 +559,13 @@ def lookahead_test(
     first rerun and after each, ``total`` being ``RERUNS_PER_CUT`` per tested decision (a booking cut that
     does not apply counts as done). ``workers > 1`` runs the reruns in a process pool (the null runner's
     start method, ``nulls.NULL_START_METHOD``; one BLAS thread per worker; under spawn the sheet, catalog, run
-    and ``inputs`` are pickled once per worker); the report does not depend on ``workers``. What a process cannot run (a model or an input
-    that cannot be sent to one, a process that died) is run in this one. The test holds one BLAS thread
+    and ``inputs`` are pickled once per worker). What a process cannot run (a model or an input that cannot be
+    sent to one, a process that died) is run in this one, and so is a rerun that fails in a process that was not
+    forked, which lacks what was set up at run time: this process's answer counts. The report then does not depend
+    on ``workers``, with one exception: a model that keeps state outside the run (module or class attributes)
+    carries it from one rerun to the next, and that order changes with the processes. As in the null runner, a
+    fork copies a process that may hold native threads (BLAS, Arrow), whose locks a child could wait on for ever:
+    the workers take none those threads hold, and no time limit stops one that would. The test holds one BLAS thread
     (``engine.one_blas_thread``), serial or not, as the real run does, so the reruns compared exactly with it share
     its arithmetic."""
     from quant_lab.backtest.engine import one_blas_thread

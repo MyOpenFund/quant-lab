@@ -209,7 +209,8 @@ class RunOptions:
     benchmark run (``BacktestResult.benchmark``), after the look-ahead test; a run cut by ``stop_after`` or
     ``stop_at`` has neither. Internal reruns (look-ahead, benchmark, nulls, baselines) pass both
     ``ledger=False`` and ``statistic=False``. ``workers`` (at least 1) is the process count of the look-ahead test
-    and of the evaluation's null legs (``evaluate.evaluate``); the result does not depend on it.
+    and of the evaluation's null legs (``evaluate.evaluate``); the result does not depend on it
+    (unless a model keeps state outside the run: see ``lookahead.lookahead_test``).
     ``kind_of_run`` is the ledger entry's ``run`` or ``dryrun`` (``dryrun.dry_run_sheet``'s real run: a look at the real result, recorded).
     ``null_estimate`` (off by default) asks the evaluation for the null legs' run-time estimate
     (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result). ``exit_table=False``
