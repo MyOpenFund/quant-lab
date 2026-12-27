@@ -16,6 +16,7 @@ from quant_lab.backtest import rules
 from quant_lab.backtest.rules import (
     MAX_BRACKETS,
     MAX_CHARS,
+    MAX_LOOKBACK,
     MAX_NODES,
     MAX_WINDOW,
     RuleError,
@@ -97,6 +98,10 @@ def refused(text, names=None) -> RuleError:
         ("(close, 20)", 6, ",", "comma"),
         ("close, 20", 5, ",", "comma"),
         ("()", 1, ")", "value is missing"),
+        ("average(close, 5,)", 17, ")", "value is missing"),
+        ("rsi(504) > 50", 0, None, "2,521 sessions back, at most 2,520"),
+        ("average(average(close, 1260), 1262)", 30, "1262", "whole number from 1 to 1260"),
+        ("previous(previous(close, 1260), 1260)", 0, None, "2,521 sessions back"),
         ("close > < 0", 8, "<", "value is missing"),
         ("close < not close", 8, "not", "cannot be read"),
         ("1 if close > 0 else 2", 2, "if", "bricks"),
@@ -278,7 +283,7 @@ def test_a_name_that_cannot_be_used(name):
     [
         ("2*stdev( close,20 )", "2 * stdev(close, 20)"),
         ("(2.0 * stdev(close, 20))", "2 * stdev(close, 20)"),
-        ("2e0*\n  stdev(close,20.0,)", "2 * stdev(close, 20)"),
+        ("2e0*\n  stdev(close,20.0)", "2 * stdev(close, 20)"),
         ("rsi(14)<.5", "rsi(14) < 0.5"),
         ("rsi(14) < 1e22", "rsi(14) < 1e+22"),
         ("rsi(14) < 1e-7", "rsi(14) < 1e-07"),
@@ -409,6 +414,7 @@ def test_any_text_is_read_or_refused_never_anything_else(text):
         ("crosses_above(close - average(close, 20), 0)", 21, "condition"),
         ("rsi(14) > 0", 71, "condition"),
         (f"average(close, {MAX_WINDOW})", 1260, "level"),
+        ("previous(previous(close, 1260), 1259)", MAX_LOOKBACK, "level"),
     ],
 )
 def test_lookback_and_unit(text, sessions, kind):
@@ -443,7 +449,7 @@ def test_lookback_and_unit(text, sessions, kind):
         ("crosses_above(close, average(close, 20))", "the price crosses above its 20-day average"),
         (
             "crosses_below(average(close, 50), average(close, 200))",
-            "the 50-day average of the price crosses below its 200-day average",
+            "the 50-day average of the price crosses below the 200-day average of the price",
         ),
         (
             "average(close - previous(close, 1), 5)",
@@ -455,6 +461,46 @@ def test_lookback_and_unit(text, sessions, kind):
             "min(close, average(close, 5), lowest(close, 9))",
             "the smallest of (the price, its 5-day average, its 9-day low)",
         ),
+        (
+            "rsi(14) > 70 and average(close, 20) > average(close, 50)",
+            (
+                "the 14-day RSI of the price is above 70, and the 20-day average of the price is above the 50-day "
+                "average of the price"
+            ),
+        ),
+        (
+            "change(close, 20) > 0 and stdev(close, 20) > previous(stdev(close, 20), 1)",
+            (
+                "the 20-day change of the price is above 0, and the 20-day standard deviation of the price is "
+                "above the 20-day standard deviation of the price 1 day earlier"
+            ),
+        ),
+        (
+            "close > average(close, 5) and close > average(close, 9)",
+            "the price is above its 5-day average, and the price is above its 9-day average",
+        ),
+        (
+            "average(close - previous(close, 1), 5) > average(close, 20)",
+            (
+                "the 5-day average of (the price minus the price 1 day earlier) is above the 20-day average of "
+                "the price"
+            ),
+        ),
+        (
+            "previous(close, 1) > average(close, 20)",
+            "the price 1 day earlier is above the 20-day average of the price",
+        ),
+        (
+            "close > (average(close, 5) + average(close, 9)) / 2",
+            "the price is above (its 5-day average plus its 9-day average) divided by 2",
+        ),
+        (
+            "max(close, 2 * close) > average(close, 9)",
+            "the largest of (the price, 2 times the price) is above the 9-day average of the price",
+        ),
+        ("rsi(14) < 30.123456789", "the 14-day RSI of the price is below about 30.1235"),
+        ("change(close, 1) > 0.0123456789", "the 1-day change of the price is above about 1.23457 %"),
+        ("rsi(14) * 1234567 > 0", "the 14-day RSI of the price times 1234567 is above 0"),
         ("max(rsi(2), 5)", "the largest of (the 2-day RSI of the price, 5)"),
         ("close / average(close, 200) - 1", "the price divided by its 200-day average minus 1"),
         ("(close + close) / 2", "(the price plus the price) divided by 2"),
@@ -463,8 +509,8 @@ def test_lookback_and_unit(text, sessions, kind):
         (
             "close > average(close, 200) and (rsi(2) < 10 or not rsi(14) > 70)",
             (
-                "the price is above its 200-day average, and (its 2-day RSI is below 10, "
-                "or it is not true that (its 14-day RSI is above 70))"
+                "the price is above its 200-day average, and (the 2-day RSI of the price is below 10, "
+                "or it is not true that (the 14-day RSI of the price is above 70))"
             ),
         ),
         ("close > 0 or close < 0", "the price is above 0, or the price is below 0"),
@@ -475,4 +521,4 @@ def test_plain_words(text, words):
 
 
 def test_the_limits():
-    assert (MAX_CHARS, MAX_NODES, MAX_WINDOW, MAX_BRACKETS) == (2000, 200, 1260, 50)
+    assert (MAX_CHARS, MAX_NODES, MAX_WINDOW, MAX_BRACKETS, MAX_LOOKBACK) == (2000, 200, 1260, 50, 2520)

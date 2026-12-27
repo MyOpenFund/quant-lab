@@ -2707,7 +2707,9 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | formula names | at most 50 in `define` | `rules.MAX_DEFINITIONS` | [OURS] |
 | `rule` defaults | `hold` none, `hold_max` 126 sessions (1 to 1,260), read only with `hold: until_opposite` | `models.rule.RuleParams` | [OURS] |
 | `rsi` memory | Wilder's smoothing over exactly the last `5 * n` changes, seeded by the mean of the first `n`, so the value does not depend on how much history was read | `rules.RSI_WARMUP` | [OURS] |
-| formula ties | two values closer than `1e-9` of their size are equal (levels: at least the highest level of the look-back; numbers: at least 1); a standard deviation or a computed divisor that small is 0 | `rules.TIE_TOL` | [OURS] |
+| formula ties | two values closer than `1e-9` of their size are equal (levels: at least the highest level of the look-back), and two numbers closer than `1e-12`; a standard deviation or a computed divisor that small is 0, a typed divisor is meant | `rules.TIE_TOL`, `rules.TIE_FLOOR` | [OURS] |
+| formula look-back | at most 2,520 sessions, windows inside windows added up | `rules.MAX_LOOKBACK` | [OURS] |
+| one formula, one text | spaces, idle brackets, names and number formats make no other variant; `a < b` and `b > a`, or `2 * x` and `x * 2`, count as two tries | `rules.canonical` | [OURS] |
 | unknown parts of a formula | a NaN on one side of `and` or `or` makes the whole condition NaN, whatever the other side | `rules.evaluate` | [OURS] |
 | seed streams | `default_rng([seed, stream, ...])` with decision 0, look-ahead 1, injection 2, relabelling 3 (then the draw), dry run 4 (then the leg) | `engine.DECISION_STREAM`, `LOOKAHEAD_STREAM`, `INJECTION_STREAM`, `RELABEL_STREAM`, `DRYRUN_STREAM` | [OURS] |
 | null draws | none by default (`nulls: not_run`); at least 20 when set (`[null_draws_too_few]`: p < 0.05 needs 1/(1 + B) < 0.05) | `NullsSpec.draws`, `sheet.NULL_DRAWS_MIN` | the minimum from the empirical p; off by default [OURS] |

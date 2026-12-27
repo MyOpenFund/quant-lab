@@ -26,8 +26,12 @@ computed from its own last ``lookback(node)`` sessions alone, in the same order 
 does not depend on how much history the caller read nor on any later session.
 
 **Ties.** The level is a product of growths, so two equal prices can differ in the last digits. Two values closer than
-``TIE_TOL`` times their size (for levels, at least the highest level of the comparison's look-back; for numbers,
-at least 1) are equal: ``>`` is false and ``>=`` true, a standard deviation or a divisor that small is 0.
+``TIE_TOL`` times their size (for levels, at least the highest level of the comparison's look-back), or two numbers
+closer than ``TIE_FLOOR``, are equal: ``>`` is false and ``>=`` true, a standard deviation or a computed divisor that
+small is 0. A divisor that reads no price is what was typed, however small.
+
+**One formula, one text.** ``canonical`` settles spaces, brackets that change nothing and the way numbers are
+written, not algebra: ``a < b`` and ``b > a``, or ``2 * x`` and ``x * 2``, are two formulas, and two tries.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ import difflib
 import keyword
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -51,9 +56,11 @@ __all__ = [
     "MAX_BRACKETS",
     "MAX_CHARS",
     "MAX_DEFINITIONS",
+    "MAX_LOOKBACK",
     "MAX_NODES",
     "MAX_WINDOW",
     "RSI_WARMUP",
+    "TIE_FLOOR",
     "TIE_TOL",
     "Binary",
     "Boolean",
@@ -81,6 +88,9 @@ MAX_CHARS = 2000
 MAX_NODES = 200
 # The longest window, in sessions (five years).
 MAX_WINDOW = 1260
+# The most sessions one value may read, windows inside windows added up [OURS: ten years; nested windows would
+# otherwise ask for more history than any market has, and for hours of work].
+MAX_LOOKBACK = 2 * MAX_WINDOW
 # The deepest brackets [OURS: Python's grammar gives up between about 100 and 200 by version; a fixed bound far
 # below reads the same formulas everywhere].
 MAX_BRACKETS = 50
@@ -93,6 +103,9 @@ RSI_WARMUP = 5
 # Two values closer than this share of their size are equal (see the module docstring) [OURS: a level product of
 # thousands of growths carries an error near 1e-13; prices differ by 1e-6 or more].
 TIE_TOL = 1e-9
+# Two plain numbers closer than this are equal whatever their size, so that a change of 0 is 0 [OURS: above the
+# error of a level product, far below the square of a small daily return, about 1e-8].
+TIE_FLOOR = 1e-12
 # A refused word is cut to this many characters in the message [OURS: enough to find it in the text].
 WORD_SHOWN = 40
 
@@ -286,7 +299,7 @@ def _scan(text: str, names: Mapping[str, Node]) -> None:
         elif word == ")":
             if not opened:
                 raise RuleError(i, word, "this bracket was never opened")
-            if want and not (opened[-1][1] and before in ("(", ",")):
+            if want and not (opened[-1][1] and before == "("):
                 raise RuleError(i, word, "a value is missing before it")
             opened.pop()
             want = False
@@ -480,6 +493,9 @@ def parse_rule(text: str, names: Mapping[str, Node] | None = None) -> Node:
         ) from None
     except (RecursionError, MemoryError, ValueError, OverflowError):
         raise RuleError(0, None, f"the formula is too long: at most {MAX_NODES} pieces") from None
+    if (sessions := lookback(node)) > MAX_LOOKBACK:
+        hint = f"the formula reads {sessions:,} sessions back, at most {MAX_LOOKBACK:,}: use shorter windows"
+        raise RuleError(0, None, hint)
     written = canonical(node)
     if len(written) > MAX_CHARS:
         hint = f"the formula is too long once written out: at most {MAX_CHARS:,} characters"
@@ -646,35 +662,41 @@ _WINDOWED = {
 
 
 def describe(node: Node) -> str:
-    """The formula in plain English, made from the tree alone. Once the price is named, what is measured on it is
-    "its"; brackets show the grouping wherever words alone would leave a doubt."""
+    """The formula in plain English, made from the tree alone. "its" stands for the price only after "the price" on
+    its own, in the same condition and the same brackets; brackets show the grouping wherever words alone would
+    leave a doubt."""
     return _Words().say(node)
 
 
 class _Words:
     def __init__(self) -> None:
-        self.named = False  # the price was named already
+        self.named = False  # "the price" was said on its own, so "its" can only mean the price
+
+    def apart(self, node: Node) -> str:
+        """What is said inside is forgotten outside."""
+        named = self.named
+        said = self.say(node)
+        self.named = named
+        return said
 
     def group(self, node: Node) -> str:
         """In brackets, unless it is a single thing."""
         alone = isinstance(node, (Number, Close)) or _signed(node) is not None
-        return self.say(node) if alone else f"({self.say(node)})"
+        return self.say(node) if alone else f"({self.apart(node)})"
 
     def of_price(self, what: str) -> str:
-        said = f"its {what}" if self.named else f"the {what} of the price"
-        self.named = True
-        return said
+        return f"its {what}" if self.named else f"the {what} of the price"
 
     def say(self, node: Node) -> str:
         if (value := _signed(node)) is not None:
-            return _figure(value)
+            return _rounded(value)
         if isinstance(node, Close):
             self.named = True
             return "the price"
         if isinstance(node, Negative):
             return f"minus {self.group(node.x)}"
         if isinstance(node, Not):
-            return f"it is not true that ({self.say(node.x)})"
+            return f"it is not true that ({self.apart(node.x)})"
         if isinstance(node, Binary):
             here = _binds(node)
             a = self.operand(node.a, here)
@@ -683,20 +705,23 @@ class _Words:
             a = self.side(node.a, node.b)
             return f"{a} {_COMPARED[node.op]} {self.side(node.b, node.a)}"
         if isinstance(node, Boolean):
-            said = [self.group(x) if isinstance(x, Boolean) else self.say(x) for x in node.items]
+            said = []
+            for x in node.items:
+                self.named = False
+                said.append(self.group(x) if isinstance(x, Boolean) else self.say(x))
             return f", {node.op} ".join(said)
         return self.call(node)
 
     def operand(self, node: Node, level: int) -> str:
         """One side of a sum or a product, in brackets when it holds together less than its place asks."""
         alone = _signed(node) is not None or (_binds(node) >= level and not isinstance(node, Negative))
-        return self.say(node) if alone else f"({self.say(node)})"
+        return self.say(node) if alone else f"({self.apart(node)})"
 
     def side(self, node: Node, other: Node) -> str:
         """One side of a comparison; a fixed number beside a change or a volatility is a percentage."""
         value = _signed(node)
-        if value is not None and isinstance(other, Call) and other.name in ("change", "volatility"):
-            return f"{(Decimal(repr(value)) * 100).normalize():f} %"
+        if value and isinstance(other, Call) and other.name in ("change", "volatility"):
+            return f"{_rounded(float(Decimal(repr(value)) * 100))} %"
         return self.say(node)
 
     def call(self, node: Call) -> str:
@@ -705,7 +730,10 @@ class _Words:
             return f"{a} {node.name.replace('_', ' ')} {self.say(node.args[1])}"
         if node.name in ("min", "max"):
             most = "smallest" if node.name == "min" else "largest"
-            return f"the {most} of ({', '.join([self.say(x) for x in node.args])})"
+            named = self.named
+            said = ", ".join([self.say(x) for x in node.args])
+            self.named = named
+            return f"the {most} of ({said})"
         if node.name == "abs":
             return f"the size of {self.group(node.args[0])}"
         if node.name == "previous":
@@ -714,11 +742,22 @@ class _Words:
             of_price = (
                 isinstance(x, Call) and x.name in _WINDOWED and all(isinstance(a, Close) for a in x.args)
             )
-            return f"{self.say(x) if of_price else self.group(x)} {days}"
+            named = self.named
+            said = self.say(x) if of_price else self.group(x)
+            self.named = named  # "the price 1 day earlier" is not the price
+            return f"{said} {days}"
         what = _WINDOWED[node.name].format(n=node.n)
         if not node.args or isinstance(node.args[0], Close):
             return self.of_price(what)
         return f"the {what} of {self.group(node.args[0])}"
+
+
+def _rounded(value: float) -> str:
+    """A number to read: 6 digits, with "about" when that is not all of it; whole numbers whole."""
+    if value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    short = f"{value:.6g}"
+    return short if float(short) == value else f"about {short}"
 
 
 def _signed(node: Node) -> float | None:
@@ -744,7 +783,7 @@ def evaluate(node: Node, level: np.ndarray, printed: np.ndarray) -> np.ndarray:
             f"level and printed are sessions x names, alike; got {level.shape} and {printed.shape}"
         )
     with np.errstate(all="ignore"):
-        return _Values(np.where(printed & np.isfinite(level), level, np.nan)).of(node).copy()
+        return _Values(np.where(printed & np.isfinite(level), level, np.nan), node).of(node).copy()
 
 
 def _lag(x: np.ndarray, k: int) -> np.ndarray:
@@ -754,55 +793,81 @@ def _lag(x: np.ndarray, k: int) -> np.ndarray:
     return out
 
 
+def _fold(first: tuple[np.ndarray, ...], n: int, join) -> tuple[np.ndarray, ...]:
+    """What each session's last ``n`` rows give together, from what each row gives alone (``first``).
+
+    ``join(old, new, n_old, n_new)`` puts two neighbouring stretches together. Stretches of 1, 2, 4... rows are
+    built from two halves, and the ones ``n`` is made of are joined, newest first: about ``2 log2(n)`` joins
+    instead of ``n``. The joins depend on ``n`` alone, so a window gives the same bits wherever the table starts,
+    unlike a running sum, whose rounding carries what came before the window."""
+    block, width = first, 1
+    done, size = None, 0
+    while True:
+        if n & width:
+            done = block if done is None else join(tuple(_lag(x, size) for x in block), done, width, size)
+            size += width
+        if size == n:
+            return done
+        block = join(tuple(_lag(x, width) for x in block), block, width, width)
+        width *= 2
+
+
 def _over(x: np.ndarray, n: int, better: np.ufunc) -> np.ndarray:
-    """``better`` (a maximum or a minimum) over each session's last ``n`` rows, by doubling."""
-    out, seen = x, 1
-    while seen < n:
-        step = min(seen, n - seen)
-        out = better(out, _lag(out, step))
-        seen += step
-    return out
+    """``better`` (a maximum or a minimum) over each session's last ``n`` rows."""
+    return _fold((x,), n, lambda old, new, *_: (better(old[0], new[0]),))[0]
 
 
 def _total(x: np.ndarray, n: int) -> np.ndarray:
-    """The sum of each session's last ``n`` rows, oldest first: the same additions in the same order wherever
-    the array starts, unlike a running sum, whose rounding carries what came before the window."""
-    out = np.full_like(x, np.nan)
-    rows = len(x) - n + 1
-    if rows > 0:
-        total = np.zeros((rows, x.shape[1]))
-        for k in range(n):
-            total += x[k : k + rows]
-        out[n - 1 :] = total
-    return out
+    return _fold((x,), n, lambda old, new, *_: (old[0] + new[0],))[0]
+
+
+def _join_spread(old, new, n_old: int, n_new: int):
+    """Means and sums of squared deviations of two stretches, put together (Chan, Golub and LeVeque 1983)."""
+    gap = new[0] - old[0]
+    n = n_old + n_new
+    return old[0] + gap * (n_new / n), old[1] + new[1] + gap * gap * (n_old * n_new / n)
+
+
+def _readers(node: Node) -> Counter:
+    """How many times each distinct piece is read when each distinct piece is computed once."""
+    reads, seen, todo = Counter([node]), {node}, [node]
+    while todo:
+        for part in _parts(todo.pop()):
+            reads[part] += 1
+            if part not in seen:
+                seen.add(part)
+                todo.append(part)
+    return reads
 
 
 class _Values:
-    """The values of one formula's pieces on one table of levels, each distinct piece computed once."""
+    """The values of one formula's pieces on one table of levels: each distinct piece is computed once, and let go
+    once the last piece that reads it has. Every method reads each part of its node exactly once."""
 
-    def __init__(self, close: np.ndarray) -> None:
+    def __init__(self, close: np.ndarray, node: Node) -> None:
         self.close = close
+        self.left = _readers(node)
         self.done: dict[Node, np.ndarray] = {}
-        self.sizes: dict[int, np.ndarray] = {}
 
     def of(self, node: Node) -> np.ndarray:
-        out = self.done.get(node)
+        out = self.done.pop(node, None)
         if out is None:
             out = self.compute(node)
             out = np.where(np.isfinite(out), out, np.nan)  # an overflow is unknown too
+        self.left[node] -= 1
+        if self.left[node]:
             self.done[node] = out
         return out
 
     def tie(self, node_unit: Unit, sessions: int, *values: np.ndarray) -> np.ndarray:
         """How close two values are when they are equal (see the module docstring)."""
-        size = 1.0
         if node_unit == "level":
-            if sessions not in self.sizes:
-                self.sizes[sessions] = _over(np.abs(self.close), sessions, np.fmax)
-            size = self.sizes[sessions]
+            least = TIE_TOL * _over(np.abs(self.close), sessions, np.fmax)
+        else:
+            least = np.float64(TIE_FLOOR)
         for v in values:
-            size = np.maximum(size, np.abs(v))
-        return TIE_TOL * size
+            least = np.maximum(least, TIE_TOL * np.abs(v))
+        return least
 
     def above(self, a: Node, b: Node, *, or_equal: bool = False) -> np.ndarray:
         x, y = self.of(a), self.of(b)
@@ -811,20 +876,21 @@ class _Values:
         hit = x - y >= -tie if or_equal else x - y > tie
         return np.where(np.isnan(x) | np.isnan(y), np.nan, hit)
 
-    def divided(self, x: np.ndarray, y: np.ndarray, tie: np.ndarray) -> np.ndarray:
+    def divided(self, x: np.ndarray, y: np.ndarray, tie: np.ndarray | float) -> np.ndarray:
         return np.where(np.abs(y) > tie, x / y, np.nan)
 
     def spread(self, x: np.ndarray, n: int, node_unit: Unit, sessions: int) -> np.ndarray:
         """The standard deviation (ddof 1) of each session's last ``n`` rows."""
-        out = np.full_like(x, np.nan)
-        rows = len(x) - n + 1
-        if rows > 0:
-            mean = _total(x, n)[n - 1 :] / n
-            total = np.zeros_like(mean)
-            for k in range(n):
-                total += (x[k : k + rows] - mean) ** 2
-            out[n - 1 :] = np.sqrt(total / (n - 1))
+        squares = _fold((x, np.where(np.isnan(x), np.nan, 0.0)), n, _join_spread)[1]
+        out = np.sqrt(squares / (n - 1))
         return np.where(out <= self.tie(node_unit, sessions), 0.0, out)
+
+    def joined(self, nodes: tuple[Node, ...], join: np.ufunc) -> np.ndarray:
+        """``join`` is np.minimum or np.maximum: NaN as soon as one side is NaN."""
+        out = self.of(nodes[0])
+        for x in nodes[1:]:
+            out = join(out, self.of(x))
+        return out
 
     def compute(self, node: Node) -> np.ndarray:
         if isinstance(node, Number):
@@ -839,14 +905,13 @@ class _Values:
             a, b = (node.a, node.b) if node.op in (">", ">=") else (node.b, node.a)
             return self.above(a, b, or_equal=node.op in (">=", "<="))
         if isinstance(node, Boolean):
-            # np.minimum and np.maximum give NaN as soon as one side is NaN
-            join = np.minimum if node.op == "and" else np.maximum
-            return join.reduce([self.of(x) for x in node.items])
+            return self.joined(node.items, np.minimum if node.op == "and" else np.maximum)
         if isinstance(node, Binary):
             a, b = self.of(node.a), self.of(node.b)
             if node.op == "/":
-                fixed = isinstance(node.b, Number)  # a number typed in is meant, however small
-                return self.divided(a, b, 0.0 if fixed else self.tie(unit(node.b), lookback(node.b)))
+                # a divisor that reads no price was typed in, and is meant however small
+                tie = self.tie(unit(node.b), lookback(node.b)) if reads_price(node.b) else 0.0
+                return self.divided(a, b, tie)
             return a + b if node.op == "+" else a - b if node.op == "-" else a * b
         return self.call(node)
 
@@ -857,49 +922,42 @@ class _Values:
             today = self.above(a, b)
             before = _lag(today, 1)
             return np.where(np.isnan(today) | np.isnan(before), np.nan, (today == 1.0) & (before == 0.0))
+        if name in ("min", "max"):
+            return self.joined(node.args, np.minimum if name == "min" else np.maximum)
         if name == "volatility":
-            daily = self.of(Call("change", (Close(),), 1))
+            daily = self.change(self.close, 1, "level", 2)
             return self.spread(daily, n, "number", 1) * math.sqrt(PERIODS_PER_YEAR)
         if name == "rsi":
             return self.rsi(n)
         x = self.of(node.args[0])
         if name == "abs":
             return np.abs(x)
-        if name in ("min", "max"):
-            join = np.minimum if name == "min" else np.maximum
-            return join.reduce([self.of(a) for a in node.args])
         if name == "average":
             return _total(x, n) / n
         if name == "stdev":
             return self.spread(x, n, unit(node.args[0]), lookback(node))
         if name in ("highest", "lowest"):
             return _over(x, n, np.maximum if name == "highest" else np.minimum)
-        ago = _lag(x, n)
         if name == "previous":
-            return ago
-        return self.divided(x, ago, self.tie(unit(node.args[0]), lookback(node))) - 1.0  # change
+            return _lag(x, n)
+        return self.change(x, n, unit(node.args[0]), lookback(node))
+
+    def change(self, x: np.ndarray, n: int, node_unit: Unit, sessions: int) -> np.ndarray:
+        return self.divided(x, _lag(x, n), self.tie(node_unit, sessions)) - 1.0
 
     def rsi(self, n: int) -> np.ndarray:
         """Wilder's index on the last ``RSI_WARMUP * n`` changes: the first ``n`` averaged, then each change
         entering with weight 1/n. No fall gives 100, no move at all 50."""
-        count = RSI_WARMUP * n
-        moves = self.close - _lag(self.close, 1)
+        before = _lag(self.close, 1)
+        moves = self.close - before
         moves = np.where(np.abs(moves) <= self.tie("level", 2), 0.0, moves)
-        moves = np.where(np.isnan(self.close) | np.isnan(_lag(self.close, 1)), np.nan, moves)
-        out = np.full_like(self.close, np.nan)
-        rows = len(moves) - count
-        if rows <= 0:
-            return out
-        smooth = []
-        for one_way in (np.maximum(moves, 0.0), np.maximum(-moves, 0.0)):
-            # row r of the result is session count + r, whose changes are rows r + 1 .. r + count
-            mean = np.zeros((rows, moves.shape[1]))
-            for k in range(1, n + 1):
-                mean += one_way[k : k + rows]
-            mean /= n
-            for k in range(n + 1, count + 1):
-                mean = (mean * (n - 1) + one_way[k : k + rows]) / n
-            smooth.append(mean)
-        up, down = smooth
-        out[count:] = np.where(up + down == 0.0, 50.0, 100.0 * up / (up + down))
-        return out
+        moves = np.where(np.isnan(self.close) | np.isnan(before), np.nan, moves)
+        kept, later = 1.0 - 1.0 / n, (RSI_WARMUP - 1) * n
+
+        def smooth(one_way: np.ndarray) -> np.ndarray:
+            # each day keeps ``kept`` of the mean before it, so a stretch weighs on by kept ** (days since)
+            entered = _fold((one_way,), later, lambda old, new, _, k: (kept**k * old[0] + new[0],))[0] / n
+            return kept**later * _lag(_total(one_way, n) / n, later) + entered
+
+        up, down = smooth(np.maximum(moves, 0.0)), smooth(np.maximum(-moves, 0.0))
+        return np.where(up + down == 0.0, 50.0, 100.0 * (up / (up + down)))

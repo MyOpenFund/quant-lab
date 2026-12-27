@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import itertools
 import math
+import time
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from quant_lab.backtest import rules
 from quant_lab.backtest.rules import RSI_WARMUP, TIE_TOL, evaluate, lookback, parse_rule
 
 X = math.nan
@@ -175,6 +177,80 @@ def test_a_division_by_nothing_is_unknown():
     same(value("change(close, 1)", [0, 5]), [X, X])
     same(value("change(close, 1) / 0.00000000001", [4, 5]), [X, 0.25e11])  # a typed number is meant
     same(value("close * 1e308 * 1e308 > close"), [X] * 12)  # an overflow
+
+
+def test_small_numbers_are_not_equal():
+    """Squares of daily returns are near 1e-8: a wide floor would call them all equal."""
+    closes = [100, 100.01, 100.02, 100.05]  # returns 1e-4, 1e-4, 3e-4
+    square = "change(close, 1) * change(close, 1)"
+    same(value(f"{square} > 0", closes), [X, 1, 1, 1])
+    assert value(f"{square} > 2 * previous({square}, 1)", closes)[3] == 1
+    assert value(f"previous({square}, 1) / ({square})", closes)[3] == pytest.approx(1 / 9, rel=1e-3)
+    assert value(f"stdev({square}, 2)", closes)[3] > 0
+
+
+@pytest.mark.parametrize("typed", ["0.0000000000001", "-0.0000000000001", "(1 / 10000000000000)"])
+def test_a_typed_divisor_is_meant_however_small(typed):
+    sign = -1 if typed.startswith("-") else 1
+    assert value(f"rsi(1) / {typed}", CLOSE)[8] == pytest.approx(sign * 1e15)
+
+
+def test_a_large_table_stays_quick():
+    """Ten seconds is far above what it takes (under a second alone); one pass a day of the window took minutes."""
+    level = np.exp(np.cumsum(np.random.default_rng(0).normal(0, 0.01, (3000, 300)), axis=0))
+    start = time.perf_counter()
+    text = "stdev(close, 1260) > stdev(previous(close, 1), 1260) and rsi(503) > 50"
+    got = evaluate(parse_rule(text), level, np.ones(level.shape, dtype=bool))
+    assert np.isfinite(got[2520:]).all() and np.isnan(got[:2515]).all()
+    assert time.perf_counter() - start < 10
+
+
+def test_pieces_are_let_go_once_read():
+    text = " and ".join(
+        [f"close > average(close, {n})" for n in range(2, 50)] + ["close > average(close, 2)"]
+    )
+    node = parse_rule(text)
+    level, _ = table(CLOSE)
+    values = rules._Values(level, node)
+    most = 0
+    compute = values.compute
+
+    def watched(x):
+        nonlocal most
+        most = max(most, len(values.done))
+        return compute(x)
+
+    values.compute = watched
+    values.of(node)
+    assert not values.done and most <= 3  # close, and the first comparison, read again at the end
+
+
+@pytest.mark.parametrize("n", [2, 3, 7, 13, 64, 100])
+def test_long_windows_against_numpy(n):
+    x = 100 * np.exp(np.cumsum(np.random.default_rng(n).normal(0, 0.02, 140)))
+    want = {
+        "average": np.mean,
+        "stdev": lambda w: np.std(w, ddof=1),
+        "highest": np.max,
+        "lowest": np.min,
+    }
+    for name, f in want.items():
+        got = value(f"{name}(close, {n})", x)
+        assert got[n - 1 :] == pytest.approx([f(x[i - n + 1 : i + 1]) for i in range(n - 1, 140)], rel=1e-11)
+        assert np.isnan(got[: n - 1]).all()
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 14, 20])
+def test_rsi_against_wilder_day_by_day(n):
+    x = 100 * np.exp(np.cumsum(np.random.default_rng(n).normal(0, 0.02, 140)))
+    moves = np.diff(x)
+    got = value(f"rsi({n})", x)
+    for t in range(5 * n, 140):
+        last = moves[t - 5 * n : t]
+        up, down = np.maximum(last[:n], 0).mean(), np.maximum(-last[:n], 0).mean()
+        for m in last[n:]:
+            up, down = (up * (n - 1) + max(m, 0)) / n, (down * (n - 1) + max(-m, 0)) / n
+        assert got[t] == pytest.approx(100 * up / (up + down), rel=1e-10)
 
 
 def test_infinite_or_missing_levels_are_unknown():
