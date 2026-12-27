@@ -3,6 +3,7 @@ years a smaller gain would need) and the Sharpe a sheet needs before it runs."""
 
 from __future__ import annotations
 
+import json
 import math
 import re
 
@@ -651,7 +652,7 @@ def test_gain_line_leads_with_the_compounded_return():
     g = c["gain"]["text"]
     assert g == (
         "Does it make money? Yes: +4.0 % a year after costs. "
-        "Does it beat cash? Yes: by 2.1 % a year (it gained 1.9 % a year)."
+        "Does it beat cash? Yes: by 2.1 % a year (cash gained 1.9 % a year)."
     )
     assert c["gain"]["vs_reference_compounded"] == pytest.approx(1.04 / 1.019 - 1)
     without = concl(body(cagr=0.04, corrected_p=0.3), net_mean_annual=0.045)
@@ -670,7 +671,8 @@ def test_sentences_speak_only_of_compounded_returns_and_sharpe_ratios():
                "numbers.useful_gain", "numbers.null_p"}  # fmt: skip
     texts = list(cm.TEMPLATES.values()) + list(cm.WHY.values())
     for t in texts:
-        assert "on average" not in t, t
+        if t != cm.TEMPLATES["beats.exposure"]:  # an average position, not an average return
+            assert "on average" not in t, t
         for m in PLACEHOLDER.finditer(t):
             if m.group("filter") == "pct":
                 assert m.group("path") in allowed, (m.group(0), t)
@@ -704,7 +706,7 @@ def test_costs_sentence_is_on_the_basis_of_the_figures_beside_it():
     b = body(cagr=0.095, estimate=-0.005 / DAY, corrected_p=0.9)
     b["costs"]["mean_cost"] = 0.012 / DAY
     c = concl(b, reference_compounded=0.121)
-    assert "behind by 2.6 % a year (it gained 12.1 % a year)" in c["gain"]["text"]
+    assert "behind by 2.6 % a year (cash gained 12.1 % a year)" in c["gain"]["text"]
     assert "trading costs" not in c["gain"]["text"]
     b["costs"]["mean_cost"] = 0.03 / DAY
     c = concl(b, reference_compounded=0.121)
@@ -982,22 +984,26 @@ def test_a_significant_gain_says_its_beta_and_whether_alpha_passes():
     """Finding 5 (2026-12-24) and 11 (2026-12-23): a gain that is its market beta says so."""
     c = concl(_beta(body(), 1.79, 0.81))
     assert c["status"] == "significant"
-    assert "Its beta to the benchmark is 1.8; after that market exposure the gain is not told apart from zero " \
-           "(alpha p 0.81)." in c["text"]  # fmt: skip
+    assert "When the benchmark moves by 1 %, it tends to move by 1.8 %: with that part taken out, what is left of the " \
+           "gain could be luck (p 0.81)." in c["text"]  # fmt: skip
     assert c["numbers"]["beta"] == pytest.approx(1.79) and c["numbers"]["alpha_p"] == pytest.approx(0.81)
     assert any(a["action"] == "look at the benchmark comparison" for a in c["next"])
     passes = concl(_beta(body(), 1.79, 0.01))["text"]
-    assert "its alpha also clears zero (p 0.01, uncorrected)" in passes
+    assert (
+        "what is left of the gain is still unlikely to be luck (p 0.01, before counting the tries)" in passes
+    )
     pending = concl(_beta(body(null="not_run"), 1.79, 0.81))
-    assert pending["text"].startswith("Cannot answer yet") and "not told apart from zero" in pending["text"]
+    assert pending["text"].startswith("Cannot answer yet") and "could be luck (p 0.81)" in pending["text"]
     unmeasured = concl(_beta(body(), None, None, reason="no_benchmark"))["text"]
-    assert "Its market exposure was not measured: no benchmark is declared." in unmeasured
+    assert "How much of it is the market's was not measured: the test names no benchmark." in unmeasured
     noise = concl(_beta(body(corrected_p=0.3), 1.79, 0.81))["text"]
-    assert "beta" not in noise  # no claim, nothing to qualify
+    assert "the benchmark moves" not in noise  # no claim, nothing to qualify
     older = concl(body())["text"]
-    assert "beta" not in older and "market exposure" not in older  # a result without the blocks says nothing
+    assert (
+        "the benchmark moves" not in older and "the market's" not in older
+    )  # a result without the blocks says nothing
     alpha = concl(_beta(body(quantity="alpha"), 1.79, 0.81))["text"]
-    assert "beta" not in alpha  # alpha already removes the market exposure
+    assert "the benchmark moves" not in alpha  # alpha already removes the market exposure
 
 
 def test_a_net_leg_that_cannot_judge_names_cash():
@@ -1019,7 +1025,9 @@ def test_three_gain_lines_give_the_compounded_return():
     none = concl(body(hypothesis=False, cagr=None))["gain"]
     assert "Not known" in none["text"] and none["gains"] is None
     even = concl(body(estimate=0.0, cagr=0.051), reference_compounded=0.051)["gain"]
-    assert even["text"].endswith("Does it beat cash? Even: the same return a year (it gained 5.1 % a year).")
+    assert even["text"].endswith(
+        "Does it beat cash? Even: the same return a year (cash gained 5.1 % a year)."
+    )
     cut = concl(dict(body(cagr=0.02), registered=None))["gain"]["text"]
     assert cut == (
         "Does it make money? Not measured: the run was cut short; +2.0 % a year after costs over the part run."
@@ -1032,9 +1040,15 @@ def test_a_two_sided_claim_reads_the_alpha_two_sided():
     c = concl(b)
     assert c["status"] == "significant"
     assert c["numbers"]["alpha_p"] == pytest.approx(0.01)
-    assert "its alpha also clears zero (p 0.01, uncorrected)" in c["text"]
+    assert (
+        "what is left of the shortfall is still unlikely to be luck (p 0.01, before counting the tries)"
+        in c["text"]
+    )
     near = concl(_beta(body(direction="two_sided"), 1.2, 0.04))
-    assert near["numbers"]["alpha_p"] == pytest.approx(0.08) and "not told apart from zero" in near["text"]
+    assert (
+        near["numbers"]["alpha_p"] == pytest.approx(0.08)
+        and "what is left of the gain could be luck" in near["text"]
+    )
 
 
 def test_a_gated_gain_line_gives_no_verdict():
@@ -1067,7 +1081,10 @@ def test_an_alpha_claim_offers_no_benchmark_comparison():
 def test_a_two_sided_alpha_of_the_other_sign_does_not_carry_the_gain():
     """Second review of #18: a significantly negative alpha under a positive two-sided gain."""
     c = concl(_beta(body(direction="two_sided"), 1.2, 0.995))
-    assert c["numbers"]["alpha_p"] == pytest.approx(1.0) and "not told apart from zero" in c["text"]
+    assert (
+        c["numbers"]["alpha_p"] == pytest.approx(1.0)
+        and "what is left of the gain could be luck" in c["text"]
+    )
 
 
 def test_an_alpha_hypothesis_never_offers_the_benchmark_comparison():
@@ -1098,7 +1115,9 @@ def test_a_two_sided_net_leg_reads_the_alpha_on_its_own_side():
     judged = {**b["registered"], "estimate": -0.04 / DAY, "extra": {"against": "equal_weight"}}
     b["net_leg"] = {"judged": judged, "against": "equal_weight", "gap": 1.0, "clamped": False}
     c = concl(b)
-    assert c["numbers"]["alpha_p"] == pytest.approx(0.01) and "its alpha also clears zero" in c["text"]
+    assert (
+        c["numbers"]["alpha_p"] == pytest.approx(0.01) and "is still unlikely to be luck (p 0.01" in c["text"]
+    )
 
 
 def test_conclusion_of_reads_damaged_stored_reasons():
@@ -1197,7 +1216,7 @@ def test_a_step_reads_without_knowing_the_sheet():
             if x in said
         ]
         nothing_runs = re.match(r"look|stop|accept|report", step["action"])
-        own_words = "different idea" in said  # says that its count starts again
+        own_words = "different idea" in said  # another idea is not a try of this one
         assert len(tails) == (0 if nothing_runs or own_words else 1), said
         if tails:
             assert (tails[0] in ("it counts as a new try", "(a new try)")) is step["new_try"], said
@@ -1212,7 +1231,9 @@ def test_a_step_reads_without_knowing_the_sheet():
 def test_what_three_steps_say():
     said = {s["action"]: s["plain"] for actions in cm.NEXT.values() for s in actions}
     assert "it needs prices from after this test" in said["confirm once on a period kept aside"]
-    assert said["try a different idea"].endswith("its count of tries starts again")
+    assert said["try a different idea"] == "try a different idea (not a tuned version of this one)"
+    # no fix invites another book
+    assert not any("change the book" in fix for _, _, fix in cm.REASONS.values())
 
 
 def test_a_run_off_the_ledger_is_the_same_test():
@@ -1303,18 +1324,18 @@ def matched(b):
 @pytest.mark.parametrize(
     ("made", "other", "money", "beats"),
     [
-        (0.08, 0.06, "Yes: +8.0 % a year after costs.", "Yes: by 2.0 % a year (it gained 6.0 % a year)."),
-        (0.08, -0.03, "Yes: +8.0 % a year after costs.", "Yes: by 11.0 % a year (it lost 3.0 % a year)."),
-        (0.014, 0.06, "Yes: +1.4 % a year after costs.", "No: behind by 4.6 % a year (it gained 6.0 % a year)."),
-        (0.06, 0.06, "Yes: +6.0 % a year after costs.", "Even: the same return a year (it gained 6.0 % a year)."),
-        (0.02, 0.0, "Yes: +2.0 % a year after costs.", "Yes: by 2.0 % a year (it neither gained nor lost)."),
-        (-0.021, -0.03, "No: -2.1 % a year after costs.", "Yes: by 0.9 % a year (it lost 3.0 % a year)."),
-        (-0.05, -0.03, "No: -5.0 % a year after costs.", "No: behind by 2.0 % a year (it lost 3.0 % a year)."),
-        (-0.021, 0.06, "No: -2.1 % a year after costs.", "No: behind by 8.1 % a year (it gained 6.0 % a year)."),
-        (-0.03, -0.03, "No: -3.0 % a year after costs.", "Even: the same return a year (it lost 3.0 % a year)."),
-        (0.0002, -0.03, "Even: it neither gained nor lost after costs.", "Yes: by 3.0 % a year (it lost 3.0 % a year)."),
-        (0.0, 0.03, "Even: it neither gained nor lost after costs.", "No: behind by 3.0 % a year (it gained 3.0 % a year)."),
-        (0.0, 0.0, "Even: it neither gained nor lost after costs.", "Even: the same return a year (it neither gained nor lost)."),
+        (0.08, 0.06, "Yes: +8.0 % a year after costs.", "Yes: by 2.0 % a year (holding it that way gained 6.0 % a year)."),
+        (0.08, -0.03, "Yes: +8.0 % a year after costs.", "Yes: by 11.0 % a year (holding it that way lost 3.0 % a year)."),
+        (0.014, 0.06, "Yes: +1.4 % a year after costs.", "No: behind by 4.6 % a year (holding it that way gained 6.0 % a year)."),
+        (0.06, 0.06, "Yes: +6.0 % a year after costs.", "Even: the same return a year (holding it that way gained 6.0 % a year)."),
+        (0.02, 0.0, "Yes: +2.0 % a year after costs.", "Yes: by 2.0 % a year (holding it that way neither gained nor lost)."),
+        (-0.021, -0.03, "No: -2.1 % a year after costs.", "Yes: by 0.9 % a year (holding it that way lost 3.0 % a year)."),
+        (-0.05, -0.03, "No: -5.0 % a year after costs.", "No: behind by 2.0 % a year (holding it that way lost 3.0 % a year)."),
+        (-0.021, 0.06, "No: -2.1 % a year after costs.", "No: behind by 8.1 % a year (holding it that way gained 6.0 % a year)."),
+        (-0.03, -0.03, "No: -3.0 % a year after costs.", "Even: the same return a year (holding it that way lost 3.0 % a year)."),
+        (0.0002, -0.03, "Even: it neither gained nor lost after costs.", "Yes: by 3.0 % a year (holding it that way lost 3.0 % a year)."),
+        (0.0, 0.03, "Even: it neither gained nor lost after costs.", "No: behind by 3.0 % a year (holding it that way gained 3.0 % a year)."),
+        (0.0, 0.0, "Even: it neither gained nor lost after costs.", "Even: the same return a year (holding it that way neither gained nor lost)."),
         (None, 0.03, "Not known: its return a year cannot be compounded.",
          "Yes: its average day does better. No return a year can be given for this comparison."),
         (0.05, None, "Yes: +5.0 % a year after costs.",
@@ -1355,7 +1376,7 @@ def test_what_is_compared_is_said_for_one_and_for_several():
         "the same instruments held in equal parts all the time at the same average position"
         in several["text"]
     )
-    assert "(they gained 2.0 % a year)" in several["text"]
+    assert "(holding them that way gained 2.0 % a year)" in several["text"]
     older = concl(b, reference_compounded=0.02)["gain"]["text"]  # the result does not say how many
     assert "the same holdings kept all the time at the same average position" in older
 
@@ -1379,7 +1400,7 @@ def test_a_relative_question_comes_first_and_is_about_the_benchmark(quantity):
     b["hypothesis"]["benchmark"] = {"instrument": "asset", "entity": "SPY"}
     g = concl(b, reference_compounded=None, benchmark_compounded=0.08)["gain"]
     assert [x["question"] for x in g["questions"]] == ["Does it beat SPY?", "Does it make money?"]
-    assert g["questions"][0]["text"].startswith("No: behind by 3.0 % a year (it gained 8.0 % a year).")
+    assert g["questions"][0]["text"].startswith("No: behind by 3.0 % a year (SPY gained 8.0 % a year).")
     b = _with(b, net_leg={"against": "scaled_benchmark", "gap": 1.0, "judged": dict(b["registered"])})
     b["decision"]["analytic_leg"] = "net_leg"
     c = concl(b, reference_compounded=0.04, benchmark_compounded=0.08)
@@ -1387,7 +1408,7 @@ def test_a_relative_question_comes_first_and_is_about_the_benchmark(quantity):
     assert "this lead over SPY held at the same average position could be luck" in c["text"]
     # the two comparisons are named when the test judges another one than the question's
     assert c["gain"]["questions"][0]["text"].endswith(
-        "The test below reads another comparison: SPY held at the same average position (it gained 4.0 % a year)."
+        "The test below reads another comparison: SPY held at the same average position (holding it that way gained 4.0 % a year)."
     )
     assert c["gain"]["gains"] == "yes"  # as before: the judged reference
 
@@ -1430,3 +1451,97 @@ def test_a_longer_period_is_offered_only_when_it_can_settle_it():
     assert (
         far["numbers"]["years_needed_over_cap"] and longer(far) == []
     )  # beside "these data cannot settle it"
+
+
+def _against(b, spy=True, exposure=None, target=None):
+    b = json.loads(json.dumps(b))
+    if spy:
+        b["hypothesis"]["benchmark"] = {"instrument": "asset", "entity": "SPY"}
+    if target is not None:
+        b["exposure"] = {"target_mean": target}
+    if exposure is not None:
+        b["net_leg"]["exposure"] = exposure
+    return b
+
+
+@pytest.mark.parametrize(
+    ("held", "said"),
+    [
+        (2.0, "On average it held 200 % of the money: part of the difference is how much it held, not what it chose."),
+        (0.3, "On average it held 30 % of the money: part of the difference is how much it held, not what it chose."),
+        (-1.0, ("On average it was short for 100 % of the money: part of the difference is how much it held, not what it "
+               "chose.")),
+        (0.0, "On average it held 0 % of the money"),
+        (1.2, None),
+        (0.8, None),
+        (None, None),
+    ],
+)  # fmt: skip
+def test_a_lead_that_may_be_only_exposure_says_so(held, said):
+    for quantity in ("active_return", "alpha"):
+        b = _against(body(quantity=quantity, cagr=0.1, estimate=0.01 / DAY, corrected_p=0.4), target=held)
+        first = concl(b, reference_compounded=0.05, benchmark_compounded=0.05)["gain"]["questions"][0]["text"]
+        assert ("On average it" in first) is (said is not None)
+        assert said is None or said in first
+    cash = concl(_against(body(), spy=False, target=0.3), reference_compounded=0.01)["gain"]["text"]
+    assert "On average it" not in cash  # cash is held by neither, the net leg judges at the same position
+
+
+def test_a_short_book_is_compared_with_a_short():
+    b = _against(matched(body(corrected_p=0.4)), spy=False, exposure=-0.5)
+    c = concl(b, reference_compounded=0.02, shuffle=ONE)
+    short = "the same instrument sold short all the time at the same average position"
+    assert (
+        f"Does it beat {short}? Yes: by 3.0 % a year (selling it short that way gained 2.0 % a year)."
+        in c["gain"]["text"]
+    )
+    assert f"this lead over {short} could be luck" in c["text"]
+    several = concl(b, reference_compounded=0.02, shuffle=ONE | {"names": 4})["gain"]["text"]
+    assert (
+        "the same instruments sold short in equal parts all the time" in several
+        and "selling them short that" in several
+    )
+
+
+def test_the_alpha_conclusion_has_no_loose_comma():
+    b = _against(body(quantity="alpha", cagr=0.05, estimate=0.01 / DAY, corrected_p=0.4))
+    c = concl(b, benchmark_compounded=0.08)
+    words = "SPY held in proportion to the rule's market exposure"
+    assert f"this lead over {words} could be luck" in c["text"]
+    assert c["gain"]["questions"][0]["text"].endswith(f"The test below reads another comparison: {words}.")
+
+
+def _older(c):
+    """A block as 0.1.0 wrote it: one gain line."""
+    g = {k: v for k, v in c["gain"].items() if k not in ("questions", "judged", "judged_short", "reference_words",
+                                                        "subject", "held_words", "benchmark_compounded")}  # fmt: skip
+    return c | {
+        "gain": g
+        | {"text": "Yes: -2.1 % a year compounded after costs, +0.9 % a year against the matched book."}
+    }
+
+
+def test_an_older_gain_line_is_rebuilt_when_its_figures_allow():
+    b = matched(body(cagr=-0.021, estimate=0.01 / DAY, corrected_p=0.4))
+    old = _older(concl(b, reference_compounded=-0.03, shuffle=ONE))
+    b["conclusion"] = old
+    kept = json.loads(json.dumps(old))
+    questions, said = cm.gain_questions_of(b)
+    assert [(x["id"], x["answer"]) for x in questions] == [("money", "no"), ("beats", "yes")]
+    assert "by 0.9 % a year (holding it that way lost 3.0 % a year)" in questions[1]["text"]
+    assert said == ("These answers are rebuilt from the figures this older result stored. It said: "
+                    f"\u201c{old['gain']['text']}\u201d")  # fmt: skip
+    assert b["conclusion"] == kept  # the block stays as written
+    # a figure is missing, or the figures cannot be trusted: the line as written
+    for change in ({"reference_compounded": None}, {"compounded": None}):
+        c = old | {"gain": old["gain"] | change}
+        questions, said = cm.gain_questions_of(
+            b | {"conclusion": c, "metrics": {"cagr": c["gain"]["compounded"]}}
+        )
+        assert said is None and questions == [
+            {"id": "gain", "question": "Does it gain?", "answer": None, "text": old["gain"]["text"]}
+        ]
+    assert cm.gain_questions_of(b | {"lookahead_test": {"status": "failed"}})[1] is None
+    # a new block needs nothing
+    b["conclusion"] = concl(b, reference_compounded=-0.03, shuffle=ONE)
+    assert cm.gain_questions_of(b) == (b["conclusion"]["gain"]["questions"], None)

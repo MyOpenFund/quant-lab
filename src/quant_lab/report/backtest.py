@@ -607,13 +607,20 @@ class _Sections:
             self.missing.setdefault("conclusion", "the block has no gain line or no conclusion sentence")
         gain_line = gain if isinstance(gain, str) else f"Does it gain: {NOT_REPORTED}."
         end = text if isinstance(text, str) else f"Can we conclude: {NOT_REPORTED}."
-        if self.brief is None:
-            self.add(Para(gain_line), Para(end))
-        else:
-            from quant_lab.backtest.conclusion import gain_questions
+        from quant_lab.backtest.conclusion import gain_questions_of
 
-            for x in gain_questions(c) or [{"question": "Does it gain?", "text": gain_line}]:
+        questions, rebuilt = gain_questions_of(self.r, c)
+        if self.brief is None:
+            if rebuilt:
+                self.add(*(Para(_s(f"{x['question']} {x['text']}")) for x in questions), Para(_s(rebuilt)))
+            else:
+                self.add(Para(gain_line))
+            self.add(Para(end))
+        else:
+            for x in questions or [{"question": "Does it gain?", "text": gain_line}]:
                 self.add(Heading(3, _s(x["question"])), Para(_s(x["text"])))
+            if rebuilt:
+                self.add(Para(_s(rebuilt)))
             self.add(Heading(3, "Can we conclude?"), Para(end))
         why = c.get("why")
         if isinstance(why, str):

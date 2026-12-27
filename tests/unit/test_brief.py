@@ -695,10 +695,18 @@ def test_a_count_that_may_be_too_low_says_so(tmp_path, monkeypatch):
     assert not any("ledger" in n for n in b.notes)
     other = recap(version(22, "a"), frozen, ledger=tmp_path / "other")
     assert row(other, "Try").choice == "1st of this idea"
-    assert any("another ledger than the usual one" in n for n in other.notes)
+    assert any("The usual ledger holds earlier tries of this idea" in n for n in other.notes)
+    # a server with a ledger of its own hears it once, while that ledger is empty
+    server, fresh = tmp_path / "server", version(23, "c")
+    assert [n for n in recap(fresh, frozen, ledger=server).notes if "ledger" in n] == [
+        b_ for b_ in empty.notes if "ledger" in b_
+    ]
+    _run(fresh, frozen, server)
+    for sheet in (fresh, version(24, "c"), version(25, "d")):
+        assert not any("ledger" in n for n in recap(sheet, frozen, ledger=server).notes)
 
 
-def test_the_answer_says_why_its_count_may_be_too_low():
+def test_the_answer_says_why_its_count_may_be_too_low(monkeypatch):
     from types import SimpleNamespace as N
 
     from quant_lab.brief import _count_note
@@ -709,7 +717,10 @@ def test_the_answer_says_why_its_count_may_be_too_low():
 
     assert note(3, 3) is None and _count_note(N(search=None, disclosures=[])) is None
     assert "11 tests in all were recorded" in note(11, 1) and note(11, 11, family=None) is None
-    assert "another ledger than the usual one" in note(3, 3, codes=("ledger_not_default",))
+    for tried in (True, False):
+        monkeypatch.setattr("quant_lab.brief._tried_in_the_usual_ledger", lambda _, tried=tried: tried)
+        said = note(3, 3, codes=("ledger_not_default",))
+        assert ("The usual ledger holds earlier tries" in said) if tried else said is None
     assert "the first test in this ledger" in note(1, 1, runs=1)
 
 

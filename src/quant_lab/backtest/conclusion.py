@@ -370,7 +370,7 @@ REASONS: dict[str, tuple[str, str | None, str]] = {
                      "use the other kind of shuffle test"),
     "analytic_leg_unavailable": ("the main test could not be computed", "period.start", LONGER),
     "nothing_to_judge": ("the judged series cannot be measured (it does not vary, or its spread is missing)", "evaluation.net_leg",
-                         "judge the book against another reference or change the book"),
+                         "judge the book against another reference"),
     "not_attainable": ("a part of the decision rule could not be computed", None,
                        REPORT_IT),
     "evaluation_not_run": ("the evaluation did not run (the run was cut short)", None,
@@ -456,25 +456,43 @@ answer", whatever the tests say, and the gain line says why its figures are not 
 
 
 def reference_words(
-    reference: str, *, names: int | None = None, known: bool = True, benchmark: str | None = None
+    reference: str,
+    *,
+    names: int | None = None,
+    known: bool = True,
+    benchmark: str | None = None,
+    short: bool = False,
 ) -> str:
     """What a result is compared with, in plain words. ``names``: the instruments held (None: they vary; with
-    ``known`` false, the result does not say); ``benchmark``: its name."""
+    ``known`` false, the result does not say); ``benchmark``: its name; ``short``: a book that is short on average is
+    compared with a short."""
     name = benchmark or "the benchmark"
     if reference == "matched_book":
         if not known:
-            return "the same holdings kept all the time at the same average position"
-        if names == 1:
-            return "the same instrument held all the time at the same average position"
-        return "the same instruments held in equal parts all the time at the same average position"
+            return f"the same holdings {'sold short' if short else 'kept'} all the time at the same average position"
+        what = "instrument" if names == 1 else "instruments"
+        how = f"{'sold short' if short else 'held'}{'' if names == 1 else ' in equal parts'}"
+        return f"the same {what} {how} all the time at the same average position"
     return {
         "cash": "cash",
         "benchmark": name,
-        "alpha": f"{name}, once its market exposure is taken out",
-        "scaled_benchmark": f"{name} held at the same average position",
+        "alpha": f"{name} held in proportion to the rule's market exposure",
+        "scaled_benchmark": f"{name} {'sold short' if short else 'held'} at the same average position",
         "not_a_return": "the next returns",
     }[reference]
 
+
+def _subject(reference: str, words: str, *, short: bool, one: bool) -> str:
+    """Who "gained 1.5 % a year" in an answer: never "it", which reads as the strategy."""
+    if reference in ("cash", "benchmark"):
+        return words
+    them = "it" if one else "them"
+    return f"selling {them} short that way" if short else f"holding {them} that way"
+
+
+EXPOSURE_APART = 0.2
+"""How far from 100 % of the money the average position is when the answer about a benchmark says it [OURS: the net
+leg's default threshold]: beyond, part of a lead or a shortfall is the size of the position."""
 
 MONEY_QUESTION = "Does it make money?"
 BEAT_QUESTION = "Does it beat {words}?"
@@ -493,9 +511,9 @@ TEMPLATES: dict[str, str] = {
     "beats.yes": "Yes: by {{ numbers.lead_size | pct }} a year",
     "beats.no": "No: behind by {{ numbers.lead_size | pct }} a year",
     "beats.even": "Even: the same return a year",
-    "beats.gained": " ({{ gain.pronoun }} gained {{ numbers.reference_size | pct }} a year).",
-    "beats.lost": " ({{ gain.pronoun }} lost {{ numbers.reference_size | pct }} a year).",
-    "beats.level": " ({{ gain.pronoun }} neither gained nor lost).",
+    "beats.gained": " ({{ gain.subject }} gained {{ numbers.reference_size | pct }} a year).",
+    "beats.lost": " ({{ gain.subject }} lost {{ numbers.reference_size | pct }} a year).",
+    "beats.level": " ({{ gain.subject }} neither gained nor lost).",
     "beats.yes.days": "Yes: its average day does better. No return a year can be given for this comparison.",
     "beats.no.days": "No: its average day does worse. No return a year can be given for this comparison.",
     "beats.even.days": "Even: its average day does the same.",
@@ -507,6 +525,8 @@ TEMPLATES: dict[str, str] = {
     "swings.down": " Its average day is ahead, which is what the test reads; its swings cost more than that once "
                    "compounded.",
     "swings.up": " Its average day is behind, which is what the test reads; compounding turns that around.",
+    "beats.exposure": " On average it {{ gain.held_words }} of the money: part of the "
+                      "difference is how much it held, not what it chose.",
     "beats.other": " The test below reads another comparison: {{ gain.reference_words }}",
     "beats.other.alpha": " The test below reads another comparison: {{ gain.reference_words }}.",
     "link.slope": "The signal's slope on the next returns is {{ gain.vs_reference | num }} per unit of score; a slope is not a gain in money.",
@@ -583,11 +603,13 @@ TEMPLATES: dict[str, str] = {
     "part.years_needed.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time: about {{ numbers.years_needed | num }} years of data.",
     "part.over_cap.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
     "part.over_cap": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time would take more than {{ numbers.years_needed_cap | num }} years of data: these data cannot settle it.",
-    "part.beta.alpha_fails": " Its beta to the benchmark is {{ numbers.beta | num }}; after that market exposure the "
-                             "{{ gain.judged_short }} is not told apart from zero (alpha p {{ numbers.alpha_p | num }}).",
-    "part.beta.alpha_passes": " Its beta to the benchmark is {{ numbers.beta | num }}; its alpha also clears zero "
-                              "(p {{ numbers.alpha_p | num }}, uncorrected).",
-    "part.beta.unmeasured": " Its market exposure was not measured: no benchmark is declared.",
+    "part.beta.alpha_fails": " When the benchmark moves by 1 %, it tends to move by {{ numbers.beta | num }} %: with that "
+                             "part taken out, what is left of the {{ gain.judged_short }} could be luck "
+                             "(p {{ numbers.alpha_p | num }}).",
+    "part.beta.alpha_passes": " When the benchmark moves by 1 %, it tends to move by {{ numbers.beta | num }} %: with that "
+                              "part taken out, what is left of the {{ gain.judged_short }} is still unlikely to be luck "
+                              "(p {{ numbers.alpha_p | num }}, before counting the tries).",
+    "part.beta.unmeasured": " How much of it is the market's was not measured: the test names no benchmark.",
     "part.no_third_answer": " The third answer, no useful gain, needs a gain in money and is not available for a "
                             "link measured as a correlation or a slope.",
 }  # fmt: skip
@@ -683,7 +705,7 @@ NEXT: dict[str, list[dict[str, Any]]] = {
     "no_useful_gain": [
         _offer("stop here", None, "even the best plausible case is too small to be worth having", tail=None),
         _offer("try a different idea", "hypothesis", "another idea, not a tuned version of this one",
-               about="not a tuned version of this one", tail="; its count of tries starts again"),
+               about="not a tuned version of this one", tail=None),
     ],
 }  # fmt: skip
 """The next actions a client may offer, by status (and case). None tunes a strategy until it passes: after "cannot
@@ -864,7 +886,20 @@ def _gain(
     cost = _num(costs.get("mean_cost"))
     hypothesis = body.get("hypothesis") or {}
     bench = (hypothesis.get("benchmark") or {}).get("entity")
-    about = {"names": (shuffle or {}).get("names"), "known": shuffle is not None, "benchmark": bench}
+    # the matched book is held at the net leg's exposure: a book short on average is compared with a short
+    at = (
+        _num((body.get("net_leg") or {}).get("exposure"))
+        if leg is not None and leg.kind == "net_leg"
+        else None
+    )
+    short = at is not None and at < 0.0
+    about = {
+        "names": (shuffle or {}).get("names"),
+        "known": shuffle is not None,
+        "benchmark": bench,
+        "short": short,
+    }
+    held = _num((body.get("exposure") or {}).get("target_mean"))
     words = None if leg is None else reference_words(leg.reference, **about)
     comp = _num(metrics.get("cagr"))
     out: dict[str, Any] = {
@@ -879,7 +914,7 @@ def _gain(
         "thing": "gain" if leg is None else _thing(leg), "judged": "result" if leg is None else _judged_words(leg, words, comp),
         "judged_short": "result",
         "bankrupt_session": None, "read_ahead": False, "journal_broken": False,
-        "pronoun": "it", "questions": [], "text": "",
+        "subject": None, "held_words": None, "questions": [], "text": "",
     }  # fmt: skip
     out["judged_short"] = out["judged"].split()[0]
     sizes: dict[str, Any] = {"lead_size": None, "reference_size": None,
@@ -935,8 +970,9 @@ def _gain(
     ref, ref_words = reference_compounded, words
     if relative and benchmark_compounded is not None:
         ref, ref_words = benchmark_compounded, reference_words("benchmark", **about)
-    if ref_words.startswith("the same ") and not ref_words.startswith("the same instrument "):
-        out["pronoun"] = "they"
+    one = about["names"] == 1 or leg.reference == "scaled_benchmark"
+    asked = "benchmark" if ref_words != words else leg.reference
+    out["subject"] = _subject(asked, ref_words, short=short, one=one)
     money_text = say(f"money.{money or 'unknown'}")
     alone = (
         leg.reference == "cash"
@@ -973,14 +1009,19 @@ def _gain(
         and (vs_comp > 0.0) != (vs > 0.0)
     ):
         tail += say("swings.down" if vs > 0.0 else "swings.up")
+    if relative and beats is not None and held is not None and round(abs(held - 1.0), 6) > EXPOSURE_APART:
+        out["held_words"] = f"{'was short for' if held < 0.0 else 'held'} {abs(held) * 100.0:.0f} %"
+        tail += say("beats.exposure")
     if relative and ref_words != words:  # the benchmark was asked about, the test judges something beside it
         if reference_compounded is None:
             tail += say("beats.other.alpha")
         else:
             sizes["reference_size"] = abs(reference_compounded)
+            out["subject"] = _subject(leg.reference, words, short=short, one=one)
             moved = {"yes": "gained", "no": "lost", "even": "level"}[_side(_shown(reference_compounded))]
             tail += say("beats.other", f"beats.{moved}")
             sizes["reference_size"] = abs(ref)
+            out["subject"] = _subject(asked, ref_words, short=short, one=one)
     if alone:  # cash that earns nothing: the two questions are one
         ask("money", MONEY_QUESTION, money, money_text + tail)
         return done()
@@ -1003,6 +1044,33 @@ def gain_questions(block: Mapping[str, Any]) -> list[dict[str, Any]]:
         if isinstance(text, str)
         else []
     )
+
+
+def gain_questions_of(
+    body: Mapping[str, Any], block: Mapping[str, Any] | None = None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """``gain_questions`` of a result body, and the sentence that says they are rebuilt (else None): a block that holds
+    one gain line gives the two questions when the figures it stored allow both, and its line as written otherwise (a
+    figure missing, a link, or a result whose figures cannot be trusted). ``block``: its ``conclusion`` when read apart."""
+    block = body.get("conclusion") if block is None else block
+    block = block if isinstance(block, Mapping) else {}
+    gain = block.get("gain") or {}
+    as_written = gain_questions(block)
+    if not as_written or isinstance(gain.get("questions"), list) or integrity_reasons(body):
+        return as_written, None
+    leg, ref = leg_of(body), _num(gain.get("reference_compounded"))
+    shuffle = (block.get("numbers") or {}).get("shuffle")
+    again, _ = _gain(body, leg, _num(gain.get("net_annual")), ref, None, shuffle)
+    whole = again["compounded"] is not None and all(
+        x["answer"] is not None and (x["id"] == "money" or ref is not None) for x in again["questions"]
+    )
+    if not whole or gain.get("read_ahead") or gain.get("journal_broken"):
+        return as_written, None
+    said = f"{REBUILT} It said: \u201c{gain['text']}\u201d"
+    return again["questions"], said
+
+
+REBUILT = "These answers are rebuilt from the figures this older result stored."
 
 
 def as_booked(text: str) -> str:

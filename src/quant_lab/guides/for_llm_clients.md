@@ -33,7 +33,8 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
 - First, the engine's sentences, word for word: `plain.gain_text` (does it make money: the return a year after costs;
   does it beat what it is compared with: by how much; the person's own question first) then `plain.conclusion_text` (can
   we conclude). The two questions weigh the same: a "no" to one does not cancel a "yes" to the other, and
-  `conclusion.gain.questions` has them apart. The same two are
+  `conclusion.gain.questions` has them apart (an older result has one line instead; the short answer rebuilds the two and
+  says so in `rebuilt`). The same two are
   `conclusion.gain.text` and `conclusion.text` in `result.json`, and `conclusion.gain` and `conclusion.text` in
   the summary `quant-lab backtest run` prints.
 - When the sheet names a table of exits, `plain.exits_text`: the exits of shares held, how many of their
@@ -55,11 +56,11 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
   set it beside the plain `metrics.sharpe_naive`.
 - A run whose look-ahead test failed or whose journal fails its check reads `cannot_answer` first, and its gain line
   says why the figures are not a gain: do not report them as one.
-- A claim of a gain says the book's beta to the benchmark and whether its alpha also passes. When the alpha does
-  not, say that the gain may be the market's, earned through the book's exposure.
+- A claim of a gain says how much of it follows the benchmark, and whether what is left could be luck. When it could,
+  say that the gain may be the market's, earned by holding it.
 
 - With the number of tries, say why it may be too low when the short answer says so (`count_note`): other tests in the
-  same ledger, another ledger than the usual one, or a ledger that was empty.
+  same ledger, tries kept in the usual ledger when another was read, or a ledger that was empty.
 
 ## What to offer next
 

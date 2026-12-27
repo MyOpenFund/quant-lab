@@ -447,7 +447,7 @@ def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
     a, r = short_answer(d / name), result(d / name)
     first, second = a["questions"]
     assert (first["question"], second["question"]) == ("Does it beat SPY?", "Does it make money?")
-    assert first["answer"] in ("yes", "no", "even") and "a year (it " in first["text"]
+    assert first["answer"] in ("yes", "no", "even") and "a year (SPY " in first["text"]
     g = r["conclusion"]["gain"]
     lead = round(100 * g["compounded"], 1) - round(100 * g["benchmark_compounded"], 1)
     assert (first["answer"] == "yes") is (lead > 0.05)

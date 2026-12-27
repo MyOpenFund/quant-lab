@@ -42,7 +42,7 @@ from quant_lab.backtest.conclusion import (
     SHUFFLE_WORDS,
     conclusion_of,
     fill,
-    gain_questions,
+    gain_questions_of,
 )
 from quant_lab.backtest.explain import explain_sheet, fmt_number, main_null, rule_sentences
 from quant_lab.backtest.journal import check_journal
@@ -975,7 +975,7 @@ def _judged(sheet: StrategySheet) -> str:
     if h.quantity == "signal_link":
         return explain_sheet(sheet).hypothesis_sentence.rstrip(".")
     if h.quantity == "alpha":
-        return f"{name}, once the rule's market exposure is taken out{margin}{_useful(sheet)}"
+        return f"{name} held in proportion to the rule's market exposure{margin}{_useful(sheet)}"
     long, short = _sides(sheet)
     if h.quantity == "active_return":
         said = f"{name} held all the time{margin}"
@@ -1405,14 +1405,27 @@ def _same_data(sheet: StrategySheet, frozen: Frozen) -> None:
         raise refuse("the sheet's instruments are not all in the frozen folder")
 
 
-OTHER_LEDGER = "The tries are counted in another ledger than the usual one: tries recorded elsewhere are not in the count."
+OTHER_LEDGER = (
+    "The usual ledger holds earlier tries of this idea, and this count reads another one: they are not in it."
+)
 EMPTY_LEDGER = "The ledger of tries is empty: if tries were made elsewhere, or in a session whose files are gone, they are not counted."
 """What makes a count of tries too low, said where the count is shown."""
 
 
+def _tried_in_the_usual_ledger(family: str | None) -> bool:
+    """Whether the home ledger holds runs of this idea: said beside a count read in another ledger. A server that keeps its
+    own ledger has none there, and hears nothing."""
+    try:
+        return bool(
+            family_variant_keys(SearchLedger(Path.home() / ".quant-lab" / "ledger").entries(), family)
+        )
+    except (QuantLabError, OSError, UnicodeDecodeError, RuntimeError):
+        return False
+
+
 def _count_note(result) -> str | None:
-    """Why the count of tries a run stored may be too low, or None: more tests in its ledger than in its idea, another
-    ledger than the usual one (``ledger_not_default``), or a ledger that held nothing before it."""
+    """Why the count of tries a run stored may be too low, or None: more tests in its ledger than in its idea, tries of
+    the idea in the usual ledger when the run used another (``ledger_not_default``), or a ledger that held nothing before."""
     counts = (result.search or {}).get("counts")
     if not counts:
         return None
@@ -1420,7 +1433,8 @@ def _count_note(result) -> str | None:
     if counts.get("family") is not None and whole > counts["family_variants"]:
         said.append(f"{whole} tests in all were recorded in this ledger at the run: a try of this idea under another name "
                     "is not in its count.")  # fmt: skip
-    if any(d.code == "ledger_not_default" for d in result.disclosures):
+    apart = any(d.code == "ledger_not_default" for d in result.disclosures)
+    if apart and _tried_in_the_usual_ledger(counts.get("family")):
         said.append(OTHER_LEDGER)
     elif counts["ledger_runs"] == 1:
         said.append("It was the first test in this ledger: if tries were made elsewhere, or in a session whose files are "
@@ -1461,7 +1475,7 @@ def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None
                      and e.data_fingerprint == data and (e.family or e.sheet_id) != family})  # fmt: skip
     notes = [f"This same test was already run under another name ({others[0]}): its tries are not in this count."
              ] if others and family is not None else []  # fmt: skip
-    if not is_home_ledger(ledger or None):
+    if not is_home_ledger(ledger or None) and _tried_in_the_usual_ledger(family):
         notes.append(OTHER_LEDGER)
     elif not any(e.kind == "start" for e in entries):
         notes.append(EMPTY_LEDGER)
@@ -1683,7 +1697,8 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     ``warning`` (one sentence to say before any figure: a look-ahead test that failed, a bankruptcy, a run that cannot
     be judged or was not recorded; else None), ``asked`` (the metrics of ``brief.asked_for``: ``metric``, ``label``, ``value``, and ``text`` to read out),
     ``worst_fall``, ``questions`` (does it make money, does it beat what it is compared with: each
-    ``{id, question, answer, text}``, in the order to say them), ``gain`` (the same in one line) and ``conclusion`` (the
+    ``{id, question, answer, text}``, in the order to say them), ``rebuilt`` (the sentence to say with them when an older result answered in one line and they are worked out again
+    from its stored figures, else None), ``gain`` (the line as stored) and ``conclusion`` (the
     engine's sentences), ``try_number`` (the tries of the idea
     counted at the run, None when it was not recorded), ``count_note`` (why that count may be too low, to say with it;
     else None), ``next`` (``conclusion.next``, ``plain`` being the
@@ -1705,6 +1720,7 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     brief = None if sheet is None else sheet.brief
     asked = DEFAULTS["brief.asked_for"] if brief is None else brief.asked_for
     block = conclusion_of(result)
+    questions, rebuilt = gain_questions_of(result.model_dump(mode="json", by_alias=True), block)
     counts = (result.search or {}).get("counts") or {}
     with (d / "journal.jsonl").open(encoding="utf-8") as fh:
         never = not any(json.loads(line).get("trades") for line in fh if line.strip())
@@ -1713,7 +1729,8 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
         "asked": [_figure(m, result.metrics.get(m)) for m in asked],
         "worst_fall": _figure("max_drawdown", result.metrics.get("max_drawdown")),
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
-        "questions": gain_questions(block),
+        "questions": questions,
+        "rebuilt": rebuilt,
         "conclusion": result.plain.conclusion_text or block.get("text"),
         "try_number": counts.get("family_variants"),
         "count_note": _count_note(result),
@@ -1753,7 +1770,10 @@ def answer_markdown(answer: Mapping[str, Any]) -> str:
     lines += [answer["sentence"]] if answer["never_traded"] else []
     said = ", ".join(f"{f['label']} {f['text']}" for f in figures)
     lines.append(f"{said[0].upper()}{said[1:]}.")
-    for x in [*answer["questions"], {"question": CONCLUDE_QUESTION, "text": answer["conclusion"]}]:
+    for x in answer["questions"]:
+        lines += [f"**{x['question']}**", x["text"]]
+    lines += [answer["rebuilt"]] if answer["rebuilt"] else []
+    for x in [{"question": CONCLUDE_QUESTION, "text": answer["conclusion"]}]:
         lines += [f"**{x['question']}**", x["text"]] if x["text"] else []
     if (n := answer["try_number"]) is not None and n > 1:
         lines.append(f"{n} tries of this idea so far.")

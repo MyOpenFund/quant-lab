@@ -343,7 +343,7 @@ def test_a_long_book_whose_gain_is_its_beta_says_so(tmp_path):
     assert r.risk["beta_dimson"] == pytest.approx(1.79, abs=0.01)
     assert r.comparisons["alpha"]["p_one_sided"] > 0.05
     assert (
-        "Its beta to the benchmark is 1.8; after that market exposure the lead is not told apart from zero"
+        "it tends to move by 1.8 %: with that part taken out, what is left of the lead could be luck"
         in c["text"]
     )
     assert "excess_return_carries_beta" not in [
@@ -360,6 +360,6 @@ def test_a_dollar_neutral_book_on_beta_discloses_its_beta(tmp_path):
     r = run(w, s, ledger=tmp_path).result
     assert r.decision["analytic_leg"] == "registered"
     assert r.conclusion["text"].startswith("Cannot answer yet: the main test passes")
-    assert "Its beta to the benchmark is 0.81" in r.conclusion["text"]
+    assert "When the benchmark moves by 1 %, it tends to move by 0.81 %" in r.conclusion["text"]
     d = next(d for d in r.disclosures if d.code == "excess_return_carries_beta")
     assert "0.808" in d.message and "alpha" in d.message

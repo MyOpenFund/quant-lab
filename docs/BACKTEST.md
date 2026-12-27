@@ -329,7 +329,8 @@ last column means that nobody is on record for the choice.
 The try number is the one the run will count: the variant hash, the data and the model's code, in the family's ledger. A
 first run is 1, a new version adds one, a version already run adds none. Without a readable ledger, or with one whose chain is
 broken, it is unknown, never 1. The count is per idea, so the page says what may make it too low: "1st of this idea; 11 tests in
-all recorded here" when the ledger holds more, a note when the ledger is not `~/.quant-lab/ledger` or holds nothing. The
+all recorded here" when the ledger holds more, a note when the ledger holds nothing yet, or when it is not
+`~/.quant-lab/ledger` and that one holds earlier tries of the same idea. The
 short answer says the same of the run (`count_note`).
 
 The row of positions states the most a run can hold, on each side, in money and in instruments. The figures are read off the
@@ -2112,18 +2113,22 @@ test: a book can lose money and beat its benchmark, or the reverse, and neither 
 
 - `money`: the compounded return a year after costs. `answer` is its side of zero: `yes`, `no`, or `even` at the
   precision shown.
-- `beats`: that return less the reference's, both as shown, so that a reader can check the figure: "Yes: by 0.9 % a year (it
-  lost 3.0 % a year)". The question names the reference in plain words: cash, the benchmark by its name, "the same
+- `beats`: that return less the reference's, both as shown, so that a reader can check the figure: "Yes: by 0.9 % a year
+  (SPY lost 3.0 % a year)", the reference always by its name ("holding it that way" for the same instrument). The question names the reference in plain words: cash, the benchmark by its name, "the same
   instrument held all the time at the same average position" (`matched_book`; "the same instruments held in equal parts
-  …" for several). For an `active_return` or `alpha` hypothesis it is the benchmark the person named, held in full
+  …" for several; "sold short" for a book that is short on average). For an `active_return` or `alpha` hypothesis it is the benchmark the person named, held in full
   (`gain.benchmark_compounded`), also when the test judges the net leg; the answer then names the other comparison and its figure. Without a compounded figure on both sides it says
   which average day does better. `answer` is about beating, whatever the hypothesis says; for `less` a sentence adds
-  whether the hypothesis holds.
+  whether the hypothesis holds. Against a benchmark, when the average position (`exposure.target_mean`) is more than 20
+  points from 100 % (`conclusion.EXPOSURE_APART`), it says so: "On average it held 200 % of the money: part of the difference
+  is how much it held, not what it chose".
 - `link`: alone for a `signal_link` hypothesis, which is no return.
 
 The benchmark question comes first for an `active_return` or `alpha` hypothesis, the money first otherwise. Against cash that
 earned nothing the two are one, and `money` stands alone. A bankrupt book, a cut run and a run without a hypothesis have
-`money` alone. `answer` is null when there is nothing to say yes or no to. `gain.text` is all of it in one paragraph. A
+`money` alone. `answer` is null when there is nothing to say yes or no to. `gain.text` is all of it in one paragraph.
+A result written by 0.1.0 keeps its one gain line. The short answer and the report answer the two questions from the
+figures it stored, and say that they did (`rebuilt`, with the old line); when a figure is missing they show the old line. A
 sentence adds "its trading costs, x % a year, put it behind" only when adding them back to the compounded return shown puts
 it ahead of the reference shown (`costs.mean_cost`: trading costs, without borrowing or financing).
 
@@ -2175,10 +2180,11 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 6. a decision the evaluation found not attainable: `cannot_answer` (`not_attainable`); else `significant`.
 
 A claim of a gain (`significant`, and the `cannot_answer` sentence that says the main test passes) says what it
-owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "Its beta to the benchmark is x;
-after that market exposure the gain (or the lead) is not told apart from zero (alpha p y)", or that its alpha also clears zero
-(uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged estimate, so an
-alpha of the other sign does not carry the gain); "Its market exposure was not measured: no benchmark is declared" without a benchmark
+owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "When the benchmark
+moves by 1 %, it tends to move by x %: with that part taken out, what is left of the lead could be luck (p y)", or is still
+unlikely to be luck (the alpha's p, uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged
+estimate, so an alpha of the other sign does not carry the gain); "How much of it is the market's was not measured: the
+test names no benchmark" without a benchmark
 (`numbers.beta`, `alpha_p`, `market_unmeasured`); nothing for an `alpha` hypothesis or a link. `significant` also
 offers "look at the benchmark comparison" in `next`. A result stored on another route than Šidák (the DSR's,
 before ruling 16 of 2026-12-23) and read later is restated by Šidák on its stored one-sided p and count, so its
@@ -2401,7 +2407,8 @@ change it (the ledger's tamper evidence covers its entries and series files, not
 ([the strategy sheet](#the-strategy-sheet)), data fingerprint, model code and replay hash. The model code is the
 source of the model's module, plus, for a model a plugin brings, its package version and, for a model quant-lab
 ships, the releases that changed what such a model computes (`search.SIGNAL_CHANGED_IN`, none yet): any other upgrade
-of quant-lab does not make another variant. "Ships" is told by the name of the distribution installed where the ledger
+of quant-lab does not make another variant. A version that is not three numbers (`0.2.0rc1`, `0.2.0.dev3`) stands for
+itself: run under a release candidate or a development version, then under the release, a sheet counts twice. "Ships" is told by the name of the distribution installed where the ledger
 is read; under another name (a fork) every version counts, as a plugin's. A rerun of
 the same sheet on the same data and code adds a run, not a variant; so does an edit of a field the variant hash
 leaves out (20 and then 200 null draws, a baseline added); the same sheet on other data, with changed model
@@ -3091,6 +3098,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
 | null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
 | shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
+| average position said beside a benchmark | more than 0.2 (20 points of the money) from 1, the net leg's default threshold | `conclusion.EXPOSURE_APART` | [OURS] |
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
 | hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |
 | tries before a run | the family's recorded variants, plus one unless this variant hash is recorded; one without a ledger | `validate.validate_sheet` (`ledger`) | [OURS] (raw variants: pessimistic against N_eff) |

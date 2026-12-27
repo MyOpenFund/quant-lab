@@ -74,7 +74,7 @@ Return a year -5.6 %, volatility 7.0 %, worst fall -42.4 %.
 
 **Does it beat INDEX?**
 
-No: behind by 7.1 % a year (it gained 1.5 % a year).
+No: behind by 7.1 % a year (INDEX gained 1.5 % a year). On average it held 20 % of the money: part of the difference is how much it held, not what it chose.
 
 **Does it make money?**
 

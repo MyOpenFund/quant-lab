@@ -42,5 +42,6 @@ development versions. Re-checking or continuing a run is stricter: a sheet hash 
 shuffle draws are computed again when the model's code or the version of the package that holds it changed. Running an
 unchanged sheet again after an upgrade of quant-lab is not another try in its search ledger, unless a release in
 between changed what the models quant-lab ships compute, or the source of the model used: the changelog says so then.
-A source checkout records no version: there, only a change of the model's own source counts. To reproduce a run, use
+A release candidate or a development version (`0.2.0rc1`, `0.2.0.dev3`) is a version of its own: the same sheet run under it
+and then under the release counts twice. A source checkout records no version: there, only a change of the model's own source counts. To reproduce a run, use
 the version its `result.json` names (`environment.packages`).

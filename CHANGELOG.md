@@ -7,7 +7,10 @@
   yes or no, then "Can we conclude?", which names what it judges ("this lead over SPY", not "this gain"). The benchmark question
   comes first when the hypothesis is about one; against cash that earns nothing the money question stands alone. New
   fields: `conclusion.gain.questions`, `judged`, `reference_words`, `benchmark_compounded`, and `questions` in the short
-  answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words.
+  answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words, and the
+  short answer and the report work the two questions out again from their stored figures, saying so.
+- **A lead that is only a bigger position says so.** Beside a benchmark, an average position far from 100 % is told ("On average
+  it held 200 % of the money"), and what the market explains is said without beta or alpha.
 - **Beat a benchmark from a draft.** `hypothesis: {benchmark: SPY}` is enough: the question becomes whether the idea beats SPY,
   which is compared with and not traded ("SPY: only to compare"). The test judges the lead over SPY
   itself. The recap has a row that says which question the test answers. The guide from an idea to a test asks "make money, or
@@ -20,8 +23,8 @@
   results and reports no longer list their versions in `environment.packages`; results already written keep them. No figure
   changes.
 - **A count of tries that may be too low says so.** The recap gives the whole ledger's count beside the idea's ("1st of this
-  idea; 11 tests in all recorded here") and says when the ledger is empty or not the usual one; the short answer has it in
-  `count_note`.
+  idea; 11 tests in all recorded here") and says when the ledger is empty, or when the usual one holds other tries of the idea; the
+  short answer has it in `count_note`.
 - **After "cannot conclude", no step invites another version.** Accepting comes first; "try a calmer version" and "try other
   instruments" are gone. A longer period is offered with the years it takes, and only when there are more prices and they
   could settle it.
