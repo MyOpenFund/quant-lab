@@ -18,12 +18,27 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "quant_lab"
 RECORD = Path(__file__).with_name("signal_sources.json")
 SOURCES = (
     "backtest/models", "backtest/rules.py", "backtest/market.py", "backtest/metrics.py", "backtest/cache.py",
+    "backtest/engine.py", "backtest/schedule.py", "backtest/universe.py", "backtest/instruments.py", "backtest/exits.py",
+    "backtest/portfolio.py",
     "measures", "graph", "pit", "data", "sources",
 )  # fmt: skip
-"""From the rows of a file to a score: the readers, the point-in-time view, the returns, the measures, the models."""
+"""From the rows of a file to a score: the readers, the point-in-time view, the returns, the measures, the models; and what
+decides what a model is given and when: the decision dates, the members, the marks, the vanished names, the engine that
+calls it, and the targets made from its scores."""
 EXEMPT = {
     "errors.py": "messages and codes",
-    "backtest/accounting.py": "books fills; a model only sees the state it is given",
+    "backtest/accounting.py": "books fills after a decision; no shipped model reads the portfolio state (tested below)",
+    "backtest/execution.py": "fills an order once the targets are set",
+    "backtest/ruin.py": "ends or floors a book that lost everything, after the decision",
+    "backtest/journal.py": "writes down what was decided",
+    "backtest/jobs.py": "the run directory and its status",
+    "backtest/sheet.py": "the settings: another value read from a sheet is another variant hash",
+    "backtest/search.py": "the ledger, written around the run",
+    "backtest/validate.py": "refuses or warns; the engine takes the cash rate from it, which no model is given",
+    "backtest/result.py": "writes a finished run",
+    "backtest/evaluate.py": "judges a finished run",
+    "backtest/inference.py": "judges a finished run",
+    "backtest/lookahead.py": "runs the engine again to test it, after the run",
     "stats/hac.py": "the inference on a finished run (metrics.py takes it for the results, not for a score)",
     "encode/cards.py": "describes an encoder: part of the data",
     "encode/store.py": "reads stored vectors, checked against their hash",
@@ -78,6 +93,13 @@ def test_what_a_signal_source_imports_is_recorded_or_exempt():
                     missing.add(f"{source} imports {f}")
     assert sorted(missing) == []
     assert EXEMPT.keys() <= used, "an exemption nobody needs any more"
+
+
+def test_no_shipped_model_reads_the_portfolio_state():
+    for path in (SRC / "backtest" / "models").glob("*.py"):
+        if path.name != "base.py":  # it builds the context
+            tree = ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+            assert not [n for n in tree if isinstance(n, ast.Attribute) and n.attr == "state"], path.name
 
 
 def test_the_listed_releases_are_plain_versions_in_order():
