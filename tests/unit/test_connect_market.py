@@ -31,7 +31,7 @@ MONEY = [
 ]
 PRICES = pa.schema([ID, IN, pa.field("session_date", pa.date32()), pa.field("close", pa.float64()), *MONEY])
 ACTIONS = pa.schema([ID, IN, pa.field("ex_date", pa.date32()), pa.field("kind", pa.string()),
-                     pa.field("value", pa.float64()), *MONEY])  # fmt: skip
+                     pa.field("value", pa.float64()), *MONEY, pa.field("amount_basis", pa.string())])  # fmt: skip
 LEFT_OUT = pa.schema([ID, IN, pa.field("ex_date", pa.date32()), pa.field("action_type", pa.string()),
                       pa.field("source_code", pa.string()), pa.field("reason", pa.string())])  # fmt: skip
 
@@ -104,7 +104,9 @@ class Market:
 
         return SimpleNamespace(prices=table(held.prices, "session_date", PRICES),
                                actions=table(held.actions, "ex_date", ACTIONS),
-                               left_out=table(held.left, "ex_date", LEFT_OUT))  # fmt: skip
+                               left_out=table(held.left, "ex_date", LEFT_OUT),
+                               missing=() if any(start <= r["session_date"] <= end for r in held.prices)
+                               else (name,))  # fmt: skip
 
 
 @pytest.fixture
@@ -207,7 +209,7 @@ def test_what_market_data_would_not_apply_is_left_out_and_said(tmp_path, market)
     note = f.coverage[0].note
     assert "1 price left out: not a positive number" in note
     assert "1 price dropped: dated on days that are not XNYS sessions" in note
-    assert "1 price known only after that day's close" in note
+    assert "1 price known only after that day's close: the close itself was corrected later" in note
     assert "1 dividend left out: not in USD" in note
     assert note.count("false jump") == 1 and f"a split of {DAYS[4]} is left out (action invalid)" in note
     assert f.coverage[0].missing_sessions == 1 and "dividends" not in f.instruments["asset"]
@@ -216,6 +218,7 @@ def test_what_market_data_would_not_apply_is_left_out_and_said(tmp_path, market)
 def test_an_action_changed_later_is_counted_and_said(tmp_path, market):
     late = close_at(DAYS[13])
     s = Series(closes=[100.0] * 5 + [50.0] * (len(DAYS) - 5))
+    s.act(DAYS[0], "dividend", 0.1, known=late)  # on the first price: it enters no return
     s.act(DAYS[5], "split", 2.0, known=late).act(DAYS[7], "dividend", 0.1, known=late).act(
         DAYS[8], "dividend", 0.1
     )
@@ -341,6 +344,19 @@ def test_names_that_differ_by_case_are_one_instrument(tmp_path, market):
 
 
 # --- what stops, what goes on ------------------------------------------------------------------------
+
+
+def test_no_price_and_no_usable_price_are_two_reasons(tmp_path, market):
+    broken = Series(DAYS[:3], [0.0, float("nan"), -1.0], code="lake")
+    holiday = Series([date(2024, 6, 19)], [5.0], code="lake")
+    market(store={"SPY": Series(), "OLD": Series([date(2020, 1, 2)], [1.0]), "BAD": broken, "OFF": holiday})
+    f = freeze(tmp_path, ["SPY", "OLD", "BAD", "OFF"], mode="store")
+    assert [c.found for c in f.coverage] == [True, False, False, False] and f.entities == ("SPY",)
+    assert [c.note for c in f.coverage[1:]] == [
+        "no price over the period",
+        "no usable price over the period: 3 not a positive number",
+        "no usable price over the period: 1 on days that are not XNYS sessions",
+    ]
 
 
 def test_an_unknown_ticker_does_not_stop_the_others(tmp_path, market):
@@ -619,7 +635,7 @@ def test_the_engine_total_return_equals_market_datas(real, tmp_path):
 
 def real_store(tmp_path):
     """A store with one instrument: a dividend declared per old share on the day of a split, another the same week,
-    and a close corrected months later."""
+    a close corrected months later, and a volume revised with its close unchanged."""
     from market_data.sources import sources
     from open_data_store.config import StoreConfig
     from open_data_store.contracts.standard import market as contracts
@@ -657,6 +673,8 @@ def real_store(tmp_path):
     prices.append(
         price(DAYS[8], 61.5, known=loaded) | {"known_at_kind": "collected", "known_at_basis": "fetch_time"}
     )
+    prices.append(price(DAYS[10], closes[10], known=loaded) | {"known_at_kind": "collected", "volume": 11,
+                                                               "known_at_basis": "fetch_time"})  # fmt: skip
     actions = [
         action(DAYS[3], "cash_dividend_regular", amount=0.4, currency="USD"),
         action(DAYS[6], "split", ratio_old=1.0, ratio_new=2.0),
@@ -682,11 +700,17 @@ def real_store(tmp_path):
 
 def test_the_engine_total_return_equals_market_datas_from_a_store(real, tmp_path):
     with real_store(tmp_path) as store:
+        earlier = freeze_market(
+            ["SPY"], date(2023, 6, 1), date(2023, 6, 30), tmp_path / "b", mode="store", store=store
+        )
         f = freeze(tmp_path, ["SPY"], store=store)
         theirs = real.prices(
             ["SPY"], START, END, adjust="total_return", profile="server", store=store
         ).to_pydict()
-    assert f.coverage[0].origin == "store:tiingo" and "1 price known only after" in f.coverage[0].note
+    assert (
+        f.coverage[0].origin == "store:tiingo" and "1 price known only after" in f.coverage[0].note
+    )  # not the volume's
+    assert (earlier.coverage[0].found, earlier.coverage[0].note) == (False, "no price over the period")
     df = pd.read_parquet(f.folder / "prices.parquet")
     assert df.loc[df["series_id"] == "dividends", "value"].tolist() == [0.4, 0.5]  # 1.0 on an old share
     mine = engine_total_return(f, "SPY", START, END, root=datetime(2024, 7, 9, tzinfo=UTC))

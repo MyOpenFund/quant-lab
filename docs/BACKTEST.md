@@ -281,8 +281,9 @@ prices are within 5 sessions of the period's and at most 2 % of the period's ses
 it reads live too, and takes whole the one with more sessions. A live series whose closes differ from the store's by
 more than 1 % (median over the common sessions) is another company under the same ticker: the store's is kept, as it
 is when the two share no session. An instrument is never stitched from two places. `known_at` is
-the instant market-data computes: the session's close, or the day a later correction was collected (counted in the
-coverage note). A dividend or a split dated so is counted and named too: until it is known, the engine sees the jump
+the instant market-data computes: the session's close, or the day a correction of the close itself was collected (counted in
+the coverage note; a revised volume moves no date). A dividend or a split whose own terms changed later is counted and
+named too: until it is known, the engine sees the jump
 in the closes without its cause. Live prices are today's version of the past, which a note says. An action market-data could not
 apply is named in the coverage note; a split among them leaves a false jump in the closes. Each instrument is saved
 in `parts/` as it arrives, so a read that stops resumes; the parts go once the folder is complete. A resumed read asks

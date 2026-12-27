@@ -187,9 +187,11 @@ def _positive(v: Any) -> bool:
 
 def _part(
     name: str, history: Any, live: bool, sessions: Sessions, start: date, end: date, now: datetime
-) -> _Part | None:
-    """``history`` (a ``PriceHistory`` of one instrument) as a part, up to the last session closed at ``now``; None
-    when it holds no usable price."""
+) -> tuple[_Part | None, str | None]:
+    """``history`` (a ``PriceHistory`` of one instrument) as a part, up to the last session closed at ``now``; or
+    None and why: no price at all (``missing``), or none usable."""
+    if name in history.missing:
+        return None, "no price over the period"
     rows: list[Row] = []
     sources: set[str] = set()
     currencies: set[str | None] = set()
@@ -217,13 +219,19 @@ def _part(
         currencies.add(r["currency"])
         ids.add(r["instrument_id"])
     if not rows:
-        return None
+        whys = (
+            (bad, "not a positive number"),
+            (outside, f"on days that are not {sessions.name} sessions"),
+            (unfinished, "of a session that has not closed yet"),
+        )
+        return None, "no usable price over the period: " + ", ".join(f"{n} {why}" for n, why in whys if n)
     if None in currencies or len(currencies) > 1:
         shown = sorted("unknown" if c is None else c for c in currencies)
         raise QuantLabError(
             "mixed_currencies", f"the prices of {name!r} have no single currency: {', '.join(shown)}"
         )
     (currency,) = currencies
+    days = sorted(r.session for r in rows)
     actions: list[tuple[date, Row]] = []
     skipped = foreign = 0
     changed: list[tuple[date, str, datetime]] = []  # actions known after their session's close
@@ -242,7 +250,7 @@ def _part(
         if sessions.close(session) > now:
             continue
         after = r["known_at"] > sessions.close(session)
-        if after:
+        if after and days[0] < session <= days[-1]:  # else it enters no return
             changed.append((ex, r["kind"], r["known_at"]))
         kind = "collected" if after else "published"
         actions.append((ex, Row(sid, name, session, r["known_at"], kind, MARKET_CLOCK, float(r["value"]))))
@@ -254,7 +262,9 @@ def _part(
             f"{plural(outside, 'price')} dropped: dated on days that are not {sessions.name} sessions"
         )
     if late:
-        notes.append(f"{plural(late, 'price')} known only after that day's close (corrected or added later)")
+        notes.append(
+            f"{plural(late, 'price')} known only after that day's close: the close itself was corrected later"
+        )
     if unfinished:
         notes.append(f"{plural(unfinished, 'price')} dropped: that session has not closed yet")
     if changed:
@@ -269,19 +279,18 @@ def _part(
         notes.append(f"{plural(skipped, 'dividend or split value')} left out: not a positive number")
     if foreign:
         notes.append(f"{plural(foreign, 'dividend')} left out: not in {currency}")
-    days = [r.session for r in rows]
     left_out = getattr(history, "left_out", None)  # the actions market-data could not apply, with its reason
     for r in left_out.to_pylist() if left_out is not None else ():
-        if not min(days) < r["ex_date"] <= max(days):
+        if not days[0] < r["ex_date"] <= days[-1]:
             continue  # no return of the period holds it
         what = r["action_type"].replace("_", " ")
         jump = ": the closes hold a false jump there" if r["action_type"] in SPLIT_TYPES else ""
         notes.append(f"a {what} of {r['ex_date']} is left out ({r['reason'].replace('_', ' ')}){jump}")
     origin = f"{'live' if live else 'store'}:{'+'.join(sorted(sources))}"
-    row = CoverageRow(name, True, name, origin, min(days), max(days), len(days), sessions.missing(days),
+    row = CoverageRow(name, True, name, origin, days[0], days[-1], len(days), sessions.missing(days),
                       "; ".join(notes) or None)  # fmt: skip
     return _Part(row, rows_table([*rows, *merged_actions(actions, sessions)], sessions), currency,
-                 min(ids) if len(ids) == 1 else None)  # fmt: skip
+                 min(ids) if len(ids) == 1 else None), None  # fmt: skip
 
 
 def _closes(part: _Part) -> dict[date, float]:
@@ -408,8 +417,7 @@ class _Reader:
             raise
         except Exception as e:  # noqa: BLE001 - the provider's and the store's errors, of many types
             raise self._failure(name, e, live) from None
-        part = _part(name, history, live, self.sessions, self.start, self.end, self.now)
-        return part, None if part is not None else "no price over the period"
+        return _part(name, history, live, self.sessions, self.start, self.end, self.now)
 
     def _failure(self, name: str, e: Exception, live: bool) -> QuantLabError:
         if not live:
