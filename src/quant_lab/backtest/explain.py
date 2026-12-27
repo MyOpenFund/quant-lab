@@ -23,9 +23,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from quant_lab.backtest.costs import COST_MULTIPLES
+from quant_lab.backtest.models.rule import RuleParams
 from quant_lab.backtest.nulls import (
     NULL_PLAIN_TEXT,
     RANDOM_TEXT_INPUTS,
@@ -33,6 +34,7 @@ from quant_lab.backtest.nulls import (
     time_shift_plan,
 )
 from quant_lab.backtest.portfolio import effective_net, has_short_leg
+from quant_lab.backtest.rules import describe, parse_rule
 from quant_lab.backtest.search import effective_family
 from quant_lab.backtest.sheet import (
     EW_EXPOSURE_MAX,
@@ -53,6 +55,7 @@ __all__ = [
     "Section",
     "explain_sheet",
     "fmt_number",
+    "rule_sentences",
     "strategy_schemas",
 ]
 
@@ -541,13 +544,56 @@ def _decision_time(s: StrategySheet, d: _Defaults) -> str:
     )  # fmt: skip
 
 
+def _sentence(start: str, node) -> str:
+    return f"{start} {describe(node)}."
+
+
+def rule_sentences(s: StrategySheet) -> tuple[str, ...]:
+    """What a sheet of the ``rule`` model buys and sells, and how long it holds, from its formulas alone: when it
+    buys, when it sells, when it leaves, how long a position lasts; or the score of each name. Empty for another
+    model, or for params the model refuses."""
+    m = s.signal.model
+    if (m.name, m.version) != ("rule", "1"):
+        return ()
+    try:
+        p = RuleParams.model_validate(m.params)
+    except ValidationError:
+        return ()
+    if p.score is not None:
+        return (
+            _sentence("Each name's score is", parse_rule(p.score)),
+            "A name whose score cannot be computed at a decision gets no position.",
+        )
+    out = []
+    if p.long_when is not None:
+        out.append(_sentence("Buy when", parse_rule(p.long_when)))
+    if p.short_when is not None:
+        short = has_short_leg(s.portfolio)
+        out.append(_sentence("Sell short when" if short else "Go to cash when", parse_rule(p.short_when)))
+    if p.exit_when is not None:
+        out.append(_sentence("Leave the position when", parse_rule(p.exit_when)))
+    if p.hold == "none":
+        out.append(
+            "Hold a position only while its condition is true at the decision; a condition that cannot be computed "
+            "gives no position."
+        )
+        return tuple(out)
+    ends = (
+        "until then, or until the opposite signal" if p.exit_when is not None else "until the opposite signal"
+    )
+    if p.long_when is None or p.short_when is None:  # no opposite signal
+        ends = "until then" if p.exit_when is not None else ""
+    out.append(f"Keep the position {ends + ', ' if ends else ''}{p.hold_max} sessions at most.")
+    return tuple(out)
+
+
 def _signal(s: StrategySheet, d: _Defaults) -> list[str]:
     sg = s.signal
     m = sg.model
     params = f" with parameters {_params(m.params)}" if m.params else " with no parameters" + d(
         m, "params", "signal.model.params"
     )  # fmt: skip
-    out = [f"Scores come from model {m.name} version {m.version}{params}."]
+    out = [*rule_sentences(s), f"Scores come from model {m.name} version {m.version}{params}."]
     if sg.inputs:
         out.append(
             f"Inputs listed: {_names(sg.inputs)}; they are recorded, and the model reads the view and what its "

@@ -360,3 +360,44 @@ def test_slots_under_the_relabelling_null():
                     hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
     rep = run_null(sheet, w.catalog(), run_backtest(sheet, w.catalog()), kind="relabel", draws=2)
     assert "timing_not_tested" in {x.code for x in rep.disclosures}
+
+
+@pytest.mark.parametrize(
+    ("meta", "counted"),
+    [
+        ({"both_sides": [], "unknown": ["A", 3, "Z"]}, 1),  # another model that keeps the lists: members only
+        ({"both_sides": True, "unknown": "A"}, None),
+        ({"unknown": ["A"]}, None),
+    ],
+)
+def test_the_lists_are_read_from_meta_whatever_the_model(monkeypatch, meta, counted):
+    from pydantic import BaseModel
+
+    from quant_lab.backtest.models import ModelInfo, Prediction, model
+    from quant_lab.backtest.models import base as base_mod
+
+    monkeypatch.setattr(base_mod, "_REGISTRY", {k: dict(v) for k, v in base_mod._REGISTRY.items()})
+
+    class NoParams(BaseModel):
+        pass
+
+    @model
+    class Lister:
+        info = ModelInfo("lister", "1", NoParams, 0, 0, ("prices",))
+
+        def __init__(self, params):
+            pass
+
+        def fit(self, ctx, labels):
+            return ""
+
+        def predict(self, ctx):
+            return Prediction(dict.fromkeys(ctx.universe, 1.0), meta=meta)
+
+    w = world(A=[REST] * 3)
+    w.end = DAYS[3]
+    res = run(w, {}, signal={"model": {"name": "lister", "version": "1", "params": {}}}, schedule={"daily": True},
+              evaluation={"lookahead_check": "off"})  # fmt: skip
+    said = {d.code: d.count for d in res.disclosures}
+    assert said.get("rule_unknown") == (counted and counted * len(res.decision_lines))
+    assert "rule_both_sides" not in said

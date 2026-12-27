@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Signals written as formulas** (model `rule`, `quant_lab.backtest.rules`): `long_when`, `short_when`, `exit_when` or
+  a `score`, from a small set of bricks on daily prices (averages, highs and lows, changes, volatility, RSI,
+  crossings). A formula is read, never run; a refusal gives the place, the word and what to write. Two spellings of
+  one formula are one variant. `explain` says the signal in plain words, made from the formulas. A position can be
+  kept until the opposite signal, `hold_max` sessions at most. Disclosures `rule_unknown` and `rule_both_sides`.
+- **`portfolio.slots`**: one equal slot per name, so one instrument is held at +100 %, -100 % or in cash.
+- **`brief`** in the sheet: why, which figures first, and who chose each field; in no hash. Existing sheets keep
+  their three hashes.
+- `MarketReader.total_return_printed`: the total returns and which sessions hold a price.
+- `examples/rules`: six sheets, one per family of ideas.
+
 ## 0.1.0 (2026-12-27)
 
 The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.
