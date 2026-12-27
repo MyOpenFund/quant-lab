@@ -187,6 +187,60 @@ def test_a_file_older_than_the_calendar(tmp_path):
     assert any(n.startswith("1 price dropped: before 1980-01-02") for n in f.notes)
 
 
+def test_a_known_at_after_the_close_is_counted(tmp_path):
+    text = "date,close,known_at\n2024-01-02,1,2024-01-02T21:00:00Z\n2024-01-03,2,2024-02-01T09:00:00Z\n"
+    notes = freeze(tmp_path, text).notes
+    assert "1 price known only after that day's close, as the file says: it counts from then" in notes
+
+
+def test_a_dividend_or_split_column_says_what_the_closes_must_be(tmp_path):
+    said = "dividends and splits are applied to the closes as written, which must be as traded, not adjusted"
+    assert said in freeze(tmp_path, "date,close,dividend\n2024-01-02,1,\n").notes
+    assert said in freeze(tmp_path, "date,close,split\n2024-01-02,1,\n").notes
+    assert said not in freeze(tmp_path, GOOD).notes
+
+
+def split_file(before: float, after: float, split: float) -> str:
+    return f"date,close,split\n2024-01-02,{before},\n2024-01-03,{after},{split}\n2024-01-04,{after},\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "split"),
+    [
+        (100, 50, 2),
+        (100, 40, 2),
+        (10, 100, 0.1),
+        (100, 70, 1.5),
+        (100, 99, 1.5),
+        (100, 100, 1.02),
+        (100, 68, 2),
+    ],
+)
+def test_splits_that_fit_the_closes(tmp_path, before, after, split):
+    assert "splits" in freeze(tmp_path, split_file(before, after, split)).instruments["asset"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "split", "says"),
+    [
+        (100, 101, 2, "already adjusted"),
+        (100, 98, 0.1, "already adjusted"),
+        (100, 50, 0.5, "new shares for one old share (2,"),
+        (100, 1000, 10, "new shares for one old share (0.1,"),
+    ],
+)
+def test_a_split_the_closes_deny_is_refused(tmp_path, before, after, split, says):
+    message = refusal(tmp_path, split_file(before, after, split))
+    assert message.startswith("mine.csv line 3: split") and says in message and "split column" in message
+
+
+def test_a_weekend_split_is_checked_at_the_next_price(tmp_path):
+    text = "date,close,split\n2024-01-05,100,\n2024-01-06,100,2\n2024-01-09,{},\n"  # no price on Monday
+    assert "splits" in freeze(tmp_path, text.format(51)).instruments["asset"]
+    with pytest.raises(QuantLabError, match="bad_price_file.*line 3"):
+        freeze(tmp_path, text.format(101))
+
+
 # --- what is refused ---------------------------------------------------------------------------------
 
 
@@ -224,6 +278,7 @@ def test_a_file_older_than_the_calendar(tmp_path):
         ("date,price\n2024-01-02,1\n", ["'close'", "'price'", "columns="]),
         ("date,close,Close\n2024-01-02,1,2\n", []),
         ("", ["empty"]),
+        ("date,close,instrument\n", ["the file holds no row"]),
     ],
 )
 def test_refused_with_the_line_the_value_and_what_to_write(tmp_path, text, says):
@@ -268,6 +323,20 @@ def test_load_frozen_gives_back_the_same_and_the_hash_follows_the_data(tmp_path)
     assert load_frozen(f.folder) == f
     assert freeze(tmp_path, GOOD).sha256 == f.sha256
     assert freeze(tmp_path, GOOD.replace("101.5", "101.6")).sha256 != f.sha256
+
+
+def test_a_new_freeze_that_is_refused_leaves_no_earlier_one(tmp_path):
+    f = freeze(tmp_path, GOOD)
+    for _ in range(2):
+        with pytest.raises(QuantLabError, match="bad_price_file"):
+            freeze(tmp_path, GOOD.replace("99", "9,9"))
+        with pytest.raises(QuantLabError, match="not_frozen"):
+            load_frozen(f.folder)
+    assert freeze(tmp_path, GOOD) == f == load_frozen(f.folder)
+    assert sorted(p.name for p in f.folder.iterdir()) == ["freeze.json", "prices.parquet"]
+    with pytest.raises(QuantLabError, match="bad_out_dir"):  # its own output given as the file: nothing moves
+        freeze_file(f.folder / "prices.parquet", f.folder, instruments="SPY", columns={"date": "valid_date"})
+    assert load_frozen(f.folder) == f
 
 
 @pytest.mark.parametrize("name", ["prices.parquet", "freeze.json"])

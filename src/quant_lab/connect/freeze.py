@@ -39,6 +39,7 @@ __all__ = ["FREEZE_FILE", "PRICES_FILE", "CoverageRow", "Frozen", "load_frozen"]
 FREEZE_SCHEMA = "quant-lab/frozen/v1"
 FREEZE_FILE = "freeze.json"
 PRICES_FILE = "prices.parquet"
+EARLIER_FILE = "freeze.json.earlier"  # an earlier freeze.json, set aside while a new freeze runs
 SOURCE = "prices"  # the name of the source in the sheet
 INSTRUMENT_CLASS = "asset"  # the name of the instrument class in the sheet
 
@@ -198,17 +199,21 @@ def parquet_bytes(table: pa.Table) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
-def prepare_folder(out: str | Path) -> Path:
-    """Create ``out``; ``[bad_out_dir]`` when it is a file, or holds a ``prices.parquet`` no freeze wrote."""
+def start_folder(out: str | Path) -> Path:
+    """The folder of a new freeze; ``[bad_out_dir]`` when it is a file, or holds a ``prices.parquet`` no freeze
+    wrote. An earlier ``freeze.json`` is set aside at once: if the new freeze stops, ``load_frozen`` refuses the
+    folder instead of giving the earlier data. A folder that does not exist is not created yet."""
     folder = Path(out)
     if os.path.lexists(folder) and not folder.is_dir():
         raise QuantLabError("bad_out_dir", f"{folder.name!r} is a file: give a folder")
-    if (folder / PRICES_FILE).exists() and not (folder / FREEZE_FILE).exists():
+    ours = (folder / FREEZE_FILE).exists() or (folder / EARLIER_FILE).exists()
+    if (folder / PRICES_FILE).exists() and not ours:
         raise QuantLabError(
             "bad_out_dir",
             f"the folder {folder.name!r} already holds a {PRICES_FILE} this command did not write: give another folder",
         )
-    folder.mkdir(parents=True, exist_ok=True)
+    if (folder / FREEZE_FILE).exists():
+        os.replace(folder / FREEZE_FILE, folder / EARLIER_FILE)
     return folder
 
 
@@ -245,8 +250,10 @@ def write_frozen(
         "files": {PRICES_FILE: {"sha256": _sha(data), "rows": table.num_rows}},
     }
     body["sha256"] = _sha(_json_bytes(body))
+    folder.mkdir(parents=True, exist_ok=True)
     write_atomic(folder / FREEZE_FILE, _json_bytes(body))
     write_atomic(folder / PRICES_FILE, data)
+    (folder / EARLIER_FILE).unlink(missing_ok=True)
     return _frozen(folder, body)
 
 

@@ -6,12 +6,16 @@ dividends, splits and the instant each became known:
 - ``store``: the open-data store of the environment, or the one passed as ``store``;
 - ``live``: the provider, with the reader's own key (from the environment, or ``api_key``);
 - ``auto``: the store when it covers the period, else live. A store that holds only a part of the period is
-  compared with the live series: the one with more sessions is taken whole, and a live series whose closes do
-  not match the store's (another company under the same ticker) is left aside.
+  (its ends, or too many days missing between them) is compared with the live series: the one with more
+  sessions is taken whole, and a live series whose closes do not match the store's (another company under the
+  same ticker), or share no day with them, is left aside.
 
 An instrument comes from one place only, never stitched. Each one is saved in ``out/parts/`` as it arrives, so
 a read that stops (a limit, a cut connection) resumes without asking again; the parts are removed once the
-folder is frozen, so freezing again reads again.
+folder is frozen, so freezing again reads again. A part is read again when its answer could differ: a live one
+from another day, one from before another session closed, one settled for want of a key (never kept) or read
+while the store could not be, once it can. A whole read stops at the last session closed when it started, so
+its instruments end on the same day however long it takes.
 
 Conversion to the engine's conventions. Closes stay raw and keep the instant market-data gives them. A split is
 the number of new shares for one old share, a dividend is cash per share after that day's split: the engine's
@@ -30,7 +34,7 @@ import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -50,8 +54,8 @@ from quant_lab.connect.freeze import (
     merged_actions,
     parquet_bytes,
     plural,
-    prepare_folder,
     rows_table,
+    start_folder,
     utc_now,
     write_atomic,
     write_frozen,
@@ -70,6 +74,7 @@ __all__ = [
 MODES = ("auto", "store", "live")
 CALENDAR = "XNYS"  # market-data's default session calendar, and the sheet's
 PARTS = "parts"
+_CLOSED_WITHIN = 14  # days that always hold a closed session
 MARKET_CLOCK = "market_data"  # known_at_basis: the instant market-data computes for the row
 
 # The free plan's limits, as market-data publishes them (a test compares the two when it is installed) [OURS].
@@ -79,6 +84,9 @@ FREE_SYMBOLS_PER_MONTH = 500
 
 # A store covers the period when its first and last prices are within this many sessions of the period's [OURS].
 STORE_EDGE_SESSIONS = 5
+# A store missing more than this share of the period's sessions, between its first and last prices, does not
+# cover it [OURS].
+STORE_MISSING_SHARE = 0.02
 # The largest median gap between the store's and the live closes of one instrument [OURS].
 SAME_SERIES_TOLERANCE = 0.01
 
@@ -87,6 +95,7 @@ SPLIT_TYPES = ("split", "stock_dividend")  # market-data's action types that cha
 LIVE_NOTE = "prices as the provider gives them today; past corrections are not visible"
 
 _PART = re.compile(r"[0-9a-f]{16}\.(?:parquet|json)(?:\.tmp)?")
+_TOO_MANY = re.compile(r"\bHTTP 429\b")
 _KEY_VARIABLE = re.compile(r"\b[A-Z][A-Z0-9_]*_KEY\b")
 
 
@@ -164,6 +173,7 @@ class _Part:
     table: pa.Table
     currency: str | None = None
     instrument_id: str | None = None
+    keep: bool = True  # False: settled for want of a key, so a resumed read asks again
 
 
 def _missing(name: str, origin: str, why: str, sessions: Sessions) -> _Part:
@@ -174,13 +184,16 @@ def _positive(v: Any) -> bool:
     return isinstance(v, int | float) and math.isfinite(v) and v > 0
 
 
-def _part(name: str, history: Any, live: bool, sessions: Sessions, start: date, end: date) -> _Part | None:
-    """``history`` (a ``PriceHistory`` of one instrument) as a part; None when it holds no usable price."""
+def _part(
+    name: str, history: Any, live: bool, sessions: Sessions, start: date, end: date, now: datetime
+) -> _Part | None:
+    """``history`` (a ``PriceHistory`` of one instrument) as a part, up to the last session closed at ``now``; None
+    when it holds no usable price."""
     rows: list[Row] = []
     sources: set[str] = set()
     currencies: set[str | None] = set()
     ids: set[str] = set()
-    bad = outside = late = 0
+    bad = outside = late = unfinished = 0
     for r in history.prices.to_pylist():
         d = r["session_date"]
         if not start <= d <= end:
@@ -192,6 +205,9 @@ def _part(name: str, history: Any, live: bool, sessions: Sessions, start: date, 
             outside += 1
             continue
         close_at = sessions.close(d)
+        if close_at > now:
+            unfinished += 1
+            continue
         after = r["known_at"] > close_at
         late += after
         kind = "collected" if after else "published"
@@ -209,6 +225,7 @@ def _part(name: str, history: Any, live: bool, sessions: Sessions, start: date, 
     (currency,) = currencies
     actions: list[tuple[date, Row]] = []
     skipped = foreign = 0
+    changed: list[tuple[date, str, datetime]] = []  # actions known after their session's close
     for r in history.actions.to_pylist():
         ex = r["ex_date"]
         if not start <= ex <= end or ex < sessions.calendar.first_session or sessions.at(ex) > end:
@@ -221,9 +238,13 @@ def _part(name: str, history: Any, live: bool, sessions: Sessions, start: date, 
             continue
         sid = {"dividend": "dividends", "split": "splits"}[r["kind"]]
         session = sessions.at(ex)
-        actions.append(
-            (ex, Row(sid, name, session, r["known_at"], "published", MARKET_CLOCK, float(r["value"])))
-        )
+        if sessions.close(session) > now:
+            continue
+        after = r["known_at"] > sessions.close(session)
+        if after:
+            changed.append((ex, r["kind"], r["known_at"]))
+        kind = "collected" if after else "published"
+        actions.append((ex, Row(sid, name, session, r["known_at"], kind, MARKET_CLOCK, float(r["value"]))))
     notes = []
     if bad:
         notes.append(f"{plural(bad, 'price')} left out: not a positive number")
@@ -233,6 +254,16 @@ def _part(name: str, history: Any, live: bool, sessions: Sessions, start: date, 
         )
     if late:
         notes.append(f"{plural(late, 'price')} known only after that day's close (corrected or added later)")
+    if unfinished:
+        notes.append(f"{plural(unfinished, 'price')} dropped: that session has not closed yet")
+    if changed:
+        ex, what, known = min(changed)
+        count = "1 split or dividend" if len(changed) == 1 else f"{len(changed)} splits or dividends"
+        whose = "its" if len(changed) == 1 else "their"
+        notes.append(
+            f"{count} of {name!r} known only after {whose} day's close (first: the {what} of {ex}, known on "
+            f"{known.date()}): a test sees a false jump until then"
+        )
     if skipped:
         notes.append(f"{plural(skipped, 'dividend or split value')} left out: not a positive number")
     if foreign:
@@ -258,11 +289,11 @@ def _closes(part: _Part) -> dict[date, float]:
     return {d: v for sid, d, v in zip(*columns, strict=True) if sid == "close"}
 
 
-def _same_series(a: _Part, b: _Part) -> bool:
-    """Whether the raw closes agree on the sessions both hold."""
+def _same_series(a: _Part, b: _Part) -> bool | None:
+    """Whether the raw closes agree on the sessions both hold; None when they share none."""
     x, y = _closes(a), _closes(b)
     ratios = [x[d] / y[d] for d in x.keys() & y.keys()]
-    return bool(ratios) and abs(float(np.median(ratios)) - 1.0) <= SAME_SERIES_TOLERANCE
+    return None if not ratios else abs(float(np.median(ratios)) - 1.0) <= SAME_SERIES_TOLERANCE
 
 
 def _said(part: _Part, note: str) -> _Part:
@@ -272,9 +303,10 @@ def _said(part: _Part, note: str) -> _Part:
 class _Reader:
     """Reads one instrument at a time by the rules of ``mode``."""
 
-    def __init__(self, api, sessions, start, end, mode, store, store_problem, api_key, adapter) -> None:
+    def __init__(self, api, sessions, start, end, mode, store, store_problem, api_key, adapter, now) -> None:
         self.api, self.sessions, self.start, self.end, self.mode = api, sessions, start, end, mode
         self.store, self.store_problem, self.api_key, self.adapter = store, store_problem, api_key, adapter
+        self.now = now
 
     def read(self, name: str) -> _Part:
         held, why = None, None
@@ -293,9 +325,8 @@ class _Reader:
             fresh, live_why = self._history(name, live=True)
         except self.api.MissingKeyError as e:
             if held is not None:
-                return _said(
-                    held, "the store holds a part of the period only, and there is no key to look further"
-                )
+                note = "the store holds a part of the period only, and there is no key to look further"
+                return replace(_said(held, note), keep=False)
             raise self._no_key(name, e, why) from None
         except self.api.ApiError as e:
             fresh, live_why = None, str(e)
@@ -304,10 +335,12 @@ class _Reader:
             return fresh or _missing(name, "live", reasons if why else live_why, self.sessions)
         if fresh is None or fresh.row.sessions <= held.row.sessions:
             return held
-        if not _same_series(held, fresh):
-            return _said(
-                held, "the live prices under this name are of another series, so they were left aside"
+        same = _same_series(held, fresh)
+        if not same:
+            what = (
+                "have no common day to compare with the store's" if same is None else "are of another series"
             )
+            return _said(held, f"the live prices under this name {what}, so they were left aside")
         return _said(fresh, "read live: the store holds a part of the period only")
 
     def _no_key(self, name: str, e: Exception, why: str | None) -> QuantLabError:
@@ -323,7 +356,9 @@ class _Reader:
     def _covers(self, row: CoverageRow) -> bool:
         between = self.sessions.calendar.sessions_strictly_between
         day = timedelta(days=1)
-        end = min(self.end, utc_now().date())
+        end = min(self.end, _last_closed(self.sessions, self.now))
+        if row.missing_sessions > STORE_MISSING_SHARE * between(self.start - day, end + day):
+            return False
         before = between(self.start - day, row.first)  # the period's sessions before the first price
         after = between(row.last, end + day)  # and after the last one
         return max(before, after) <= STORE_EDGE_SESSIONS
@@ -344,7 +379,7 @@ class _Reader:
             raise
         except Exception as e:  # noqa: BLE001 - the provider's and the store's errors, of many types
             raise self._failure(name, e, live) from None
-        part = _part(name, history, live, self.sessions, self.start, self.end)
+        part = _part(name, history, live, self.sessions, self.start, self.end, self.now)
         return part, None if part is not None else "no price over the period"
 
     def _failure(self, name: str, e: Exception, live: bool) -> QuantLabError:
@@ -358,8 +393,9 @@ class _Reader:
         secret = getattr(self.api_key, "reveal", lambda: self.api_key)()
         if secret:
             text = text.replace(secret, "<key>")
+        limited = kind.endswith("QuotaError") or _TOO_MANY.search(text)
         code = "bad_key" if kind.endswith("KeyError") and text != kind else (
-            "provider_limit" if kind.endswith("QuotaError") else "live_read_failed")  # fmt: skip
+            "provider_limit" if limited else "live_read_failed")  # fmt: skip
         return QuantLabError(
             code, f"reading {name!r} live stopped: {text}. What was read is kept: ask again to go on"
         )
@@ -370,16 +406,41 @@ def _part_id(name: str, start: date, end: date, mode: str, adapter: Any) -> str:
     return hashlib.sha256(json.dumps(ask).encode()).hexdigest()[:16]
 
 
-def _save_part(folder: Path, pid: str, part: _Part) -> None:
+def _last_closed(sessions: Sessions, now: datetime) -> date:
+    """The last session closed at ``now``."""
+    days = sessions.calendar.sessions_in_range(now.date() - timedelta(days=_CLOSED_WITHIN), now.date())
+    return max(d for d in days if sessions.close(d) <= now)
+
+
+@dataclass(frozen=True)
+class _Moment:
+    """When and with what a part was read."""
+
+    day: str
+    last_closed: str
+    store: bool  # whether a store was there to read
+
+    def still_good(self, then: _Moment, part: _Part) -> bool:
+        """Whether ``part``, read at ``then``, would be read the same now."""
+        live = part.row.origin.split(":")[0] == "live"
+        return (
+            then.last_closed == self.last_closed
+            and (then.day == self.day or not live)
+            and (then.store or not self.store)
+        )
+
+
+def _save_part(folder: Path, pid: str, part: _Part, moment: _Moment) -> None:
     data = parquet_bytes(part.table)
-    body = asdict(replace(part, table=None))
+    body = asdict(replace(part, table=None)) | {"read": asdict(moment)}
     body["sha256"] = hashlib.sha256(data).hexdigest()
     write_atomic(folder / f"{pid}.parquet", data)
     write_atomic(folder / f"{pid}.json", json.dumps(body, default=str).encode())
 
 
-def _saved_part(folder: Path, pid: str) -> _Part | None:
-    """The part saved by a stopped read; None when there is none, or when it is damaged (it is read again)."""
+def _saved_part(folder: Path, pid: str, moment: _Moment) -> _Part | None:
+    """The part saved by a stopped read; None when it is to be read (again): there is none, it is damaged, or its
+    answer could differ at ``moment``."""
     try:
         body = json.loads((folder / f"{pid}.json").read_bytes())
         data = (folder / f"{pid}.parquet").read_bytes()
@@ -388,8 +449,9 @@ def _saved_part(folder: Path, pid: str) -> _Part | None:
         row = body["row"]
         for k in ("first", "last"):
             row[k] = None if row[k] is None else date.fromisoformat(row[k])
-        return _Part(CoverageRow(**row), pq.read_table(pa.BufferReader(data)), body["currency"],
+        part = _Part(CoverageRow(**row), pq.read_table(pa.BufferReader(data)), body["currency"],
                      body["instrument_id"])  # fmt: skip
+        return part if moment.still_good(_Moment(**body["read"]), part) else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -433,9 +495,10 @@ def freeze_market(
     check_period(start, end)
     api = _api()
     sessions = Sessions(CALENDAR)
-    folder = prepare_folder(out)
+    now = utc_now()
+    folder = start_folder(out)
     parts_dir = folder / PARTS
-    parts_dir.mkdir(exist_ok=True)
+    parts_dir.mkdir(parents=True, exist_ok=True)
 
     opened = problem = None
     notes: list[str] = []
@@ -448,16 +511,22 @@ def freeze_market(
                 raise QuantLabError("no_store", f"no store to read: {problem}") from None
             if e.shown:
                 notes.append(f"the store was not read: {problem}")
-    reader = _Reader(api, sessions, start, end, mode, store, problem, api_key, adapter)
+    reader = _Reader(api, sessions, start, end, mode, store, problem, api_key, adapter, now)
+    moment = _Moment(now.date().isoformat(), _last_closed(sessions, now).isoformat(), store is not None)
+    read: dict[str, _Part] = {}  # by name whatever its case: providers and stores ignore it
     parts: list[_Part] = []
     currency: dict[str, str] = {}
     try:
         for i, name in enumerate(names):
-            pid = _part_id(name, start, end, mode, adapter)
-            part = _saved_part(parts_dir, pid)
+            part = read.get(name.casefold())
             if part is None:
-                part = reader.read(name)
-                _save_part(parts_dir, pid, part)
+                pid = _part_id(name, start, end, mode, adapter)
+                part = _saved_part(parts_dir, pid, moment)
+                if part is None:
+                    part = reader.read(name)
+                    if part.keep:
+                        _save_part(parts_dir, pid, part, moment)
+                read[name.casefold()] = part
             if part.currency is not None:
                 currency.setdefault(part.currency, name)
             if len(currency) > 1:
@@ -474,10 +543,10 @@ def freeze_market(
 
     coverage, tables, entities = [], [], []
     holder: dict[str, str] = {}
-    for part in parts:
-        row = part.row
-        first = holder.setdefault(part.instrument_id, row.asked) if part.instrument_id else row.asked
-        if row.found and first != row.asked:  # two names of one instrument: held once
+    for name, part in zip(names, parts, strict=True):
+        row = replace(part.row, asked=name)
+        first = holder.setdefault(part.instrument_id or part.row.asked, name)
+        if row.found and first != name:  # two names of one instrument: held once
             row = replace(row, entity=first, note=f"the same instrument as {first!r}, counted once")
         elif row.found:
             entities.append(row.entity)

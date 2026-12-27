@@ -14,6 +14,7 @@ import csv
 import io
 import math
 import re
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime
 from pathlib import Path
@@ -32,8 +33,8 @@ from quant_lab.connect.freeze import (
     check_period,
     merged_actions,
     plural,
-    prepare_folder,
     rows_table,
+    start_folder,
     utc_now,
     write_frozen,
 )
@@ -49,6 +50,9 @@ FILE_CLOCK = "file_known_at"  # known_at_basis when the file says it
 
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T ]00:00(?::00(?:\.0+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+# A split factor within these bounds is not compared with the closes: an ordinary day can hide it [OURS].
+SPLIT_CHECK_BAND = (0.67, 1.5)
 _LISTED = 5  # names quoted in a message
 
 
@@ -223,6 +227,39 @@ def _instant(v: Any, where: str) -> datetime:
     return pd.Timestamp(t).tz_convert("UTC").to_pydatetime()
 
 
+def _check_splits(splits: list[tuple[int, Row]], closes: Mapping[str, list[Row]], table: _Table) -> None:
+    """Refuse a split the closes deny. Between the prices around it a split ``f`` moves a raw close to about
+    ``1 / f`` of itself; a move nearer 1 (closes already adjusted) or nearer ``f`` (the split upside down), on the
+    log scale, would book a false gain or loss. Splits between the same two prices are taken together."""
+    steps: dict[tuple[str, int], list[tuple[int, Row]]] = {}
+    days = {e: sorted(rows, key=lambda r: r.session) for e, rows in closes.items()}
+    for i, r in splits:
+        k = bisect_left(days.get(r.entity, []), r.session, key=lambda c: c.session)
+        if 0 < k < len(days.get(r.entity, [])):
+            steps.setdefault((r.entity, k), []).append((i, r))
+    low, high = SPLIT_CHECK_BAND
+    for (entity, k), group in steps.items():
+        factor = math.prod(r.value for _, r in group)
+        if low <= factor <= high:
+            continue
+        before, after = days[entity][k - 1], days[entity][k]
+        move, f = math.log(after.value / before.value), math.log(factor)
+        if min(abs(move), abs(move - f)) >= abs(move + f):
+            continue
+        i, r = group[-1]
+        reason = (
+            "the closes look already adjusted for it: remove the split column, or give the closes as traded"
+            if abs(move) <= abs(move - f)
+            else f"it looks written upside down: write the new shares for one old share ({1 / r.value:g}, not "
+            f"{r.value:g}), or remove the split column if the closes are already adjusted"
+        )
+        raise _bad(
+            table.where(i),
+            f"split {r.value:g} of {entity!r} does not fit its closes, {before.value:g} on {before.session} then "
+            f"{after.value:g} on {after.session}; {reason}",
+        )
+
+
 def freeze_file(
     path: str | Path,
     out: str | Path,
@@ -242,13 +279,19 @@ def freeze_file(
     column, ``instruments`` keeps those only, and one that is absent is a coverage row ``found=False``.
 
     Refused, with the line: a date that is not ISO, a decimal comma, two rows for one day and instrument, a price
-    at or below 0, a ``known_at`` without a time zone, two currencies. Closes dated on days that are not sessions
+    at or below 0, a ``known_at`` without a time zone, two currencies, a split the closes deny (already adjusted,
+    or written upside down). Closes dated on days that are not sessions
     of ``calendar`` are dropped and counted; a dividend or a split there takes effect at the next session."""
     source = Path(path)
     start, end = as_day(start, "start"), as_day(end, "end")
     check_period(start, end)
     sessions = Sessions(calendar)
     asked = None if instruments is None else as_names(instruments)
+    if source.resolve() == (Path(out) / PRICES_FILE).resolve():
+        raise QuantLabError(
+            "bad_out_dir", "freezing there would overwrite the file read: give another folder"
+        )
+    folder = start_folder(out)
     table = _Table(source)
     cells = _pick(table, columns)
     if "instrument" not in cells and (asked is None or len(asked) != 1):
@@ -258,6 +301,8 @@ def freeze_file(
         )
 
     n = len(table.lines)
+    if not n:
+        raise _bad(table.name, "the file holds no row")
     if "instrument" in cells:
         names = []
         for i, v in enumerate(cells["instrument"]):
@@ -277,9 +322,10 @@ def freeze_file(
     seen: dict[tuple[str, date], int] = {}
     closes: dict[str, list[Row]] = {}
     actions: list[tuple[date, Row]] = []
+    splits: list[tuple[int, Row]] = []
     currencies: dict[str, int] = {}
     dropped = {"not_session": 0, "too_old": 0, "unfinished": 0}
-    moved = early = 0
+    moved = early = late = 0
     parsed: dict[Any, date] = {}
     for i in range(n):
         entity = names[i]
@@ -339,7 +385,10 @@ def freeze_file(
             if v < 0:
                 raise _bad(where, f"{name} {v:g} is below 0")
             if v not in neutral and at <= now and (end is None or session <= end):
-                actions.append((d, Row(sid, entity, session, known, kind, basis, v)))
+                row = Row(sid, entity, session, known, kind, basis, v)
+                actions.append((d, row))
+                if sid == "splits":
+                    splits.append((i, row))
                 moved += session != d
         if session != d:
             dropped["not_session"] += 1
@@ -348,6 +397,8 @@ def freeze_file(
         else:
             closes.setdefault(entity, []).append(Row("close", entity, d, known, kind, basis, close))
             early += known < at
+            late += known > at
+    _check_splits(splits, closes, table)
 
     coverage = []
     for name in wanted:
@@ -355,7 +406,7 @@ def freeze_file(
         days = [r.session for r in rows]
         note = None
         if name not in spans:
-            note = f"not in the file, which holds {_quoted(held)}" if held else "the file holds no row"
+            note = f"not in the file, which holds {_quoted(held)}"
         elif not rows:
             note = f"no price on a session of the period; the file goes from {spans[name][0]} to {spans[name][1]}"
         coverage.append(
@@ -386,6 +437,10 @@ def freeze_file(
         notes.append(
             "splits are not in the file: a split reads as a fall unless the prices are already adjusted"
         )
+    if "dividend" in cells or "split" in cells:
+        notes.append(
+            "dividends and splits are applied to the closes as written, which must be as traded, not adjusted"
+        )
     if dropped["not_session"]:
         notes.append(
             f"{plural(dropped['not_session'], 'price')} dropped: dated on days that are not {calendar} sessions "
@@ -401,15 +456,15 @@ def freeze_file(
         notes.append(f"{plural(dropped['unfinished'], 'price')} dropped: that session has not closed yet")
     if early:
         notes.append(f"{plural(early, 'price')} known before that session's close, as the file says")
+    if late:
+        notes.append(
+            f"{plural(late, 'price')} known only after that day's close, as the file says: "
+            f"{'it counts' if late == 1 else 'they count'} from then"
+        )
     used = {(columns or {}).get(c, c).strip().casefold() for c in COLUMNS}
     unused = [h for h in table.header if h.casefold() not in used]
     if unused:
         notes.append(f"columns of the file not used: {_quoted(unused)}")
-    folder = prepare_folder(out)
-    if source.resolve() == (folder / PRICES_FILE).resolve():
-        raise QuantLabError(
-            "bad_out_dir", "freezing there would overwrite the file read: give another folder"
-        )
     return write_frozen(
         folder,
         rows_table(rows, sessions),

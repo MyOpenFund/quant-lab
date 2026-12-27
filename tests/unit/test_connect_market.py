@@ -213,6 +213,27 @@ def test_what_market_data_would_not_apply_is_left_out_and_said(tmp_path, market)
     assert f.coverage[0].missing_sessions == 1 and "dividends" not in f.instruments["asset"]
 
 
+def test_an_action_changed_later_is_counted_and_said(tmp_path, market):
+    late = close_at(DAYS[13])
+    s = Series(closes=[100.0] * 5 + [50.0] * (len(DAYS) - 5))
+    s.act(DAYS[5], "split", 2.0, known=late).act(DAYS[7], "dividend", 0.1, known=late).act(
+        DAYS[8], "dividend", 0.1
+    )
+    market(live={"SPY": s})
+    note = freeze(tmp_path, ["SPY"]).coverage[0].note
+    assert "2 splits or dividends of 'SPY' known only after their day's close" in note
+    assert f"first: the split of {DAYS[5]}, known on {DAYS[13]}" in note and "false jump until then" in note
+
+
+def test_a_session_not_closed_yet_is_dropped(tmp_path, market, monkeypatch):
+    noon = close_at(DAYS[-1]) - timedelta(hours=4)
+    monkeypatch.setattr(market_mod, "utc_now", lambda: noon)
+    market(live={"SPY": Series().act(DAYS[-1], "split", 2.0)})
+    f = freeze(tmp_path, ["SPY"])
+    assert f.coverage[0].last == DAYS[-2] and "splits" not in f.instruments["asset"]
+    assert "1 price dropped: that session has not closed yet" in f.coverage[0].note
+
+
 # --- where each instrument comes from ----------------------------------------------------------------
 
 
@@ -278,6 +299,30 @@ def test_two_names_of_one_instrument_are_held_once(tmp_path, market):
     assert "the same instrument as 'SPY'" in f.coverage[1].note
 
 
+def test_a_store_with_holes_is_compared_with_live(tmp_path, market):
+    holes = Series([DAYS[0], DAYS[1], DAYS[-1]], [100.0, 101.0, 100.0 + len(DAYS) - 1], code="lake")
+    market(live={"SPY": Series()}, store={"SPY": holes})
+    assert freeze(tmp_path, ["SPY"]).coverage[0].origin == "live:feed"
+
+
+def test_no_common_day_keeps_the_store_and_says_so(tmp_path, market):
+    held = Series(DAYS[:5], [10.0] * 5, code="lake")
+    market(live={"SPY": Series(DAYS[8:])}, store={"SPY": held})
+    (c,) = freeze(tmp_path, ["SPY"]).coverage
+    assert (
+        c.origin == "store:lake" and "no common day to compare" in c.note and "another series" not in c.note
+    )
+
+
+def test_names_that_differ_by_case_are_one_instrument(tmp_path, market):
+    m = market(live={"SPY": Series(), "spy": Series()})
+    f = freeze(tmp_path, ["SPY", "spy", "Nope", "NOPE"], mode="live")
+    assert f.entities == ("SPY",) and m.calls == [("none", "SPY"), ("none", "Nope")]
+    assert [(c.asked, c.entity) for c in f.coverage] == [
+        ("SPY", "SPY"), ("spy", "SPY"), ("Nope", None), ("NOPE", None)]  # fmt: skip
+    assert "the same instrument as 'SPY'" in f.coverage[1].note
+
+
 # --- what stops, what goes on ------------------------------------------------------------------------
 
 
@@ -303,12 +348,15 @@ def test_a_missing_key_is_one_refusal_naming_the_variable(tmp_path, market):
     ("error", "code", "said"),
     [
         (QuotaError("per_day (1000) reached"), "provider_limit", "per_day (1000) reached"),
+        (LookupError("Feed answered HTTP 429; gave up after 5 retries"), "provider_limit", "HTTP 429"),
         (RefusedKeyError(f"HTTP 401 for {KEY}"), "bad_key", "HTTP 401 for <key>"),
         (RuntimeError(f"GET /x?token={KEY}"), "live_read_failed", "stopped: RuntimeError"),
     ],
 )
 def test_a_failed_live_read_is_coded_without_the_key(tmp_path, market, error, code, said):
     m = market(live={"SPY": Series()})
+    if isinstance(error, LookupError):
+        error = type("FeedError", (RuntimeError,), {})(*error.args)
     if code != "live_read_failed":  # raised by market-data's own code: its text is shown
         type(error).__module__ = "market_data.adapters.feed"
     m.fail["QQQ"] = error
@@ -333,6 +381,72 @@ def test_a_stopped_read_resumes_without_asking_again(tmp_path, market):
     assert f.sha256 == whole.sha256 and not (f.folder / "parts").exists()
     freeze(tmp_path, ["SPY"])  # a finished folder keeps no part: asking again reads again
     assert m.calls[-1] == ("none", "SPY")
+
+
+def test_a_part_settled_without_a_key_is_asked_again(tmp_path, market):
+    part = Series(DAYS[10:], [110.0 + i for i in range(len(DAYS) - 10)], code="lake")
+    market(store={"SPY": part}, key=False)
+    refused("missing_key", tmp_path, ["SPY", "QQQ"])
+    m = market(live={"SPY": Series(), "QQQ": Series()}, store={"SPY": part})
+    assert [c.origin for c in freeze(tmp_path, ["SPY", "QQQ"]).coverage] == ["live:feed"] * 2
+    assert ("none", "SPY") in m.calls
+
+
+def test_a_part_read_without_the_store_is_asked_again_once_it_opens(tmp_path, market):
+    down = market_mod._NoStore("the store cannot be opened (IOError)", shown=True)
+    m = market(live={"SPY": Series(), "QQQ": Series()}, problem=down)
+    m.fail["QQQ"] = QuotaError("stop")
+    refused("provider_limit", tmp_path, ["SPY", "QQQ"])
+    refused("provider_limit", tmp_path, ["SPY", "QQQ"])  # still down: the request is not spent twice
+    assert m.calls.count(("none", "SPY")) == 1
+    market(live={"QQQ": Series()}, store={"SPY": Series(code="lake")})
+    assert [c.origin for c in freeze(tmp_path, ["SPY", "QQQ"]).coverage] == ["store:lake", "live:feed"]
+
+
+def test_live_parts_of_another_day_or_session_are_read_again(tmp_path, market, monkeypatch):
+    now = [close_at(DAYS[-3]) + timedelta(hours=1)]
+    monkeypatch.setattr(market_mod, "utc_now", lambda: now[0])
+    m = market(live={"SPY": Series(), "QQQ": Series()})
+
+    def stop():
+        m.fail["QQQ"] = QuotaError("stop")
+        refused("provider_limit", tmp_path, ["SPY", "QQQ"])
+        m.fail.clear()
+        m.calls.clear()
+
+    stop()
+    now[0] = close_at(DAYS[-2]) - timedelta(hours=6)  # the next day, before its close: the same last session
+    stop()
+    now[0] = close_at(DAYS[-2]) + timedelta(hours=1)  # the same day, one session more
+    f = freeze(tmp_path, ["SPY", "QQQ"])
+    assert m.calls == [("none", "SPY"), ("none", "QQQ")]
+    assert [c.last for c in f.coverage] == [DAYS[-2]] * 2
+
+
+def test_a_read_that_crosses_a_close_keeps_one_end(tmp_path, market, monkeypatch):
+    now = [close_at(DAYS[-2]) - timedelta(hours=1)]
+    monkeypatch.setattr(market_mod, "utc_now", lambda: now[0])
+    market(live={"SPY": Series(), "QQQ": Series()})
+
+    def progress(done, total):
+        now[0] = close_at(DAYS[-1]) + timedelta(hours=1)
+
+    f = freeze(tmp_path, ["SPY", "QQQ"], progress=progress)
+    assert [c.last for c in f.coverage] == [DAYS[-3]] * 2
+
+
+def test_a_new_freeze_that_stops_leaves_no_earlier_one(tmp_path, market):
+    m = market(live={"SPY": Series(), "QQQ": Series()})
+    freeze(tmp_path, ["SPY"], end=DAYS[5])
+    m.fail["QQQ"] = QuotaError("stop")
+    for _ in range(2):  # and the folder is still ours to write to
+        refused("provider_limit", tmp_path, ["SPY", "QQQ"])
+        with pytest.raises(QuantLabError, match="not_frozen"):
+            load_frozen(tmp_path / "out")
+    m.fail.clear()
+    f = freeze(tmp_path, ["SPY", "QQQ"])
+    assert load_frozen(f.folder) == f and f.coverage[0].last == DAYS[-1]
+    assert sorted(p.name for p in f.folder.iterdir()) == ["freeze.json", "prices.parquet"]
 
 
 def test_a_damaged_or_other_part_is_read_again(tmp_path, market):

@@ -249,7 +249,8 @@ provider through market-data (extra `[market]`); `quant-lab data freeze` calls b
 
 The folder holds `prices.parquet` (the `SeriesFrame` columns; series `close`, `dividends`, `splits`) and
 `freeze.json` (the sheet's `sources` and `instruments` blocks, the entities, the coverage, the notes and the
-hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of either moved. The path in the
+hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of either moved. A new freeze into the folder sets the earlier `freeze.json` aside
+first, so one that stops leaves a folder `load_frozen` refuses, never the earlier data. The path in the
 `sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
 path of the machine and no reading time is written, so the same data gives the same `sha256`.
 
@@ -268,15 +269,26 @@ path of the machine and no reading time is written, so the same data gives the s
 commas: anything else is `[bad_price_file]` with the line, the value and what to write. Also refused: two rows for
 one day and instrument, a close at or below 0, a `known_at` without a time zone, before the price's day or in the
 future, two currencies. Without `known_at`, a price is known at its session's close (basis `file_close_rule`).
+Dividends and splits are applied to the closes as written, so the closes must be as traded, which a note says. A
+split `f` outside 0.67 to 1.5 is compared with the prices around it: when the move is nearer 1 (closes already
+adjusted) or nearer `f` (the split upside down) than `1 / f`, on the log scale, the file is refused.
 
 **From market-data.** `mode: store` or `live` reads that place only. `auto` takes the store when its first and last
-prices are within 5 sessions of the period's; else it reads live too, and takes whole the one with more sessions.
-A live series whose closes differ from the store's by more than 1 % (median over the common sessions) is another
-company under the same ticker: the store's is kept. An instrument is never stitched from two places. `known_at` is
+prices are within 5 sessions of the period's and at most 2 % of the period's sessions are missing between them; else
+it reads live too, and takes whole the one with more sessions. A live series whose closes differ from the store's by
+more than 1 % (median over the common sessions) is another company under the same ticker: the store's is kept, as it
+is when the two share no session. An instrument is never stitched from two places. `known_at` is
 the instant market-data computes: the session's close, or the day a later correction was collected (counted in the
-coverage note). Live prices are today's version of the past, which a note says. An action market-data could not
+coverage note). A dividend or a split dated so is counted and named too: until it is known, the engine sees the jump
+in the closes without its cause. Live prices are today's version of the past, which a note says. An action market-data could not
 apply is named in the coverage note; a split among them leaves a false jump in the closes. Each instrument is saved
-in `parts/` as it arrives, so a read that stops resumes; the parts go once the folder is complete.
+in `parts/` as it arrives, so a read that stops resumes; the parts go once the folder is complete. A resumed read asks
+again for a live part of another day, any part from before another session closed, and a part settled without the key
+or the store that is there now. A session not closed when the read started is left out.
+
+`tests/unit/test_connect_market.py` checks that the engine's total return on a frozen folder equals market-data's, live
+and from a store, to 1e-9. It runs only where the installed market-data has `price_history`, and is skipped elsewhere
+(the `[dev]` extra does not install it).
 
 ## Clocks
 
@@ -2939,6 +2951,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | `explain` relabelling threshold stated | `nulls.kind: auto` relabels when the median universe has at least 10 names | `explain.RELABEL_MEDIAN_MIN` | spec (10 entities); the median [OURS] |
 | one entity in `explain` | a static universe of exactly one entity | `explain` | [OURS] |
 | a store covers a period | its first and last prices are within 5 sessions of the period's | `connect.market.STORE_EDGE_SESSIONS` | [OURS] |
+| a store holds the days between | at most 2 % of the period's sessions missing between its first and last prices | `connect.market.STORE_MISSING_SHARE` | [OURS] |
+| a file's split compared with its closes | factors outside 0.67 to 1.5; refused when the move is nearer 1 or `f` than `1 / f` (log scale) | `connect.files.SPLIT_CHECK_BAND` | [OURS] |
 | the store's and the live series are one instrument | the median ratio of their raw closes is within 1 % of 1 | `connect.market.SAME_SERIES_TOLERANCE` | [OURS] |
 | a free key's limits | 50 requests an hour, 1,000 a day, 500 symbols a month | `connect.market.FREE_REQUESTS_PER_HOUR`, `FREE_REQUESTS_PER_DAY`, `FREE_SYMBOLS_PER_MONTH` | as market-data publishes them; copied [OURS] |
 | a file's prices without `known_at` | known at their session's close | `connect.files.CLOSE_RULE` | spec |
