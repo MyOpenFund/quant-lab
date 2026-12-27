@@ -225,6 +225,13 @@ def test_lookahead_failure_exits_1_after_writing(folder, tmp_path):
     body = assert_clean_json(stdout, folder, tmp_path)
     assert body["lookahead"] == "failed" and body["state"] == "completed"
     assert json.loads((out / "status.json").read_text(encoding="utf-8"))["state"] == "completed"
+    # rule 4 of the daily review of 2026-12-24: the answer says the model read ahead, before any figure
+    c = body["conclusion"]
+    assert c["status"] == "cannot_answer"
+    assert c["gain"].startswith("The look-ahead test failed: the model read data from after its decisions")
+    assert c["text"].startswith("Cannot answer: the model read data from after its decisions")
+    stored = json.loads((out / "result.json").read_text(encoding="utf-8"))["conclusion"]
+    assert stored["case"] == "lookahead_failed" and stored["gain"]["gains"] is None
 
 
 def test_a_written_journal_that_fails_its_check_exits_1_after_writing(folder, tmp_path, monkeypatch):
@@ -246,6 +253,7 @@ def test_a_written_journal_that_fails_its_check_exits_1_after_writing(folder, tm
     assert code == EXIT_ERROR and "[journal_check_failed]" in stderr
     body = assert_clean_json(stdout, folder, tmp_path)
     assert body["state"] == "completed" and not body["journal"]["ok"] and body["journal"]["failed"]
+    assert body["conclusion"]["status"] == "cannot_answer" and "journal" in body["conclusion"]["text"]
 
 
 def test_a_coded_error_naming_a_path_is_scrubbed_in_the_json(folder, tmp_path, monkeypatch):

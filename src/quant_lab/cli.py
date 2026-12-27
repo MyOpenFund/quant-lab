@@ -66,6 +66,7 @@ import dataclasses
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -711,7 +712,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
                 "failed": sorted(k for k, v in check.checks.items() if not v.ok),
             },
             "answer": result.plain.answer,
-            "conclusion": _conclusion_summary(result.conclusion),
+            "conclusion": _conclusion_summary(result.conclusion, journal_ok=check.ok),
             "curves": {
                 "booking_final": _finite(result.curves.booking_final),
                 "attribution_final": _finite(result.curves.attribution_final),
@@ -753,16 +754,37 @@ def _backtest_run(args: argparse.Namespace) -> int:
     return code
 
 
-def _conclusion_summary(block: dict | None) -> dict:
+def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
     """The run summary's two answers: ``label``, ``status``, ``gain`` (the gain line, ``plain.gain_text``) and
-    ``text`` (the conclusion sentence, ``plain.conclusion_text``); the rest is in ``result.json``."""
+    ``text`` (the conclusion sentence, ``plain.conclusion_text``); the rest is in ``result.json``. A written journal
+    that fails the check made after the result was written (``journal_ok`` false) cannot answer, whatever the result
+    says (rule 4 of the daily review of 2026-12-24: the result was bound before the journal went wrong)."""
+    from quant_lab.backtest.conclusion import REASONS, TEMPLATES
+
     block = block or {}
-    return {
+    out = {
         "label": block.get("label"),
         "status": block.get("status"),
         "gain": (block.get("gain") or {}).get("text"),
         "text": block.get("text"),
     }
+    codes = [r.get("code") for r in block.get("reasons") or [] if isinstance(r, dict)]
+    if not journal_ok and out["status"] is not None and "journal_check_failed" not in codes:
+        sentence, _field, fix = REASONS["journal_check_failed"]
+        said = f"{sentence} ({fix})"
+        read_ahead = (
+            "lookahead_failed" in codes
+        )  # keep its sentence, then the journal's (as conclude orders them)
+        text = (f"{str(out['text']).rstrip('.')}; {said}." if read_ahead and isinstance(out["text"], str)
+                else f"Cannot answer: {said}.")  # fmt: skip
+        gain = out["gain"]
+        if isinstance(gain, str):
+            ahead = TEMPLATES["gain.read_ahead"]
+            rest = gain.removeprefix(ahead)
+            rest = re.sub(r"^(Yes|No|Even): ", "As booked: ", rest)
+            gain = (ahead if gain.startswith(ahead) else "") + TEMPLATES["gain.journal_broken"] + rest
+        out.update(status="cannot_answer", text=text, gain=gain)
+    return out
 
 
 GUIDE = ("guides", "for_llm_clients.md")
