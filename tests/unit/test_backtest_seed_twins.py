@@ -78,6 +78,7 @@ def test_the_twins_draws_are_pooled_into_one_p(twins):
             assert "pooled" not in main.details
 
 
+@pytest.mark.slow
 def test_the_seed_variants_disclosure_says_the_draws_are_pooled(twins):
     _, runs = twins
     d = next(d for d in runs[-1].result.disclosures if d.code == "seed_variants")

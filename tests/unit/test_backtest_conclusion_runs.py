@@ -284,6 +284,7 @@ def test_block_recomputes_from_stored_body(name, request):
     assert again == stored
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", RUNS)
 def test_plain_box_fields(name, request):
     r = request.getfixturevalue(name)

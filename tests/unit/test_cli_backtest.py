@@ -331,6 +331,7 @@ def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(
     assert code == EXIT_ERROR and stderr.startswith("quant-lab: [run_not_completed]")
 
 
+@pytest.mark.slow
 def test_journal_check_refuses_a_running_run(run_copy):
     write_status(run_copy, "running", "decisions", 1, 9)
     code, _, stderr = cli(["backtest", "journal", "check", run_copy])

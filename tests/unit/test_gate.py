@@ -626,6 +626,7 @@ def test_gate_refusals(tmp_git_repo, setup, code):
         check_gate(*gate_args(tmp_git_repo), null_draws=200)
 
 
+@pytest.mark.slow
 def test_gate_refuses_small_null(tmp_git_repo):
     with pytest.raises(QuantLabError, match=r"^\[null_too_small\]"):
         check_gate(*ok_args(tmp_git_repo), null_draws=199)

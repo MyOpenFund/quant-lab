@@ -192,6 +192,7 @@ def test_leg_of_none_without_hypothesis(three_bodies):
     assert leg_of(dict(three_bodies["registered"], registered=None)) is None
 
 
+@pytest.mark.slow
 def test_result_leg_of_delegates(three_bodies):
     from quant_lab.backtest.result import StrategyResult, _leg_of
 
