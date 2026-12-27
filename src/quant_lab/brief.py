@@ -129,6 +129,9 @@ QUESTION = "Does this look right? Shall I run it? (yes / no)"
 DETAILS = "Ask for the details to see every setting."
 """The line before it: the Markdown is short, ``Recap.details`` is not."""
 
+IDEA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+"""[OURS] What an idea's id may be, whole: it names the sheet's file and the run directory."""
+
 RUN_SECONDS_PER_DECISION = 0.010
 """[OURS] Seconds a run takes per decision for one instrument, look-ahead test included, on 4 cores (measured: about 50
 for the 5,033 daily decisions of 20 years, 78 on a loaded machine)."""
@@ -316,11 +319,18 @@ def complete(draft: Mapping[str, Any], frozen: Frozen, *, idea_id: str) -> Strat
     The test then judges the lead over the benchmark itself (``evaluation.net_leg.against: cash``, the plain leg).
 
     A start before the first day the signal can be computed is moved to it, an end after the last price to that day.
-    ``[draft_incomplete]`` for what no default can settle or a block of the wrong kind; ``[history_too_short]`` when the
+    ``[draft_incomplete]`` for an ``idea_id`` that could not name a file (``IDEA_ID``), for what no default can settle or
+    a block of the wrong kind; ``[history_too_short]`` when the
     signal can be computed on no day, ``[prices_too_late]`` when no decision knows the price it needs, with what to
     change; ``[bad_sheet]`` with its problems for a sheet the engine would refuse."""
     if not isinstance(draft, Mapping):
         raise _refuse("draft_incomplete", "a draft holds the blocks of a sheet, by name")
+    if not isinstance(idea_id, str) or not IDEA_ID.fullmatch(idea_id):
+        raise _refuse(
+            "draft_incomplete",
+            "the idea's id names its files: start it with a letter or a digit, then only letters without accents, digits, "
+            "points, hyphens and underscores (for example weekly-dip)",
+        )
     _check_shape(draft)
     try:
         return _complete(draft, _verified(frozen), idea_id)

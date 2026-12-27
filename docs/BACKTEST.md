@@ -299,7 +299,8 @@ and from a store, to 1e-9. It runs only where the installed market-data has `pri
 `quant_lab.brief` turns a short draft into a sheet, and the sheet into one page a person can say yes or no to.
 
 - `complete(draft, frozen, idea_id=...)` needs only `signal`. The data blocks come from the frozen folder; `id` and
-  `family` are both `idea_id`, so every version of an idea is counted together. What the draft leaves out is filled from
+  `family` are both `idea_id`, so every version of an idea is counted together. It names files, so one that is not
+  `[A-Za-z0-9][A-Za-z0-9._-]*` is `[draft_incomplete]`. What the draft leaves out is filled from
   `brief.DEFAULTS` and recorded as `default` in `brief.decided`; what the draft gives is recorded as `person`, unless its
   own `brief.decided` says `default` (a choice the client made). After it, `validate_sheet` has no open question.
   `hypothesis: {benchmark: SPY}` asks whether the idea beats SPY: a frozen name alone is enough, the quantity becomes
