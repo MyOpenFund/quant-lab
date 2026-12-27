@@ -84,7 +84,8 @@ From source, to work on it:
 ```bash
 git clone https://github.com/MyOpenFund/quant-lab && cd quant-lab
 pip install -c constraints.txt -e ".[dev]"   # with the test tools, at the versions the tests run with
-pytest -q -m "slow or not slow"              # the whole suite, about 12 minutes
+pip install -e ".[embed]"                    # optional, as above
+pytest -q -m "slow or not slow"              # the whole suite
 ```
 
 Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) `0.2.0`, an exact

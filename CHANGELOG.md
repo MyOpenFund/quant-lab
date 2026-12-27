@@ -585,8 +585,9 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   lookback when that is less): a name below gets no position, counted in `vol_short_history`. A model that declares
   `needs_labels` is refused before the run (`[labels_unavailable]`) instead of being trained on an empty set.
 
-**Migration notes (0.1.0 to 0.2.0).** Neither version is released, so nothing published changes; for code and data
-written against the development tree:
+**Migration notes (0.1.0 to 0.2.0).** 0.1.0 was never released, so nothing published changes; these are for code and
+data written against the development tree. Reinstall a source checkout (`pip install -e .`) after pulling: results name
+the version recorded at installation:
 
 - `stats.random_null.unigram_pool` (also `quant_lab.stats.unigram_pool`) is factored out of the study runner,
   with the same output; the runner calls it.
