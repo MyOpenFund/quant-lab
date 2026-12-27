@@ -10,10 +10,15 @@
   answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words.
 - **Beat a benchmark from a draft.** `hypothesis: {benchmark: SPY}` is enough: the question becomes whether the idea beats SPY,
   which is compared with and not traded ("SPY: only to compare"). The test judges the lead over SPY
-  itself. The recap has a row that says which question the test answers. The guide from an idea to a test asks "make money, or beat something?" when the person's words leave it open.
+  itself. The recap has a row that says which question the test answers. The guide from an idea to a test asks "make money, or
+  beat something?" when the person's words leave it open.
 - **The sentence on costs** ("the costs turn it into a loss") was decided on average days and shown beside compounded figures:
   it appeared when the costs were too small to explain the gap shown. It now uses the figures shown, and gives the costs.
 - "The matched book" is now said in plain words: the same instrument held all the time at the same average position.
+- **Two packages fewer to install.** `statsmodels` and `scikit-learn` are no longer required: quant-lab does not import
+  them (the tests still check the inference against statsmodels). quant-lab now installs beside any version of either. New
+  results and reports no longer list their versions in `environment.packages`; results already written keep them. No figure
+  changes.
 - The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
 
 ## 0.1.0 (2026-12-27)
@@ -22,10 +27,6 @@ The first version on PyPI. Three parts: from an idea to an answer, the backtest 
 
 ### From an idea to an answer
 
-- **Two packages fewer to install.** `statsmodels` and `scikit-learn` are no longer required: quant-lab does not import
-  them (the tests still check the inference against statsmodels). quant-lab now installs beside any version of either. New
-  results and reports no longer list their versions in `environment.packages`; results already written keep them. No figure
-  changes.
 - **Plainer first words after a run.** Each step of `conclusion.next` has `plain`, a sentence without a field name that says
   whether it counts as a new try; the short answer and the report use it, and the conclusion says "run the shuffle test with
   200 draws". `new_try` is now what the search ledger counts: another kind of shuffle test is a new try, and it said it was
