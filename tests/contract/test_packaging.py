@@ -42,32 +42,29 @@ def test_the_version_is_written_once():
     assert re.fullmatch(r"\d+\.\d+\.\d+", quant_lab.__version__)
 
 
+def _imported() -> set[str]:
+    """The declared names of the third-party packages the shipped modules import, lazily or not."""
+    modules = set()
+    for path in SRC.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                modules |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules.add(node.module.split(".")[0])
+    third_party = modules - set(sys.stdlib_module_names) - {"quant_lab"}
+    return {DISTRIBUTIONS.get(n, n).lower().replace("_", "-") for n in third_party}
+
+
 def test_every_third_party_import_is_a_declared_dependency():
     declared = {_name(d) for d in PROJECT["project"]["dependencies"]}
     extras = PROJECT["project"]["optional-dependencies"]
     optional = {_name(d) for extra in ("embed", "market") for d in extras[extra]}
-    imported = set()
-    for path in SRC.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                imported |= {a.name.split(".")[0] for a in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                imported.add(node.module.split(".")[0])
-    third_party = imported - set(sys.stdlib_module_names) - {"quant_lab"}
-    names = {DISTRIBUTIONS.get(n, n).lower().replace("_", "-") for n in third_party}
-    assert names - declared == optional
+    assert _imported() - declared == optional
 
 
 def test_every_declared_dependency_is_imported():
     """A package nobody imports only costs users: its size, and its version range beside their other packages."""
-    modules = {v.replace("_", "-"): k for k, v in DISTRIBUTIONS.items() if v != "pydantic"}
-    source = "\n".join(p.read_text(encoding="utf-8") for p in sorted(SRC.rglob("*.py")))
-    unused = []
-    for name in map(_name, PROJECT["project"]["dependencies"]):
-        module = modules.get(name, name).replace("-", "_")
-        if not re.search(rf"^\s*(?:import|from) {module}\b", source, re.MULTILINE):
-            unused.append(name)
-    assert unused == []
+    assert {_name(d) for d in PROJECT["project"]["dependencies"]} - _imported() == set()
 
 
 def test_the_wheel_takes_every_file_of_the_examples():
