@@ -235,6 +235,20 @@ def test_peeking_model_fails():
     assert rep.box_text().startswith("look-ahead test failed")
 
 
+def test_a_run_whose_lookahead_test_failed_cannot_answer():
+    """Rule 4 of the daily review of 2026-12-24: the result's answer says the model read ahead, before any figure."""
+    from quant_lab.backtest.engine import RunOptions
+
+    w = _full_world()
+    s = _sheet(w, "la_peek")
+    res = run_backtest(s, w.catalog(), options=RunOptions(lookahead=True, ledger=False))
+    assert res.lookahead.status == "failed"
+    c = res.result.conclusion
+    assert c["status"] == "cannot_answer" and c["case"] == "lookahead_failed"
+    assert c["gain"]["gains"] is None
+    assert res.result.plain.gain_text.startswith("The look-ahead test failed")
+
+
 def test_model_reading_raw_source_fails_under_injection():
     w = _full_world()
     s = _sheet(w, "la_raw")

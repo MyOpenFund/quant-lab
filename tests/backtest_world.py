@@ -388,6 +388,7 @@ def index_book_world(
     rotate: bool = False,
     timing: bool = False,
     start_year: int = 2010,
+    betas: list[float] | None = None,
 ) -> IndexBookWorld:
     """A one-factor market: every name earns the market return (``drift_annual``, ``vol_annual``) plus its own noise
     (``idio_annual``). The strategy holds ``n_long`` names (default: every name without a selection edge, the first
@@ -396,7 +397,8 @@ def index_book_world(
     (the edge follows it, so the book trades about its whole long leg each week); ``timing``: at each decision the
     book holds its names or stays in cash, a coin flip independent of the returns. An index ``SPX`` follows the
     market. Costs ``cost_bp`` a trade. The run starts on the first session of ``start_year`` (a month of history
-    before it)."""
+    before it). ``betas``: each name's exposure to the market return (default 1 for every name), for a book whose
+    gain is its beta."""
     from quant_lab.backtest.schedule import decision_schedule
     from quant_lab.pit.calendar import TradingCalendar
 
@@ -430,7 +432,8 @@ def index_book_world(
         cols = [j for j, n in enumerate(names) if n in pick]
         held[lo:hi, cols] = True
     edge = selection_annual / 252 if n_long < n_names or rotate else 0.0
-    px = 100.0 * np.cumprod(1.0 + m[:, None] + e + edge * held, axis=0)
+    b = np.ones(n_names) if betas is None else np.asarray(betas, dtype=float)
+    px = 100.0 * np.cumprod(1.0 + m[:, None] * b[None, :] + e + edge * held, axis=0)
     lv = 100.0 * np.cumprod(1.0 + m)
     for i, d in enumerate(days):
         for j, n in enumerate(names):
