@@ -8,10 +8,10 @@ from datetime import date
 import pytest
 import yaml
 
-from brief_world import IDEAS, NAMES, freeze, idea_names, rule
+from brief_world import EXAMPLES, IDEAS, NAMES, freeze, idea_names, rule
 from quant_lab.backtest import RunOptions, load_sheet, run_backtest, validate_sheet
 from quant_lab.backtest.sheet import build_sheet_catalog, parse_sheet, sheet_hash, variant_hash
-from quant_lab.brief import DEFAULTS, QUESTION, complete, expected_minutes, recap, write_sheet
+from quant_lab.brief import DEFAULTS, IDEA_ID, QUESTION, complete, expected_minutes, recap, write_sheet
 from quant_lab.connect import load_frozen
 from quant_lab.connect.freeze import PRICES_FILE
 from quant_lab.errors import QuantLabError
@@ -625,6 +625,56 @@ def test_a_rule_often_blind_says_so_before_the_table(tmp_path):
     frozen = freeze(tmp_path / "few", skip={("AAA", d) for d in days[::40]})
     r = recap(complete(draft, frozen, idea_id="i"), frozen, ledger=False)
     assert r.warning is None and any("nothing is held" in n for n in r.notes)
+
+
+BAD_IDS = [
+    "../x",
+    "../../x",
+    "a/b",
+    "a\\b",
+    "/x",
+    ".x",
+    "-x",
+    "",
+    " ",
+    "a b",
+    "a\nb",
+    "a\n",
+    "a\x00",
+    "\u00e9t\u00e9",
+    "a:b",
+]
+
+
+@pytest.mark.parametrize("idea", [*BAD_IDS, None, 3])
+def test_an_id_that_cannot_name_a_file_is_refused(idea, one):
+    with pytest.raises(QuantLabError, match="start it with a letter or a digit") as e:
+        complete(IDEAS["trend"], one, idea_id=idea)
+    assert e.value.code == "draft_incomplete"
+
+
+@pytest.mark.parametrize("idea", ["i", "acme-dip", "sma_50.200", "7days", "a..b"])
+def test_a_plain_id_is_kept(idea, one):
+    assert complete(IDEAS["trend"], one, idea_id=idea).id == idea
+
+
+@pytest.mark.parametrize("idea", BAD_IDS)
+def test_the_command_writes_nothing_for_a_bad_id(idea, tmp_path, capsys):
+    from quant_lab.cli import main
+
+    frozen = freeze(tmp_path / "in" / "deep")
+    draft = tmp_path / "draft.yaml"
+    draft.write_text(yaml.safe_dump(IDEAS["trend"] | {"id": idea}), encoding="utf-8")
+    before = sorted(tmp_path.rglob("*"))
+    assert main(["backtest", "recap", str(draft), "--data", str(frozen.folder), "--ledger", "off"]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "[draft_incomplete]" in err
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_the_examples_have_ids_a_draft_may_use():
+    ids = [yaml.safe_load(p.read_text(encoding="utf-8"))["id"] for p in EXAMPLES.glob("*.yaml")]
+    assert ids and all(IDEA_ID.fullmatch(i) for i in ids)
 
 
 # --- the try number
