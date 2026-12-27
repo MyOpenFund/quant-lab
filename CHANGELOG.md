@@ -20,6 +20,12 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   matched book; the no-hypothesis, even and cut-run gain lines give the compounded return. `backtest show` reads a
   ledger whose later entries were cut as `ledger_changed` (notice `ledger_entries_removed`) and heads the result's
   old confidence line as kept for the audit. A calibration cell for a few close variants (N 5, correlation 0.9).
+- **Seed twins share one shuffle test** (rule 9 of the daily review of 2026-12-24). A recorded run keeps the draws
+  of its relabelling and random-text legs in its ledger (`nulls/<run_id>.json`, `search.write_null_draws`); a run
+  whose sheet was run before with another seed, in any family (`search.seed_twin_runs`), takes the leg's p over
+  its own draws and its twins', one run per seed (`details.pooled`, disclosure `null_pooled_over_seed_twins`), so a new seed no longer redraws the shuffle
+  test for free; a twin without stored draws is the degraded reason `seed_twin_draws_missing` (blocks
+  `significant` only).
 
 - **Backtest report** (`quant_lab.report.render_backtest_report`, `write_backtest_report`; `quant-lab backtest
   report RUN_DIR [--out DIR] [--format md|html|both]`): one completed run directory in Markdown and a
