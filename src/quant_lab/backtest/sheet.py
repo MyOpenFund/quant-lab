@@ -526,7 +526,7 @@ class ThresholdRule(_Strict):
     )
 
 
-RULES = ("rank", "quantile", "top_k", "threshold", "score")
+RULES = ("rank", "quantile", "top_k", "threshold", "score", "slots")
 
 
 class PortfolioSpec(_Strict):
@@ -538,6 +538,11 @@ class PortfolioSpec(_Strict):
     top_k: TopKRule | None = Field(default=None, description="The k largest and short_k smallest scores.")
     threshold: ThresholdRule | None = Field(default=None, description="Scores above and below levels.")
     score: _Empty | None = Field(default=None, description="Weights proportional to the raw scores: {}.")
+    slots: _Empty | None = Field(
+        default=None,
+        description="One equal slot per name of the universe: {}. A name's weight is its score (between -1 and 1) "
+        "times gross over the number of names; unused slots stay in cash.",
+    )
     weighting: Literal["equal", "score", "inverse_vol"] = Field(
         default="equal",
         description="Weights inside a leg: equal, by absolute score, or by inverse volatility.",
@@ -568,6 +573,13 @@ class PortfolioSpec(_Strict):
     def _one(self) -> PortfolioSpec:
         if sum(getattr(self, r) is not None for r in RULES) != 1:
             raise ValueError(f"declare exactly one rule among {', '.join(RULES)}")
+        if self.slots is not None:  # what a slot never reads would only make another variant of the same test
+            unread = ("weighting", "net", "max_weight", "vol_lookback", "vol_min_returns")
+            moved = [k for k in unread if getattr(self, k) != type(self).model_fields[k].default]
+            if moved:
+                raise ValueError(
+                    f"slots gives each name gross over the number of names, times its score: remove {', '.join(moved)}"
+                )
         return self
 
     @property
@@ -1005,6 +1017,38 @@ SHEET_EXAMPLES: tuple[dict[str, Any], ...] = (
 """The examples of the published schema (the price example's sheet first); each parses."""
 
 
+Metric = Literal[
+    "cagr",
+    "volatility",
+    "max_drawdown",
+    "sharpe_naive",
+    "sortino",
+    "calmar",
+    "hit_rate",
+    "turnover_annual",
+    "costs",
+]  # keys of ``metrics.performance_metrics``
+
+
+class BriefSpec(_Strict):
+    """What the person asked for, for the recap and the report. It describes the test and never changes it: no hash
+    reads it."""
+
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = Field(
+        default=None,
+        description="Why the idea should work, in the person's words; none: no reason was given.",
+    )
+    asked_for: tuple[Metric, ...] = Field(
+        default=("cagr", "volatility"), min_length=1, description="The figures shown first, in this order.",
+        examples=[["cagr", "max_drawdown"]],
+    )  # fmt: skip
+    decided: dict[str, Literal["person", "default"]] = Field(
+        default_factory=dict,
+        description="Who chose each value, by its dotted path in the sheet.",
+        examples=[{"period.start": "person", "portfolio.gross": "default"}],
+    )
+
+
 class StrategySheet(_Strict):
     """A strategy variant. Frozen; read it, never mutate it."""
 
@@ -1041,6 +1085,9 @@ class StrategySheet(_Strict):
     target: None = Field(default=None, description="A later version adds training targets; leave it unset.")
     evaluation: EvaluationSpec = Field(
         default_factory=EvaluationSpec, description="Baselines, nulls, benchmark and the look-ahead test."
+    )
+    brief: BriefSpec | None = Field(
+        default=None, description="What the person asked for; not part of any hash."
     )
 
 
@@ -1275,8 +1322,47 @@ def _evaluation_checks(s: StrategySheet) -> list[SheetProblem]:
     return out
 
 
+def _has_path(node: Any, path: str) -> bool:
+    """Whether the dotted ``path`` leads to a field of ``node`` (at its default or not) or to a key of a mapping.
+    A user's name may hold a dot, so every key that starts the path is tried."""
+    if isinstance(node, BaseModel):
+        below = {info.alias or name: getattr(node, name) for name, info in type(node).model_fields.items()}
+    elif isinstance(node, Mapping):
+        below = node
+    else:
+        return False
+    return any(
+        path == k or (path.startswith(f"{k}.") and _has_path(v, path[len(k) + 1 :])) for k, v in below.items()
+    )
+
+
+def _brief_checks(s: StrategySheet) -> list[SheetProblem]:
+    if s.brief is None:
+        return []
+    params = "signal.model.params."
+    out = []
+    for path in s.brief.decided:
+        if _has_path(s, path):
+            continue
+        if path.startswith(params):  # a parameter the sheet leaves out, at the model's own default
+            m = s.signal.model
+            try:
+                dumped = _params_dump(m.name, m.version, m.params)
+            except QuantLabError:  # params the model refuses are reported where it is built
+                continue
+            if _has_path(dumped, path[len(params) :]):
+                continue
+        out.append(
+            _problem(
+                "brief.decided", "unknown_path", f"the sheet has no field {path!r}",
+                "name a field by its dotted path in the sheet, e.g. period.start",
+            )
+        )  # fmt: skip
+    return out
+
+
 def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
-    out = _benchmark_checks(s) + _evaluation_checks(s)
+    out = _benchmark_checks(s) + _evaluation_checks(s) + _brief_checks(s)
     if s.id == FAMILY_WHOLE_LEDGER:
         out.append(
             _problem(
@@ -1507,9 +1593,12 @@ def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
     d = sheet.model_dump(mode="json", by_alias=True)
     d.pop("label", None)
     d.pop("description", None)
+    d.pop("brief", None)
     d["sources"] = {k: {kk: vv for kk, vv in v.items() if kk != "config"} for k, v in d["sources"].items()}
     if sheet.universe.delisting.exits is None:  # added later: a sheet without it keeps the hash it had
         d["universe"]["delisting"].pop("exits", None)
+    if sheet.portfolio.slots is None:  # the same
+        d["portfolio"].pop("slots", None)
     if params:
         m = sheet.signal.model
         dumped = _params_dump(m.name, m.version, m.params)
@@ -1519,8 +1608,9 @@ def _canonical(sheet: StrategySheet, *, params: bool = True) -> dict:
 
 
 def canonical_sheet(sheet: StrategySheet) -> dict:
-    """The hashed content: defaults filled, without label, description, source configs and a table of exits that is
-    not declared (``universe.delisting.exits: null``, so the sheets written before it keep their hash); the model's params
+    """The hashed content: defaults filled, without label, description, brief, source configs, and a table of exits or
+    a ``slots`` rule that is not declared (``universe.delisting.exits`` and ``portfolio.slots`` null, so the sheets
+    written before them keep their hash); the model's params
     as the model validates them (``models.base.params_dump``: defaults filled, values coerced; a plugin is read
     only for a model and version the registry lacks; an unknown model or version keeps its params as written,
     and the hash is provisional (``sheet_hash_status``); refused params raise ``[bad_model_params]``)."""

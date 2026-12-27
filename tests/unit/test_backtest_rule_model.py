@@ -316,3 +316,47 @@ def test_a_run_counts_both_sides_and_unknown():
     assert said["rule_unknown"].count == res.counters["rule_unknown"] == 1 + first
     assert "a price missing" in said["rule_unknown"].message and "A" in said["rule_unknown"].message
     assert res.lookahead.status == "passed"
+
+
+def test_slots_hold_one_name_whole_and_the_run_checks_out():
+    """Long then short on one name: held near +1 and -1, look-ahead passed, the journal re-derived."""
+    from quant_lab.backtest.journal import check_journal_lines
+
+    moves = [REST] * 60
+    moves[9], moves[29] = UP, DOWN
+    w = world(A=moves)
+    w.end = DAYS[60]
+    res = run(w, {**KEEP, "hold_max": 40}, portfolio={"slots": {}}, schedule={"daily": True})
+    held = [t.weights.get("A", 0.0) for t in res.targets.values()]
+    assert set(held[:10]) == {0.0} and set(held[10:30]) == {1.0} and set(held[30:]) == {-1.0}
+    assert res.lookahead.status == "passed"
+    assert check_journal_lines(res.journal).ok
+
+
+def test_slots_through_the_baselines_and_the_plain_words():
+    from quant_lab.backtest.evaluate import declared_exposure, required_baselines
+    from quant_lab.backtest.explain import explain_sheet
+
+    w = world(A=[REST])
+    model = {"model": {"name": "rule", "version": "1", "params": KEEP}}
+    both = w.sheet(signal=model, portfolio={"slots": {}})
+    long_ = w.sheet(signal=model, portfolio={"slots": {}, "long_only": True})
+    assert (declared_exposure(both), declared_exposure(long_)) == (0.0, 1.0)
+    assert required_baselines(both) == ()
+    text = explain_sheet(both).text
+    assert "equal slot" in text and "leg gets" not in text and "volatility" not in text.lower()
+    assert "Long only" in explain_sheet(long_).text
+
+
+def test_slots_under_the_relabelling_null():
+    """Shuffled scores stay slots: the null reruns the construction on the same universes."""
+    from quant_lab.backtest.nulls import run_null
+
+    rng = np.random.default_rng(2)
+    w = world(**{e: [float(m) for m in rng.choice([UP, DOWN, REST], 40)] for e in "ABCDEFGH"})
+    w.end = DAYS[40]
+    d = {"model": {"name": "rule", "version": "1", "params": KEEP}}
+    sheet = w.sheet(signal=d, portfolio={"slots": {}}, evaluation={"lookahead_check": "off"},
+                    hypothesis={"quantity": "excess_return", "direction": "greater"})  # fmt: skip
+    rep = run_null(sheet, w.catalog(), run_backtest(sheet, w.catalog()), kind="relabel", draws=2)
+    assert "timing_not_tested" in {x.code for x in rep.disclosures}

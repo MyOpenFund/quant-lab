@@ -605,6 +605,11 @@ def _rule(pf) -> str:
             else f"short the names scoring below {fmt_number(t.short_below)}"
         )
         return f"{long[0].upper()}{long[1:]}, {short}"
+    if r == "slots":
+        return (
+            f"Each name of the universe has an equal slot, {fmt_number(pf.gross)} of equity over the number of names: "
+            "a score of 1 holds the whole slot long, -1 the whole slot short, and an unused slot stays in cash"
+        )
     return "Weights are proportional to the raw scores: long the positive ones, short the negative ones"
 
 
@@ -621,10 +626,19 @@ def _portfolio(s: StrategySheet, d: _Defaults) -> list[str]:
     pf = s.portfolio
     out = [_rule(pf) + "."]
     out.append(
-        ("Long only: no short leg is held" if pf.long_only else "Short legs are held as the rule says")
+        (
+            "Long only: no short position is held"
+            if pf.long_only and pf.rule == "slots"
+            else "Long only: no short leg is held"
+            if pf.long_only
+            else "Short legs are held as the rule says"
+        )
         + d(pf, "long_only", "portfolio.long_only")
         + "."
     )
+    if pf.rule == "slots":  # the fields below belong to the two legs of the other rules, and are refused here
+        out.append(f"Gross exposure at most {fmt_number(pf.gross)}" + d(pf, "gross", "portfolio.gross") + ".")
+        return out
     weigh = {
         "equal": "Inside a leg, names get equal weights",
         "score": "Inside a leg, weights are proportional to the absolute score",

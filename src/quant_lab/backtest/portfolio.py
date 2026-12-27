@@ -9,6 +9,11 @@ boundary enter together or not at all), ``threshold`` (long above ``long_above``
 returns over ``vol_lookback`` sessions; a NaN sigma, or fewer than ``min_vol_returns`` returns, means no
 position, and the target names the short histories in ``short_history``).
 
+``slots`` has no legs: each name of the universe at the decision has the same slot, and gets its score, between -1
+and 1 (``[slots_score]`` beyond), times ``gross / number of names``. A name without a score, or with a negative one
+when long only, leaves its slot in cash, so one name at -1 is held at ``-gross``, where a rule with two legs would
+hold it at ``-gross / 2``.
+
 The long leg gets ``(gross + net) / 2`` and the short leg ``(gross - net) / 2``; ``net`` defaults to ``gross``
 for a rule without a short leg and to 0 otherwise. An empty leg leaves its total in cash. ``max_weight`` caps
 names and redistributes proportionally to the uncapped ones, iteratively; the remainder goes to cash.
@@ -77,7 +82,8 @@ def has_long_leg(spec) -> bool:
 
 
 def effective_net(spec) -> float:
-    """The net exposure the constructor builds when both legs fill: the long leg ``(gross + net) / 2`` and the short
+    """The net exposure the constructor builds when both legs fill (``slots``: as many long as short, or every slot
+    long when long only): the long leg ``(gross + net) / 2`` and the short
     leg ``(gross - net) / 2`` (``net`` defaulting to 0 with a short leg, else the gross), a leg the rule cannot hold
     leaving its share in cash (a short-only book reads ``-gross / 2`` by default)."""
     short = has_short_leg(spec)
@@ -210,12 +216,26 @@ class RuleConstructor:
                 out[k] = 1.0 / sd
         return out
 
+    def _slots(self, scores: dict[str, float], n_names: int) -> Target:
+        beyond = sorted(e for e, v in scores.items() if abs(v) > 1.0)
+        if beyond:
+            raise QuantLabError(
+                "slots_score",
+                f"portfolio.slots holds a name at its score times its slot, so scores lie between -1 and 1; got "
+                f"{scores[beyond[0]]:g} for {beyond[0]!r} ({len(beyond)} name(s)): use rank, top_k or score for them",
+            )
+        size = self.spec.gross / n_names
+        weights = {e: v * size for e, v in scores.items() if v > 0 or (v < 0 and self.short)}
+        return Target(weights, 1.0 - sum(weights.values()))
+
     def construct(self, ctx, prediction) -> Target:
         items = [
             (e, float(v)) for e, v in prediction.scores.items() if v is not None and math.isfinite(float(v))
         ]
         if not items:
             return Target.all_cash()
+        if self.spec.rule == "slots":
+            return self._slots(dict(items), len(ctx.universe))
         names = [e for e, _ in items]
         scores = np.array([v for _, v in items])
         score_of = dict(items)

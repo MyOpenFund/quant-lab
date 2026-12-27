@@ -234,13 +234,13 @@ def null_p_floor(n_names: int, draws: int, mode: str | None = None) -> float:
 
 
 _TAIL = {"greater": "positive", "less": "negative", "two_sided": "abs"}
-_TIMING_RULES = ("threshold", "score")
+_TIMING_RULES = ("threshold", "score", "slots")
 
 NET_EXPOSURE_VARIES_SD = 0.1
 """The book times the market when the standard deviation of its targets' net weights over the decisions
 (``evaluate.exposure_of``'s ``sd_decision``: holding-time weighted, a decision without a target counting as 0) is
 above this [OURS]: the relabelling then discloses ``timing_not_tested``. A caller that passes no ``exposure_sd``
-(a direct ``run_null``) falls back on the rule name (``threshold`` and ``score`` rules)."""
+(a direct ``run_null``) falls back on the rule name (``threshold``, ``score`` and ``slots`` rules)."""
 
 
 # --- the relabelling ------------------------------------------------------------------------------------------
@@ -1451,7 +1451,7 @@ def _empirical(values: list[float], observed: float, tail: str) -> tuple[float, 
 
 def _timing_disclosure(sheet: StrategySheet, exposure_sd: float | None) -> Disclosure | None:
     """``timing_not_tested`` for a relabelling: on the realised variation of the net exposure when the caller gives
-    it (``exposure_sd`` above ``NET_EXPOSURE_VARIES_SD``), else on the rule name (``threshold``, ``score``); a
+    it (``exposure_sd`` above ``NET_EXPOSURE_VARIES_SD``), else on the rule name (``_TIMING_RULES``); a
     non-finite ``exposure_sd`` reads as not given [OURS: the rule name then decides, as before]."""
     tail = ("the relabelling null holds each date's scores fixed as a set, so it tests the cross-sectional "
             "assignment, not the timing")  # fmt: skip
