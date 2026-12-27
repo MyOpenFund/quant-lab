@@ -571,10 +571,18 @@ def rule_sentences(s: StrategySheet) -> tuple[str, ...]:
         short = has_short_leg(s.portfolio)
         out.append(_sentence("Sell short when" if short else "Go to cash when", parse_rule(p.short_when)))
     if p.exit_when is not None:
-        out.append(_sentence("Leave the position when", parse_rule(p.exit_when)))
+        sides = (
+            "neither the buy nor the sell condition is true"
+            if p.long_when is not None and p.short_when is not None
+            else f"the {'buy' if p.long_when is not None else 'sell'} condition is not true"
+        )
+        out.append(_sentence(f"On a day when {sides}, leave the position when", parse_rule(p.exit_when)))
     if p.hold == "none":
         out.append(
-            "Hold a position only while its condition is true at the decision; a condition that cannot be computed "
+            "Hold a position only while its condition is true at the decision. A day when neither side is true and "
+            "one cannot be computed gives no position."
+            if p.long_when is not None and p.short_when is not None
+            else "Hold a position only while its condition is true at the decision. A day when it cannot be computed "
             "gives no position."
         )
         return tuple(out)
@@ -583,7 +591,12 @@ def rule_sentences(s: StrategySheet) -> tuple[str, ...]:
     )
     if p.long_when is None or p.short_when is None:  # no opposite signal
         ends = "until then" if p.exit_when is not None else ""
-    out.append(f"Keep the position {ends + ', ' if ends else ''}{p.hold_max} sessions at most.")
+    lasts = f"{p.hold_max} session{'' if p.hold_max == 1 else 's'} at most after the last signal"
+    out.append(f"Keep the position {ends + ', ' if ends else ''}{lasts}.")
+    if s.schedule.daily is None:
+        out.append(
+            "The days between two decisions are read too: a signal on one of them counts at the next decision."
+        )
     return tuple(out)
 
 
@@ -677,6 +690,8 @@ def _portfolio(s: StrategySheet, d: _Defaults) -> list[str]:
             if pf.long_only and pf.rule == "slots"
             else "Long only: no short leg is held"
             if pf.long_only
+            else "Short positions are held where the score is negative"
+            if pf.rule == "slots"
             else "Short legs are held as the rule says"
         )
         + d(pf, "long_only", "portfolio.long_only")

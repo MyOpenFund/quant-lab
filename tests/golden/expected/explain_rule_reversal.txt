@@ -31,14 +31,14 @@ Each decision sees only what was known at its instant.
 Signal
 Buy when the price is below its 20-day average minus 2 times its 20-day standard deviation.
 Sell short when the price is above its 20-day average plus 2 times its 20-day standard deviation.
-Keep the position until the opposite signal, 126 sessions at most.
+Keep the position until the opposite signal, 126 sessions at most after the last signal.
 Scores come from model rule version 1 with parameters define {middle: "average(close, 20)", width: "2 * stdev(close, 20)"}, hold "until_opposite", long_when "close < middle - width", short_when "close > middle + width".
 No inputs listed.
 The model is fitted once, at the first decision, and never refitted (default).
 
 Portfolio
 Each name of the universe has an equal slot, 1 of equity over the number of names: a score of 1 holds the whole slot long, -1 the whole slot short, and an unused slot stays in cash.
-Short legs are held as the rule says (default).
+Short positions are held where the score is negative (default).
 Gross exposure at most 1 (default).
 
 Execution

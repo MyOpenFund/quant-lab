@@ -5,12 +5,12 @@ Two small files, so that each sheet reads only what it trades:
 - ``index.csv``: one fund, ``IDX``. Its total return drifts up slowly, swings with a period of ``CYCLE`` sessions
   and adds daily noise, so trends, falls, rebounds and new highs all happen within a year. It pays a dividend each
   quarter and splits 2 for 1 on ``SPLIT_DATE``, inside the backtest period: the formulas read the adjusted level.
-- ``etfs.csv``: ten funds, ``E01`` to ``E10``, each with its own steady drift plus noise, no
-  dividend and no split.
+- ``etfs.csv``: ten funds, ``E01`` to ``E10``, all with the same steady drift plus noise, no
+  dividend and no split. None is better than another, so past winners say nothing of the next week.
 
 Prices start in June 2022, a year before the backtest period (July 2023 to March 2024), so a one-year window is
-full at the first decision. Every price is known at its session's close. Everything here is made up, and nothing is
-planted for a rule to find. Usage::
+full at the first decision. Every price is known at its session's close. Everything here is made up. The swing of
+``IDX`` repeats, so a gain on it is a gain on a drawn curve and says nothing of a rule's worth. Usage::
 
     python generate.py            # writes data/ next to this script
     python generate.py --out DIR
@@ -33,6 +33,7 @@ SEED = 7
 DATA_START, DATA_END = date(2022, 6, 1), date(2024, 4, 12)
 CYCLE, SWING = 60, 0.05  # sessions, log points
 DRIFT, NOISE = 0.0006, 0.007  # a day
+ETF_DRIFT = 0.0003  # a day, the same for the ten funds: no fund is better than another
 SPLIT_DATE, ANNOUNCED = date(2023, 11, 15), 10  # actions are known this many sessions before
 DIVIDEND, DIVIDEND_EVERY = 0.6, 63  # an amount per share after the split, and sessions between two
 FIELDS = (
@@ -85,7 +86,7 @@ def generate(out: Path, seed: int = SEED) -> None:
 
     etfs = []
     for i in range(1, 11):
-        path = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.0008) + 0.01 * rng.standard_normal(n)))
+        path = 100.0 * np.exp(np.cumsum(ETF_DRIFT + 0.01 * rng.standard_normal(n)))
         etfs += [row("close", f"E{i:02d}", t, t, path[t]) for t in range(n)]
 
     out.mkdir(parents=True, exist_ok=True)

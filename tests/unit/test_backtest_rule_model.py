@@ -130,7 +130,7 @@ def test_spelling_and_names_make_no_other_variant():
              "long_when": "close<b-(2.0*stdev( close, 20 ))", "short_when": "(close)>b+2*stdev(close,20)"}  # fmt: skip
     other = {**BANDS, "define": {**BANDS["define"], "middle": "average(close, 21)"}}
     sheets = [
-        w.sheet(signal={"model": {"name": "rule", "version": "1", "params": p}}, portfolio={"rank": {}})
+        w.sheet(signal={"model": {"name": "rule", "version": "1", "params": p}}, portfolio={"slots": {}})
         for p in (BANDS, names, other)
     ]
     for h in (sheet_hash, variant_hash):
@@ -344,7 +344,9 @@ def test_slots_through_the_baselines_and_the_plain_words():
     assert (declared_exposure(both), declared_exposure(long_)) == (0.0, 1.0)
     assert required_baselines(both) == ()
     text = explain_sheet(both).text
-    assert "equal slot" in text and "leg gets" not in text and "volatility" not in text.lower()
+    portfolio = text[text.index("\nPortfolio") : text.index("\nExecution")]
+    assert "equal slot" in portfolio and "leg" not in portfolio and "volatility" not in portfolio
+    assert "Short positions are held where the score is negative" in portfolio
     assert "Long only" in explain_sheet(long_).text
 
 

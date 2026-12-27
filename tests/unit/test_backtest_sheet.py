@@ -1241,3 +1241,80 @@ def test_slots_is_a_variant_of_its_own():
 def test_slots_refuse_what_they_do_not_read(extra):
     e = raises_sheet(sheet_dict(portfolio={"slots": {}, **extra}))
     assert next(iter(extra)) in str(e)
+
+
+# --- the rule model and the portfolio that holds what it says -----------------------------------------------
+
+BUY, SELL = {"long_when": "close > average(close, 5)"}, {"short_when": "close < average(close, 5)"}
+
+
+def rule_sheet(params: dict, **portfolio) -> dict:
+    return sheet_dict(
+        signal={"model": {"name": "rule", "version": "1", "params": params}}, portfolio=portfolio
+    )
+
+
+@pytest.mark.parametrize(
+    "portfolio",
+    [
+        {"rank": {}},
+        {"rank": {}, "long_only": True},
+        {"quantile": {"n": 2}},
+        {"top_k": {"k": 1}},
+        {"threshold": {"long_above": -0.5, "short_below": -0.7}},  # a score of 0 would be bought
+        {"threshold": {"long_above": 1.0}},  # a buy would never pass
+        {"threshold": {"short_below": -0.5}},  # nothing is ever bought
+        {"threshold": {"long_above": 0.5, "short_below": 0.5}},  # a score of 0 would be sold
+        {"threshold": {"long_above": 0.5, "short_below": -1.0}},
+    ],
+)
+def test_a_position_rule_needs_a_portfolio_that_holds_it(portfolio):
+    p = problem(raises_sheet(rule_sheet({**BUY, **SELL}, **portfolio)), "rule_not_held")
+    assert p.path == "portfolio" and "slots" in p.fix and "score" in p.fix
+
+
+@pytest.mark.parametrize(
+    "portfolio",
+    [
+        {"slots": {}},
+        {"score": {}},
+        {"score": {}, "long_only": True},
+        {"threshold": {"long_above": 0.0, "short_below": 0.0}},
+        {"threshold": {"long_above": 0.5, "short_below": -0.5}},
+        {"threshold": {"long_above": 0.5}},
+        {"threshold": {"long_above": 0.5, "short_below": 0.5}, "long_only": True},
+    ],
+)
+def test_portfolios_that_hold_a_position_rule(portfolio):
+    from quant_lab.backtest.explain import rule_sentences
+    from quant_lab.backtest.portfolio import has_short_leg
+
+    s = parse_sheet(rule_sheet({**BUY, **SELL}, **portfolio))
+    assert rule_sentences(s)[1].startswith("Sell short" if has_short_leg(s.portfolio) else "Go to cash")
+
+
+def test_a_ranking_rule_takes_the_ranking_portfolios():
+    for portfolio in ({"rank": {}}, {"quantile": {"n": 2}}, {"top_k": {"k": 1}}):
+        parse_sheet(rule_sheet({"score": "change(close, 5)"}, **portfolio))
+
+
+@pytest.mark.parametrize("portfolio", [{"slots": {}, "long_only": True}, {"score": {}, "long_only": True},
+                                       {"threshold": {"long_above": 0.5}}])  # fmt: skip
+def test_a_sheet_that_can_never_trade_is_refused(portfolio):
+    p = problem(raises_sheet(rule_sheet(SELL, **portfolio)), "never_trades")
+    assert "long_when" in p.fix
+    parse_sheet(rule_sheet(SELL, slots={}))
+    parse_sheet(rule_sheet(SELL, threshold={"short_below": -0.5}))
+
+
+def test_brief_bounds_and_a_model_not_installed():
+    from quant_lab.backtest import sheet as sheet_mod
+
+    assert "BriefSpec" in sheet_mod.__all__
+    e = raises_sheet(sheet_dict(brief={"asked_for": ["cagr", "cagr"]}))
+    assert "cagr" in str(e) and e.problems[0].path.startswith("brief.asked_for")
+    parse_sheet(sheet_dict(brief={"reason": "x" * 1000}))
+    assert raises_sheet(sheet_dict(brief={"reason": "x" * 1001})).problems[0].path == "brief.reason"
+    d = sheet_dict(brief={"decided": {"signal.model.params.window": "person"}},
+                   signal={"model": {"name": "not_here", "version": "1", "params": {}}})  # fmt: skip
+    assert parse_sheet(d).brief.decided

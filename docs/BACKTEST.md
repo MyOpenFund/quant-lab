@@ -117,7 +117,7 @@ baseline is never declared (the evaluation adds it).
 
 **Warnings** are accepted and disclosed: `no_costs` (every `cost_bp` none or 0), `nulls_off`,
 `decimal_rate_above_one` and `cash_rate_high` (path `cash.rate`, with the data: see below),
-`baseline_missing` and `lookahead_off` (exploratory), `random_text_without_text` (`random_text_draws` on a
+`baseline_missing` and `lookahead_off` (exploratory), `score_in_slots` (a `score` formula held in `portfolio.slots`), `random_text_without_text` (`random_text_draws` on a
 model that reads no text: neither documents nor vectors, `nulls.RANDOM_TEXT_INPUTS`, as the evaluation decides), `delisting_return_favourable` (a long return above 0 or a short return below 0),
 `static_never_leaves` and `members_never_leave` (with the catalog, over a period longer than
 `UNIVERSE_TURNOVER_MIN_YEARS` years: no static entity's last print is stale against the latest one, by the
@@ -614,7 +614,7 @@ portfolio:
 
 `explain` says it in plain words, made from the formulas: "Buy when the price is below its 20-day average minus 2
 times its 20-day standard deviation. Sell short when the price is above its 20-day average plus 2 times its 20-day
-standard deviation. Keep the position until the opposite signal, 126 sessions at most."
+standard deviation. Keep the position until the opposite signal, 126 sessions at most after the last signal."
 
 **The bricks**
 
@@ -642,8 +642,10 @@ standard deviation. Keep the position until the opposite signal, 126 sessions at
 **Positions** (`long_when`, `short_when`, at least one). The score is 1, -1 or 0. Each day the first line that
 applies speaks: both sides true, flat; `long_when`, long; `short_when`, short; `exit_when`, flat; otherwise nothing.
 
-- `hold: none` (the default) reads the decision's day alone: in position while the condition is true. A decision
-  whose condition cannot be computed gives **no position**, so one missing price closes what was held.
+So `exit_when` acts only on a day when neither side is true: a buy on the same day wins over it.
+
+- `hold: none` (the default) reads the decision's day alone: in position while the condition is true. A day when
+  neither side is true and one cannot be computed gives **no position**, so one missing price closes what was held.
 - `hold: until_opposite` **keeps the position held** through days that say nothing or cannot be computed, until the
   other side, `exit_when`, or `hold_max` sessions (126) after the last signal. A model has no memory between
   decisions, so the days are replayed at each decision, one by one whatever the schedule, starting flat
@@ -656,7 +658,13 @@ that could not be computed, `rule_both_sides` those with both sides true. Both r
 between two decisions are not counted. A model of one's own that lists names under `both_sides` and `unknown` in its
 prediction's `meta` gets the same two disclosures.
 
-**Ranking** (`score`, alone): a number per name, for `rank`, `quantile` or `top_k`, as `change(close, 126)`.
+A position rule needs a portfolio that holds what it says: `slots`, `score`, or a `threshold` between the signals
+(`long_above` from 0 to below 1, `short_below` from above -1 to 0). `rank`, `quantile` and `top_k` would hold names
+the formulas say to sell, and are refused (`[rule_not_held]`); so is a signal that only sells in a portfolio without
+short positions (`[never_trades]`).
+
+**Ranking** (`score`, alone): a number per name, for `rank`, `quantile` or `top_k`, as `change(close, 126)`. In
+`slots`, `validate` warns (`score_in_slots`).
 
 **One idea, one text.** The sheet is hashed with the formulas in one form: names of `define` written out, single
 spaces, the fewest brackets, the shortest numbers. Another spelling is the same variant in the search ledger;
@@ -667,7 +675,7 @@ another window is not. Algebra is left alone: `a < b` and `b > a` count as two t
 with a long and a short leg gives each leg half the capital. `long_only` drops the negative scores: a short signal
 then only ends the long position. `weighting`, `net`, `max_weight` and the volatility fields are refused.
 
-**`brief`** (optional) records what the person asked for: `reason`, `asked_for` (the figures shown first) and
+**`brief`** (optional) records what the person asked for: `reason` (at most 1,000 characters), `asked_for` (the figures shown first) and
 `decided` (who chose each field, by its path). It is in the run directory's `sheet.yaml` and in no hash.
 
 ## Input services
@@ -2643,7 +2651,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 - `examples/rules`: six sheets of the [`rule` model](#signals-written-as-formulas), from July 2023 to March 2024:
   `trend` (two moving averages), `reversal` (Bollinger bands), `dips` (in an up-trend, with an exit rule), `highs`
   (one-year highs), `rsi` (turning points), each on one fund in one slot, daily, and `strongest` (the three best of
-  ten, weekly). Nothing is planted. `tests/unit/test_backtest_rule_runs.py` works every position out again from the
+  ten, weekly). The one fund swings regularly and the ten share one drift: a gain there says nothing of a rule. `tests/unit/test_backtest_rule_runs.py` works every position out again from the
   raw prices. A run takes about 8 s with the look-ahead test.
 - `examples/text_novelty`: the phase 1 panel example's ten entities, monthly filings and `tr` indexes
   (`examples/panel_synthetic/generate.py`, run as is: its `DRIFT` is the planted effect, a filing's novelty
@@ -2729,7 +2737,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | useful gain below the threshold | refused only when moved from its default (a sheet at 0.01 loads whatever its threshold, as a run directory's `sheet.yaml`, which writes every default, must) | `sheet._evaluation_checks` | [OURS] |
 | cash rate age | a rate dated more than 220 calendar days before a close is not used there | `RateSpec.max_age_days`, `sheet.RATE_MAX_AGE_DAYS` | [OURS]: two quarters plus about five weeks |
 | slots | weight = score times `gross` over the names of the universe at the decision; the rest in cash; a score beyond 1 in size refused (`[slots_score]`); `weighting`, `net`, `max_weight` and the volatility fields refused, since nothing reads them | `PortfolioSpec.slots` | [OURS] |
-| brief | what the person asked for, in no hash; `decided` names fields of the sheet, another path refused (`unknown_path`) | `BriefSpec` | [OURS] |
+| brief | what the person asked for, in no hash; `reason` at most 1,000 characters (`sheet.REASON_MAX`); `decided` names fields of the sheet, another path refused (`unknown_path`) | `BriefSpec` | [OURS] |
 | volatility minimum | an `inverse_vol` weight needs 20 returns, or half of `vol_lookback` when that is less (at least 2) | `PortfolioSpec.vol_min_returns`, `sheet.VOL_MIN_RETURNS` | [OURS]: a standard error of the volatility of about 16 % at 20 returns |
 | earlier sheet hashes | revision 1 (7beb545), revision 2 (8063f1a, before `useful_gain`) and revision 3 (0b08185, before `max_age_days` and `vol_min_returns`) are recognised by a run directory's check | `sheet.EARLIER_SHEET_REVISIONS`, `sheet.earlier_sheet_hash` | [OURS] |
 | delisting return | long -30 %, short 0 %; reversed when prices resume | `DelistingReturn` | Shumway 1997 + [OURS] |

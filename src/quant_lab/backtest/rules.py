@@ -702,8 +702,9 @@ class _Words:
             a = self.operand(node.a, here)
             return f"{a} {_SAID[node.op]} {self.operand(node.b, here + 1)}"
         if isinstance(node, Compare):
-            a = self.side(node.a, node.b)
-            return f"{a} {_COMPARED[node.op]} {self.side(node.b, node.a)}"
+            share = _is_share(node.a) or _is_share(node.b)
+            a = self.side(node.a, share)
+            return f"{a} {_COMPARED[node.op]} {self.side(node.b, share)}"
         if isinstance(node, Boolean):
             said = []
             for x in node.items:
@@ -717,23 +718,30 @@ class _Words:
         alone = _signed(node) is not None or (_binds(node) >= level and not isinstance(node, Negative))
         return self.say(node) if alone else f"({self.apart(node)})"
 
-    def side(self, node: Node, other: Node) -> str:
-        """One side of a comparison; a fixed number beside a change or a volatility is a percentage."""
+    def side(self, node: Node, share: bool) -> str:
+        """One of the values set side by side; with ``share`` (a change or a volatility is among them), a fixed
+        number is a percentage, inside ``min`` and ``max`` too."""
         value = _signed(node)
-        if value and isinstance(other, Call) and other.name in ("change", "volatility"):
+        if value and share:
             return f"{_rounded(float(Decimal(repr(value)) * 100))} %"
+        if isinstance(node, Call) and node.name in ("min", "max"):
+            return self.extreme(node, share)
         return self.say(node)
+
+    def extreme(self, node: Call, share: bool) -> str:
+        most = "smallest" if node.name == "min" else "largest"
+        named = self.named
+        said = ", ".join([self.side(x, share) for x in node.args])
+        self.named = named
+        return f"the {most} of ({said})"
 
     def call(self, node: Call) -> str:
         if node.name in _CROSSES:
-            a = self.say(node.args[0])
-            return f"{a} {node.name.replace('_', ' ')} {self.say(node.args[1])}"
+            share = _is_share(node.args[0]) or _is_share(node.args[1])
+            a = self.side(node.args[0], share)
+            return f"{a} {node.name.replace('_', ' ')} {self.side(node.args[1], share)}"
         if node.name in ("min", "max"):
-            most = "smallest" if node.name == "min" else "largest"
-            named = self.named
-            said = ", ".join([self.say(x) for x in node.args])
-            self.named = named
-            return f"the {most} of ({said})"
+            return self.extreme(node, _is_share(node))
         if node.name == "abs":
             return f"the size of {self.group(node.args[0])}"
         if node.name == "previous":
@@ -750,6 +758,15 @@ class _Words:
         if not node.args or isinstance(node.args[0], Close):
             return self.of_price(what)
         return f"the {what} of {self.group(node.args[0])}"
+
+
+def _is_share(node: Node) -> bool:
+    """Whether the value reads as a percentage: a change, a volatility, or what keeps the kind of one."""
+    if isinstance(node, Negative):
+        return _is_share(node.x)
+    if not isinstance(node, Call) or node.name in _CROSSES:
+        return False
+    return node.name in ("change", "volatility") or any(_is_share(x) for x in node.args)
 
 
 def _rounded(value: float) -> str:

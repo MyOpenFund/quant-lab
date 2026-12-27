@@ -1521,8 +1521,8 @@ def _run_null(
     fewer than ``RELABEL_MIN_SCORED`` scored names, is the identity: ``status="refused"``, disclosure
     ``null_identity``, as the random text's. A relabelling of a book that times the market discloses
     ``timing_not_tested``: ``exposure_sd`` (the standard deviation of the targets' net weights, ``evaluate`` passes
-    ``exposure_of(...)["sd_decision"]``) above ``NET_EXPOSURE_VARIES_SD``, or, without it, a ``threshold`` or
-    ``score`` rule. Refused: ``[random_text_no_source]`` (a text model
+    ``exposure_of(...)["sd_decision"]``) above ``NET_EXPOSURE_VARIES_SD``, or, without it, a rule of
+    ``_TIMING_RULES`` (``threshold``, ``score``, ``slots``). Refused: ``[random_text_no_source]`` (a text model
     naming no ``text_source`` or ``vector_source``), ``[not_yet_supported]`` (another
     kind), ``[bad_option]`` (a run of another sheet, a cut run, ``workers`` below 1, ``draws`` below 1 for the
     relabelling and the random text, ``draws`` given for the time shift, a shared cache with ``workers > 1`` or

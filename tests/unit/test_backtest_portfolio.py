@@ -214,7 +214,7 @@ def test_slots_long_only_drops_the_negative_scores():
 def test_slots_refuse_a_score_beyond_one(score):
     with pytest.raises(QuantLabError, match="slots_score") as e:
         slots({"A": 0.5, "B": score})
-    assert "'B'" in str(e.value)
+    assert "'B'" in str(e.value) and DAYS[-1].isoformat() in str(e.value)
 
 
 def test_slots_exposure_and_legs():

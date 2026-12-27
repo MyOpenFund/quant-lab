@@ -18,7 +18,7 @@ from explain_sheets import example_sheet
 from quant_lab.backtest import check_journal, load_sheet, run_backtest
 from quant_lab.backtest.engine import RunOptions
 from quant_lab.backtest.explain import explain_sheet, rule_sentences
-from quant_lab.backtest.sheet import build_sheet_catalog
+from quant_lab.backtest.sheet import ScheduleSpec, build_sheet_catalog
 
 FAMILIES = ("trend", "reversal", "dips", "highs", "rsi", "strongest")
 
@@ -154,7 +154,7 @@ def test_the_three_strongest_are_held(run_of, folder):
 BOLLINGER = (
     "Buy when the price is below its 20-day average minus 2 times its 20-day standard deviation. Sell short when the "
     "price is above its 20-day average plus 2 times its 20-day standard deviation. Keep the position until the "
-    "opposite signal, 126 sessions at most."
+    "opposite signal, 126 sessions at most after the last signal."
 )
 
 
@@ -175,16 +175,38 @@ def test_the_bollinger_sheet_in_plain_words(folder):
 def test_how_long_a_position_lasts(folder):
     leave = {"exit_when": "close > average(close, 5)"}
     assert words("reversal", folder, **leave).endswith(
-        "Leave the position when the price is above its 5-day average. Keep the position until then, or until the "
-        "opposite signal, 126 sessions at most."
+        "On a day when neither the buy nor the sell condition is true, leave the position when the price is above its "
+        "5-day average. Keep the position until then, or until the opposite signal, 126 sessions at most after the "
+        "last signal."
     )
-    assert words("dips", folder).endswith("Keep the position until then, 20 sessions at most.")
-    assert words("highs", folder).endswith("Keep the position 20 sessions at most.")
+    assert words("dips", folder).endswith(
+        "On a day when the buy condition is not true, leave the position when the 2-day RSI of the price is above 70. "
+        "Keep the position until then, 20 sessions at most after the last signal."
+    )
+    assert words("highs", folder).endswith("Keep the position 20 sessions at most after the last signal.")
+    assert words("highs", folder, hold_max=1).endswith(
+        "Keep the position 1 session at most after the last signal."
+    )
     assert words("trend", folder).endswith(
-        "Hold a position only while its condition is true at the decision; a condition that cannot be computed gives "
-        "no position."
+        "Hold a position only while its condition is true at the decision. A day when neither side is true and one "
+        "cannot be computed gives no position."
     )
     assert words("strongest", folder).startswith("Each name's score is the 63-day change of the price.")
+
+
+@pytest.mark.parametrize("schedule", [{"weekly": "tue"}, {"monthly": "last"}])
+def test_days_between_decisions_are_said_to_be_read(folder, schedule):
+    between = (
+        "The days between two decisions are read too: a signal on one of them counts at the next decision."
+    )
+
+    def said(name):
+        sheet = load_sheet(folder / f"{name}.yaml")
+        return rule_sentences(sheet.model_copy(update={"schedule": ScheduleSpec(**schedule)}))
+
+    assert said("reversal")[-1] == between
+    assert between not in said("trend") and between not in said("strongest")
+    assert between not in words("reversal", folder)  # daily: no day between
 
 
 def test_a_short_signal_goes_to_cash_when_long_only(folder):

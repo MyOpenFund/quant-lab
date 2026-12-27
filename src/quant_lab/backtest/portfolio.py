@@ -216,15 +216,15 @@ class RuleConstructor:
                 out[k] = 1.0 / sd
         return out
 
-    def _slots(self, scores: dict[str, float], n_names: int) -> Target:
+    def _slots(self, scores: dict[str, float], ctx) -> Target:
         beyond = sorted(e for e, v in scores.items() if abs(v) > 1.0)
         if beyond:
             raise QuantLabError(
                 "slots_score",
                 f"portfolio.slots holds a name at its score times its slot, so scores lie between -1 and 1; got "
-                f"{scores[beyond[0]]:g} for {beyond[0]!r} ({len(beyond)} name(s)): use rank, top_k or score for them",
+                f"{scores[beyond[0]]:g} for {beyond[0]!r} at the decision of {ctx.at.date().isoformat()} ({len(beyond)} name(s)): use rank, top_k or score for them",
             )
-        size = self.spec.gross / n_names
+        size = self.spec.gross / len(ctx.universe)
         weights = {e: v * size for e, v in scores.items() if v > 0 or (v < 0 and self.short)}
         return Target(weights, 1.0 - sum(weights.values()))
 
@@ -235,7 +235,7 @@ class RuleConstructor:
         if not items:
             return Target.all_cash()
         if self.spec.rule == "slots":
-            return self._slots(dict(items), len(ctx.universe))
+            return self._slots(dict(items), ctx)
         names = [e for e, _ in items]
         scores = np.array([v for _, v in items])
         score_of = dict(items)

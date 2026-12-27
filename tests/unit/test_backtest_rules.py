@@ -498,6 +498,27 @@ def test_lookback_and_unit(text, sessions, kind):
             "max(close, 2 * close) > average(close, 9)",
             "the largest of (the price, 2 times the price) is above the 9-day average of the price",
         ),
+        (
+            "change(close, 5) > max(0.02, volatility(20))",
+            (
+                "the 5-day change of the price is above the largest of (2 %, the 20-day annualised volatility of the "
+                "price)"
+            ),
+        ),
+        (
+            "min(change(close, 5), 0.05) > -0.1",
+            "the smallest of (the 5-day change of the price, 5 %) is above -10 %",
+        ),
+        (
+            "max(0.02, 0.03) < abs(change(close, 1))",
+            "the largest of (2 %, 3 %) is below the size of (the 1-day change of the price)",
+        ),
+        ("crosses_above(change(close, 20), 0.05)", "the 20-day change of the price crosses above 5 %"),
+        (
+            "average(volatility(5), 3) > 0.2",
+            "the 3-day average of (the 5-day annualised volatility of the price) is above 20 %",
+        ),
+        ("max(rsi(2), 0.05) > 0.5", "the largest of (the 2-day RSI of the price, 0.05) is above 0.5"),
         ("rsi(14) < 30.123456789", "the 14-day RSI of the price is below about 30.1235"),
         ("change(close, 1) > 0.0123456789", "the 1-day change of the price is above about 1.23457 %"),
         ("rsi(14) * 1234567 > 0", "the 14-day RSI of the price times 1234567 is above 0"),

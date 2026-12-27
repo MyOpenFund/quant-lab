@@ -57,6 +57,7 @@ __all__ = [
     "STRATEGY_SCHEMA",
     "VARIANT_HASH_EXCLUDED",
     "VARIANT_REVISION",
+    "BriefSpec",
     "EqualWeightSpec",
     "NetLegSpec",
     "SearchSpec",
@@ -1030,15 +1031,28 @@ Metric = Literal[
 ]  # keys of ``metrics.performance_metrics``
 
 
+def _once_each(v: tuple) -> tuple:
+    twice = sorted({x for x in v if v.count(x) > 1})
+    if twice:
+        raise ValueError(f"name each figure once: {', '.join(twice)}")
+    return v
+
+
+REASON_MAX = 1000
+"""The longest ``brief.reason``, in characters [OURS: a few sentences, shown whole in the recap and the report]."""
+
+
 class BriefSpec(_Strict):
     """What the person asked for, for the recap and the report. It describes the test and never changes it: no hash
     reads it."""
 
-    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = Field(
+    reason: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=REASON_MAX)] | None
+    ) = Field(
         default=None,
         description="Why the idea should work, in the person's words; none: no reason was given.",
     )
-    asked_for: tuple[Metric, ...] = Field(
+    asked_for: Annotated[tuple[Metric, ...], AfterValidator(_once_each)] = Field(
         default=("cagr", "volatility"), min_length=1, description="The figures shown first, in this order.",
         examples=[["cagr", "max_drawdown"]],
     )  # fmt: skip
@@ -1350,7 +1364,9 @@ def _brief_checks(s: StrategySheet) -> list[SheetProblem]:
                 dumped = _params_dump(m.name, m.version, m.params)
             except QuantLabError:  # params the model refuses are reported where it is built
                 continue
-            if _has_path(dumped, path[len(params) :]):
+            if dumped is None or _has_path(
+                dumped, path[len(params) :]
+            ):  # None: the model is not installed here
                 continue
         out.append(
             _problem(
@@ -1361,8 +1377,53 @@ def _brief_checks(s: StrategySheet) -> list[SheetProblem]:
     return out
 
 
+def _rule_checks(s: StrategySheet) -> list[SheetProblem]:
+    """The position form of the ``rule`` model (+1, -1, 0) under a portfolio rule that would hold something else than
+    its words say, or nothing ever."""
+    m = s.signal.model
+    if (m.name, m.version) != ("rule", "1"):
+        return []
+    try:
+        p = _params_dump(m.name, m.version, m.params)
+    except QuantLabError:  # refused params are reported where the model is built
+        return []
+    if p["score"] is not None:
+        return []
+    from quant_lab.backtest.portfolio import has_short_leg
+
+    pf, short = s.portfolio, has_short_leg(s.portfolio)
+    buys, sells = p["long_when"] is not None, p["short_when"] is not None
+    why = None
+    if pf.rule in ("rank", "quantile", "top_k"):
+        why = f"{pf.rule} ranks names against one another, so it can hold one the formulas say to sell or to leave"
+    elif pf.rule == "threshold":
+        above, below = pf.threshold.long_above, pf.threshold.short_below
+        if buys and above is None:
+            why = "without long_above, a buy is never held"
+        elif above is not None and (above < 0 or (buys and above >= 1)):
+            why = f"long_above {above:g} buys a name without a signal (0), or never buys one with a buy (1)"
+        elif short and (below > 0 or (sells and below <= -1)):
+            why = f"short_below {below:g} sells a name without a signal (0), or never sells one with a sell (-1)"
+    if why is not None:
+        return [
+            _problem(
+                "portfolio", "rule_not_held", f"long_when and short_when score a name 1, -1 or 0; {why}",
+                "use slots: {} (each name held as its signal says), or give the rule model a score to rank by",
+            )
+        ]  # fmt: skip
+    if not buys and not short:
+        return [
+            _problem(
+                "portfolio", "never_trades", "the signal only sells (no long_when) and the portfolio holds no short "
+                "position, so the sheet can never trade",
+                "add a long_when, or allow short positions (long_only: false, and short_below for threshold)",
+            )
+        ]  # fmt: skip
+    return []
+
+
 def _cross_checks(s: StrategySheet) -> list[SheetProblem]:
-    out = _benchmark_checks(s) + _evaluation_checks(s) + _brief_checks(s)
+    out = _benchmark_checks(s) + _evaluation_checks(s) + _brief_checks(s) + _rule_checks(s)
     if s.id == FAMILY_WHOLE_LEDGER:
         out.append(
             _problem(
