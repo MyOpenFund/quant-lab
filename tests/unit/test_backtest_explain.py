@@ -197,6 +197,7 @@ def mutations() -> tuple:
     return tuple(m for name in SHEET_DICTS for m in field_mutations(name))
 
 
+@pytest.mark.slow
 def test_mutations_reach_every_block():
     paths = {p for p, _, _ in mutations()}
     assert len(mutations()) > 300
@@ -205,6 +206,7 @@ def test_mutations_reach_every_block():
         assert any(p == block or p.startswith(block + ".") for p in paths), block
 
 
+@pytest.mark.slow
 def test_explain_mentions_every_field_the_engine_reads():
     """The exhaustive form: every valid change of one canonical leaf changes the text."""
     silent_seen, missed = 0, []
@@ -217,6 +219,7 @@ def test_explain_mentions_every_field_the_engine_reads():
     assert not missed, sorted(set(missed))
 
 
+@pytest.mark.slow
 @settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow], deadline=None)
 @given(st.deferred(lambda: st.sampled_from(mutations())))
 def test_explain_mentions_every_field_property(mut):

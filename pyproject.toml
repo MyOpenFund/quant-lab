@@ -39,7 +39,8 @@ addopts = "--disable-socket -p no:cacheprovider"
 testpaths = ["tests"]
 pythonpath = ["tests"]
 markers = [
-  "slow: calibration and end-to-end example tests (seconds to a minute, fixed seeds); run by default and in CI",
+  "slow: calibration and end-to-end example tests, and any test over 2 s on CI; run by default, skipped on draft pull requests",
+  "docs: reads README, CHANGELOG or docs/; the only tests a docs-only pull request runs",
   "perf: opt-in timing tests (QUANT_LAB_PERF=1); never in CI",
   "calibration: opt-in full-size calibrations (QUANT_LAB_CALIBRATION=1); a reduced copy runs under slow",
 ]

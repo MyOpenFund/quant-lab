@@ -474,6 +474,7 @@ def _writer(path: str, k: int, n: int) -> None:
         record(led, s, np.arange(5, dtype=float) + i)
 
 
+@pytest.mark.slow
 def test_concurrent_writers_keep_the_chain(tmp_path):
     """Two processes, 20 runs each (start and complete), interleaved under the lock."""
     ctx = mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")

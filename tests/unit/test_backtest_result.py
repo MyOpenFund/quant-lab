@@ -132,6 +132,7 @@ def test_result_metrics_match_the_metrics_of_its_equity(base):
     assert ex is not None and ex.n == len(res.equity) and ex.lrv == "ewc"
 
 
+@pytest.mark.docs
 def test_card_split_on_encoder_cutoff(
     tmp_path_factory,
 ):  # measure_score with an encoder cutoff inside the period
@@ -152,6 +153,7 @@ def test_card_split_on_encoder_cutoff(
     assert r.encoders and r.encoders[0]["effective_cutoff"] == "2023-05-01"
 
 
+@pytest.mark.docs
 def test_card_split_on_an_encoder_training_cutoff(tmp_path_factory):
     data = panel_data(tmp_path_factory.mktemp("panel_tc"))
     cat = panel_catalog(data)
@@ -308,6 +310,7 @@ def test_load_refuses_another_file(tmp_path):
         load_strategy_result(tmp_path / "x.json")
 
 
+@pytest.mark.slow
 def test_first_release_gap_is_zero_on_first_releases_and_on_a_correction_but_shows_a_late_print():
     w = flat_world()
     clean = run_backtest(constant_sheet(w), w.catalog()).result.curves
@@ -935,6 +938,7 @@ def _sidak(r) -> str:
     return r.plain.split(". ", 1)[1]
 
 
+@pytest.mark.slow
 def test_new_results_carry_their_ledger_run(ledger_game):
     r = ledger_game.first
     assert r.result.ledger == {"run_id": r.ledger["run_id"], "prefix_hash": r.ledger["prefix_hash"]}
@@ -942,6 +946,7 @@ def test_new_results_carry_their_ledger_run(ledger_game):
                         options=RunOptions(ledger=False)).result.ledger is None  # fmt: skip
 
 
+@pytest.mark.slow
 def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants recorded after it
     r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)
     s, first = r.since, ledger_game.first.evaluation
@@ -959,6 +964,7 @@ def test_first_of_twenty_runs_is_out_of_date(ledger_game):  # 19 variants record
     assert r.plain.endswith(ledger_game.first.result.plain.confidence)
 
 
+@pytest.mark.slow
 def test_ledger_wide_counts(ledger_game):
     ledger_game.run_other_family(5)
     s = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger).since
@@ -973,6 +979,7 @@ def test_last_run_is_current(ledger_game):
     assert ", unchanged since the run (at the run: recorded " in r.plain
 
 
+@pytest.mark.slow
 def test_show_carries_the_runs_search_disclosures(ledger_game):
     r = read_result(ledger_game.dirs[-1], ledger=ledger_game.ledger)
     notes = {n.code: n for n in r.notices}
@@ -1008,6 +1015,7 @@ def test_show_on_a_missing_directory_or_file_names_it(tmp_path):
         read_result(tmp_path / "empty")
 
 
+@pytest.mark.slow
 def test_a_rerun_adds_a_run_not_a_variant(ledger_game):
     ledger_game.run(0)
     s = read_result(ledger_game.dirs[-2], ledger=ledger_game.ledger).since
@@ -1135,6 +1143,7 @@ def _as_old(run_dir: Path) -> None:
     f.write_text(json.dumps(body), encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_content_match_of_two_identical_runs_takes_the_right_one(ledger_game):
     rerun = ledger_game.run(0)  # the first variant again: one sheet hash, one fingerprint, one series
     for d in (ledger_game.dirs[0], ledger_game.dirs[-1]):
@@ -1146,6 +1155,7 @@ def test_content_match_of_two_identical_runs_takes_the_right_one(ledger_game):
     assert again.since.corrected_p_then == rerun.evaluation.decision["analytic_p_corrected"]
 
 
+@pytest.mark.slow
 def test_a_run_completed_after_is_not_current(ledger_game):
     """A run started before the read run completed and completed after it: the ledger moved."""
     book = SearchLedger(ledger_game.ledger)
@@ -1178,6 +1188,7 @@ def test_a_whole_ledger_twin_reads_the_whole_ledger(ledger_game):
     assert "the whole ledger" in note.message and "None" not in note.message
 
 
+@pytest.mark.slow
 def test_an_unreadable_middle_line_is_ledger_changed(ledger_game):
     f = ledger_game.ledger / "entries.jsonl"
     lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -1354,6 +1365,7 @@ def flipped(tmp_path_factory):
     return res, root
 
 
+@pytest.mark.slow
 def test_show_today_flips_status(flipped):
     res, root = flipped
     assert res.conclusion["status"] == "significant"
@@ -1372,6 +1384,7 @@ def test_show_today_flips_status(flipped):
     assert off.plain.startswith("At the run: significant after 1 try; today: not known (no ledger read). ")
 
 
+@pytest.mark.slow
 def test_show_new_result_returns_stored_block(ledger_game):
     from quant_lab.backtest import conclusion_of
 
@@ -1381,6 +1394,7 @@ def test_show_new_result_returns_stored_block(ledger_game):
     assert body["conclusion"] == r.conclusion and body["conclusion_now"]["computed_later"] is True
 
 
+@pytest.mark.slow
 def test_show_restates_on_the_whole_ledger_for_a_renamed_variant(ledger_game):
     record_noise(SearchLedger(ledger_game.ledger), game_sheet(ledger_game.w, 0, family="renamed"), noise(0))
     r = read_result(ledger_game.dirs[0], ledger=ledger_game.ledger)

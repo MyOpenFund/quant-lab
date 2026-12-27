@@ -41,6 +41,7 @@ CASES = [
 ]
 
 
+@pytest.mark.docs
 @pytest.mark.slow
 @pytest.mark.parametrize("example, delay, every", CASES, ids=[f"{c[0]}-every{c[2]}" for c in CASES])
 def test_late_documents_are_dropped_disclosed_and_flag_the_dry_run(tmp_path, example, delay, every):

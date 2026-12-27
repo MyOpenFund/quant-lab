@@ -174,6 +174,7 @@ def run_copy(ran, tmp_path) -> Path:
 # --- run ----------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_backtest_run_writes_the_run_dir(ran, folder):
     code, stdout, stderr, out = ran
     assert code == EXIT_OK, stderr
@@ -192,6 +193,7 @@ def test_backtest_run_writes_the_run_dir(ran, folder):
     assert "delisting_return_used" in body["disclosures"]
 
 
+@pytest.mark.slow
 def test_backtest_run_no_lookahead(folder, tmp_path):
     code, stdout, stderr = cli(
         ["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r", "--no-lookahead"]
@@ -203,6 +205,7 @@ def test_backtest_run_no_lookahead(folder, tmp_path):
     assert result["lookahead_test"]["status"] == "not_run"
 
 
+@pytest.mark.slow
 def test_backtest_run_default_out_is_next_to_the_sheet(folder, tmp_path):
     dest = tmp_path / "ex"
     shutil.copytree(folder, dest, ignore=shutil.ignore_patterns("runs"))
@@ -213,6 +216,8 @@ def test_backtest_run_default_out_is_next_to_the_sheet(folder, tmp_path):
     assert (dest / "runs" / "backtest" / SHEET_ID / "result.json").is_file()
 
 
+@pytest.mark.docs
+@pytest.mark.slow
 def test_lookahead_failure_exits_1_after_writing(folder, tmp_path):
     peek = edit_sheet(
         folder, "peek.yaml", signal={"model": {"name": "cli_peek", "version": "1", "params": {}}}
@@ -234,6 +239,7 @@ def test_lookahead_failure_exits_1_after_writing(folder, tmp_path):
     assert stored["case"] == "lookahead_failed" and stored["gain"]["gains"] is None
 
 
+@pytest.mark.slow
 def test_a_written_journal_that_fails_its_check_exits_1_after_writing(folder, tmp_path, monkeypatch):
     from quant_lab.backtest import journal
 
@@ -306,6 +312,7 @@ def test_sheet_error_without_out_writes_nothing(folder, tmp_path):
     assert not (dest / "runs").exists()
 
 
+@pytest.mark.slow
 def test_an_unexpected_error_is_run_failed_and_a_failed_run_leaves_no_old_files(run_copy, folder):
     raises = edit_sheet(
         folder, "raises.yaml", signal={"model": {"name": "cli_raises", "version": "1", "params": {}}}
@@ -506,6 +513,7 @@ def test_journal_check_sheet_needs_with_data(ran, folder):
 # --- run --ledger --------------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_cli_ledger_off_exits_3(folder, tmp_path):
     code, stdout, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r",
                                 "--no-lookahead", "--ledger", "off"])  # fmt: skip
@@ -514,6 +522,7 @@ def test_cli_ledger_off_exits_3(folder, tmp_path):
     assert json.loads(stdout)["degraded_reasons"] == ["not_recorded"]
 
 
+@pytest.mark.slow
 def test_degraded_ok_turns_not_recorded_into_a_warning(folder, tmp_path):
     code, _, stderr = cli(["backtest", "run", folder / "strategy.yaml", "--out", tmp_path / "r", "--no-lookahead",
                            "--ledger", "off", "--degraded-ok"])  # fmt: skip
@@ -521,6 +530,7 @@ def test_degraded_ok_turns_not_recorded_into_a_warning(folder, tmp_path):
     assert "quant-lab: warning [not_recorded] " in stderr
 
 
+@pytest.mark.slow
 def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
@@ -551,6 +561,7 @@ def test_run_ledger_off_records_nothing(folder, tmp_path, monkeypatch):
     assert SearchLedger(shared).entries() == []
 
 
+@pytest.mark.slow
 def test_run_records_in_the_given_ledger(folder, tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
@@ -577,6 +588,7 @@ def test_run_records_in_the_given_ledger(folder, tmp_path, monkeypatch):
     assert SearchLedger(shared).entries() == []
 
 
+@pytest.mark.slow
 def test_run_default_ledger_is_the_shared_one(folder, tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     monkeypatch.setenv("QUANT_LAB_LEDGER", str(shared))
@@ -679,6 +691,7 @@ def test_validate_the_text_example(text_example):
     }
 
 
+@pytest.mark.slow
 def test_validate_cli_ledger_off(price_example, tmp_path, monkeypatch):
     sheet = price_example / "strategy.yaml"
     code, stdout, stderr = cli(["backtest", "validate", sheet, "--ledger", "off", "--json"])
@@ -720,6 +733,7 @@ def test_validate_an_unparseable_sheet_lists_its_problems(price_example):
     assert not body["ok"] and body["errors"] and not body["checked_catalog"]
 
 
+@pytest.mark.slow
 def test_validate_confirmatory_adds_the_confirmatory_errors(price_example):
     code, stdout, stderr = cli(["backtest", "validate", price_example / "strategy.yaml", "--confirmatory"])
     assert code == EXIT_OK, stderr  # the example has a hypothesis, a cash rate, costs and null draws
@@ -757,6 +771,7 @@ def test_explain_text_prints_the_golden_text(price_example):
     assert stdout == (GOLDEN / "explain_price.txt").read_text(encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_explain_with_data_states_the_mean_cash_rate(price_example):
     sheet = price_example / "strategy.yaml"
     code, stdout, stderr = cli(["backtest", "explain", sheet, "--text", "--with-data"])
@@ -805,6 +820,7 @@ def _spy_run_backtest(monkeypatch) -> list:
     return seen
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("cpus", "expected"), [(2, 2), (16, 4), (None, 1)])
 def test_run_workers_default_is_min_of_4_and_the_cpu_count(folder, tmp_path, monkeypatch, cpus, expected):
     seen = _spy_run_backtest(monkeypatch)
@@ -816,6 +832,7 @@ def test_run_workers_default_is_min_of_4_and_the_cpu_count(folder, tmp_path, mon
     assert json.loads(stdout)["workers"] == expected
 
 
+@pytest.mark.slow
 def test_run_workers_is_passed_to_the_run_options(folder, tmp_path, monkeypatch):
     seen = _spy_run_backtest(monkeypatch)
     sheet = folder / "strategy.yaml"
@@ -894,6 +911,7 @@ def small_dryrun(monkeypatch):
     monkeypatch.setattr(dryrun, "DRYRUN_NULL_DRAWS", 20)
 
 
+@pytest.mark.slow
 def test_dryrun_writes_and_exits_0(folder, tmp_path, small_dryrun):
     out = tmp_path / "dry"
     code, stdout, stderr = cli(["backtest", "dryrun", folder / "strategy.yaml", "--out", out, "--workers", "1",
@@ -915,6 +933,7 @@ def _shown_rel(out: Path, base: Path) -> str:
         return out.name
 
 
+@pytest.mark.slow
 def test_dryrun_default_out_is_next_to_the_sheet(folder, tmp_path, small_dryrun):
     dest = tmp_path / "copy"
     shutil.copytree(folder, dest)
@@ -925,6 +944,7 @@ def test_dryrun_default_out_is_next_to_the_sheet(folder, tmp_path, small_dryrun)
     assert json.loads(stdout)["dir"] == f"runs/dryrun/{sheet_id}"
 
 
+@pytest.mark.slow
 def test_dryrun_suspect_exits_1_after_writing(folder, tmp_path, small_dryrun):
     """A model that peeks 30 days ahead: the dry run's look-ahead leg fails, the verdict is suspect."""
     peek = edit_sheet(
@@ -938,6 +958,7 @@ def test_dryrun_suspect_exits_1_after_writing(folder, tmp_path, small_dryrun):
     assert assert_clean_json(stdout, folder, tmp_path)["verdict"] == "suspect"
 
 
+@pytest.mark.slow
 def test_dryrun_on_data_that_cannot_answer_exits_3(folder, tmp_path, small_dryrun):
     short = edit_sheet(
         folder, "short_dry.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"}
@@ -1020,6 +1041,7 @@ def test_degraded_reasons_of_an_older_decision():
     assert _degraded_reasons(None) == []
 
 
+@pytest.mark.slow
 def test_dryrun_bankrupt_exits_3(tmp_path):
     from backtest_world import levered_crash_world
 
@@ -1119,6 +1141,7 @@ def test_degraded_ok_exits_0_and_warns(tmp_path):
     assert plain["confidence"].count("bankrupt") == 1
 
 
+@pytest.mark.slow
 def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
     peek = edit_sheet(
         folder,
@@ -1132,6 +1155,7 @@ def test_degraded_ok_does_not_hide_a_failed_lookahead(folder, tmp_path):
     assert code == EXIT_ERROR and "[lookahead_failed]" in stderr
 
 
+@pytest.mark.slow
 def test_dryrun_degraded_ok(folder, tmp_path, small_dryrun):
     short = edit_sheet(
         folder, "short_ok.yaml", hypothesis={"quantity": "signal_link", "direction": "greater"}
@@ -1254,6 +1278,7 @@ def test_cli_show(tmp_path):
     assert code == EXIT_OK and json.loads(stdout)["since"]["status"] == "not_checked"
 
 
+@pytest.mark.slow
 def test_cli_show_reads_the_default_ledger(tmp_path, monkeypatch):
     from ledger_game import LedgerGame
 
@@ -1328,6 +1353,7 @@ def test_cli_show_json(tmp_path):
     assert code == EXIT_OK and json.loads(stdout)["conclusion_now"] is None
 
 
+@pytest.mark.slow
 def test_cli_run_summary_conclusion(ran):
     from quant_lab.backtest import CONCLUSION_STATUSES
 

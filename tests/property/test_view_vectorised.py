@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -83,6 +84,7 @@ def _filters(draw):
     return {"entities": ents, "start": start, "end": end}
 
 
+@pytest.mark.slow
 @settings(max_examples=200, deadline=None)
 @given(tables(), st.lists(instants(), min_size=1, max_size=6), st.data())
 def test_panel_equals_naive_pivot(rows, ts, data):
@@ -95,6 +97,7 @@ def test_panel_equals_naive_pivot(rows, ts, data):
         assert results_equal(got, want), (t, f)
 
 
+@pytest.mark.slow
 @settings(max_examples=100, deadline=None)
 @given(tables(), instants(), st.integers(0, 2**31))
 def test_panel_and_series_since_are_truncation_invariant(rows, t, seed):
@@ -107,6 +110,7 @@ def test_panel_and_series_since_are_truncation_invariant(rows, t, seed):
     )
 
 
+@pytest.mark.slow
 @settings(max_examples=200, deadline=None)
 @given(tables(), st.data())
 def test_series_since_equals_raw_filter_and_sort(rows, data):

@@ -124,6 +124,7 @@ def test_session_fixture_read_is_ignored(project, monkeypatch):
     _run(project).assert_outcomes(passed=1)
 
 
+@pytest.mark.slow
 def test_works_under_xdist(project, monkeypatch):
     pytest.importorskip("xdist")
     monkeypatch.setenv("CI_CHECK_DOCS_MARKER", "1")

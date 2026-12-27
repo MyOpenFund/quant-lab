@@ -140,6 +140,7 @@ def test_every_documented_name_is_exported(module, names):
     assert missing == []
 
 
+@pytest.mark.docs
 def test_public_api_doc_lists_every_exported_name():
     doc = (Path(__file__).resolve().parents[2] / "docs" / "PUBLIC_API.md").read_text(encoding="utf-8")
     for module in ("quant_lab", "quant_lab.stats", "quant_lab.graph", "quant_lab.backtest"):
@@ -197,6 +198,7 @@ def phase_label_lines(root: Path, extra: list[Path]) -> list[str]:
     return hits
 
 
+@pytest.mark.docs
 def test_outputs_and_docs_name_no_process_phase():
     repo = SRC.parents[1]
     docs = [p for p in sorted((repo / "docs").glob("*.md")) if p.name != "BACKTEST.md"]

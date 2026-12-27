@@ -423,6 +423,7 @@ def test_extra_cuts_cover_refits_and_universe_changes(tmp_path):
     assert (la["extra_available"], la["extra_tested"]) == (4, 4)
 
 
+@pytest.mark.slow
 def test_extra_cuts_are_capped(tmp_path):
     n, every = 52, 15
     refits = {15, 30, 45}
@@ -458,6 +459,7 @@ def test_status_shows_the_dry_run_phases(tmp_path, monkeypatch):
     assert seen[-1] == ("completed", "done", 1, 1)
 
 
+@pytest.mark.slow
 def test_a_failing_dry_run_writes_failed_and_no_verdict(tmp_path, monkeypatch):
     path = _write(_price_world(), tmp_path / "data")
     out = tmp_path / "dry"
@@ -496,6 +498,7 @@ def test_bad_options_are_refused(clean, tmp_path):
             dry_run_sheet(s, cat, tmp_path / "x", sheet_path=path, **{**FAST, **bad})
 
 
+@pytest.mark.slow
 def test_main_null_of_the_evaluation_is_reused_when_it_is_the_compared_statistic(tmp_path):
     """A text sheet registering the rank IC with its own null draws: the evaluation's legs are the comparison's."""
     folder = _text_folder(tmp_path)
@@ -541,12 +544,14 @@ def text(tmp_path_factory):
     return dry_run_sheet(s, cat, tmp / "dry", sheet_path=path, **{**FAST, "lookahead_cuts": 1})
 
 
+@pytest.mark.slow
 def test_honest_text_model_is_clean(text):
     assert text.verdict == "clean", text.failing
     rt = text.legs["random_text_effect"]
     assert rt["status"] == "pass" and rt["suspect"] is False and rt["rt"]["n"] == 20 and rt["null"]["n"] == 20
 
 
+@pytest.mark.slow
 def test_random_text_effect_uses_ic_not_net_t(text):
     """No hypothesis registers the excess return; the text sheet ranks names, so the location is compared on the
     rank IC t, which no cost enters (relabelling adds turnover random text does not)."""
@@ -555,6 +560,7 @@ def test_random_text_effect_uses_ic_not_net_t(text):
     assert rt["reused"] == {"main": False, "random_text": False}
 
 
+@pytest.mark.slow
 def test_text_model_reading_prices_is_suspect(tmp_path):
     """A model that declares documents but earns its effect from prices keeps it on random text: its random-text
     draws sit at the real rank IC, away from the relabelling null. The sheet turns its own random-text leg off;
@@ -575,6 +581,7 @@ def test_text_model_reading_prices_is_suspect(tmp_path):
     assert rt["suspect"] is True and rt["difference"] > rt["bound"] and rt["sheet_random_text"] == "off"
 
 
+@pytest.mark.slow
 def test_lookahead_workers_do_not_change_the_report(clean):
     path, _, _ = clean
     s, cat = _load(path)
@@ -590,6 +597,7 @@ def test_lookahead_workers_do_not_change_the_report(clean):
         lookahead_test(s, cat, real, workers=0)
 
 
+@pytest.mark.slow
 def test_lookahead_workers_keep_the_failures_in_order(tmp_path):
     path = _write(_price_world(), tmp_path / "data", signal={"model": {"name": "dr_peek", "version": "1"}})
     s, cat = _load(path)
@@ -598,6 +606,7 @@ def test_lookahead_workers_keep_the_failures_in_order(tmp_path):
     assert one.status == "failed" and one.to_dict() == lookahead_test(s, cat, real, k=4, workers=2).to_dict()
 
 
+@pytest.mark.slow
 def test_dry_run_legs_do_not_depend_on_workers(clean, tmp_path):
     path, d, _ = clean
     s, cat = _load(path)
@@ -662,6 +671,7 @@ def test_no_verdict_outlives_an_error_after_it_is_written(tmp_path, monkeypatch)
     assert not (tmp_path / "dry" / "dryrun.json").exists()
 
 
+@pytest.mark.slow
 def test_run_result_points_at_the_dry_run_and_the_sheet_cuts_count(tmp_path):
     """The real run's own look-ahead test is the dry run's: its result says so; a sheet asking for more cuts than
     the dry run's gets them."""

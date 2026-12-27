@@ -862,6 +862,7 @@ CALENDARS = ["XNYS", "XLON", "XPAR", "XETR", "XAMS", "XSWX", "BVMF", "XTKS", "XH
              "XNZE", "24/7"]  # fmt: skip
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("cal", CALENDARS)
 def test_defaults_fill_daily_on_every_calendar(
     cal,

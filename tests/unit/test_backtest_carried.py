@@ -327,6 +327,7 @@ def test_carry_fills_what_7beb545_cancelled_on_the_delayed_world():
 # --- look-ahead -------------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_carry_is_truncation_invariant():
     from quant_lab.backtest.lookahead import lookahead_test
 
@@ -339,6 +340,7 @@ def test_carry_is_truncation_invariant():
     assert rep.status == "passed", rep.box_text()
 
 
+@pytest.mark.slow
 def test_weekly_price_example_carries_nothing(tmp_path):
     from examples_util import materialise
     from quant_lab.backtest import build_sheet_catalog, load_sheet

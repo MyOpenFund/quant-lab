@@ -314,6 +314,7 @@ def test_nulls_off_and_text_baseline_warnings():
     assert _missing(validate_sheet(embedding_sheet(sheet_dict()))) == {"equal_weight", "encoder_free"}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("example", "name", "expected"),
     [

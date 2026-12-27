@@ -141,6 +141,7 @@ RUNS = ("small_gain", "eaten_by_costs", "clear_loss", "just_below", "lucky", "ba
 # --- the answers ------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_small_gain_short_data(small_gain):
     c = small_gain.conclusion
     assert (c["status"], c["case"]) == ("cannot_conclude", "noise")
@@ -164,6 +165,7 @@ def test_gain_eaten_by_costs_says_the_costs_did_it(eaten_by_costs):
     assert "Before costs it gains: the costs turn it into a loss." in g["text"]
 
 
+@pytest.mark.slow
 def test_clear_loss(clear_loss):
     c = clear_loss.conclusion
     assert c["gain"]["gains"] == "no" and c["gain"]["thing"] == "loss"
@@ -171,6 +173,7 @@ def test_clear_loss(clear_loss):
     assert c["numbers"]["best_annual"] < 0.01
 
 
+@pytest.mark.slow
 def test_just_below_useful(just_below):
     c = just_below.conclusion
     assert (c["status"], c["case"]) == (
@@ -197,6 +200,7 @@ def _reason(c, code):
     return found[0]
 
 
+@pytest.mark.slow
 def test_cannot_answer_reasons(bankrupt, unrecorded, nulls_not_run, too_few):
     c = bankrupt.conclusion
     assert c["status"] == "cannot_answer" and _reason(c, "bankrupt")
@@ -217,6 +221,7 @@ def test_not_recorded_fix_names_the_option(unrecorded):
     assert "--ledger" in _reason(unrecorded.conclusion, "not_recorded")["fix"]
 
 
+@pytest.mark.slow
 def test_buy_and_hold_null_fails(hold_null_fails):
     c = hold_null_fails.conclusion
     d = hold_null_fails.decision
@@ -226,6 +231,7 @@ def test_buy_and_hold_null_fails(hold_null_fails):
     assert c["numbers"]["years_needed"] is None and "years of data" not in c["text"]
 
 
+@pytest.mark.slow
 def test_buy_and_hold_null_fails_points_at_the_exposure(hold_null_fails):
     assert "exposure" in {x["field"] for x in hold_null_fails.conclusion["next"]}
 
@@ -250,6 +256,7 @@ def test_signal_link_run(signal_link):
     assert c["status"] != "no_useful_gain"
 
 
+@pytest.mark.slow
 def test_useful_gain_changed_disclosed(useful_gain_moved):
     found = [d for d in useful_gain_moved.disclosures if d.code == "useful_gain_changed"]
     assert len(found) == 1 and "0.01" in found[0].message and found[0].count == 1
@@ -264,6 +271,7 @@ def test_useful_gain_is_at_least_the_threshold(tmp_path):
     assert c["numbers"]["useful_gain"] == pytest.approx(0.02)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", RUNS)
 def test_block_recomputes_from_stored_body(name, request):
     r = request.getfixturevalue(name)
@@ -332,6 +340,7 @@ def _beta_world(seed: int):
                             idio_annual=0.10, seed=seed, betas=[1.8] * 5 + [0.2] * 5)  # fmt: skip
 
 
+@pytest.mark.slow
 def test_a_long_book_whose_gain_is_its_beta_says_so(tmp_path):
     """Seed 12: the net leg judges against the matched book and the main test passes on beta alone."""
     w = _beta_world(12)
@@ -350,6 +359,7 @@ def test_a_long_book_whose_gain_is_its_beta_says_so(tmp_path):
     ]  # the net leg is not against cash
 
 
+@pytest.mark.slow
 def test_a_dollar_neutral_book_on_beta_discloses_its_beta(tmp_path):
     """Seed 1: long the high-beta names, short the low-beta ones, net 0: the plain leg judges it against cash."""
     w = _beta_world(1)

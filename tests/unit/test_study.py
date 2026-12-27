@@ -1154,6 +1154,7 @@ def half_nan_null(monkeypatch):
     monkeypatch.setattr(runner_module, "random_text_null", wrapped)
 
 
+@pytest.mark.slow
 def test_confirmatory_run_needs_200_usable_null_draws(tmp_path, half_nan_null):
     spec = study_with(
         families={"main": {"tests": ["t_terms"]}}, tests=[{**event_study()["tests"][1], "primary": True}]
@@ -1164,6 +1165,7 @@ def test_confirmatory_run_needs_200_usable_null_draws(tmp_path, half_nan_null):
     assert not (tmp_path / "c" / "result.json").exists()
 
 
+@pytest.mark.slow
 def test_exploratory_box_and_confidence_use_usable_null_draws(tmp_path, half_nan_null):
     spec = study_with(
         families={"main": {"tests": ["t_terms"]}}, tests=[{**event_study()["tests"][1], "primary": True}]

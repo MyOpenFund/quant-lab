@@ -278,6 +278,7 @@ def test_the_replaced_test_reads_the_calendar_only():  # equality counts as clos
     assert replaced_before_session(at_close[:1], rule, cal) == ()
 
 
+@pytest.mark.slow
 def test_orders_cannot_fill_names_the_calendar_and_the_fixes():
     from quant_lab.backtest.execution import ORDERS_REPLACED_REFUSE_SHARE, check_orders_can_fill
 

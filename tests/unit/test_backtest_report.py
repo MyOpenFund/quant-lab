@@ -94,6 +94,7 @@ def test_get_is_defensive():
     assert rb._get("not a mapping", "a") is None
 
 
+@pytest.mark.slow
 def test_loads_a_real_run_directory(costly):
     d, res = costly
     rd = rb._load_run_dir(d)
@@ -862,6 +863,7 @@ def test_report_old_result(tmp_path):
     assert "conclusion" not in missing
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("bad", ["significant", [1, 2], 3])
 def test_report_a_conclusion_that_is_not_a_mapping_is_missing(costly, tmp_path, bad):
     md, missing = _report(_variant(costly[0], tmp_path, lambda r: r.update(conclusion=bad)))

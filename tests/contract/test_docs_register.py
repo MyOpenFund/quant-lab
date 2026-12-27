@@ -12,6 +12,8 @@ import re
 import tokenize
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "quant_lab"
 PACKAGES = ("backtest", "stats")
@@ -107,6 +109,7 @@ def test_the_scan_finds_marked_constants():
     assert {"AH_MIN_N", "LOCK_FILE", "WEIGHTS_TOL"} <= set(wanted)
 
 
+@pytest.mark.docs
 def test_every_ours_constant_is_in_the_register():
     register = register_text()
     missing = sorted(

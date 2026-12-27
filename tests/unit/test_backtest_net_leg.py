@@ -163,6 +163,7 @@ def test_a_bankrupt_matched_book_cuts_the_series_before_it_and_degrades(mode):
     assert "net_leg_reference_bankrupt" not in e.decision["not_enough_data"]
 
 
+@pytest.mark.slow
 def test_scaled_benchmark_values():
     w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30)
     hyp = {
@@ -181,6 +182,7 @@ def test_scaled_benchmark_values():
     assert np.allclose(js.values, (p.y - p.y_cash) - 2.0 * (p.x - p.x_cash), atol=0, rtol=0)
 
 
+@pytest.mark.slow
 def test_alpha_is_the_registered_alpha():
     w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30)
     s = w.sheet(hypothesis={**EXCESS, "benchmark": SPX}, evaluation={"net_leg": {"against": "alpha"}})
@@ -213,6 +215,7 @@ def test_equal_weight_needs_the_matched_run():
 # --- the net leg in the decision -----------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_a_2x_index_book_is_judged_against_its_matched_book():
     """30 names on one factor held at 2x: the plain leg sees the market; the net leg judges the book
     against the equal-weight book at its own 2x, which is the same book: no edge, corrected p 1, not degraded."""
@@ -238,6 +241,7 @@ def test_a_selection_edge_passes_the_net_leg():
     assert e.mde["excess_return"]["level"] == pytest.approx(1 - 0.95 ** (1 / nl.n_trials))
 
 
+@pytest.mark.slow
 def test_sidak_uses_the_full_variant_count():
     """Three recorded variants of a 2x book (three seeds): the net leg's Sidak uses the family's three variants,
     not N_eff."""
@@ -267,6 +271,7 @@ def test_market_neutral_stays_against_cash():
     assert e.decision["analytic_p_corrected"] == sidak(e.registered.p_one_sided, e.search.n_eff)
 
 
+@pytest.mark.slow
 def test_long_biased_cash_leg_uses_full_n():
     """Three recorded variants of a long-biased book whose plain leg stands (net_leg against cash): the registered
     p is corrected by Sidak over the family's three variants, not N_eff."""
@@ -289,6 +294,7 @@ def test_long_biased_cash_leg_uses_full_n():
     assert e.mde["excess_return"]["level"] == pytest.approx(sidak_level(0.05, 3))
 
 
+@pytest.mark.slow
 def test_active_return_on_a_2x_book_uses_the_scaled_benchmark():
     hyp = {"quantity": "active_return", "direction": "greater", "benchmark": SPX}
     e = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30).evaluate(hypothesis=hyp)
@@ -297,6 +303,7 @@ def test_active_return_on_a_2x_book_uses_the_scaled_benchmark():
     assert nl.judged.extra["against"] == "scaled_benchmark"
 
 
+@pytest.mark.slow
 def test_alpha_against_is_the_registered_alpha():
     e = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30).evaluate(
         hypothesis={**EXCESS, "benchmark": SPX}, evaluation={"net_leg": {"against": "alpha"}})  # fmt: skip
@@ -319,6 +326,7 @@ def test_alpha_and_signal_link_have_no_net_leg():
     assert e.net_leg.against == "not_applicable" and e.net_leg.reference_exposure is None
 
 
+@pytest.mark.slow
 def test_the_display_setting_never_moves_the_test():
     w = index_book_world(gross=1.0, years=3, drift_annual=0.08, selection_annual=0.05, n_names=30,
                          idio_annual=0.05)  # fmt: skip
@@ -351,6 +359,7 @@ def test_too_few_judged_observations_degrade_the_decision():
 # --- what the result shows -----------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_the_result_shows_the_net_leg_not_the_plain_dsr():
     w = index_book_world(gross=2.0, years=3, drift_annual=0.08, n_names=30)
     s = w.sheet()
@@ -379,6 +388,7 @@ def test_the_mde_of_a_book_identical_to_its_matched_book_is_none():
 # --- adversarial books ---------------------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "seed", [0, 2, 3]
 )  # fixed seeds (the judged t is N(0, 1) across seeds: sd 0.88 over 30)
@@ -391,6 +401,7 @@ def test_another_composition_at_2x_passes_on_beta_and_fails_the_net_leg(seed):
     assert e.net_leg.against == "equal_weight" and e.net_leg.corrected_p > 0.05
 
 
+@pytest.mark.slow
 def test_an_edge_smaller_than_its_costs_fails_the_net_leg():
     """+1 %/y on the held names, which rotate every week (about the whole long leg traded each week at 4 bp: about
     2 %/y of costs); the 30-name matched book barely trades."""
@@ -545,6 +556,7 @@ def test_no_net_leg_clamp_without_a_matched_book():
         assert "net_leg_exposure_clamped" not in e.decision["degraded_reasons"]
 
 
+@pytest.mark.slow
 def test_the_plain_box_names_the_margin_over_the_matched_book():
     w = index_book_world(
         gross=1.0, years=3, drift_annual=0.08, selection_annual=0.2, n_names=30, idio_annual=0.05
@@ -623,6 +635,7 @@ def test_a_short_only_book_declares_the_net_it_builds():
     assert net_leg_judges(w.sheet(portfolio=pf))
 
 
+@pytest.mark.slow
 def test_a_raised_threshold_keeps_the_full_n_correction_and_is_disclosed():
     """A 1x long-only book with exposure_threshold 1: the plain leg stands, but it is still corrected over the
     family's variants (the default threshold's rule) and the raised threshold is disclosed."""

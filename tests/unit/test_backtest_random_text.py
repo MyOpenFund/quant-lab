@@ -219,12 +219,14 @@ def test_draws_are_reproducible(s_text, cat, real):
     assert len({d.statistic for d in a.draws_detail}) == 2  # draws differ from each other
 
 
+@pytest.mark.slow
 def test_workers_do_not_change_draws(s_text, cat, real):
     one = run_null(s_text, cat, real, kind="random_text", draws=4, workers=1)
     two = run_null(s_text, cat, real, kind="random_text", draws=4, workers=2)
     assert one.draws_detail == two.draws_detail and two.workers == 2 and one.p == two.p
 
 
+@pytest.mark.slow
 def test_workers_spawn(monkeypatch, s_text, cat, real):
     monkeypatch.setattr(nulls, "NULL_START_METHOD", "spawn")
     one = run_null(s_text, cat, real, kind="random_text", draws=2, workers=1)
@@ -403,6 +405,7 @@ def test_a_draw_equal_to_the_real_run_refuses_the_leg(plugin_models, cat):
     assert "null_identity" in {x.code for x in rep.disclosures}
 
 
+@pytest.mark.slow
 def test_a_refused_leg_does_not_depend_on_workers(plugin_models, cat):
     """Which identical draw finishes first under a pool is chance: the refused report names none of them, so
     the result is the same serial and with workers."""

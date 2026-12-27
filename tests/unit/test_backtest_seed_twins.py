@@ -43,6 +43,7 @@ def _compared(r) -> list[float]:
     return [null_score(d, main.tail).statistic_gross for d in main.draws_detail]
 
 
+@pytest.mark.slow
 def test_each_run_stores_its_draws_in_the_ledger(twins):
     root, runs = twins
     for r in runs:
@@ -54,6 +55,7 @@ def test_each_run_stores_its_draws_in_the_ledger(twins):
         assert leg["compared"] == pytest.approx(_compared(r), nan_ok=True)
 
 
+@pytest.mark.slow
 def test_the_twins_draws_are_pooled_into_one_p(twins):
     _, runs = twins
     pooled: list[float] = []
@@ -82,6 +84,7 @@ def test_the_seed_variants_disclosure_says_the_draws_are_pooled(twins):
     assert "pooled" in d.message
 
 
+@pytest.mark.slow
 def test_a_twin_whose_draws_are_not_stored_blocks_significant(tmp_path):
     """A twin recorded before draws were stored (or whose file was removed): the pooled p cannot be formed, a
     shuffle-test reason that blocks only "significant"."""
@@ -99,6 +102,7 @@ def test_a_twin_whose_draws_are_not_stored_blocks_significant(tmp_path):
         assert any(r["code"] == "seed_twin_draws_missing" for r in c["reasons"])
 
 
+@pytest.mark.slow
 def test_another_sheet_is_not_pooled(tmp_path):
     """Another lookback is another series: its own draws only."""
     w = game_world()
@@ -137,12 +141,14 @@ def _first_then(tmp_path, first_over: dict, second_over: dict, second_seed: int 
     return first, _run(w, cat, tmp_path / "ledger", tmp_path / "b", second_seed, **second_over)
 
 
+@pytest.mark.slow
 def test_a_twin_in_another_family_is_pooled(tmp_path):
     """Review of #19: another family name plus another seed is still the same series."""
     _, second = _first_then(tmp_path, {}, {"family": "elsewhere"})
     assert second.evaluation.nulls.main.details["pooled"]["seed_twins"] == 1
 
 
+@pytest.mark.slow
 def test_a_twin_whose_series_file_is_gone_counts_as_missing(tmp_path):
     """Review of #19: removing the earlier seed's series file must not remove the twin."""
     from quant_lab.backtest.search import series_file_of
@@ -155,6 +161,7 @@ def test_a_twin_whose_series_file_is_gone_counts_as_missing(tmp_path):
     assert "seed_twin_draws_missing" in second.evaluation.decision["degraded_reasons"]
 
 
+@pytest.mark.slow
 def test_the_same_seed_under_another_id_is_not_pooled_twice(tmp_path):
     """Review of #19: the same seed draws the same draws: pooling them would only shrink the p."""
     first, second = _first_then(tmp_path, {}, {"id": "other-id"}, second_seed=0)
@@ -162,6 +169,7 @@ def test_the_same_seed_under_another_id_is_not_pooled_twice(tmp_path):
     assert "pooled" not in main.details and main.p == pytest.approx(first.evaluation.nulls.main.p)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("damage", ["short", "strings"])
 def test_a_damaged_draws_file_counts_as_missing(tmp_path, damage):
     def edit(led, first):
@@ -178,6 +186,7 @@ def test_a_damaged_draws_file_counts_as_missing(tmp_path, damage):
     assert second.evaluation.nulls.main.details["pooled"]["missing"] == 1
 
 
+@pytest.mark.slow
 def test_a_rerun_of_the_same_seed_is_not_a_missing_twin(tmp_path):
     """Second review of #19: an earlier run of the run's own seed without stored draws (written before them) is no
     twin: the same seed draws the same draws."""
@@ -191,6 +200,7 @@ def test_a_rerun_of_the_same_seed_is_not_a_missing_twin(tmp_path):
     assert "seed_twin_draws_missing" not in again.evaluation.decision["degraded_reasons"]
 
 
+@pytest.mark.slow
 def test_one_seed_group_is_pooled_from_its_run_with_draws(tmp_path):
     """An old run of seed 0 without draws, then seed 0 again (draws stored), then seed 1: seed 0 is pooled once."""
     w = game_world()
@@ -204,6 +214,7 @@ def test_one_seed_group_is_pooled_from_its_run_with_draws(tmp_path):
     assert (info["seed_twins"], info["missing"], info["draws"]) == (1, 0, 2 * DRAWS)
 
 
+@pytest.mark.slow
 def test_a_dry_run_seed_is_a_twin(tmp_path):
     """Second review of #19: a dry run's real run runs the seeded null too: dry-running seeds is no free draw."""
     w = game_world()
@@ -230,6 +241,7 @@ def test_a_no_t_draw_is_scored_as_null_score_does():
     assert np.isnan(ev._scored([None], [False], "positive")[0])
 
 
+@pytest.mark.slow
 def test_a_twin_drawn_at_another_count_is_pooled(tmp_path):
     """Third check of #19: raising evaluation.nulls.draws (as the pending sentence asks) keeps the earlier seed."""
     w = game_world()

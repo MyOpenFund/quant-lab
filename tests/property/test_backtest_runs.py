@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import date
 
 import numpy as np
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -143,6 +144,7 @@ def _same_run(a, b) -> None:
         assert x.positions == y.positions and x.growths == y.growths and x.trades == y.trades
 
 
+@pytest.mark.slow
 def test_batched_marks_and_fills_equal_one_by_one_on_a_messy_world(monkeypatch):
     from quant_lab.backtest.accounting import Ledger
     from quant_lab.backtest.execution import DefaultExecutor
@@ -214,6 +216,7 @@ print(run_backtest(s, w.catalog()).journal[-1].hash)
 """
 
 
+@pytest.mark.slow
 def test_the_journal_does_not_depend_on_the_hash_seed():
     import os
     import subprocess

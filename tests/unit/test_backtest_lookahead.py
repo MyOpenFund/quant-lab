@@ -220,6 +220,7 @@ def test_clean_model_passes_on_a_full_world(full):
     assert len(rep.tested) == 3 and rep.failures == ()
 
 
+@pytest.mark.slow
 def test_injected_garbage_raises_no_error(full):
     s, cat, real = full
     rep = lookahead_test(s, cat, real, k=len(real.decisions))
@@ -270,6 +271,7 @@ def test_tested_prediction_is_recomputed(full):
     assert {f for v, f in pairs(rep) if v == "future"} == {"prediction"}
 
 
+@pytest.mark.slow
 def test_accounting_leak_is_detected(monkeypatch):
     """A tracker that books each row at its latest version (read from the unfiltered catalog) books the late
     correction early: the reruns cut before it is known book another curve."""
@@ -344,6 +346,7 @@ def test_run_with_the_check_on_carries_the_report(monkeypatch):
     assert d["informative"] == 3
 
 
+@pytest.mark.slow
 def test_option_overrides_the_sheet():
     w = _full_world()
     on = run_backtest(_sheet(w), w.catalog(), options=RunOptions(lookahead=True))
@@ -352,6 +355,7 @@ def test_option_overrides_the_sheet():
     assert off.lookahead.status == "not_run"
 
 
+@pytest.mark.slow
 def test_the_real_result_is_left_untouched(full):
     s, cat, real = full
     before = (real.journal[-1].hash, dict(real.predictions), list(real.booking_curve), dict(real.fits))
@@ -378,6 +382,7 @@ def test_cuts_when_k_is_at_least_n():
         stratified_cuts(5, 0, rng)
 
 
+@pytest.mark.slow
 def test_every_decision_tested_when_k_is_large(full):
     s, cat, real = full
     rep = lookahead_test(s, cat, real, k=10 * len(real.decisions))
@@ -424,6 +429,7 @@ def test_cut_on_a_universe_too_small_decision(full):
     assert rep.status == "passed", rep.failures
 
 
+@pytest.mark.slow
 def test_cut_on_a_refit_decision():
     w = _full_world()
     s = _sheet(w, signal={"model": {"name": "momentum", "version": "1", "params": {"lookback": 10, "skip": 0}},
@@ -472,6 +478,7 @@ def test_a_rerun_that_raises_is_an_error_failure():
     assert all("test_refusal" in f.detail for f in errs)
 
 
+@pytest.mark.slow
 def test_a_refusal_hidden_past_the_cut_does_not_fail(full):
     """The injected rows hold negative closes and non-session dates: a run that could see them would be refused,
     but each rerun's root view is at its cut, so they never reach the input checks or the entity codes."""
@@ -509,6 +516,7 @@ def track_catalog(monkeypatch):
     return tracking
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("peek_days", "lag"), [(4, 0), (1, 0), (3, 2)])
 def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_catalog, peek_days, lag):
     """An executor that holds an order when the next session's close (read ``peek_days`` ahead) is better: the
@@ -553,6 +561,7 @@ def test_an_executor_peeking_ahead_fails_the_booking_cut(monkeypatch, track_cata
     assert ("truncated", "trades") in pairs(rep)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("lag", [0, 2])
 def test_a_clean_run_passes_the_booking_cut_at_any_lag(lag):
     w = _full_world()
@@ -605,6 +614,7 @@ class _ValidDateMom:
         return Prediction(out)
 
 
+@pytest.mark.slow
 def test_injection_lands_near_the_cut():
     """30 names, no late print: a model that filters on valid_date only reads re-versions of the last dates
     before the cut, which the injection now places at every cut."""
@@ -626,6 +636,7 @@ def test_injection_lands_near_the_cut():
     )
 
 
+@pytest.mark.slow
 def test_cuts_are_drawn_among_informative_decisions():
     w = _full_world()
     s = _sheet(w, "la_peek", universe={"members": {"source": "mkt", "series_id": "members"}, "min_size": 3})
@@ -717,6 +728,7 @@ def test_a_leak_seen_only_by_the_decision_equity_fails(monkeypatch):
     assert (j, "truncated", "booking_curve") not in {(f.decision, f.variant, f.field) for f in rep.failures}
 
 
+@pytest.mark.slow
 def test_a_universe_known_early_fails_on_the_universe(monkeypatch):
     from quant_lab.backtest import universe as uni
 
@@ -924,6 +936,7 @@ def test_a_comparison_that_raises_is_a_failure_not_a_lost_result(full):
     )
 
 
+@pytest.mark.slow
 def test_a_failed_test_is_disclosed():
     w = _full_world()
     res = run_backtest(_sheet(w, "la_peek", evaluation={}), w.catalog())
@@ -962,6 +975,7 @@ def test_lookahead_failure_details_name_no_absolute_path(tmp_path):
     assert "/home/" not in text and "<path>" in text
 
 
+@pytest.mark.slow
 def test_lookahead_progress_is_reported_per_rerun(monkeypatch, tmp_path):
     from quant_lab.backtest import jobs
 
