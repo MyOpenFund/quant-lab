@@ -12,9 +12,9 @@ dividends, splits and the instant each became known:
 
 An instrument comes from one place only, never stitched. Each one is saved in ``out/parts/`` as it arrives, so
 a read that stops (a limit, a cut connection) resumes without asking again; the parts are removed once the
-folder is frozen, so freezing again reads again. A part is read again when its answer could differ: a live one
-from another day, one from before another session closed, one settled for want of a key (never kept) or read
-while the store could not be, once it can. A whole read stops at the last session closed when it started, so
+folder is frozen, so freezing again reads again. A part is read again when its answer could differ: one from
+before another session closed, one settled for want of a key (never kept) or read while the store could not be,
+once it can. An earlier freeze in the folder stays whole until the first part is saved. A whole read stops at the last session closed when it started, so
 its instruments end on the same day however long it takes.
 
 Conversion to the engine's conventions. Closes stay raw and keep the instant market-data gives them. A split is
@@ -50,12 +50,13 @@ from quant_lab.connect.freeze import (
     Sessions,
     as_day,
     as_names,
+    check_folder,
     check_period,
     merged_actions,
     parquet_bytes,
     plural,
     rows_table,
-    start_folder,
+    set_earlier_aside,
     utc_now,
     write_atomic,
     write_frozen,
@@ -300,6 +301,19 @@ def _said(part: _Part, note: str) -> _Part:
     return replace(part, row=replace(part.row, note="; ".join(n for n in (part.row.note, note) if n)))
 
 
+def _renamed(part: _Part, name: str) -> _Part:
+    """The same prices under the name asked."""
+    if part.row.entity == name:
+        return part
+    at = part.table.schema.get_field_index("entity")
+    names = pa.array([name] * part.table.num_rows, pa.string())
+    return replace(
+        part,
+        row=replace(part.row, asked=name, entity=name),
+        table=part.table.set_column(at, part.table.schema.field(at), names),
+    )
+
+
 class _Reader:
     """Reads one instrument at a time by the rules of ``mode``."""
 
@@ -307,6 +321,21 @@ class _Reader:
         self.api, self.sessions, self.start, self.end, self.mode = api, sessions, start, end, mode
         self.store, self.store_problem, self.api_key, self.adapter = store, store_problem, api_key, adapter
         self.now = now
+        self.live: dict[str, tuple[_Part | None, str | None]] = {}  # answers by name whatever its case
+
+    def seen(self, name: str, part: _Part) -> None:
+        """Take a live part saved by a stopped read as the provider's answer for ``name``."""
+        if part.row.origin.startswith("live:"):
+            self.live.setdefault(name.casefold(), (part, None))
+
+    def _live(self, name: str) -> tuple[_Part | None, str | None]:
+        """The live answer: one request for the names that differ by case only, which providers ignore. A store
+        may tell them apart, so it is asked for each."""
+        key = name.casefold()
+        if key not in self.live:
+            self.live[key] = self._history(name, live=True)
+        part, why = self.live[key]
+        return (None if part is None else _renamed(part, name)), why
 
     def read(self, name: str) -> _Part:
         held, why = None, None
@@ -322,7 +351,7 @@ class _Reader:
         if held is not None and self._covers(held.row):
             return held
         try:
-            fresh, live_why = self._history(name, live=True)
+            fresh, live_why = self._live(name)
         except self.api.MissingKeyError as e:
             if held is not None:
                 note = "the store holds a part of the period only, and there is no key to look further"
@@ -416,24 +445,20 @@ def _last_closed(sessions: Sessions, now: datetime) -> date:
 class _Moment:
     """When and with what a part was read."""
 
-    day: str
     last_closed: str
     store: bool  # whether a store was there to read
 
-    def still_good(self, then: _Moment, part: _Part) -> bool:
-        """Whether ``part``, read at ``then``, would be read the same now."""
-        live = part.row.origin.split(":")[0] == "live"
-        return (
-            then.last_closed == self.last_closed
-            and (then.day == self.day or not live)
-            and (then.store or not self.store)
-        )
+    def still_good(self, then: _Moment) -> bool:
+        """Whether a part read at ``then`` ends on the same session as one read now, with the same places to
+        look."""
+        return then.last_closed == self.last_closed and (then.store or not self.store)
 
 
 def _save_part(folder: Path, pid: str, part: _Part, moment: _Moment) -> None:
     data = parquet_bytes(part.table)
     body = asdict(replace(part, table=None)) | {"read": asdict(moment)}
     body["sha256"] = hashlib.sha256(data).hexdigest()
+    folder.mkdir(parents=True, exist_ok=True)
     write_atomic(folder / f"{pid}.parquet", data)
     write_atomic(folder / f"{pid}.json", json.dumps(body, default=str).encode())
 
@@ -451,12 +476,14 @@ def _saved_part(folder: Path, pid: str, moment: _Moment) -> _Part | None:
             row[k] = None if row[k] is None else date.fromisoformat(row[k])
         part = _Part(CoverageRow(**row), pq.read_table(pa.BufferReader(data)), body["currency"],
                      body["instrument_id"])  # fmt: skip
-        return part if moment.still_good(_Moment(**body["read"]), part) else None
+        return part if moment.still_good(_Moment(**body["read"])) else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def _clear_parts(folder: Path) -> None:
+    if not folder.is_dir():
+        return
     for p in folder.iterdir():
         if _PART.fullmatch(p.name):
             p.unlink()
@@ -496,9 +523,8 @@ def freeze_market(
     api = _api()
     sessions = Sessions(CALENDAR)
     now = utc_now()
-    folder = start_folder(out)
+    folder = check_folder(out)
     parts_dir = folder / PARTS
-    parts_dir.mkdir(parents=True, exist_ok=True)
 
     opened = problem = None
     notes: list[str] = []
@@ -512,21 +538,20 @@ def freeze_market(
             if e.shown:
                 notes.append(f"the store was not read: {problem}")
     reader = _Reader(api, sessions, start, end, mode, store, problem, api_key, adapter, now)
-    moment = _Moment(now.date().isoformat(), _last_closed(sessions, now).isoformat(), store is not None)
-    read: dict[str, _Part] = {}  # by name whatever its case: providers and stores ignore it
+    moment = _Moment(_last_closed(sessions, now).isoformat(), store is not None)
     parts: list[_Part] = []
     currency: dict[str, str] = {}
     try:
         for i, name in enumerate(names):
-            part = read.get(name.casefold())
-            if part is None:
-                pid = _part_id(name, start, end, mode, adapter)
-                part = _saved_part(parts_dir, pid, moment)
-                if part is None:
-                    part = reader.read(name)
-                    if part.keep:
-                        _save_part(parts_dir, pid, part, moment)
-                read[name.casefold()] = part
+            pid = _part_id(name, start, end, mode, adapter)
+            part = _saved_part(parts_dir, pid, moment)
+            if part is not None:
+                reader.seen(name, part)
+            else:
+                part = reader.read(name)
+                if part.keep:
+                    _save_part(parts_dir, pid, part, moment)
+                    set_earlier_aside(folder)
             if part.currency is not None:
                 currency.setdefault(part.currency, name)
             if len(currency) > 1:
@@ -544,8 +569,8 @@ def freeze_market(
     coverage, tables, entities = [], [], []
     holder: dict[str, str] = {}
     for name, part in zip(names, parts, strict=True):
-        row = replace(part.row, asked=name)
-        first = holder.setdefault(part.instrument_id or part.row.asked, name)
+        row = part.row
+        first = holder.setdefault(part.instrument_id or name, name)
         if row.found and first != name:  # two names of one instrument: held once
             row = replace(row, entity=first, note=f"the same instrument as {first!r}, counted once")
         elif row.found:

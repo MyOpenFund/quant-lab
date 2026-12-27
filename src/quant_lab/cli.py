@@ -831,12 +831,15 @@ def _data_freeze(args: argparse.Namespace) -> int:
             instruments=args.instruments,
             currency=args.currency or "USD",
             calendar=args.calendar or "XNYS",
+            trust_splits=args.trust_splits,
         )
     else:
         if args.instruments is None:
             raise QuantLabError("usage", "give --file or --instruments")
-        if args.columns or args.currency or args.calendar:
-            raise QuantLabError("usage", "--columns, --currency and --calendar are for --file")
+        if args.columns or args.currency or args.calendar or args.trust_splits:
+            raise QuantLabError(
+                "usage", "--columns, --currency, --calendar and --trust-splits are for --file"
+            )
         if args.start is None or args.end is None:
             raise QuantLabError("usage", "--instruments needs --start and --end")
         mode = args.mode or "auto"
@@ -1208,6 +1211,11 @@ def _parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     sp.add_argument("--currency", default=None, help="with --file without a currency column (default: USD)")
     sp.add_argument("--calendar", default=None, help="with --file, the trading calendar (default: XNYS)")
+    sp.add_argument(
+        "--trust-splits",
+        action="store_true",
+        help="with --file, take a split as written though its closes deny it",
+    )
     sp.set_defaults(fn=_json_errors(_data_freeze, unexpected="freeze_failed"))
 
     sp = sub.add_parser("guide", help="the guide for language-model clients (how to ask, show and offer)")

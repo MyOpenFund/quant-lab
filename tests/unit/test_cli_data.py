@@ -62,6 +62,14 @@ def test_exit_3_with_one_missing_and_1_on_a_refusal(tmp_path, mine, capsys):
     assert json.loads(err.split("\n", 1)[1])["code"] == "bad_price_file"
 
 
+def test_trust_splits(tmp_path, mine, capsys):
+    mine.write_text("date,close,split\n2024-01-02,100,\n2024-01-03,100,2\n", encoding="utf-8")
+    argv = ["data", "freeze", "--file", mine, "--out", tmp_path / "out", "--instruments", "SPY"]
+    code, _, err = run(argv, capsys)
+    assert code == 1 and "--trust-splits" in err
+    assert run([*argv, "--trust-splits"], capsys)[0] == 0
+
+
 def test_freeze_from_market_data(tmp_path, capsys, monkeypatch, mine):
     from quant_lab.connect import freeze_file
 
@@ -89,6 +97,10 @@ def test_freeze_from_market_data(tmp_path, capsys, monkeypatch, mine):
         (["--instruments", "SPY"], "needs --start and --end"),
         (
             ["--instruments", "SPY", "--start", "2024-01-02", "--end", "2024-01-03", "--columns", "close=x"],
+            "--file",
+        ),
+        (
+            ["--instruments", "SPY", "--start", "2024-01-02", "--end", "2024-01-03", "--trust-splits"],
             "--file",
         ),
         (["--file", "x.csv", "--mode", "live"], "--mode"),

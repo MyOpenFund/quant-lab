@@ -39,7 +39,7 @@ __all__ = ["FREEZE_FILE", "PRICES_FILE", "CoverageRow", "Frozen", "load_frozen"]
 FREEZE_SCHEMA = "quant-lab/frozen/v1"
 FREEZE_FILE = "freeze.json"
 PRICES_FILE = "prices.parquet"
-EARLIER_FILE = "freeze.json.earlier"  # an earlier freeze.json, set aside while a new freeze runs
+EARLIER_FILE = "freeze.json.earlier"  # an earlier freeze.json, set aside while a new read is under way
 SOURCE = "prices"  # the name of the source in the sheet
 INSTRUMENT_CLASS = "asset"  # the name of the instrument class in the sheet
 
@@ -199,10 +199,9 @@ def parquet_bytes(table: pa.Table) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
-def start_folder(out: str | Path) -> Path:
+def check_folder(out: str | Path) -> Path:
     """The folder of a new freeze; ``[bad_out_dir]`` when it is a file, or holds a ``prices.parquet`` no freeze
-    wrote. An earlier ``freeze.json`` is set aside at once: if the new freeze stops, ``load_frozen`` refuses the
-    folder instead of giving the earlier data. A folder that does not exist is not created yet."""
+    wrote. It changes nothing there: a freeze refused before it saves anything leaves an earlier one whole."""
     folder = Path(out)
     if os.path.lexists(folder) and not folder.is_dir():
         raise QuantLabError("bad_out_dir", f"{folder.name!r} is a file: give a folder")
@@ -212,9 +211,14 @@ def start_folder(out: str | Path) -> Path:
             "bad_out_dir",
             f"the folder {folder.name!r} already holds a {PRICES_FILE} this command did not write: give another folder",
         )
+    return folder
+
+
+def set_earlier_aside(folder: Path) -> None:
+    """Rename an earlier ``freeze.json`` once a new freeze has saved something: if it then stops, ``load_frozen``
+    refuses the folder instead of giving the earlier data."""
     if (folder / FREEZE_FILE).exists():
         os.replace(folder / FREEZE_FILE, folder / EARLIER_FILE)
-    return folder
 
 
 def write_frozen(

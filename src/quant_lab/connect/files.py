@@ -30,11 +30,11 @@ from quant_lab.connect.freeze import (
     Sessions,
     as_day,
     as_names,
+    check_folder,
     check_period,
     merged_actions,
     plural,
     rows_table,
-    start_folder,
     utc_now,
     write_frozen,
 )
@@ -53,6 +53,10 @@ _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 # A split factor within these bounds is not compared with the closes: an ordinary day can hide it [OURS].
 SPLIT_CHECK_BAND = (0.67, 1.5)
+# How close to "no move" or to the factor itself a move must be to deny a split [OURS].
+SPLIT_FIT_TOLERANCE = 0.10
+# A move beyond this, once the split is counted, is said in a note [OURS].
+SPLIT_NOTE_MOVE = 0.25
 _LISTED = 5  # names quoted in a message
 
 
@@ -227,10 +231,19 @@ def _instant(v: Any, where: str) -> datetime:
     return pd.Timestamp(t).tz_convert("UTC").to_pydatetime()
 
 
-def _check_splits(splits: list[tuple[int, Row]], closes: Mapping[str, list[Row]], table: _Table) -> None:
-    """Refuse a split the closes deny. Between the prices around it a split ``f`` moves a raw close to about
-    ``1 / f`` of itself; a move nearer 1 (closes already adjusted) or nearer ``f`` (the split upside down), on the
-    log scale, would book a false gain or loss. Splits between the same two prices are taken together."""
+def _check_splits(
+    splits: list[tuple[int, Row]],
+    closes: Mapping[str, list[Row]],
+    table: _Table,
+    sessions: Sessions,
+    trust: bool,
+) -> str | None:
+    """Compare each split with the prices around it; refuse one they deny (unless ``trust``), and return a note on
+    the hard moves that remain.
+
+    A split ``f`` leaves a raw close at about ``1 / f`` of itself. It is denied when the two prices are on
+    adjacent sessions and the move is close to none (closes already adjusted) or to ``f`` (the split upside down),
+    and not closer to ``1 / f``. Splits between the same two prices are taken together."""
     steps: dict[tuple[str, int], list[tuple[int, Row]]] = {}
     days = {e: sorted(rows, key=lambda r: r.session) for e, rows in closes.items()}
     for i, r in splits:
@@ -238,26 +251,38 @@ def _check_splits(splits: list[tuple[int, Row]], closes: Mapping[str, list[Row]]
         if 0 < k < len(days.get(r.entity, [])):
             steps.setdefault((r.entity, k), []).append((i, r))
     low, high = SPLIT_CHECK_BAND
+    hard = []
     for (entity, k), group in steps.items():
         factor = math.prod(r.value for _, r in group)
-        if low <= factor <= high:
-            continue
         before, after = days[entity][k - 1], days[entity][k]
-        move, f = math.log(after.value / before.value), math.log(factor)
-        if min(abs(move), abs(move - f)) >= abs(move + f):
-            continue
+        move = after.value / before.value
         i, r = group[-1]
-        reason = (
-            "the closes look already adjusted for it: remove the split column, or give the closes as traded"
-            if abs(move) <= abs(move - f)
-            else f"it looks written upside down: write the new shares for one old share ({1 / r.value:g}, not "
-            f"{r.value:g}), or remove the split column if the closes are already adjusted"
-        )
-        raise _bad(
-            table.where(i),
-            f"split {r.value:g} of {entity!r} does not fit its closes, {before.value:g} on {before.session} then "
-            f"{after.value:g} on {after.session}; {reason}",
-        )
+        near = [x for x in (1.0, factor) if abs(move / x - 1.0) <= SPLIT_FIT_TOLERANCE]
+        off = min((abs(math.log(move / x)) for x in near), default=math.inf)
+        adjacent = sessions.calendar.sessions_strictly_between(before.session, after.session) == 0
+        denied = not low <= factor <= high and adjacent and off < abs(math.log(move * factor))
+        if denied and not trust:
+            reason = (
+                "the closes look already adjusted for it: remove the split column, or give the closes as traded"
+                if off == abs(math.log(move))
+                else f"it looks written upside down: write the new shares for one old share ({1 / r.value:g}, not "
+                f"{r.value:g}), or remove the split column if the closes are already adjusted"
+            )
+            raise _bad(
+                table.where(i),
+                f"split {r.value:g} of {entity!r} does not fit its closes, {before.value:g} on {before.session} "
+                f"then {after.value:g} on {after.session}; {reason}. If the file is right, say so with "
+                "trust_splits (--trust-splits)",
+            )
+        if abs(move * factor - 1.0) > SPLIT_NOTE_MOVE:
+            hard.append(f"{entity!r}, split {r.value:g} on {r.session}: {move * factor - 1.0:+.0%}")
+    if not hard:
+        return None
+    more = f" and {len(hard) - _LISTED} more" if len(hard) > _LISTED else ""
+    return (
+        f"the price moves by more than {SPLIT_NOTE_MOVE:.0%} once the split is counted, so check it: "
+        f"{'; '.join(hard[:_LISTED])}{more}"
+    )
 
 
 def freeze_file(
@@ -270,6 +295,7 @@ def freeze_file(
     instruments=None,
     currency: str = "USD",
     calendar: str = "XNYS",
+    trust_splits: bool = False,
 ) -> Frozen:
     """Freeze a person's price file into the folder ``out``.
 
@@ -280,8 +306,8 @@ def freeze_file(
 
     Refused, with the line: a date that is not ISO, a decimal comma, two rows for one day and instrument, a price
     at or below 0, a ``known_at`` without a time zone, two currencies, a split the closes deny (already adjusted,
-    or written upside down). Closes dated on days that are not sessions
-    of ``calendar`` are dropped and counted; a dividend or a split there takes effect at the next session."""
+    or written upside down; ``trust_splits`` takes it as written). A refusal leaves an earlier freeze in ``out`` as it
+    was. Closes dated on days that are not sessions of ``calendar`` are dropped and counted; a dividend or a split there takes effect at the next session."""
     source = Path(path)
     start, end = as_day(start, "start"), as_day(end, "end")
     check_period(start, end)
@@ -291,7 +317,7 @@ def freeze_file(
         raise QuantLabError(
             "bad_out_dir", "freezing there would overwrite the file read: give another folder"
         )
-    folder = start_folder(out)
+    folder = check_folder(out)
     table = _Table(source)
     cells = _pick(table, columns)
     if "instrument" not in cells and (asked is None or len(asked) != 1):
@@ -398,7 +424,7 @@ def freeze_file(
             closes.setdefault(entity, []).append(Row("close", entity, d, known, kind, basis, close))
             early += known < at
             late += known > at
-    _check_splits(splits, closes, table)
+    hard_moves = _check_splits(splits, closes, table, sessions, trust_splits)
 
     coverage = []
     for name in wanted:
@@ -441,6 +467,8 @@ def freeze_file(
         notes.append(
             "dividends and splits are applied to the closes as written, which must be as traded, not adjusted"
         )
+    if hard_moves:
+        notes.append(hard_moves)
     if dropped["not_session"]:
         notes.append(
             f"{plural(dropped['not_session'], 'price')} dropped: dated on days that are not {calendar} sessions "

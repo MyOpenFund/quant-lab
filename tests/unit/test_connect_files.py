@@ -206,39 +206,50 @@ def split_file(before: float, after: float, split: float) -> str:
 
 @pytest.mark.parametrize(
     ("before", "after", "split"),
-    [
-        (100, 50, 2),
-        (100, 40, 2),
-        (10, 100, 0.1),
-        (100, 70, 1.5),
-        (100, 99, 1.5),
-        (100, 100, 1.02),
-        (100, 68, 2),
-    ],
+    [(100, 50, 2), (100, 40, 2), (10, 100, 0.1), (100, 66, 1.5), (100, 98, 1.02)],
 )
 def test_splits_that_fit_the_closes(tmp_path, before, after, split):
-    assert "splits" in freeze(tmp_path, split_file(before, after, split)).instruments["asset"]
+    f = freeze(tmp_path, split_file(before, after, split))
+    assert "splits" in f.instruments["asset"] and not any("once the split is counted" in n for n in f.notes)
+
+
+@pytest.mark.parametrize(
+    ("split", "day"),
+    [(0.5, -0.30), (0.6, -0.27), (0.1, -0.70), (1.51, 0.26), (2, 0.45), (2, 0.30), (3, 0.5), (1.5, 0.48)],
+)
+def test_a_hard_day_with_a_split_passes_with_a_note(tmp_path, split, day):
+    f = freeze(tmp_path, split_file(100, round(100 / split * (1 + day), 4), split))
+    assert "splits" in f.instruments["asset"]
+    (note,) = [n for n in f.notes if "once the split is counted" in n]
+    assert f"'SPY', split {split:g} on 2024-01-03: {day:+.0%}" in note
 
 
 @pytest.mark.parametrize(
     ("before", "after", "split", "says"),
     [
         (100, 101, 2, "already adjusted"),
+        (100, 109, 2, "already adjusted"),
         (100, 98, 0.1, "already adjusted"),
         (100, 50, 0.5, "new shares for one old share (2,"),
+        (100, 46, 0.5, "new shares for one old share (2,"),
         (100, 1000, 10, "new shares for one old share (0.1,"),
     ],
 )
-def test_a_split_the_closes_deny_is_refused(tmp_path, before, after, split, says):
-    message = refusal(tmp_path, split_file(before, after, split))
+def test_a_split_the_closes_deny_is_refused_unless_trusted(tmp_path, before, after, split, says):
+    text = split_file(before, after, split)
+    message = refusal(tmp_path, text)
     assert message.startswith("mine.csv line 3: split") and says in message and "split column" in message
+    assert "trust_splits" in message and "--trust-splits" in message
+    f = freeze(tmp_path, text, trust_splits=True)
+    assert "splits" in f.instruments["asset"] and any("once the split is counted" in n for n in f.notes)
 
 
-def test_a_weekend_split_is_checked_at_the_next_price(tmp_path):
-    text = "date,close,split\n2024-01-05,100,\n2024-01-06,100,2\n2024-01-09,{},\n"  # no price on Monday
-    assert "splits" in freeze(tmp_path, text.format(51)).instruments["asset"]
+def test_only_adjacent_sessions_deny_a_split(tmp_path):
+    text = "date,close,split\n2024-01-05,100,\n2024-01-06,100,2\n{},101,\n"  # a Saturday
     with pytest.raises(QuantLabError, match="bad_price_file.*line 3"):
-        freeze(tmp_path, text.format(101))
+        freeze(tmp_path, text.format("2024-01-08"))
+    f = freeze(tmp_path, text.format("2024-01-09"))  # no price on Monday: the price had time to double
+    assert "splits" in f.instruments["asset"] and any("once the split is counted" in n for n in f.notes)
 
 
 # --- what is refused ---------------------------------------------------------------------------------
@@ -325,18 +336,21 @@ def test_load_frozen_gives_back_the_same_and_the_hash_follows_the_data(tmp_path)
     assert freeze(tmp_path, GOOD.replace("101.5", "101.6")).sha256 != f.sha256
 
 
-def test_a_new_freeze_that_is_refused_leaves_no_earlier_one(tmp_path):
+def test_a_refused_freeze_leaves_the_earlier_one(tmp_path):
     f = freeze(tmp_path, GOOD)
-    for _ in range(2):
-        with pytest.raises(QuantLabError, match="bad_price_file"):
-            freeze(tmp_path, GOOD.replace("99", "9,9"))
-        with pytest.raises(QuantLabError, match="not_frozen"):
-            load_frozen(f.folder)
-    assert freeze(tmp_path, GOOD) == f == load_frozen(f.folder)
-    assert sorted(p.name for p in f.folder.iterdir()) == ["freeze.json", "prices.parquet"]
-    with pytest.raises(QuantLabError, match="bad_out_dir"):  # its own output given as the file: nothing moves
-        freeze_file(f.folder / "prices.parquet", f.folder, instruments="SPY", columns={"date": "valid_date"})
-    assert load_frozen(f.folder) == f
+    good = f.folder.parent / "mine.csv"
+    bad = write(tmp_path, GOOD.replace("99", "9,9"), "bad.csv")
+    for call in (
+        lambda: freeze_file(tmp_path / "typo.csv", f.folder, instruments="SPY"),
+        lambda: freeze_file(bad, f.folder, instruments="SPY"),
+        lambda: freeze_file(good, f.folder, instruments="SPY", calendar="NOPE"),
+        lambda: freeze_file(good, f.folder, instruments="SPY", start=date(2024, 2, 1), end=date(2024, 1, 1)),
+        lambda: freeze_file(f.folder / "prices.parquet", f.folder, instruments="SPY"),
+    ):
+        with pytest.raises(QuantLabError):
+            call()
+        assert load_frozen(f.folder) == f
+        assert sorted(p.name for p in f.folder.iterdir()) == ["freeze.json", "prices.parquet"]
 
 
 @pytest.mark.parametrize("name", ["prices.parquet", "freeze.json"])

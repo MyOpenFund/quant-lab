@@ -291,6 +291,23 @@ def test_an_ambiguous_name_is_not_settled_by_a_live_read(tmp_path, market):
     assert not c.found and "several instruments" in c.note and ("none", "SPY") not in m.calls
 
 
+def test_store_names_are_one_only_when_the_store_says_so(tmp_path, market):
+    held = {"SPY": Series(code="lake", iid="mof:1"), "spy": Series(code="lake", iid="mof:2")}
+    m = market(store=held)
+    assert freeze(tmp_path, ["SPY", "spy"]).entities == ("SPY", "spy")
+    assert m.calls[:2] == [("server", "SPY"), ("server", "spy")]
+
+
+def test_a_live_series_read_under_another_case_keeps_the_name_asked(tmp_path, market):
+    held = Series(DAYS[:5], [7.0] * 5, code="lake", iid="mof:9")  # another company: "spy" stays in the store
+    m = market(live={"spy": Series(), "SPY": Series()}, store={"spy": held})
+    f = freeze(tmp_path, ["spy", "SPY"])
+    assert [(c.entity, c.origin) for c in f.coverage] == [("spy", "store:lake"), ("SPY", "live:feed")]
+    assert [n for p, n in m.calls if p == "none"] == ["spy"]
+    df = pd.read_parquet(f.folder / "prices.parquet")
+    assert (df["entity"] == "SPY").sum() == len(DAYS)
+
+
 def test_two_names_of_one_instrument_are_held_once(tmp_path, market):
     s = Series(code="lake", iid="mof:1")
     market(store={"SPY": s, "BBG1": s})
@@ -403,7 +420,7 @@ def test_a_part_read_without_the_store_is_asked_again_once_it_opens(tmp_path, ma
     assert [c.origin for c in freeze(tmp_path, ["SPY", "QQQ"]).coverage] == ["store:lake", "live:feed"]
 
 
-def test_live_parts_of_another_day_or_session_are_read_again(tmp_path, market, monkeypatch):
+def test_parts_from_before_another_close_are_read_again(tmp_path, market, monkeypatch):
     now = [close_at(DAYS[-3]) + timedelta(hours=1)]
     monkeypatch.setattr(market_mod, "utc_now", lambda: now[0])
     m = market(live={"SPY": Series(), "QQQ": Series()})
@@ -416,7 +433,12 @@ def test_live_parts_of_another_day_or_session_are_read_again(tmp_path, market, m
 
     stop()
     now[0] = close_at(DAYS[-2]) - timedelta(hours=6)  # the next day, before its close: the same last session
-    stop()
+    refused_again = m.calls
+    m.fail["QQQ"] = QuotaError("stop")
+    refused("provider_limit", tmp_path, ["SPY", "QQQ"])
+    assert refused_again == [("none", "QQQ")]  # nothing changed: SPY is not asked twice
+    m.fail.clear()
+    m.calls.clear()
     now[0] = close_at(DAYS[-2]) + timedelta(hours=1)  # the same day, one session more
     f = freeze(tmp_path, ["SPY", "QQQ"])
     assert m.calls == [("none", "SPY"), ("none", "QQQ")]
@@ -447,6 +469,33 @@ def test_a_new_freeze_that_stops_leaves_no_earlier_one(tmp_path, market):
     f = freeze(tmp_path, ["SPY", "QQQ"])
     assert load_frozen(f.folder) == f and f.coverage[0].last == DAYS[-1]
     assert sorted(p.name for p in f.folder.iterdir()) == ["freeze.json", "prices.parquet"]
+
+
+def test_a_market_read_refused_before_its_first_part_leaves_the_earlier_freeze(tmp_path, market):
+    m = market(live={"SPY": Series()})
+    f = freeze(tmp_path, ["SPY"])
+    part = Series(DAYS[10:], [110.0 + i for i in range(len(DAYS) - 10)], code="lake")
+
+    def intact():
+        assert load_frozen(f.folder) == f
+        assert sorted(p.name for p in f.folder.iterdir()) == ["freeze.json", "prices.parquet"]
+
+    m.fail["SPY"] = QuotaError("stop")
+    refused("provider_limit", tmp_path, ["SPY"])
+    intact()
+    refused("no_store", tmp_path, ["SPY"], mode="store")
+    refused("bad_period", tmp_path, ["SPY"], start=END, end=START)
+    intact()
+    market(store={"SPY": part}, key=False)
+    refused("missing_key", tmp_path, ["QQQ"])
+    refused("missing_key", tmp_path, ["SPY", "QQQ"])  # SPY was settled without a key: not saved
+    intact()
+
+
+def test_a_refused_first_read_creates_nothing(tmp_path, market):
+    market(key=False)
+    refused("missing_key", tmp_path, ["SPY"])
+    assert not (tmp_path / "out").exists()
 
 
 def test_a_damaged_or_other_part_is_read_again(tmp_path, market):
