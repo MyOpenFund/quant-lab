@@ -2186,7 +2186,10 @@ the nominal 5 % and a true gain at the useful gain is told `no_useful_gain` in a
 `conclusion.why` is the plain explanation of the status; `conclusion.next` lists the actions a client may offer
 (`{action, field, new_try, why, plain}`). `plain` is the step in one sentence to read out, without a field name; `field` is
 where the sheet changes. `new_try` is what the search ledger counts: true when another value of `field` makes another
-variant (`sheet.counts_as_try`), so more shuffle draws are not a new try and another kind of shuffle test is.
+variant (`sheet.counts_as_try`), so more shuffle draws are not a new try and another kind of shuffle test is. A step that
+runs nothing says nothing of tries. `numbers.shuffle` (`{kind, years_needed, names}`) is what the steps about the shuffle test
+read: a period too short for it is offered a longer one, and the scores are given to other instruments only when there are
+enough of them for a small p.
 `conclusion.computed_later` marks a block built for a result that had none.
 
 **What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`

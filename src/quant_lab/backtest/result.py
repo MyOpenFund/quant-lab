@@ -666,20 +666,22 @@ def build_strategy_result(res) -> StrategyResult:
 
 
 def _shuffle_test(sheet) -> dict[str, Any] | None:
-    """The sheet's shuffle test as ``conclude`` describes it: its kind, and the years it needs when the period is too
-    short for it (else None). None when the sheet's model or schedule cannot say."""
+    """The sheet's shuffle test as ``conclude`` describes it: its kind, the years the time shift needs when the period is
+    too short for it (else None), and the number of instruments (None for members that vary). None when the sheet's
+    model or schedule cannot say."""
     from quant_lab.backtest.explain import main_null
     from quant_lab.backtest.nulls import time_shift_plan
 
-    kind = main_null(sheet)
-    years = None
-    if kind == "time_shift":
-        try:
-            plan = time_shift_plan(sheet, nominal=True)
-        except QuantLabError:
-            return None
-        years = None if plan.reachable else math.ceil(plan.years_needed)
-    return {"kind": kind, "years_needed": years}
+    try:
+        plan = time_shift_plan(sheet, nominal=True)
+    except QuantLabError:
+        return None
+    static = sheet.universe.static
+    return {
+        "kind": main_null(sheet),
+        "years_needed": None if plan.reachable else math.ceil(plan.years_needed),
+        "names": None if static is None else len(static.entities),
+    }
 
 
 def _ledger_record(res) -> dict[str, str] | None:

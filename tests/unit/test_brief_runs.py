@@ -396,7 +396,7 @@ def test_steps_written_before_they_had_plain_words(world, tmp_path, monkeypatch)
 
 def test_a_run_too_short_for_the_shuffle_test_records_it(world):
     r = result(world[0] / "one")
-    assert r["conclusion"]["numbers"]["shuffle"] == {"kind": "time_shift", "years_needed": 14}
+    assert r["conclusion"]["numbers"]["shuffle"] == {"kind": "time_shift", "years_needed": 14, "names": 1}
     text = rb.render_backtest_report(world[0] / "one")
     for step in r["conclusion"]["next"]:
         assert f"- {step['plain']}" in text
