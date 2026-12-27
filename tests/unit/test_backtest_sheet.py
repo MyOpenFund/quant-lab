@@ -1318,3 +1318,16 @@ def test_brief_bounds_and_a_model_not_installed():
     d = sheet_dict(brief={"decided": {"signal.model.params.window": "person"}},
                    signal={"model": {"name": "not_here", "version": "1", "params": {}}})  # fmt: skip
     assert parse_sheet(d).brief.decided
+
+
+@pytest.mark.parametrize("rule", [{"score": {}}, {"threshold": {"long_above": 0.5, "short_below": -0.5}}])
+@pytest.mark.parametrize("gross", [1.0, 2.0])
+def test_a_net_that_empties_a_side_the_signal_uses_is_refused(rule, gross):
+    for net, word in ((gross, "sell"), (-gross, "buy"), (gross + 0.5, "sell"), (-gross - 0.5, "buy")):
+        p = problem(raises_sheet(rule_sheet({**BUY, **SELL}, **rule, gross=gross, net=net)), "rule_not_held")
+        assert word in p.message and "net" in p.fix and "slots" in p.fix
+    parse_sheet(rule_sheet({**BUY, **SELL}, **rule, gross=gross, net=0.5 * gross))
+    # the side left empty is one the signal never uses
+    parse_sheet(rule_sheet(BUY, **rule, gross=gross, net=gross))
+    parse_sheet(rule_sheet(SELL, **rule, gross=gross, net=-gross))
+    parse_sheet(rule_sheet({**BUY, **SELL}, **rule, gross=gross, net=gross, long_only=True))

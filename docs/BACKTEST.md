@@ -660,7 +660,8 @@ prediction's `meta` gets the same two disclosures.
 
 A position rule needs a portfolio that holds what it says: `slots`, `score`, or a `threshold` between the signals
 (`long_above` from 0 to below 1, `short_below` from above -1 to 0). `rank`, `quantile` and `top_k` would hold names
-the formulas say to sell, and are refused (`[rule_not_held]`); so is a signal that only sells in a portfolio without
+the formulas say to sell, and are refused (`[rule_not_held]`), as is a `net` of plus or minus `gross` or beyond,
+which leaves nothing for a side the signal uses; so is a signal that only sells in a portfolio without
 short positions (`[never_trades]`).
 
 **Ranking** (`score`, alone): a number per name, for `rank`, `quantile` or `top_k`, as `change(close, 126)`. In

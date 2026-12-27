@@ -1404,6 +1404,20 @@ def _rule_checks(s: StrategySheet) -> list[SheetProblem]:
             why = f"long_above {above:g} buys a name without a signal (0), or never buys one with a buy (1)"
         elif short and (below > 0 or (sells and below <= -1)):
             why = f"short_below {below:g} sells a name without a signal (0), or never sells one with a sell (-1)"
+    if (
+        why is None and short and pf.net is not None
+    ):  # the two sides get (gross + net) / 2 and (gross - net) / 2
+        if sells and pf.net >= pf.gross:
+            why = f"net {pf.net:g} at gross {pf.gross:g} leaves nothing for short positions, so a sell is never held"
+        elif buys and pf.net <= -pf.gross:
+            why = f"net {pf.net:g} at gross {pf.gross:g} leaves nothing for long positions, so a buy is never held"
+        if why is not None:
+            return [
+                _problem(
+                    "portfolio.net", "rule_not_held", f"long_when and short_when score a name 1, -1 or 0; {why}",
+                    "remove net or bring it strictly between -gross and gross, or use slots: {} (without net)",
+                )
+            ]  # fmt: skip
     if why is not None:
         return [
             _problem(

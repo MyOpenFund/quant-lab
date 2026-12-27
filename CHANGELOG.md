@@ -6,7 +6,10 @@
   a `score`, from a small set of bricks on daily prices (averages, highs and lows, changes, volatility, RSI,
   crossings). A formula is read, never run; a refusal gives the place, the word and what to write. Two spellings of
   one formula are one variant. `explain` says the signal in plain words, made from the formulas. A position can be
-  kept until the opposite signal, `hold_max` sessions at most. Disclosures `rule_unknown` and `rule_both_sides`.
+  kept until the opposite signal, `hold_max` sessions at most after the last signal. Disclosures `rule_unknown` and
+  `rule_both_sides`. A portfolio that would hold something else than the formulas say is refused
+  (`[rule_not_held]`), and so is a sheet that can never trade (`[never_trades]`); `validate` warns of a `score`
+  formula held in slots (`score_in_slots`).
 - **`portfolio.slots`**: one equal slot per name, so one instrument is held at +100 %, -100 % or in cash.
 - **`brief`** in the sheet: why, which figures first, and who chose each field; in no hash. Existing sheets keep
   their three hashes.
