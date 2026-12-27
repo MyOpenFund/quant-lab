@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A run on one instrument takes about a third of the time** (20 years of daily decisions, look-ahead test
+  included), with the same files byte for byte. Each decision's new rows are read from arrays
+  (`PointInTimeView.rows_since`), the calendar answers from plain dates, and `RunOptions.workers` (`backtest run
+  --workers`) now also runs the look-ahead reruns side by side.
+
 ## 0.1.0 (2026-12-27)
 
 The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.

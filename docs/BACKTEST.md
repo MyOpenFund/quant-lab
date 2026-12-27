@@ -2414,8 +2414,9 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
   the run goes to `QUANT_LAB_LEDGER`, else `~/.quant-lab/ledger/`. `--null-estimate` adds `null_estimate` to the
   summary (the evaluation's run-time estimate of the null legs for a sheet without `nulls.draws`; never written
   to the run directory). `--workers N` (at least 1, `[usage]`
-  otherwise) is `RunOptions.workers`, the processes of the null draws; the command's default is
-  `min(4, os.cpu_count())` (`cli.default_workers`), the library's stays 1. The draws do not depend on it.
+  otherwise) is `RunOptions.workers`, the processes of the look-ahead reruns and of the null draws; the command's
+  default is `min(4, os.cpu_count())` (`cli.default_workers`), the library's stays 1. The result does not depend on
+  it.
   A run holds the directory's lock (`.run.lock`, an `flock` released when its process ends, removed after
   the run): a second run into it is `[run_in_progress]`. It writes its `running` status, then removes the
   earlier run's other files (`RUN_FILES`), so a failed run leaves its `failed` status only. It clears a
@@ -2655,6 +2656,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | a class closing earlier | from 0.9 of a series' rows known before their session's close on the sheet's calendar, `value_rows_known_before_close` reads as a class closing earlier (one plain line) | `instruments.EARLY_CLASS_SHARE` | [OURS] |
 | look-ahead test | k = 3 stratified decision cuts, truncation and injection, cold cache, the tested prediction recomputed | `EvaluationSpec.lookahead_cuts`, `lookahead_test` | [OURS] |
 | performance target | < 60 s for 20 y x 500 entities x weekly decisions, without the look-ahead test | `tests/perf` | [OURS] |
+| performance target, one instrument | < 60 s for 20 y x 1 instrument x daily decisions, look-ahead test, evaluation and files included, stated at 4 workers | `tests/perf/test_engine_speed.py` | [OURS] |
+| look-ahead workers | library default 1; the reruns of all cuts in one process pool (`nulls.NULL_START_METHOD`); a rerun no process can run is run in the calling one | `RunOptions.workers`, `lookahead_test(workers=)` | [OURS] |
 | default run directory | `runs/backtest/<sheet id>/` next to the sheet | `cli` | spec |
 | failed look-ahead test | the run directory is written, then exit 1 with `[lookahead_failed]` (a refusal) | `cli` | [OURS] |
 | vacuous look-ahead test | exit 0 with a `[lookahead_vacuous]` warning on stderr; the result discloses `lookahead_vacuous` | `cli.VACUOUS_LOOKAHEAD_EXIT` | [OURS] |
