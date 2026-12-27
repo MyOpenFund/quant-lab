@@ -5,8 +5,7 @@
 The commands are the ``bash`` blocks of the README's "Quick start" section, copied word for word, so the page
 and the check cannot drift apart. The first block copies the examples out of the package; the others start from
 the same folder, do not depend on one another and run at the same time. Everything happens in a temporary folder
-with a home of its own. It fails when a command fails, when quant_lab is imported from anywhere but the given
-environment, or when a file of ``EXPECTED`` is missing. Standard library only.
+with a home of its own. It fails when a command fails, when the package or the command is not the given environment's, or when a file of ``EXPECTED`` is missing. Standard library only.
 """
 
 from __future__ import annotations
@@ -28,8 +27,10 @@ EXPECTED = (
     "quant-lab-examples/event_synthetic/runs/confirmatory/report.md",
 )
 TIMEOUT_S = 1800
-WHERE = "import pathlib, sys, quant_lab; p = pathlib.Path(quant_lab.__file__).resolve(); print(p); \
-sys.exit(pathlib.Path(sys.prefix).resolve() not in p.parents)"
+WHERE = "import pathlib, shutil, sys, quant_lab; p = pathlib.Path(quant_lab.__file__).resolve(); print(p); \
+\
+command = shutil.which('quant-lab') or ''; print(command); \
+sys.exit(pathlib.Path(sys.prefix).resolve() not in p.parents or not command.startswith(sys.prefix))"
 
 
 def blocks(readme: str) -> list[str]:
@@ -87,9 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         where = subprocess.run(
             [str(python), "-c", WHERE], cwd=work, env=env, capture_output=True, text=True, check=False
         )
-        print(f"quant_lab: {where.stdout.strip()}", flush=True)
+        print(f"package and command:\n{where.stdout.strip()}", flush=True)
         if where.returncode:
-            print(f"quant_lab is not the one installed in {python.parent.parent}\n{where.stderr}")
+            print(
+                f"the quant_lab package or the quant-lab command is not the one installed in {python.parent.parent}\n{where.stderr}"
+            )
             return 1
         done = [run(first, work, env)]
         if done[0].returncode == 0:

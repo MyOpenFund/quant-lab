@@ -2,8 +2,8 @@
 
 A hook, not the static ``force-include`` table, because that table also applies to an editable install. There it
 writes ``quant_lab/`` files into site-packages, which makes ``importlib.metadata`` attribute the ``quant_lab``
-package to its distribution, so the ``model_code_version`` a run of a source checkout records (the journal's
-first line, the null checkpoints) would change. Only files directly in an example's folder are taken: what its
+package to its distribution, so the ``model_code_version`` a run of a source checkout records (its result, the
+search ledger, the null checkpoints) would change, and an unchanged rerun would count as another variant. Only files directly in an example's folder are taken: what its
 ``generate.py`` and its runs write goes to sub-folders and never reaches a wheel.
 """
 

@@ -16,20 +16,21 @@ this way.
 ## Each release
 
 1. A pull request changes `__version__` in `src/quant_lab/__init__.py` (the only place the version is written) and
-   turns the changelog's `(unreleased)` heading into the version and its date. Only a pull request meant to be
+   turns the changelog's `(unreleased)` heading into `## X.Y.Z (YYYY-MM-DD)`. Only a pull request meant to be
    released at once changes the version.
 2. After the merge: *Actions → release → Run workflow*, branch `main`, target `pypi`.
 3. `build` runs every guard: the reviewer and the token, no git dependency, `twine check --strict`, what the wheel
-   and the source distribution hold, the README's quick start from a fresh install, a tag that does not exist yet.
+   and the source distribution hold, the README's quick start from a fresh install, a dated changelog heading for
+   the version, a tag that does not exist yet.
 4. `publish` waits for the reviewer's approval, then uploads.
-5. `github-release` creates the tag and the GitHub Release. The tag starts a second run whose jobs are all skipped:
-   that is expected.
+5. `github-release` creates the tag and the GitHub Release. The tag starts a second run where only
+   the first job, `trigger`, does anything: that is expected.
 
 The target `testpypi` is a rehearsal: no tag, no release. It needs its own environment (with a reviewer) and its
 own trusted publisher on TestPyPI.
 
-**If it stops half-way.** Published but no tag: re-run the failed job, or run the workflow again (PyPI skips the
-files it has). Tag but no GitHub Release: re-run only the failed `github-release` job.
+**If it stops half-way.** Published but no tag: re-run the failed job. Run the workflow again only if `main` has not moved:
+PyPI keeps the files it has, and the tag would go on the newer commit. Tag but no GitHub Release: re-run only the failed `github-release` job.
 
 ## Check it locally
 

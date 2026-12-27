@@ -4,10 +4,13 @@ their contents and runs the README's quick start from a fresh install; these tes
 from __future__ import annotations
 
 import ast
+import os
 import re
 import runpy
+import subprocess
 import sys
 import tomllib
+import types
 from pathlib import Path
 
 import pytest
@@ -58,6 +61,26 @@ def test_the_wheel_takes_every_file_of_the_examples():
     assert {p.suffix for p in files} == suffixes
 
 
+@pytest.mark.parametrize("version, shipped", [("standard", True), ("editable", False)])
+def test_the_examples_go_to_the_real_wheel_only(monkeypatch, version, shipped):
+    """In an editable install they would change the ``model_code_version`` a checkout records."""
+    module = types.ModuleType("hatchling.builders.hooks.plugin.interface")
+    module.BuildHookInterface = object
+    for name in (
+        "hatchling",
+        "hatchling.builders",
+        "hatchling.builders.hooks",
+        "hatchling.builders.hooks.plugin",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    hook = runpy.run_path(str(ROOT / "hatch_build.py"))["ExamplesHook"]()
+    hook.root = str(ROOT)
+    data = {"force_include": {}}
+    hook.initialize(version, data)
+    assert ("quant_lab/examples/text_novelty/generate.py" in data["force_include"].values()) is shipped
+
+
 def test_every_readme_link_works_outside_the_repository():
     links = re.findall(r"\]\(([^)]+)\)", README)
     assert links and [x for x in links if not x.startswith("https://")] == []
@@ -92,6 +115,21 @@ def test_the_quick_start_check_runs_the_readme_blocks():
 def test_the_contents_check_sees_private_places(text, found):
     check = runpy.run_path(str(ROOT / "scripts" / "check_distributions.py"), run_name="check")
     assert bool(check["private"]({"x": text})) is found
+
+
+@pytest.mark.parametrize("heading, ok", [("(2026-12-27)", True), ("(unreleased)", False), ("", False)])
+def test_a_release_needs_a_dated_changelog_heading(tmp_path, heading, ok):
+    build = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))["jobs"]["build"]
+    run = next(s["run"] for s in build["steps"] if s.get("name", "").startswith("Changelog check"))
+    python = tmp_path / "smoke" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\necho 1.2.3\n", encoding="utf-8")
+    python.chmod(0o755)
+    (tmp_path / "CHANGELOG.md").write_text(f"# Changelog\n\n## 1.2.3 {heading}\n\n## 1x2.3 (2026-01-01)\n")
+    done = subprocess.run(
+        ["bash", "-e", "-c", run], cwd=tmp_path, env={**os.environ, "RUNNER_TEMP": str(tmp_path)}, check=False
+    )
+    assert (done.returncode == 0) is ok
 
 
 def test_the_release_and_ci_build_run_the_same_guards():
