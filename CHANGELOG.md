@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.2.0 (2026-12-27)
+## 0.1.0 (2026-12-27)
 
-The first version on PyPI.
+The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.
+
+### The backtest engine
 
 The backtest engine, its command line and a price example; its honesty layer (the registered quantity, the
 benchmark run, the search ledger, the nulls, the evaluation) and its surface.
@@ -172,7 +174,7 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   `{encoder_free: {measure, measure_params}}` (was a list of names; a repeat is `[duplicate_baseline]`);
   `evaluation.predictive_se` (`ols`, `ewc`) and `evaluation.benchmark` (runs without a hypothesis;
   `[benchmark_misplaced]` beside one) are new. Seed streams `RELABEL_STREAM` (3) and `DRYRUN_STREAM` (4).
-  **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): 0.2.0 is unreleased,
+  **Every sheet hash changes** (the hash dumps defaults, and the new fields have some): this version is unreleased,
   so no hash was published.
 - **`explain` and the schemas** (`explain_sheet`, `Explanation`, `strategy_schemas`): a deterministic
   plain-language restatement of a sheet that reads only the sheet, states every field the engine reads (a
@@ -585,8 +587,8 @@ benchmark run, the search ledger, the nulls, the evaluation) and its surface.
   lookback when that is less): a name below gets no position, counted in `vol_short_history`. A model that declares
   `needs_labels` is refused before the run (`[labels_unavailable]`) instead of being trained on an empty set.
 
-**Migration notes (0.1.0 to 0.2.0).** 0.1.0 was never released, so nothing published changes; these are for code and
-data written against the development tree. Reinstall a source checkout (`pip install -e .`) after pulling: results name
+**Migration notes.** Nothing published changes; these are for code and data written against the development tree
+before the backtest engine. Reinstall a source checkout (`pip install -e .`) after pulling: results name
 the version recorded at installation:
 
 - `stats.random_null.unigram_pool` (also `quant_lab.stats.unigram_pool`) is factored out of the study runner,
@@ -755,7 +757,7 @@ the version recorded at installation:
 - `Validation.to_dict()` adds `can_conclude`, and `validate` may warn `hard_to_conclude`; the CLI's `validate`
   now reads the search ledger by default (`--ledger off` reads none). The golden `validate_*.json` outputs change.
 
-## 0.1.0 (never released)
+### The generic core
 
 The generic, point-in-time core, tested on synthetic data only.
 
