@@ -32,8 +32,6 @@ dependencies = [
   "scipy",
   "pandas<4",
   "pyarrow",
-  "statsmodels>=0.14,<0.15",
-  "scikit-learn",
   "pydantic>=2.7,<3",
   "pyyaml",
   "jinja2",
@@ -45,7 +43,8 @@ dependencies = [
 [project.optional-dependencies]
 embed = ["sentence-transformers"]
 market = ["myopenfund-market-data>=0.4.0,<0.5", "myopenfund-open-data-store[reader]>=0.6.0,<0.7"]
-dev = ["pytest", "pytest-socket", "hypothesis", "jsonschema", "ruff", "build", "twine"]
+# statsmodels: the tests check our inference against it; the package does not import it.
+dev = ["pytest", "pytest-socket", "hypothesis", "jsonschema", "statsmodels>=0.14,<0.15", "ruff", "build", "twine"]
 
 [project.scripts]
 quant-lab = "quant_lab.cli:main"

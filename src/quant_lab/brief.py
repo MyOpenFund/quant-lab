@@ -36,11 +36,14 @@ import pandas as pd
 import yaml
 
 from quant_lab.backtest.conclusion import (
+    LINK_QUESTION,
     REASONS,
     SENTENCE_PCT_DECIMALS,
     SHUFFLE_WORDS,
     conclusion_of,
+    conclusion_text_of,
     fill,
+    gain_questions_of,
 )
 from quant_lab.backtest.explain import explain_sheet, fmt_number, main_null, rule_sentences
 from quant_lab.backtest.journal import check_journal
@@ -54,6 +57,7 @@ from quant_lab.backtest.search import (
     SearchLedger,
     effective_family,
     family_variant_keys,
+    is_home_ledger,
     ledger_chain_broken,
     rename_hash,
     variant_key,
@@ -126,6 +130,9 @@ QUESTION = "Does this look right? Shall I run it? (yes / no)"
 DETAILS = "Ask for the details to see every setting."
 """The line before it: the Markdown is short, ``Recap.details`` is not."""
 
+IDEA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+"""[OURS] What an idea's id may be, whole: it names the sheet's file and the run directory."""
+
 RUN_SECONDS_PER_DECISION = 0.010
 """[OURS] Seconds a run takes per decision for one instrument, look-ahead test included, on 4 cores (measured: about 50
 for the 5,033 daily decisions of 20 years, 78 on a loaded machine)."""
@@ -156,9 +163,8 @@ METRIC_WORDS = {
 }
 PERCENT_METRICS = ("cagr", "volatility", "max_drawdown", "hit_rate", "costs")
 
-GAIN_QUESTION = "Does it gain?"
 CONCLUDE_QUESTION = "Can we conclude?"
-"""The two questions the engine's two sentences answer, shown above them."""
+"""The question after those of the gain block (``conclusion.gain.questions``)."""
 
 NEVER_TRADED = "The rule never bought or sold over this period."
 
@@ -309,12 +315,23 @@ def complete(draft: Mapping[str, Any], frozen: Frozen, *, idea_id: str) -> Strat
     filled here is ``default``. The data blocks come from ``frozen``; a draft may set an instrument class's
     other fields (``cost_bp``) and pick among the frozen names, nothing else (``[draft_other_data]``).
 
+    ``hypothesis.benchmark`` may be a frozen name alone (``SPY``): the question is then whether the rule beats it
+    (``active_return`` unless the draft says otherwise), and it is not traded unless the draft lists it.
+    The test then judges the lead over the benchmark itself (``evaluation.net_leg.against: cash``, the plain leg).
+
     A start before the first day the signal can be computed is moved to it, an end after the last price to that day.
-    ``[draft_incomplete]`` for what no default can settle or a block of the wrong kind; ``[history_too_short]`` when the
+    ``[draft_incomplete]`` for an ``idea_id`` that could not name a file (``IDEA_ID``), for what no default can settle or
+    a block of the wrong kind; ``[history_too_short]`` when the
     signal can be computed on no day, ``[prices_too_late]`` when no decision knows the price it needs, with what to
     change; ``[bad_sheet]`` with its problems for a sheet the engine would refuse."""
     if not isinstance(draft, Mapping):
         raise _refuse("draft_incomplete", "a draft holds the blocks of a sheet, by name")
+    if not isinstance(idea_id, str) or not IDEA_ID.fullmatch(idea_id):
+        raise _refuse(
+            "draft_incomplete",
+            "the idea's id names its files: start it with a letter or a digit, then only letters without accents, digits, "
+            "points, hyphens and underscores (for example weekly-dip)",
+        )
     _check_shape(draft)
     try:
         return _complete(draft, _verified(frozen), idea_id)
@@ -370,13 +387,15 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
     decided = {p: v for p, v in decided.items() if not _frozen_path(p, frozen)}
     raw.setdefault("schedule", {})["calendar"] = calendar
     decided.pop("schedule.calendar", None)
+    versus = _draft_benchmark(raw, frozen)
     universe = raw.setdefault("universe", {}).setdefault("static", {})
     if "entities" not in universe:
         if not frozen.entities:
             raise _refuse("draft_incomplete", "no instrument was found: there is nothing to test")
-        universe["entities"] = list(frozen.entities)
+        universe["entities"] = [e for e in frozen.entities if e != versus] or list(frozen.entities)
         path = "universe.static.entities"
-        decided[path] = chosen_by(path)  # the instruments the data were asked for
+        # the instruments the data were asked for; without the benchmark, the choice is ours and the recap says it
+        decided[path] = chosen_by(path) if len(universe["entities"]) == len(frozen.entities) else "default"
     fill("universe.static.selected_at", DEFAULTS["universe.static.selected_at"])
 
     # the signal, then what it needs
@@ -400,8 +419,16 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
         fill("schedule.daily", DEFAULTS["schedule.daily"])
     for name in raw["instruments"]:
         fill(f"instruments.{name}.cost_bp", DEFAULTS["cost_bp"])
+    if versus is not None and "quantity" not in raw["hypothesis"]:
+        raw["hypothesis"]["quantity"] = "active_return"
+        # naming a benchmark asks whether it is beaten
+        decided["hypothesis.quantity"] = chosen_by("hypothesis.benchmark")
     fill("hypothesis.quantity", DEFAULTS["hypothesis.quantity"])
     fill("hypothesis.direction", DEFAULTS["hypothesis.direction"])
+    if versus is not None and raw["hypothesis"]["quantity"] == "active_return":
+        # asked "does it beat SPY", the test judges the lead over SPY itself, not over SPY held at the rule's average
+        path = "evaluation.net_leg.against"
+        fill(path, "cash")
     for path in ("schedule.time", "execution.availability.cutoff_local", "cash.rate", "cash.short_borrow_bp",
                  "evaluation.useful_gain", "evaluation.nulls.draws", "evaluation.nulls.kind"):  # fmt: skip
         fill(path, DEFAULTS[path])
@@ -409,14 +436,15 @@ def _complete(draft: Mapping[str, Any], frozen: Frozen, idea_id: str) -> Strateg
         fill("evaluation.baselines", list(DEFAULTS["evaluation.baselines"]))
         fill("evaluation.equal_weight.exposure", DEFAULTS["evaluation.equal_weight.exposure"])
 
-    closes = _closes(frozen)
+    prices = _closes(frozen)
     names = [str(e) for e in universe["entities"]]
-    closes = closes[closes["entity"].isin(names)]
+    closes = prices[prices["entity"].isin(names)]
     if closes.empty:
         raise _refuse("draft_other_data", "none of the instruments of the draft is in the frozen data")
     need = _sessions_needed(model["name"], str(model["version"]), params)
     own = _own_price(raw["schedule"]["time"], calendar, min(closes["valid_date"]), max(closes["valid_date"]))
-    _fill_period(raw, decided, closes, calendar, need if own else need + 1)
+    against = prices[prices["entity"] == versus]
+    _fill_period(raw, decided, closes, calendar, need if own else need + 1, against)
     if raw["schedule"]["time"] == "close" and "close_margin" not in raw["schedule"]:
         coverable = _delays(closes, calendar)
         coverable = coverable[coverable <= MARGIN_MAX_MINUTES]
@@ -492,9 +520,35 @@ def _asks_short(params: Mapping[str, Any], portfolio: Mapping[str, Any]) -> bool
     )
 
 
-def _fill_period(raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, need: int) -> None:
+def _draft_benchmark(raw: dict, frozen: Frozen) -> str | None:
+    """The benchmark a draft names, written as the sheet names it, and refused when no price was frozen for it."""
+    given = raw.get("hypothesis", {}).get("benchmark")
+    if given is None:
+        return None
+    if isinstance(given, str):
+        given = {"entity": given}
+    given = raw["hypothesis"]["benchmark"] = {"instrument": next(iter(frozen.instruments)), **given}
+    entity = given.get("entity")
+    if entity not in frozen.entities:
+        raise _refuse(
+            "draft_other_data",
+            f"no price was frozen for {entity}, which the rule must beat: freeze it with the others",
+        )
+    return entity
+
+
+def _benchmark(sheet: StrategySheet) -> str | None:
+    """The benchmark of a question such as "does it beat SPY"."""
+    h = sheet.hypothesis
+    return None if h is None or h.benchmark is None else h.benchmark.entity
+
+
+def _fill_period(
+    raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, need: int, against: pd.DataFrame
+) -> None:
+    """The period, inside what the instruments' prices and the benchmark's (``against``) allow."""
     period = raw.setdefault("period", {})
-    last = max(closes["valid_date"])
+    last = min(max(x["valid_date"]) for x in (closes, against) if len(x))
     if "end" not in period or _day(period["end"], "period.end") > last:
         period["end"], decided["period.end"] = last, "default"
     end = _day(period["end"], "period.end")
@@ -505,6 +559,8 @@ def _fill_period(raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, 
             "history_too_short",
             f"the signal needs {need} days of prices and there are {have} up to {end}: use a shorter window or more years",
         )
+    if len(against):
+        usable = max(usable, min(against["valid_date"]))
     if "start" not in period or _day(period["start"], "period.start") < usable:
         period["start"], decided["period.start"] = usable, "default"
     start = _day(period["start"], "period.start")
@@ -512,7 +568,10 @@ def _fill_period(raw: dict, decided: dict, closes: pd.DataFrame, calendar: str, 
         raise _refuse("bad_period", f"the test would start on {start}, after its last day of prices, {end}")
     period["start"], period["end"] = start.isoformat(), end.isoformat()
     if "as_of" not in period:
-        period["as_of"], decided["period.as_of"] = _as_of(closes, end, calendar).isoformat(), "default"
+        period["as_of"], decided["period.as_of"] = (
+            _as_of(pd.concat([closes, against]), end, calendar).isoformat(),
+            "default",
+        )
 
 
 def write_sheet(sheet: StrategySheet, frozen: Frozen) -> Path:
@@ -904,23 +963,47 @@ def _useful(sheet: StrategySheet) -> str:
     return f"; {_USEFUL[h.direction]} under {_percent(effective_useful_gain(sheet))} a year counts as nothing useful"
 
 
+def _the_question(sheet: StrategySheet) -> str:
+    """The question the test judges, in the words of the answer."""
+    h = sheet.hypothesis
+    if h is None:
+        return "none, so the engine cannot conclude"
+    if h.quantity == "signal_link":
+        return LINK_QUESTION[0].lower() + LINK_QUESTION[1:]
+    other = _benchmark(sheet) if h.quantity in ("active_return", "alpha") else "cash"
+    if h.direction == "less":
+        return f"does it do worse than {other}?"
+    if h.direction == "two_sided":
+        return f"does it differ from {other}?"
+    return "does it make money, more than cash?" if other == "cash" else f"does it beat {other}?"
+
+
 def _judged(sheet: StrategySheet) -> str:
     h = sheet.hypothesis
     if h is None:
         return "nothing: without a question put to it, the engine cannot conclude"
-    if (h.quantity, h.direction, h.threshold) != ("excess_return", "greater", 0.0):
-        return explain_sheet(sheet).hypothesis_sentence.rstrip(".") + _useful(sheet)
-    leg = sheet.evaluation.net_leg
-    if leg.against != "equal_weight":
-        return f"cash{_useful(sheet)}"
+    leg, name = sheet.evaluation.net_leg, _benchmark(sheet)
+    margin = f" plus {fmt_number(h.threshold)} a session" if h.threshold else ""
+    if h.quantity == "signal_link":
+        return explain_sheet(sheet).hypothesis_sentence.rstrip(".")
+    if h.quantity == "alpha":
+        return f"{name} held in proportion to the rule's market exposure{margin}{_useful(sheet)}"
     long, short = _sides(sheet)
+    if h.quantity == "active_return":
+        said = f"{name} held all the time{margin}"
+        if leg.against == "equal_weight":
+            said += (f"; or, when the rule holds on average {_percent(leg.exposure_threshold)} of the money more or less than "
+                     f"all of it, {name} held at that average")  # fmt: skip
+        return said + _useful(sheet)
+    if leg.against != "equal_weight":
+        return f"cash{margin}{_useful(sheet)}"
     over = f"more than {_percent(leg.exposure_threshold)} of the money on average"
     when = (f"what the rule buys less what it sells short is {over}" if long and short
             else f"the rule sells short {over}" if short else f"the rule holds {over}")  # fmt: skip
     same = (
         f"the same instrument{'' if _alone(sheet) else 's'} {'sold short' if short and not long else 'held'}"
     )
-    return f"cash; or, when {when}, {same} all the time at that average{_useful(sheet)}"
+    return f"cash{margin}; or, when {when}, {same} all the time at that average{_useful(sheet)}"
 
 
 def _alone(sheet: StrategySheet) -> bool:
@@ -942,6 +1025,10 @@ def _beside(sheet: StrategySheet) -> str:
     return ", ".join(names).replace(
         "equal_weight", f"the instruments in equal shares (exposure {ev.equal_weight.exposure})"
     )
+
+
+def _cutoff_words(sheet: StrategySheet) -> str:
+    return f"a decision from {sheet.execution.availability.cutoff_local} on is done a session later"
 
 
 def _frequency(sheet: StrategySheet) -> tuple[str, str]:
@@ -982,7 +1069,13 @@ def sheet_details(
         ):
             r.add(what, value if isinstance(value, str) else _percent(value), f"portfolio.{field}")
     st = sheet.universe.static
-    r.add("Instruments", ", ".join(st.entities) if st else _named(sheet),
+    versus = _benchmark(sheet)
+    beside = ""
+    if st and versus and versus not in st.entities:
+        ours = r.by("universe.static.entities") == "default"  # the draft did not say whether it is bought too
+        more = ", not bought; to buy it too, list it among the instruments" if ours else ""
+        beside = f" ({versus}: only to compare{more})"
+    r.add("Instruments", f"{', '.join(st.entities)}{beside}" if st else _named(sheet),
           "universe.static.entities" if st else "universe.members")  # fmt: skip
     r.add("From", sheet.period.start.isoformat(), "period.start")
     r.add("To", f"{sheet.period.end.isoformat()} ({_years(sheet)})", "period.end")
@@ -992,14 +1085,14 @@ def sheet_details(
           also=("schedule.time", "execution.availability"))  # fmt: skip
     delay, a = "execution.availability", sheet.execution.availability
     if a != type(a)():
-        said = (
-            []
-            if a.cutoff_local == "close"
-            else [f"a decision from {a.cutoff_local} on is done a session later"]
-        )
-        if a.lag_sessions:
-            said.append(f"every order waits {_plural(a.lag_sessions, 'more session')}")
-        r.add("Delay", "; ".join(said), delay)
+        said, paths = [], []
+        if a.cutoff_local != "close":
+            said.append(_cutoff_words(sheet))
+            paths.append(f"{delay}.cutoff_local")
+        if a.lag_sessions:  # the day an order is done, in the row above, has it already
+            said.append(f"every order waits {_plural(a.lag_sessions, 'session')}, counted in the row above")
+            paths.append(f"{delay}.lag_sessions")
+        r.add("Delay", "; ".join(said), *paths)
     several = len(sheet.instruments) > 1
     for name, c in sheet.instruments.items():
         cost = (
@@ -1019,7 +1112,16 @@ def sheet_details(
               "cash.financing_spread_bp")  # fmt: skip
     rate = sheet.cash.rate
     r.add("Cash earns", "nothing" if rate is None else f"the rate in series {rate.series_id}", "cash.rate")
-    r.add("Judged against", _judged(sheet), "hypothesis", also=("evaluation.net_leg.exposure_threshold",))
+    h = sheet.hypothesis
+    asked = [f"hypothesis.{f}" for f in ("quantity", *(("benchmark",) if _benchmark(sheet) else ()),
+             *(("direction",) if h is not None and h.direction != "greater" else ()))]  # fmt: skip
+    r.add("The question", _the_question(sheet), *asked, also=("hypothesis",))
+    r.add(
+        "Judged against",
+        _judged(sheet),
+        *asked,
+        also=("evaluation.net_leg.exposure_threshold", "evaluation.net_leg.against"),
+    )
     r.add("Useful from", f"{_percent(effective_useful_gain(sheet))} a year", "evaluation.useful_gain")
     r.add("Shown beside", _beside(sheet), "evaluation.baselines", also=("evaluation.equal_weight.exposure",))
     draws = sheet.evaluation.nulls.draws
@@ -1105,7 +1207,8 @@ def _short_rows(sheet: StrategySheet, r: _Rows) -> Iterator[RecapRow]:
     yield full["Instruments"]
     yield RecapRow("Period", f"{full['From'].choice} to {full['To'].choice}", by(start="From", end="To"))
     often, when = full["Decides"].choice, full["Trades"].choice
-    delay = f"; {full['Delay'].choice}" if "Delay" in full else ""
+    # the sessions an order waits are in ``when`` already
+    delay = f"; {_cutoff_words(sheet)}" if sheet.execution.availability.cutoff_local != "close" else ""
     yield RecapRow("Trades", f"{often}, {when}{delay}", by(frequency="Decides", time="Trades", delay="Delay"))
     costs = [x for x in r.rows if x.what.startswith("Costs")]
     said = [x.choice if len(costs) == 1 else f"{x.what[7:-1]}: {x.choice}" for x in costs]
@@ -1118,6 +1221,7 @@ def _short_rows(sheet: StrategySheet, r: _Rows) -> Iterator[RecapRow]:
         parts.append(("borrowing", loan.by))
     said.append(f"cash earns {full['Cash earns'].choice}")
     yield RecapRow("Costs and cash", "; ".join(said), _by_parts(*parts, ("cash", full["Cash earns"].by)))
+    yield full["The question"]
     yield RecapRow("Compared with", f"{full['Judged against'].choice}; shown beside: {full['Shown beside'].choice}",
                    by(judgement="Judged against", useful_gain="Useful from", shown_beside="Shown beside"))  # fmt: skip
     yield from (x for x in r.rows if x.what.startswith("Also set"))
@@ -1230,9 +1334,14 @@ class Recap:
 
 
 def recap(
-    sheet: StrategySheet, frozen: Frozen, *, ledger: str | Path | Literal[False] | None = None
+    sheet: StrategySheet,
+    frozen: Frozen,
+    *,
+    ledger: str | Path | Literal[False] | None = None,
+    usual_ledger: bool = False,
 ) -> Recap:
-    """The recap of ``sheet`` on ``frozen``. ``ledger`` as for a run: a directory, ``None`` for the default one,
+    """The recap of ``sheet`` on ``frozen``. ``usual_ledger``: the ledger read is the caller's usual one (a server that keeps
+    its own), so nothing is said of the home directory's. ``ledger`` as for a run: a directory, ``None`` for the default one,
     ``False`` for none (the try number is then unknown). It writes nothing.
 
     ``[recap_other_data]`` for a sheet that does not read the frozen folder, ``[sheet_invalid]`` with its
@@ -1249,14 +1358,15 @@ def recap(
         err = _refuse("sheet_invalid", f"this test cannot run: {what}")
         err.problems = tuple(v.errors)
         raise err
-    closes = _closes(frozen)
-    closes = closes[closes["entity"].isin(sheet.universe.static.entities)]
-    as_of = _as_of(closes, sheet.period.end, sheet.schedule.calendar)
+    prices = _closes(frozen)
+    closes = prices[prices["entity"].isin(sheet.universe.static.entities)]
+    read = prices[prices["entity"].isin([*sheet.universe.static.entities, _benchmark(sheet)])]
+    as_of = _as_of(read, sheet.period.end, sheet.schedule.calendar)
     silent = ["sources", *(f"instruments.{n}.{k}" for n, block in frozen.instruments.items() for k in block)]
     if sheet.period.as_of == as_of:
         silent.append("period.as_of")
     details, rows = sheet_details(sheet, silent=tuple(silent))
-    number, new, words, more = _try(sheet, catalog, ledger)
+    number, new, words, more = _try(sheet, catalog, ledger, usual_ledger)
     tried = RecapRow("Try", words, "–")
     shuffle = next(x.by for x in details if x.what == "Shuffle test")
     concluded = v.can_conclude if number is None else can_conclude_after(sheet, number, not new)
@@ -1317,11 +1427,50 @@ def _same_data(sheet: StrategySheet, frozen: Frozen) -> None:
     if sheet.schedule.calendar != _calendar(frozen):
         raise refuse("the sheet's calendar is not the frozen data's")
     st = sheet.universe.static
-    if st is None or not set(st.entities) <= set(frozen.entities):
+    if st is None or not {*st.entities, _benchmark(sheet) or st.entities[0]} <= set(frozen.entities):
         raise refuse("the sheet's instruments are not all in the frozen folder")
 
 
-def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None, str, list[str]]:
+OTHER_LEDGER = (
+    "The usual ledger holds earlier tries of this idea, and this count reads another one: they are not in it."
+)
+EMPTY_LEDGER = "The ledger of tries is empty: if tries were made elsewhere, or in a session whose files are gone, they are not counted."
+"""What makes a count of tries too low, said where the count is shown."""
+
+
+def _tried_in_the_usual_ledger(family: str | None) -> bool:
+    """Whether the home ledger holds runs of this idea: said beside a count read in another ledger. A server that keeps its
+    own ledger has none there, and hears nothing."""
+    try:
+        return bool(
+            family_variant_keys(SearchLedger(Path.home() / ".quant-lab" / "ledger").entries(), family)
+        )
+    except (QuantLabError, OSError, UnicodeDecodeError, RuntimeError):
+        return False
+
+
+def _count_note(result, usual_ledger: bool = False) -> str | None:
+    """Why the count of tries a run stored may be too low, or None: more tests in its ledger than in its idea, tries of
+    the idea in the usual ledger when the run used another (``ledger_not_default``), or a ledger that held nothing before."""
+    counts = (result.search or {}).get("counts")
+    if not counts:
+        return None
+    said, whole = [], counts["ledger_variants"]
+    if counts.get("family") is not None and whole > counts["family_variants"]:
+        said.append(f"{whole} tests in all were recorded in this ledger at the run: a try of this idea under another name "
+                    "is not in its count.")  # fmt: skip
+    apart = any(d.code == "ledger_not_default" for d in result.disclosures)
+    if apart and not usual_ledger and _tried_in_the_usual_ledger(counts.get("family")):
+        said.append(OTHER_LEDGER)
+    elif counts["ledger_runs"] == 1:
+        said.append("It was the first test in this ledger: if tries were made elsewhere, or in a session whose files are "
+                    "gone, they are not counted.")  # fmt: skip
+    return " ".join(said) or None
+
+
+def _try(
+    sheet: StrategySheet, catalog, ledger, usual_ledger: bool = False
+) -> tuple[int | None, bool | None, str, list[str]]:
     """``(number, new, words, notes)`` from the ledger, keyed as the run will be (``search.variant_key``)."""
     if ledger is False:
         return None, None, "not counted: no ledger is read", []
@@ -1347,15 +1496,21 @@ def _try(sheet: StrategySheet, catalog, ledger) -> tuple[int | None, bool | None
     seen = family_variant_keys(entries, family)
     number, new = len(seen | {key}), key not in seen
     of = "in the whole ledger" if family is None else "of this idea"
+    whole = len(family_variant_keys(entries, None) | {key})
+    beside = f"; {whole} tests in all recorded here" if family is not None and whole > number else ""
     same = rename_hash(sheet)
     others = sorted({e.family or e.sheet_id for e in entries if e.kind == "start" and e.rename_hash == same
                      and e.data_fingerprint == data and (e.family or e.sheet_id) != family})  # fmt: skip
     notes = [f"This same test was already run under another name ({others[0]}): its tries are not in this count."
              ] if others and family is not None else []  # fmt: skip
+    if not usual_ledger and not is_home_ledger(ledger or None) and _tried_in_the_usual_ledger(family):
+        notes.append(OTHER_LEDGER)
+    elif not any(e.kind == "start" for e in entries):
+        notes.append(EMPTY_LEDGER)
     if new:
-        return number, True, f"{_ordinal(number)} {of}", notes
+        return number, True, f"{_ordinal(number)} {of}{beside}", notes
     tries = "1 try" if number == 1 else f"{number} tries"
-    return number, False, f"already run: it adds none to the {tries} {of}", notes
+    return number, False, f"already started: it adds none to the {tries} {of}{beside}", notes
 
 
 def _ordinal(n: int) -> str:
@@ -1364,7 +1519,7 @@ def _ordinal(n: int) -> str:
 
 
 def _coverage(sheet: StrategySheet, frozen: Frozen) -> Iterator[dict[str, Any]]:
-    used = set(sheet.universe.static.entities)
+    used = {*sheet.universe.static.entities, _benchmark(sheet)}
     for c in frozen.coverage:
         if c.found and c.entity not in used:
             continue
@@ -1402,6 +1557,13 @@ def _data_notes(sheet: StrategySheet, frozen: Frozen, closes: pd.DataFrame) -> I
                f"it needs {need} of them.{last}")  # fmt: skip
     elif last:
         yield last.strip()
+    versus = _benchmark(sheet)
+    reach = {c.entity: (c.first, c.last) for c in frozen.coverage if c.found}.get(versus)
+    if reach is not None and versus not in used:
+        if start == reach[0] and usable is not None and usable < start:
+            yield f"The test starts on {start}, the first day of prices of {versus}, which it is compared with."
+        if end == reach[1] and end < max(closes["valid_date"]):
+            yield f"The test ends on {end}, the last day of prices of {versus}, which it is compared with."
     if usable is None or usable > start:
         yield f"The signal cannot be computed before {usable or 'the end'}: the test holds cash until then."
     stale = sheet.universe.delisting
@@ -1410,7 +1572,7 @@ def _data_notes(sheet: StrategySheet, frozen: Frozen, closes: pd.DataFrame) -> I
         if not c.found:
             yield f"{c.asked} was not found, and the test runs without it: {c.note or 'no reason given'}."
             continue
-        if c.entity not in used:
+        if c.entity not in used and c.entity != versus:
             yield f"{c.entity} is in the data and is not part of this test."
             continue
         if c.missing_sessions:
@@ -1418,6 +1580,8 @@ def _data_notes(sheet: StrategySheet, frozen: Frozen, closes: pd.DataFrame) -> I
             yield f"{c.entity}: {days} no price between {c.first} and {c.last}."
         if c.note:
             yield f"{c.entity}: {c.note}"
+        if c.entity not in used:
+            continue  # the benchmark: held, not traded by the rule
         own = _first_usable(closes, [c.entity], need)
         if len(used) > 1 and (own is None or own > start):
             yield (
@@ -1555,21 +1719,29 @@ def _with_plain(step: Mapping[str, Any]) -> dict[str, Any]:
     return {"plain": f"{step['action']}: {step['why']}", **step}
 
 
-def short_answer(run_dir: str | Path) -> dict[str, Any]:
+def short_answer(run_dir: str | Path, *, usual_ledger: bool = False) -> dict[str, Any]:
     """What to say first of a completed run, every figure as the engine stored it.
 
     ``warning`` (one sentence to say before any figure: a look-ahead test that failed, a bankruptcy, a run that cannot
     be judged or was not recorded; else None), ``asked`` (the metrics of ``brief.asked_for``: ``metric``, ``label``, ``value``, and ``text`` to read out),
-    ``worst_fall``, ``gain`` and ``conclusion`` (the engine's two sentences), ``try_number`` (the tries of the idea
-    counted at the run, None when it was not recorded), ``next`` (``conclusion.next``, ``plain`` being the
+    ``worst_fall``, ``questions`` (does it make money, does it beat what it is compared with: each
+    ``{id, question, answer, text}``, in the order to say them), ``rebuilt`` (the sentence to say with them when an older result answered in one line and they are worked out again
+    from its stored figures, else None), ``gain`` (the line as stored) and ``conclusion`` (the
+    engine's sentences), ``try_number`` (the tries of the idea
+    counted at the run, None when it was not recorded), ``count_note`` (why that count may be too low, to say with it;
+    else None; ``usual_ledger`` as for ``recap``), ``next`` (``conclusion.next``, ``plain`` being the
     sentence to read out), ``never_traded`` with its
     ``sentence``. ``[run_not_completed]`` for a run that is not finished; ``[journal_check_failed]`` when its
     journal fails the check, for no figure can then be given."""
-    from quant_lab.backtest.jobs import require_completed
+    from quant_lab.backtest.jobs import INTERRUPTED, STATUS_FILE, observed_status, require_completed
 
     d = Path(run_dir)
     if not d.is_dir():
         raise _refuse("bad_result", f"no run directory {d.name!r}")
+    if (d / STATUS_FILE).is_file() and observed_status(d).get("error") == INTERRUPTED:
+        raise _refuse(
+            "run_not_completed", f"the run in {d.name!r} was stopped before its end: run the sheet again"
+        )
     require_completed(d)
     result = load_strategy_result(d / "result.json")
     check = check_journal(d)
@@ -1580,41 +1752,52 @@ def short_answer(run_dir: str | Path) -> dict[str, Any]:
     brief = None if sheet is None else sheet.brief
     asked = DEFAULTS["brief.asked_for"] if brief is None else brief.asked_for
     block = conclusion_of(result)
+    questions, rebuilt = gain_questions_of(body := result.model_dump(mode="json", by_alias=True), block)
     counts = (result.search or {}).get("counts") or {}
     with (d / "journal.jsonl").open(encoding="utf-8") as fh:
         never = not any(json.loads(line).get("trades") for line in fh if line.strip())
     return {
-        "warning": _answer_warning(result),
+        "warning": _answer_warning(result, block),
         "asked": [_figure(m, result.metrics.get(m)) for m in asked],
         "worst_fall": _figure("max_drawdown", result.metrics.get("max_drawdown")),
         "gain": result.plain.gain_text or (block.get("gain") or {}).get("text"),
-        "conclusion": result.plain.conclusion_text or block.get("text"),
+        "questions": questions,
+        "rebuilt": rebuilt,
+        "conclusion": conclusion_text_of(body, block) or result.plain.conclusion_text,
         "try_number": counts.get("family_variants"),
+        "count_note": _count_note(result, usual_ledger),
         "next": [_with_plain(a) for a in block.get("next") or []],
         "never_traded": never,
         "sentence": NEVER_TRADED if never else None,
     }
 
 
-def _answer_warning(result) -> str | None:
-    said = []
+def _answer_warning(result, block: Mapping[str, Any]) -> str | None:
+    """``block``: the run's conclusion; when it cannot answer, its reasons are said too."""
+    said: dict[str, str] = {}
     if (result.lookahead_test or {}).get("status") == "failed":
-        said.append(
+        said["lookahead_failed"] = (
             "the look-ahead test failed (the model read data from after its decisions), so these figures are not a gain"
         )
     decision = result.decision or {}
     broke = decision.get("bankrupt")
     if broke:
-        said.append(f"the book went bankrupt on {broke['session']}")
+        said["bankrupt"] = f"the book went bankrupt on {broke['session']}"
     if (result.search or {}).get("counts") is None:
-        said.append(REASONS["not_recorded"][0])
+        said["not_recorded"] = REASONS["not_recorded"][0]
     known = {"lookahead_failed", "bankrupt", "not_recorded"}
     for code in decision.get("degraded_reasons") or decision.get("not_enough_data") or []:
         if code not in known:
-            said.append(REASONS[code][0] if code in REASONS else str(code).replace("_", " "))
+            said[code] = REASONS[code][0] if code in REASONS else str(code).replace("_", " ")
     if not decision:
-        said.append(REASONS["evaluation_not_run"][0])
-    text = "; ".join(dict.fromkeys(said))
+        said["evaluation_not_run"] = REASONS["evaluation_not_run"][0]
+    if block.get("status") == "cannot_answer":
+        for r in block.get("reasons") or []:
+            if (
+                r["code"] != "nulls_not_run"
+            ):  # it only waits for its shuffle test: the conclusion and the next step say so
+                said.setdefault(r["code"], r["text"])
+    text = "; ".join(dict.fromkeys(said.values()))
     return f"{text[0].upper()}{text[1:]}." if text else None
 
 
@@ -1626,10 +1809,14 @@ def answer_markdown(answer: Mapping[str, Any]) -> str:
     lines += [answer["sentence"]] if answer["never_traded"] else []
     said = ", ".join(f"{f['label']} {f['text']}" for f in figures)
     lines.append(f"{said[0].upper()}{said[1:]}.")
-    for question, reply in ((GAIN_QUESTION, answer["gain"]), (CONCLUDE_QUESTION, answer["conclusion"])):
-        lines += [f"**{question}**", reply] if reply else []
+    for x in answer["questions"]:
+        lines += [f"**{x['question']}**", x["text"]]
+    lines += [answer["rebuilt"]] if answer["rebuilt"] else []
+    for x in [{"question": CONCLUDE_QUESTION, "text": answer["conclusion"]}]:
+        lines += [f"**{x['question']}**", x["text"]] if x["text"] else []
     if (n := answer["try_number"]) is not None and n > 1:
-        lines.append(f"{n} tries of this idea so far.")
+        lines.append(f"{n} tries of this idea counted at this run.")
+    lines += [answer["count_note"]] if answer["count_note"] else []
     if answer["next"]:
         steps = [f"- {a['plain'][0].upper()}{a['plain'][1:]}." for a in answer["next"]]
         lines.append("\n".join(["What could come next:", "", *steps]))

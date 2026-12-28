@@ -26,10 +26,11 @@ aside to ``entries.partial-<instant>`` before appending (its run counts as kille
 newline that is a whole entry continuing the chain is not a crash: the next write refuses it
 (``[ledger_partial_line_valid]``). Entries carry no absolute path and no host name.
 
-A **variant** is a distinct ``(variant hash, data fingerprint, model code version, replay hash)``
-(``variant_key``): the same sheet on other data, with other model code, or replaying other predictions is
-another trial, while an edit of a field the variant hash leaves out (``sheet.VARIANT_HASH_EXCLUDED``: null
-draws, baselines, ...) is the same trial run again. A start entry written before entries carried a variant
+A **variant** is a distinct ``(variant hash, data fingerprint, model code, replay hash)`` (``variant_key``): the
+same sheet on other data, with other model code, or replaying other predictions is another trial. An upgrade of
+quant-lab makes one only when it changed what a shipped model computes (``SIGNAL_CHANGED_IN``), and an edit of a field
+the variant hash leaves out (``sheet.VARIANT_HASH_EXCLUDED``: null draws, baselines, ...) is the same trial run again.
+A start entry written before entries carried a variant
 hash keys by its sheet hash. Optional fields absent from an entry (``variant_hash``) are left out of its
 canonical JSON, so an older line re-hashes to its stored ``hash``. Counts and trials of a run are computed on
 its **prefix** (``ledger_prefix``): the entries up to and including its own completion entry, so they do not
@@ -42,12 +43,14 @@ recorded after the run, its corrected p then and now), from the run's start entr
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import importlib
 import io
 import json
 import math
 import os
+import re
 import struct
 import time
 import uuid
@@ -297,11 +300,49 @@ def _finite_or_none(x: float) -> float | None:
     return x if math.isfinite(x) else None
 
 
+SIGNAL_CHANGED_IN: tuple[str, ...] = ()
+"""The releases of quant-lab (``"X.Y.Z"``) that changed what a model it ships computes on the same data [OURS]: a run
+of an earlier release and one of a later release are two variants. The recorded source hash covers the model's own
+module only, not the formulas, the measures and the graphs it calls. ``tests/contract/test_signal_sources.py`` fails
+when one of those sources changes, until someone has decided whether the release goes here."""
+
+
+def _signal_epoch(version: str | None) -> str | None:
+    """How many of ``SIGNAL_CHANGED_IN`` a recorded quant-lab version holds. A checkout records no version: it is the
+    releases' own while no release changed a signal, and apart from them after (one variant too many rather than one
+    too few). A version that is not three numbers stands for itself."""
+    if version is None:
+        return None if SIGNAL_CHANGED_IN else "0"
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return version
+    release = tuple(map(int, version.split(".")))
+    return str(sum(tuple(map(int, v.split("."))) <= release for v in SIGNAL_CHANGED_IN))
+
+
+def _model_code(code: dict[str, str | None] | None) -> tuple[str, str | None]:
+    """What of a recorded model code version makes another trial [OURS]: all of it for a plugin (its version also
+    stands for the modules its model's own source leaves out); for a model quant-lab ships, its source and
+    ``SIGNAL_CHANGED_IN``. So a mere upgrade of quant-lab, or the move from an installed package to a checkout, is not
+    a try. A record without a source hash is kept whole."""
+    own = code and (code.get("distribution") is None or code["distribution"] in _own_names())
+    if not own or not re.fullmatch(r"[0-9a-f]{64}", code.get("source_sha256") or ""):
+        return _dumps(code), None
+    return code["source_sha256"], _signal_epoch(code.get("version"))
+
+
+@functools.lru_cache(maxsize=1)
+def _own_names() -> frozenset[str]:
+    from quant_lab.study.runner import own_distribution
+
+    return frozenset(own_distribution())
+
+
 def variant_key(start: LedgerEntry) -> tuple:
     """What makes a start entry's run another trial: the variant hash (the sheet hash for an entry written
-    before it), the data fingerprint, the model code version and the replay hash."""
+    before it), the data fingerprint, the model code (``_model_code``: an upgrade of quant-lab that
+    changes no signal is not a trial) and the replay hash."""
     v = start.variant_hash if start.variant_hash is not None else start.sheet_hash
-    return (v, start.data_fingerprint, _dumps(start.model_code_version), start.replay_sha256)
+    return (v, start.data_fingerprint, _model_code(start.model_code_version), start.replay_sha256)
 
 
 INFERENCE_HASH_BLOCKS = ("hypothesis", "evaluation", "seed")

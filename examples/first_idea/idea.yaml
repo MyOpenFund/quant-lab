@@ -1,0 +1,11 @@
+# "Buy the fund when it dips, but only if its trend is up. I want to beat the index."
+id: buy-the-dips
+signal:
+  model:
+    name: rule
+    params:
+      long_when: close > average(close, 200) and rsi(5) < 30
+      exit_when: close > average(close, 10)
+      hold: until_opposite
+hypothesis:
+  benchmark: INDEX

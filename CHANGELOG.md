@@ -1,6 +1,55 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-27)
+
+- **Making money and beating the reference are two questions.** A result said "Does it gain? Yes" of a strategy that lost
+  money but less than what it was compared with. It now answers "Does it make money?" and "Does it beat …?", each with its own
+  yes or no, then "Can we conclude?", which names what it judges ("this lead over SPY", not "this gain"). The benchmark question
+  comes first when the hypothesis is about one; against cash that earns nothing the money question stands alone. New
+  fields: `conclusion.gain.questions`, `judged`, `reference_words`, `benchmark_compounded`, and `questions` in the short
+  answer. `gains`, the status and every other stored field keep their meaning; results already written keep their words, and the
+  short answer and the report work the two questions out again from their stored figures, saying so.
+- **A lead that is only a bigger position says so.** Beside a benchmark, an average position far from 100 % is told ("On average
+  it held 200 % of the money"), a comparison at the rule's average position also gives what simply holding the instrument
+  made (`conclusion.gain.holding_compounded`), and what the market explains is said without beta or alpha.
+- **Beat a benchmark from a draft.** `hypothesis: {benchmark: SPY}` is enough: the question becomes whether the idea beats SPY,
+  which is compared with and not traded ("SPY: only to compare"). The test judges the lead over SPY
+  itself. The recap has a row that says which question the test answers. The guide from an idea to a test asks "make money, or
+  beat something?" when the person's words leave it open.
+- **The sentence on costs** ("the costs turn it into a loss") was decided on average days and shown beside compounded figures:
+  it appeared when the costs were too small to explain the gap shown. It now uses the figures shown, and gives the costs.
+- "The matched book" is now said in plain words: the same instrument held all the time at the same average position.
+- **Two packages fewer to install.** `statsmodels` and `scikit-learn` are no longer required: quant-lab does not import
+  them (the tests still check the inference against statsmodels). quant-lab now installs beside any version of either. New
+  results and reports no longer list their versions in `environment.packages`; results already written keep them. No figure
+  changes.
+- **A count of tries that may be too low says so.** The recap gives the whole ledger's count beside the idea's ("1st of this
+  idea; 11 tests in all recorded here") and says when the ledger is empty, or when the usual one holds other tries of the idea; the
+  short answer has it in `count_note`.
+- **After "cannot conclude", no step invites another version.** Accepting comes first; "try a calmer version" and "try other
+  instruments" are gone. A longer period is offered with the years it takes, and only when there are more prices and they
+  could settle it.
+- **From a review of 0.1.0.** An idea's `id` that cannot name a file is refused before anything is written. `backtest run`
+  checks the frozen prices wherever the sheet lies, and prints a `run_dir` the next command can take. A delay is said once
+  and is the person's when they set it. The short answer warns before every "cannot answer", except a run that only waits for
+  its shuffle test, and tells a killed run from one still running. No step points to a benchmark comparison without a
+  benchmark. The guide's commands work as written.
+- **A server's own ledger.** `recap` and `short_answer` take `usual_ledger=True` (`QUANT_LAB_LEDGER_IS_HOME=1` for the command
+  line): nothing is then said of the home directory's.
+- The README starts with one idea, from a price file to an answer; new example `examples/first_idea`.
+- **An upgrade is no longer a try.** With an installed package, running an unchanged sheet again after an upgrade of
+  quant-lab counted as one more variant in the search ledger, disclosed as "another seed or another sheet id", and could
+  move the deflated Sharpe ratio. An upgrade now counts only when a release in between changed what
+  the shipped models compute (`search.SIGNAL_CHANGED_IN`, none yet; a test asks at every edit of their sources) or the
+  model's own source; a model of a plugin still counts again when its package version changes. Existing ledgers are read
+  with the new rule, nothing in them is rewritten: a sheet run under several versions may count fewer variants, also when
+  an earlier result is read again.
+
+## 0.1.0 (2026-12-27)
+
+The first version on PyPI. Three parts: from an idea to an answer, the backtest engine, then the generic core it is built on.
+
+### From an idea to an answer
 
 - **Plainer first words after a run.** Each step of `conclusion.next` has `plain`, a sentence without a field name that says
   whether it counts as a new try; the short answer and the report use it, and the conclusion says "run the shuffle test with
@@ -46,10 +95,6 @@
   their three hashes.
 - `MarketReader.total_return_printed`: the total returns and which sessions hold a price.
 - `examples/rules`: six sheets, one per family of ideas.
-
-## 0.1.0 (2026-12-27)
-
-The first version on PyPI. Two parts: the backtest engine, then the generic core it is built on.
 
 ### The backtest engine
 

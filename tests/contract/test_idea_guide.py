@@ -92,8 +92,26 @@ def test_every_sheet_field_exists():
 
 @pytest.mark.skipif(bool(PENDING), reason=f"the sheet has no {sorted(PENDING)} yet")
 def test_every_sheet_block_is_accepted():
-    for fragment in FRAGMENTS:
+    for fragment in FRAGMENTS:  # a draft may name its benchmark alone: ``complete`` writes the rest
+        h = fragment.get("hypothesis", {})
+        if isinstance(h.get("benchmark"), str):
+            ref = {"instrument": "stock", "entity": h["benchmark"]}
+            fragment = {
+                **fragment,
+                "hypothesis": {"quantity": "active_return", "direction": "greater", "benchmark": ref},
+            }
         StrategySheet.model_validate({**SHEET_EXAMPLES[0], **fragment})
+
+
+def test_every_draft_of_the_guide_is_completed(tmp_path):
+    """What the guide tells a client to write becomes a sheet and a recap."""
+    from brief_world import freeze
+    from quant_lab.brief import complete, recap
+
+    frozen = freeze(tmp_path, ("QQQ", "IWM", "SPY"))
+    for fragment in (f for f in FRAGMENTS if "signal" in f):
+        r = recap(complete(fragment, frozen, idea_id="idea"), frozen, ledger=False)
+        assert ("does it beat SPY?" in r.to_markdown()) is ("hypothesis" in fragment)
 
 
 @pytest.mark.skipif(absent(RULES), reason="the formula reader is not in this version yet")
@@ -144,3 +162,13 @@ def test_the_guide_keeps_its_rules():
     assert "—" not in GUIDE and re.findall(r"\b(?:MUST|NEVER|ALWAYS|IMPORTANT|NOT)\b", GUIDE) == []
     private = r"spec §|\bplan\b|\btask[ -]\d|\blane\b|chantier|\bphase \d"
     assert re.findall(private, low) == []
+
+
+def test_the_commands_of_the_guide_are_those_of_the_command_line():
+    """The first example has the ``id`` a draft needs, and its freeze command reads a file such as example 4's."""
+    from quant_lab.cli import _parser
+
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", FRAGMENTS[0]["id"])
+    (command,) = [body for lang, body in FENCE.findall(GUIDE) if lang == "sh"]
+    args = _parser().parse_args(command.split()[1:])
+    assert args.instruments and dict(args.columns) == {"close": "Dernier"}

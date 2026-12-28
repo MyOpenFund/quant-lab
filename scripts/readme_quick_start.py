@@ -21,6 +21,8 @@ from pathlib import Path
 
 HEADING = "## Quick start"
 EXPECTED = (
+    "quant-lab-examples/first_idea/frozen/runs/backtest/buy-the-dips/result.json",
+    "quant-lab-examples/first_idea/frozen/runs/backtest/buy-the-dips/backtest-report-*.html",
     "quant-lab-examples/price_momentum/runs/backtest/price-momentum/result.json",
     "quant-lab-examples/price_momentum/runs/backtest/price-momentum/backtest-report-*.html",
     "quant-lab-examples/event_synthetic/runs/confirmatory/result.json",

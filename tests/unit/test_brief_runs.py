@@ -6,11 +6,14 @@ import hashlib
 import json
 import re
 import shutil
+from datetime import date
 
 import pytest
 import yaml
 
 from brief_world import IDEAS, freeze, rule
+from quant_lab.backtest import validate_sheet
+from quant_lab.backtest.sheet import build_sheet_catalog
 from quant_lab.brief import NEVER_TRADED, answer_markdown, complete, recap, short_answer, write_sheet
 from quant_lab.cli import main
 from quant_lab.errors import QuantLabError
@@ -222,7 +225,7 @@ def edited(run_dir, out, **change):
 
 
 def test_a_sound_run_has_no_warning(world):
-    a = short_answer(world[0] / "one")
+    a = short_answer(world[0] / "two")
     assert a["warning"] is None and "Warning" not in answer_markdown(a)
 
 
@@ -247,6 +250,61 @@ def test_a_bankruptcy_and_a_run_off_the_ledger_come_first(four, capsys):
     assert main(["backtest", "answer", str(d / "broke"), "--format", "md"]) == 0
     text = capsys.readouterr().out
     assert text.startswith("**Warning: ") and text.index("Warning") < text.index(a["worst_fall"]["text"])
+
+
+def test_a_conclusion_that_cannot_answer_is_a_warning(world, tmp_path):
+    from quant_lab.backtest.conclusion import REASONS
+
+    text = REASONS["nothing_to_judge"][0]
+    reason = {"code": "nothing_to_judge", "text": text, "field": None, "fix": "-"}
+    block = {"status": "cannot_answer", "case": "nothing_to_judge"}
+    a = short_answer(world[0] / "one")  # nothing of its decision is degraded
+    assert a["warning"] == f"{text[0].upper()}{text[1:]}."
+    assert answer_markdown(a).startswith("**Warning: The judged series cannot be measured")
+    # a run that only waits for its shuffle test can be trusted so far: no warning
+    waits = {"code": "nulls_not_run", "text": REASONS["nulls_not_run"][0], "field": None, "fix": "-"}
+    waiting = {"status": "cannot_answer", "case": "nulls_not_run", "reasons": [waits]}
+    assert short_answer(edited(world[0] / "one", tmp_path / "waits", conclusion=waiting))["warning"] is None
+    # beside another reason, each is said once
+    both = [reason, {"code": "not_recorded", "text": "off the ledger", "field": None, "fix": "-"}]
+    a = short_answer(
+        edited(world[0] / "one", tmp_path / "off", search=None, conclusion=block | {"reasons": both})
+    )
+    assert text in a["warning"] and "not recorded" in a["warning"] and "off the ledger" not in a["warning"]
+
+
+def test_a_killed_run_is_not_said_to_be_running(world, tmp_path):
+    from quant_lab.backtest.jobs import STATUS_FILE
+
+    d = edited(world[0] / "one", tmp_path / "killed")
+    status = json.loads((d / STATUS_FILE).read_text(encoding="utf-8")) | {"state": "running"}
+    (d / STATUS_FILE).write_text(json.dumps(status), encoding="utf-8")
+    with pytest.raises(QuantLabError, match="was stopped before its end") as e:
+        short_answer(d)
+    assert e.value.code == "run_not_completed"
+
+
+def test_the_tries_are_those_of_the_run(world):
+    d = world[0]
+    assert "2 tries of this idea counted at this run." in answer_markdown(short_answer(d / "two"))
+    assert "so far" not in answer_markdown(short_answer(d / "two"))
+
+
+def test_the_printed_run_directory_is_the_next_command_s(tmp_path, monkeypatch, capsys):
+    frozen = freeze(tmp_path)
+    sheet = write_sheet(complete(rule(long_when=C20) | {"period": SHORT}, frozen, idea_id="acme-dip"), frozen)
+    more = ["--ledger", str(tmp_path / "l"), "--no-lookahead", "--degraded-ok"]
+    (tmp_path / "beside").mkdir()
+    for cwd, given, shown in (
+        (tmp_path, f"data/{sheet.name}", "data/runs/backtest/acme-dip"),
+        (tmp_path, str(sheet), "data/runs/backtest/acme-dip"),
+        (tmp_path / "beside", f"../data/{sheet.name}", "../data/runs/backtest/acme-dip"),
+    ):
+        monkeypatch.chdir(cwd)
+        capsys.readouterr()
+        assert main(["backtest", "run", given, *more]) == 0
+        assert json.loads(capsys.readouterr().out)["run_dir"] == shown
+        assert main(["backtest", "answer", shown]) == 0
 
 
 def test_a_failed_look_ahead_test_comes_first(world, tmp_path, monkeypatch):
@@ -356,7 +414,10 @@ def test_a_run_with_a_brief_ends_with_its_hashes_and_shows_its_questions(world):
     answer = text[text.index("## The answer") :]
     order = [
         answer.index(x)
-        for x in ("### Does it gain?", r["conclusion"]["gain"]["text"], "### Can we conclude?")
+        for x in (
+            *(y for x in r["conclusion"]["gain"]["questions"] for y in (f"### {x['question']}", x["text"])),
+            "### Can we conclude?",
+        )
     ]
     assert order == sorted(order)
 
@@ -367,7 +428,9 @@ def test_a_run_with_a_brief_ends_with_its_hashes_and_shows_its_questions(world):
 def test_the_answer_shows_the_two_questions(world):
     a = short_answer(world[0] / "one")
     text = answer_markdown(a)
-    order = [text.index(x) for x in ("**Does it gain?**", a["gain"], "**Can we conclude?**", a["conclusion"])]
+    said = [y for x in a["questions"] for y in (f"**{x['question']}**", x["text"])]
+    assert said[0] == "**Does it make money?**" and len(said) in (2, 4)
+    order = [text.index(x) for x in (*said, "**Can we conclude?**", a["conclusion"])]
     assert order == sorted(order)
     for step in a["next"]:
         assert f"- {step['plain'][0].upper()}{step['plain'][1:]}." in text
@@ -400,3 +463,91 @@ def test_a_run_too_short_for_the_shuffle_test_records_it(world):
     text = rb.render_backtest_report(world[0] / "one")
     for step in r["conclusion"]["next"]:
         assert f"- {step['plain']}" in text
+
+
+# --- a rule that must beat a benchmark
+
+
+@pytest.fixture(scope="module")
+def versus(tmp_path_factory):
+    d = tmp_path_factory.mktemp("versus")
+    return d, freeze(d, ("AAA", "BBB", "SPY"), last={"SPY": date(2017, 5, 31)})
+
+
+@pytest.mark.parametrize(
+    ("traded", "name"),
+    [(None, "others"), (["AAA"], "one"), (["SPY"], "itself")],
+    ids=["others", "one", "itself"],
+)
+def test_beat_a_benchmark_from_the_draft_to_the_answer(traded, name, versus):
+    d, frozen = versus
+    draft = rule(long_when=C20) | {"period": {"start": "2017-01-03"}, "hypothesis": {"benchmark": "SPY"}}
+    if traded:
+        draft["universe"] = {"static": {"entities": traded}}
+    sheet = complete(draft, frozen, idea_id=name)
+    h = sheet.hypothesis
+    assert (h.quantity, h.direction, h.benchmark.entity) == ("active_return", "greater", "SPY")
+    assert sheet.brief.decided["hypothesis.quantity"] == "person"  # naming the benchmark asks the question
+    assert sheet.universe.static.entities == (traded or ["AAA", "BBB"])  # compared with, not traded
+    assert sheet.period.end == date(2017, 5, 31)
+    v = validate_sheet(sheet, catalog=build_sheet_catalog(sheet, frozen.folder))
+    assert v.ok and v.questions == ()
+    said = cli_run(draft, frozen, d / name, d / "led", idea=name)
+    rows = {x.what: x for x in said.rows}
+    assert rows["The question"].choice == "does it beat SPY?" and rows["The question"].by == "you"
+    assert rows["Compared with"].choice.startswith("SPY held all the time; a gain under 1 %")
+    only = {
+        "others": "AAA, BBB (SPY: only to compare, not bought; to buy it too, list it among the instruments)",
+        "one": "AAA (SPY: only to compare)",
+        "itself": "SPY",
+    }
+    assert rows["Instruments"].choice == only[name]
+    assert rows["Instruments"].by == ("you" if traded else "default")
+    assert len(said.rows) <= 12 and not any("SPY is in the data and is not part" in n for n in said.notes)
+    a, r = short_answer(d / name), result(d / name)
+    first, second = a["questions"]
+    assert (first["question"], second["question"]) == ("Does it beat SPY?", "Does it make money?")
+    assert first["answer"] in ("yes", "no", "even") and "a year (SPY " in first["text"]
+    g = r["conclusion"]["gain"]
+    lead = round(100 * g["compounded"], 1) - round(100 * g["benchmark_compounded"], 1)
+    assert (first["answer"] == "yes") is (lead > 0.05)
+    assert f"by {abs(lead):.1f} % a year" in first["text"]
+    text = answer_markdown(a)
+    assert (
+        text.index("**Does it beat SPY?**")
+        < text.index("**Does it make money?**")
+        < text.index("**Can we conclude?**")
+    )
+    report = rb.render_backtest_report(d / name)
+    assert report.index("### Does it beat SPY?") < report.index("### Does it make money?")
+    # the conclusion is about what was asked, SPY itself, and never about SPY at another position
+    assert g["reference"] == "benchmark" and r["decision"]["analytic_leg"] == "registered"
+    assert "average position" not in g["text"] + a["conclusion"]
+    assert r["conclusion"]["numbers"]["longest_period"] is False  # the person chose the start
+    if first["answer"] == "no":
+        assert "this lead over" not in a["conclusion"] or "average day is ahead" in first["text"]
+
+
+def test_a_listed_benchmark_stays_bought(versus):
+    _, frozen = versus
+    draft = rule(long_when=C20) | {"hypothesis": {"benchmark": "SPY"},
+                                   "universe": {"static": {"entities": ["AAA", "BBB", "SPY"]}}}  # fmt: skip
+    r = recap(complete(draft, frozen, idea_id="i"), frozen, ledger=False)
+    rows = {x.what: x for x in r.rows}
+    assert (rows["Instruments"].choice, rows["Instruments"].by) == ("AAA, BBB, SPY", "you")
+    assert rows["The question"].choice == "does it beat SPY?"
+
+
+def test_a_benchmark_without_prices_is_refused(versus):
+    _, frozen = versus
+    draft = rule(long_when=C20) | {"hypothesis": {"benchmark": "QQQ"}}
+    with pytest.raises(QuantLabError, match="no price was frozen for QQQ, which the rule must beat"):
+        complete(draft, frozen, idea_id="i")
+
+
+def test_a_younger_benchmark_moves_the_start_and_the_recap_says_so(tmp_path):
+    frozen = freeze(tmp_path, ("AAA", "SPY"), first={"SPY": date(2016, 3, 1)})
+    sheet = complete(rule(long_when=C20) | {"hypothesis": {"benchmark": "SPY"}}, frozen, idea_id="i")
+    assert sheet.period.start == date(2016, 3, 1)
+    notes = recap(sheet, frozen, ledger=False).notes
+    assert any("the first day of prices of SPY, which it is compared with" in n for n in notes)

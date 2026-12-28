@@ -2040,3 +2040,81 @@ def test_effective_trials_refuses_another_sheet_than_an_8063f1a_run(tmp_path):
     with pytest.raises(QuantLabError, match="ledger_sheet_mismatch"):
         effective_trials(led.entries(), s.model_copy(update={"seed": s.seed + 1}), current_run_id=rid,
                          path=led.path)  # fmt: skip
+
+
+# --- an upgrade of quant-lab is not a try --------------------------------------------------------------------
+
+
+def _code(distribution, version, sha="a" * 64):
+    return {"distribution": distribution, "version": version, "source_sha256": sha}
+
+
+def _variants_of(root, *codes):
+    led = SearchLedger(root)
+    for code in codes:
+        led.start(sheet(), data_fingerprint="fp", model_code_version=code)
+    return search_counts(led.entries(), sheet()).family_variants
+
+
+@pytest.fixture
+def own(monkeypatch):
+    """quant-lab installed as ``the-lab``, whatever the test environment holds."""
+    monkeypatch.setattr("quant_lab.backtest.search._own_names", lambda: frozenset({"the-lab"}))
+
+
+def test_an_upgrade_or_a_checkout_of_quant_lab_is_not_another_variant(tmp_path, own):
+    codes = _code("the-lab", "0.1.0"), _code("the-lab", "0.1.1"), _code(None, None)
+    assert _variants_of(tmp_path, *codes) == 1
+
+
+def test_a_built_in_model_whose_source_changed_is_another_variant(tmp_path, own):
+    assert _variants_of(tmp_path, _code("the-lab", "0.1.0"), _code("the-lab", "0.1.1", "b" * 64)) == 2
+
+
+def test_another_version_of_a_plugin_stays_another_variant(tmp_path, own):
+    assert _variants_of(tmp_path, _code("tp-model", "1.0"), _code("tp-model", "1.1")) == 2
+
+
+def test_a_rerun_after_an_upgrade_adds_a_run_and_no_trial(tmp_path, own):
+    """The whole trial set, not only the counts: the deflated Sharpe ratio reads its ``n``."""
+    led, s = SearchLedger(tmp_path), sheet()
+    values = np.random.default_rng(3).normal(0.0005, 0.01, 300)
+    trials = []
+    for v in ("0.1.0", "0.1.1"):
+        rid = led.start(s, data_fingerprint="fp", model_code_version=_code("the-lab", v))
+        series = pd.Series(values, index=list(DATES[:300]))
+        led.complete(rid, returns=series, statistic=Stat("excess_return", "session", DATES[:300], values))
+        trials.append(effective_trials(led.entries(), s, current_run_id=rid, path=tmp_path))
+    assert trials[0].to_dict() == trials[1].to_dict() and trials[1].n == 1
+    counts = search_counts(led.entries(), s)
+    assert (counts.family_runs, counts.family_variants) == (2, 1)
+
+
+def test_a_release_that_changed_a_signal_makes_another_variant(tmp_path, own, monkeypatch):
+    """The model's source hash is the same: the formulas or the measures it calls changed."""
+    monkeypatch.setattr("quant_lab.backtest.search.SIGNAL_CHANGED_IN", ("0.1.2",))
+    versions = ("0.1.0", "0.1.1", "0.1.2", "0.1.10")
+    assert _variants_of(tmp_path / "a", *(_code("the-lab", v) for v in versions)) == 2
+    assert _variants_of(tmp_path / "b", _code("the-lab", "0.1.2"), _code(None, None)) == 2
+
+
+def test_a_record_that_cannot_be_told_apart_is_kept_whole(tmp_path, own):
+    """No source hash, or a version that is not three numbers: rather one variant too many."""
+    assert _variants_of(tmp_path / "a", _code("the-lab", "0.1.0", None), _code("the-lab", "0.1.1", None)) == 2
+    assert _variants_of(tmp_path / "b", _code("the-lab", "0.1.0"), _code("the-lab", "0.2.0rc1")) == 2
+
+
+def test_a_shipped_model_in_an_installed_package_is_told_as_ours(tmp_path, monkeypatch):
+    """No stub of the names: the distribution a run records for a shipped model is the one the ledger knows."""
+    import importlib.metadata as md
+
+    from quant_lab.backtest.models import build_model, model_code_version
+    from quant_lab.study.runner import own_distribution
+
+    momentum = build_model("momentum", "1", {})
+    checkout = model_code_version(momentum)
+    monkeypatch.setattr(md, "packages_distributions", lambda: {"quant_lab": own_distribution()})
+    installed = model_code_version(momentum)
+    assert installed["distribution"] and installed["version"]
+    codes = checkout, installed, {**installed, "version": "0.0.9"}
+    assert _variants_of(tmp_path, *codes) == 1

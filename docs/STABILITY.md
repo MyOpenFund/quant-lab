@@ -39,8 +39,9 @@ A test fails when an exported name is missing from the API page, so the page is 
 A run directory and a search ledger hold hashes of the sheet, the data and the code that made them. Reading them
 with a later version is meant to work, and the tests read run directories, a journal and ledgers kept from earlier
 development versions. Re-checking or continuing a run is stricter: a sheet hash may gain a revision, and a backtest's
-shuffle draws are computed again when the model's code or the version of the package that holds it changed. For the
-same reason, running an unchanged sheet again after an upgrade counts as one more variant in its search ledger; it is
-recognised as a twin of the earlier one, so the number of independent tries does not grow, but figures that use the
-plain count, such as the deflated Sharpe ratio, can move. To reproduce a run, use
+shuffle draws are computed again when the model's code or the version of the package that holds it changed. Running an
+unchanged sheet again after an upgrade of quant-lab is not another try in its search ledger, unless a release in
+between changed what the models quant-lab ships compute, or the source of the model used: the changelog says so then.
+A release candidate or a development version (`0.2.0rc1`, `0.2.0.dev3`) is a version of its own: the same sheet run under it
+and then under the release counts twice. A source checkout records no version: there, only a change of the model's own source counts. To reproduce a run, use
 the version its `result.json` names (`environment.packages`).

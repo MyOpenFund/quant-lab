@@ -379,7 +379,7 @@ NULL_ORDER = ("main", "random_text")
 COMPARISON_ORDER = ("cash", "equal_weight", "benchmark", "alpha")
 COMPARISON_TEXT = {
     "cash": "cash (the net excess return)",
-    "equal_weight": "the matched equal-weight book",
+    "equal_weight": "the same instruments held in equal parts at the same average position",
     "benchmark": "the benchmark (active return)",
     "alpha": "alpha on the benchmark",
 }
@@ -605,10 +605,24 @@ class _Sections:
         gain, text = _get(c, "gain.text"), c.get("text")
         if not isinstance(gain, str) or not isinstance(text, str):
             self.missing.setdefault("conclusion", "the block has no gain line or no conclusion sentence")
-        for question, reply in (("Does it gain", gain), ("Can we conclude", text)):
-            if self.brief is not None:
-                self.add(Heading(3, f"{question}?"))
-            self.add(Para(reply if isinstance(reply, str) else f"{question}: {NOT_REPORTED}."))
+        gain_line = gain if isinstance(gain, str) else f"Does it gain: {NOT_REPORTED}."
+        end = text if isinstance(text, str) else f"Can we conclude: {NOT_REPORTED}."
+        from quant_lab.backtest.conclusion import conclusion_text_of, gain_questions_of
+
+        questions, rebuilt = gain_questions_of(self.r, c)
+        end = conclusion_text_of(self.r, c) or end
+        if self.brief is None:
+            if rebuilt:
+                self.add(*(Para(_s(f"{x['question']} {x['text']}")) for x in questions), Para(_s(rebuilt)))
+            else:
+                self.add(Para(gain_line))
+            self.add(Para(end))
+        else:
+            for x in questions or [{"question": "Does it gain?", "text": gain_line}]:
+                self.add(Heading(3, _s(x["question"])), Para(_s(x["text"])))
+            if rebuilt:
+                self.add(Para(_s(rebuilt)))
+            self.add(Heading(3, "Can we conclude?"), Para(end))
         why = c.get("why")
         if isinstance(why, str):
             self.add(Para(f"Why: {why}"))

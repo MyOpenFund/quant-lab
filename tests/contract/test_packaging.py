@@ -7,6 +7,7 @@ import ast
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -42,20 +43,29 @@ def test_the_version_is_written_once():
     assert re.fullmatch(r"\d+\.\d+\.\d+", quant_lab.__version__)
 
 
+def _imported() -> set[str]:
+    """The declared names of the third-party packages the shipped modules import, lazily or not."""
+    modules = set()
+    for path in SRC.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                modules |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules.add(node.module.split(".")[0])
+    third_party = modules - set(sys.stdlib_module_names) - {"quant_lab"}
+    return {DISTRIBUTIONS.get(n, n).lower().replace("_", "-") for n in third_party}
+
+
 def test_every_third_party_import_is_a_declared_dependency():
     declared = {_name(d) for d in PROJECT["project"]["dependencies"]}
     extras = PROJECT["project"]["optional-dependencies"]
     optional = {_name(d) for extra in ("embed", "market") for d in extras[extra]}
-    imported = set()
-    for path in SRC.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                imported |= {a.name.split(".")[0] for a in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                imported.add(node.module.split(".")[0])
-    third_party = imported - set(sys.stdlib_module_names) - {"quant_lab"}
-    names = {DISTRIBUTIONS.get(n, n).lower().replace("_", "-") for n in third_party}
-    assert names - declared == optional
+    assert _imported() - declared == optional
+
+
+def test_every_declared_dependency_is_imported():
+    """A package nobody imports only costs users: its size, and its version range beside their other packages."""
+    assert {_name(d) for d in PROJECT["project"]["dependencies"]} - _imported() == set()
 
 
 def test_the_wheel_takes_every_file_of_the_examples():
@@ -63,7 +73,7 @@ def test_the_wheel_takes_every_file_of_the_examples():
     source = (ROOT / "hatch_build.py").read_text(encoding="utf-8")
     suffixes = ast.literal_eval(re.search(r"^SUFFIXES = (.+)$", source, re.MULTILINE).group(1))
     files = [p for p in (ROOT / "examples").glob("*/*") if p.is_file()]
-    assert len({p.parent for p in files}) == 5
+    assert len({p.parent for p in files}) == 6
     assert {p.suffix for p in files} == suffixes
 
 
@@ -99,11 +109,41 @@ def test_every_readme_link_works_outside_the_repository():
 def test_the_quick_start_check_runs_the_readme_blocks():
     check = runpy.run_path(str(ROOT / "scripts" / "readme_quick_start.py"), run_name="check")
     copy, *others = check["blocks"](README)
-    assert "copytree" in copy and len(others) == 2
+    assert "copytree" in copy and len(others) == 3
     assert all(b.startswith("cd quant-lab-examples/") for b in others)
     # every command of the section is in a block the check runs
-    section = README[README.index("## Quick start") : README.index("## What a backtest does")]
-    assert section.count("```") == 2 * (1 + len(others))
+    section = README[README.index("## Quick start") : README.index("## Write an idea")]
+    kinds = re.findall(r"^```(\w*)$", section, re.MULTILINE)[::2]
+    assert kinds.count("bash") == 1 + len(others) and set(kinds) == {"bash", "yaml", "text"}
+    shown = re.findall(r"^```(?:yaml|text)\n(.*?)^```$", section, re.DOTALL | re.MULTILINE)
+    assert not any(
+        line.startswith(("quant-lab ", "python ", "pip ")) for x in shown for line in x.splitlines()
+    )
+
+
+def test_the_readme_shows_the_idea_it_runs():
+    draft = (ROOT / "examples" / "first_idea" / "idea.yaml").read_text(encoding="utf-8")
+    assert "".join(x for x in draft.splitlines(keepends=True) if not x.startswith("#")) in README
+
+
+def test_the_readme_shows_the_recap_of_its_idea(tmp_path, monkeypatch, capsys):
+    """Each line of the recap shown is a line of the real one, and the answer reads as the engine words it."""
+    from quant_lab.backtest.conclusion import BEAT_QUESTION, MONEY_QUESTION
+    from quant_lab.cli import main
+
+    folder = tmp_path / "first_idea"
+    shutil.copytree(ROOT / "examples" / "first_idea", folder, ignore=shutil.ignore_patterns("data", "frozen"))
+    monkeypatch.chdir(folder)
+    monkeypatch.setenv("QUANT_LAB_LEDGER", str(tmp_path / "ledger"))
+    runpy.run_path("generate.py", run_name="example_generate")["generate"](folder / "data")
+    assert main(["data", "freeze", "--file", "data/prices.csv", "--out", "frozen"]) == 0
+    capsys.readouterr()
+    assert main(["backtest", "recap", "idea.yaml", "--data", "frozen"]) == 0
+    real = {x.strip("*") for x in capsys.readouterr().out.splitlines()}
+    shown, answer = re.findall(r"^```text\n(.*?)^```$", README, re.DOTALL | re.MULTILINE)[:2]
+    assert [x for x in shown.splitlines() if x not in real] == []
+    for question in (BEAT_QUESTION.format(words="INDEX"), MONEY_QUESTION, "Can we conclude?"):
+        assert f"**{question}**" in answer
 
 
 @pytest.mark.parametrize(

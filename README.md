@@ -1,5 +1,140 @@
 # quant-lab
 
+**Test a trading idea on past prices, and find out whether the result could be luck.** You write the idea in a few lines.
+quant-lab shows on one page what it would run, runs it without looking ahead, and answers in plain sentences: does it make
+money, does it beat the index, can we conclude. Every version you try is counted, because trying many is how luck gets in.
+
+It also tests whether a dated text (a speech, an annual report) told the market something new. It holds no data and gives no
+investment advice.
+
+## Install
+
+```bash
+pip install "myopenfund-quant-lab[market]"   # with prices read from a provider or a store, through market-data
+pip install myopenfund-quant-lab             # without: you bring your own price files
+pip install "myopenfund-quant-lab[embed]"    # with sentence-transformers, to turn text into vectors
+```
+
+Python `3.11` to `3.13`.
+
+## Quick start
+
+The package holds examples on made-up data. Copy them out first (from a source checkout:
+`cp -r examples quant-lab-examples`):
+
+```bash
+python -c "import quant_lab, shutil; shutil.copytree(quant_lab.__path__[0] + '/examples', 'quant-lab-examples')"
+```
+
+**From an idea to an answer** (about a minute). The idea: *buy the fund when it dips, but only if its trend is up; I want to
+beat the index.* In `idea.yaml`:
+
+```yaml
+id: buy-the-dips
+signal:
+  model:
+    name: rule
+    params:
+      long_when: close > average(close, 200) and rsi(5) < 30
+      exit_when: close > average(close, 10)
+      hold: until_opposite
+hypothesis:
+  benchmark: INDEX
+```
+
+```bash
+cd quant-lab-examples/first_idea
+python generate.py                                                # data/prices.csv, made up
+quant-lab data freeze --file data/prices.csv --out frozen         # your prices, checked and kept as they are
+quant-lab backtest recap idea.yaml --data frozen                  # what would run, on one page; nothing runs yet
+quant-lab backtest run frozen/buy-the-dips-*.yaml                 # after your yes
+quant-lab backtest answer frozen/runs/backtest/buy-the-dips --format md
+quant-lab backtest report frozen/runs/backtest/buy-the-dips       # the full report (Markdown and HTML)
+```
+
+The recap says who decided each thing, you or a default, and ends with a question. Part of it:
+
+```text
+On FUND. Buy when the price is above its 200-day average, and the 5-day RSI of the price is below 30. On a day when the buy condition is not true, leave the position when the price is above its 10-day average. Keep the position until then, 126 sessions at most after the last signal.
+
+| Signal | long_when: `close > average(close, 200) and rsi(5) < 30`; exit_when: `close > average(close, 10)` | you (126 sessions: default) |
+| Instruments | FUND (INDEX: only to compare, not bought; to buy it too, list it among the instruments) | default |
+| Period | 2015-10-16 to 2024-12-31 (9.2 years) | default |
+| Trades | every session, decided at the close (16:00 New York on a regular day), done at the next session's close | default |
+| Costs and cash | 0.05 % of each trade; cash earns nothing | default |
+| The question | does it beat INDEX? | you |
+
+Does this look right? Shall I run it? (yes / no)
+```
+
+The answer, on these made-up prices (what could come next follows it):
+
+```text
+Return a year -5.6 %, volatility 7.0 %, worst fall -42.4 %.
+
+**Does it beat INDEX?**
+
+No: behind by 7.1 % a year (INDEX gained 1.5 % a year). On average it held 20 % of the money: part of the difference is how much it held, not what it chose.
+
+**Does it make money?**
+
+No: -5.6 % a year after costs.
+
+**Can we conclude?**
+
+Cannot conclude: this shortfall against INDEX could be luck. Its tested Sharpe ratio is -0.42; to be told apart from luck it had to exceed 0.55 here, over 9 years with 1 try counted. To catch a true Sharpe ratio of 0.05, the useful gain, most of the time would take more than 100 years of data: these data cannot settle it.
+```
+
+Two "no", and luck not ruled out: that is a result too, and it took a minute. With real prices, replace the second
+and third commands by one, such as
+`quant-lab data freeze --instruments QQQ,SPY --start 2005-01-03 --end 2024-12-31 --out frozen` (extra `[market]`, and a
+provider's key in the environment).
+
+**A strategy backtest** (about two minutes): weekly momentum on 30 synthetic stocks over 2010-2019.
+
+```bash
+cd quant-lab-examples/price_momentum
+python generate.py                                         # data/ (seed 7)
+quant-lab backtest validate strategy.yaml                  # what is wrong, and what the data can conclude on
+quant-lab backtest run strategy.yaml                       # the run, its look-ahead test and its shuffle test
+quant-lab backtest show runs/backtest/price-momentum       # the answers, in a few lines
+quant-lab backtest report runs/backtest/price-momentum     # a report to read (Markdown and HTML)
+```
+
+**A study of dated text** (under a minute): do the more novel notes of a made-up writer move a price more? The
+hypothesis is registered in git, and pushed, before the data is pinned. A folder beside the study stands for the
+remote here; use one that others can see for a real study.
+
+```bash
+cd quant-lab-examples/event_synthetic
+python generate.py                         # data/ (seed 7)
+quant-lab sources check study.yaml         # the sources and their point-in-time reads
+quant-lab dryrun prereg.yaml               # the rehearsal on random text: dryrun/dryrun.json
+git init -q --bare ../remote.git && git init -q . && git remote add origin ../remote.git
+git add study.yaml prereg.yaml dryrun/dryrun.json && git commit -q -m "Register" && git push -q -u origin HEAD
+quant-lab snapshot create prereg.yaml      # the data, pinned after the registration
+quant-lab run prereg.yaml --confirmatory   # the gate, then the run: runs/confirmatory/result.json
+quant-lab report runs/confirmatory/result.json --narrative narrative.md
+```
+
+All three start from the folder that holds `quant-lab-examples`. `panel_synthetic` is the same kind of study for a
+cross-section of entities (forward abnormal returns, monthly rank regressions), and `text_novelty` a weekly text
+strategy on its filings. Exit codes: 0 ok, 1 error or refusal, 3 degraded data
+(see [docs/PUBLIC_API.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/PUBLIC_API.md)).
+
+## Write an idea
+
+- **Formulas.** A signal is written with a few bricks on daily prices: `average`, `stdev`, `highest`, `lowest`, `change`,
+  `volatility`, `rsi`, `previous`, `crosses_above`, `crosses_below`, with arithmetic, comparisons, `and`, `or` and `not`. Either
+  conditions (`long_when`, `short_when`, `exit_when`) or a `score` that ranks a list. A formula is read, never run as code, and
+  the recap says it back in words. `examples/rules` has six families of ideas:
+  [the bricks](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#signals-written-as-formulas).
+- **Your own file.** A CSV or Parquet file with `date`, `instrument` and `close`, and if you have them `dividend`, `split`,
+  `currency` and `known_at`. Other column names are given with `--columns close=Last`. Dates that could be read two ways are
+  refused, with the line: [prices frozen before a run](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#prices-frozen-before-a-run).
+- **With a language model.** `quant-lab guide --topic idea` prints what a model needs to help someone say an idea clearly, and
+  `quant-lab guide` how to tell them the result. The words of the recap and of the answers are the engine's.
+
 <!-- plain:start -->
 ## What it is, in plain words
 
@@ -13,8 +148,8 @@ uses the shape of these maps to measure how new a piece of text is. It then chec
 lines up with what markets did afterwards.
 
 It also replays an investment strategy on past data, written down in one file, whether it reads text or only
-prices. Each replay answers two questions in plain sentences: **does it gain?** and **can we conclude**, or could
-luck alone explain it?
+prices. Each replay answers in plain sentences: **does it make money**, **does it beat** what it is compared with, and
+**can we conclude**, or could luck alone explain it?
 
 It is easy to find patterns in financial data by chance. So every test of a text follows five rules:
 
@@ -44,17 +179,15 @@ investment advice.
    at the time)    by similarity)       is it?)      shifted dates)        not enough data)
 ```
 
-## Status
+## What it holds
 
-An early version (`0.x`), tested on made-up data with the network disabled, on Python `3.11` to `3.13`.
-[What is stable, and what is not](https://github.com/MyOpenFund/quant-lab/blob/main/docs/STABILITY.md). What works today:
-
-- **point-in-time data**: documents and series with two clocks (when a value was released, when it was
-  known), a view that only shows what was known at a given instant, and tests that inject future rows to
-  prove it;
 - **strategy backtests** from one sheet: raw closes with dividends, splits, corrections and delistings booked in one
   cash ledger, costs, a look-ahead test, a journal that can be checked again from the data, shuffle tests, a ledger
   that counts every variant tried, and a report. Every backtest is exploratory: an indication, not a test;
+- **from a draft to an answer**: prices frozen before a run, a recap to approve, a short answer;
+- **point-in-time data**: documents and series with two clocks (when a value was released, when it was
+  known), a view that only shows what was known at a given instant, and tests that inject future rows to
+  prove it;
 - **measures of novelty** of a text, from plain word counts to graph and sub-graph measures, each with its algebra and
   its stability written down;
 - **inference**: random-text nulls, permutations that respect control variables, shifted-date placebos, a
@@ -62,24 +195,15 @@ An early version (`0.x`), tested on made-up data with the network disabled, on P
 - **studies** of dated text: a rehearsal on random text, a pre-registration gate based on git, and generated
   reports.
 
-Not yet there: the pre-registration of a strategy backtest, several currencies in one sheet, and ready-made
-connections to data stores. You bring the data, as files or through a source you register.
-
-Strategies built with quant-lab, and anything that uses real data, live in a separate repository.
+What it does not do: several currencies in one sheet, prices within the day, the pre-registration of a strategy backtest,
+live trading. [What is stable from one release to the next, and what is not](https://github.com/MyOpenFund/quant-lab/blob/main/docs/STABILITY.md).
 
 Known limits, also stated in every report where they apply: the gate proves the order of events (the
 hypothesis was registered before the data was pinned), not that nobody looked at the data first; git
 commit dates are set by the author's machine. Only prospective tests, on events that happen after the
 registration, cannot be faked.
 
-## Install
-
-```bash
-pip install myopenfund-quant-lab             # the library and the quant-lab command
-pip install "myopenfund-quant-lab[embed]"    # optional: with sentence-transformers, to embed text
-```
-
-From source, to work on it:
+## From source
 
 ```bash
 git clone https://github.com/MyOpenFund/quant-lab && cd quant-lab
@@ -88,49 +212,8 @@ pip install -e ".[embed]"                    # optional, as above
 pytest -q -m "slow or not slow"              # the whole suite
 ```
 
-Python `3.11` to `3.13`. Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) `0.2.0`, an exact
-version, because the identity of every graph rule covers it.
-
-## Quick start
-
-The package holds four examples on made-up data, each with a planted effect. Copy them out first (from a source
-checkout: `cp -r examples quant-lab-examples`):
-
-```bash
-python -c "import quant_lab, shutil; shutil.copytree(quant_lab.__path__[0] + '/examples', 'quant-lab-examples')"
-```
-
-**A strategy backtest** (about two minutes): weekly momentum on 30 synthetic stocks over 2010-2019.
-
-```bash
-cd quant-lab-examples/price_momentum
-python generate.py                                         # data/ (seed 7)
-quant-lab backtest validate strategy.yaml                  # what is wrong, and what the data can conclude on
-quant-lab backtest run strategy.yaml                       # the run, its look-ahead test and its shuffle test
-quant-lab backtest show runs/backtest/price-momentum       # does it gain, can we conclude
-quant-lab backtest report runs/backtest/price-momentum     # a report to read (Markdown and HTML)
-```
-
-**A study of dated text** (under a minute): do the more novel notes of a made-up writer move a price more? The
-hypothesis is registered in git, and pushed, before the data is pinned. A folder beside the study stands for the
-remote here; use one that others can see for a real study.
-
-```bash
-cd quant-lab-examples/event_synthetic
-python generate.py                         # data/ (seed 7)
-quant-lab sources check study.yaml         # the sources and their point-in-time reads
-quant-lab dryrun prereg.yaml               # the rehearsal on random text: dryrun/dryrun.json
-git init -q --bare ../remote.git && git init -q . && git remote add origin ../remote.git
-git add study.yaml prereg.yaml dryrun/dryrun.json && git commit -q -m "Register" && git push -q -u origin HEAD
-quant-lab snapshot create prereg.yaml      # the data, pinned after the registration
-quant-lab run prereg.yaml --confirmatory   # the gate, then the run: runs/confirmatory/result.json
-quant-lab report runs/confirmatory/result.json --narrative narrative.md
-```
-
-Both start from the folder that holds `quant-lab-examples`. `panel_synthetic` is the same kind of study for a
-cross-section of entities (forward abnormal returns, monthly rank regressions), and `text_novelty` a weekly text
-strategy on its filings. Exit codes: 0 ok, 1 error or refusal, 3 degraded data
-(see [docs/PUBLIC_API.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/PUBLIC_API.md)).
+Graphs are built by [eigenmind](https://pypi.org/project/eigenmind/) `0.2.0`, an exact version, because the identity of every
+graph rule covers it.
 
 ## What a backtest does
 
@@ -151,13 +234,14 @@ rows dated after they were known and actions on days without a session are refus
 fix, and a ticker that reappears after a long gap is booked as a new company
 ([docs/BACKTEST.md](https://github.com/MyOpenFund/quant-lab/blob/main/docs/BACKTEST.md#the-ledger)).
 
-Every backtest result answers two questions, in two sentences the engine writes into the result
+Every backtest result answers questions in sentences the engine writes into the result
 (`plain.gain_text` and `plain.conclusion_text`), which `quant-lab backtest run` prints in its summary and
-`quant-lab backtest show` and the report put first. **Does it gain?** is a fact about the past: the compounded return a year after costs,
-and against what the strategy is compared with (cash, the benchmark or a matched book). **Can we conclude?** says
-whether that gain can be told apart from luck once every variant tried is counted, in one of four answers:
+`quant-lab backtest show` and the report put first. **Does it make money?** and **does it beat what it is compared with?**
+are two facts about the past, of equal weight: the return a year after costs, and the lead over cash, a benchmark, or the
+same instruments held all the time. **Can we conclude?** says
+whether that can be told apart from luck once every variant tried is counted, in one of four answers:
 *significant* (still to confirm on a period kept aside), *cannot conclude* (the data are too short or too noisy
-for a gain of this size; when more data would help, the sentence says how many years), *no useful gain* (even the best
+for a result of this size; when more data would help, the sentence says how many years), *no useful gain* (even the best
 plausible case stays below the gain set as worth having, one percent a year by default, `evaluation.useful_gain`)
 or *cannot answer* (a part of the test could not run; each reason comes with its fix). "Cannot conclude" is an
 answer, not a failure. Tested figures are given as an annual Sharpe ratio: the gain a year divided by how much

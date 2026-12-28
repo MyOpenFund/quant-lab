@@ -8,10 +8,10 @@ from datetime import date
 import pytest
 import yaml
 
-from brief_world import IDEAS, NAMES, freeze, idea_names, rule
+from brief_world import EXAMPLES, IDEAS, NAMES, freeze, idea_names, rule
 from quant_lab.backtest import RunOptions, load_sheet, run_backtest, validate_sheet
 from quant_lab.backtest.sheet import build_sheet_catalog, parse_sheet, sheet_hash, variant_hash
-from quant_lab.brief import DEFAULTS, QUESTION, complete, expected_minutes, recap, write_sheet
+from quant_lab.brief import DEFAULTS, IDEA_ID, QUESTION, complete, expected_minutes, recap, write_sheet
 from quant_lab.connect import load_frozen
 from quant_lab.connect.freeze import PRICES_FILE
 from quant_lab.errors import QuantLabError
@@ -593,6 +593,39 @@ def test_a_decision_before_the_close(one):
     assert r.warning is None and not any("not known yet" in n for n in r.notes)
 
 
+@pytest.mark.parametrize(
+    ("set_", "by", "delay"),
+    [
+        ({"lag_sessions": 2}, "you", "every order waits 2 sessions, counted in the row above"),
+        ({"lag_sessions": 1}, "you", "every order waits 1 session, counted in the row above"),
+        ({"cutoff_local": "10:00"}, "you", "a decision from 10:00 on is done a session later"),
+    ],
+)
+def test_a_delay_is_said_once_and_is_whose_it_is(set_, by, delay, one):
+    draft = IDEAS["trend"] | {
+        "schedule": {"weekly": "wed", "time": "09:45"},
+        "execution": {"availability": set_},
+    }
+    r = recap(complete(draft, one, idea_id="i"), one, ledger=False)
+    trades = next(x for x in r.rows if x.what == "Trades")
+    assert trades.by == "you"
+    assert (row(r, "Delay").choice, row(r, "Delay").by) == (delay, by)
+    assert "waits" not in trades.choice and "more session" not in trades.choice
+    if lag := set_.get("lag_sessions"):
+        done = "the close 2 sessions later" if lag == 2 else "the next session's close"
+        assert trades.choice.endswith(f"done at {done}")
+    else:
+        assert trades.choice.endswith(f"; {delay}")
+
+
+def test_a_delay_marked_default_stays_default(one):
+    draft = IDEAS["trend"] | {"schedule": {"weekly": "wed", "time": "09:45"},
+                              "execution": {"availability": {"lag_sessions": 2}},
+                              "brief": {"decided": {"execution.availability.lag_sessions": "default"}}}  # fmt: skip
+    r = recap(complete(draft, one, idea_id="i"), one, ledger=False)
+    assert row(r, "Delay").by == "default" and row(r, "Trades").by == "you (delay: default)"
+
+
 def test_a_rule_that_reads_only_older_prices_is_not_blind(tmp_path):
     frozen = freeze(tmp_path, late=1200)
     s = complete(rule(long_when="previous(close, 1) > previous(close, 3)"), frozen, idea_id="i")
@@ -627,6 +660,56 @@ def test_a_rule_often_blind_says_so_before_the_table(tmp_path):
     assert r.warning is None and any("nothing is held" in n for n in r.notes)
 
 
+BAD_IDS = [
+    "../x",
+    "../../x",
+    "a/b",
+    "a\\b",
+    "/x",
+    ".x",
+    "-x",
+    "",
+    " ",
+    "a b",
+    "a\nb",
+    "a\n",
+    "a\x00",
+    "\u00e9t\u00e9",
+    "a:b",
+]
+
+
+@pytest.mark.parametrize("idea", [*BAD_IDS, None, 3])
+def test_an_id_that_cannot_name_a_file_is_refused(idea, one):
+    with pytest.raises(QuantLabError, match="start it with a letter or a digit") as e:
+        complete(IDEAS["trend"], one, idea_id=idea)
+    assert e.value.code == "draft_incomplete"
+
+
+@pytest.mark.parametrize("idea", ["i", "acme-dip", "sma_50.200", "7days", "a..b"])
+def test_a_plain_id_is_kept(idea, one):
+    assert complete(IDEAS["trend"], one, idea_id=idea).id == idea
+
+
+@pytest.mark.parametrize("idea", BAD_IDS)
+def test_the_command_writes_nothing_for_a_bad_id(idea, tmp_path, capsys):
+    from quant_lab.cli import main
+
+    frozen = freeze(tmp_path / "in" / "deep")
+    draft = tmp_path / "draft.yaml"
+    draft.write_text(yaml.safe_dump(IDEAS["trend"] | {"id": idea}), encoding="utf-8")
+    before = sorted(tmp_path.rglob("*"))
+    assert main(["backtest", "recap", str(draft), "--data", str(frozen.folder), "--ledger", "off"]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "[draft_incomplete]" in err
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_the_examples_have_ids_a_draft_may_use():
+    ids = [yaml.safe_load(p.read_text(encoding="utf-8"))["id"] for p in EXAMPLES.glob("*.yaml")]
+    assert ids and all(IDEA_ID.fullmatch(i) for i in ids)
+
+
 # --- the try number
 
 
@@ -656,7 +739,7 @@ def test_tries_are_counted_as_the_engine_counts_them(tmp_path):
     _run(second, frozen, ledger)
     assert tries(first) == tries(second) == (2, False)
     r = recap(first, frozen, ledger=ledger)
-    assert row(r, "Try").choice == "already run: it adds none to the 2 tries of this idea"
+    assert row(r, "Try").choice == "already started: it adds none to the 2 tries of this idea"
     assert "2 tries counted" in r.can_conclude
     # the words around it are not another try, the data are
     assert tries(version(20, brief={"reason": "Because."}, evaluation={"useful_gain": 0.03})) == (2, False)
@@ -667,6 +750,77 @@ def test_tries_are_counted_as_the_engine_counts_them(tmp_path):
     # another name starts at 1 and is told on
     renamed = recap(version(20, idea="other"), frozen, ledger=ledger)
     assert renamed.try_number == 1 and any("another name (idea)" in n for n in renamed.notes)
+    assert row(renamed, "Try").choice.startswith("1st of this idea; ")
+    assert row(renamed, "Try").choice.endswith(" tests in all recorded here")
+
+
+def test_a_count_that_may_be_too_low_says_so(tmp_path, monkeypatch):
+    """Seen in a review: another name or another ledger, and the page said "1st of this idea" with no reserve."""
+    frozen, home = freeze(tmp_path), tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("QUANT_LAB_LEDGER", raising=False)
+
+    def version(days, idea):
+        return complete(
+            rule(long_when=f"close > average(close, {days})") | {"period": SHORT}, frozen, idea_id=idea
+        )
+
+    usual = home / ".quant-lab" / "ledger"
+    empty = recap(version(20, "a"), frozen)
+    assert row(empty, "Try").choice == "1st of this idea" and any(
+        "ledger of tries is empty" in n for n in empty.notes
+    )
+    assert not any("another ledger" in n for n in empty.notes)
+    for days in (20, 21):
+        _run(version(days, "a"), frozen, usual)
+    b = recap(version(22, "b"), frozen)
+    assert row(b, "Try").choice == "1st of this idea; 3 tests in all recorded here"
+    assert not any("ledger" in n for n in b.notes)
+    other = recap(version(22, "a"), frozen, ledger=tmp_path / "other")
+    assert row(other, "Try").choice == "1st of this idea"
+    assert any("The usual ledger holds earlier tries of this idea" in n for n in other.notes)
+    # the caller says that this ledger is its usual one
+    kept = recap(version(22, "a"), frozen, ledger=tmp_path / "other", usual_ledger=True)
+    assert not any("usual ledger" in n for n in kept.notes)
+    # a server with a ledger of its own hears it once, while that ledger is empty
+    server, fresh = tmp_path / "server", version(23, "c")
+    assert [n for n in recap(fresh, frozen, ledger=server).notes if "ledger" in n] == [
+        b_ for b_ in empty.notes if "ledger" in b_
+    ]
+    _run(fresh, frozen, server)
+    for sheet in (fresh, version(24, "c"), version(25, "d")):
+        assert not any("ledger" in n for n in recap(sheet, frozen, ledger=server).notes)
+
+
+def test_the_answer_says_why_its_count_may_be_too_low(monkeypatch):
+    from types import SimpleNamespace as N
+
+    from quant_lab.brief import _count_note
+
+    def note(whole, mine, runs=9, codes=(), family="a"):
+        counts = {"family": family, "family_variants": mine, "ledger_variants": whole, "ledger_runs": runs}
+        return _count_note(N(search={"counts": counts}, disclosures=[N(code=c) for c in codes]))
+
+    assert note(3, 3) is None and _count_note(N(search=None, disclosures=[])) is None
+    assert "11 tests in all were recorded" in note(11, 1) and note(11, 11, family=None) is None
+    for tried in (True, False):
+        monkeypatch.setattr("quant_lab.brief._tried_in_the_usual_ledger", lambda _, tried=tried: tried)
+        said = note(3, 3, codes=("ledger_not_default",))
+        assert ("The usual ledger holds earlier tries" in said) if tried else said is None
+        counts = {"family": "a", "family_variants": 3, "ledger_variants": 3, "ledger_runs": 9}
+        result = N(search={"counts": counts}, disclosures=[N(code="ledger_not_default")])
+        assert _count_note(result, usual_ledger=True) is None
+    assert "the first test in this ledger" in note(1, 1, runs=1)
+
+
+def test_the_command_line_takes_the_usual_ledger_from_the_environment(monkeypatch):
+    from quant_lab.cli import _usual_ledger
+
+    for value, usual in (("1", True), ("0", False), ("", False)):
+        monkeypatch.setenv("QUANT_LAB_LEDGER_IS_HOME", value)
+        assert _usual_ledger() is usual
+    monkeypatch.delenv("QUANT_LAB_LEDGER_IS_HOME")
+    assert _usual_ledger() is False
 
 
 def test_an_unknown_count_is_not_a_first_try(one, tmp_path):
@@ -725,3 +879,92 @@ def test_a_run_refuses_a_folder_that_changed(tmp_path, capsys):
         fh.write(b"x")
     assert main(["backtest", "run", str(path), "--ledger", str(tmp_path / "l")]) == 1
     assert "frozen_changed" in capsys.readouterr().err and not (tmp_path / "l").exists()
+
+
+def _reads(frozen, sheet_folder, path):
+    """A sheet kept in ``sheet_folder`` that reads the frozen folder's prices at ``path``."""
+    s = complete(IDEAS["trend"] | {"period": SHORT}, frozen, idea_id="i")
+    raw = s.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    raw["sources"]["prices"]["config"]["path"] = path
+    sheet_folder.mkdir(exist_ok=True)
+    out = sheet_folder / "s.yaml"
+    out.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return out
+
+
+def _run_command(sheet, tmp_path):
+    from quant_lab.cli import main
+
+    argv = ["backtest", "run", str(sheet), "--out", str(tmp_path / "r"), "--ledger", str(tmp_path / "l"),
+            "--no-lookahead", "--degraded-ok"]  # fmt: skip
+    return main(argv)
+
+
+@pytest.mark.parametrize("where", ["inside", "outside", "absolute", "linked"])
+@pytest.mark.parametrize(
+    ("replaced", "aside", "code"),
+    [(True, False, "frozen_changed"), (True, True, "not_frozen"), (False, True, "not_frozen")],
+)
+def test_a_run_checks_the_frozen_folder_wherever_the_sheet_is(where, replaced, aside, code, tmp_path, capsys):
+    from quant_lab.connect.freeze import set_earlier_aside
+
+    frozen = freeze(tmp_path)
+    other = freeze(tmp_path / "other", seed=8)
+    folder, path = {
+        "inside": (frozen.folder, PRICES_FILE),
+        "outside": (tmp_path, f"data/{PRICES_FILE}"),
+        "absolute": (tmp_path / "far", str(frozen.folder / PRICES_FILE)),
+        "linked": (tmp_path / "far", PRICES_FILE),
+    }[where]
+    sheet = _reads(frozen, folder, path)
+    if where == "linked":
+        (folder / PRICES_FILE).symlink_to(frozen.folder / PRICES_FILE)
+    if replaced:
+        (frozen.folder / PRICES_FILE).write_bytes((other.folder / PRICES_FILE).read_bytes())
+    if aside:
+        set_earlier_aside(frozen.folder)
+    assert _run_command(sheet, tmp_path) == 1
+    assert code in capsys.readouterr().err and not (tmp_path / "l").exists()
+
+
+def test_a_sheet_outside_an_intact_folder_keeps_its_notes(tmp_path):
+    from quant_lab.connect.freeze import FREEZE_FILE
+
+    frozen = freeze(tmp_path)
+    assert _run_command(_reads(frozen, tmp_path, f"data/{PRICES_FILE}"), tmp_path) == 0
+    assert (tmp_path / "r" / FREEZE_FILE).read_bytes() == (frozen.folder / FREEZE_FILE).read_bytes()
+
+
+def test_a_plain_prices_file_is_not_checked(tmp_path):
+    from quant_lab.connect.freeze import FREEZE_FILE
+
+    frozen = freeze(tmp_path)
+    plain = tmp_path / "plain"
+    sheet = _reads(frozen, plain, PRICES_FILE)
+    (plain / PRICES_FILE).write_bytes((frozen.folder / PRICES_FILE).read_bytes())
+    assert _run_command(sheet, tmp_path) == 0
+    assert not (tmp_path / "r" / FREEZE_FILE).exists()
+
+
+def test_a_recap_s_sheet_whose_folder_lost_its_freeze_says_it_was_not_checked(tmp_path, capsys):
+    from quant_lab.connect.freeze import FREEZE_FILE
+
+    frozen = freeze(tmp_path)
+    sheet = _reads(frozen, frozen.folder, PRICES_FILE)
+    assert _run_command(sheet, tmp_path) == 0 and "frozen_not_checked" not in capsys.readouterr().err
+    (frozen.folder / FREEZE_FILE).unlink()
+    assert _run_command(sheet, tmp_path) == 0
+    assert "[frozen_not_checked]" in capsys.readouterr().err
+
+
+def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(tmp_path, capsys):
+    from quant_lab.cli import main
+
+    frozen = freeze(tmp_path / "in" / "deep")
+    sheet = _reads(frozen, frozen.folder, PRICES_FILE)
+    raw = yaml.safe_load(sheet.read_text(encoding="utf-8"))
+    for idea in ("../../../../x", "/x", "..", "a\nb"):
+        sheet.write_text(yaml.safe_dump(raw | {"id": idea, "family": "f"}), encoding="utf-8")
+        before = sorted(tmp_path.rglob("*"))
+        assert main(["backtest", "run", str(sheet), "--ledger", "off", "--no-lookahead"]) == 1
+        assert "[bad_option]" in capsys.readouterr().err and sorted(tmp_path.rglob("*")) == before

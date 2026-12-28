@@ -659,10 +659,19 @@ def build_strategy_result(res) -> StrategyResult:
         useful_gain_source="sheet" if effective_useful_gain(sheet) == float(sheet.evaluation.useful_gain) else "threshold",
         volatility_annual=inputs.get("volatility_annual"), net_mean_annual=inputs.get("net_mean_annual"),
         reference_compounded=inputs.get("reference_compounded"), shuffle=_shuffle_test(sheet),
+        benchmark_compounded=inputs.get("benchmark_compounded"), longest_period=_longest_period(sheet),
     )  # fmt: skip
     written["conclusion"] = block
     written["plain"].update(gain_text=block["gain"]["text"], conclusion_text=block["text"])
     return StrategyResult.model_validate(written)
+
+
+def _longest_period(sheet) -> bool | None:
+    """Whether the period takes every price there is: ``brief.complete`` set both ends itself, from the first day the
+    signal can be computed to the last price. None for a sheet that does not say who chose its period."""
+    if sheet.brief is None:
+        return None
+    return all(sheet.brief.decided.get(p) == "default" for p in ("period.start", "period.end"))
 
 
 def _shuffle_test(sheet) -> dict[str, Any] | None:
@@ -1129,6 +1138,7 @@ def _conclusion_now(result: StrategyResult, block: Mapping[str, Any], since) -> 
         volatility_annual=nb.get("volatility_annual"), net_mean_annual=gain.get("net_annual"),
         reference_compounded=gain.get("reference_compounded"), count=float(count), tries=tries,
         corrected_p=float(p), computed_later=True, shuffle=nb.get("shuffle"),
+        benchmark_compounded=gain.get("benchmark_compounded"), longest_period=nb.get("longest_period"),
     )  # fmt: skip
 
 

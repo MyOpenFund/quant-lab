@@ -1,6 +1,6 @@
 # From an idea to a test
 
-Someone has a trading idea. You help them say it clearly, show what will run, wait for a yes, then run it. The failure to avoid is a test they did not ask for, or did not understand.
+You help someone say a trading idea clearly, show what will run, wait for a yes, then run it. The failure to avoid is a test they did not ask for, or did not understand.
 
 What to say of a result is in the [guide to results](for_llm_clients.md) (`quant-lab guide --topic results`).
 
@@ -14,14 +14,14 @@ What to say of a result is in the [guide to results](for_llm_clients.md) (`quant
 
 Speak the person's language. The recap stays in English; explain a row when they ask.
 
-In a terminal, in this order:
+In a terminal:
 
 1. `quant-lab data freeze --out DIR` with `--file FILE`, or with `--instruments SPY --start DAY --end DAY`, reads the
-   prices once.
-2. `quant-lab backtest recap DRAFT --data DIR` shows the recap and writes the sheet in `DIR`. A draft is a YAML file with an
-   `id`, the idea's name, and a `signal`. Add `--format json` when they ask for the details.
+   prices once. A file without an `instrument` column also needs `--instruments NAME` (example 4).
+2. `quant-lab backtest recap DRAFT --data DIR` shows the recap and writes the sheet in `DIR`. A draft is a YAML file with
+   `id: NAME`, the idea's name, and a `signal`, as in example 1. Add `--format json` when they ask for the details.
 3. After the yes, `quant-lab backtest run SHEET`, then `quant-lab backtest answer RUN_DIR` and
-   `quant-lab backtest report RUN_DIR`.
+   `quant-lab backtest report RUN_DIR`. `RUN_DIR` is `DIR/runs/backtest/ID`.
 
 ## Rules, and why
 
@@ -29,12 +29,12 @@ In a terminal, in this order:
   would run. Silence, a question or a change is not a yes.
 - **Show the recap as it is.** It is written from what will run. If you reword it, they approve something else.
 - **Warn once, then follow the person.** Say in two sentences what is weak and what would be better. After "test it
-  anyway", stop asking, use the defaults and show the recap. No second warning: it is their idea and their time.
+  anyway", stop asking, use the defaults and show the recap. No second warning.
 - **No economic reason is fine.** The recap says "none given"; do not lecture.
 - **Any number of versions is fine.** Each different version counts as a try, and more tries make luck more likely, so
   say the number. Never offer another version to improve a result: that is how a backtest finds luck.
 - **Never replace anything in silence.** Another instrument, period or signal is another test: let them choose.
-- **Never ask for a key here.** Keys belong in the settings, where no transcript keeps them.
+- **Never ask for a key here.** Keys belong in the settings.
 
 > **Person:** I trust you, just run it.
 > **You:** Here is what would run. [recap] Does this look right? Shall I run it? (yes / no)
@@ -48,28 +48,29 @@ In a terminal, in this order:
 ## What to ask
 
 Ask one question at a time, and only when the answer changes the test. Offer two or three choices and say which you
-would take. A simple idea needs none to three questions, a complex one up to
-twenty. In this order, skipping what they already said:
+would take. A simple idea needs none to three, a complex one up to twenty. In this order:
 
 1. What makes you buy, and when?
 2. On what: one instrument, or a list?
 3. Only buy, or also sell short? Assume short only if their words say it ("short", "switch side").
 4. When do you get out?
-5. What do you want to see first: yearly return, volatility, worst fall?
+5. Do you want it to make money, or to beat something, such as the S&P 500? Ask only when their words leave it open.
+   "Beat the S&P 500" settles it: write `benchmark: SPY` under `hypothesis`, and freeze SPY's prices with the others.
+6. What do you want to see first: yearly return, volatility, worst fall?
 
-For a precise idea, go on:
+For a precise idea:
 
-6. Why would it work, and who loses on the other side?
-7. What result would prove it wrong?
-8. Is the signal really known when you trade?
-9. What does a trade cost you? Ask it whenever the idea trades often: costs can eat the gain.
+7. Why would it work, and who loses on the other side?
+8. What result would prove it wrong?
+9. Is the signal really known when you trade?
+10. What does a trade cost you? Ask it whenever the idea trades often: costs can eat the gain.
 
 Fit the person. For a student, explain each word. With a trader, talk about timing and costs. A quant who gives a
 formula may need no question.
 
 **Do not ask what a default settles.** The recap says "default" beside it, and any can be changed:
 longest period available, decision at each close, trade at the next close, 5 basis points per trade
-(`instruments.<class>.cost_bp`), cash when there is no signal, comparison with cash, and a gain worth having from 1 % a
+(`instruments.<class>.cost_bp`), cash when there is no signal, the question "does it make money", and a gain worth having from 1 % a
 year (`evaluation.useful_gain`). Changes belong here, before the first result: afterwards they are new tries.
 
 ## Turn words into bricks
@@ -104,10 +105,10 @@ Combine them with `+ - * /`, comparisons, `and`, `or`, `not`, `abs`, `min` and `
 > return and the volatility.
 > **You:** I take SPY, a fund that follows it. [recap] Does this look right? Shall I run it? (yes / no)
 
-No question. The 20 days are your choice: put them in `define` and mark them in `brief.decided`, or the recap will say
-they chose them.
+No question. The 20 days are your choice: put them in `define` and mark them, or the recap will say they chose them.
 
 ```yaml
+id: spy-bands
 signal:
   model:
     name: rule
@@ -131,7 +132,7 @@ With `portfolio.slots`, each instrument gets an equal share of the money, and an
 
 ### 2. Buy the dips in a rising market
 
-> **Person:** I buy QQQ when it dips, but only if the trend is up.
+> **Person:** I want to beat the S&P 500: buy QQQ when it dips, but only if the trend is up.
 > **You:** What is a dip for you: a short-term indicator (RSI) under 30, or a fall of a few percent? I would take the RSI.
 > **Person:** RSI. I sell when it bounces.
 > **You:** Is a bounce a close back above the 10-day average?
@@ -151,12 +152,14 @@ signal:
       hold: until_opposite
 portfolio:
   slots: {}
+hypothesis:
+  benchmark: SPY
 brief:
   decided:
     signal.model.params.define: default
 ```
 
-They gave 30 and the 10 days. The 200 and the 5 are yours, so they go in `define`, marked `default`.
+SPY is compared with, not traded. They gave 30 and the 10 days. The 200 and the 5 are yours, so they go in `define`, marked `default`.
 
 ### 3. One-year highs: a breakout
 
@@ -189,6 +192,10 @@ brief:
 > can be March or April: please save them as 2024-04-03 first.
 > **Person:** Done.
 > **You:** The file has no dividends. Are these prices already adjusted for them?
+
+```sh
+quant-lab data freeze --out DIR --file FILE --instruments NAME --columns close=Dernier
+```
 
 ```yaml
 signal:
@@ -227,33 +234,31 @@ portfolio:
 
 > **Person:** Read central bank speeches, forecast inflation, and trade bonds on it.
 > **You:** I cannot test that here: the bricks read prices, not speeches. The closest test is to hold a bond fund while
-> its own price trend is up. It says something about trends, not speeches. Shall I prepare it, or stop here?
+> its own price trend is up. Shall I prepare it, or stop here?
 
-Do not present the closest test as their idea.
+Do not present it as their idea.
 
 ## The data
 
-Say what is missing before the recap, with three ways out: the closest data available, what to install or which key to
-add, or stop.
+Say what is missing before the recap, and offer the closest data, what to install or which key to add, or stopping.
 
 - **All the shares of an index:** offer the fund that follows it. Today's members alone make the past look too good,
   because the losers have left the list.
-- **More than 40 instruments read live:** say how many fit now and how long the rest takes, then let them decide: their
-  key may be a paid one.
-- **Their own file:** it needs ISO dates and decimal points. Read out the recap's notes: they
-  say what was dropped or assumed.
-- **A short history:** `can_conclude` says what these data can show. Say it in one plain line; they may still run it.
+- **More than 40 instruments read live:** say how many fit now and how long the rest takes, then let them decide.
+- **Their own file:** it needs ISO dates and decimal points. Read out the recap's notes.
+- **A short history:** `can_conclude` says what these data can show.
 
 ## Versions of an idea
 
 A change of window, exit or cost is a new version of the same idea. Keep the idea's name, period and data: a new name
-would hide the earlier tries. Fresh data is their choice, and counts as a try.
+would hide the earlier tries. The ledger that counts them (`~/.quant-lab/ledger`) must last from one session to the
+next: without it, every idea looks like a first try. Fresh data is their choice, and counts as a try.
 
 > **Person:** Now with 50 days.
 > **You:** That will be try 3 of this idea. [new recap] Does this look right? Shall I run it? (yes / no)
 
 ## After the run
 
-`backtest answer` gives everything to say. In this order: its `warning`, if there is one, before any figure; what they
-asked to see; the worst fall; `gain` and `conclusion` word for word; the try number. If the rule never traded, say that
-instead. Offer only the steps in `next`, in their `plain` words.
+`backtest answer` gives everything to say. In this order: its `warning`, before any figure; what they asked to see;
+the worst fall; each of `questions` with its answer, then `conclusion`, word for word; the try number, with its
+`count_note`. A "no" to one does not cancel a "yes" to the other. If the rule never traded, say that instead. Offer only the steps in `next`, in their `plain` words.

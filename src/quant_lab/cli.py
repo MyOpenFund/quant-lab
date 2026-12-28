@@ -74,7 +74,6 @@ import dataclasses
 import json
 import math
 import os
-import re
 import shutil
 import sys
 from datetime import date
@@ -113,7 +112,7 @@ from quant_lab.backtest.jobs import (
 from quant_lab.backtest.sheet import load_sheet_raw
 from quant_lab.brief import answer_markdown, complete, recap, short_answer, write_sheet
 from quant_lab.connect import freeze_file, freeze_market, live_estimate, load_frozen
-from quant_lab.connect.freeze import FREEZE_FILE, PRICES_FILE
+from quant_lab.connect.freeze import EARLIER_FILE, FREEZE_FILE, PRICES_FILE
 from quant_lab.data.snapshot import create_snapshot, read_snapshot, verify_snapshot
 from quant_lab.encode.cards import EncoderCard
 from quant_lab.encode.embed import SentenceTransformerEncoder, embed
@@ -647,6 +646,14 @@ def _shown(path: Path, base: Path) -> str:
         return Path(path).name
 
 
+def _run_dir_shown(out: Path, base: Path) -> str:
+    """The run directory as the next command can take it: relative to the current directory when inside it, else as
+    given when that is relative. Any other is ``_shown`` from the sheet's folder: no absolute path is printed."""
+    with contextlib.suppress(ValueError):
+        return out.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    return _shown(out, base) if out.is_absolute() else out.as_posix()
+
+
 def _codes(notices) -> list[str]:
     return sorted({n.code for n in notices})
 
@@ -677,10 +684,29 @@ def _refuse_sheet_inside(sheet_path: Path, out: Path) -> None:
 
 
 def _frozen_beside(sheet, base: Path):
-    """The frozen folder ``base`` when the sheet reads its prices (``[frozen_changed]`` when it moved since its recap
-    could be shown), else None."""
-    reads = any(s.config.get("path") == PRICES_FILE for s in sheet.sources.values())
-    return load_frozen(base) if reads and (base / FREEZE_FILE).exists() else None
+    """The frozen folder the sheet reads its prices from, wherever the sheet lies, else None. ``[frozen_changed]`` when
+    it moved since its recap could be shown, ``[not_frozen]`` when a new freeze stopped there and left the earlier
+    prices. A ``prices.parquet`` in a folder no freeze wrote is a plain file."""
+    found = None
+    for source in sheet.sources.values():
+        path = source.config.get("path")
+        if not isinstance(path, str) or Path(path).name != PRICES_FILE:
+            continue
+        given = base / path
+        for folder in dict.fromkeys(
+            (given.parent, given.resolve().parent)
+        ):  # a link beside or into the folder
+            if (folder / FREEZE_FILE).exists() or (folder / EARLIER_FILE).exists():
+                frozen = load_frozen(folder)
+                found = frozen if found is None else found
+        if (
+            found is None and sheet.brief is not None
+        ):  # a sheet a recap wrote, and nothing to check its prices with
+            _warn(
+                "frozen_not_checked",
+                f"no {FREEZE_FILE} beside {PRICES_FILE}: the prices may not be those of the recap",
+            )
+    return found
 
 
 def _backtest_run(args: argparse.Namespace) -> int:
@@ -695,6 +721,8 @@ def _backtest_run(args: argparse.Namespace) -> int:
             _failed_before_run(out, e)
         raise
     if out is None:
+        if sheet.id == ".." or Path(sheet.id).name != sheet.id or not sheet.id.isprintable():
+            raise QuantLabError("bad_option", "the sheet's id cannot name a folder: change it, or give --out")
         out = base / "runs" / "backtest" / sheet.id
         _refuse_sheet_inside(args.sheet, out)
     try:
@@ -718,7 +746,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
     degraded = _degraded_reasons(result.decision)
     _print_json(
         {
-            "run_dir": _shown(out, base),
+            "run_dir": _run_dir_shown(out, base),
             "files": list(RUN_FILES),
             "state": read_status(out)["state"],
             "run_id": result.run_id,
@@ -786,7 +814,7 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
     ``text`` (the conclusion sentence, ``plain.conclusion_text``); the rest is in ``result.json``. A written journal
     that fails the check made after the result was written (``journal_ok`` false) cannot answer, whatever the result
     says (rule 4 of the daily review of 2026-12-24: the result was bound before the journal went wrong)."""
-    from quant_lab.backtest.conclusion import REASONS, TEMPLATES
+    from quant_lab.backtest.conclusion import REASONS, TEMPLATES, as_booked
 
     block = block or {}
     out = {
@@ -808,7 +836,7 @@ def _conclusion_summary(block: dict | None, *, journal_ok: bool = True) -> dict:
         if isinstance(gain, str):
             ahead = TEMPLATES["gain.read_ahead"]
             rest = gain.removeprefix(ahead)
-            rest = re.sub(r"^(Yes|No|Even): ", "As booked: ", rest)
+            rest = as_booked(rest)
             gain = (ahead if gain.startswith(ahead) else "") + TEMPLATES["gain.journal_broken"] + rest
         out.update(status="cannot_answer", text=text, gain=gain)
     return out
@@ -997,6 +1025,11 @@ def _backtest_explain(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _usual_ledger() -> bool:
+    """``QUANT_LAB_LEDGER_IS_HOME=1``: the ledger this machine is told to use is its usual one."""
+    return os.environ.get("QUANT_LAB_LEDGER_IS_HOME") == "1"
+
+
 def _backtest_recap(args: argparse.Namespace) -> int:
     """The recap of a sheet beside its frozen data, or (``--data``) of a draft: completed, written in that folder and
     named on stderr (Markdown) or in ``sheet_file`` (JSON). It runs nothing."""
@@ -1009,7 +1042,7 @@ def _backtest_recap(args: argparse.Namespace) -> int:
                 "draft_incomplete", "give the idea a name: id is missing (keep it for its versions)"
             )
         sheet = complete(draft, frozen, idea_id=draft["id"])
-    said = recap(sheet, frozen, ledger=args.ledger)
+    said = recap(sheet, frozen, ledger=args.ledger, usual_ledger=_usual_ledger())
     if args.data is not None:
         name = write_sheet(sheet, frozen).name
     if args.format == "json":
@@ -1021,7 +1054,7 @@ def _backtest_recap(args: argparse.Namespace) -> int:
 
 
 def _backtest_answer(args: argparse.Namespace) -> int:
-    said = short_answer(args.dir)
+    said = short_answer(args.dir, usual_ledger=_usual_ledger())
     if args.format == "md":
         sys.stdout.write(answer_markdown(said))
     else:
@@ -1297,7 +1330,10 @@ def _parser() -> argparse.ArgumentParser:
     sp = bt.add_parser("run", help="run a strategy sheet into a run directory")
     sp.add_argument("sheet", type=Path)
     sp.add_argument(
-        "--out", type=Path, default=None, help="run directory (default: runs/backtest/<sheet id>/)"
+        "--out",
+        type=Path,
+        default=None,
+        help="run directory (default: runs/backtest/<sheet id>/ beside the sheet)",
     )
     sp.add_argument("--no-lookahead", action="store_true", help="skip the look-ahead test")
     sp.add_argument(

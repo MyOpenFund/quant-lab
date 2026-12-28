@@ -251,7 +251,9 @@ The folder holds `prices.parquet` (the `SeriesFrame` columns; series `close`, `d
 `freeze.json` (the sheet's `sources` and `instruments` blocks, the entities, the coverage, the notes and the
 hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of either moved. A new
 freeze refused before it saves anything leaves the earlier one whole; a market read that stops midway sets the earlier
-`freeze.json` aside, so `load_frozen` refuses the folder instead of giving the earlier data. The path in the
+`freeze.json` aside, so `load_frozen` refuses the folder (`[not_frozen]`) instead of giving the earlier data. `backtest run` makes
+the same check on the folder of any `prices.parquet` the sheet reads, wherever the sheet lies. A folder without a `freeze.json` is not checked, and a sheet written by
+a recap then says so (warning `frozen_not_checked`). The path in the
 `sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
 path of the machine and no reading time is written, so the same data gives the same `sha256`.
 
@@ -298,9 +300,16 @@ and from a store, to 1e-9. It runs only where the installed market-data has `pri
 `quant_lab.brief` turns a short draft into a sheet, and the sheet into one page a person can say yes or no to.
 
 - `complete(draft, frozen, idea_id=...)` needs only `signal`. The data blocks come from the frozen folder; `id` and
-  `family` are both `idea_id`, so every version of an idea is counted together. What the draft leaves out is filled from
+  `family` are both `idea_id`, so every version of an idea is counted together. It names files, so one that is not
+  `[A-Za-z0-9][A-Za-z0-9._-]*` is `[draft_incomplete]`. What the draft leaves out is filled from
   `brief.DEFAULTS` and recorded as `default` in `brief.decided`; what the draft gives is recorded as `person`, unless its
   own `brief.decided` says `default` (a choice the client made). After it, `validate_sheet` has no open question.
+  `hypothesis: {benchmark: SPY}` asks whether the idea beats SPY: a frozen name alone is enough, the quantity becomes
+  `active_return`, and SPY is compared with, not traded (the recap says "SPY: only to compare"; and, when the draft lists no instrument, that
+  it can be listed to be bought too), unless the draft lists it among its instruments or it is the only
+  one frozen. The test judges the lead over SPY itself, as asked: `evaluation.net_leg.against` is `cash`
+  (the plain leg), so a lead that comes from holding more than the money, or a shortfall from holding less, is part of the
+  answer; a draft that sets `equal_weight` is judged against SPY held at the rule's average position. The period stays inside SPY's prices too. A name without a frozen price is `[draft_other_data]`.
   A start before the first day the signal can be computed is moved to that day. When prices are known some minutes after
   the close, `schedule.close_margin` waits for them (`sheet.MARGIN_MAX_MINUTES` at most). A short side nobody asked for is
   closed in the sheet itself (`quantile.short: none`, `top_k.short_k: 0`, else `long_only`). A block of the wrong kind is
@@ -322,8 +331,13 @@ The recap says what runs. It is written from the sheet, never from a text about 
 last column means that nobody is on record for the choice.
 
 The try number is the one the run will count: the variant hash, the data and the model's code, in the family's ledger. A
-first run is 1, a new version adds one, a version already run adds none. Without a readable ledger, or with one whose chain is
-broken, it is unknown, never 1.
+first run is 1, a new version adds one, a version already started adds none (a run that was stopped counts). Without a readable ledger, or with one whose chain is
+broken, it is unknown, never 1. The count is per idea, so the page says what may make it too low: "1st of this idea; 11 tests in
+all recorded here" when the ledger holds more, a note when the ledger holds nothing yet, or when it is not
+`~/.quant-lab/ledger` and that one holds earlier tries of the same idea. A server whose own ledger is the usual
+one says so: `recap(..., usual_ledger=True)` and `short_answer(..., usual_ledger=True)`, or `QUANT_LAB_LEDGER_IS_HOME=1` for
+the command line. The run's own disclosure `ledger_not_default` does not change. The
+short answer says the same of the run (`count_note`).
 
 The row of positions states the most a run can hold, on each side, in money and in instruments. The figures are read off the
 run's own portfolio constructor (`positions`), caps and names that run out included.
@@ -333,13 +347,13 @@ formula reads counts (`rules.sessions_read`), not the last one alone: a day with
 unknown.
 
 `short_answer(run_dir)` is the first thing to say of a completed run: a `warning` when the look-ahead test failed, the book
-went bankrupt, or the run cannot be judged or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
-engine's two sentences, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
+went bankrupt, or the run cannot be judged (any `cannot_answer`, except one that only waits for its shuffle test) or was not recorded (to say before any figure); the figures of `brief.asked_for`, the worst fall, the
+engine's `questions` and its conclusion, the try number and `conclusion.next`, each as stored; and `never_traded` when no order was ever
 filled. A run whose journal fails its check gives no answer (`[journal_check_failed]`).
 
 The report of a run whose sheet has a `brief` opens with the same table, under "What was tested",
 and with the notes on its data, read from the `freeze.json` that `backtest run` copies into the run directory.
-Its ids and hashes come last, under "How to find this run again", and the two questions stand above the two answers.
+Its ids and hashes come last, under "How to find this run again", and each question stands above its answer.
 
 ## Clocks
 
@@ -1934,7 +1948,7 @@ same schema id: `compared_on` says which. The null run-time estimate is never wr
 `conclusion` ([The conclusion](#the-conclusion)), computed from the result body as written (a cut run's reads
 `cannot_answer`, `evaluation_not_run`); results written before it have none.
 
-The plain box (`plain`): `question`, `gain_text` and `conclusion_text` (the conclusion's two sentences, first),
+The plain box (`plain`): `question`, `gain_text` and `conclusion_text` (the answers of the conclusion, first),
 `answer`, `lookahead`, `n_variants` (the ledger's and the family's counts,
 "(the sheet id: no family declared)" when the family is the default, the identical series merged), `mde_text`
 (with its annualised figure), `confidence` (the leg that judged: the corrected analytic p or the net leg's
@@ -2094,12 +2108,40 @@ fields the run wrote and adds no statistic; it gives no verdict and compares no 
 
 ## The conclusion
 
-Every result answers two questions in sentences the engine writes, so every client (the command line, the report,
+Every result answers questions in sentences the engine writes, so every client (the command line, the report,
 an MCP tool, a language model reading the result) shows the same words. The block is `conclusion` in `result.json`
 (`backtest.conclusion.conclude`, a function of stored fields only); `plain.gain_text` and `plain.conclusion_text`
-carry its two sentences.
+carry its sentences.
 
-**Does it gain?** (`conclusion.gain`) A fact about the past, no test: `net_annual` (the arithmetic mean net return,
+**Does it make money? Does it beat …?** (`conclusion.gain.questions`) Two facts about the past, of equal weight and no
+test: a book can lose money and beat its benchmark, or the reverse, and neither answer hides the other. Each entry is
+`{id, question, answer, text}`, in the order to say them:
+
+- `money`: the compounded return a year after costs. `answer` is its side of zero: `yes`, `no`, or `even` at the
+  precision shown.
+- `beats`: that return less the reference's, both as shown, so that a reader can check the figure: "Yes: by 0.9 % a year
+  (SPY lost 3.0 % a year)", the reference always by its name ("holding it at that average position" for the same
+  instrument, followed by what simply holding it with all of the money made, `gain.holding_compounded`: the `equal_weight`
+  baseline shown beside, null when the result has none at an exposure of 1 or it went bankrupt). The question names the reference in plain words: cash, the benchmark by its name, "the same
+  instrument held all the time at the same average position" (`matched_book`; "the same instruments held in equal parts
+  …" for several; "sold short" for a book that is short on average). For an `active_return` or `alpha` hypothesis it is the benchmark the person named, held in full
+  (`gain.benchmark_compounded`), also when the test judges the net leg; the answer then names the other comparison and its figure. Without a compounded figure on both sides it says
+  which average day does better. `answer` is about beating, whatever the hypothesis says; for `less` a sentence adds
+  whether the hypothesis holds. Against a benchmark, when the average position (`exposure.target_mean`) is more than 10
+  points from 100 % (`conclusion.EXPOSURE_APART`), it says so: "On average it held 200 % of the money: part of the difference
+  is how much it held, not what it chose".
+- `link`: alone for a `signal_link` hypothesis, which is no return.
+
+The benchmark question comes first for an `active_return` or `alpha` hypothesis, the money first otherwise. Against cash that
+earned nothing the two are one, and `money` stands alone. A bankrupt book, a cut run and a run without a hypothesis have
+`money` alone. `answer` is null when there is nothing to say yes or no to. `gain.text` is all of it in one paragraph.
+A result written by 0.1.0 keeps its one gain line. The short answer and the report answer the two questions from the
+figures it stored, and say that they did (`rebuilt`, with the old line); the conclusion shown with
+them then says "this lead over …" where the older one said "this gain"; when a figure is missing they show the old line. A
+sentence adds "its trading costs, x % a year, put it behind" only when adding them back to the compounded return shown puts
+it ahead of the reference shown (`costs.mean_cost`: trading costs, without borrowing or financing).
+
+The other fields of `conclusion.gain` keep their meaning: `net_annual` (the arithmetic mean net return,
 a year), `compounded` (`metrics.cagr`), `gross_annual` (on the basis of `net_annual`: the net return with the
 booked costs added back, `net_annual + costs.mean_cost × 252`; None without both), `gross_excess_annual` (the gross
 return over cash, `costs.mean_gross × 252`), `reference` (`cash`, `benchmark`, `alpha`, `matched_book`,
@@ -2114,7 +2156,7 @@ the plain Sharpe ratio of `metrics` (`sharpe_naive`) when returns follow each ot
 `why` says so. A net leg that could not judge (`net_leg_exposure_clamped`) names the registered reference, cash
 for an excess return. Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
 `gains` follows the compounded comparison when there is one, else the mean; when the two disagree (large swings),
-the gain line says so. `gains` is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
+the gain line says so. `gains` compares with the reference the test judges, and is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
 the precision shown) or `not_a_return`; a bankrupt book reads `no` whatever the hypothesis' direction. A
 two-sided hypothesis with a non-zero threshold gets no years-needed figure: the effect to catch has no single
 frame there [OURS].
@@ -2126,7 +2168,7 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 0. a look-ahead test that failed (`lookahead_test.status` `failed`: `lookahead_failed`) or a journal that fails its
    own check (`journal.check.ok` false: `journal_check_failed`): `cannot_answer`, ahead of every other answer
    (`conclusion.INTEGRITY_REASONS`; rule 4 of the daily review of 2026-12-24); the gain line opens with why its
-   figures are not a gain, its verdict word replaced by "As booked:", and `gain.gains` is null (`gain.read_ahead`,
+   figures are not a gain, each verdict word replaced by "As booked:", and `gain.gains` and each `answer` are null (`gain.read_ahead`,
    `gain.journal_broken`); a block stored before this rule that ignores such a gate is recomputed by
    `conclusion_of` (`computed_later`);
 1. no evaluation (a cut run: `evaluation_not_run`), no hypothesis (`no_hypothesis`), a degraded run (its
@@ -2147,17 +2189,19 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 6. a decision the evaluation found not attainable: `cannot_answer` (`not_attainable`); else `significant`.
 
 A claim of a gain (`significant`, and the `cannot_answer` sentence that says the main test passes) says what it
-owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "Its beta to the benchmark is x;
-after that market exposure the gain is not told apart from zero (alpha p y)", or that its alpha also clears zero
-(uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged estimate, so an
-alpha of the other sign does not carry the gain); "Its market exposure was not measured: no benchmark is declared" without a benchmark
+owes the market, from the stored `risk.beta_dimson` and `comparisons.alpha`: "When the benchmark
+moves by 1 %, it tends to move by x %: with that part taken out, what is left of the lead could be luck (p y)", or is still
+unlikely to be luck (the alpha's p, uncorrected; for a two-sided hypothesis the two-sided p on the side of the judged
+estimate, so an alpha of the other sign does not carry the gain); "How much of it is the market's was not measured: the
+test names no benchmark" without a benchmark
 (`numbers.beta`, `alpha_p`, `market_unmeasured`); nothing for an `alpha` hypothesis or a link. `significant` also
-offers "look at the benchmark comparison" in `next`. A result stored on another route than Šidák (the DSR's,
+offers "look at the benchmark comparison" in `next`, unless no benchmark is declared. A result stored on another route than Šidák (the DSR's,
 before ruling 16 of 2026-12-23) and read later is restated by Šidák on its stored one-sided p and count, so its
 status, bar and bound read one route (`numbers.corrected_p_restated_from`: `{correction, stored_p}`).
 
-A sentence calls the result a gain, a loss, a shortfall for a `less` hypothesis, or a result when it rounds to zero
-(`gain.thing`), never a loss a gain; bars, bounds and thresholds are printed with their sign, in the frame of the gain
+"Can we conclude?" names what it judges (`gain.judged`): "this gain over cash" (or "loss against cash") when the money
+says the same, else "this lead over …" or "this shortfall against …" with the reference of the test, and "result" when it
+rounds to zero. It never calls a gain what the lines above call a loss (`gain.thing` keeps the older single word); bars, bounds and thresholds are printed with their sign, in the frame of the gain
 line (against the reference); `less` and `two_sided` hypotheses state the plausible range, not a mirrored best case. With a non-zero threshold, the detectable gain and the gain to settle are distances beyond it.
 
 **Two thresholds, two names.** After a run, a sentence compares the observed gain with the **bar it had to clear**
@@ -2175,7 +2219,7 @@ catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful g
 `settle_from_useful`); beyond `YEARS_NEEDED_CAP` (100) it says these data cannot settle it
 (`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
 sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
-line reads "No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
+line reads "Does it make money? No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
 sheet, the period included, has `new_try: true`; more shuffle draws alone do not. A run whose useful gain changed after earlier runs of its family
 says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
 
@@ -2190,6 +2234,9 @@ variant (`sheet.counts_as_try`), so more shuffle draws are not a new try and ano
 runs nothing says nothing of tries. `numbers.shuffle` (`{kind, years_needed, names}`) is what the steps about the shuffle test
 read: a period too short for it is offered a longer one, and the scores are given to other instruments only when there are
 enough of them for a small p.
+After `cannot_conclude`, accepting comes first and no step proposes another version. A longer period is offered with the
+years it takes (`numbers.years_needed`), and not when that is over the cap or when the period already takes every price
+(`numbers.longest_period`: `brief.complete` set both of its ends; null for a sheet that does not say).
 `conclusion.computed_later` marks a block built for a result that had none.
 
 **What a new result stores for it.** `numbers.useful_gain` is the effective useful gain: `evaluation.useful_gain`
@@ -2366,7 +2413,12 @@ change it (the ledger's tamper evidence covers its entries and series files, not
   under the lock and hashes the series files after releasing it.
 
 **Counts.** A run is a start entry. A **variant** is a distinct `variant_key`: variant hash
-([the strategy sheet](#the-strategy-sheet)), data fingerprint, model code version and replay hash. A rerun of
+([the strategy sheet](#the-strategy-sheet)), data fingerprint, model code and replay hash. The model code is the
+source of the model's module, plus, for a model a plugin brings, its package version and, for a model quant-lab
+ships, the releases that changed what such a model computes (`search.SIGNAL_CHANGED_IN`, none yet): any other upgrade
+of quant-lab does not make another variant. A version that is not three numbers (`0.2.0rc1`, `0.2.0.dev3`) stands for
+itself: run under a release candidate or a development version, then under the release, a sheet counts twice. "Ships" is told by the name of the distribution installed where the ledger
+is read; under another name (a fork) every version counts, as a plugin's. A rerun of
 the same sheet on the same data and code adds a run, not a variant; so does an edit of a field the variant hash
 leaves out (20 and then 200 null draws, a baseline added); the same sheet on other data, with changed model
 code, or replaying other predictions is another trial (a recorded replay also discloses
@@ -2587,8 +2639,9 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
 - `quant-lab backtest run SHEET [--out DIR] [--no-lookahead] [--ledger PATH|off] [--workers N] [--null-estimate]
   [--degraded-ok]` runs the sheet on the catalog it builds
   (relative paths from the sheet's folder) into `DIR`, by default `runs/backtest/<sheet id>/` next to the
-  sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the sheet's
-  folder when inside it, else the folder's name), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
+  sheet, then checks the written journal (`check_journal(DIR)`). It prints `run_dir` (relative to the current
+  directory when inside it, else as given when relative; else relative to the sheet's folder when inside it, or the
+  folder's name: no absolute path is printed), `files`, `state`, `run_id`, `label`, `sheet` (`id`,
   `sheet_hash`), `data_fingerprint`, `decisions`, `workers`, `not_enough_data` (the decision's list, empty
   when the data can answer), `degraded_reasons` (the decision's list: `not_enough_data`, then `bankrupt`),
   `lookahead` (the status), `lookahead_box`, `journal`
@@ -2596,7 +2649,7 @@ the plain text instead) and name no absolute path. `quant-lab guide` prints the
   `text`: the conclusion sentence, the same as `plain.gain_text` and `plain.conclusion_text`), `curves`
   (`booking_final`, `attribution_final`),
   `ledger` (`dir`: `environment` (`QUANT_LAB_LEDGER`), `home` (`~/.quant-lab/ledger/`), `off` or the given
-  directory as `run_dir` is shown; `recorded`; `run_id`, the run's id in the ledger, and `route` (`option`,
+  directory relative to the sheet's folder when inside it, else its name; `recorded`; `run_id`, the run's id in the ledger, and `route` (`option`,
   `environment`, `home`); `prefix_hash`, the hash of the run's completion entry). A run has two ids: `run_id`, the
   result's own (random), and `ledger.run_id`, its start entry's in the search ledger (`result.ledger.run_id`,
   what `backtest show` reads); `search` (`recorded`, `ledger_variants`, `family` (`"*"` for the whole
@@ -2764,6 +2817,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 - `examples/price_momentum`: 30 entities on XNYS from 2010 to 2019 (data from 2009-06-01), raw closes with
   dividends and splits, an
   entrant, a name that stops printing, a late print, a correction and a cash rate; a weekly momentum sheet.
+- `examples/first_idea`: the README's first example, from a person's own CSV to an answer: a draft (`idea.yaml`), not a
+  sheet, and made-up prices of a fund and of the index it must beat.
 - `examples/rules`: six sheets of the [`rule` model](#signals-written-as-formulas), from July 2023 to March 2024:
   `trend` (two moving averages), `reversal` (Bollinger bands), `dips` (in an up-trend, with an exit rule), `highs`
   (one-year highs), `rsi` (turning points), each on one fund in one slot, daily, and `strongest` (the three best of
@@ -3053,6 +3108,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
 | null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
 | shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
+| average position said beside a benchmark | more than 0.1 (10 points of the money) from 1 | `conclusion.EXPOSURE_APART` | [OURS] |
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
 | hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |
 | tries before a run | the family's recorded variants, plus one unless this variant hash is recorded; one without a ledger | `validate.validate_sheet` (`ledger`) | [OURS] (raw variants: pessimistic against N_eff) |
@@ -3106,7 +3162,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | common-dates floor | `evaluation.search` minimums at least 30 (correlation SE about 0.18) | `sheet.COMMON_DATES_FLOOR` | [OURS] |
 | quantity without a hypothesis | `excess_return`, for comparability | `search.NO_HYPOTHESIS_QUANTITY` | [OURS] |
 | stored statistic of a run without `res.statistic` | its per-session excess return, under quantity `excess_return` | `search.ledger_statistic` | [OURS] |
-| a variant | a distinct sheet hash, data fingerprint, model code version and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
+| a variant | a distinct sheet hash, data fingerprint, model code (its source; for a plugin its package version too, for a shipped model `search.SIGNAL_CHANGED_IN`) and replay hash (evaluation edits included); a recorded replay discloses `replayed_run_recorded` | `search.variant_key` | spec + [OURS] (the spec counts sheet hashes) |
 | a variant's series | its latest completed uncut run; a cut run only when it has no uncut one | `search.effective_trials` | [OURS] |
 | N_eff | `effective_n` on the variants in a qualifying pair; the others independent | `search.effective_trials` | Bailey and López de Prado 2014 + [OURS] |
 | trial-Sharpe variance | from the chained completion entries of every comparable variant | `search.effective_trials` | [OURS] |

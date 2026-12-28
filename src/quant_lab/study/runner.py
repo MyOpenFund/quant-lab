@@ -153,7 +153,7 @@ from quant_lab.study.validate import (
     validate_study,
 )
 
-__all__ = ["RESULT_FILE", "plain_box", "run_environment", "run_study", "select_events"]
+__all__ = ["RESULT_FILE", "own_distribution", "plain_box", "run_environment", "run_study", "select_events"]
 
 RESULT_FILE = "result.json"
 PACKAGES = (
@@ -162,8 +162,6 @@ PACKAGES = (
     "scipy",
     "pandas",
     "pyarrow",
-    "statsmodels",
-    "scikit-learn",
     "pydantic",
     "threadpoolctl",
     "exchange_calendars",
@@ -337,7 +335,7 @@ def _safe_name(test_id: str) -> str:
     return safe
 
 
-def _own_distribution() -> list[str]:
+def own_distribution() -> list[str]:
     """The installed distribution that provides the ``quant_lab`` command (its name is not hard-coded)."""
     for d in distributions():
         if any(ep.group == "console_scripts" and ep.value.startswith("quant_lab.") for ep in d.entry_points):
@@ -348,7 +346,7 @@ def _own_distribution() -> list[str]:
 def run_environment() -> dict[str, Any]:
     """The Python version and implementation and the versions of the packages a result records."""
     packages = {}
-    for p in (*_own_distribution(), *PACKAGES):
+    for p in (*own_distribution(), *PACKAGES):
         try:
             packages[p] = version(p)
         except PackageNotFoundError:

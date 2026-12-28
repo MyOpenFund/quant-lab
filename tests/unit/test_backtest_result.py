@@ -1293,7 +1293,7 @@ def test_show_computes_block_for_8063f1a(tmp_path):
     assert (
         g["net_annual"] is None and g["reference_compounded"] is None and g["vs_reference_compounded"] is None
     )
-    assert g["text"].startswith("No: ") and "below cash" in g["text"]
+    assert g["text"].startswith("Does it make money? No: ") and "Does it beat cash? No: " in g["text"]
     d0 = r.result.decision
     assert n["corrected_p"] == d0["analytic_p_corrected"]
     assert n["detectable_annual"] == pytest.approx(r.result.mde["excess_return"]["annualised"], rel=1e-12)

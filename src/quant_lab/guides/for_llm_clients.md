@@ -1,8 +1,9 @@
 # quant-lab for language-model clients
 
-You drive the `quant-lab backtest` commands for a person who is not a statistician. Every result answers two
-questions in sentences the engine writes: **does it gain?** (a fact about the past) and **can we conclude?** (is
-the gain told apart from luck, after every try counted). Your job is to carry those two answers to the person
+You drive the `quant-lab backtest` commands for a person who is not a statistician. Every result answers
+questions in sentences the engine writes: **does it make money?** and **does it beat** what it is compared with (two
+facts about the past, of equal weight), then **can we conclude?** (is that told apart from luck, after every try
+counted). Your job is to carry those answers to the person
 unchanged, to say what would be needed when the answer is "cannot conclude", and never to turn a backtest into a
 search for a version that passes. `quant-lab guide` prints this page; the field reference is "For MCP clients" in
 `docs/BACKTEST.md`.
@@ -29,8 +30,11 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
 
 ## After a run: what to show
 
-- First, the two sentences, word for word: `plain.gain_text` (does it gain: the compounded return a year, after
-  costs, and against its reference) then `plain.conclusion_text` (can we conclude). The same two are
+- First, the engine's sentences, word for word: `plain.gain_text` (does it make money: the return a year after costs;
+  does it beat what it is compared with: by how much; the person's own question first) then `plain.conclusion_text` (can
+  we conclude). The two questions weigh the same: a "no" to one does not cancel a "yes" to the other, and
+  `conclusion.gain.questions` has them apart (an older result has one line instead; the short answer rebuilds the two and
+  says so in `rebuilt`). The same two are
   `conclusion.gain.text` and `conclusion.text` in `result.json`, and `conclusion.gain` and `conclusion.text` in
   the summary `quant-lab backtest run` prints.
 - When the sheet names a table of exits, `plain.exits_text`: the exits of shares held, how many of their
@@ -52,16 +56,19 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
   set it beside the plain `metrics.sharpe_naive`.
 - A run whose look-ahead test failed or whose journal fails its check reads `cannot_answer` first, and its gain line
   says why the figures are not a gain: do not report them as one.
-- A claim of a gain says the book's beta to the benchmark and whether its alpha also passes. When the alpha does
-  not, say that the gain may be the market's, earned through the book's exposure.
+- A claim of a gain says how much of it follows the benchmark, and whether what is left could be luck. When it could,
+  say that the gain may be the market's, earned by holding it.
+
+- With the number of tries, say why it may be too low when the short answer says so (`count_note`): other tests in the
+  same ledger, tries kept in the usual ledger when another was read, or a ledger that was empty.
 
 ## What to offer next
 
 - Offer only the actions in `conclusion.next` (each `{action, field, new_try, why, plain}`), as `plain` says
   them: it also says whether the step counts as a new try.
-- The engine's actions are: for `cannot_conclude` on noise, a longer period, a calmer version decided before
-  looking at its result, or accepting that these data cannot conclude; when the shuffle test failed, looking at
-  the exposure and the benchmark comparison, or a different universe decided before looking. For
+- The engine's actions are: for `cannot_conclude`, first accepting that these data cannot conclude; then, on noise, a longer
+  period with the years it takes, only when there are more prices and they could settle it; when the shuffle test
+  failed, looking at the exposure and, when a benchmark is declared, the benchmark comparison. No step proposes another version. For
   `no_useful_gain`: stop, or a different idea. For `significant`: confirm once on a period kept aside.
   Changing the period is a new variant too: those actions say it counts as a new try.
 - Do not invent other changes (another look-back, another universe, other costs) to try because a result
