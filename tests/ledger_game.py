@@ -37,15 +37,16 @@ class _Stat:
     values: np.ndarray
 
 
-def game_world(seed: int = 1) -> World:
-    """``NAMES`` with random daily returns (a small drift), two months of history first."""
+def game_world(seed: int = 1, price_factor: float = 1.0) -> World:
+    """``NAMES`` with random daily returns (a small drift), two months of history first. ``price_factor``
+    multiplies the first name's price on one day."""
     rng = np.random.default_rng([seed, 10])
     w = World(NAMES, start=DAYS[0], end=DAYS[-1])
     days = HIST + DAYS
     p = 100.0 * np.cumprod(1.0 + rng.normal(0.0004, 0.012, (len(days), len(NAMES))), axis=0)
     for i, d in enumerate(days):
         for j, e in enumerate(NAMES):
-            w.price(e, d, float(p[i, j]))
+            w.price(e, d, float(p[i, j]) * (price_factor if (i, j) == (len(HIST) + 100, 0) else 1.0))
     return w
 
 

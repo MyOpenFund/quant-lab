@@ -2354,7 +2354,7 @@ without a t). Its seed twins are found on its whole prefix, whatever their famil
 (`search.seed_twin_runs`): earlier completed, uncut runs whose start records its settings without the seed and
 whose series file is its own. The run takes its leg's p over its own draws and theirs, one series per seed (the same
 seed draws the same draws, below): one Phipson–Smyth p, its own observed value against every draw (`details.pooled`:
-`seed_twins`, `draws`, `own_draws`, `missing`, `p_own`, `p_net_own`; disclosure `null_pooled_over_seed_twins`;
+`seed_twins`, `draws`, `own_draws`, `missing`, `needed`, `p_own`, `p_net_own`; disclosure `null_pooled_over_seed_twins`;
 the leg's `draws` and `n_used` count every pooled draw), so another seed is a larger shuffle test, never a second
 chance at it. A twin whose draws are not stored or not usable (recorded before them, a file removed or damaged),
 or whose series file is missing while its start records the run's `seedless_hash`, makes the pooled p
@@ -2375,20 +2375,27 @@ its p (gross and net) over the longest series the ledger holds for its seed and 
 earlier completed, uncut runs, any family or sheet id), its own or an earlier run's, always against its own observed
 value; that series counts once in the pool over seeds. More draws extend the test, fewer cannot go back.
 
-- When an earlier run bears on the test, the result says it: `details.same_seed` (`runs`, the earlier runs that drew; `asked`, this run's draws; `draws`, those
-  used; `from_run`, whose, null for its own; `missing`, `missing_draws`, `changed`; `p_asked` and `p_net_asked`, over
-  this run's draws alone) and the disclosure `null_longest_series_of_seed`. `draws_detail` and the ledger's file keep
-  the draws this run made.
+- When an earlier run bears on the test, the result says it: `details.same_seed` (`runs`, the earlier runs, without those
+  that ran no shuffle test; `asked`, this run's draws; `draws`, those used; `from_run`, whose, null for its own; `missing`
+  and `needed`, the draws a run needs to repair it; `changed`; `older`; `p_asked` and `p_net_asked`, over this run's draws alone) and the
+  disclosure `null_longest_series_of_seed`. `draws_detail` and the ledger's file keep the draws this run made.
 - An earlier run's stored draws are used only when the draws both runs have are the same (within
-  `evaluate.DRAWS_MATCH_RTOL`). When they differ the two are never mixed, and the disclosure says so. If the statistic series
-  changed too (other data, another version), it is another test and this run's own draws stand. If the series is the same,
-  only the draws changed (another version, an edited file): this run's own stand when they are at least as many.
-- An earlier run that asked for more draws than the leg can stand on, and whose file is missing, damaged, cut or
-  emptied, gives `seed_twin_draws_missing`, never a p over the fewer draws left. Running again with at least as many draws repairs
-  it: the same draws are made again. A run stopped during its shuffle test counts the same way.
-- The start entry records the draws asked (`null_draws`, `random_text_draws`, 0 for a run without a shuffle test, which leaves
-  nothing to miss). An entry written before that is read through its stored draws, or through its sheet hash when the sheet is the same or
-  the same without a shuffle test; without either its count is unknown, and the reason applies.
+  `evaluate.DRAWS_MATCH_RTOL`). When they differ (other data, another version, an edited file) the two are never mixed, the
+  disclosure says so, and this run's own draws stand if they are at least as many as the earlier run asked for. So
+  refreshed data with the same number of draws passes with nothing to do, and a change of the data, however small, does not make
+  fewer draws a first look.
+- An earlier run that asked for more draws than the leg can stand on, and whose draws are missing, damaged, cut, emptied or
+  different, gives `seed_twin_draws_missing`, never a p over the fewer draws left. The way out is always the
+  same: run this test again with at least the number of draws the reason names.
+- Every recorded run writes its draw file at its start, with the draws it asks for (`asked`, 0 without a shuffle test), then its
+  draws: a run without a shuffle test, or one stopped during it, is told from a file removed since. The entries of the
+  ledger do not change. When a file is gone or damaged and neither it nor the entry's sheet hash (the same sheet, or the same
+  without a shuffle test) gives the number, the run counts as `evaluate.UNKNOWN_DRAWS_NEEDED` draws, 200.
+- quant-lab 0.1.0 and 0.1.1 wrote no file for a run without a shuffle test. An earlier run without a file whose entry does not
+  show a later release blocks nothing: the disclosure says that it left no count. An entry names quant-lab's release
+  only for a model quant-lab ships and an installed package, so runs of a plugin's model or of a checkout are read that way too, whatever their
+  version [OURS: open].
+- A draw file rewritten together with the number it asked for is an edited file: nothing finds it [OURS: open, as above].
 - `--ledger off` keeps no draws and reads none (and such a run cannot answer: `not_recorded`).
 
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
@@ -2396,8 +2403,7 @@ value; that series counts once in the pool over seeds. More draws extend the tes
   hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
   version, `kind_of_run` (`run`, or `dryrun` for the dry run's real run), and how the run was driven:
   `replay_sha256` (the hash of the replayed predictions, each by its journal hash, or null), `stop_after` or
-  `stop_at` (a cut run), `prepared`, the draws its shuffle tests asked for (`null_draws`, `random_text_draws`)
-  and the sheet's `useful_gain` (absent from entries written before it;
+  `stop_at` (a cut run), `prepared` and the sheet's `useful_gain` (absent from entries written before it;
   `search.useful_gain_changed(prefix, start)` lists the other values the family's earlier starts recorded, a start
   without the field counting as the default 0.01).
 - At the end, a `complete` entry: the series file (exactly `series/<run_id>.parquet`) and its sha256, and the
@@ -3128,7 +3134,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | search correction | `sidak` with N_eff on the registered p for every hypothesis (the family's full n for a long-biased book's plain leg [OURS]); the DSR beside it for `excess_return` and `alpha`, `greater`, threshold 0, an indication; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; the Šidák route's size measured in `tests/calibration/test_sidak_route.py` |
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
 | seed twins | the null draws of seed twins (same series and settings, another seed; any family, a dry run included) are pooled into one Phipson–Smyth p, the longest series of each seed; the relabelling and the random text only; a twin without usable draws is `seed_twin_draws_missing`, which blocks only `significant` | `evaluate.POOLED_NULL_KINDS`, `evaluate.SEED_TWIN_DRAWS_MISSING_REASON`, `search.seed_twin_runs` | rule 9 of the daily review of 2026-12-24 (Marc); the missing-draws rule [OURS] |
-| draws of one seed | the p of a seeded shuffle test stands on the longest series of draws made for its seed and settings; draws match within a relative 1e-9 (absolute 1e-12); a longer series that cannot be read is `seed_twin_draws_missing` | `search.same_seed_runs`, `search.null_draws_asked`, `evaluate.DRAWS_MATCH_RTOL`, `evaluate.DRAWS_MATCH_ATOL` | decision of 2026-12-28 (Marc); the tolerance and the matching [OURS] |
+| draws of one seed | the p of a seeded shuffle test stands on the longest series of draws made for its seed and settings; draws match within a relative 1e-9 (absolute 1e-12); fewer draws than an earlier run whose draws cannot be used is `seed_twin_draws_missing`; an unknown number counts as 200 | `search.same_seed_runs`, `search.null_draws_asked`, `search.LAST_VERSION_WITHOUT_COUNT`, `evaluate.DRAWS_MATCH_RTOL`, `evaluate.DRAWS_MATCH_ATOL`, `evaluate.UNKNOWN_DRAWS_NEEDED` | decision of 2026-12-28 (Marc); the tolerance, the matching and the 200 [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
 | years needed | `years × (detectable / gain beyond the threshold)²` with the gain `max(observed, useful gain)` (two-sided: the larger of the distance from the threshold and the useful gain beyond it), proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |

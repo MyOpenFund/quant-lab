@@ -6,10 +6,12 @@
   second look: near the limit, the best number between 20 and 200 passed 33 times in 100 instead of 4. The test now stands on
   the longest series of draws already made for that seed, and the result says how many the run asked for, how many
   were used and from which run (`details.same_seed`). More draws extend the test. If the longer series is missing or
-  damaged, the shuffle test cannot pass until a run makes as many draws again; draws that no longer match, after a change of data
-  or version, are never mixed. Another seed is pooled over its longest series too.
-- The search ledger's start entries record the draws a run asked for (`null_draws`, `random_text_draws`). Older ledgers
-  are read as before; a ledger written by this version cannot be read by quant-lab 0.1.1 or earlier.
+  damaged, or the data changed since, the shuffle test cannot pass with fewer draws than before: the reason says how many to
+  run again with. Refreshed data with the same number of draws needs nothing. Another seed is pooled over its longest
+  series too.
+- **The search ledger keeps the draws each run asked for**, in the run's draw file (`nulls/<run_id>.json`), now written for every
+  recorded run. The ledger's entries are unchanged: quant-lab 0.1.0, 0.1.1 and this version can share a ledger. A run of
+  0.1.0 or 0.1.1 without a draw file blocks no later run of its seed; the result says that it left no count.
 
 ## 0.1.1 (2026-12-27)
 

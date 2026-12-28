@@ -107,6 +107,7 @@ from quant_lab.backtest.nulls import (
 )
 from quant_lab.backtest.portfolio import effective_net
 from quant_lab.backtest.search import (
+    SEEDED_NULL_KINDS,
     LedgerCheck,
     SearchCounts,
     SearchLedger,
@@ -116,6 +117,7 @@ from quant_lab.backtest.search import (
     effective_trials,
     ledger_prefix,
     null_draws_asked,
+    null_draws_of_sheet,
     read_null_draws,
     resolve_ledger,
     same_seed_runs,
@@ -1545,7 +1547,7 @@ def _no_dsr(label: str, n_eff: float, reason: str) -> DSRResult:
 _NULL_P_FLOOR = "null_p_floor_above_level"
 
 
-POOLED_NULL_KINDS = ("relabel", "random_text")
+POOLED_NULL_KINDS = SEEDED_NULL_KINDS
 """The null legs whose draws a seed draws (``nulls``: ``default_rng([seed, ..., b])``), so the legs pooled over
 seed twins (rule 9 of the daily review of 2026-12-24); the time shift enumerates offsets that no seed moves."""
 
@@ -1590,6 +1592,10 @@ draws repeat exactly on one machine; another machine's arithmetic may move the l
 DRAWS_MATCH_ATOL = 1e-12
 """The absolute part of ``DRAWS_MATCH_RTOL``, for a statistic at zero [OURS]."""
 
+UNKNOWN_DRAWS_NEEDED = 200
+"""The draws a run needs when an earlier run of its seed lost its draw file and nothing tells how many it asked for
+[OURS]: the number quant-lab proposes (``validate.PROPOSED_NULL_DRAWS``), so there is always a way out."""
+
 LONGEST_SERIES_CODE = "null_longest_series_of_seed"
 """The disclosure of a null leg whose p an earlier run of the same seed bears on (``_longest_series``)."""
 
@@ -1598,11 +1604,11 @@ _DRAW_LISTS = ("compared", "net", "no_t", "compared_none")
 
 @dataclass(frozen=True)
 class _Stream:
-    """The runs of the run's own seed: ``earlier`` (``search.same_seed_runs``) and, for every earlier run of the
-    ledger, the draws it asked of a leg (``asked(run_id, kind)``: ``search.null_draws_asked``)."""
+    """``earlier``: the earlier runs of the run's own seed (``search.same_seed_runs``); ``asked(run_id, kind)``: the
+    draws an earlier run of the ledger asked of a leg, and how it is known (``search.null_draws_asked``)."""
 
-    earlier: tuple[tuple[str, str], ...] = ()
-    asked: Callable[[str, str], int | None] = lambda run_id, kind: None
+    earlier: tuple[str, ...] = ()
+    asked: Callable[[str, str], tuple[int | None, str]] = lambda run_id, kind: (None, "older")
 
 
 def _stored_leg(ledger: Path, run_id: str, r: NullReport, asked: int | None) -> dict[str, Any] | None:
@@ -1659,39 +1665,42 @@ def _longest_series(
     """``r`` over the longest series of draws made for its seed, and that series. A seed's draws are numbered, so a
     run asking ``k`` reads the first ``k`` of the same series: a p over a number chosen after a first run would be
     a second look at the test (decision of 2026-12-28). An earlier run's stored draws are used when they are more
-    than the run's own and start with them (``_same_draws``), whatever its series file says. Else:
+    than the run's own and start with them (``_same_draws``). Else (they differ, after a change of the data or of the
+    version, or they are missing or damaged) they are never mixed, and the leg needs as many draws as that run asked
+    for: with fewer it is missing draws (``SEED_TWIN_DRAWS_MISSING_REASON``) until a run asks for that many. An
+    unknown number needs ``UNKNOWN_DRAWS_NEEDED``. A run of an older version that left no draw file
+    (``search.null_draws_asked``) is disclosed and blocks nothing: whether it drew cannot be known.
 
-    - the statistic series changed (other data, another version): another test, not mixed, disclosed;
-    - the draws differ under the same statistic series, or they are missing or damaged: not used, and
-      when they were more than the series the leg stands on, or nobody knows how many, the leg is
-      missing draws (``SEED_TWIN_DRAWS_MISSING_REASON``). A run asking for at least as many needs none of them.
-
-    ``details["same_seed"]``, when an earlier run bears on the leg: ``runs`` (the earlier runs that drew), ``asked`` (this run's draws), ``draws``
-    (used), ``from_run`` (whose; None for its own), ``missing``, ``missing_draws`` (the most a missing one
-    asked, None when unknown), ``changed`` (runs whose draws are not this run's), ``p_asked`` and ``p_net_asked``."""
+    ``details["same_seed"]``, when an earlier run bears on the leg: ``runs`` (the earlier runs, without those that ran
+    no shuffle test), ``asked`` (this run's draws), ``draws`` (used), ``from_run`` (whose; None for its own),
+    ``missing`` (the runs with more draws than those used, which cannot be), ``needed`` (the draws that repair it,
+    None when nothing is missing), ``changed`` (runs whose draws are not this run's), ``older``, ``p_asked`` and
+    ``p_net_asked``."""
     n_own = own["draws"]
     best, best_run = own, None
-    absent: list[int | None] = []
-    runs = changed = 0
-    for rid, series in stream.earlier:
-        asked = stream.asked(rid, r.kind)
+    absent: list[int] = []
+    runs = changed = older = guessed = 0
+    for rid in stream.earlier:
+        asked, how = stream.asked(rid, r.kind)
         if asked == 0:  # it ran no shuffle test
             continue
         runs += 1
+        if how == "older":
+            older += 1
+            continue
         leg = _stored_leg(ledger, rid, r, asked)
-        if leg is not None and leg["seed"] == own["seed"] and _same_draws(own, leg):
+        if leg is not None and _same_draws(own, leg) and leg["seed"] == own["seed"]:
             if leg["draws"] > best["draws"]:
                 best, best_run = leg, rid
-        elif series == "changed":
-            changed += 1
-        else:
-            changed += leg is not None
-            absent.append(asked if leg is None else leg["draws"])
+            continue
+        changed += leg is not None
+        guessed += asked is None
+        absent.append(UNKNOWN_DRAWS_NEEDED if asked is None else asked)
     n = best["draws"]
-    lost = [x for x in absent if x is None or x > n]
-    most = None if None in lost else max(lost, default=None)
-    info = {"runs": runs, "asked": n_own, "draws": n, "from_run": best_run, "missing": len(lost),
-            "missing_draws": most, "changed": changed, "p_asked": r.p, "p_net_asked": r.p_net}  # fmt: skip
+    lost = [x for x in absent if x > n]
+    needed = max(lost, default=None)
+    info = {"runs": runs, "asked": n_own, "draws": n, "from_run": best_run, "missing": len(lost), "needed": needed,
+            "changed": changed, "older": older, "p_asked": r.p, "p_net_asked": r.p_net}  # fmt: skip
     out = r
     said = []
     if best_run is not None:
@@ -1705,11 +1714,17 @@ def _longest_series(
     if changed:
         said.append(f"{changed} earlier run{'s' if changed != 1 else ''} of the same seed drew other values (the "
                     "data or the version changed since, or the stored draws were edited): not mixed with these")  # fmt: skip
+    if guessed:
+        said.append(f"{guessed} earlier run{'s' if guessed != 1 else ''} of the same seed lost the record of the "
+                    f"draws asked for: read as {UNKNOWN_DRAWS_NEEDED}")  # fmt: skip
+    if older:
+        said.append(f"{older} earlier run{'s' if older != 1 else ''} of the same seed left no count of draws (an "
+                    f"older version of quant-lab, or one the ledger does not name): whether "
+                    f"{'they' if older != 1 else 'it'} ran a longer shuffle test is not known")  # fmt: skip
     if lost:
-        many = "an unknown number of" if most is None else str(most)
-        way = "" if most is None else f"; run it again with at least {most} draws"
-        said.append(f"an earlier run of the same seed asked for {many} draws, which are not stored or not usable: "
-                    f"{n} cannot stand in for them, so the shuffle test cannot pass{way}")  # fmt: skip
+        said.append(f"an earlier run of the same seed asked for more draws than the {n} there are here, and its "
+                    "draws cannot be used: the shuffle test cannot pass; run this test again with at least "
+                    f"{needed} draws")  # fmt: skip
     if not said:  # its own draws are the longest: an identical rerun gives an identical result
         return r, own
     note = Disclosure(LONGEST_SERIES_CODE, "; ".join(said), n)
@@ -1729,7 +1744,7 @@ def _pooled(
     missing when none is usable or when one of its runs asked for more (the run's own seed is never a twin).
     ``details["pooled"]`` holds ``seed_twins``
     (the other seeds pooled), ``draws``, ``own_draws`` (of its own seed), ``missing`` (the seeds without usable
-    draws), ``p_own`` and
+    draws), ``needed`` (the draws a new run of such a seed needs to repair it, None when none is missing), ``p_own`` and
     ``p_net_own`` (over its own seed's); the leg's ``draws`` and ``n_used`` count every pooled draw. A leg not done,
     not seeded (``POOLED_NULL_KINDS``) or with no earlier run is returned as it is."""
     stream = stream or _Stream()
@@ -1745,11 +1760,11 @@ def _pooled(
     groups: dict[str, list[tuple[str, bool]]] = {}
     for rid, series_ok, key in twins:  # in ledger order; a twin without its series has no usable draws
         groups.setdefault(key, []).append((rid, series_ok))
-    missing, seeds = 0, {int(seed)}
+    missing, needed, seeds = 0, None, {int(seed)}
     for runs in groups.values():
         got, most = None, 0
         for rid, series_ok in runs:
-            asked = stream.asked(rid, r.kind)
+            asked, _ = stream.asked(rid, r.kind)
             most = max(most, asked or 0)
             leg = _stored_leg(ledger, rid, r, asked) if series_ok else None
             if leg is None or leg["seed"] in seeds:
@@ -1760,34 +1775,38 @@ def _pooled(
             got is None or got["draws"] < most
         ):  # a longer series of that seed is gone: a shorter one is no stand-in
             missing += 1
+            needed = max(needed or NULL_DRAWS_MIN_P, most)
             continue
         seeds.add(got["seed"])
         compared += _scored(got["compared"], got["no_t"], r.tail, got["compared_none"])
         net += _scored(got["net"], got["no_t"], r.tail)
     k = len(seeds) - 1
     info = {"seed_twins": k, "draws": len(compared), "own_draws": own["draws"], "missing": missing,
-            "p_own": r.p, "p_net_own": r.p_net}  # fmt: skip
+            "needed": needed, "p_own": r.p, "p_net_own": r.p_net}  # fmt: skip
     gone = f"{missing} seed{'s' if missing != 1 else ''} of its twins without usable stored draws"
+    if missing:
+        gone += f" (run {'them' if missing != 1 else 'it'} again with at least {needed} draws, then this one)"
     if k:
         text = (f"this run has twins of {k} other seed{'s' if k != 1 else ''} (the same series under the same "
                 f"settings): the shuffle test's p is taken over {len(compared)} draws, its own "
                 f"{own['draws']} and theirs" + (f"; {gone}" if missing else ""))  # fmt: skip
     else:
-        text = f"this run has seed twins but {gone}: their draws cannot be pooled, so the shuffle test cannot pass"
+        text = (
+            f"this run has seed twins but {gone}: the draws cannot be pooled, so the shuffle test cannot pass"
+        )
     out = _rescored(r, compared, net)
     note = Disclosure("null_pooled_over_seed_twins", text, k)
     return replace(out, disclosures=(*r.disclosures, note), details={**r.details, "pooled": info})
 
 
-def _store_draws(real: BacktestResult, legs: list[NullReport | None], seed: int) -> None:
+def _store_draws(real: BacktestResult, legs: list[NullReport | None], sheet: StrategySheet) -> None:
     """Keep a recorded run's own seeded draws in its ledger (``search.write_null_draws``), for a later twin."""
     led = getattr(real, "ledger", None) or {}
-    keep = {r.kind: _draws_of(r, seed) for r in legs if r is not None and r.status == "done"
+    keep = {r.kind: _draws_of(r, sheet.seed) for r in legs if r is not None and r.status == "done"
             and r.kind in POOLED_NULL_KINDS}  # fmt: skip
     if led.get("recorded") and keep:
-        write_null_draws(
-            (getattr(real, "result_inputs", None) or {}).get("ledger_path"), str(led["run_id"]), keep
-        )
+        write_null_draws((getattr(real, "result_inputs", None) or {}).get("ledger_path"), str(led["run_id"]), keep,
+                         {k: null_draws_of_sheet(sheet, k) for k in SEEDED_NULL_KINDS})  # fmt: skip
 
 
 def _leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str]:
@@ -2207,7 +2226,7 @@ def _evaluate(
     if sheet.hypothesis is None:
         disclosures.append(Disclosure("no_hypothesis", "no hypothesis: every quantity is reported with its own "
                                       "Sidak p and no correction for the rule, so the rule is not attainable"))  # fmt: skip
-    _store_draws(real, [main, text], sheet.seed)  # the run's own draws, before any twin's are added
+    _store_draws(real, [main, text], sheet)  # the run's own draws, before any twin's are added
     twins: list[tuple[str, bool, str]] = []
     led_path = stream = None
     if trials is not None:  # the twins on the whole prefix, any family or sheet id (rule 9)
@@ -2216,8 +2235,8 @@ def _evaluate(
         twins = seed_twin_runs(entries, real.ledger["run_id"], led_path)
         starts = {e.run_id: e for e in entries if e.kind == "start"}
         stream = _Stream(
-            tuple(same_seed_runs(entries, real.ledger["run_id"], led_path)),
-            lambda run_id, kind: null_draws_asked(starts[run_id], sheet, kind) if run_id in starts else None,
+            tuple(same_seed_runs(entries, real.ledger["run_id"])),
+            lambda run_id, kind: null_draws_asked(led_path, starts[run_id], sheet, kind),
         )
     main, text = (_pooled(x, led_path, twins, sheet.seed, stream) for x in (main, text))
     for leg in (main, text):
