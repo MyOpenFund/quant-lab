@@ -1716,7 +1716,8 @@ def _longest_series(
                     "data or the version changed since, or the stored draws were edited): not mixed with these")  # fmt: skip
     if guessed:
         said.append(f"{guessed} earlier run{'s' if guessed != 1 else ''} of the same seed lost the record of the "
-                    f"draws asked for: read as {UNKNOWN_DRAWS_NEEDED}")  # fmt: skip
+                    f"draws asked for: read as {UNKNOWN_DRAWS_NEEDED}, so the test may stand on fewer draws than an "
+                    "earlier run")  # fmt: skip
     if older:
         said.append(f"{older} earlier run{'s' if older != 1 else ''} of the same seed left no count of draws (an "
                     f"older version of quant-lab, or one the ledger does not name): whether "

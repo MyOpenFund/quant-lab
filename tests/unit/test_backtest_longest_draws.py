@@ -224,6 +224,7 @@ def test_an_unknown_count_blocks_with_a_way_out(book):
     assert "run this test again with at least 200 draws" in _said(r)
     again = book.judge(_leg(200))
     assert not _missing(again) and "read as 200" in _said(again)
+    assert "may stand on fewer draws than an earlier run" in _said(again)
 
 
 def test_an_older_run_without_a_file_blocks_nothing_and_is_said(book):

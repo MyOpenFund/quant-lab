@@ -20,6 +20,8 @@ this way.
    released at once changes the version.
    If `search.SIGNAL_CHANGED_IN` gained a version since the last release, it is this one: correct it if the number
    changed on the way, or the ledger would not tell the two releases apart.
+   The version must be above `search.LAST_VERSION_WITHOUT_COUNT` (0.1.1), which never changes: at or below it, a deleted
+   draw file of the new release would pass for an old run's. A test checks it.
 2. After the merge: *Actions → release → Run workflow*, branch `main`, target `pypi`.
 3. `build` runs every guard: the reviewer and the token, no git dependency, `twine check --strict`, what the wheel
    and the source distribution hold, the README's quick start from a fresh install, a dated changelog heading for

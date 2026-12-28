@@ -2392,10 +2392,15 @@ value; that series counts once in the pool over seeds. More draws extend the tes
   ledger do not change. When a file is gone or damaged and neither it nor the entry's sheet hash (the same sheet, or the same
   without a shuffle test) gives the number, the run counts as `evaluate.UNKNOWN_DRAWS_NEEDED` draws, 200.
 - quant-lab 0.1.0 and 0.1.1 wrote no file for a run without a shuffle test. An earlier run without a file whose entry does not
-  show a later release blocks nothing: the disclosure says that it left no count. An entry names quant-lab's release
-  only for a model quant-lab ships and an installed package, so runs of a plugin's model or of a checkout are read that way too, whatever their
-  version [OURS: open].
-- A draw file rewritten together with the number it asked for is an edited file: nothing finds it [OURS: open, as above].
+  show a later release (`search.LAST_VERSION_WITHOUT_COUNT`) blocks nothing: the disclosure says that it left no count.
+- What the rule cannot see, when a draw file is removed or edited by hand [OURS: open, as above]:
+  - a removed file is not noticed for a run of 0.1.0 or 0.1.1, nor, whatever the version, for a plugin's model or a checkout: an
+    entry names quant-lab's release only for a model quant-lab ships, installed as a package. The result only says that the run
+    left no count;
+  - a removed file of a run with more than 200 draws is read as 200: a rerun at 200 can pass, and its disclosure says that the
+    test may stand on fewer draws than an earlier run;
+  - a draw file of 0.1.0 or 0.1.1 carries no asked number: cutting its draws is enough, and nothing finds it. In a later file
+    the asked number has to be changed with them; nothing finds that either.
 - `--ledger off` keeps no draws and reads none (and such a run cannot answer: `not_recorded`).
 
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and

@@ -12,6 +12,10 @@
 - **The search ledger keeps the draws each run asked for**, in the run's draw file (`nulls/<run_id>.json`), now written for every
   recorded run. The ledger's entries are unchanged: quant-lab 0.1.0, 0.1.1 and this version can share a ledger. A run of
   0.1.0 or 0.1.1 without a draw file blocks no later run of its seed; the result says that it left no count.
+- **What the rule cannot see**, when a run's draw file is deleted or edited by hand: a deleted file is not noticed for a
+  plugin's model or a checkout, nor for a run of 0.1.0 or 0.1.1; a deleted file of a run with more than 200 draws is read as 200, so a
+  rerun at 200 can pass (the result says that the test may stand on fewer draws than an earlier run); draws cut out of a
+  file are not noticed either.
 
 ## 0.1.1 (2026-12-27)
 
