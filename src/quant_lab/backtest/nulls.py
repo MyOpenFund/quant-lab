@@ -811,7 +811,7 @@ class NullReport:
     each draw's ``statistic``), reported beside it for a strategy-return quantity, ``None`` for ``signal_link``.
     ``reruns`` says
     whether each draw reran construction and accounting; ``n_independent`` is the time shift's ``T_d // g``.
-    ``details`` holds the time shift's ``min_independent`` (the sheet's, read by the decision) and its mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
+    ``details`` holds the median scored names of a ``null_p_floor_above_level`` (``floor_names``), the time shift's ``min_independent`` (the sheet's, read by the decision) and its mask counts: ``shift_mask_differs`` (offsets), ``shift_nan_cells`` and
     ``shift_nan_share`` (the cells with a finite real score and a NaN shifted one, over all offsets).
 
     On net returns the p of a rerun quantity carries the null's own turnover: the null's reassignments usually add
@@ -1607,12 +1607,14 @@ def _run_null(
         disclosures.append(Disclosure("relabel_identity_decisions", f"{degenerate} decision(s) with fewer than "
                                       f"{RELABEL_MIN_SCORED} scored names: the relabelling is the identity there",
                                       degenerate))  # fmt: skip
+    floor_names = None
     if kind == "relabel":
         median = int(
             np.median([n for n in sizes if n])
         )  # over the decisions with a score (not skips, warm-up)
         floor = null_p_floor(median, draws)
         if floor >= NULL_LEVEL:
+            floor_names = median
             disclosures.append(Disclosure("null_p_floor_above_level", f"the smallest p this null can give is "
                                           f"about {floor:.3g} ({draws} draws, a median of {median} "
                                           f"scored names a decision), not below {NULL_LEVEL}: it cannot reject"))  # fmt: skip
@@ -1687,6 +1689,8 @@ def _run_null(
             disc.append(Disclosure("null_draws_bankrupt", f"{n_bk} null draw(s) went bankrupt: "
                                    + "; ".join(parts), n_bk))  # fmt: skip
         details: dict[str, Any] = {"min_independent": need} if kind == "time_shift" else {}
+        if floor_names is not None:
+            details["floor_names"] = floor_names
         if kind == "time_shift" and detail:
             moved, lost, cells = _mask_differs(real.predictions, _universes(real), skipped, span,
                                                [d.draw for d in detail])  # fmt: skip

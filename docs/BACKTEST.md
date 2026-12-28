@@ -52,7 +52,7 @@ the ledger is read: declaring the default family, or moving a sheet to `*` and b
 `id` stays hashed), `evaluation.nulls.draws`,
 `nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
 `lookahead_cuts`, `ruin_level`, `metrics`, `search.ledger_family_ratio` and `useful_gain`. They change the wording, a result's precision or what is shown
-beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice. Every other field
+beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice, on one series of draws (the longest). Every other field
 stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
 `lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
 `min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path).
@@ -2352,9 +2352,9 @@ of its seeded null legs (relabelling, random text; `evaluate.POOLED_NULL_KINDS`)
 what it compares on, the observed values and each draw's compared and net statistic, with whether it went bankrupt
 without a t). Its seed twins are found on its whole prefix, whatever their family or sheet id
 (`search.seed_twin_runs`): earlier completed, uncut runs whose start records its settings without the seed and
-whose series file is its own. The run takes its leg's p over its own draws and theirs, one run per seed (the same
-seed draws the same draws): one Phipson–Smyth p, its own observed value against every draw (`details.pooled`:
-`seed_twins`, `draws`, `own_draws`, `missing`, `p_own`, `p_net_own`; disclosure `null_pooled_over_seed_twins`;
+whose series file is its own. The run takes its leg's p over its own draws and theirs, one series per seed (the same
+seed draws the same draws, below): one Phipson–Smyth p, its own observed value against every draw (`details.pooled`:
+`seed_twins`, `draws`, `own_draws`, `missing`, `needed`, `p_own`, `p_net_own`; disclosure `null_pooled_over_seed_twins`;
 the leg's `draws` and `n_used` count every pooled draw), so another seed is a larger shuffle test, never a second
 chance at it. A twin whose draws are not stored or not usable (recorded before them, a file removed or damaged),
 or whose series file is missing while its start records the run's `seedless_hash`, makes the pooled p
@@ -2362,9 +2362,46 @@ unavailable: the degraded reason `seed_twin_draws_missing`, a shuffle-test reaso
 The evaluation reads the twins' files when it runs: a lazily evaluated run read before its earlier twins were
 evaluated gets the reason too (evaluate the earlier seeds first). The time shift enumerates offsets no seed moves:
 it is not pooled. Twins of one seed (equal `inference_hash`: same settings, same seed) are one group, pooled
-once from its first run with usable draws; the run's own seed is left out; a dry run is a twin like a run;
+once from its longest usable series of draws, and missing when one of its runs is known to have asked for more; a
+dry run is a twin like a run;
 a twin drawn at another `evaluation.nulls.draws` is pooled with its own count. The draw files are not chained: a missing one withholds the pooled p, but an edited one can
 change it (the ledger's tamper evidence covers its entries and series files, not these) [OURS: open].
+
+**A seed's shuffle test stands on its longest series of draws** (decision of 2026-12-28). A seed's draws are numbered:
+the same sheet run again with another `evaluation.nulls.draws` reads more or fewer of the same draws, and is no new
+try. Its p would otherwise stand on a number chosen after a first look: with 8 % of the draws beating the run, the
+test passes 4 times in 100 at 200 draws and 33 times at the best number between 20 and 200. So each seeded leg takes
+its p (gross and net) over the longest series the ledger holds for its seed and settings (`search.same_seed_runs`:
+earlier completed, uncut runs, any family or sheet id), its own or an earlier run's, always against its own observed
+value; that series counts once in the pool over seeds. More draws extend the test, fewer cannot go back.
+
+- When an earlier run bears on the test, the result says it: `details.same_seed` (`runs`, the earlier runs, without those
+  that ran no shuffle test; `asked`, this run's draws; `draws`, those used; `from_run`, whose, null for its own; `missing`
+  and `needed`, the draws a run needs to repair it; `changed`; `older`; `p_asked` and `p_net_asked`, over this run's draws alone) and the
+  disclosure `null_longest_series_of_seed`. `draws_detail` and the ledger's file keep the draws this run made.
+- An earlier run's stored draws are used only when the draws both runs have are the same (within
+  `evaluate.DRAWS_MATCH_RTOL`). When they differ (other data, another version, an edited file) the two are never mixed, the
+  disclosure says so, and this run's own draws stand if they are at least as many as the earlier run asked for. So
+  refreshed data with the same number of draws passes with nothing to do, and a change of the data, however small, does not make
+  fewer draws a first look.
+- An earlier run that asked for more draws than the leg can stand on, and whose draws are missing, damaged, cut, emptied or
+  different, gives `seed_twin_draws_missing`, never a p over the fewer draws left. The way out is always the
+  same: run this test again with at least the number of draws the reason names.
+- Every recorded run writes its draw file at its start, with the draws it asks for (`asked`, 0 without a shuffle test), then its
+  draws: a run without a shuffle test, or one stopped during it, is told from a file removed since. The entries of the
+  ledger do not change. When a file is gone or damaged and neither it nor the entry's sheet hash (the same sheet, or the same
+  without a shuffle test) gives the number, the run counts as `evaluate.UNKNOWN_DRAWS_NEEDED` draws, 200.
+- quant-lab 0.1.0 and 0.1.1 wrote no file for a run without a shuffle test. An earlier run without a file whose entry does not
+  show a later release (`search.LAST_VERSION_WITHOUT_COUNT`) blocks nothing: the disclosure says that it left no count.
+- What the rule cannot see, when a draw file is removed or edited by hand [OURS: open, as above]:
+  - a removed file is not noticed for a run of 0.1.0 or 0.1.1, nor, whatever the version, for a plugin's model or a checkout: an
+    entry names quant-lab's release only for a model quant-lab ships, installed as a package. The result only says that the run
+    left no count;
+  - a removed file of a run with more than 200 draws is read as 200: a rerun at 200 can pass, and its disclosure says that the
+    test may stand on fewer draws than an earlier run;
+  - a draw file of 0.1.0 or 0.1.1 carries no asked number: cutting its draws is enough, and nothing finds it. In a later file
+    the asked number has to be changed with them; nothing finds that either.
+- `--ledger off` keeps no draws and reads none (and such a run cannot answer: `not_recorded`).
 
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
   variant hash, the declared `family` (`None` when undeclared), the
@@ -3101,7 +3138,8 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | baseline metrics | `performance_metrics` with the journal's turnover and the cash legs, without building the journal | `evaluate.run_baseline` | as the result |
 | search correction | `sidak` with N_eff on the registered p for every hypothesis (the family's full n for a long-biased book's plain leg [OURS]); the DSR beside it for `excess_return` and `alpha`, `greater`, threshold 0, an indication; `none` without a hypothesis (each quantity its own Sidak p) | `evaluate.DSR_QUANTITIES`, `evaluate.DSR_LEVEL` | spec; the Šidák route's size measured in `tests/calibration/test_sidak_route.py` |
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
-| seed twins | the null draws of seed twins (same series and settings, another seed; any family, a dry run included) are pooled into one Phipson–Smyth p, one run per seed; the relabelling and the random text only; a twin without usable draws is `seed_twin_draws_missing`, which blocks only `significant` | `evaluate.POOLED_NULL_KINDS`, `evaluate.SEED_TWIN_DRAWS_MISSING_REASON`, `search.seed_twin_runs` | rule 9 of the daily review of 2026-12-24 (Marc); the missing-draws rule [OURS] |
+| seed twins | the null draws of seed twins (same series and settings, another seed; any family, a dry run included) are pooled into one Phipson–Smyth p, the longest series of each seed; the relabelling and the random text only; a twin without usable draws is `seed_twin_draws_missing`, which blocks only `significant` | `evaluate.POOLED_NULL_KINDS`, `evaluate.SEED_TWIN_DRAWS_MISSING_REASON`, `search.seed_twin_runs` | rule 9 of the daily review of 2026-12-24 (Marc); the missing-draws rule [OURS] |
+| draws of one seed | the p of a seeded shuffle test stands on the longest series of draws made for its seed and settings; draws match within a relative 1e-9 (absolute 1e-12); fewer draws than an earlier run whose draws cannot be used is `seed_twin_draws_missing`; an unknown number counts as 200 | `search.same_seed_runs`, `search.null_draws_asked`, `search.LAST_VERSION_WITHOUT_COUNT`, `evaluate.DRAWS_MATCH_RTOL`, `evaluate.DRAWS_MATCH_ATOL`, `evaluate.UNKNOWN_DRAWS_NEEDED` | decision of 2026-12-28 (Marc); the tolerance, the matching and the 200 [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
 | years needed | `years × (detectable / gain beyond the threshold)²` with the gain `max(observed, useful gain)` (two-sided: the larger of the distance from the threshold and the useful gain beyond it), proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |

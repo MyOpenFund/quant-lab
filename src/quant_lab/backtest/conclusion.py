@@ -353,7 +353,7 @@ REASONS: dict[str, tuple[str, str | None, str]] = {
                             "run the shuffle test again with more draws"),
     "null_p_floor_above_level": ("the shuffle test cannot reach a small enough chance with this universe",
                                  "evaluation.nulls.kind", f"{MOVED_SHUFFLE}, or more instruments"),
-    "seed_twin_draws_missing": ("an earlier seed of this sheet has no stored shuffle draws to pool with this run's",
+    "seed_twin_draws_missing": ("the shuffle draws of an earlier run of this sheet are not stored or not usable",
                                 None,
                                 "run the earlier seeds of this test again, so that their draws are stored, then this one"),
     "bankrupt": ("the book went bankrupt", "portfolio.gross", "lower the leverage or check the strategy"),
@@ -419,9 +419,35 @@ def _years_words(years: int) -> str:
     return f"{years} year{'' if years == 1 else 's'}"
 
 
+def _missing_draws(body: Mapping[str, Any]) -> tuple[str, str | None, str] | None:
+    """Which earlier draws a shuffle test misses and how many make them again, from the legs' details (``needed``);
+    None for a result written before they said it, which misses another seed's (``REASONS``)."""
+    nulls = body.get("nulls") or {}
+    needs = {(block, leg): (((nulls.get(leg) or {}).get("details") or {}).get(block) or {}).get("needed")
+             for block in ("pooled", "same_seed") for leg in ("main", "random_text")}  # fmt: skip
+
+    def many(block: str) -> str:
+        main, text = needs[block, "main"], needs[block, "random_text"]
+        each = ([] if main is None else [f"at least {int(main)} draws"]) + (
+            [] if text is None else [f"at least {int(text)} random-text draws"]
+        )
+        return " and ".join(each)
+
+    said, fixes, field = [], [], None
+    if many("pooled"):
+        said.append("the shuffle draws of another seed of this test are not stored or not usable")
+        fixes.append(f"run the earlier seeds of this test again with {many('pooled')}, then this one")
+    if many("same_seed"):
+        said.append("an earlier run of this test asked for more shuffle draws, which cannot be used here")
+        fixes.append(f"run this test again with {many('same_seed')}")
+        only_text = needs["same_seed", "main"] is None
+        field = f"evaluation.nulls.{'random_text_draws' if only_text else 'draws'}"
+    return ("; ".join(said), field, "; ".join(fixes)) if fixes else None
+
+
 def _reason(code: str, body: Mapping[str, Any], shuffle: Mapping[str, Any] | None) -> dict[str, Any]:
     """``REASONS[code]`` with what the run and its sheet add: the years the time shift needs when the period is too
-    short for it, why a leg was refused, why the main test is missing."""
+    short for it, the draws that repair a shuffle test missing earlier ones, why a leg was refused, why the main test is missing."""
     sentence, field, fix = REASONS.get(code, (code.replace("_", " "), None, REPORT_IT))
     shuffle = shuffle or {}
     years = shuffle.get("years_needed")
@@ -433,6 +459,8 @@ def _reason(code: str, body: Mapping[str, Any], shuffle: Mapping[str, Any] | Non
         field, fix = "universe", "use more instruments"
     elif code == "null_refused":
         sentence, field, fix = _refused(body, shuffle)
+    elif code == "seed_twin_draws_missing":
+        sentence, field, fix = _missing_draws(body) or (sentence, field, fix)
     elif code == "analytic_leg_unavailable":
         cause = (body.get("registered") or {}).get("reason")
         cause = "too_few_observations" if cause == "not_enough_data" else cause
