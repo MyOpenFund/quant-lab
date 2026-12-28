@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Fewer shuffles cannot undo a shuffle test.** The same sheet and seed run again with another number of draws was a free
+  second look: near the limit, the best number between 20 and 200 passed 33 times in 100 instead of 4. The test now stands on
+  the longest series of draws already made for that seed, and the result says how many the run asked for, how many
+  were used and from which run (`details.same_seed`). More draws extend the test. If the longer series is missing or
+  damaged, the shuffle test cannot pass until a run makes as many draws again; draws that no longer match, after a change of data
+  or version, are never mixed. Another seed is pooled over its longest series too.
+- The search ledger's start entries record the draws a run asked for (`null_draws`, `random_text_draws`). Older ledgers
+  are read as before; a ledger written by this version cannot be read by quant-lab 0.1.1 or earlier.
+
 ## 0.1.1 (2026-12-27)
 
 - **Making money and beating the reference are two questions.** A result said "Does it gain? Yes" of a strategy that lost

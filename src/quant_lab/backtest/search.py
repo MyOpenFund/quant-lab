@@ -104,12 +104,14 @@ __all__ = [
     "ledger_prefix",
     "ledger_route",
     "ledger_statistic",
+    "null_draws_asked",
     "null_draws_file",
     "read_null_draws",
     "rename_hash",
     "replay_hash",
     "resolve_ledger",
     "rho_bar_matrix",
+    "same_seed_runs",
     "search_counts",
     "seed_twin_in_other_family",
     "seed_twin_runs",
@@ -182,8 +184,9 @@ class LedgerEntry(_Strict):
     which entries written before them lack, the declared family, hypothesis, currency), the data
     fingerprint, the model code version, ``kind_of_run`` (``run`` or ``dryrun``), and how the run was driven:
     ``replay_sha256`` (the hash of the replayed predictions, or null), ``stop_after`` or ``stop_at`` (a cut
-    run), ``prepared`` (a prepared rerun) and the sheet's ``useful_gain`` (absent from entries written before
-    it). ``complete``: the series file (exactly
+    run), ``prepared`` (a prepared rerun), the sheet's ``useful_gain``, and the draws its shuffle tests asked for
+    (``null_draws``, ``random_text_draws``: 0 for none), each absent from entries written before
+    it. ``complete``: the series file (exactly
     ``series/<run_id>.parquet``) and its sha256, the statistic's observation count ``n``, ``frequency``,
     ``quantity``, its non-annualised Sharpe, skewness, kurtosis (non-excess) and mean (``estimate``).
     ``fail``: ``error_code``."""
@@ -212,6 +215,8 @@ class LedgerEntry(_Strict):
     stop_at: AwareDatetime | None = None
     prepared: bool | None = None
     useful_gain: float | None = None
+    null_draws: Annotated[int, Field(ge=0)] | None = None
+    random_text_draws: Annotated[int, Field(ge=0)] | None = None
     # complete
     series_file: str | None = None
     series_sha256: str | None = None
@@ -258,7 +263,8 @@ class LedgerEntry(_Strict):
         return json.loads(self.model_dump_json(by_alias=True, exclude=exclude or None))
 
 
-_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash", "rename_hash", "useful_gain")
+_OMIT_WHEN_NONE = ("variant_hash", "inference_hash", "seedless_hash", "rename_hash", "useful_gain",
+                   "null_draws", "random_text_draws")  # fmt: skip
 """Fields added to the entry after the ledger format was first written: dumped only when set."""
 
 
@@ -619,7 +625,8 @@ def null_draws_file(run_id: str) -> str:
 def write_null_draws(path: str | Path | None, run_id: str, legs: Mapping[str, Mapping[str, Any]]) -> None:
     """Write the null draws of the recorded run ``run_id`` (``legs``: kind -> ``{tail, observed, observed_net,
     compared, net}``, the draws' statistics as the p reads them, NaN as null) to ``null_draws_file`` in the ledger,
-    atomically, so a later seed twin pools them (``read_null_draws``). Not chained: a missing file makes a twin's
+    atomically, so a later seed twin pools them and a later run of the same seed cannot stand on fewer
+    (``read_null_draws``). Not chained: a missing file makes a twin's
     pooled p unavailable, but an edited one can change it (the ledger's tamper evidence covers the entries and the
     series files, not these)."""
     root = resolve_ledger(path)
@@ -632,18 +639,13 @@ def write_null_draws(path: str | Path | None, run_id: str, legs: Mapping[str, Ma
         os.replace(tmp, target)
 
 
-def seed_twin_runs(
-    entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None = None
-) -> list[tuple[str, bool, str]]:
-    """The seed twins of the run ``current_run_id`` on its ledger prefix, whatever their family, sheet id or kind of
-    run (a dry run's real run included), in ledger order: ``(run_id, series_ok, seed_key)`` for each earlier
-    completed, uncut run whose start records the run's settings without the seed (``_setting_of``) and whose
-    comparable series file (``statistic_key``) is the run's, and whose seed is not the run's own. ``seed_key`` names
-    its seed from the chained start entry (``inference_hash``: under the same settings, two starts differ in it by
-    their seed only; ``rename_hash``, then the run id, for an entry without it), so twins of one seed are one group.
-    ``series_ok`` is false for a start that records the run's ``seedless_hash`` but whose series file is missing or
-    does not match its sha256, or for every such start when the run's own series cannot be read: it cannot be told
-    apart from a twin, so its draws count as missing."""
+def _setting_runs(
+    entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None, *, same_seed: bool
+) -> list[tuple[str, Literal["same", "changed", "unreadable"], str]]:
+    """The earlier completed, uncut runs of the ledger prefix put to the settings of ``current_run_id`` (seed aside),
+    of its own seed (``same_seed``) or of the others, in ledger order: ``(run_id, series, seed_key)``. ``series`` is
+    ``same`` (the run's own statistic series, ``statistic_key``), ``changed`` (another one) or ``unreadable`` (the
+    file is missing or does not match its sha256, or the run's own cannot be read)."""
     root = resolve_ledger(path)
     prefix = ledger_prefix(entries, current_run_id)
     starts = {e.run_id: e for e in prefix if e.kind == "start"}
@@ -668,21 +670,79 @@ def seed_twin_runs(
     own = key_of(cur_c)
     mine = seed_key(cur_s)
     want = (cur_c.quantity, _benchmark(cur_s), cur_s.currency, cur_c.frequency)
-    out: list[tuple[str, bool, str]] = []
+    out: list[tuple[str, Literal["same", "changed", "unreadable"], str]] = []
     for c in prefix:
         s = starts.get(c.run_id)
-        if c.kind != "complete" or c.run_id == current_run_id or s is None or s.cut or seed_key(s) == mine:
+        if c.kind != "complete" or c.run_id == current_run_id or s is None or s.cut:
+            continue
+        if (seed_key(s) == mine) != same_seed:
             continue
         if (c.quantity, _benchmark(s), s.currency, c.frequency) != want or _setting_of(s) != _setting_of(
             cur_s
         ):
             continue
         k = None if own is None else key_of(c)
-        if own is not None and k == own:
-            out.append((c.run_id, True, seed_key(s)))
-        elif k is None and s.seedless_hash is not None and s.seedless_hash == cur_s.seedless_hash:
-            out.append((c.run_id, False, seed_key(s)))
+        if k is not None:
+            out.append((c.run_id, "same" if k == own else "changed", seed_key(s)))
+        elif s.seedless_hash is not None and s.seedless_hash == cur_s.seedless_hash:
+            out.append((c.run_id, "unreadable", seed_key(s)))
     return out
+
+
+def seed_twin_runs(
+    entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None = None
+) -> list[tuple[str, bool, str]]:
+    """The seed twins of the run ``current_run_id`` on its ledger prefix, whatever their family, sheet id or kind of
+    run (a dry run's real run included), in ledger order: ``(run_id, series_ok, seed_key)`` for each earlier
+    completed, uncut run whose start records the run's settings without the seed (``_setting_of``) and whose
+    comparable series file (``statistic_key``) is the run's, and whose seed is not the run's own
+    (``same_seed_runs``). ``seed_key`` names
+    its seed from the chained start entry (``inference_hash``: under the same settings, two starts differ in it by
+    their seed only; ``rename_hash``, then the run id, for an entry without it), so twins of one seed are one group.
+    ``series_ok`` is false for a start that records the run's ``seedless_hash`` but whose series file is missing or
+    does not match its sha256, or for every such start when the run's own series cannot be read: it cannot be told
+    apart from a twin, so its draws count as missing."""
+    runs = _setting_runs(entries, current_run_id, path, same_seed=False)
+    return [(rid, series == "same", key) for rid, series, key in runs if series != "changed"]
+
+
+def same_seed_runs(
+    entries: Sequence[LedgerEntry], current_run_id: str, path: str | Path | None = None
+) -> list[tuple[str, Literal["same", "changed", "unreadable"]]]:
+    """The earlier completed, uncut runs of the run ``current_run_id``'s own seed and settings on its ledger prefix,
+    whatever their family, sheet id or kind of run, in ledger order: ``(run_id, series)``. Their shuffle draws are the
+    same stream as the run's, so its p stands on the longest of them. ``series``: ``same`` as the run's own
+    statistic series, ``changed`` (other data or another version gave another series: another test), or
+    ``unreadable``."""
+    return [(rid, series) for rid, series, _ in _setting_runs(entries, current_run_id, path, same_seed=True)]
+
+
+def _asked_by(sheet, kind: str) -> int:
+    """The draws ``sheet`` asks of its ``kind`` shuffle test (``relabel``, ``random_text``), 0 when it runs none."""
+    ns = sheet.evaluation.nulls
+    if ns.draws is None:
+        return 0
+    n = ns.random_text_draws if kind == "random_text" and ns.random_text_draws is not None else ns.draws
+    return int(n)
+
+
+def null_draws_asked(start: LedgerEntry, sheet, kind: str) -> int | None:
+    """How many draws the run of ``start`` asked of its ``kind`` shuffle test, 0 for none. An entry written before
+    entries recorded it is read by its sheet hash, against ``sheet`` as it is and ``sheet`` without a shuffle test
+    (under the current and the earlier hash revisions); None when neither is the sheet it ran: unknown."""
+    from quant_lab.backtest.sheet import EARLIER_SHEET_REVISIONS, earlier_sheet_hash, sheet_hash
+
+    recorded = start.random_text_draws if kind == "random_text" else start.null_draws
+    if recorded is not None:
+        return recorded
+    ns = sheet.evaluation.nulls
+    for nulls in (ns, ns.model_copy(update={"draws": None}),
+                  ns.model_copy(update={"draws": None, "random_text_draws": None})):  # fmt: skip
+        other = sheet.model_copy(update={"evaluation": sheet.evaluation.model_copy(update={"nulls": nulls})})
+        hashes = {sheet_hash(other), *(earlier_sheet_hash(other, r) for r in EARLIER_SHEET_REVISIONS)}
+        if start.sheet_hash in hashes:
+            return _asked_by(other, kind)
+    return None
 
 
 def read_null_draws(path: str | Path | None, run_id: str) -> dict[str, Any] | None:
@@ -915,6 +975,7 @@ class SearchLedger:
                 "stop_after": None if stop_after is None else int(stop_after),
                 "stop_at": None if stop_at is None else stop_at.astimezone(UTC), "prepared": bool(prepared),
                 "useful_gain": float(sheet.evaluation.useful_gain),
+                "null_draws": _asked_by(sheet, "relabel"), "random_text_draws": _asked_by(sheet, "random_text"),
             }
         )  # fmt: skip
         return run_id
