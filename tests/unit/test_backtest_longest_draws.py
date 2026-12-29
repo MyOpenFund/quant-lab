@@ -259,6 +259,27 @@ def test_other_draws_are_never_mixed_and_ask_for_as_many(book):
     assert r.details["same_seed"]["changed"] == 1 and "not mixed" in _said(r)
 
 
+def _flag(key):
+    """The same values, one flag turned: a draw that went bankrupt without a t, or whose statistic was None."""
+
+    def change(leg):
+        leg[key][3] = not leg[key][3]
+
+    return change
+
+
+@pytest.mark.parametrize("key", ["no_t", "compared_none"])
+def test_equal_values_with_another_flag_are_other_draws(book, key):
+    """The p reads a draw without a t as the worst value: the flag is part of the draw."""
+    own = _leg(20)
+    assert ev._same_draws(ev._draws_of(own, 0), ev._draws_of(_leg(200), 0))
+    book.add("first", 200).edit("first", _flag(key))
+    r = book.judge(own)
+    assert _missing(r) and r.draws == 20 and r.details["same_seed"]["changed"] == 1
+    r = book.judge(_leg(200))
+    assert not _missing(r) and r.p == pytest.approx(_want([(0, 200)])[0]) and "not mixed" in _said(r)
+
+
 def test_a_floor_of_too_few_draws_goes_with_the_longer_series(book):
     """Six names: 20 draws cannot reach the level, 200 can."""
     floor = Disclosure("null_p_floor_above_level", "x")
