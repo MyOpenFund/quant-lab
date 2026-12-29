@@ -664,6 +664,28 @@ def test_gain_line_leads_with_the_compounded_return():
     assert answers(bankrupt) == {"money": None, "beats": "no"}
 
 
+@pytest.mark.parametrize(
+    ("cagr", "reference", "answer"),
+    [
+        (0.0104, 0.0096, "even"),  # 1.0 % and 1.0 %: the ratio, 0.08 %, read "yes"
+        (0.0106, 0.0104, "yes"),  # 1.1 % and 1.0 %: the ratio, 0.02 %, read "even"
+        (0.0104, 0.0106, "no"),
+        (0.30, 0.2502, "yes"),
+        (-0.0104, -0.0096, "even"),
+    ],
+)
+def test_gains_and_beats_read_one_difference(cagr, reference, answer):
+    """Both read the figures a sentence shows, so no rounding sets them apart."""
+    c = concl(body(cagr=cagr, estimate=0.001 / DAY, corrected_p=0.9), reference_compounded=reference)
+    assert c["gain"]["gains"] == answers(c)["beats"] == answer
+    less = concl(
+        body(cagr=cagr, estimate=0.001 / DAY, corrected_p=0.9, direction="less"),
+        reference_compounded=reference,
+    )
+    turned = {"yes": "no", "no": "yes", "even": "even"}
+    assert less["gain"]["gains"] == turned[answers(less)["beats"]] == turned[answer]
+
+
 def test_sentences_speak_only_of_compounded_returns_and_sharpe_ratios():
     from quant_lab.report.lint import PLACEHOLDER
 

@@ -909,6 +909,11 @@ def _shown(x: float) -> float:
     return round(x * 100.0, SENTENCE_PCT_DECIMALS) + 0.0
 
 
+def _lead(compounded: float, reference: float) -> float:
+    """The difference of two returns a year as a sentence gives it: of the two figures shown."""
+    return round(_shown(compounded) - _shown(reference), SENTENCE_PCT_DECIMALS) + 0.0
+
+
 def _side(x: float) -> str:
     return "yes" if x > 0.0 else "no" if x < 0.0 else "even"
 
@@ -1019,11 +1024,11 @@ def _gain(
         out["vs_reference_annual"] = vs
         if comp is not None and reference_compounded is not None and reference_compounded > -1.0:
             out["vs_reference_compounded"] = (1.0 + comp) / (1.0 + reference_compounded) - 1.0
-        # the compounded comparison when there is one (what an investor gets), else the mean
-        side = vs if out["vs_reference_compounded"] is None else out["vs_reference_compounded"]
-        out["gains"] = "yes" if (side < 0.0 if leg.direction == "less" else side > 0.0) else "no"
-        if _shown(side) == 0.0:  # a tie at the precision shown: neither yes nor no
-            out["gains"] = "even"
+        # the compounded comparison when there is one (what an investor gets), on the difference "does it beat" shows, else
+        # the mean; a tie at the precision shown is neither yes nor no
+        both = comp is not None and reference_compounded is not None
+        side = _lead(comp, reference_compounded) if both else _shown(vs)
+        out["gains"] = _side(-side if leg.direction == "less" else side)
 
     # what "does it beat" is about: the benchmark a relative hypothesis names, else the judged reference
     relative = hypothesis.get("quantity") in ("active_return", "alpha")
@@ -1051,7 +1056,7 @@ def _gain(
     )
     before = None if comp is None or cost is None else (1.0 + comp) * (1.0 + cost) ** PERIODS_PER_YEAR - 1.0
     if comp is not None and ref is not None:
-        lead = round(_shown(comp) - _shown(ref), SENTENCE_PCT_DECIMALS) + 0.0
+        lead = _lead(comp, ref)
         sizes["lead_size"], sizes["reference_size"] = abs(lead) / 100.0, abs(ref)
         beats = _side(lead)
         moved = {"yes": "gained", "no": "lost", "even": "level"}[_side(_shown(ref))]

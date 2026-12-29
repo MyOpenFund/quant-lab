@@ -2159,7 +2159,8 @@ reference, the matched book when the net leg judges) with the long-run (EWC) sta
 the plain Sharpe ratio of `metrics` (`sharpe_naive`) when returns follow each other or the reference is not cash;
 `why` says so. A net leg that could not judge (`net_leg_exposure_clamped`) names the registered reference, cash
 for an excess return. Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
-`gains` follows the compounded comparison when there is one, else the mean; when the two disagree (large swings),
+`gains` follows the compounded comparison when there is one, on the difference of the two figures shown, as "does it
+beat" does, so the two never differ by a rounding; else the mean. When the compounded comparison and the mean disagree (large swings),
 the gain line says so. `gains` compares with the reference the test judges, and is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
 the precision shown) or `not_a_return`; a bankrupt book reads `no` whatever the hypothesis' direction. A
 two-sided hypothesis with a non-zero threshold gets no years-needed figure: the effect to catch has no single
