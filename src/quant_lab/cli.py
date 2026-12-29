@@ -709,6 +709,14 @@ def _frozen_beside(sheet, base: Path):
     return found
 
 
+def _default_out(base: Path, command: str, sheet) -> Path:
+    """``runs/<command>/<sheet id>/`` next to the sheet; ``[bad_option]`` for an id that is not a plain file name, before
+    anything is written."""
+    if sheet.id == ".." or Path(sheet.id).name != sheet.id or not sheet.id.isprintable():
+        raise QuantLabError("bad_option", "the sheet's id cannot name a folder: change it, or give --out")
+    return base / "runs" / command / sheet.id
+
+
 def _backtest_run(args: argparse.Namespace) -> int:
     base = args.sheet.parent
     out = args.out
@@ -721,9 +729,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
             _failed_before_run(out, e)
         raise
     if out is None:
-        if sheet.id == ".." or Path(sheet.id).name != sheet.id or not sheet.id.isprintable():
-            raise QuantLabError("bad_option", "the sheet's id cannot name a folder: change it, or give --out")
-        out = base / "runs" / "backtest" / sheet.id
+        out = _default_out(base, "backtest", sheet)
         _refuse_sheet_inside(args.sheet, out)
     try:
         frozen = _frozen_beside(sheet, base)
@@ -966,7 +972,7 @@ def _backtest_dryrun(args: argparse.Namespace) -> int:
 
     base = args.sheet.parent
     sheet = load_sheet(args.sheet)
-    out = args.out if args.out is not None else base / "runs" / "dryrun" / sheet.id
+    out = args.out if args.out is not None else _default_out(base, "dryrun", sheet)
     catalog = build_sheet_catalog(sheet, base)
     workers = default_workers() if args.workers is None else args.workers
     d = dry_run_sheet(sheet, catalog, out, sheet_path=args.sheet, workers=workers, ledger=args.ledger)

@@ -983,7 +983,8 @@ def test_a_recap_s_sheet_whose_folder_lost_its_freeze_says_it_was_not_checked(tm
     assert "[frozen_not_checked]" in capsys.readouterr().err
 
 
-def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(tmp_path, capsys):
+@pytest.mark.parametrize("command", ["run", "dryrun"])
+def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(command, tmp_path, capsys):
     from quant_lab.cli import main
 
     frozen = freeze(tmp_path / "in" / "deep")
@@ -992,5 +993,5 @@ def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(tmp_path, capsys):
     for idea in ("../../../../x", "/x", "..", "a\nb"):
         sheet.write_text(yaml.safe_dump(raw | {"id": idea, "family": "f"}), encoding="utf-8")
         before = sorted(tmp_path.rglob("*"))
-        assert main(["backtest", "run", str(sheet), "--ledger", "off", "--no-lookahead"]) == 1
+        assert main(["backtest", command, str(sheet), "--ledger", "off"]) == 1
         assert "[bad_option]" in capsys.readouterr().err and sorted(tmp_path.rglob("*")) == before
