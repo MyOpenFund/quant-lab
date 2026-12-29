@@ -100,6 +100,7 @@ from quant_lab.backtest import (
     strategy_schemas,
     validate_sheet,
 )
+from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.jobs import (
     STATUS_FILE,
     check_clearable,
@@ -683,11 +684,12 @@ def _refuse_sheet_inside(sheet_path: Path, out: Path) -> None:
         )  # fmt: skip
 
 
-def _frozen_beside(sheet, base: Path):
-    """The frozen folder the sheet reads its prices from, wherever the sheet lies, else None. ``[frozen_changed]`` when
+def _frozen_beside(sheet, base: Path) -> tuple[Any, tuple[Disclosure, ...]]:
+    """The frozen folder the sheet reads its prices from, wherever the sheet lies, else None; and what the result says of
+    it (``frozen_not_checked``, also warned here). ``[frozen_changed]`` when
     it moved since its recap could be shown, ``[not_frozen]`` when a new freeze stopped there and left the earlier
     prices. A ``prices.parquet`` in a folder no freeze wrote is a plain file."""
-    found = None
+    found, said = None, ()
     for source in sheet.sources.values():
         path = source.config.get("path")
         if not isinstance(path, str) or Path(path).name != PRICES_FILE:
@@ -702,11 +704,13 @@ def _frozen_beside(sheet, base: Path):
         if (
             found is None and sheet.brief is not None
         ):  # a sheet a recap wrote, and nothing to check its prices with
-            _warn(
+            unchecked = Disclosure(
                 "frozen_not_checked",
                 f"no {FREEZE_FILE} beside {PRICES_FILE}: the prices may not be those of the recap",
             )
-    return found
+            _warn(unchecked.code, unchecked.message)
+            said = (unchecked,)
+    return found, said
 
 
 def _default_out(base: Path, command: str, sheet) -> Path:
@@ -732,7 +736,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
         out = _default_out(base, "backtest", sheet)
         _refuse_sheet_inside(args.sheet, out)
     try:
-        frozen = _frozen_beside(sheet, base)
+        frozen, data_disclosures = _frozen_beside(sheet, base)
         catalog = build_sheet_catalog(sheet, base)
     except BaseException as e:
         _failed_before_run(out, e)
@@ -740,7 +744,7 @@ def _backtest_run(args: argparse.Namespace) -> int:
     workers = default_workers() if args.workers is None else args.workers
     options = RunOptions(
         out_dir=out, lookahead=False if args.no_lookahead else None, ledger=args.ledger, workers=workers,
-        null_estimate=args.null_estimate,
+        null_estimate=args.null_estimate, data_disclosures=data_disclosures,
     )  # fmt: skip
     res = run_backtest(sheet, catalog, options=options)
     if frozen is not None and out.resolve() != frozen.folder.resolve():  # what the report says of the data

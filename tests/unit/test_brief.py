@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import date
 
 import pytest
 import yaml
 
 from brief_world import EXAMPLES, IDEAS, NAMES, freeze, idea_names, rule
-from quant_lab.backtest import RunOptions, load_sheet, run_backtest, validate_sheet
+from quant_lab.backtest import RunOptions, load_sheet, load_strategy_result, run_backtest, validate_sheet
 from quant_lab.backtest.sheet import build_sheet_catalog, parse_sheet, sheet_hash, variant_hash
 from quant_lab.brief import DEFAULTS, IDEA_ID, QUESTION, complete, expected_minutes, recap, write_sheet
 from quant_lab.connect import load_frozen
@@ -980,7 +981,14 @@ def test_a_recap_s_sheet_whose_folder_lost_its_freeze_says_it_was_not_checked(tm
     assert _run_command(sheet, tmp_path) == 0 and "frozen_not_checked" not in capsys.readouterr().err
     (frozen.folder / FREEZE_FILE).unlink()
     assert _run_command(sheet, tmp_path) == 0
-    assert "[frozen_not_checked]" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert "[frozen_not_checked]" in err
+    # and where a client reads it: the summary and the result
+    printed, stored = json.loads(out), load_strategy_result(tmp_path / "r" / "result.json")
+    assert "frozen_not_checked" in printed["warnings"] and "frozen_not_checked" in printed["disclosures"]
+    for notices in (stored.warnings, stored.disclosures):
+        (n,) = [n for n in notices if n.code == "frozen_not_checked"]
+        assert n.message == "no freeze.json beside prices.parquet: the prices may not be those of the recap"
 
 
 @pytest.mark.parametrize("command", ["run", "dryrun"])

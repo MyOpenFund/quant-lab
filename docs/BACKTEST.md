@@ -254,7 +254,8 @@ hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of
 freeze refused before it saves anything leaves the earlier one whole; a market read that stops midway sets the earlier
 `freeze.json` aside, so `load_frozen` refuses the folder (`[not_frozen]`) instead of giving the earlier data. `backtest run` makes
 the same check on the folder of any `prices.parquet` the sheet reads, wherever the sheet lies. A folder without a `freeze.json` is not checked, and a sheet written by
-a recap then says so (warning `frozen_not_checked`). The path in the
+a recap then says so (`frozen_not_checked`: a warning on stderr, in the summary `backtest run` prints and in the result, with
+its disclosures). The path in the
 `sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
 path of the machine and no reading time is written, so the same data gives the same `sha256`.
 
@@ -2933,7 +2934,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
 | holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
 | costs | none by default, disclosed `no_costs`; `cost_bp` of the traded value per class | `PriceClass.cost_bp` (every class) | [OURS] |
-| run warnings from disclosures | `decimal_rate_above_one`, `cash_rate_high` and `traded_without_cost` are also the result's warnings | `result.RUN_WARNED` | [OURS] |
+| run warnings from disclosures | `decimal_rate_above_one`, `cash_rate_high`, `traded_without_cost` and `frozen_not_checked` are also the result's warnings | `result.RUN_WARNED` | [OURS] |
 | cash | a declared `rate` for excess returns (else `no_cash_rate`); borrow 25 bp, financing spread 50 bp, actual/365 on calendar days | `CashSpec` | [OURS] |
 | initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
