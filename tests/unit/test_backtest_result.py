@@ -1340,22 +1340,35 @@ def test_show_7beb545(tmp_path):
 
 @pytest.fixture(scope="module")
 def flipped(tmp_path_factory):
-    """Sharpe 1.5 over 3 years, the shuffle test at 20 draws: seed 4 is significant on its own (net leg p 0.0087,
-    shuffle p 1/21); 30 noise variants of its family are recorded after it."""
+    """Sharpe 1.5 over 3 years, the shuffle test at 20 draws (shuffle p 1/21: too few to pass), then at the 200 it asks for:
+    seed 4 is significant on its own (net leg p 0.0087, shuffle p 1/201); 30 noise variants of its family are recorded
+    after it."""
     from conclusion_world import edge_world
     from conclusion_world import run as world_run
 
     root = tmp_path_factory.mktemp("flip")
     w, s = edge_world(1.5, 3, vol_annual=0.05, seed=4, draws=20, family="flip")
-    res = world_run(w, s, ledger=root / "ledger", out_dir=root / "run").result
+    few = world_run(w, s, ledger=root / "ledger").result
+    w, s = edge_world(1.5, 3, vol_annual=0.05, seed=4, draws=200, family="flip")
+    res = world_run(w, s, ledger=root / "ledger", out_dir=root / "run", workers=2).result
     book = SearchLedger(root / "ledger")
     for k in range(1, 31):
         record_noise(book, s.model_copy(update={"seed": 100 + k}), noise(k))
-    return res, root
+    return few, res, root
+
+
+def test_the_draws_a_waiting_run_asks_for_settle_it(flipped):
+    """Decision of 2026-12-29: a pass on 20 draws waits for 200, and the run that makes them is the same try."""
+    few, res, _ = flipped
+    c = few.conclusion
+    assert (c["status"], c["case"]) == ("cannot_answer", "null_draws_too_few_to_pass")
+    assert few.decision["null_p"] == pytest.approx(1 / 21) and not few.decision["attainable"]
+    assert c["next"][0]["action"] == "run the shuffle test with 200 draws" and not c["next"][0]["new_try"]
+    assert res.conclusion["status"] == "significant" and res.conclusion["numbers"]["tries"] == 1
 
 
 def test_show_today_flips_status(flipped):
-    res, root = flipped
+    _, res, root = flipped
     assert res.conclusion["status"] == "significant"
     r = read_result(root / "run", ledger=root / "ledger")
     assert r.conclusion == res.conclusion  # the stored block, unchanged

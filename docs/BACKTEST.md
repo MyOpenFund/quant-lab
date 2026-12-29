@@ -1852,8 +1852,9 @@ the leg's `details`), `finite_shifts_below_min` (enough offsets, fewer than `min
 than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing),
 `zero_variance` (a null whose observed t is missing because the registered series does not vary, the
 registered reason `zero_variance`), `null_draws_below_20` (a leg that ran with fewer than 20 usable draws:
-1/(1 + 19) = 0.05 is not below 0.05; a time shift whose `min_independent` is lowered under 20 lands here) and `null_p_floor_above_level` (a relabelling whose smallest attainable p,
-`nulls.null_p_floor`, is not below the level: it cannot reject). `attainable` is false when a null leg did not
+1/(1 + 19) = 0.05 is not below 0.05; a time shift whose `min_independent` is lowered under 20 lands here), `null_p_floor_above_level` (a relabelling whose smallest attainable p,
+`nulls.null_p_floor`, is not below the level: it cannot reject), `seed_twin_draws_missing` and `null_draws_too_few_to_pass`
+(the null legs would pass on a relabelling that stands on fewer than 200 draws: [the search ledger](#the-search-ledger)). `attainable` is false when a null leg did not
 run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the null p is NaN, or
 the corrected analytic leg is missing (no finite Šidák-corrected p; the DSR never makes it missing) [OURS: a rule
 without its null leg or its corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`,
@@ -2183,7 +2184,7 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 3. the corrected p at or above 5 %: `cannot_conclude`, case `noise` (the shuffle test cannot rescue it, so none is
    asked for);
 4. the shuffle test not run, refused or degraded: `cannot_answer` (`nulls_not_run`, `null_refused`, or its
-   `NULL_REASONS`);
+   `NULL_REASONS`; case `null_draws_too_few_to_pass` when it would pass on too few draws and nothing else is wrong);
 5. its p at or above 5 %: `cannot_conclude`, case `shuffle` (the gain clears the noise bar, shuffled books gain as
    much);
 6. a decision the evaluation found not attainable: `cannot_answer` (`not_attainable`); else `significant`.
@@ -2217,8 +2218,8 @@ caught most of the time, `years × (detectable / gain)²` (distances beyond the 
 years a sentence shows and the observed gain did not clear the bar; the sentence names the true Sharpe ratio to
 catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful gain" when it is the useful gain,
 `settle_from_useful`); beyond `YEARS_NEEDED_CAP` (100) it says these data cannot settle it
-(`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
-sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
+(`years_needed_over_cap`). When the main test passed and only the shuffle test is missing, or passes on too few draws, the `cannot_answer`
+sentence ("Cannot answer yet") says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
 line reads "Does it make money? No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
 sheet, the period included, has `new_try: true`; more shuffle draws alone do not. A run whose useful gain changed after earlier runs of its family
 says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
@@ -2374,6 +2375,17 @@ test passes 4 times in 100 at 200 draws and 33 times at the best number between 
 its p (gross and net) over the longest series the ledger holds for its seed and settings (`search.same_seed_runs`:
 earlier completed, uncut runs, any family or sheet id), its own or an earlier run's, always against its own observed
 value; that series counts once in the pool over seeds. More draws extend the test, fewer cannot go back.
+
+**A pass counts from 200 draws** (decision of 2026-12-29, `evaluate.NULL_PASS_DRAWS_MIN`). Raising the draws one by one and
+stopping at the first pass is a second look too: with 8 % of the draws beating the run, it passes 33 times in 100
+between 20 and 200 draws, and 4 times at 200. So a relabelling can pass only when its p stands on at least 200 draws, the
+seed's longest series and the other seeds' pooled with it included (draws without a usable statistic count: the number
+chosen is what was drawn). Below, a p under 5 % is the degraded reason `null_draws_too_few_to_pass`, a shuffle-test reason
+that blocks only `significant`: "cannot answer yet", with "run the shuffle test with 200 draws", which is no new try. A p at
+or above 5 % reads as before, "cannot conclude"; more draws may still change it. The number is a constant, not a sheet
+field. What is left [OURS: open]: draws raised beyond 200 and stopped at the first pass, 6 times in 100 instead of 4 in the
+same case. The time shift enumerates its offsets instead: another `max_offsets` is a new try (below). The random-text leg
+keeps its own number of draws, with no such minimum. A result already written keeps its answer.
 
 - When an earlier run bears on the test, the result says it: `details.same_seed` (`runs`, the earlier runs, without those
   that ran no shuffle test; `asked`, this run's draws; `draws`, those used; `from_run`, whose, null for its own; `missing`
@@ -3140,12 +3152,13 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
 | seed twins | the null draws of seed twins (same series and settings, another seed; any family, a dry run included) are pooled into one Phipson–Smyth p, the longest series of each seed; the relabelling and the random text only; a twin without usable draws is `seed_twin_draws_missing`, which blocks only `significant` | `evaluate.POOLED_NULL_KINDS`, `evaluate.SEED_TWIN_DRAWS_MISSING_REASON`, `search.seed_twin_runs` | rule 9 of the daily review of 2026-12-24 (Marc); the missing-draws rule [OURS] |
 | draws of one seed | the p of a seeded shuffle test stands on the longest series of draws made for its seed and settings; draws match within a relative 1e-9 (absolute 1e-12); fewer draws than an earlier run whose draws cannot be used is `seed_twin_draws_missing`; an unknown number counts as 200 | `search.same_seed_runs`, `search.null_draws_asked`, `search.LAST_VERSION_WITHOUT_COUNT`, `evaluate.DRAWS_MATCH_RTOL`, `evaluate.DRAWS_MATCH_ATOL`, `evaluate.UNKNOWN_DRAWS_NEEDED` | decision of 2026-12-28 (Marc); the tolerance, the matching and the 200 [OURS] |
+| draws a pass needs | a relabelling passes only on at least 200 draws, its seed's longest series and its twins' included, with or without a usable statistic; fewer is `null_draws_too_few_to_pass`, which blocks only `significant` | `evaluate.NULL_PASS_DRAWS_MIN`, `evaluate.NULL_DRAWS_TOO_FEW_REASON` | decision of 2026-12-29 (Marc); counting the draws made [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
 | years needed | `years × (detectable / gain beyond the threshold)²` with the gain `max(observed, useful gain)` (two-sided: the larger of the distance from the threshold and the useful gain beyond it), proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
-| null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
-| shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
+| null draws proposed | a conclusion whose shuffle test did not run, or would pass on too few draws, proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
+| shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level`, `seed_twin_draws_missing`, `null_draws_too_few_to_pass` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
 | average position said beside a benchmark | more than 0.1 (10 points of the money) from 1 | `conclusion.EXPOSURE_APART` | [OURS] |
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
 | hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |

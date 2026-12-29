@@ -45,6 +45,9 @@ For a sheet written by hand, `quant-lab backtest validate SHEET` gives its open 
   a period kept aside.
 - `cannot_answer` lists its `conclusion.reasons`, each with the field to change and its `fix`. When only the
   shuffle test is missing and the main test passed, the sentence says so and gives the draws to set.
+- "Cannot answer yet" is also the answer when the shuffle test would pass on fewer than 200 draws: a pass counts only from
+  200. Do not call it a pass, and do not raise the draws a few at a time: run the test once with 200 draws, which is not a
+  new try.
 - Exit code 3 means a part of the evaluation could not run (its reasons are printed); it is not a success, but
   `conclusion.status` still says what can be said: a main test that fails on its own reads `cannot_conclude`
   even when the shuffle test could not run.

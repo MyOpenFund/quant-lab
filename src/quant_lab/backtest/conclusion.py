@@ -327,10 +327,15 @@ NULL_REASONS = frozenset(
         "null_draws_below_20",
         "null_p_floor_above_level",
         "seed_twin_draws_missing",
+        "null_draws_too_few_to_pass",
     }
 )
 """Degraded reasons that come from the shuffle test: they block only "significant", never an answer the main test
 gives alone (cannot conclude on noise, no useful gain) [OURS]."""
+
+FEW_DRAWS = "null_draws_too_few_to_pass"  # evaluate.NULL_DRAWS_TOO_FEW_REASON (a test checks)
+WAITS_FOR_SHUFFLE = ("nulls_not_run", FEW_DRAWS)
+"""The cases whose answer only waits for the shuffle test, run at all or run on enough draws."""
 
 MOVED_SHUFFLE = "use the shuffle test that moves positions in time"
 LONGER = "use a longer period"
@@ -356,6 +361,8 @@ REASONS: dict[str, tuple[str, str | None, str]] = {
     "seed_twin_draws_missing": ("the shuffle draws of an earlier run of this sheet are not stored or not usable",
                                 None,
                                 "run the earlier seeds of this test again, so that their draws are stored, then this one"),
+    "null_draws_too_few_to_pass": ("the shuffle test has too few draws to pass", "evaluation.nulls.draws",
+                                   f"run the shuffle test with {PROPOSED_NULL_DRAWS} draws"),
     "bankrupt": ("the book went bankrupt", "portfolio.gross", "lower the leverage or check the strategy"),
     "net_leg_reference_bankrupt": ("the holdings it is compared with went bankrupt first", "evaluation.net_leg",
                                    "judge the book against cash or lower its exposure"),
@@ -447,7 +454,8 @@ def _missing_draws(body: Mapping[str, Any]) -> tuple[str, str | None, str] | Non
 
 def _reason(code: str, body: Mapping[str, Any], shuffle: Mapping[str, Any] | None) -> dict[str, Any]:
     """``REASONS[code]`` with what the run and its sheet add: the years the time shift needs when the period is too
-    short for it, the draws that repair a shuffle test missing earlier ones, why a leg was refused, why the main test is missing."""
+    short for it, the draws that repair a shuffle test missing earlier ones, those a shuffle test stands on when they are too few, why a leg
+    was refused, why the main test is missing."""
     sentence, field, fix = REASONS.get(code, (code.replace("_", " "), None, REPORT_IT))
     shuffle = shuffle or {}
     years = shuffle.get("years_needed")
@@ -461,6 +469,14 @@ def _reason(code: str, body: Mapping[str, Any], shuffle: Mapping[str, Any] | Non
         sentence, field, fix = _refused(body, shuffle)
     elif code == "seed_twin_draws_missing":
         sentence, field, fix = _missing_draws(body) or (sentence, field, fix)
+    elif code == FEW_DRAWS:
+        from quant_lab.backtest.evaluate import NULL_PASS_DRAWS_MIN
+
+        draws = _num(((body.get("nulls") or {}).get("main") or {}).get("draws"))
+        if draws is not None:
+            sentence = (
+                f"the shuffle test has {int(draws)} draws here and can pass only from {NULL_PASS_DRAWS_MIN}"
+            )
     elif code == "analytic_leg_unavailable":
         cause = (body.get("registered") or {}).get("reason")
         cause = "too_few_observations" if cause == "not_enough_data" else cause
@@ -627,8 +643,9 @@ TEMPLATES: dict[str, str] = {
     "status.cannot_answer.pending.two_sided": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, was further than {{ numbers.bar_distance_sharpe | num }} from {{ numbers.threshold_words }}), and the shuffle test must confirm it",
     "status.cannot_answer.pending.less": "Cannot answer yet: the main test passes (its tested Sharpe ratio, {{ numbers.observed_sharpe | num }}, went below {{ numbers.bar_sharpe | num }}), and the shuffle test must confirm it",
     "status.cannot_answer": "Cannot answer: {{ reasons_text }}.",
+    "status.cannot_answer.yet": "Cannot answer yet: {{ reasons_text }}.",
     "part.shuffle.run": ": run the shuffle test with {{ numbers.null_draws_proposed | num }} draws.",
-    "part.shuffle.years": ", but {{ reasons_text }}.",
+    "part.shuffle.why": ", but {{ reasons_text }}.",
     "part.counted_as": " ({{ numbers.count | num }} independent)",
     "part.years_needed": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }} most of the time: about {{ numbers.years_needed | num }} years of data.",
     "part.years_needed.useful": " To catch a true Sharpe ratio of {{ numbers.sharpe_to_settle | num }}, the useful gain, most of the time: about {{ numbers.years_needed | num }} years of data.",
@@ -679,6 +696,9 @@ WHY: dict[str, str] = {
     "no_useful_gain": "Even at the edge of the range these data allow, the result stays short of what was set as "
                       "worth having. More data would narrow the range, not lift it.",
     "cannot_answer": "A part of the test could not run, so no conclusion is drawn. Each reason comes with its fix.",
+    "cannot_answer.few_draws": "A shuffle test of few draws, run again with a few more each time until it passes, passes by "
+                               "luck too often. So a pass counts only from a number of draws set in advance. The draws "
+                               "already made are the first of them.",
 }  # fmt: skip
 """The plain explanation of each status (``why``), filled with the run's numbers."""
 
@@ -822,8 +842,8 @@ def status_of(leg: Leg | None, fig: Figures | None, decision: Mapping[str, Any] 
     """``(status, case, reason codes)`` by precedence: no evaluation or hypothesis, a degraded run (its reasons but
     those of the shuffle test, ``NULL_REASONS``), no corrected p, a judged series that does not vary (cannot
     answer); the best bound below the useful gain (no useful gain, case ``significant_small`` when the rule would
-    pass); the corrected p at or above the level (cannot conclude, ``noise``); the shuffle test not done or
-    degraded (cannot answer); its p at or above the level (cannot conclude, ``shuffle``); a decision the
+    pass); the corrected p at or above the level (cannot conclude, ``noise``); the shuffle test not done, or
+    degraded, or passing on too few draws (cannot answer); its p at or above the level (cannot conclude, ``shuffle``); a decision the
     evaluation found not attainable (cannot answer); else significant."""
     from quant_lab.backtest.evaluate import DECISION_LEVEL
 
@@ -864,7 +884,7 @@ def status_of(leg: Leg | None, fig: Figures | None, decision: Mapping[str, Any] 
         return "cannot_conclude", "noise", []
     if null_missing:
         if null_codes:
-            return "cannot_answer", "degraded", null_codes
+            return "cannot_answer", FEW_DRAWS if null_codes == [FEW_DRAWS] else "degraded", null_codes
         code = "null_refused" if "null_refused" in notes else "nulls_not_run"
         return "cannot_answer", code, [code]
     if float(null_p) >= DECISION_LEVEL:
@@ -1397,6 +1417,8 @@ def _sidak_restated(body: Mapping[str, Any]) -> tuple[float | None, dict[str, An
 def _why_key(leg: Leg | None, status: str, case: str) -> str:
     if status == "significant" and leg is not None and leg.tries == 1:
         return "significant.one"
+    if status == "cannot_answer" and case == FEW_DRAWS:
+        return "cannot_answer.few_draws"
     if status in ("significant", "no_useful_gain", "cannot_answer"):
         return status
     key = f"{status}.{case}"
@@ -1417,15 +1439,17 @@ def _status_text(block: dict[str, Any], leg: Leg | None, status: str, case: str)
     if status == "cannot_answer":
         p, bar = nb["corrected_p"], nb["bar_sharpe"]
         pending = (
-            case == "nulls_not_run" and _finite(p) and float(p) < nb["level"] and bar is not None and not ic
+            case in WAITS_FOR_SHUFFLE and _finite(p) and float(p) < nb["level"] and bar is not None and not ic
         )
         key = "status.cannot_answer"
         if pending:
             key += ".pending" + (".two_sided" if two else ".less" if less else "")
+        elif case == FEW_DRAWS:
+            key += ".yet"
         text = fill(TEMPLATES[key], block)
         if pending:
-            short = block["reasons"][0]["field"] == "period.start"
-            text += fill(TEMPLATES["part.shuffle.years" if short else "part.shuffle.run"], block)
+            said = case == FEW_DRAWS or block["reasons"][0]["field"] == "period.start"
+            text += fill(TEMPLATES["part.shuffle.why" if said else "part.shuffle.run"], block)
             text += _market_part(block, leg)
         return text + (TEMPLATES["gain.useful_changed"] if nb["useful_gain_changed"] else "")
     if status == "significant":
@@ -1502,10 +1526,10 @@ def _next(
         code, text, field, fix = r["code"], r["text"], r["field"], r["fix"]
         if fix.endswith(_A_NEW_TRY):  # the period is too short for the time shift
             out.append(_step(f"{text}: {fix.removesuffix(_A_NEW_TRY)}", field, text, tail=_A_NEW_TRY))
-        elif code == "nulls_not_run":
-            out.append(
-                _step(fix, field, text, about=None if shuffle is None else SHUFFLE_WORDS[shuffle["kind"]])
-            )
+        elif code in WAITS_FOR_SHUFFLE:
+            # few draws are said of the relabelling only, whatever the sheet alone would tell
+            kind = "relabel" if code == FEW_DRAWS else None if shuffle is None else shuffle["kind"]
+            out.append(_step(fix, field, text, about=None if kind is None else SHUFFLE_WORDS[kind]))
         elif code == "not_recorded":
             out.append(_step(fix, field, text, tail=f": {_NOT_COUNTED}"))
         else:

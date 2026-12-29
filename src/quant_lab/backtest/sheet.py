@@ -719,7 +719,8 @@ class NullsSpec(_Strict):
     that read text (``off`` skips it), with ``random_text_draws`` draws (default ``draws``)."""
 
     draws: Draws | None = Field(
-        default=None, description="Null draws (at least 20; 200 for a confirmatory run); none runs no null.",
+        default=None, description="Null draws (at least 20; the relabelling can pass only from 200, a number no sheet lowers); "
+        "none runs no null.",
         examples=[200],
     )  # fmt: skip
     kind: Literal["auto", "relabel", "time_shift"] = Field(
@@ -1179,7 +1180,7 @@ _FIXES = {
     "string_too_short": "use a non-empty name",
     "time_or_close": 'write close, or a time quoted as a string, e.g. "16:00" (YAML reads 16:00 unquoted as a '
     "number)",
-    "null_draws_too_few": f"use at least {NULL_DRAWS_MIN} draws (200 for a confirmatory run), or remove the key",
+    "null_draws_too_few": f"use at least {NULL_DRAWS_MIN} draws (200 for the relabelling to pass), or remove the key",
 }
 
 

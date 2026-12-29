@@ -15,6 +15,7 @@ import pytest
 from ledger_game import NOISE_DATES, _Stat, game_sheet, game_world, noise
 from quant_lab.backtest import search as search_mod
 from quant_lab.backtest.engine import RunOptions, run_backtest
+from quant_lab.backtest.inference import RegisteredInference
 from quant_lab.backtest.instruments import Disclosure
 from quant_lab.backtest.nulls import NullDraw, NullReport, null_score
 from quant_lab.backtest.search import (
@@ -317,6 +318,92 @@ def test_the_pass_rate_does_not_depend_on_a_count_chosen_later(tmp_path):
         after += b.judge(leg(best)).p < 0.05
     assert after == passes < before
 
+
+# --- a pass counts from 200 draws (decision of 2026-12-29) -----------------------------------------------------
+
+FEW = "null_draws_too_few_to_pass"
+
+
+def _decided(main, text=None):
+    """The decision of a run whose main test passes, on these shuffle legs."""
+    inf = RegisteredInference("excess_return", "greater", 0.0, 0.002, 0.0004, 5.0, None, 1e-6, 2e-6, 500, "ewc_mean", None)  # fmt: skip
+    return ev._decision(inf, "sidak", 0.001, None, ev.NullsBlock(main, text))
+
+
+def _passes(d) -> bool:
+    return d["attainable"] and d["null_p"] < ev.DECISION_LEVEL
+
+
+@pytest.mark.parametrize("n,passes", [(20, False), (199, False), (200, True), (300, True)])
+def test_the_shuffle_test_passes_only_from_200_draws(n, passes):
+    main = _leg(n, observed=10.0)
+    assert main.p < 0.05
+    d = _decided(main)
+    assert _passes(d) == passes and d["not_enough_data"] == d["degraded_reasons"] == ([] if passes else [FEW])
+
+
+@pytest.mark.parametrize("n", [20, 199])
+def test_a_shuffle_test_that_fails_on_few_draws_fails_as_before(n):
+    d = _decided(_leg(n, observed=0.0))
+    assert d["null_p"] > 0.05 and d["attainable"] and d["degraded_reasons"] == []
+    # the random-text leg fails: more draws of the other leg would change nothing
+    d = _decided(_leg(n, observed=10.0), _leg(200, observed=0.0, kind="random_text"))
+    assert d["null_p"] > 0.05 and d["attainable"] and d["degraded_reasons"] == []
+
+
+def test_the_draws_that_count_are_those_the_p_stands_on(book):
+    """The longest series of the seed, and the other seeds pooled with it."""
+    assert _passes(_decided(book.add("first", 200, observed=10.0).judge(_leg(20, observed=10.0))))
+
+
+@pytest.mark.parametrize("seeds,passes", [(9, False), (10, True)])
+def test_twins_add_up_to_the_draws_a_pass_needs(book, seeds, passes):
+    for s in range(1, seeds):
+        book.add(f"s{s}", 20, s, observed=10.0)
+    r = book.judge(_leg(20, observed=10.0))
+    assert r.draws == 20 * seeds and _passes(_decided(r)) == passes
+
+
+def test_a_draw_without_a_value_does_not_ask_for_the_draws_again():
+    """What a person chooses is how many are drawn: 200 with one unusable are 200."""
+    assert _passes(_decided(_leg(200, observed=10.0, n_used=199, n_nan=1)))
+
+
+def test_the_rule_is_for_the_draws_of_a_seed():
+    """The time shift enumerates its offsets (``max_offsets`` counts a try); the random-text leg is as it was."""
+    assert _passes(_decided(_leg(20, observed=10.0, kind="time_shift")))
+    assert _passes(_decided(_leg(200, observed=10.0), _leg(20, observed=10.0, kind="random_text")))
+
+
+@pytest.mark.parametrize("lost,reasons", [(60, [MISSING, FEW]), (200, [MISSING]), (300, [MISSING])])
+def test_one_way_out_when_a_longer_series_is_lost_too(book, lost, reasons):
+    """As many draws as the lost series repair both, when they are 200 or more."""
+    r = book.add("first", lost, stored=False).judge(_leg(20, observed=10.0))
+    assert _decided(r)["degraded_reasons"] == reasons
+
+
+def test_the_draws_proposed_are_enough_to_pass():
+    assert ev.NULL_DRAWS_TOO_FEW_REASON == conclusion_mod.FEW_DRAWS == FEW
+    assert ev.NULL_PASS_DRAWS_MIN == PROPOSED_NULL_DRAWS == conclusion_mod.PROPOSED_NULL_DRAWS == 200
+
+
+def test_stopping_at_the_first_pass_passes_no_more_often_than_200_draws():
+    """The borderline case again, the draws raised a few at a time and stopped at the first pass."""
+    rng, observed = np.random.default_rng(13), 1.4051
+    once = before = after = 0
+    for _ in range(200):
+        draws = rng.normal(size=200)
+        looks = [
+            _decided(replace(_LEG, draws=n, n_used=n, p=monte_carlo_p(draws[:n], observed, "positive")[0]))
+            for n in range(20, 201, 5)
+        ]
+        once += looks[-1]["null_p"] < 0.05
+        before += any(d["null_p"] < 0.05 for d in looks)
+        after += any(_passes(d) for d in looks)
+    assert after == once < before / 3
+
+
+_LEG = _leg(20)
 
 # --- whole runs in a ledger -----------------------------------------------------------------------------------
 

@@ -40,6 +40,7 @@ from quant_lab.backtest.conclusion import (
     REASONS,
     SENTENCE_PCT_DECIMALS,
     SHUFFLE_WORDS,
+    WAITS_FOR_SHUFFLE,
     conclusion_of,
     conclusion_text_of,
     fill,
@@ -1787,15 +1788,14 @@ def _answer_warning(result, block: Mapping[str, Any]) -> str | None:
         said["not_recorded"] = REASONS["not_recorded"][0]
     known = {"lookahead_failed", "bankrupt", "not_recorded"}
     for code in decision.get("degraded_reasons") or decision.get("not_enough_data") or []:
-        if code not in known:
+        if code not in known and code not in WAITS_FOR_SHUFFLE:
             said[code] = REASONS[code][0] if code in REASONS else str(code).replace("_", " ")
     if not decision:
         said["evaluation_not_run"] = REASONS["evaluation_not_run"][0]
     if block.get("status") == "cannot_answer":
         for r in block.get("reasons") or []:
-            if (
-                r["code"] != "nulls_not_run"
-            ):  # it only waits for its shuffle test: the conclusion and the next step say so
+            # one that only waits for its shuffle test: the conclusion and the next step say so
+            if r["code"] not in WAITS_FOR_SHUFFLE:
                 said.setdefault(r["code"], r["text"])
     text = "; ".join(dict.fromkeys(said.values()))
     return f"{text[0].upper()}{text[1:]}." if text else None

@@ -361,6 +361,7 @@ REASON_TEXT = {
     "null_draws_below_20": "a null leg ran with fewer than 20 usable draws (its p cannot go below 0.05)",
     "null_p_floor_above_level": "the relabelling's smallest attainable p is not below the level",
     "seed_twin_draws_missing": "the shuffle draws of an earlier run of this sheet are not stored or not usable, so the p over them cannot be formed",
+    "null_draws_too_few_to_pass": "the relabelling would pass, on fewer draws than a pass needs",
     "bankrupt": "the capital fell to zero",
     "net_leg_reference_bankrupt": "the net leg's matched reference went bankrupt first",
     "net_leg_exposure_clamped": "the matched book's exposure is beyond its bound: the net leg cannot judge",

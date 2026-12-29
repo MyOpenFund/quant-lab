@@ -824,6 +824,7 @@ REASON_WORDS = {
     "null_draws_below_20": "fewer than 20 usable null draws",
     "null_p_floor_above_level": "a null that cannot reach below 0.05",
     "seed_twin_draws_missing": "an earlier run without usable stored null draws",
+    "null_draws_too_few_to_pass": "too few null draws for a pass to count",
     "bankrupt": "a bankruptcy",
     "net_leg_reference_bankrupt": "the net leg's reference went bankrupt first",
     "net_leg_exposure_clamped": "an exposure beyond the matched book's bound",
