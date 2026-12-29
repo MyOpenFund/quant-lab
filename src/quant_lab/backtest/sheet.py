@@ -701,7 +701,7 @@ class TimeShiftSpec(_Strict):
     )  # fmt: skip
     max_offsets: Count = Field(
         default=500, ge=20, description="The most offsets the time shift enumerates; more are thinned evenly, "
-        "both ends kept. At least min_independent.",
+        "both ends kept. At least min_independent. Another value is a new try.",
     )  # fmt: skip
 
     @model_validator(mode="after")
@@ -1869,7 +1869,6 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
     "family",
     "evaluation.nulls.draws",
     "evaluation.nulls.random_text_draws",
-    "evaluation.nulls.time_shift.max_offsets",
     "evaluation.baselines",
     "evaluation.equal_weight.exposure",
     "evaluation.equal_weight.target_gap",
@@ -1881,14 +1880,16 @@ VARIANT_HASH_EXCLUDED: tuple[str, ...] = (
 )
 """The fields that leave the variant hash (each with its subtree): the question's wording, the family (the counts
 are scoped by family when the ledger is read, so declaring the default family, or moving a sheet between
-families, is not another trial), and what changes a result's precision (draws, offsets, cuts) or what is shown
+families, is not another trial), and what changes a result's precision (draws, cuts) or what is shown
 beside it (baselines, the equal-weight baseline's exposure, the target-realised gap disclosure, the ruin flag,
 metrics, the ledger ratio of the whole-ledger disclosure, the useful gain the conclusion reads), not the test, its
 correction or the degraded status. Every other field
 stays: ``hypothesis``, ``nulls.kind``, the benchmark, ``predictive_se``, ``on_bankrupt``, ``net_leg``,
 ``search``, ``lookahead_check``, ``equal_weight.cash_below`` (the net leg's matched book can be cash),
 ``equal_weight.realised`` (the realised exposure the net leg's ``match: realised`` reads) and the
-time shift's ``min_independent`` and ``margin_sessions`` included."""
+time shift's ``min_independent``, ``margin_sessions`` and ``max_offsets`` included. ``max_offsets`` was left out up to
+quant-lab 0.1.1: each value takes another subset of the shifts, so another p, and a value chosen after a first run is a
+second look at the test (decision of 2026-12-29; ``search.keyed_sheet`` for the runs recorded before)."""
 
 
 def _field_default(info) -> tuple[bool, Any]:

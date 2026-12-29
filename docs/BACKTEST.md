@@ -50,12 +50,13 @@ declared hypothesis, rule or rate block too), as dotted paths; a declared block 
 subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `family` (the counts are scoped by family when
 the ledger is read: declaring the default family, or moving a sheet to `*` and back, is not another trial; the
 `id` stays hashed), `evaluation.nulls.draws`,
-`nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
+`nulls.random_text_draws`, `baselines`, `equal_weight.exposure`,
 `lookahead_cuts`, `ruin_level`, `metrics`, `search.ledger_family_ratio` and `useful_gain`. They change the wording, a result's precision or what is shown
 beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice, on one series of draws (the longest). Every other field
 stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
 `lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
-`min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path).
+`min_independent`, `margin_sessions` and `max_offsets`: lowering `min_independent` to get a p is a forking path, and each
+`max_offsets` takes another subset of the shifts, so another p).
 Equivalent cutoffs are not normalised: on XNYS `close`, `"16:00"`, `"17:00"` and `"23:59"` give the same
 fills but are four sheet and variant hashes (conservative: the written choice is the identity).
 `signal.model.params` is one leaf, compared with the model's own default dump (`{}` for a model with required
@@ -1374,7 +1375,8 @@ uncertainties move with the scores.
 - **The parameters** (`evaluation.nulls.time_shift`): `min_independent` (20, spec), `margin_sessions` (20, spec)
   and `max_offsets` (500 [OURS]), with `max_offsets ≥ min_independent` (a sheet check). A value off its default is
   disclosed on the leg (`time_shift_parameters_changed`, the values and their defaults). `TIME_SHIFT_MIN_INDEPENDENT`
-  and `TIME_SHIFT_MARGIN_SESSIONS` are the defaults.
+  and `TIME_SHIFT_MARGIN_SESSIONS` are the defaults. Another value of any of the three is a new try
+  ([the search ledger](#the-search-ledger)).
 - **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `margin_sessions` (20 by default,
   spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
   g = max(1, ⌈g_sessions / sessions_per_decision⌉) + `TIME_SHIFT_EXTRA_PERIODS` decisions. The extra decision
@@ -2415,6 +2417,13 @@ keeps its own number of draws, with no such minimum. A result already written ke
     the asked number has to be changed with them; nothing finds that either.
 - `--ledger off` keeps no draws and reads none (and such a run cannot answer: `not_recorded`).
 
+**`time_shift.max_offsets` counts as a try** (decision of 2026-12-29). quant-lab 0.1.0 and 0.1.1 left it out of the variant
+hash, and of the inference, seedless and rename hashes made from the same fields. Their entries are read as written and count the
+same. A sheet that sets `max_offsets` and that one of them recorded keeps those hashes in that ledger
+(`search.keyed_sheet`: the same sheet hash, with or without a shuffle test), so running it again after an upgrade is no new
+try; another value is one. What the rule cannot see: those entries do not tell a sheet that set it from one that did not, so
+going back to the default in such a ledger is not counted.
+
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
   variant hash, the declared `family` (`None` when undeclared), the
   hypothesis (quantity, benchmark, direction, threshold), the currency, the data fingerprint, the model code
@@ -3081,7 +3090,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family`, `sheet.FAMILY_WHOLE_LEDGER` (`"*"`) | [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
-| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`, `useful_gain`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
+| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`, `useful_gain`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
 | equal-weight exposure | `target_mean` (default), `realised_mean`, `declared`, or a number within ±10; a target-realised gap above 0.05 disclosed (`evaluation.equal_weight.target_gap`) | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
@@ -3111,7 +3120,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | net leg exposure bound | the matched equal-weight book is held within ±10; a book beyond it cannot be judged: decision degraded (`net_leg_exposure_clamped`, `[exposure_clamped]` on the command line, the equal-weight comparison's `reason`), `NetLeg.exposure` the bound and `exposure_raw` the book's; the scaled benchmark and the alpha build no book and read the raw exposure | `evaluate.net_leg_exposure`, `evaluate.EXPOSURE_CLAMPED_REASON`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |
 | reference bankrupt in the net leg | the judged series ends strictly before the reference's bankruptcy session, in either mode; a reference bankrupt first degrades the decision (`net_leg_reference_bankrupt`, `[reference_bankrupt]` on the command line) and the equal-weight comparison carries it as its `reason` | `evaluate.judged_series`, `evaluate.REFERENCE_BANKRUPT_REASON` | [OURS] |
-| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |
+| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent`; another value of any is a new try | `evaluation.nulls.time_shift`, `search.keyed_sheet` | spec; `max_offsets` [OURS] |
 | common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |

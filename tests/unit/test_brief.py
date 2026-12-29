@@ -754,6 +754,32 @@ def test_tries_are_counted_as_the_engine_counts_them(tmp_path):
     assert row(renamed, "Try").choice.endswith(" tests in all recorded here")
 
 
+def test_another_max_offsets_is_a_try_and_an_upgrade_is_not(tmp_path, monkeypatch):
+    """The recap counts as the run will, also in a ledger where 0.1.1 ran the sheet (the field out of the variant hash)."""
+    from quant_lab.backtest import sheet as sheet_module
+
+    frozen, ledger = freeze(tmp_path), tmp_path / "ledger"
+
+    def version(offsets, idea="idea"):
+        nulls = {"draws": 200, "time_shift": {"max_offsets": offsets}}
+        draft = IDEAS["trend"] | {"period": SHORT, "evaluation": {"nulls": nulls}}
+        return complete(draft, frozen, idea_id=idea)
+
+    def tries(offsets):
+        r = recap(version(offsets), frozen, ledger=ledger)
+        return r.try_number, r.new_try
+
+    with monkeypatch.context() as m:
+        left_out = (*sheet_module.VARIANT_HASH_EXCLUDED, "evaluation.nulls.time_shift.max_offsets")
+        m.setattr(sheet_module, "VARIANT_HASH_EXCLUDED", left_out)
+        _run(version(40), frozen, ledger)
+    assert tries(40) == (1, False) and tries(30) == (2, True)
+    _run(version(40), frozen, ledger)
+    assert tries(40) == (1, False)
+    _run(version(30), frozen, ledger)
+    assert tries(40) == tries(30) == (2, False)
+
+
 def test_a_count_that_may_be_too_low_says_so(tmp_path, monkeypatch):
     """Seen in a review: another name or another ledger, and the page said "1st of this idea" with no reserve."""
     frozen, home = freeze(tmp_path), tmp_path / "home"

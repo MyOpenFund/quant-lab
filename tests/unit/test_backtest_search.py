@@ -362,6 +362,87 @@ def test_appending_to_a282090_ledger_keeps_the_chain(tmp_path):
     assert (t.n, t.merged_identical) == (3, 0)
 
 
+# --- time_shift.max_offsets is a try, and the ledgers written when it was not (decision of 2026-12-29) ---------
+
+LEDGER_0_1_1 = Path(__file__).resolve().parents[1] / "fixtures" / "ledger_0_1_1"
+
+
+def _shifted(max_offsets=None, draws=20, **over):
+    """The sheet of ``fixtures/ledger_0_1_1`` with this ``max_offsets``."""
+    shift = {} if max_offsets is None else {"time_shift": {"max_offsets": max_offsets}}
+    nulls = {"kind": "time_shift", **shift, **({} if draws is None else {"draws": draws})}
+    d = {"hypothesis": {"quantity": "excess_return", "direction": "greater"},
+         "evaluation": {"lookahead_check": "off", "nulls": nulls}}  # fmt: skip
+    return run_sheet(world(), **{**d, **over})
+
+
+@pytest.fixture
+def of_0_1_1(tmp_path) -> Path:
+    shutil.copytree(LEDGER_0_1_1, tmp_path / "ledger", ignore=shutil.ignore_patterns("README"))
+    return tmp_path / "ledger"
+
+
+def _tries_after(led, s) -> tuple[int, int, float]:
+    """Run ``s`` into ``led``: the family's variants, ``n`` and ``n_eff`` the run was corrected with."""
+    search_ = run_backtest(s, world().catalog(), options=RunOptions(ledger=led)).evaluation.search
+    return search_.counts.family_variants, search_.trials.n, search_.trials.n_eff
+
+
+def test_each_value_of_max_offsets_is_a_try(tmp_path):
+    led = tmp_path / "ledger"
+    assert _tries_after(led, _shifted()) == (1, 1, 1.0)
+    assert _tries_after(led, _shifted(500)) == (1, 1, 1.0)  # the default, written
+    for draws in (20, 20, 30):  # run again as it is, and with other draws: they only switch the test on
+        assert _tries_after(led, _shifted(40, draws)) == (2, 2, 2.0)
+    assert _tries_after(led, _shifted(25)) == (3, 3, 3.0)
+    alone = tmp_path / "alone"  # without a run at the default
+    assert [_tries_after(alone, _shifted(m))[0] for m in (40, 40, None, 40)] == [1, 1, 2, 2]
+
+
+def test_a_ledger_of_0_1_1_reads_and_counts_the_same(of_0_1_1):
+    assert check_ledger(of_0_1_1).ok
+    entries = SearchLedger(of_0_1_1).entries()
+    starts = [e for e in entries if e.kind == "start"]
+    assert [e.sheet_hash for e in starts] == [
+        sheet_hash(_shifted(m, d)) for m, d in ((40, None), (40, 20), (25, 20))
+    ]
+    done = [e for e in entries if e.kind == "complete"]
+    for m, c in ((40, done[1]), (25, done[2])):
+        s = _shifted(m)
+        assert search_counts(entries, s).family_variants == 1
+        assert effective_trials(entries, s, current_run_id=c.run_id, path=of_0_1_1).n == 1
+        read = since_run(entries, run_id=c.run_id, prefix_hash=c.hash, p_one_sided=0.01, path=of_0_1_1)
+        assert (read.n_eff_then, read.n_eff_now, read.variants_after) == (1.0, 1.0, 0)
+
+
+@pytest.mark.parametrize("max_offsets", [40, 25])
+def test_a_sheet_0_1_1_recorded_is_no_new_try_after_the_upgrade(of_0_1_1, max_offsets):
+    assert _tries_after(of_0_1_1, _shifted(max_offsets)) == (1, 1, 1.0)
+    assert check_ledger(of_0_1_1).ok
+    start = [e for e in SearchLedger(of_0_1_1).entries() if e.kind == "start"]
+    keys = ("variant_hash", "inference_hash", "seedless_hash", "rename_hash", "sheet_hash")
+    was = start[1 if max_offsets == 40 else 2]
+    assert [getattr(start[-1], k) for k in keys] == [getattr(was, k) for k in keys]
+
+
+def test_the_shuffle_test_added_to_a_run_of_0_1_1_is_no_new_try(tmp_path, of_0_1_1):
+    """0.1.1 ran ``max_offsets: 40`` without draws; its advice, "run the shuffle test with 200 draws", counted no try."""
+    lines = (of_0_1_1 / "entries.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
+    (of_0_1_1 / "entries.jsonl").write_text("".join(lines[:2]), encoding="utf-8")
+    assert _tries_after(of_0_1_1, _shifted(40, draws=200)) == (1, 1, 1.0)
+
+
+def test_a_value_0_1_1_never_ran_is_a_new_try_in_its_ledger(of_0_1_1):
+    assert _tries_after(of_0_1_1, _shifted(30)) == (2, 2, 2.0)
+    assert _tries_after(of_0_1_1, _shifted(40)) == (2, 2, 2.0)
+
+
+def test_a_sheet_validated_against_a_ledger_of_0_1_1_counts_as_its_run_will(of_0_1_1):
+    from quant_lab.backtest.validate import _tries
+
+    assert [_tries(_shifted(m), of_0_1_1)[0] for m in (40, 25, 30)] == [1, 1, 2]
+
+
 def test_dump_omits_absent_variant_hash():
     e = legacy_start_entry()
     assert "variant_hash" not in e.dump() and "variant_hash" not in e.dump(with_hash=False)
