@@ -46,7 +46,8 @@ shift's independent shifts or offsets below its ``min_independent``), ``finite_s
 fewer than ``min_independent`` with a finite t, ``shift_too_few_finite``),
 ``too_few_observations`` (fewer than ``INFERENCE_MIN_N`` observations whatever the reason, or a null whose
 observed t is missing), ``zero_variance`` (a null whose observed t is missing because the series does not vary),
-``null_draws_below_20`` (a leg that ran with fewer than 20 usable draws: its p cannot go below 0.05), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level)),
+``null_draws_below_20`` (a leg that ran with fewer than 20 usable draws: its p cannot go below 0.05), ``null_p_floor_above_level`` (a relabelling whose smallest p is not below the level),
+``seed_twin_draws_missing``, ``null_draws_too_few_to_pass`` (a relabelling that would pass on fewer than ``NULL_PASS_DRAWS_MIN`` draws)),
 ``disclosures`` (codes that bear on the rule: ``nulls_not_run``, ``random_text_off``, ``null_refused``,
 ``analytic_leg_unavailable`` (its reason in the evaluation's disclosure of that code), ``no_hypothesis``),
 ``degraded_reasons`` (the ``not_enough_data`` reasons, then ``bankrupt`` for a run whose attribution equity
@@ -159,6 +160,7 @@ __all__ = [
     "MDE_POWER",
     "NOT_RECORDED_REASON",
     "NULL_DRAWS_MIN_P",
+    "NULL_PASS_DRAWS_MIN",
     "REFERENCE_EXPOSURE",
     "STALE_SUFFIX",
     "BaselineResult",
@@ -200,6 +202,13 @@ MDE_POWER = 0.80
 
 NULL_DRAWS_MIN_P = 20
 """A null leg with fewer usable draws cannot give a p below ``DECISION_LEVEL`` (1/(1 + 19) = 0.05)."""
+
+NULL_PASS_DRAWS_MIN = 200
+"""The fewest draws on which a relabelling, the main shuffle test a seed draws, may pass [OURS] (decision of 2026-12-29).
+Its draws are numbered and leave the variant hash, so raising them a few at a time and stopping at the first p below
+``DECISION_LEVEL`` costs no try: with 8 % of the draws beating the run it passes 33 times in 100, against 4 at 200 draws.
+200 is the number quant-lab proposes and a confirmatory run asks for (``validate.PROPOSED_NULL_DRAWS``). A constant, not a
+sheet field: a sheet cannot lower it."""
 
 DSR_QUANTITIES = ("excess_return", "alpha")
 """The quantities whose ``greater`` hypothesis against 0 is corrected by the deflated Sharpe ratio."""
@@ -1557,6 +1566,10 @@ are not all stored in the ledger (recorded before
 draws were, or their file removed): the p over them cannot be formed, so the shuffle test cannot pass (a
 shuffle-test reason: it blocks only "significant") [OURS]."""
 
+NULL_DRAWS_TOO_FEW_REASON = "null_draws_too_few_to_pass"
+"""The degraded reason of a shuffle test that would pass on fewer draws than ``NULL_PASS_DRAWS_MIN``: it cannot answer yet
+(a shuffle-test reason: it blocks only "significant")."""
+
 
 def _draws_of(r: NullReport, seed: int) -> dict[str, Any]:
     """What ``search.write_null_draws`` keeps of a leg: the seed that drew it, its draw count, tail, what it compares
@@ -1836,6 +1849,17 @@ def _own_leg_reasons(r: NullReport, registered: RegisteredInference) -> list[str
     return []
 
 
+def _too_few_to_pass(main: NullReport | None, null_p: float) -> bool:
+    """The null legs pass (``null_p`` below ``DECISION_LEVEL``) on a main leg of a seeded kind that stands on fewer than
+    ``NULL_PASS_DRAWS_MIN`` draws, its seed twins' and the longest series of its seed included; draws without a usable
+    statistic count, since the number chosen is what was drawn. Legs that do not pass keep their answer. Not said beside
+    a lost longer series (``SEED_TWIN_DRAWS_MISSING_REASON``) that already asks for as many."""
+    if main is None or main.status != "done" or main.kind not in POOLED_NULL_KINDS:
+        return False
+    lost = (main.details.get("same_seed") or {}).get("needed") or 0
+    return null_p < DECISION_LEVEL and max(main.draws, lost) < NULL_PASS_DRAWS_MIN
+
+
 def _analytic_unavailable(registered: RegisteredInference, correction: str, corrected_p) -> str | None:
     """Why the corrected analytic leg is missing (no finite Sidak-corrected p), or ``None`` when it is there or
     there is no hypothesis to correct. The DSR, an indication, never makes it missing."""
@@ -1868,6 +1892,9 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
         reasons.append("too_few_observations")
     for r in legs:
         reasons.extend(_leg_reasons(r, registered))
+    null_p = combined_null_p(*legs) if legs else math.nan
+    if _too_few_to_pass(nulls.main, null_p):
+        reasons.append(NULL_DRAWS_TOO_FEW_REASON)
     judged = net_leg.judged if net_leg is not None else None
     clamped = net_leg is not None and net_leg.clamped
     if clamped:  # the net leg is the analytic leg and cannot judge: no corrected p
@@ -1882,7 +1909,6 @@ def _decision(registered: RegisteredInference, correction: str, corrected_p, dsr
     if analytic is not None:
         notes.append("analytic_leg_unavailable")
     ran = [r for r in legs if r.status != "not_run"]
-    null_p = combined_null_p(*legs) if legs else math.nan
     bk = None if real is None else real.bankruptcy
     ruin = None if real is None else real.ruin
     broke = judged is not None and net_leg.reference_bankrupt is not None

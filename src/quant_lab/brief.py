@@ -40,6 +40,7 @@ from quant_lab.backtest.conclusion import (
     REASONS,
     SENTENCE_PCT_DECIMALS,
     SHUFFLE_WORDS,
+    WAITS_FOR_SHUFFLE,
     conclusion_of,
     conclusion_text_of,
     fill,
@@ -58,6 +59,7 @@ from quant_lab.backtest.search import (
     effective_family,
     family_variant_keys,
     is_home_ledger,
+    keyed_sheet,
     ledger_chain_broken,
     rename_hash,
     variant_key,
@@ -1484,9 +1486,10 @@ def _try(
     m = sheet.signal.model
     code = model_code_version(build_model(m.name, m.version, m.params))
     data = inputs_snapshot_id(collect_inputs(catalog))
+    keyed = keyed_sheet(sheet, entries)
     key = variant_key(
         SimpleNamespace(
-            variant_hash=variant_hash(sheet),
+            variant_hash=variant_hash(keyed),
             data_fingerprint=data,
             model_code_version={str(k): None if v is None else str(v) for k, v in code.items()},
             replay_sha256=None,
@@ -1498,7 +1501,7 @@ def _try(
     of = "in the whole ledger" if family is None else "of this idea"
     whole = len(family_variant_keys(entries, None) | {key})
     beside = f"; {whole} tests in all recorded here" if family is not None and whole > number else ""
-    same = rename_hash(sheet)
+    same = rename_hash(keyed)
     others = sorted({e.family or e.sheet_id for e in entries if e.kind == "start" and e.rename_hash == same
                      and e.data_fingerprint == data and (e.family or e.sheet_id) != family})  # fmt: skip
     notes = [f"This same test was already run under another name ({others[0]}): its tries are not in this count."
@@ -1787,15 +1790,14 @@ def _answer_warning(result, block: Mapping[str, Any]) -> str | None:
         said["not_recorded"] = REASONS["not_recorded"][0]
     known = {"lookahead_failed", "bankrupt", "not_recorded"}
     for code in decision.get("degraded_reasons") or decision.get("not_enough_data") or []:
-        if code not in known:
+        if code not in known and code not in WAITS_FOR_SHUFFLE:
             said[code] = REASONS[code][0] if code in REASONS else str(code).replace("_", " ")
     if not decision:
         said["evaluation_not_run"] = REASONS["evaluation_not_run"][0]
     if block.get("status") == "cannot_answer":
         for r in block.get("reasons") or []:
-            if (
-                r["code"] != "nulls_not_run"
-            ):  # it only waits for its shuffle test: the conclusion and the next step say so
+            # one that only waits for its shuffle test: the conclusion and the next step say so
+            if r["code"] not in WAITS_FOR_SHUFFLE:
                 said.setdefault(r["code"], r["text"])
     text = "; ".join(dict.fromkeys(said.values()))
     return f"{text[0].upper()}{text[1:]}." if text else None

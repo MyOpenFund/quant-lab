@@ -215,7 +215,8 @@ class RunOptions:
     ``null_estimate`` (off by default) asks the evaluation for the null legs' run-time estimate
     (``evaluate.evaluate(null_estimate=True)``: one timed draw, wall-clock, never in the result). ``exit_table=False``
     books every exit at ``delisting_return`` although the sheet declares a table of exits: the internal comparison
-    run, so it needs ``ledger=False``."""
+    run, so it needs ``ledger=False``. ``data_disclosures`` are what the caller found of the data it built the catalog
+    from, added to the run's disclosures."""
 
     out_dir: Path | None = None
     lookahead: bool | None = None
@@ -232,6 +233,7 @@ class RunOptions:
     kind_of_run: Literal["run", "dryrun"] = "run"
     null_estimate: bool = False
     exit_table: bool = True
+    data_disclosures: tuple[Disclosure, ...] = ()
 
     def __post_init__(self) -> None:
         w = self.workers
@@ -1272,6 +1274,7 @@ def _run(
         disc.append(
             Disclosure("measure_cache_off", "the measure cache was off: every measure value was computed")
         )
+    disc.extend(opts.data_disclosures)
     res.disclosures = disc
     res.counters = dict(counters)
     res.cache_stats = {"enabled": cache is not None, "hits": 0, "misses": 0}

@@ -3,6 +3,7 @@ checked against what the world was built to hold. Fixed seeds are pinned with th
 
 from __future__ import annotations
 
+import importlib
 import time
 
 import pytest
@@ -15,6 +16,7 @@ from quant_lab.backtest.engine import RunOptions
 from quant_lab.backtest.search import SearchLedger
 from quant_lab.stats import sidak
 
+ev = importlib.import_module("quant_lab.backtest.evaluate")
 Z95 = 1.6448536269514722
 Z80 = 0.8416212335729143
 
@@ -289,12 +291,27 @@ def test_plain_box_fields(name, request):
 
 
 @pytest.mark.slow
-def test_real_gain_long_data(tmp_path):
-    """Sharpe 0.8 over 40 years: significant, with the shuffle test (20 draws). Budget 60 s."""
+def test_real_gain_long_data(tmp_path, monkeypatch):
+    """Sharpe 0.8 over 40 years: the main test and the shuffle test on 20 draws pass, and the answer waits for 200 draws;
+    were 20 enough, it would be significant. Budget 60 s."""
     t0 = time.perf_counter()
     w, s = edge_world(0.8, 40, vol_annual=0.05, seed=0, draws=20)
-    r = run(w, s, ledger=tmp_path / "ledger", workers=4).result
-    c = r.conclusion
+    real = run(w, s, ledger=tmp_path / "ledger", workers=4)
+    body = real.result.model_dump(mode="json", by_alias=True)
+    c, e = body.pop("conclusion"), real.evaluation
+    assert (c["status"], c["case"]) == ("cannot_answer", "null_draws_too_few_to_pass"), c["text"]
+    assert (
+        c["text"].startswith("Cannot answer yet: ")
+        and "20 draws here and can pass only from 200" in c["text"]
+    )
+    assert not e.decision["attainable"] and e.decision["null_p"] < 0.05
+    monkeypatch.setattr(ev, "NULL_PASS_DRAWS_MIN", 20)
+    body["decision"] = ev._decision(e.registered, e.search.correction, e.search.corrected_p, e.search.dsr, e.nulls, real,
+                                    net_leg=e.net_leg)  # fmt: skip
+    n = c["numbers"]
+    c = conclude(body, useful_gain=n["useful_gain"], volatility_annual=n["volatility_annual"],
+                 net_mean_annual=c["gain"]["net_annual"], reference_compounded=c["gain"]["reference_compounded"],
+                 shuffle=n["shuffle"])  # fmt: skip
     assert c["status"] == "significant", c["text"]
     assert c["numbers"]["tries_text"] in c["text"] and "period kept aside" in c["text"]
     realised = c["numbers"]["observed_annual"] / c["numbers"]["volatility_annual"]

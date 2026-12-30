@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import date
 
 import pytest
 import yaml
 
 from brief_world import EXAMPLES, IDEAS, NAMES, freeze, idea_names, rule
-from quant_lab.backtest import RunOptions, load_sheet, run_backtest, validate_sheet
+from quant_lab.backtest import RunOptions, load_sheet, load_strategy_result, run_backtest, validate_sheet
 from quant_lab.backtest.sheet import build_sheet_catalog, parse_sheet, sheet_hash, variant_hash
 from quant_lab.brief import DEFAULTS, IDEA_ID, QUESTION, complete, expected_minutes, recap, write_sheet
 from quant_lab.connect import load_frozen
@@ -754,6 +755,32 @@ def test_tries_are_counted_as_the_engine_counts_them(tmp_path):
     assert row(renamed, "Try").choice.endswith(" tests in all recorded here")
 
 
+def test_another_max_offsets_is_a_try_and_an_upgrade_is_not(tmp_path, monkeypatch):
+    """The recap counts as the run will, also in a ledger where 0.1.1 ran the sheet (the field out of the variant hash)."""
+    from quant_lab.backtest import sheet as sheet_module
+
+    frozen, ledger = freeze(tmp_path), tmp_path / "ledger"
+
+    def version(offsets, idea="idea"):
+        nulls = {"draws": 200, "time_shift": {"max_offsets": offsets}}
+        draft = IDEAS["trend"] | {"period": SHORT, "evaluation": {"nulls": nulls}}
+        return complete(draft, frozen, idea_id=idea)
+
+    def tries(offsets):
+        r = recap(version(offsets), frozen, ledger=ledger)
+        return r.try_number, r.new_try
+
+    with monkeypatch.context() as m:
+        left_out = (*sheet_module.VARIANT_HASH_EXCLUDED, "evaluation.nulls.time_shift.max_offsets")
+        m.setattr(sheet_module, "VARIANT_HASH_EXCLUDED", left_out)
+        _run(version(40), frozen, ledger)
+    assert tries(40) == (1, False) and tries(30) == (2, True)
+    _run(version(40), frozen, ledger)
+    assert tries(40) == (1, False)
+    _run(version(30), frozen, ledger)
+    assert tries(40) == tries(30) == (2, False)
+
+
 def test_a_count_that_may_be_too_low_says_so(tmp_path, monkeypatch):
     """Seen in a review: another name or another ledger, and the page said "1st of this idea" with no reserve."""
     frozen, home = freeze(tmp_path), tmp_path / "home"
@@ -954,10 +981,18 @@ def test_a_recap_s_sheet_whose_folder_lost_its_freeze_says_it_was_not_checked(tm
     assert _run_command(sheet, tmp_path) == 0 and "frozen_not_checked" not in capsys.readouterr().err
     (frozen.folder / FREEZE_FILE).unlink()
     assert _run_command(sheet, tmp_path) == 0
-    assert "[frozen_not_checked]" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert "[frozen_not_checked]" in err
+    # and where a client reads it: the summary and the result
+    printed, stored = json.loads(out), load_strategy_result(tmp_path / "r" / "result.json")
+    assert "frozen_not_checked" in printed["warnings"] and "frozen_not_checked" in printed["disclosures"]
+    for notices in (stored.warnings, stored.disclosures):
+        (n,) = [n for n in notices if n.code == "frozen_not_checked"]
+        assert n.message == "no freeze.json beside prices.parquet: the prices may not be those of the recap"
 
 
-def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(tmp_path, capsys):
+@pytest.mark.parametrize("command", ["run", "dryrun"])
+def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(command, tmp_path, capsys):
     from quant_lab.cli import main
 
     frozen = freeze(tmp_path / "in" / "deep")
@@ -966,5 +1001,5 @@ def test_a_run_never_leaves_the_sheet_s_folder_by_its_id(tmp_path, capsys):
     for idea in ("../../../../x", "/x", "..", "a\nb"):
         sheet.write_text(yaml.safe_dump(raw | {"id": idea, "family": "f"}), encoding="utf-8")
         before = sorted(tmp_path.rglob("*"))
-        assert main(["backtest", "run", str(sheet), "--ledger", "off", "--no-lookahead"]) == 1
+        assert main(["backtest", command, str(sheet), "--ledger", "off"]) == 1
         assert "[bad_option]" in capsys.readouterr().err and sorted(tmp_path.rglob("*")) == before

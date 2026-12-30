@@ -265,6 +265,13 @@ def test_a_conclusion_that_cannot_answer_is_a_warning(world, tmp_path):
     waits = {"code": "nulls_not_run", "text": REASONS["nulls_not_run"][0], "field": None, "fix": "-"}
     waiting = {"status": "cannot_answer", "case": "nulls_not_run", "reasons": [waits]}
     assert short_answer(edited(world[0] / "one", tmp_path / "waits", conclusion=waiting))["warning"] is None
+    few = "null_draws_too_few_to_pass"  # or for enough draws of it
+    waits = {"code": few, "text": REASONS[few][0], "field": None, "fix": "-"}
+    waiting = {"status": "cannot_answer", "case": few, "reasons": [waits]}
+    held = edited(
+        world[0] / "one", tmp_path / "few", conclusion=waiting, decision={"degraded_reasons": [few]}
+    )
+    assert short_answer(held)["warning"] is None
     # beside another reason, each is said once
     both = [reason, {"code": "not_recorded", "text": "off the ledger", "field": None, "fix": "-"}]
     a = short_answer(

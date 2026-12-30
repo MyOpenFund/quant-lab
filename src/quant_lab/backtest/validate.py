@@ -57,7 +57,7 @@ from quant_lab.backtest.nulls import (
     time_shift_plan,
 )
 from quant_lab.backtest.portfolio import has_short_leg
-from quant_lab.backtest.search import SearchLedger, search_counts
+from quant_lab.backtest.search import SearchLedger, keyed_sheet, search_counts
 from quant_lab.backtest.sheet import (
     FAMILY_WHOLE_LEDGER,
     MARGIN_MAX_MINUTES,
@@ -1922,7 +1922,7 @@ def _tries(sheet: StrategySheet, ledger) -> tuple[int, str, bool, str | None]:
     ) as e:  # a ledger that cannot be read is said, never a crash
         code = f"[{e.code}]" if isinstance(e, QuantLabError) else type(e).__name__
         return 1, "ledger_unreadable", False, LEDGER_UNREAD_NOTE.format(code=code)
-    vh = variant_hash(sheet)
+    vh = variant_hash(keyed_sheet(sheet, entries))
     variants = search_counts(entries, sheet).family_variants
     recorded = search_counts([e for e in entries if e.variant_hash == vh], sheet).family_runs > 0
     tries = variants if recorded else variants + 1

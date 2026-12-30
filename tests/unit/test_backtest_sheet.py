@@ -485,7 +485,6 @@ def test_alpha_net_leg_needs_a_benchmark():
         {"nulls": {"draws": 200, "random_text_draws": 40}},
         {"baselines": ["equal_weight"]},
         {"lookahead_cuts": 5},
-        {"nulls": {"time_shift": {"max_offsets": 300}}},
         {"equal_weight": {"exposure": "declared"}},
         {"ruin_level": 0.9},
         {"metrics": ["sharpe_lo"]},
@@ -509,6 +508,7 @@ def test_evaluation_only_edits_keep_the_variant_hash(patch):
         {"search": {"common_dates_session": 300}},
         {"nulls": {"time_shift": {"min_independent": 10}}},
         {"nulls": {"time_shift": {"margin_sessions": 5}}},
+        {"nulls": {"time_shift": {"max_offsets": 300}}},  # another subset of the shifts, another p
         {"lookahead_check": "off"},
         {"benchmark": {"instrument": "stock", "entity": "SPX"}},
         {"equal_weight": {"cash_below": 0.1}},  # the matched book of the net leg can be cash

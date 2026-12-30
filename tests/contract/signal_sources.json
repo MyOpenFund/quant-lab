@@ -8,7 +8,7 @@
   "backtest/market.py": "12c31af2fb311c9b2efb150db71d023e9bcf868f754dc2aa026fe5b99bf2bbf4",
   "backtest/metrics.py": "e170938d9a437870b505ab7ac7d921b2d74a691e5f85e1715bbea80731bf194a",
   "backtest/cache.py": "c5de79ba770017c658471f8102bf1e0ddbf6691e1fd809cc830fde77d3844348",
-  "backtest/engine.py": "76705d9de3a1b41b901a9c3b92e140e4810f6fa00d2b89985a4d55043c228b9b",
+  "backtest/engine.py": "c3b35e9e3b3791b958b51cebb0eead61adeb56cfe75867d7ae905d13713de082",
   "backtest/schedule.py": "49423efa787df61949e61476031b6cceb5b6673b4856783e1f5ab25ab03283e4",
   "backtest/universe.py": "97ce3ac552a34ecc44b80b2ad045037f0e66aaf9779a2d25d8bd329a60de6317",
   "backtest/instruments.py": "f53e5949c3f170a85b87436c68fa4340041fa0909f1d063436000c558097a331",

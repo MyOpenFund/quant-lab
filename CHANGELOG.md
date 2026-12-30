@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **The shuffle test that gives the scores to other instruments passes only from 200 draws.** Raising the draws one by one
+  and stopping at the first pass was a free second look: near the limit it passed 33 times in 100 instead of 4. On fewer
+  draws (the longest series of the seed and the other seeds pooled with it count), a run that would have passed now says
+  "Cannot answer yet" and what to do: run the shuffle test with 200 draws, which is no new try (new reason
+  `null_draws_too_few_to_pass`; `backtest run` then exits 3). A shuffle test that fails on fewer draws reads as before. No
+  sheet field lowers the 200. The random-text test is unchanged. Results already written keep their answer.
+- **Another `evaluation.nulls.time_shift.max_offsets` counts as a new try.** Each value takes other shifts and gives another
+  p, and it cost no try. A sheet that does not set it keeps its variant hash. A sheet that sets it, run again in a ledger
+  where 0.1.0 or 0.1.1 already recorded it, is no new try; ledgers and results already written read and count the same.
+- **Prices that could not be checked are said in the result.** Without its `freeze.json`, a recap's sheet ran with a warning
+  on stderr only. `frozen_not_checked` is now also in the `warnings` and `disclosures` that `backtest run` prints and
+  that the result keeps. New option `RunOptions.data_disclosures`, for a caller that builds the data itself.
+- `backtest dryrun` refuses an `id` that cannot name a folder before anything is written, as `backtest run` does.
+- `conclusion.gain.gains` reads the difference the sentence shows, as "Does it beat …?" does: a rounding could give
+  `gains: yes` beside "Even".
 - **Fewer shuffles cannot undo a shuffle test.** The same sheet and seed run again with another number of draws was a free
   second look: near the limit, the best number between 20 and 200 passed 33 times in 100 instead of 4. The test now stands on
   the longest series of draws already made for that seed, and the result says how many the run asked for, how many
@@ -17,7 +32,7 @@
   rerun at 200 can pass (the result says that the test may stand on fewer draws than an earlier run); draws cut out of a
   file are not noticed either.
 
-## 0.1.1 (2026-12-27)
+## 0.1.1 (2026-12-28)
 
 - **Making money and beating the reference are two questions.** A result said "Does it gain? Yes" of a strategy that lost
   money but less than what it was compared with. It now answers "Does it make money?" and "Does it beat …?", each with its own

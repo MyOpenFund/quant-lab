@@ -99,6 +99,7 @@ __all__ = [
     "family_variant_keys",
     "inference_hash",
     "is_home_ledger",
+    "keyed_sheet",
     "ledger_chain_broken",
     "ledger_genesis",
     "ledger_prefix",
@@ -396,6 +397,33 @@ def seedless_hash(sheet) -> str:
     their seed or their id share it (recorded on start entries, read by ``seed_twin_in_other_family`` and the trial
     count's settings)."""
     return _neutral_hash(sheet, "seedless", NEUTRAL_FIELDS + ("seed",))
+
+
+def _hashed_before(sheet):
+    """``sheet`` as quant-lab 0.1.0 and 0.1.1 hashed it for the ledger: ``evaluation.nulls.time_shift.max_offsets`` at its
+    default, whatever its value. None for a sheet that leaves it there: its hashes never changed."""
+    from quant_lab.backtest.sheet import TimeShiftSpec
+
+    ns, default = sheet.evaluation.nulls, TimeShiftSpec.model_fields["max_offsets"].default
+    if ns.time_shift.max_offsets == default:
+        return None
+    shift = ns.time_shift.model_copy(update={"max_offsets": default})
+    return _with_nulls(sheet, ns.model_copy(update={"time_shift": shift}))
+
+
+def keyed_sheet(sheet, entries: Sequence[LedgerEntry]):
+    """The sheet whose variant, inference, seedless and rename hashes a run of ``sheet`` takes in a ledger that holds
+    ``entries``: ``sheet`` itself, or ``_hashed_before(sheet)`` when a release that left ``max_offsets`` out of these hashes
+    already recorded this very sheet there, so that running it again after an upgrade is no new try. Recognised by the
+    sheet hash, which always held the field, with or without a shuffle test. Another value is a new try."""
+    from quant_lab.backtest.sheet import variant_hash
+
+    before = _hashed_before(sheet)
+    if before is None:
+        return sheet
+    left_out = variant_hash(before)
+    known = {e.sheet_hash for e in entries if e.kind == "start" and e.variant_hash == left_out}
+    return before if any(known & hashes for _, hashes in _with_or_without_draws(sheet)) else sheet
 
 
 LEDGER_ROUTES = ("option", "environment", "home")
@@ -776,16 +804,24 @@ def _always_writes_draws(start: LedgerEntry) -> bool:
 
 
 def _asked_by_hash(start: LedgerEntry, sheet, kind: str) -> int | None:
+    return next((null_draws_of_sheet(s, kind) for s, hashes in _with_or_without_draws(sheet) if start.sheet_hash in hashes),
+                None)  # fmt: skip
+
+
+def _with_nulls(sheet, nulls):
+    return sheet.model_copy(update={"evaluation": sheet.evaluation.model_copy(update={"nulls": nulls})})
+
+
+def _with_or_without_draws(sheet) -> Iterator[tuple[Any, set[str | None]]]:
+    """``sheet`` as it is, then without a shuffle test, each with its sheet hashes (the current and the earlier
+    revisions)."""
     from quant_lab.backtest.sheet import EARLIER_SHEET_REVISIONS, earlier_sheet_hash, sheet_hash
 
     ns = sheet.evaluation.nulls
     for nulls in (ns, ns.model_copy(update={"draws": None}),
                   ns.model_copy(update={"draws": None, "random_text_draws": None})):  # fmt: skip
-        other = sheet.model_copy(update={"evaluation": sheet.evaluation.model_copy(update={"nulls": nulls})})
-        hashes = {sheet_hash(other), *(earlier_sheet_hash(other, r) for r in EARLIER_SHEET_REVISIONS)}
-        if start.sheet_hash in hashes:
-            return null_draws_of_sheet(other, kind)
-    return None
+        other = _with_nulls(sheet, nulls)
+        yield other, {sheet_hash(other), *(earlier_sheet_hash(other, r) for r in EARLIER_SHEET_REVISIONS)}
 
 
 def _null_draws_body(path: str | Path | None, run_id: str) -> dict[str, Any] | None:
@@ -1011,14 +1047,15 @@ class SearchLedger:
         during it, from a file removed since."""
         from quant_lab.backtest.sheet import sheet_hash, variant_hash
 
+        keyed = sheet if _hashed_before(sheet) is None else keyed_sheet(sheet, self.entries())
         run_id = f"{_now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:16]}"
         write_null_draws(self.path, run_id, {}, {k: null_draws_of_sheet(sheet, k) for k in SEEDED_NULL_KINDS})
         try:
             self._append(
                 {
                     "kind": "start", "run_id": run_id, "sheet_id": sheet.id, "sheet_hash": sheet_hash(sheet),
-                    "variant_hash": variant_hash(sheet), "inference_hash": inference_hash(sheet),
-                    "seedless_hash": seedless_hash(sheet), "rename_hash": rename_hash(sheet),
+                    "variant_hash": variant_hash(keyed), "inference_hash": inference_hash(keyed),
+                    "seedless_hash": seedless_hash(keyed), "rename_hash": rename_hash(keyed),
                     "family": sheet.family, "hypothesis": _hypothesis(sheet), "currency": _currency(sheet),
                     "data_fingerprint": data_fingerprint,
                     "model_code_version": {str(k): (None if v is None else str(v)) for k, v in model_code_version.items()},

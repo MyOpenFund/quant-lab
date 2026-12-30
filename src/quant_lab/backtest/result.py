@@ -106,9 +106,9 @@ __all__ = [
 STRATEGY_RESULT_SCHEMA = "quant-lab/backtest-result/v1"
 EXPLORATORY_ANSWER = "indication, not a test"
 # most_orders_cancelled: more than this share of the orders placed were cancelled unfilled [OURS].
-RUN_WARNED = ("decimal_rate_above_one", "cash_rate_high", "traded_without_cost")
-"""The run's disclosures that are also its result's warnings: a cash rate likely in the wrong units, or a traded
-class without a declared cost."""
+RUN_WARNED = ("decimal_rate_above_one", "cash_rate_high", "traded_without_cost", "frozen_not_checked")
+"""The run's disclosures that are also its result's warnings: a cash rate likely in the wrong units, a traded
+class without a declared cost, or prices that could not be checked against their recap's (``backtest run``)."""
 
 CANCELLED_WARN_SHARE = 0.5
 # What an exploratory run does not show, always [OURS: wording].
@@ -824,6 +824,7 @@ REASON_WORDS = {
     "null_draws_below_20": "fewer than 20 usable null draws",
     "null_p_floor_above_level": "a null that cannot reach below 0.05",
     "seed_twin_draws_missing": "an earlier run without usable stored null draws",
+    "null_draws_too_few_to_pass": "too few null draws for a pass to count",
     "bankrupt": "a bankruptcy",
     "net_leg_reference_bankrupt": "the net leg's reference went bankrupt first",
     "net_leg_exposure_clamped": "an exposure beyond the matched book's bound",

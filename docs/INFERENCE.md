@@ -236,7 +236,8 @@ permutation. Measured on a coverage-0.8 world: a receiver scored at two consecut
 when its earlier donor is still scored. The real run keeps every name's own score path, so
 the null's persistence is lower than the real run's wherever the scored set moves. It compares the registered HAR t (not the raw estimate) of the real run with the same t on each draw:
 p = (1 + #{null t at least as extreme}) / (1 + draws), with its Monte Carlo SE; p < 0.05 needs at least 20
-draws, and a confirmatory run 200. A strategy-return quantity reruns construction and accounting per draw on
+draws, a pass counts only from 200 (`evaluate.NULL_PASS_DRAWS_MIN`, [BACKTEST.md](BACKTEST.md#the-search-ledger)), and a
+confirmatory run needs 200. A strategy-return quantity reruns construction and accounting per draw on
 the cached predictions; the rank IC (`signal_link`) needs no rerun. Every leg compares on gross returns for a
 strategy-return quantity, with the net p beside it (`p_net`): the null's reassignments add turnover, which lowers
 its net t: on net returns it is anti-conservative for `greater` (9.50 %
@@ -613,7 +614,7 @@ through this path: `run_study` refuses a confirmatory label without the gate's r
 
 | Parameter | Default |
 |---|---|
-| relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation contracted to each date's scored set (`RELABEL_MAP` `first_return`) [OURS]; at least 20 draws for p < 0.05, 200 for confirmatory runs |
+| relabelling null | the registered HAR t as the statistic [OURS]; a stateless map per draw, a global permutation contracted to each date's scored set (`RELABEL_MAP` `first_return`) [OURS]; at least 20 draws for p < 0.05, 200 for a pass to count and for confirmatory runs |
 | random-text null draws | at least 200 usable draws for confirmatory runs |
 | time-shift null | gap lookback + horizon + 20 sessions in decisions, rounded up, plus 1 decision period [OURS]; every offset in [g, T_d − g]; fewer than 20 independent shifts, offsets or offsets with a t is "not enough data" |
 | backtest decision rule | corrected analytic p < 0.05 (Šidák on the EWC p with N_eff; the family's full n under the net leg or a long-biased book's plain leg [OURS]; the DSR an indication) and null p < 0.05; with two null legs the larger p [OURS]; verdict `null` while exploratory |

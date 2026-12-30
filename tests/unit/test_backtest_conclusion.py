@@ -664,6 +664,28 @@ def test_gain_line_leads_with_the_compounded_return():
     assert answers(bankrupt) == {"money": None, "beats": "no"}
 
 
+@pytest.mark.parametrize(
+    ("cagr", "reference", "answer"),
+    [
+        (0.0104, 0.0096, "even"),  # 1.0 % and 1.0 %: the ratio, 0.08 %, read "yes"
+        (0.0106, 0.0104, "yes"),  # 1.1 % and 1.0 %: the ratio, 0.02 %, read "even"
+        (0.0104, 0.0106, "no"),
+        (0.30, 0.2502, "yes"),
+        (-0.0104, -0.0096, "even"),
+    ],
+)
+def test_gains_and_beats_read_one_difference(cagr, reference, answer):
+    """Both read the figures a sentence shows, so no rounding sets them apart."""
+    c = concl(body(cagr=cagr, estimate=0.001 / DAY, corrected_p=0.9), reference_compounded=reference)
+    assert c["gain"]["gains"] == answers(c)["beats"] == answer
+    less = concl(
+        body(cagr=cagr, estimate=0.001 / DAY, corrected_p=0.9, direction="less"),
+        reference_compounded=reference,
+    )
+    turned = {"yes": "no", "no": "yes", "even": "even"}
+    assert less["gain"]["gains"] == turned[answers(less)["beats"]] == turned[answer]
+
+
 def test_sentences_speak_only_of_compounded_returns_and_sharpe_ratios():
     from quant_lab.report.lint import PLACEHOLDER
 
@@ -1195,6 +1217,59 @@ ANOTHER_VALUE = {
     "evaluation.nulls.draws": 400,
 }
 """Another value of each field a step can name: only the change, never whether it counts."""
+
+
+FEW = "null_draws_too_few_to_pass"
+
+
+def _few(draws=20, degraded=(FEW,), **kw):
+    """A main test that passes, and a shuffle test that would pass on ``draws`` draws."""
+    b = body(degraded=degraded, **kw)
+    b["decision"]["null_p"] = 1.0 / (1.0 + draws)
+    return _with(
+        b, nulls={"main": {"kind": "relabel", "status": "done", "draws": draws}, "random_text": None}
+    )
+
+
+def test_a_pass_on_few_draws_waits_for_200():
+    """Decision of 2026-12-29: raising the draws one by one and stopping at the first pass is a second look."""
+    c = concl(_few(), shuffle={"kind": "relabel", "years_needed": None, "names": 12})
+    assert (c["status"], c["case"]) == ("cannot_answer", FEW)
+    assert c["text"] == (
+        f"Cannot answer yet: the main test passes (its tested Sharpe ratio, {c['numbers']['observed_sharpe']:.2f}, cleared "
+        f"the bar of {c['numbers']['bar_sharpe']:.2f}), and the shuffle test must confirm it, but the shuffle test has 20 "
+        "draws here and can pass only from 200 (run the shuffle test with 200 draws)."
+    )
+    assert [(r["code"], r["field"]) for r in c["reasons"]] == [(FEW, "evaluation.nulls.draws")]
+    (step,) = c["next"]
+    assert step["action"] == "run the shuffle test with 200 draws" and step["new_try"] is False
+    assert step["plain"].startswith(
+        "run the shuffle test with 200 draws (the same scores given to other instruments"
+    )
+    assert step["plain"].endswith("; it is not a new try")
+    assert "a few more each time" in c["why"]
+
+
+def test_a_link_whose_shuffle_test_has_few_draws_waits_too():
+    c = concl(_few(40, quantity="signal_link", estimate=0.03, se=0.005), net_mean_annual=None)
+    assert c["text"].startswith(
+        "Cannot answer yet: the shuffle test has 40 draws here and can pass only from 200 (run"
+    )
+
+
+def test_few_draws_change_no_answer_the_main_test_gives_alone():
+    noisy = concl(_few(corrected_p=0.3))
+    assert (noisy["status"], noisy["case"]) == ("cannot_conclude", "noise")
+    small = concl(_few(estimate=0.004 / DAY, se=0.001 / DAY, corrected_p=0.001))
+    assert (small["status"], small["case"]) == ("no_useful_gain", "plain")
+
+
+def test_few_draws_beside_another_reason_give_both_ways_out():
+    c = concl(_few(degraded=("seed_twin_draws_missing", FEW)))
+    assert (c["status"], c["case"]) == ("cannot_answer", "degraded") and c["text"].startswith(
+        "Cannot answer: "
+    )
+    assert "run the shuffle test with 200 draws" in [a["action"] for a in c["next"]] and len(c["next"]) == 2
 
 
 def test_new_try_is_what_the_ledger_counts():

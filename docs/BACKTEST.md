@@ -50,12 +50,13 @@ declared hypothesis, rule or rate block too), as dotted paths; a declared block 
 subtrees of `VARIANT_HASH_EXCLUDED`: `question` (its wording), `family` (the counts are scoped by family when
 the ledger is read: declaring the default family, or moving a sheet to `*` and back, is not another trial; the
 `id` stays hashed), `evaluation.nulls.draws`,
-`nulls.random_text_draws`, `nulls.time_shift.max_offsets`, `baselines`, `equal_weight.exposure`,
+`nulls.random_text_draws`, `baselines`, `equal_weight.exposure`,
 `lookahead_cuts`, `ruin_level`, `metrics`, `search.ledger_family_ratio` and `useful_gain`. They change the wording, a result's precision or what is shown
 beside it, not the test: 20 and then 200 null draws of one sheet are one variant run twice, on one series of draws (the longest). Every other field
 stays (`hypothesis`, `nulls.kind`, the benchmark, `predictive_se`, `on_bankrupt`, `net_leg`, `search`,
 `lookahead_check`, `equal_weight.cash_below` (the net leg's matched book can be held at cash), the time shift's
-`min_independent` and `margin_sessions`: lowering `min_independent` to get a p is a forking path).
+`min_independent`, `margin_sessions` and `max_offsets`: lowering `min_independent` to get a p is a forking path, and each
+`max_offsets` takes another subset of the shifts, so another p).
 Equivalent cutoffs are not normalised: on XNYS `close`, `"16:00"`, `"17:00"` and `"23:59"` give the same
 fills but are four sheet and variant hashes (conservative: the written choice is the identity).
 `signal.model.params` is one leaf, compared with the model's own default dump (`{}` for a model with required
@@ -253,7 +254,8 @@ hashes). `load_frozen` refuses the folder with `[frozen_changed]` when a byte of
 freeze refused before it saves anything leaves the earlier one whole; a market read that stops midway sets the earlier
 `freeze.json` aside, so `load_frozen` refuses the folder (`[not_frozen]`) instead of giving the earlier data. `backtest run` makes
 the same check on the folder of any `prices.parquet` the sheet reads, wherever the sheet lies. A folder without a `freeze.json` is not checked, and a sheet written by
-a recap then says so (warning `frozen_not_checked`). The path in the
+a recap then says so (`frozen_not_checked`: a warning on stderr, in the summary `backtest run` prints and in the result, with
+its disclosures). The path in the
 `sources` block is relative: write the sheet in that folder, or build its catalog with that folder as the base. No
 path of the machine and no reading time is written, so the same data gives the same `sha256`.
 
@@ -1374,7 +1376,8 @@ uncertainties move with the scores.
 - **The parameters** (`evaluation.nulls.time_shift`): `min_independent` (20, spec), `margin_sessions` (20, spec)
   and `max_offsets` (500 [OURS]), with `max_offsets ≥ min_independent` (a sheet check). A value off its default is
   disclosed on the leg (`time_shift_parameters_changed`, the values and their defaults). `TIME_SHIFT_MIN_INDEPENDENT`
-  and `TIME_SHIFT_MARGIN_SESSIONS` are the defaults.
+  and `TIME_SHIFT_MARGIN_SESSIONS` are the defaults. Another value of any of the three is a new try
+  ([the search ledger](#the-search-ledger)).
 - **The gap** (`shift_gap`): g_sessions = the model's lookback + horizon + `margin_sessions` (20 by default,
   spec); `sessions_per_decision` is the median count of sessions from one decision session to the next [OURS];
   g = max(1, ⌈g_sessions / sessions_per_decision⌉) + `TIME_SHIFT_EXTRA_PERIODS` decisions. The extra decision
@@ -1852,8 +1855,9 @@ the leg's `details`), `finite_shifts_below_min` (enough offsets, fewer than `min
 than `INFERENCE_MIN_N` observations, whatever the registered reason, or a null whose observed t is missing),
 `zero_variance` (a null whose observed t is missing because the registered series does not vary, the
 registered reason `zero_variance`), `null_draws_below_20` (a leg that ran with fewer than 20 usable draws:
-1/(1 + 19) = 0.05 is not below 0.05; a time shift whose `min_independent` is lowered under 20 lands here) and `null_p_floor_above_level` (a relabelling whose smallest attainable p,
-`nulls.null_p_floor`, is not below the level: it cannot reject). `attainable` is false when a null leg did not
+1/(1 + 19) = 0.05 is not below 0.05; a time shift whose `min_independent` is lowered under 20 lands here), `null_p_floor_above_level` (a relabelling whose smallest attainable p,
+`nulls.null_p_floor`, is not below the level: it cannot reject), `seed_twin_draws_missing` and `null_draws_too_few_to_pass`
+(the null legs would pass on a relabelling that stands on fewer than 200 draws: [the search ledger](#the-search-ledger)). `attainable` is false when a null leg did not
 run, was refused or lacks data, `not_enough_data` is not empty, there is no hypothesis, the null p is NaN, or
 the corrected analytic leg is missing (no finite Šidák-corrected p; the DSR never makes it missing) [OURS: a rule
 without its null leg or its corrected leg is not attainable either]. `disclosures` holds `nulls_not_run`,
@@ -2155,7 +2159,8 @@ reference, the matched book when the net leg judges) with the long-run (EWC) sta
 the plain Sharpe ratio of `metrics` (`sharpe_naive`) when returns follow each other or the reference is not cash;
 `why` says so. A net leg that could not judge (`net_leg_exposure_clamped`) names the registered reference, cash
 for an excess return. Arithmetic means stay in `numbers` and `gain` for the audit and never reach a sentence.
-`gains` follows the compounded comparison when there is one, else the mean; when the two disagree (large swings),
+`gains` follows the compounded comparison when there is one, on the difference of the two figures shown, as "does it
+beat" does, so the two never differ by a rounding; else the mean. When the compounded comparison and the mean disagree (large swings),
 the gain line says so. `gains` compares with the reference the test judges, and is `yes` when it moves the way the hypothesis says (`less`: below its reference), `no`, `even` (a tie at
 the precision shown) or `not_a_return`; a bankrupt book reads `no` whatever the hypothesis' direction. A
 two-sided hypothesis with a non-zero threshold gets no years-needed figure: the effect to catch has no single
@@ -2183,7 +2188,7 @@ stays null: it is the confirmatory verdict). Precedence, first match wins:
 3. the corrected p at or above 5 %: `cannot_conclude`, case `noise` (the shuffle test cannot rescue it, so none is
    asked for);
 4. the shuffle test not run, refused or degraded: `cannot_answer` (`nulls_not_run`, `null_refused`, or its
-   `NULL_REASONS`);
+   `NULL_REASONS`; case `null_draws_too_few_to_pass` when it would pass on too few draws and nothing else is wrong);
 5. its p at or above 5 %: `cannot_conclude`, case `shuffle` (the gain clears the noise bar, shuffled books gain as
    much);
 6. a decision the evaluation found not attainable: `cannot_answer` (`not_attainable`); else `significant`.
@@ -2217,8 +2222,8 @@ caught most of the time, `years × (detectable / gain)²` (distances beyond the 
 years a sentence shows and the observed gain did not clear the bar; the sentence names the true Sharpe ratio to
 catch (`numbers.sharpe_to_settle`, signed as the hypothesis reads; "the useful gain" when it is the useful gain,
 `settle_from_useful`); beyond `YEARS_NEEDED_CAP` (100) it says these data cannot settle it
-(`years_needed_over_cap`). When only the shuffle test is missing and the main test passed, the `cannot_answer`
-sentence says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
+(`years_needed_over_cap`). When the main test passed and only the shuffle test is missing, or passes on too few draws, the `cannot_answer`
+sentence ("Cannot answer yet") says the main test passes and gives `numbers.null_draws_proposed` draws to set. A bankrupt book's gain
 line reads "Does it make money? No: the book went bankrupt on …" whatever its mean before the fall. Every action that changes the
 sheet, the period included, has `new_try: true`; more shuffle draws alone do not. A run whose useful gain changed after earlier runs of its family
 says so at the end of `conclusion.text` (`numbers.useful_gain_changed`).
@@ -2375,6 +2380,17 @@ its p (gross and net) over the longest series the ledger holds for its seed and 
 earlier completed, uncut runs, any family or sheet id), its own or an earlier run's, always against its own observed
 value; that series counts once in the pool over seeds. More draws extend the test, fewer cannot go back.
 
+**A pass counts from 200 draws** (decision of 2026-12-29, `evaluate.NULL_PASS_DRAWS_MIN`). Raising the draws one by one and
+stopping at the first pass is a second look too: with 8 % of the draws beating the run, it passes 33 times in 100
+between 20 and 200 draws, and 4 times at 200. So a relabelling can pass only when its p stands on at least 200 draws, the
+seed's longest series and the other seeds' pooled with it included (draws without a usable statistic count: the number
+chosen is what was drawn). Below, a p under 5 % is the degraded reason `null_draws_too_few_to_pass`, a shuffle-test reason
+that blocks only `significant`: "cannot answer yet", with "run the shuffle test with 200 draws", which is no new try. A p at
+or above 5 % reads as before, "cannot conclude"; more draws may still change it. The number is a constant, not a sheet
+field. What is left [OURS: open]: draws raised beyond 200 and stopped at the first pass, 6 times in 100 instead of 4 in the
+same case. The time shift enumerates its offsets instead: another `max_offsets` is a new try (below). The random-text leg
+keeps its own number of draws, with no such minimum. A result already written keeps its answer.
+
 - When an earlier run bears on the test, the result says it: `details.same_seed` (`runs`, the earlier runs, without those
   that ran no shuffle test; `asked`, this run's draws; `draws`, those used; `from_run`, whose, null for its own; `missing`
   and `needed`, the draws a run needs to repair it; `changed`; `older`; `p_asked` and `p_net_asked`, over this run's draws alone) and the
@@ -2402,6 +2418,13 @@ value; that series counts once in the pool over seeds. More draws extend the tes
   - a draw file of 0.1.0 or 0.1.1 carries no asked number: cutting its draws is enough, and nothing finds it. In a later file
     the asked number has to be changed with them; nothing finds that either.
 - `--ledger off` keeps no draws and reads none (and such a run cannot answer: `not_recorded`).
+
+**`time_shift.max_offsets` counts as a try** (decision of 2026-12-29). quant-lab 0.1.0 and 0.1.1 left it out of the variant
+hash, and of the inference, seedless and rename hashes made from the same fields. Their entries are read as written and count the
+same. A sheet that sets `max_offsets` and that one of them recorded keeps those hashes in that ledger
+(`search.keyed_sheet`: the same sheet hash, with or without a shuffle test), so running it again after an upgrade is no new
+try; another value is one. What the rule cannot see: those entries do not tell a sheet that set it from one that did not, so
+going back to the default in such a ledger is not counted.
 
 - A `start` entry is written before the run's first booking window: run id, sheet id, sheet hash and
   variant hash, the declared `family` (`None` when undeclared), the
@@ -2912,7 +2935,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | fill | `next_close` (the fill rule in [fills](#fills)) | `ExecutionSpec.fill`, `execution` | [OURS] |
 | holiday roll | a weekly day that is not a session rolls to the next session | `ScheduleSpec.roll` | [OURS] |
 | costs | none by default, disclosed `no_costs`; `cost_bp` of the traded value per class | `PriceClass.cost_bp` (every class) | [OURS] |
-| run warnings from disclosures | `decimal_rate_above_one`, `cash_rate_high` and `traded_without_cost` are also the result's warnings | `result.RUN_WARNED` | [OURS] |
+| run warnings from disclosures | `decimal_rate_above_one`, `cash_rate_high`, `traded_without_cost` and `frozen_not_checked` are also the result's warnings | `result.RUN_WARNED` | [OURS] |
 | cash | a declared `rate` for excess returns (else `no_cash_rate`); borrow 25 bp, financing spread 50 bp, actual/365 on calendar days | `CashSpec` | [OURS] |
 | initial equity | 1.0 | `CashSpec.initial_equity` | [OURS] |
 | yield carry | not in this version: `kind: yield` is refused (`not_yet_supported`) | `sheet` | spec (later) |
@@ -3069,7 +3092,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | signal link and a benchmark | refused (`[benchmark_unused]`) | `HypothesisSpec` | [OURS] |
 | family default | the sheet id (`"id"`), or the whole ledger (`"ledger"`); disclosed `family_defaulted` | `search.FAMILY_DEFAULT`, `search.effective_family`, `sheet.FAMILY_WHOLE_LEDGER` (`"*"`) | [OURS] |
 | evaluation edits | enter the sheet hash (a new record); only those outside `VARIANT_HASH_EXCLUDED` enter the variant hash (a new trial) | `canonical_sheet`, `sheet.variant_hash` | [OURS] |
-| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, `time_shift.max_offsets`, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`, `useful_gain`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
+| variant hash | the non-default leaves of the canonical sheet, compared at every depth with their own field's default, without `VARIANT_HASH_EXCLUDED` (`question`, `family`, null and random-text draws, baselines, `equal_weight.exposure`, look-ahead cuts, `ruin_level`, metrics, `search.ledger_family_ratio`, `useful_gain`), params as the model validates them (`models.base.params_dump`), revision 2 | `sheet.variant_hash`, `sheet.variant_fields`, `sheet.VARIANT_HASH_EXCLUDED`, `sheet.VARIANT_REVISION` | [OURS] |
 | bankruptcy | `stop` (floor at the bankruptcy session, statistics and metrics cut there), or `continue` | `evaluation.on_bankrupt` | [OURS] |
 | ruin flag | off (0); a fall of `ruin_level` below the running peak of equity, in [0, 1) | `evaluation.ruin_level` | [OURS] |
 | equal-weight exposure | `target_mean` (default), `realised_mean`, `declared`, or a number within ±10; a target-realised gap above 0.05 disclosed (`evaluation.equal_weight.target_gap`) | `evaluation.equal_weight.exposure`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
@@ -3099,7 +3122,7 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | net leg exposure bound | the matched equal-weight book is held within ±10; a book beyond it cannot be judged: decision degraded (`net_leg_exposure_clamped`, `[exposure_clamped]` on the command line, the equal-weight comparison's `reason`), `NetLeg.exposure` the bound and `exposure_raw` the book's; the scaled benchmark and the alpha build no book and read the raw exposure | `evaluate.net_leg_exposure`, `evaluate.EXPOSURE_CLAMPED_REASON`, `sheet.EW_EXPOSURE_MAX` | [OURS] |
 | matched book's exposure | the mean target net exposure, each target weighted by the sessions it is held | `evaluate.target_exposure` | [OURS] (the realised ratio drifts with the market and leaves a beta in the judged series) |
 | reference bankrupt in the net leg | the judged series ends strictly before the reference's bankruptcy session, in either mode; a reference bankrupt first degrades the decision (`net_leg_reference_bankrupt`, `[reference_bankrupt]` on the command line) and the equal-weight comparison carries it as its `reason` | `evaluate.judged_series`, `evaluate.REFERENCE_BANKRUPT_REASON` | [OURS] |
-| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent` | `evaluation.nulls.time_shift` | spec; `max_offsets` [OURS] |
+| time-shift parameters | 20 independent shifts, a 20-session gap margin, at most 500 offsets, `max_offsets >= min_independent`; another value of any is a new try | `evaluation.nulls.time_shift`, `search.keyed_sheet` | spec; `max_offsets` [OURS] |
 | common dates of the search correlations | 252 per-session dates, 60 per-decision dates | `evaluation.search` | spec; 60 [OURS] |
 | look-ahead failure detail | cut to 200 characters, before the state hint | `lookahead.DETAIL_MAX`, `lookahead.STATE_HINT` | [OURS] |
 | look-ahead cuts | drawn among informative decisions (not skipped, a finite score), among all when none is | `lookahead_test` | [OURS] |
@@ -3140,12 +3163,13 @@ time); its runs pass the look-ahead test and the journal check with data (`tests
 | unrecorded run | counts as the only trial (N_eff = 1), `search_not_recorded`; degraded (`not_recorded`), never attainable, exit 3 | `evaluate.evaluate`, `evaluate.NOT_RECORDED_REASON` | [OURS] |
 | seed twins | the null draws of seed twins (same series and settings, another seed; any family, a dry run included) are pooled into one Phipson–Smyth p, the longest series of each seed; the relabelling and the random text only; a twin without usable draws is `seed_twin_draws_missing`, which blocks only `significant` | `evaluate.POOLED_NULL_KINDS`, `evaluate.SEED_TWIN_DRAWS_MISSING_REASON`, `search.seed_twin_runs` | rule 9 of the daily review of 2026-12-24 (Marc); the missing-draws rule [OURS] |
 | draws of one seed | the p of a seeded shuffle test stands on the longest series of draws made for its seed and settings; draws match within a relative 1e-9 (absolute 1e-12); fewer draws than an earlier run whose draws cannot be used is `seed_twin_draws_missing`; an unknown number counts as 200 | `search.same_seed_runs`, `search.null_draws_asked`, `search.LAST_VERSION_WITHOUT_COUNT`, `evaluate.DRAWS_MATCH_RTOL`, `evaluate.DRAWS_MATCH_ATOL`, `evaluate.UNKNOWN_DRAWS_NEEDED` | decision of 2026-12-28 (Marc); the tolerance, the matching and the 200 [OURS] |
+| draws a pass needs | a relabelling passes only on at least 200 draws, its seed's longest series and its twins' included, with or without a usable statistic; fewer is `null_draws_too_few_to_pass`, which blocks only `significant` | `evaluate.NULL_PASS_DRAWS_MIN`, `evaluate.NULL_DRAWS_TOO_FEW_REASON` | decision of 2026-12-29 (Marc); counting the draws made [OURS] |
 | quantities without a hypothesis | the excess return; alpha and active return with `evaluation.benchmark`; the rank IC on several entities; each `greater` against 0 | `evaluate.evaluate` | the list from the spec; the direction [OURS] |
 | years needed cap | beyond 100 years the conclusion says these data cannot settle it | `conclusion.YEARS_NEEDED_CAP` | [OURS] |
 | years needed | `years × (detectable / gain beyond the threshold)²` with the gain `max(observed, useful gain)` (two-sided: the larger of the distance from the threshold and the useful gain beyond it), proposed only above the years used and when the bar was not cleared | `conclusion.figures` | [OURS] |
 | conclusion sentence rounding | 1 decimal for a return a year, 2 for a Sharpe ratio, whole years; `numbers` at full precision | `conclusion.SENTENCE_PCT_DECIMALS`, `conclusion.SENTENCE_SHARPE_DECIMALS` | [OURS] |
-| null draws proposed | a conclusion whose shuffle test did not run proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
-| shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
+| null draws proposed | a conclusion whose shuffle test did not run, or would pass on too few draws, proposes 200 draws | `conclusion.PROPOSED_NULL_DRAWS` | [OURS] (the confirmatory minimum) |
+| shuffle-test reasons in the conclusion | `independent_shifts_below_min`, `finite_shifts_below_min`, `null_draws_below_20`, `null_p_floor_above_level`, `seed_twin_draws_missing`, `null_draws_too_few_to_pass` block only "significant"; the main test still answers cannot conclude (noise) and no useful gain | `conclusion.NULL_REASONS` | [OURS] |
 | average position said beside a benchmark | more than 0.1 (10 points of the money) from 1 | `conclusion.EXPOSURE_APART` | [OURS] |
 | conclusion precedence | cannot answer, then no useful gain (before significant: a real but small gain reads "no useful gain"), then the corrected p, then the shuffle test | `conclusion.status_of` | [OURS] |
 | hard to conclude | `validate` warns `hard_to_conclude` when the Sharpe ratio needed is above 1.0 | `validate.CAN_CONCLUDE_WARN_SHARPE` | [OURS] (few strategies show more) |
